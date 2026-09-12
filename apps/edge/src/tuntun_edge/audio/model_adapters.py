@@ -57,14 +57,17 @@ _GOVERNED_ONNX_RUNTIME_VERSION: Final = "onnxruntime==1.23.2"
 _GOVERNED_NUMPY_RUNTIME_VERSION: Final = "numpy==2.4.0"
 _GOVERNED_ONNX_RUNTIME_MODULE: Final = "tuntun_edge.audio.model_adapters"
 _GOVERNED_ONNX_RUNTIME_FACTORY: Final = "_load_governed_onnx_local_runtime"
-_GOVERNED_ONNX_CALIBRATION_SCHEMA: Final = "tuntun.local-onnx-score-calibration.v1"
+_OPENWAKEWORD_ONNX_PIPELINE_SCHEMA: Final = "tuntun.openwakeword-onnx-pipeline.v1"
+_SILERO_VAD_ONNX_STATEFUL_SCHEMA: Final = "tuntun.silero-vad-onnx-stateful.v1"
+_MAX_CALIBRATION_REPORT_BYTES: Final = 8_192
 _GOVERNED_ONNX_RUNTIME_INVENTORY_SHA256: Final = hashlib.sha256(
     b"tuntun.governed-onnx-local-runtime.v1\0"
     b"tuntun_edge.audio.model_adapters\0"
     b"_load_governed_onnx_local_runtime\0"
     b"onnxruntime==1.23.2\0"
     b"numpy==2.4.0\0"
-    b"schema=tuntun.local-onnx-score-calibration.v1",
+    b"schema=tuntun.openwakeword-onnx-pipeline.v1\0"
+    b"schema=tuntun.silero-vad-onnx-stateful.v1",
 ).hexdigest()
 _ONNX_IO_NAME: Final = re.compile(r"^[A-Za-z_][A-Za-z0-9_./:-]{0,127}$")
 _MODEL_ID: Final = re.compile(r"^[a-z0-9](?:[a-z0-9._-]{0,62}[a-z0-9])?$")
@@ -88,18 +91,25 @@ class _NumpyArrayLike(Protocol):
 
     def reshape(self, rows: int, columns: int) -> _NumpyArrayLike: ...
 
+    def __setitem__(self, key: object, value: object) -> None: ...
+
     def __truediv__(self, scale: float) -> _NumpyArrayLike: ...
 
 
 class _NumpyModule(Protocol):
     int16: object
+    int64: object
     float32: object
+
+    def array(self, value: object, *, dtype: object) -> object: ...
 
     def frombuffer(self, buffer: bytes, *, dtype: object) -> _NumpyArrayLike: ...
 
+    def zeros(self, shape: tuple[int, ...], *, dtype: object) -> _NumpyArrayLike: ...
+
 
 class _OnnxSession(Protocol):
-    def run(self, output_names: list[str], inputs: dict[str, object]) -> object: ...
+    def run(self, output_names: object, inputs: dict[str, object]) -> object: ...
 
 
 class LocalInferenceBindingError(RuntimeError):
@@ -291,6 +301,65 @@ class _GovernedOnnxCalibration:
     output_name: str
     method_name: LocalInferenceScoreMethodName
     frame_bytes: int
+
+
+@dataclass(frozen=True, slots=True)
+class _OpenWakeWordMelspectrogramProfile:
+    path: str
+    input_name: str
+    output_index: int
+    mel_frames: int
+    mel_bins: int
+
+
+@dataclass(frozen=True, slots=True)
+class _OpenWakeWordEmbeddingProfile:
+    path: str
+    input_name: str
+    output_index: int
+    embedding_dim: int
+
+
+@dataclass(frozen=True, slots=True)
+class _OpenWakeWordClassifierProfile:
+    path: str
+    input_name: str
+    output_index: int
+    feature_frames: int
+    positive_output_index: int
+
+
+@dataclass(frozen=True, slots=True)
+class _OpenWakeWordPipelineProfile:
+    method_name: Literal["infer_score"]
+    sample_rate_hz: int
+    pcm_frame_samples: int
+    pcm_frame_bytes: int
+    melspectrogram_model: _OpenWakeWordMelspectrogramProfile
+    embedding_model: _OpenWakeWordEmbeddingProfile
+    classifier_model: _OpenWakeWordClassifierProfile
+    initial_zero_prediction_frames: int
+
+
+@dataclass(frozen=True, slots=True)
+class _SileroVadModelProfile:
+    path: str
+    input_name: str
+    state_input_name: str
+    sample_rate_input_name: str
+    output_name: str
+    state_output_name: str
+
+
+@dataclass(frozen=True, slots=True)
+class _SileroVadStatefulProfile:
+    method_name: Literal["infer_voice_score"]
+    sample_rate_hz: int
+    pcm_window_samples: int
+    pcm_window_bytes: int
+    context_samples: int
+    state_shape: tuple[int, int, int]
+    model: _SileroVadModelProfile
 
 
 _LOCAL_RUNTIME_ALLOWLIST: Final = {
@@ -842,11 +911,7 @@ def _load_governed_onnx_local_runtime(
 
 class _GovernedOnnxLocalRuntime:
     __slots__ = (
-        "_input_name",
-        "_method_name",
-        "_numpy",
-        "_output_name",
-        "_session",
+        "_runtime",
         "calibration_report_sha256",
         "loaded_sha256",
         "model_id",
@@ -864,43 +929,194 @@ class _GovernedOnnxLocalRuntime:
         method_name: LocalInferenceScoreMethodName,
         files: tuple[tuple[str, bytes], ...],
     ) -> None:
-        onnx_model = _single_named_artifact(files, suffix=".onnx")
-        calibration = _governed_onnx_calibration(
-            files=files,
-            method_name=method_name,
-        )
         self.model_id = model_id
         self.revision = revision
         self.calibration_report_sha256 = calibration_report_sha256
         self.loaded_sha256 = loaded_sha256
         self.runtime_download = False
-        self._method_name = calibration.method_name
-        self._input_name = calibration.input_name
-        self._output_name = calibration.output_name
-        self._numpy = _load_pinned_numpy_module()
-        self._session = _new_pinned_onnx_session(onnx_model)
+        self._runtime = _load_governed_onnx_profile_runtime(
+            model_id=model_id,
+            method_name=method_name,
+            files=files,
+        )
 
     def infer_score(self, frame: bytes) -> float:
-        if self._method_name != "infer_score":
+        method = getattr(self._runtime, "infer_score", None)
+        if not callable(method):
             raise LocalInferenceRuntimeUnavailable()
-        return _require_probability(self._run_probability(frame))
+        return cast(float, method(frame))
 
     def infer_voice_score(self, frame: bytes) -> int:
-        if self._method_name != "infer_voice_score":
+        method = getattr(self._runtime, "infer_voice_score", None)
+        if not callable(method):
             raise LocalInferenceRuntimeUnavailable()
-        return int(round(_require_probability(self._run_probability(frame)) * 1_000_000))
+        return cast(int, method(frame))
 
-    def _run_probability(self, frame: bytes) -> object:
-        if type(frame) is not bytes:
+
+def _load_governed_onnx_profile_runtime(
+    *,
+    model_id: str,
+    method_name: LocalInferenceScoreMethodName,
+    files: tuple[tuple[str, bytes], ...],
+) -> object:
+    profile = _governed_onnx_calibration(
+        model_id=model_id,
+        files=files,
+        method_name=method_name,
+    )
+    artifacts = _artifact_data_by_path(files)
+    numpy = _load_pinned_numpy_module()
+    if type(profile) is _OpenWakeWordPipelineProfile:
+        return _OpenWakeWordOnnxPipelineRuntime(profile=profile, artifacts=artifacts, numpy=numpy)
+    if type(profile) is _SileroVadStatefulProfile:
+        return _SileroVadOnnxStatefulRuntime(profile=profile, artifacts=artifacts, numpy=numpy)
+    raise LocalInferenceBindingError()
+
+
+class _OpenWakeWordOnnxPipelineRuntime:
+    __slots__ = (
+        "_classifier_session",
+        "_embedding_session",
+        "_feature_history",
+        "_melspectrogram_session",
+        "_numpy",
+        "_prediction_frames",
+        "_profile",
+    )
+
+    def __init__(
+        self,
+        *,
+        profile: _OpenWakeWordPipelineProfile,
+        artifacts: dict[str, bytes],
+        numpy: _NumpyModule,
+    ) -> None:
+        self._profile = profile
+        self._numpy = numpy
+        self._melspectrogram_session = _new_pinned_onnx_session(
+            artifacts[profile.melspectrogram_model.path],
+        )
+        self._embedding_session = _new_pinned_onnx_session(artifacts[profile.embedding_model.path])
+        self._classifier_session = _new_pinned_onnx_session(
+            artifacts[profile.classifier_model.path],
+        )
+        self._feature_history: list[object] = []
+        self._prediction_frames = 0
+
+    def infer_score(self, frame: bytes) -> float:
+        if type(frame) is not bytes or len(frame) != self._profile.pcm_frame_bytes:
             raise LocalInferenceRuntimeUnavailable()
         try:
-            input_array = (
-                self._numpy.frombuffer(frame, dtype=self._numpy.int16)
-                .astype(self._numpy.float32)
-                .reshape(1, len(frame) // 2)
-                / 32768.0
+            pcm = _pcm16_bytes_to_float_array(self._numpy, frame, self._profile.pcm_frame_samples)
+            mel_output = _select_onnx_output(
+                self._melspectrogram_session.run(
+                    None,
+                    {self._profile.melspectrogram_model.input_name: pcm},
+                ),
+                index=self._profile.melspectrogram_model.output_index,
             )
-            return self._session.run([self._output_name], {self._input_name: input_array})
+            _require_shape(
+                mel_output,
+                (
+                    1,
+                    self._profile.melspectrogram_model.mel_frames,
+                    self._profile.melspectrogram_model.mel_bins,
+                ),
+            )
+            embedding_output = _select_onnx_output(
+                self._embedding_session.run(
+                    None,
+                    {self._profile.embedding_model.input_name: mel_output},
+                ),
+                index=self._profile.embedding_model.output_index,
+            )
+            _require_shape(embedding_output, (1, self._profile.embedding_model.embedding_dim))
+            self._append_feature(embedding_output)
+            history = self._classifier_feature_history()
+            classifier_output = _select_onnx_output(
+                self._classifier_session.run(
+                    None,
+                    {self._profile.classifier_model.input_name: history},
+                ),
+                index=self._profile.classifier_model.output_index,
+            )
+            probability = _require_probability_at_index(
+                classifier_output,
+                index=self._profile.classifier_model.positive_output_index,
+            )
+            self._prediction_frames += 1
+            if self._prediction_frames <= self._profile.initial_zero_prediction_frames:
+                return 0.0
+            return probability
+        except LocalInferenceRuntimeUnavailable:
+            raise
+        except _CONTROL_FLOW_ERRORS:
+            raise
+        except BaseException:
+            raise LocalInferenceRuntimeUnavailable() from None
+
+    def _append_feature(self, embedding: object) -> None:
+        self._feature_history.append(embedding)
+        if len(self._feature_history) > self._profile.classifier_model.feature_frames:
+            del self._feature_history[
+                : len(self._feature_history) - self._profile.classifier_model.feature_frames
+            ]
+
+    def _classifier_feature_history(self) -> _NumpyArrayLike:
+        feature_frames = self._profile.classifier_model.feature_frames
+        embedding_dim = self._profile.embedding_model.embedding_dim
+        history = self._numpy.zeros((1, feature_frames, embedding_dim), dtype=self._numpy.float32)
+        start = feature_frames - len(self._feature_history)
+        for offset, embedding in enumerate(self._feature_history):
+            history[0, start + offset, :] = embedding
+        return history
+
+
+class _SileroVadOnnxStatefulRuntime:
+    __slots__ = ("_context", "_context_bytes", "_numpy", "_profile", "_session", "_state")
+
+    def __init__(
+        self,
+        *,
+        profile: _SileroVadStatefulProfile,
+        artifacts: dict[str, bytes],
+        numpy: _NumpyModule,
+    ) -> None:
+        self._profile = profile
+        self._numpy = numpy
+        self._session = _new_pinned_onnx_session(artifacts[profile.model.path])
+        self._context_bytes = profile.context_samples * 2
+        self._context = b"\x00" * self._context_bytes
+        self._state = self._numpy.zeros(profile.state_shape, dtype=self._numpy.float32)
+
+    def infer_voice_score(self, frame: bytes) -> int:
+        if type(frame) is not bytes or len(frame) != self._profile.pcm_window_bytes:
+            raise LocalInferenceRuntimeUnavailable()
+        try:
+            audio = _pcm16_bytes_to_float_array(
+                self._numpy,
+                self._context + frame,
+                self._profile.context_samples + self._profile.pcm_window_samples,
+            )
+            outputs = self._session.run(
+                [self._profile.model.output_name, self._profile.model.state_output_name],
+                {
+                    self._profile.model.input_name: audio,
+                    self._profile.model.state_input_name: self._state,
+                    self._profile.model.sample_rate_input_name: self._numpy.array(
+                        self._profile.sample_rate_hz,
+                        dtype=self._numpy.int64,
+                    ),
+                },
+            )
+            probability, next_state = _require_silero_outputs(outputs)
+            _require_shape(next_state, self._profile.state_shape)
+            score = int(round(_require_probability(probability) * 1_000_000))
+            self._state = cast(_NumpyArrayLike, next_state)
+            self._context = frame[-self._context_bytes :]
+            return score
+        except LocalInferenceRuntimeUnavailable:
+            raise
         except _CONTROL_FLOW_ERRORS:
             raise
         except BaseException:
@@ -909,51 +1125,229 @@ class _GovernedOnnxLocalRuntime:
 
 def _governed_onnx_calibration(
     *,
+    model_id: str,
     files: tuple[tuple[str, bytes], ...],
     method_name: LocalInferenceScoreMethodName,
-) -> _GovernedOnnxCalibration:
+) -> _OpenWakeWordPipelineProfile | _SileroVadStatefulProfile:
     calibration_files = tuple(data for path, data in files if path == CALIBRATION_REPORT_PATH)
     if len(calibration_files) != 1:
         raise LocalInferenceBindingError()
-    value = _parse_canonical_json(calibration_files[0], max_bytes=4_096)
+    value = _parse_canonical_json(calibration_files[0], max_bytes=_MAX_CALIBRATION_REPORT_BYTES)
     body = _require_mapping(value)
+    schema_version = _read_required_string(body, "schema_version")
+    if schema_version == _OPENWAKEWORD_ONNX_PIPELINE_SCHEMA:
+        return _openwakeword_pipeline_profile(
+            body=body,
+            model_id=model_id,
+            method_name=method_name,
+            files=files,
+        )
+    if schema_version == _SILERO_VAD_ONNX_STATEFUL_SCHEMA:
+        return _silero_vad_stateful_profile(
+            body=body,
+            model_id=model_id,
+            method_name=method_name,
+            files=files,
+        )
+    raise LocalInferenceBindingError()
+
+
+def _openwakeword_pipeline_profile(
+    *,
+    body: dict[str, object],
+    model_id: str,
+    method_name: LocalInferenceScoreMethodName,
+    files: tuple[tuple[str, bytes], ...],
+) -> _OpenWakeWordPipelineProfile:
     _require_exact_keys(
         body,
         (
-            "frame_bytes",
-            "input_name",
+            "classifier_model",
+            "embedding_model",
+            "initial_zero_prediction_frames",
+            "melspectrogram_model",
             "method_name",
             "output_kind",
-            "output_name",
+            "pcm_frame_bytes",
+            "pcm_frame_samples",
+            "sample_rate_hz",
             "schema_version",
         ),
     )
     if (
-        body["schema_version"] != _GOVERNED_ONNX_CALIBRATION_SCHEMA
+        model_id not in {HELLO_WAKE_MODEL_ID, STOP_KEYWORD_MODEL_ID}
+        or method_name != "infer_score"
+        or body["schema_version"] != _OPENWAKEWORD_ONNX_PIPELINE_SCHEMA
         or body["output_kind"] != "probability_float32"
         or _read_required_string(body, "method_name") != method_name
+        or _read_required_int(body, "sample_rate_hz") != 16_000
+        or _read_required_int(body, "pcm_frame_samples") != WAKE_FRAME_BYTES // 2
+        or _read_required_int(body, "pcm_frame_bytes") != WAKE_FRAME_BYTES
     ):
         raise LocalInferenceBindingError()
-    frame_bytes = _read_required_int(body, "frame_bytes")
-    if method_name == "infer_score" and frame_bytes != WAKE_FRAME_BYTES:
+    expected_paths = {
+        "melspectrogram.onnx",
+        "embedding_model.onnx",
+        "model.onnx",
+        CALIBRATION_REPORT_PATH,
+    }
+    if {path for path, _data in files} != expected_paths:
         raise LocalInferenceBindingError()
-    if method_name == "infer_voice_score" and frame_bytes != VAD_FRAME_BYTES:
+    melspectrogram = _openwakeword_melspectrogram_profile(
+        _read_required_mapping(body, "melspectrogram_model"),
+    )
+    embedding = _openwakeword_embedding_profile(_read_required_mapping(body, "embedding_model"))
+    classifier = _openwakeword_classifier_profile(_read_required_mapping(body, "classifier_model"))
+    if (
+        melspectrogram.path != "melspectrogram.onnx"
+        or embedding.path != "embedding_model.onnx"
+        or classifier.path != "model.onnx"
+    ):
         raise LocalInferenceBindingError()
-    input_name = _require_onnx_io_name(_read_required_string(body, "input_name"))
-    output_name = _require_onnx_io_name(_read_required_string(body, "output_name"))
-    return _GovernedOnnxCalibration(
-        input_name=input_name,
-        output_name=output_name,
-        method_name=method_name,
-        frame_bytes=frame_bytes,
+    initial_zero_prediction_frames = _read_required_int(body, "initial_zero_prediction_frames")
+    if not 0 <= initial_zero_prediction_frames <= 100:
+        raise LocalInferenceBindingError()
+    return _OpenWakeWordPipelineProfile(
+        method_name="infer_score",
+        sample_rate_hz=16_000,
+        pcm_frame_samples=WAKE_FRAME_BYTES // 2,
+        pcm_frame_bytes=WAKE_FRAME_BYTES,
+        melspectrogram_model=melspectrogram,
+        embedding_model=embedding,
+        classifier_model=classifier,
+        initial_zero_prediction_frames=initial_zero_prediction_frames,
     )
 
 
-def _single_named_artifact(files: tuple[tuple[str, bytes], ...], *, suffix: str) -> bytes:
-    values = tuple(data for path, data in files if path.endswith(suffix))
-    if len(values) != 1:
+def _openwakeword_melspectrogram_profile(
+    body: dict[str, object],
+) -> _OpenWakeWordMelspectrogramProfile:
+    _require_exact_keys(body, ("input_name", "mel_bins", "mel_frames", "output_index", "path"))
+    mel_frames = _read_required_int(body, "mel_frames")
+    mel_bins = _read_required_int(body, "mel_bins")
+    if mel_frames != 76 or mel_bins != 32:
         raise LocalInferenceBindingError()
-    return values[0]
+    return _OpenWakeWordMelspectrogramProfile(
+        path=_require_exact_artifact_path(_read_required_string(body, "path")),
+        input_name=_require_onnx_io_name(_read_required_string(body, "input_name")),
+        output_index=_read_output_index(body, "output_index"),
+        mel_frames=mel_frames,
+        mel_bins=mel_bins,
+    )
+
+
+def _openwakeword_embedding_profile(
+    body: dict[str, object],
+) -> _OpenWakeWordEmbeddingProfile:
+    _require_exact_keys(body, ("embedding_dim", "input_name", "output_index", "path"))
+    embedding_dim = _read_required_int(body, "embedding_dim")
+    if embedding_dim != 96:
+        raise LocalInferenceBindingError()
+    return _OpenWakeWordEmbeddingProfile(
+        path=_require_exact_artifact_path(_read_required_string(body, "path")),
+        input_name=_require_onnx_io_name(_read_required_string(body, "input_name")),
+        output_index=_read_output_index(body, "output_index"),
+        embedding_dim=embedding_dim,
+    )
+
+
+def _openwakeword_classifier_profile(
+    body: dict[str, object],
+) -> _OpenWakeWordClassifierProfile:
+    _require_exact_keys(
+        body,
+        ("feature_frames", "input_name", "output_index", "path", "positive_output_index"),
+    )
+    feature_frames = _read_required_int(body, "feature_frames")
+    if feature_frames != 16:
+        raise LocalInferenceBindingError()
+    return _OpenWakeWordClassifierProfile(
+        path=_require_exact_artifact_path(_read_required_string(body, "path")),
+        input_name=_require_onnx_io_name(_read_required_string(body, "input_name")),
+        output_index=_read_output_index(body, "output_index"),
+        feature_frames=feature_frames,
+        positive_output_index=_read_output_index(body, "positive_output_index"),
+    )
+
+
+def _silero_vad_stateful_profile(
+    *,
+    body: dict[str, object],
+    model_id: str,
+    method_name: LocalInferenceScoreMethodName,
+    files: tuple[tuple[str, bytes], ...],
+) -> _SileroVadStatefulProfile:
+    _require_exact_keys(
+        body,
+        (
+            "context_samples",
+            "method_name",
+            "model",
+            "output_kind",
+            "pcm_window_bytes",
+            "pcm_window_samples",
+            "sample_rate_hz",
+            "schema_version",
+            "state_shape",
+        ),
+    )
+    if (
+        model_id != LOCAL_VAD_MODEL_ID
+        or method_name != "infer_voice_score"
+        or body["schema_version"] != _SILERO_VAD_ONNX_STATEFUL_SCHEMA
+        or body["output_kind"] != "probability_float32"
+        or _read_required_string(body, "method_name") != method_name
+        or _read_required_int(body, "sample_rate_hz") != 16_000
+        or _read_required_int(body, "pcm_window_samples") != 512
+        or _read_required_int(body, "pcm_window_bytes") != VAD_FRAME_BYTES
+        or _read_required_int(body, "context_samples") != 64
+        or _read_state_shape(body, "state_shape") != (2, 1, 128)
+        or {path for path, _data in files} != {"model.onnx", CALIBRATION_REPORT_PATH}
+    ):
+        raise LocalInferenceBindingError()
+    model = _silero_vad_model_profile(_read_required_mapping(body, "model"))
+    if model.path != "model.onnx":
+        raise LocalInferenceBindingError()
+    return _SileroVadStatefulProfile(
+        method_name="infer_voice_score",
+        sample_rate_hz=16_000,
+        pcm_window_samples=512,
+        pcm_window_bytes=VAD_FRAME_BYTES,
+        context_samples=64,
+        state_shape=(2, 1, 128),
+        model=model,
+    )
+
+
+def _silero_vad_model_profile(body: dict[str, object]) -> _SileroVadModelProfile:
+    _require_exact_keys(
+        body,
+        (
+            "input_name",
+            "output_name",
+            "path",
+            "sample_rate_input_name",
+            "state_input_name",
+            "state_output_name",
+        ),
+    )
+    return _SileroVadModelProfile(
+        path=_require_exact_artifact_path(_read_required_string(body, "path")),
+        input_name=_require_onnx_io_name(_read_required_string(body, "input_name")),
+        state_input_name=_require_onnx_io_name(_read_required_string(body, "state_input_name")),
+        sample_rate_input_name=_require_onnx_io_name(
+            _read_required_string(body, "sample_rate_input_name"),
+        ),
+        output_name=_require_onnx_io_name(_read_required_string(body, "output_name")),
+        state_output_name=_require_onnx_io_name(_read_required_string(body, "state_output_name")),
+    )
+
+
+def _artifact_data_by_path(files: tuple[tuple[str, bytes], ...]) -> dict[str, bytes]:
+    artifacts = dict(files)
+    if len(artifacts) != len(files):
+        raise LocalInferenceBindingError()
+    return artifacts
 
 
 def _new_pinned_onnx_session(model_bytes: bytes) -> _OnnxSession:
@@ -1002,6 +1396,77 @@ def _require_onnx_io_name(value: str) -> str:
     return value
 
 
+def _require_exact_artifact_path(value: str) -> str:
+    if type(value) is not str or _FILE_PATH.fullmatch(value) is None or Path(value).name != value:
+        raise LocalInferenceBindingError()
+    return value
+
+
+def _read_output_index(body: dict[str, object], key: str) -> int:
+    value = _read_required_int(body, key)
+    if not 0 <= value <= 64:
+        raise LocalInferenceBindingError()
+    return value
+
+
+def _read_state_shape(body: dict[str, object], key: str) -> tuple[int, int, int]:
+    values = _read_required_sequence(body, key)
+    if len(values) != 3 or any(type(value) is not int for value in values):
+        raise LocalInferenceBindingError()
+    return cast(tuple[int, int, int], values)
+
+
+def _pcm16_bytes_to_float_array(
+    numpy: _NumpyModule,
+    frame: bytes,
+    samples: int,
+) -> _NumpyArrayLike:
+    if type(frame) is not bytes or type(samples) is not int or len(frame) != samples * 2:
+        raise LocalInferenceRuntimeUnavailable()
+    return (
+        numpy.frombuffer(frame, dtype=numpy.int16).astype(numpy.float32).reshape(1, samples)
+        / 32768.0
+    )
+
+
+def _select_onnx_output(value: object, *, index: int) -> object:
+    if type(index) is not int or index < 0:
+        raise LocalInferenceRuntimeUnavailable()
+    if type(value) not in {list, tuple}:
+        raise LocalInferenceRuntimeUnavailable()
+    values = cast(list[object] | tuple[object, ...], value)
+    if len(values) <= index:
+        raise LocalInferenceRuntimeUnavailable()
+    return values[index]
+
+
+def _require_silero_outputs(value: object) -> tuple[object, object]:
+    if type(value) not in {list, tuple}:
+        raise LocalInferenceRuntimeUnavailable()
+    values = cast(list[object] | tuple[object, ...], value)
+    if len(values) != 2:
+        raise LocalInferenceRuntimeUnavailable()
+    return values[0], values[1]
+
+
+def _require_shape(value: object, expected: tuple[int, ...]) -> None:
+    if getattr(value, "shape", None) != expected:
+        raise LocalInferenceRuntimeUnavailable()
+
+
+def _require_probability_at_index(value: object, *, index: int) -> float:
+    if type(index) is not int or index < 0:
+        raise LocalInferenceRuntimeUnavailable()
+    if type(value) in {list, tuple}:
+        values = cast(list[object] | tuple[object, ...], value)
+        if len(values) <= index:
+            raise LocalInferenceRuntimeUnavailable()
+        return _require_probability(values[index])
+    if index != 0:
+        raise LocalInferenceRuntimeUnavailable()
+    return _require_probability(value)
+
+
 def _require_probability(value: object) -> float:
     while type(value) in {list, tuple}:
         items = cast(list[object] | tuple[object, ...], value)
@@ -1014,12 +1479,11 @@ def _require_probability(value: object) -> float:
             value = item()
         except BaseException:
             raise LocalInferenceRuntimeUnavailable() from None
-    if isinstance(value, bool) or not isinstance(value, int | float):
+    if isinstance(value, bool) or not isinstance(value, float):
         raise LocalInferenceRuntimeUnavailable()
-    score = float(value)
-    if not math.isfinite(score) or not 0.0 <= score <= 1.0:
+    if not math.isfinite(value) or not 0.0 <= value <= 1.0:
         raise LocalInferenceRuntimeUnavailable()
-    return score
+    return value
 
 
 def _parse_signed_envelope(raw: bytes, *, domain: str) -> _SignedEnvelope:

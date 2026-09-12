@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import asyncio
+from typing import Literal, cast
 from uuid import UUID
 
 import pytest
@@ -48,10 +49,37 @@ class _Vad:
 class _SequenceVad:
     def __init__(self, results: tuple[VadResult, ...]) -> None:
         self._results = list(results)
+        self.frames: list[bytes] = []
 
     def process(self, frame: bytes) -> VadResult:
         assert len(frame) == VAD_FRAME_BYTES
+        self.frames.append(frame)
         return self._results.pop(0)
+
+
+class _RecordingVad:
+    def __init__(self, result: VadResult | None = None) -> None:
+        self.frames: list[bytes] = []
+        self._result = result or VadResult(is_voice=True, started=False, ended=False)
+
+    def process(self, frame: bytes) -> VadResult:
+        assert len(frame) == VAD_FRAME_BYTES
+        self.frames.append(frame)
+        return self._result
+
+
+class _FaultingOnceVad:
+    def __init__(self) -> None:
+        self.frames: list[bytes] = []
+        self._failed = False
+
+    def process(self, frame: bytes) -> VadResult:
+        assert len(frame) == VAD_FRAME_BYTES
+        self.frames.append(frame)
+        if not self._failed:
+            self._failed = True
+            raise RuntimeError("private child voice bytes")
+        return VadResult(is_voice=True, started=False, ended=False)
 
 
 class _FailingAfterWakeVad:
@@ -112,6 +140,143 @@ def test_wake_opens_one_turn_and_emits_only_post_wake_audio() -> None:
         TurnStarted(turn_id=TURN_ID, wake_score_micros=900_000),
         PostWakeAudio(turn_id=TURN_ID, pcm=WAKE_FRAME),
     )
+
+
+def test_vad_stream_buffers_non_divisible_wake_frames_into_silero_windows() -> None:
+    first_frame = b"a" * WAKE_FRAME_BYTES
+    second_frame = b"b" * WAKE_FRAME_BYTES
+    vad = _RecordingVad()
+    coordinator = WakeVadSessionCoordinator(
+        ring=AudioRing(bytes_per_second=32_000, pre_roll_seconds=3, turn_limit_bytes=16_384),
+        wake_detector=_WakeDetector(
+            (
+                WakeFrameDecision(detected=True, score_micros=900_000),
+                WakeFrameDecision(detected=False, score_micros=0),
+            ),
+        ),
+        vad=vad,
+        turn_id_factory=lambda: TURN_ID,
+    )
+
+    assert coordinator.process_frame(first_frame) == (
+        TurnStarted(turn_id=TURN_ID, wake_score_micros=900_000),
+        PostWakeAudio(turn_id=TURN_ID, pcm=first_frame),
+    )
+    assert vad.frames == [b"a" * VAD_FRAME_BYTES, b"a" * VAD_FRAME_BYTES]
+
+    assert coordinator.process_frame(second_frame) == (
+        PostWakeAudio(turn_id=TURN_ID, pcm=second_frame),
+    )
+    assert vad.frames == [
+        b"a" * VAD_FRAME_BYTES,
+        b"a" * VAD_FRAME_BYTES,
+        b"a" * (VAD_FRAME_BYTES // 2) + b"b" * (VAD_FRAME_BYTES // 2),
+        b"b" * VAD_FRAME_BYTES,
+        b"b" * VAD_FRAME_BYTES,
+    ]
+
+
+@pytest.mark.parametrize("cancel_method", ("privacy", "cancel"))
+def test_vad_stream_remainder_is_wiped_on_privacy_and_cancel(cancel_method: str) -> None:
+    vad = _RecordingVad()
+    coordinator = WakeVadSessionCoordinator(
+        ring=AudioRing(bytes_per_second=32_000, pre_roll_seconds=3, turn_limit_bytes=16_384),
+        wake_detector=_WakeDetector(
+            (
+                WakeFrameDecision(detected=True, score_micros=900_000),
+                WakeFrameDecision(detected=True, score_micros=910_000),
+            ),
+        ),
+        vad=vad,
+        turn_id_factory=lambda: TURN_ID,
+    )
+    coordinator.process_frame(b"a" * WAKE_FRAME_BYTES)
+
+    expected_reason = cast(Literal["privacy", "cancel"], cancel_method)
+    cancel_events = getattr(coordinator, cancel_method)()
+    assert cancel_events == (TurnCancelled(turn_id=TURN_ID, reason=expected_reason),)
+
+    coordinator.process_frame(b"b" * WAKE_FRAME_BYTES)
+
+    assert vad.frames[-2:] == [b"b" * VAD_FRAME_BYTES, b"b" * VAD_FRAME_BYTES]
+
+
+def test_vad_stream_remainder_is_wiped_on_stop_cancel() -> None:
+    vad = _RecordingVad()
+    coordinator = WakeVadSessionCoordinator(
+        ring=AudioRing(bytes_per_second=32_000, pre_roll_seconds=3, turn_limit_bytes=16_384),
+        wake_detector=_WakeDetector(
+            (
+                WakeFrameDecision(detected=True, score_micros=900_000),
+                WakeFrameDecision(detected=True, score_micros=910_000),
+            ),
+        ),
+        vad=vad,
+        stop_detector=_StopDetector(
+            (
+                WakeFrameDecision(detected=False, score_micros=0),
+                WakeFrameDecision(detected=True, score_micros=950_000),
+            ),
+        ),
+        turn_id_factory=lambda: TURN_ID,
+    )
+    coordinator.process_frame(b"a" * WAKE_FRAME_BYTES)
+    coordinator.process_frame(b"b" * WAKE_FRAME_BYTES)
+
+    assert coordinator.process_frame(b"c" * WAKE_FRAME_BYTES) == (
+        TurnCancelled(turn_id=TURN_ID, reason="stop"),
+    )
+
+    coordinator.process_frame(b"d" * WAKE_FRAME_BYTES)
+
+    assert vad.frames[-2:] == [b"d" * VAD_FRAME_BYTES, b"d" * VAD_FRAME_BYTES]
+
+
+def test_vad_stream_remainder_is_wiped_on_vad_end_and_detector_fault() -> None:
+    ending_vad = _SequenceVad(
+        (
+            VadResult(is_voice=True, started=True, ended=False),
+            VadResult(is_voice=False, started=False, ended=True),
+            VadResult(is_voice=True, started=False, ended=False),
+            VadResult(is_voice=True, started=False, ended=False),
+        ),
+    )
+    ending_coordinator = WakeVadSessionCoordinator(
+        ring=AudioRing(bytes_per_second=32_000, pre_roll_seconds=3, turn_limit_bytes=16_384),
+        wake_detector=_WakeDetector(
+            (
+                WakeFrameDecision(detected=True, score_micros=900_000),
+                WakeFrameDecision(detected=True, score_micros=910_000),
+            ),
+        ),
+        vad=ending_vad,
+        turn_id_factory=lambda: TURN_ID,
+    )
+
+    assert ending_coordinator.process_frame(b"a" * WAKE_FRAME_BYTES) == (
+        TurnStarted(turn_id=TURN_ID, wake_score_micros=900_000),
+        TurnFinished(turn_id=TURN_ID, reason="vad_end"),
+    )
+    ending_coordinator.process_frame(b"b" * WAKE_FRAME_BYTES)
+    assert ending_vad.frames[-2:] == [b"b" * VAD_FRAME_BYTES, b"b" * VAD_FRAME_BYTES]
+
+    faulting_vad = _FaultingOnceVad()
+    faulting_coordinator = WakeVadSessionCoordinator(
+        ring=AudioRing(bytes_per_second=32_000, pre_roll_seconds=3, turn_limit_bytes=16_384),
+        wake_detector=_WakeDetector(
+            (
+                WakeFrameDecision(detected=True, score_micros=900_000),
+                WakeFrameDecision(detected=True, score_micros=910_000),
+            ),
+        ),
+        vad=faulting_vad,
+        turn_id_factory=lambda: TURN_ID,
+    )
+
+    with pytest.raises(WakeSessionCoordinatorError, match="^wake-session-detector-fault$"):
+        faulting_coordinator.process_frame(b"c" * WAKE_FRAME_BYTES)
+    faulting_coordinator.process_frame(b"d" * WAKE_FRAME_BYTES)
+    assert faulting_vad.frames[-2:] == [b"d" * VAD_FRAME_BYTES, b"d" * VAD_FRAME_BYTES]
 
 
 def test_vad_end_finishes_turn_and_clears_buffer_without_emitting_trailing_silence() -> None:

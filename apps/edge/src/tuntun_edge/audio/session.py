@@ -84,6 +84,7 @@ class WakeVadSessionCoordinator:
         "_stop_detector",
         "_turn_id_factory",
         "_vad",
+        "_vad_remainder",
         "_wake_detector",
     )
 
@@ -120,6 +121,7 @@ class WakeVadSessionCoordinator:
         self._post_wake_frames = 0
         self._turn_id_factory = turn_id_factory
         self._active_turn_id: UUID | None = None
+        self._vad_remainder = bytearray()
 
     def process_frame(self, frame: bytes) -> tuple[WakeSessionEvent, ...]:
         had_active_turn = self._active_turn_id is not None
@@ -191,11 +193,12 @@ class WakeVadSessionCoordinator:
         return (self._cancel_turn("cancel"),)
 
     def _observe_vad_frame(self, frame: bytes) -> tuple[bool, bool]:
-        if WAKE_FRAME_BYTES % VAD_FRAME_BYTES != 0:
-            raise RuntimeError("wake-session-vad-frame-contract")
+        self._vad_remainder.extend(frame)
         vad_active = False
-        for offset in range(0, len(frame), VAD_FRAME_BYTES):
-            result = self._vad.process(frame[offset : offset + VAD_FRAME_BYTES])
+        while len(self._vad_remainder) >= VAD_FRAME_BYTES:
+            window = bytes(self._vad_remainder[:VAD_FRAME_BYTES])
+            self._wipe_vad_prefix(VAD_FRAME_BYTES)
+            result = self._vad.process(window)
             vad_active = vad_active or result.is_voice or result.started
             if result.ended:
                 return True, vad_active
@@ -221,6 +224,7 @@ class WakeVadSessionCoordinator:
         if turn_id is None:
             raise RuntimeError("wake-session-no-active-turn")
         self._ring.clear()
+        self._wipe_vad_remainder()
         self._active_turn_id = None
         self._post_wake_frames = 0
         return TurnFinished(turn_id=turn_id, reason=reason)
@@ -230,14 +234,26 @@ class WakeVadSessionCoordinator:
         if turn_id is None:
             raise RuntimeError("wake-session-no-active-turn")
         self._ring.clear()
+        self._wipe_vad_remainder()
         self._active_turn_id = None
         self._post_wake_frames = 0
         return TurnCancelled(turn_id=turn_id, reason=reason)
 
     def _clear_active_turn(self) -> None:
         self._ring.clear()
+        self._wipe_vad_remainder()
         self._active_turn_id = None
         self._post_wake_frames = 0
+
+    def _wipe_vad_prefix(self, count: int) -> None:
+        for index in range(count):
+            self._vad_remainder[index] = 0
+        del self._vad_remainder[:count]
+
+    def _wipe_vad_remainder(self) -> None:
+        for index in range(len(self._vad_remainder)):
+            self._vad_remainder[index] = 0
+        self._vad_remainder.clear()
 
 
 __all__ = [

@@ -8,6 +8,9 @@ import pytest
 from tuntun_edge.audio import wakeword
 from tuntun_edge.audio.vad import (
     VAD_FRAME_BYTES,
+    VAD_FRAME_DURATION_MS,
+    VAD_FRAME_SAMPLES,
+    VAD_SAMPLE_RATE_HZ,
     VadDetectionError,
     VadResult,
     VoiceActivityDetector,
@@ -462,6 +465,13 @@ def test_vad_frame_contract_and_hangover_debounce_are_frozen() -> None:
     assert detector.process(frame) == VadResult(is_voice=True, started=False, ended=False)
     assert detector.process(frame) == VadResult(is_voice=False, started=False, ended=True)
     assert detector.process(frame) == VadResult(is_voice=False, started=False, ended=False)
+
+
+def test_vad_frame_contract_uses_silero_window() -> None:
+    assert VAD_SAMPLE_RATE_HZ == 16_000
+    assert VAD_FRAME_SAMPLES == 512
+    assert VAD_FRAME_BYTES == 1_024
+    assert VAD_FRAME_DURATION_MS == 32
 
 
 def test_vad_rejects_strict_types_wrong_lengths_and_runtime_downloads() -> None:

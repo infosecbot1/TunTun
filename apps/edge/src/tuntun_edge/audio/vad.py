@@ -6,7 +6,7 @@ from dataclasses import dataclass
 from typing import Final, Protocol, runtime_checkable
 
 VAD_SAMPLE_RATE_HZ: Final = 16_000
-VAD_FRAME_DURATION_MS: Final = 20
+VAD_FRAME_DURATION_MS: Final = 32
 VAD_FRAME_SAMPLES: Final = VAD_SAMPLE_RATE_HZ * VAD_FRAME_DURATION_MS // 1_000
 VAD_FRAME_BYTES: Final = VAD_FRAME_SAMPLES * 2
 SCORE_FLOOR: Final = 0
@@ -126,7 +126,7 @@ def _validate_governed_handle(
 
 
 class VoiceActivityDetector:
-    """Governed local VAD with fixed 20 ms frames, start debounce, and hangover."""
+    """Governed local VAD with fixed Silero 512-sample windows and hangover."""
 
     _active: bool
     _end_frames: int

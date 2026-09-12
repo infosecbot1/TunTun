@@ -6,6 +6,7 @@ import hashlib
 import json
 import os
 import sys
+from collections.abc import Callable
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, cast
@@ -75,8 +76,16 @@ GOVERNED_ONNX_RUNTIME_INVENTORY_SHA256 = hashlib.sha256(
     b"_load_governed_onnx_local_runtime\0"
     b"onnxruntime==1.23.2\0"
     b"numpy==2.4.0\0"
-    b"schema=tuntun.local-onnx-score-calibration.v1",
+    b"schema=tuntun.openwakeword-onnx-pipeline.v1\0"
+    b"schema=tuntun.silero-vad-onnx-stateful.v1",
 ).hexdigest()
+OPENWAKEWORD_WAKE_MELSPECTROGRAM_BYTES = b"governed-onnx-wake-melspectrogram-model"
+OPENWAKEWORD_WAKE_EMBEDDING_BYTES = b"governed-onnx-wake-embedding-model"
+OPENWAKEWORD_WAKE_CLASSIFIER_BYTES = b"governed-onnx-wake-classifier-model"
+OPENWAKEWORD_STOP_MELSPECTROGRAM_BYTES = b"governed-onnx-stop-melspectrogram-model"
+OPENWAKEWORD_STOP_EMBEDDING_BYTES = b"governed-onnx-stop-embedding-model"
+OPENWAKEWORD_STOP_CLASSIFIER_BYTES = b"governed-onnx-stop-classifier-model"
+SILERO_VAD_MODEL_BYTES = b"governed-onnx-silero-vad-model"
 
 
 @dataclass(frozen=True, slots=True)
@@ -101,6 +110,20 @@ class _ProductionInstall:
     manifest: Path
     trust_key: Path
     model_files: dict[str, Path]
+    recorder: _FakeOnnxRecorder
+
+
+@dataclass(slots=True)
+class _FakeOnnxCall:
+    model_bytes: bytes
+    output_names: object
+    inputs: dict[str, object]
+
+
+@dataclass(slots=True)
+class _FakeOnnxRecorder:
+    calls: list[_FakeOnnxCall] = field(default_factory=list)
+    vad_output_states: list[object] = field(default_factory=list)
 
 
 @dataclass(slots=True)
@@ -267,6 +290,77 @@ def _onnx_calibration_bytes(*, method_name: str, frame_bytes: int) -> bytes:
     )
 
 
+def _openwakeword_calibration_bytes() -> bytes:
+    return _canonical_json_bytes(
+        {
+            "classifier_model": {
+                "feature_frames": 16,
+                "input_name": "input",
+                "output_index": 0,
+                "path": "model.onnx",
+                "positive_output_index": 0,
+            },
+            "embedding_model": {
+                "embedding_dim": 96,
+                "input_name": "input_1",
+                "output_index": 0,
+                "path": "embedding_model.onnx",
+            },
+            "initial_zero_prediction_frames": 5,
+            "melspectrogram_model": {
+                "input_name": "input",
+                "mel_bins": 32,
+                "mel_frames": 76,
+                "output_index": 0,
+                "path": "melspectrogram.onnx",
+            },
+            "method_name": "infer_score",
+            "output_kind": "probability_float32",
+            "pcm_frame_bytes": WAKE_FRAME_BYTES,
+            "pcm_frame_samples": WAKE_FRAME_BYTES // 2,
+            "sample_rate_hz": 16_000,
+            "schema_version": "tuntun.openwakeword-onnx-pipeline.v1",
+        }
+    )
+
+
+def _silero_vad_calibration_bytes(
+    *,
+    mutation: str | None = None,
+) -> bytes:
+    model: dict[str, object] = {
+        "input_name": "input",
+        "output_name": "output",
+        "path": "model.onnx",
+        "sample_rate_input_name": "sr",
+        "state_input_name": "state",
+        "state_output_name": "stateN",
+    }
+    body: dict[str, object] = {
+        "context_samples": 64,
+        "method_name": "infer_voice_score",
+        "model": model,
+        "output_kind": "probability_float32",
+        "pcm_window_bytes": VAD_FRAME_BYTES,
+        "pcm_window_samples": VAD_FRAME_BYTES // 2,
+        "sample_rate_hz": 16_000,
+        "schema_version": "tuntun.silero-vad-onnx-stateful.v1",
+        "state_shape": [2, 1, 128],
+    }
+    if mutation == "missing_state_input_name":
+        del model["state_input_name"]
+    elif mutation == "wrong_window_samples":
+        body["pcm_window_samples"] = 320
+        body["pcm_window_bytes"] = 640
+    elif mutation == "wrong_context_samples":
+        body["context_samples"] = 32
+    elif mutation == "wrong_state_shape":
+        body["state_shape"] = [2, 1, 64]
+    elif mutation == "wrong_sample_rate":
+        body["sample_rate_hz"] = 8_000
+    return _canonical_json_bytes(body)
+
+
 def _production_model_entry(
     *,
     model_id: str,
@@ -275,27 +369,26 @@ def _production_model_entry(
     method_name: str,
     frame_bytes: int,
     frame_label: str,
-    model_bytes: bytes,
+    artifacts: tuple[tuple[str, bytes], ...],
     calibration_bytes: bytes,
-    model_file_name: str,
 ) -> dict[str, object]:
     return {
         "calibration_report_sha256": _sha256_bytes(calibration_bytes),
         "files": [
             {
-                "path": model_file_name,
-                "sha256": _sha256_bytes(model_bytes),
-                "size": len(model_bytes),
-            },
-            {
-                "path": CALIBRATION_REPORT_PATH,
-                "sha256": _sha256_bytes(calibration_bytes),
-                "size": len(calibration_bytes),
-            },
+                "path": path,
+                "sha256": _sha256_bytes(data),
+                "size": len(data),
+            }
+            for path, data in (*artifacts, (CALIBRATION_REPORT_PATH, calibration_bytes))
         ],
         "frame_bytes": frame_bytes,
         "frame_label": frame_label,
-        "loaded_sha256": _sha256_bytes(model_bytes + calibration_bytes),
+        "loaded_sha256": _sha256_bytes(
+            b"".join(
+                data for _path, data in (*artifacts, (CALIBRATION_REPORT_PATH, calibration_bytes))
+            )
+        ),
         "method_name": method_name,
         "model_id": model_id,
         "purpose": purpose,
@@ -315,8 +408,14 @@ def _install_production_local_inference(
     runtime_import_module: str = "tuntun_edge.audio.model_adapters",
     model_file_name: str = "model.onnx",
     use_fixture_constant_score_payloads: bool = False,
+    legacy_single_raw_pcm_contract: bool = False,
+    vad_calibration_mutation: str | None = None,
+    vad_runtime_state_shape: tuple[int, int, int] = (2, 1, 128),
 ) -> _ProductionInstall:
-    _install_fake_onnx_modules(monkeypatch)
+    recorder = _install_fake_onnx_modules(
+        monkeypatch,
+        vad_runtime_state_shape=vad_runtime_state_shape,
+    )
     root = tmp_path / "fixed-local-inference"
     _secure_dir(root, mode=0o700)
     for child in ("trust", "state", "manifests", "models"):
@@ -332,54 +431,134 @@ def _install_production_local_inference(
 
     model_files: dict[str, Path] = {}
     entries: list[dict[str, object]] = []
+    model_specs: tuple[
+        tuple[
+            str,
+            str,
+            str,
+            int,
+            str,
+            tuple[tuple[str, bytes], ...],
+            bytes,
+        ],
+        ...,
+    ]
+    if legacy_single_raw_pcm_contract or use_fixture_constant_score_payloads:
+        model_specs = (
+            (
+                HELLO_WAKE_MODEL_ID,
+                "wake",
+                "infer_score",
+                WAKE_FRAME_BYTES,
+                "wake-frame-contract",
+                (
+                    (
+                        model_file_name,
+                        (
+                            _fixture_model_bytes(score=0.9)
+                            if use_fixture_constant_score_payloads
+                            else b"governed-onnx-wake-model"
+                        ),
+                    ),
+                ),
+                _onnx_calibration_bytes(method_name="infer_score", frame_bytes=WAKE_FRAME_BYTES),
+            ),
+            (
+                STOP_KEYWORD_MODEL_ID,
+                "stop",
+                "infer_score",
+                WAKE_FRAME_BYTES,
+                "stop-frame-contract",
+                (
+                    (
+                        model_file_name,
+                        (
+                            _fixture_model_bytes(score=0.95)
+                            if use_fixture_constant_score_payloads
+                            else b"governed-onnx-stop-model"
+                        ),
+                    ),
+                ),
+                _onnx_calibration_bytes(method_name="infer_score", frame_bytes=WAKE_FRAME_BYTES),
+            ),
+            (
+                VAD_MODEL_ID,
+                "vad",
+                "infer_voice_score",
+                VAD_FRAME_BYTES,
+                "vad-frame-contract",
+                (
+                    (
+                        model_file_name,
+                        (
+                            _fixture_model_bytes(voice_score=900_000)
+                            if use_fixture_constant_score_payloads
+                            else b"governed-onnx-vad-model"
+                        ),
+                    ),
+                ),
+                _onnx_calibration_bytes(
+                    method_name="infer_voice_score", frame_bytes=VAD_FRAME_BYTES
+                ),
+            ),
+        )
+    else:
+        model_specs = (
+            (
+                HELLO_WAKE_MODEL_ID,
+                "wake",
+                "infer_score",
+                WAKE_FRAME_BYTES,
+                "wake-frame-contract",
+                (
+                    ("melspectrogram.onnx", OPENWAKEWORD_WAKE_MELSPECTROGRAM_BYTES),
+                    ("embedding_model.onnx", OPENWAKEWORD_WAKE_EMBEDDING_BYTES),
+                    ("model.onnx", OPENWAKEWORD_WAKE_CLASSIFIER_BYTES),
+                ),
+                _openwakeword_calibration_bytes(),
+            ),
+            (
+                STOP_KEYWORD_MODEL_ID,
+                "stop",
+                "infer_score",
+                WAKE_FRAME_BYTES,
+                "stop-frame-contract",
+                (
+                    ("melspectrogram.onnx", OPENWAKEWORD_STOP_MELSPECTROGRAM_BYTES),
+                    ("embedding_model.onnx", OPENWAKEWORD_STOP_EMBEDDING_BYTES),
+                    ("model.onnx", OPENWAKEWORD_STOP_CLASSIFIER_BYTES),
+                ),
+                _openwakeword_calibration_bytes(),
+            ),
+            (
+                VAD_MODEL_ID,
+                "vad",
+                "infer_voice_score",
+                VAD_FRAME_BYTES,
+                "vad-frame-contract",
+                (("model.onnx", SILERO_VAD_MODEL_BYTES),),
+                _silero_vad_calibration_bytes(mutation=vad_calibration_mutation),
+            ),
+        )
+
     for (
         model_id,
         purpose,
         method_name,
         frame_bytes,
         frame_label,
-        onnx_payload,
-        fixture_payload,
-    ) in (
-        (
-            HELLO_WAKE_MODEL_ID,
-            "wake",
-            "infer_score",
-            WAKE_FRAME_BYTES,
-            "wake-frame-contract",
-            b"governed-onnx-wake-model",
-            _fixture_model_bytes(score=0.9),
-        ),
-        (
-            STOP_KEYWORD_MODEL_ID,
-            "stop",
-            "infer_score",
-            WAKE_FRAME_BYTES,
-            "stop-frame-contract",
-            b"governed-onnx-stop-model",
-            _fixture_model_bytes(score=0.95),
-        ),
-        (
-            VAD_MODEL_ID,
-            "vad",
-            "infer_voice_score",
-            VAD_FRAME_BYTES,
-            "vad-frame-contract",
-            b"governed-onnx-vad-model",
-            _fixture_model_bytes(voice_score=900_000),
-        ),
-    ):
-        payload = fixture_payload if use_fixture_constant_score_payloads else onnx_payload
-        calibration = _onnx_calibration_bytes(method_name=method_name, frame_bytes=frame_bytes)
+        artifacts,
+        calibration,
+    ) in model_specs:
         model_dir = root / "models" / model_id
         _secure_dir(model_dir, mode=0o700)
         revision_dir = model_dir / REVISION
         _secure_dir(revision_dir, mode=0o700)
-        model_path = revision_dir / model_file_name
         calibration_path = revision_dir / CALIBRATION_REPORT_PATH
-        _write_owner_file(model_path, payload)
+        for artifact_path, artifact_bytes in artifacts:
+            _write_owner_file(revision_dir / artifact_path, artifact_bytes)
         _write_owner_file(calibration_path, calibration)
-        model_files[model_id] = model_path
+        model_files[model_id] = revision_dir / artifacts[-1][0]
         entries.append(
             _production_model_entry(
                 model_id=model_id,
@@ -388,9 +567,8 @@ def _install_production_local_inference(
                 method_name=method_name,
                 frame_bytes=frame_bytes,
                 frame_label=frame_label,
-                model_bytes=payload,
+                artifacts=artifacts,
                 calibration_bytes=calibration,
-                model_file_name=model_file_name,
             )
         )
 
@@ -434,20 +612,55 @@ def _install_production_local_inference(
     _write_owner_file(active_config, active_bytes)
 
     monkeypatch.setattr(model_adapters, "_FIXED_LOCAL_INFERENCE_ROOT", root)
-    return _ProductionInstall(root, private_key, active_config, manifest, trust_key, model_files)
+    return _ProductionInstall(
+        root,
+        private_key,
+        active_config,
+        manifest,
+        trust_key,
+        model_files,
+        recorder,
+    )
 
 
-def _install_fake_onnx_modules(monkeypatch: pytest.MonkeyPatch) -> None:
+def _install_fake_onnx_modules(
+    monkeypatch: pytest.MonkeyPatch,
+    *,
+    vad_runtime_state_shape: tuple[int, int, int] = (2, 1, 128),
+) -> _FakeOnnxRecorder:
+    recorder = _FakeOnnxRecorder()
+
     class FakeArray:
-        def __init__(self, frame: bytes) -> None:
+        def __init__(
+            self,
+            frame: bytes = b"",
+            *,
+            label: str = "",
+            shape: tuple[int, ...] | None = None,
+            value: object = None,
+        ) -> None:
             self.frame = frame
-            self.shape: tuple[int, int] | None = None
+            self.label = label
+            self.shape = shape
+            self.value = value
+            self.assigned_indices: list[int] = []
 
         def astype(self, _dtype: object) -> FakeArray:
             return self
 
         def __truediv__(self, _scale: float) -> FakeArray:
             return self
+
+        def __setitem__(self, key: object, value: object) -> None:
+            assert self.shape == (1, 16, 96)
+            assert isinstance(value, FakeArray)
+            assert value.shape == (1, 96)
+            assert isinstance(key, tuple)
+            assert len(key) == 3
+            assert key[0] == 0
+            assert isinstance(key[1], int)
+            assert key[2] == slice(None, None, None)
+            self.assigned_indices.append(key[1])
 
         def reshape(self, rows: int, columns: int) -> FakeArray:
             self.shape = (rows, columns)
@@ -456,12 +669,23 @@ def _install_fake_onnx_modules(monkeypatch: pytest.MonkeyPatch) -> None:
     class FakeNumpy:
         __version__ = "2.4.0"
         int16 = object()
+        int64 = object()
         float32 = object()
 
         @staticmethod
         def frombuffer(frame: bytes, *, dtype: object) -> FakeArray:
             assert dtype is FakeNumpy.int16
             return FakeArray(frame)
+
+        @staticmethod
+        def zeros(shape: tuple[int, ...], *, dtype: object) -> FakeArray:
+            assert dtype is FakeNumpy.float32
+            return FakeArray(label="zeros", shape=shape)
+
+        @staticmethod
+        def array(value: object, *, dtype: object) -> FakeArray:
+            assert dtype is FakeNumpy.int64
+            return FakeArray(label="scalar", shape=(), value=value)
 
     class FakeSessionOptions:
         def __init__(self) -> None:
@@ -481,16 +705,45 @@ def _install_fake_onnx_modules(monkeypatch: pytest.MonkeyPatch) -> None:
             assert providers == ["CPUExecutionProvider"]
             self.model_bytes = model_bytes
 
-        def run(self, output_names: list[str], inputs: dict[str, object]) -> list[list[float]]:
-            assert output_names == ["probability"]
-            [array] = list(inputs.values())
-            assert isinstance(array, FakeArray)
-            if b"wake" in self.model_bytes:
+        def run(self, output_names: object, inputs: dict[str, object]) -> object:
+            recorder.calls.append(_FakeOnnxCall(self.model_bytes, output_names, inputs))
+            if b"melspectrogram" in self.model_bytes:
+                assert set(inputs) == {"input"}
+                array = inputs["input"]
+                assert isinstance(array, FakeArray)
+                assert array.shape == (1, WAKE_FRAME_BYTES // 2)
+                return [FakeArray(label="mel", shape=(1, 76, 32))]
+            if b"embedding" in self.model_bytes:
+                assert set(inputs) == {"input_1"}
+                mel = inputs["input_1"]
+                assert isinstance(mel, FakeArray)
+                assert mel.label == "mel"
+                return [FakeArray(label="embedding", shape=(1, 96))]
+            if self.model_bytes == OPENWAKEWORD_WAKE_CLASSIFIER_BYTES:
+                assert set(inputs) == {"input"}
+                history = inputs["input"]
+                assert isinstance(history, FakeArray)
+                assert history.shape == (1, 16, 96)
                 return [[0.9]]
-            if b"stop" in self.model_bytes:
+            if self.model_bytes == OPENWAKEWORD_STOP_CLASSIFIER_BYTES:
+                assert set(inputs) == {"input"}
+                history = inputs["input"]
+                assert isinstance(history, FakeArray)
+                assert history.shape == (1, 16, 96)
                 return [[0.95]]
-            if b"vad" in self.model_bytes:
-                return [[0.9]]
+            if self.model_bytes == SILERO_VAD_MODEL_BYTES:
+                assert set(inputs) == {"input", "state", "sr"}
+                audio = inputs["input"]
+                state = inputs["state"]
+                sample_rate = inputs["sr"]
+                assert isinstance(audio, FakeArray)
+                assert audio.shape == (1, 576)
+                assert isinstance(state, FakeArray)
+                assert isinstance(sample_rate, FakeArray)
+                assert sample_rate.value == 16_000
+                next_state = FakeArray(label="next-state", shape=vad_runtime_state_shape)
+                recorder.vad_output_states.append(next_state)
+                return [[0.9], next_state]
             raise AssertionError("unexpected model bytes")
 
     class FakeOnnxRuntime:
@@ -500,6 +753,7 @@ def _install_fake_onnx_modules(monkeypatch: pytest.MonkeyPatch) -> None:
 
     monkeypatch.setitem(sys.modules, "numpy", FakeNumpy())
     monkeypatch.setitem(sys.modules, "onnxruntime", FakeOnnxRuntime())
+    return recorder
 
 
 def _rewrite_active_generation(install: _ProductionInstall, generation: int) -> None:
@@ -670,11 +924,11 @@ def test_public_production_loader_rejects_caller_generated_key_manifest_and_back
         )
 
 
-def test_public_loader_loads_signed_installed_wake_stop_and_vad_capabilities(
+def test_public_loader_accepts_openwakeword_pipeline_and_silero_stateful_profiles(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    _install_production_local_inference(tmp_path, monkeypatch)
+    install = _install_production_local_inference(tmp_path, monkeypatch)
 
     wake = LocalWakeInferenceAdapter(
         load_verified_local_inference_capability(
@@ -694,12 +948,160 @@ def test_public_loader_loads_signed_installed_wake_stop_and_vad_capabilities(
         expected_model_id=capabilities.vad.model_id,
     )
 
-    assert wake.infer_score(WAKE_FRAME) == 0.9
-    assert stop.infer_score(WAKE_FRAME) == 0.95
+    assert [wake.infer_score(WAKE_FRAME) for _ in range(6)] == [0.0, 0.0, 0.0, 0.0, 0.0, 0.9]
+    assert [stop.infer_score(WAKE_FRAME) for _ in range(6)] == [
+        0.0,
+        0.0,
+        0.0,
+        0.0,
+        0.0,
+        0.95,
+    ]
+    assert vad.infer_voice_score(VAD_FRAME) == 900_000
     assert vad.infer_voice_score(VAD_FRAME) == 900_000
     assert capabilities.state_generation == 7
     assert capabilities.wake.model_id == HELLO_WAKE_MODEL_ID
     assert capabilities.stop.model_id == STOP_KEYWORD_MODEL_ID
+
+    calls = install.recorder.calls
+    assert [call.model_bytes for call in calls[:3]] == [
+        OPENWAKEWORD_WAKE_MELSPECTROGRAM_BYTES,
+        OPENWAKEWORD_WAKE_EMBEDDING_BYTES,
+        OPENWAKEWORD_WAKE_CLASSIFIER_BYTES,
+    ]
+    wake_classifier_inputs = [
+        call.inputs["input"]
+        for call in calls
+        if call.model_bytes == OPENWAKEWORD_WAKE_CLASSIFIER_BYTES
+    ]
+    assert [getattr(history, "shape", None) for history in wake_classifier_inputs] == [
+        (1, 16, 96),
+        (1, 16, 96),
+        (1, 16, 96),
+        (1, 16, 96),
+        (1, 16, 96),
+        (1, 16, 96),
+    ]
+    assert [getattr(history, "assigned_indices", None) for history in wake_classifier_inputs] == [
+        [15],
+        [14, 15],
+        [13, 14, 15],
+        [12, 13, 14, 15],
+        [11, 12, 13, 14, 15],
+        [10, 11, 12, 13, 14, 15],
+    ]
+    assert [call.model_bytes for call in calls[18:21]] == [
+        OPENWAKEWORD_STOP_MELSPECTROGRAM_BYTES,
+        OPENWAKEWORD_STOP_EMBEDDING_BYTES,
+        OPENWAKEWORD_STOP_CLASSIFIER_BYTES,
+    ]
+    vad_calls = [call for call in calls if call.model_bytes == SILERO_VAD_MODEL_BYTES]
+    assert len(vad_calls) == 2
+    assert set(vad_calls[0].inputs) == {"input", "state", "sr"}
+    assert set(vad_calls[1].inputs) == {"input", "state", "sr"}
+    assert vad_calls[1].inputs["state"] is install.recorder.vad_output_states[0]
+
+
+def test_openwakeword_profile_rejects_single_raw_pcm_model_contract(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    _install_production_local_inference(
+        tmp_path,
+        monkeypatch,
+        legacy_single_raw_pcm_contract=True,
+    )
+
+    with pytest.raises(LocalInferenceBindingError, match="^local-inference-binding-rejected$"):
+        load_verified_local_inference_capability(
+            model_id=HELLO_WAKE_MODEL_ID,
+            purpose="wake",
+        )
+
+
+@pytest.mark.parametrize(
+    "mutation",
+    (
+        "missing_state_input_name",
+        "wrong_window_samples",
+        "wrong_context_samples",
+        "wrong_state_shape",
+        "wrong_sample_rate",
+    ),
+)
+def test_silero_profile_rejects_missing_state_or_wrong_window_contract(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    mutation: str,
+) -> None:
+    _install_production_local_inference(
+        tmp_path,
+        monkeypatch,
+        vad_calibration_mutation=mutation,
+    )
+
+    with pytest.raises(LocalInferenceBindingError, match="^local-inference-binding-rejected$"):
+        load_verified_local_inference_capability(
+            model_id=VAD_MODEL_ID,
+            purpose="vad",
+        )
+
+
+def test_silero_profile_rejects_wrong_runtime_state_output_shape(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    _install_production_local_inference(
+        tmp_path,
+        monkeypatch,
+        vad_runtime_state_shape=(2, 1, 64),
+    )
+    vad = LocalVadInferenceAdapter(
+        load_verified_local_inference_capability(
+            model_id=VAD_MODEL_ID,
+            purpose="vad",
+        ),
+        expected_model_id=VAD_MODEL_ID,
+    )
+
+    with pytest.raises(
+        LocalInferenceRuntimeUnavailable,
+        match="^local-inference-runtime-unavailable$",
+    ) as raised:
+        vad.infer_voice_score(VAD_FRAME)
+    assert raised.value.__cause__ is None
+    assert raised.value.__context__ is None
+
+
+def test_silero_state_is_instance_local_between_independent_capabilities(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    install = _install_production_local_inference(tmp_path, monkeypatch)
+    first = LocalVadInferenceAdapter(
+        load_verified_local_inference_capability(
+            model_id=VAD_MODEL_ID,
+            purpose="vad",
+        ),
+        expected_model_id=VAD_MODEL_ID,
+    )
+    second = LocalVadInferenceAdapter(
+        load_verified_local_inference_capability(
+            model_id=VAD_MODEL_ID,
+            purpose="vad",
+        ),
+        expected_model_id=VAD_MODEL_ID,
+    )
+
+    assert first.infer_voice_score(VAD_FRAME) == 900_000
+    assert first.infer_voice_score(VAD_FRAME) == 900_000
+    assert second.infer_voice_score(VAD_FRAME) == 900_000
+
+    vad_calls = [
+        call for call in install.recorder.calls if call.model_bytes == SILERO_VAD_MODEL_BYTES
+    ]
+    assert vad_calls[1].inputs["state"] is install.recorder.vad_output_states[0]
+    assert vad_calls[2].inputs["state"] is not install.recorder.vad_output_states[1]
 
 
 def test_public_loader_rejects_fixture_constant_score_runtime_in_production(
@@ -798,7 +1200,8 @@ def test_public_loader_revalidates_generation_after_loading_artifacts(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     install = _install_production_local_inference(tmp_path, monkeypatch)
-    original_open = model_adapters.os.open
+    adapter_module = cast(Any, model_adapters)
+    original_open = cast(Callable[..., int], adapter_module.os.open)
     active_opens = 0
 
     def racing_open(path: os.PathLike[str] | str, flags: int, *args: Any) -> int:
@@ -809,7 +1212,7 @@ def test_public_loader_revalidates_generation_after_loading_artifacts(
                 _rewrite_active_generation(install, generation=8)
         return original_open(path, flags, *args)
 
-    monkeypatch.setattr(model_adapters.os, "open", racing_open)
+    monkeypatch.setattr(adapter_module.os, "open", racing_open)
 
     with pytest.raises(LocalInferenceBindingError, match="^local-inference-binding-rejected$"):
         load_verified_local_inference_capability(
