@@ -235,6 +235,7 @@ class WakeRuntime:
         handoff_timeout_seconds: float = _DEFAULT_HANDOFF_SECONDS,
         wake_ack_timeout_seconds: float = _DEFAULT_WAKE_ACK_SECONDS,
         cleanup_timeout_seconds: float = _DEFAULT_CLEANUP_SECONDS,
+        bound_handoff_generation: int | None = None,
     ) -> None:
         if not isinstance(media, ReachyLocalMediaPort):
             raise TypeError("wake-runtime-media-port")
@@ -262,6 +263,14 @@ class WakeRuntime:
             or not 0 < float(cleanup_timeout_seconds) <= _MAX_CLEANUP_SECONDS
         ):
             raise ValueError("wake-runtime-cleanup-timeout")
+        if (
+            bound_handoff_generation is not None
+            and (
+                type(bound_handoff_generation) is not int
+                or not 1 <= bound_handoff_generation <= MAX_WAKE_HANDOFF_GENERATION
+            )
+        ):
+            raise ValueError("wake-runtime-bound-handoff-generation")
         runtime_ring = (
             AudioRing(
                 bytes_per_second=_BYTES_PER_SECOND,
@@ -296,7 +305,9 @@ class WakeRuntime:
         self._active_turn_id: UUID | None = None
         self._run_claimed = False
         self._handoff_started = False
-        self._handoff_generation = 0
+        self._handoff_generation = (
+            0 if bound_handoff_generation is None else bound_handoff_generation - 1
+        )
         self._handoff_admission: WakeHandoffAdmission | None = None
         self._handoff_task: asyncio.Task[None] | None = None
         self._stop_requested = False
@@ -550,7 +561,7 @@ class WakeRuntime:
                 self._handoff_task = None
 
     def _new_handoff_admission(self, turn_id: UUID) -> WakeHandoffAdmission:
-        if self._handoff_generation >= 2**31 - 1:
+        if self._handoff_generation >= MAX_WAKE_HANDOFF_GENERATION:
             raise WakeRuntimeError
         self._handoff_generation += 1
         admission = WakeHandoffAdmission(turn_id=turn_id, generation=self._handoff_generation)
@@ -952,6 +963,7 @@ def build_production_wake_runtime(
         capabilities = load_verified_local_inference_capabilities()
         deployment = ActiveReachyPttStateReader().read()
         _require_bound_wake_deployment(deployment, invocation)
+        handoff_generation = _require_active_deployment_generation(deployment)
         expected_runtime = getattr(deployment, "runtime", None)
         if expected_runtime is None:
             raise WakeRuntimeError
@@ -983,6 +995,7 @@ def build_production_wake_runtime(
                 cast(GovernedWakeInference, stop_inference),
                 threshold=_DEFAULT_STOP_THRESHOLD,
             ),
+            bound_handoff_generation=handoff_generation,
         )
     except WakeRuntimeError:
         raise
@@ -1001,6 +1014,16 @@ def _require_bound_wake_deployment(deployment: object, invocation: object) -> No
         raise
     except BaseException:
         raise WakeRuntimeError from None
+
+
+def _require_active_deployment_generation(deployment: object) -> int:
+    generation = getattr(deployment, "state_generation", None)
+    if (
+        type(generation) is not int
+        or not 1 <= generation <= MAX_WAKE_HANDOFF_GENERATION
+    ):
+        raise WakeRuntimeError
+    return generation
 
 
 async def _qualify_sdk_for_wake_unsupervised_async(sdk: object) -> None:

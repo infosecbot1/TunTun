@@ -11,20 +11,21 @@ PCM = b"\x01\x00\x02\x00"
 
 
 def test_edge_stdio_handoff_payload_decodes_to_core_captured_turn() -> None:
-    admission = WakeHandoffAdmission(turn_id=TURN_ID, generation=9)
+    active_deployment_generation = 17
+    admission = WakeHandoffAdmission(turn_id=TURN_ID, generation=active_deployment_generation)
     turn = PostWakeTurn(
         turn_id=TURN_ID,
         wav_bytes=edge_wake._pcm16_mono_wav(PCM),
-        handoff_generation=9,
+        handoff_generation=active_deployment_generation,
         admission=admission,
     )
 
     frame = edge_wake._encode_wake_handoff_payload(turn)
     captured = captured_turn_from_wake_handoff_frame(
         frame,
-        expected_handoff_generation=9,
+        expected_handoff_generation=active_deployment_generation,
     )
 
     assert captured.turn_id == TURN_ID
-    assert captured.handoff_generation == 9
+    assert captured.handoff_generation == active_deployment_generation
     assert captured.claim_pcm() == bytearray(PCM)

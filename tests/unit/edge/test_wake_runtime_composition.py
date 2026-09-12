@@ -15,6 +15,10 @@ from uuid import UUID
 
 import pytest
 from tuntun_contracts.poc.framing import TRANSPORT_AUDIO_FORMAT, PttInputMode
+from tuntun_contracts.poc.wake_handoff import (
+    decode_post_wake_pcm16_mono_wav,
+    decode_wake_handoff_frame,
+)
 from tuntun_contracts.reachy import SafetyReceipt
 from tuntun_edge.audio.buffer import AudioRing
 from tuntun_edge.audio.model_adapters import (
@@ -1355,6 +1359,82 @@ def test_production_factory_builds_runtime_from_trusted_installed_state(
     assert sdk_calls == [_Deployment.runtime]
     assert sdk.qualified_for_wake == 1
     assert media.capture_opened == []
+
+
+def test_production_wake_handoff_binds_active_deployment_generation_for_core_receiver(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    read_fd, write_fd = os.pipe()
+    media = _Media((PRE_WAKE_FRAME, WAKE_FRAME, SPEECH_FRAME, TRAILING_FRAME, None))
+    sdk = _ProductionSdkAdapter(media)
+    state_reader = _StateReader()
+    original_handoff = wake_bootstrap._ProductionStdioWakeTurnHandoff
+
+    monkeypatch.setattr(
+        wake_bootstrap,
+        "load_verified_local_inference_capabilities",
+        _trusted_capabilities,
+    )
+    monkeypatch.setattr(wake_bootstrap, "ActiveReachyPttStateReader", lambda: state_reader)
+    monkeypatch.setattr(
+        wake_bootstrap,
+        "build_production_reachy_local_sdk_adapter",
+        lambda *, expected_runtime: sdk,
+    )
+    monkeypatch.setattr(
+        wake_bootstrap,
+        "WakeDetector",
+        lambda *_args, **_kwargs: _WakeDetector(
+            (
+                WakeFrameDecision(detected=False, score_micros=100_000),
+                WakeFrameDecision(detected=True, score_micros=900_000),
+            )
+        ),
+    )
+    monkeypatch.setattr(
+        wake_bootstrap,
+        "VoiceActivityDetector",
+        lambda *_args, **_kwargs: _Vad(
+            (
+                *(
+                    VadResult(is_voice=True, started=True, ended=False)
+                    for _ in range(_vad_windows_after_wake_frames(2))
+                ),
+                VadResult(is_voice=False, started=False, ended=True),
+            )
+        ),
+    )
+    monkeypatch.setattr(
+        wake_bootstrap,
+        "StopDetector",
+        lambda *_args, **_kwargs: _WakeDetector(
+            tuple(WakeFrameDecision(detected=False, score_micros=100_000) for _ in range(3))
+        ),
+    )
+    monkeypatch.setattr(
+        wake_bootstrap,
+        "_ProductionStdioWakeTurnHandoff",
+        lambda: original_handoff(stdout_fd=write_fd),
+    )
+
+    try:
+        runtime = build_production_wake_runtime(invocation=_wake_invocation())
+        asyncio.run(runtime.run_until_idle())
+        os.close(write_fd)
+        write_fd = -1
+        frame = os.read(read_fd, 1024 * 1024)
+    finally:
+        if write_fd >= 0:
+            os.close(write_fd)
+        os.close(read_fd)
+
+    payload = decode_wake_handoff_frame(frame)
+    pcm = decode_post_wake_pcm16_mono_wav(payload.wav_bytes())
+
+    assert payload.handoff_generation == _Deployment.state_generation
+    assert type(payload.turn_id) is UUID
+    assert pcm == WAKE_FRAME + SPEECH_FRAME
+    assert PRE_WAKE_FRAME not in pcm
 
 
 def test_production_factory_rejects_private_binding_generation_drift_before_sdk(
