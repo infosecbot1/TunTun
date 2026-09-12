@@ -2247,6 +2247,34 @@ def test_wake_playback_cleanup_allows_only_bounded_late_playback_progress(
     assert guard.finish() is outcome
 
 
+def test_wake_playback_cleanup_rejects_receipt_until_late_playback_end_closes_playback() -> None:
+    guard = opened_wake_guard()
+    wake_accept(
+        guard,
+        StreamDirection.CORE_TO_EDGE,
+        control_frame(1, PttControl.playback_start(TURN_ID, TRANSPORT_AUDIO_FORMAT)),
+        0.02,
+    )
+    wake_accept(guard, StreamDirection.CORE_TO_EDGE, pcm_frame(2), 0.03)
+    wake_accept(
+        guard,
+        StreamDirection.EDGE_TO_CORE,
+        control_frame(1, PttControl.stop(TURN_ID)),
+        0.04,
+    )
+
+    with pytest.raises(FrameProtocolError) as caught:
+        wake_accept(
+            guard,
+            StreamDirection.EDGE_TO_CORE,
+            control_frame(2, PttControl.safety_receipt(TURN_ID, complete_receipt())),
+            0.05,
+        )
+
+    assert caught.value.code is FrameErrorCode.INVALID_ORDER
+    assert guard.state == "aborted"
+
+
 def test_wake_playback_cleanup_rejects_capture_progress_after_latching() -> None:
     guard = opened_wake_guard()
     wake_accept(

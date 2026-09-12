@@ -1160,6 +1160,21 @@ class WakePlaybackDuplexGuard(PttDuplexGuard):
         self._late_state = _DuplexState.PLAYBACK_CLOSED
         return GuardDisposition.LATE_DISCARDED
 
+    def _accept_cleanup_phase(
+        self,
+        direction: StreamDirection,
+        frame: WireFrame,
+        now: float,
+    ) -> GuardDisposition:
+        if (
+            isinstance(frame, ControlFrame)
+            and frame.control.kind is ControlKind.SAFETY_RECEIPT
+            and self._state is _DuplexState.CLEANUP_REQUIRED
+            and self._late_state is _DuplexState.PLAYING
+        ):
+            self._fail(FrameErrorCode.INVALID_ORDER)
+        return super()._accept_cleanup_phase(direction, frame, now)
+
     def _accept_normal_control(
         self,
         direction: StreamDirection,
