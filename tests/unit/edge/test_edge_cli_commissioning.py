@@ -38,6 +38,7 @@ def test_edge_cli_keeps_importable_typer_app_and_single_dispatcher() -> None:
         "wake",
         "wake-playback",
         "simulate-ptt",
+        "local-inference",
         "reachy",
     ]
     assert command.commands["ptt"].params == []  # type: ignore[attr-defined]
@@ -47,6 +48,8 @@ def test_edge_cli_keeps_importable_typer_app_and_single_dispatcher() -> None:
         "input_mode",
         "capture_hex",
     ]
+    local_inference = command.commands["local-inference"]  # type: ignore[attr-defined]
+    assert list(local_inference.commands) == ["verify-bundle", "materialize"]
     reachy = command.commands["reachy"]  # type: ignore[attr-defined]
     assert list(reachy.commands) == ["commission", "recommission", "local-ceremony-probe"]
     assert reachy.commands["commission"].params == []
@@ -312,7 +315,8 @@ def test_commissioning_command_module_exposes_no_secret_parameter_names() -> Non
     for command in (reachy_commission.commission, reachy_commission.recommission):
         assert not secret_words & set(inspect.signature(command).parameters)
     assert inspect.signature(reachy_commission.prompt_one_time_code).parameters == {}
-    assert inspect.signature(reachy_commission.build_production_commissioning).parameters == {}
+    composition_builder = cast(Any, reachy_commission.__dict__["build_production_commissioning"])
+    assert inspect.signature(composition_builder).parameters == {}
 
 
 def test_dispatcher_accepts_no_environment_override_for_paths_or_secrets(

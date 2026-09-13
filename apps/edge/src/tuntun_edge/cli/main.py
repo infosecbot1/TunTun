@@ -6,6 +6,7 @@ from typing import Annotated, Optional
 
 import typer
 
+from tuntun_edge.cli.local_inference import local_inference_app
 from tuntun_edge.cli.ptt import ptt
 
 app = typer.Typer(no_args_is_help=True, add_completion=False)
@@ -63,6 +64,9 @@ def wake_playback() -> None:
     from tuntun_edge.cli.wake_playback import wake_playback as run_wake_playback
 
     run_wake_playback()
+
+
+app.add_typer(local_inference_app, name="local-inference")
 
 
 @reachy_app.command("commission")
