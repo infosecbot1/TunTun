@@ -3,7 +3,7 @@ from __future__ import annotations
 import asyncio
 import contextlib
 import shutil
-from dataclasses import dataclass
+from dataclasses import FrozenInstanceError, dataclass
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
@@ -707,6 +707,137 @@ async def test_current_authenticated_session_channel_is_exact_and_fail_closed() 
 
 
 @pytest.mark.asyncio
+async def test_current_session_snapshot_withdrawal_is_irreversible_across_same_object_republish():
+    from tuntun_core.adapters.reachy.current_session import (
+        CoreDisconnectSafetyFacade,
+        CurrentReachySessionChannel,
+    )
+
+    safety = CoreDisconnectSafetyFacade(active_turn_id=lambda: None, cancel_turn=_no_active_turn)
+    channel = CurrentReachySessionChannel(safety=safety)
+    session = _StopAllSession([])
+    await channel.publish(DEVICE_ID, session)
+    before = await channel.snapshot()
+    assert before.device_id == DEVICE_ID
+    assert before.session is session
+    assert await channel.revalidate(before) is before
+    channel.withdraw_readiness()
+    with pytest.raises(RuntimeError, match="reachy_authenticated_session_unavailable"):
+        await channel.snapshot()
+    with pytest.raises(RuntimeError, match="reachy_authenticated_session_unavailable"):
+        await channel.revalidate(before)
+    await channel.publish(DEVICE_ID, session)
+    after = await channel.snapshot()
+    assert after is not before
+    with pytest.raises(RuntimeError, match="reachy_authenticated_session_unavailable"):
+        await channel.revalidate(before)
+    assert await channel.revalidate(after) is after
+    await channel.publish(DEVICE_ID, session)
+    assert await channel.snapshot() is after
+
+
+@pytest.mark.asyncio
+async def test_current_session_snapshot_requires_exact_channel_owned_observation() -> None:
+    from tuntun_core.adapters.reachy.current_session import (
+        CoreDisconnectSafetyFacade,
+        CurrentReachySessionChannel,
+        CurrentReachySessionSnapshot,
+    )
+
+    safety = CoreDisconnectSafetyFacade(active_turn_id=lambda: None, cancel_turn=_no_active_turn)
+    channel = CurrentReachySessionChannel(safety=safety)
+    with pytest.raises(RuntimeError, match="reachy_authenticated_session_unavailable"):
+        await channel.snapshot()
+
+    session = _StopAllSession([])
+    await channel.publish(DEVICE_ID, session)
+    snapshot = await channel.snapshot()
+    with pytest.raises(FrozenInstanceError):
+        snapshot.device_id = uuid4()
+    with pytest.raises(TypeError, match="current Reachy session snapshot required"):
+        await channel.revalidate(object())
+
+    fabricated = CurrentReachySessionSnapshot(device_id=DEVICE_ID, session=session)
+    with pytest.raises(RuntimeError, match="reachy_authenticated_session_unavailable"):
+        await channel.revalidate(fabricated)
+
+    other = CurrentReachySessionChannel(safety=safety)
+    await other.publish(DEVICE_ID, session)
+    foreign = await other.snapshot()
+    with pytest.raises(RuntimeError, match="reachy_authenticated_session_unavailable"):
+        await channel.revalidate(foreign)
+    assert await channel.revalidate(snapshot) is snapshot
+
+
+@pytest.mark.asyncio
+async def test_current_session_snapshot_survives_rejected_publication_and_clear() -> None:
+    from tuntun_core.adapters.reachy.current_session import (
+        CoreDisconnectSafetyFacade,
+        CurrentReachySessionChannel,
+    )
+
+    safety = CoreDisconnectSafetyFacade(active_turn_id=lambda: None, cancel_turn=_no_active_turn)
+    channel = CurrentReachySessionChannel(safety=safety)
+    session = _StopAllSession([])
+    replacement = _StopAllSession([])
+    wrong_device_id = uuid4()
+    await channel.publish(DEVICE_ID, session)
+    snapshot = await channel.snapshot()
+
+    with pytest.raises(RuntimeError, match="reachy_authenticated_session_already_published"):
+        await channel.publish(wrong_device_id, session)
+    assert await channel.revalidate(snapshot) is snapshot
+    with pytest.raises(RuntimeError, match="reachy_authenticated_session_already_published"):
+        await channel.publish(DEVICE_ID, replacement)
+    assert await channel.revalidate(snapshot) is snapshot
+    with pytest.raises(RuntimeError, match="reachy_authenticated_session_identity_mismatch"):
+        await channel.clear(wrong_device_id, session)
+    assert await channel.revalidate(snapshot) is snapshot
+    with pytest.raises(RuntimeError, match="reachy_authenticated_session_identity_mismatch"):
+        await channel.clear(DEVICE_ID, replacement)
+    assert await channel.revalidate(snapshot) is snapshot
+
+
+@pytest.mark.asyncio
+async def test_current_session_snapshot_is_replaced_across_authority_transitions() -> None:
+    from tuntun_core.adapters.reachy.current_session import (
+        CoreDisconnectSafetyFacade,
+        CurrentReachySessionChannel,
+    )
+
+    safety = CoreDisconnectSafetyFacade(active_turn_id=lambda: None, cancel_turn=_no_active_turn)
+    channel = CurrentReachySessionChannel(safety=safety)
+    session = _StopAllSession([])
+    await channel.publish(DEVICE_ID, session)
+    published = await channel.snapshot()
+
+    await channel.clear(DEVICE_ID, session)
+    with pytest.raises(RuntimeError, match="reachy_authenticated_session_unavailable"):
+        await channel.revalidate(published)
+    await channel.publish(DEVICE_ID, session)
+    republished_after_clear = await channel.snapshot()
+    assert republished_after_clear is not published
+
+    await channel.open_publication_generation()
+    with pytest.raises(RuntimeError, match="reachy_authenticated_session_unavailable"):
+        await channel.revalidate(republished_after_clear)
+    await channel.publish(DEVICE_ID, session)
+    republished_after_generation = await channel.snapshot()
+    assert republished_after_generation is not republished_after_clear
+
+    await channel.withdraw_authority()
+    with pytest.raises(RuntimeError, match="reachy_authenticated_session_unavailable"):
+        await channel.snapshot()
+    with pytest.raises(RuntimeError, match="reachy_authenticated_session_unavailable"):
+        await channel.revalidate(republished_after_generation)
+    await channel.open_publication_generation()
+    await channel.publish(DEVICE_ID, session)
+    reopened = await channel.snapshot()
+    assert reopened is not republished_after_generation
+    assert await channel.revalidate(reopened) is reopened
+
+
+@pytest.mark.asyncio
 async def test_current_session_channel_shutdown_drain_blocks_ordinary_exchange_and_publish() -> (
     None
 ):
@@ -721,12 +852,17 @@ async def test_current_session_channel_shutdown_drain_blocks_ordinary_exchange_a
     await channel.open_publication_generation()
     session = _ScriptedExchangeSession(events)
     await channel.publish(DEVICE_ID, session)
+    snapshot = await channel.snapshot()
 
     await channel.begin_shutdown_drain()
 
     with pytest.raises(RuntimeError, match="reachy_authenticated_session_unavailable"):
         channel.require_ready()
     assert await channel.current_session() is None
+    with pytest.raises(RuntimeError, match="reachy_authenticated_session_unavailable"):
+        await channel.snapshot()
+    with pytest.raises(RuntimeError, match="reachy_authenticated_session_unavailable"):
+        await channel.revalidate(snapshot)
     with pytest.raises(RuntimeError, match="reachy_authenticated_session_unavailable"):
         await channel.exchange_signed(purpose="reachy.health.v1", payload=b"{}")
     with pytest.raises(RuntimeError, match="reachy_session_publication_closed"):
@@ -750,6 +886,9 @@ async def test_current_session_channel_shutdown_drain_blocks_ordinary_exchange_a
     await channel.publish(DEVICE_ID, replacement)
     channel.require_ready()
     assert await channel.current_session() is replacement
+    replacement_snapshot = await channel.snapshot()
+    assert replacement_snapshot.session is replacement
+    assert replacement_snapshot is not snapshot
 
 
 @pytest.mark.asyncio
@@ -791,6 +930,7 @@ async def test_current_session_channel_allows_in_flight_stop_all_to_finish_after
     await channel.open_publication_generation()
     session = _BlockingExchangeSession(events)
     await channel.publish(DEVICE_ID, session)
+    snapshot = await channel.snapshot()
 
     exchange = asyncio.create_task(
         channel.exchange_signed(
@@ -800,6 +940,10 @@ async def test_current_session_channel_allows_in_flight_stop_all_to_finish_after
     )
     await asyncio.wait_for(session.started.wait(), timeout=1)
     await channel.begin_shutdown_drain()
+    with pytest.raises(RuntimeError, match="reachy_authenticated_session_unavailable"):
+        await channel.snapshot()
+    with pytest.raises(RuntimeError, match="reachy_authenticated_session_unavailable"):
+        await channel.revalidate(snapshot)
     session.response.set_result(b"safe")
 
     assert await exchange == b"safe"
@@ -819,6 +963,7 @@ async def test_current_session_invalidates_in_flight_stop_after_authority_withdr
     await channel.open_publication_generation()
     session = _BlockingExchangeSession(events)
     await channel.publish(DEVICE_ID, session)
+    snapshot = await channel.snapshot()
 
     exchange = asyncio.create_task(
         channel.exchange_signed(
@@ -828,6 +973,10 @@ async def test_current_session_invalidates_in_flight_stop_after_authority_withdr
     )
     await asyncio.wait_for(session.started.wait(), timeout=1)
     await channel.withdraw_authority()
+    with pytest.raises(RuntimeError, match="reachy_authenticated_session_unavailable"):
+        await channel.snapshot()
+    with pytest.raises(RuntimeError, match="reachy_authenticated_session_unavailable"):
+        await channel.revalidate(snapshot)
     session.response.set_result(b"stale")
 
     with pytest.raises(RuntimeError, match="reachy_authenticated_session_unavailable"):
@@ -848,6 +997,7 @@ async def test_current_session_invalidates_in_flight_stop_after_session_replacem
     await channel.open_publication_generation()
     session = _BlockingExchangeSession(events)
     await channel.publish(DEVICE_ID, session)
+    snapshot = await channel.snapshot()
 
     exchange = asyncio.create_task(
         channel.exchange_signed(
@@ -860,6 +1010,11 @@ async def test_current_session_invalidates_in_flight_stop_after_session_replacem
     await channel.open_publication_generation()
     replacement = _ScriptedExchangeSession(events)
     await channel.publish(DEVICE_ID, replacement)
+    replacement_snapshot = await channel.snapshot()
+    assert replacement_snapshot.session is replacement
+    assert replacement_snapshot is not snapshot
+    with pytest.raises(RuntimeError, match="reachy_authenticated_session_unavailable"):
+        await channel.revalidate(snapshot)
     session.response.set_result(b"stale")
 
     with pytest.raises(RuntimeError, match="reachy_authenticated_session_unavailable"):
@@ -897,6 +1052,18 @@ def test_production_container_builds_one_shared_core_transport_composition(
         state = production.reachy_transport_supervisor
         safety = production.disconnect_safety
         current = production.current_reachy_session
+
+        from tests.unit.api.test_owner_reachy_access_sources import boundary
+
+        config = boundary()
+        assert callable(getattr(production, "owner_reachy_access_read_sources", None)), (
+            "production-owned Reachy/access source composition required"
+        )
+        owner_sources = production.owner_reachy_access_read_sources(config)
+        assert owner_sources.boundary is config
+        assert owner_sources.supervisor is state
+        assert owner_sources.current_session is current
+        assert owner_sources.privacy_authority is None
 
         assert production.readiness_dependencies.count(state) == 1
         assert production.readiness_dependencies.count(current) == 1
@@ -969,9 +1136,7 @@ async def test_production_reachy_lifecycle_owns_stop_loop_until_authority_withdr
 
 
 @pytest.mark.asyncio
-async def test_production_reachy_lifecycle_fails_closed_when_stop_loop_dies_after_start() -> (
-    None
-):
+async def test_production_reachy_lifecycle_fails_closed_when_stop_loop_dies_after_start() -> None:
     from tuntun_core.bootstrap.lifecycle import ProductionReachyLifecycle
 
     events: list[str] = []
@@ -1006,9 +1171,7 @@ async def test_production_reachy_lifecycle_fails_closed_when_stop_loop_dies_afte
 
 
 @pytest.mark.asyncio
-async def test_production_reachy_lifecycle_normalizes_unexpected_stop_loop_cancellation() -> (
-    None
-):
+async def test_production_reachy_lifecycle_normalizes_unexpected_stop_loop_cancellation() -> None:
     from tuntun_core.bootstrap.lifecycle import ProductionReachyLifecycle
 
     events: list[str] = []
@@ -1480,11 +1643,14 @@ async def test_production_failed_start_unproven_close_surfaces_both_causes_and_b
         assert production.reachy_wss_server._server is serve_factory.server
         _assert_lease_held(lock_path)
 
+        with pytest.raises(RuntimeError, match="production_container_already_started"):
+            await production.start()
+        assert production.reachy_transport_lifecycle is not None
         with pytest.raises(
             RuntimeError,
             match="reachy_production_lifecycle_cleanup_pending",
         ):
-            await production.start()
+            await production.reachy_transport_lifecycle.start()
         assert len(serve_factory.calls) == 1
 
         serve_factory.server.close_raises = False
@@ -1533,7 +1699,7 @@ async def test_production_shutdown_withdraws_readiness_runs_safety_closes_wss_th
         await production.current_reachy_session.publish(DEVICE_ID, session)
         await _await_production_start_or_cleanup(start_task, production, events)
         turn_id = uuid4()
-        await production.turn_coordinator.start(turn_id)
+        await production.turn_coordinator.start(turn_id, household_id=HOUSEHOLD_ID)
         lock_path = production.core_process_lease.path
 
         await production.stop()

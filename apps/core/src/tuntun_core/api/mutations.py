@@ -12,6 +12,7 @@ from uuid import UUID
 from tuntun_contracts.actions import ActionBinding, ActionReceipt, ValidatedActionProposal
 from tuntun_contracts.base import Commitment
 from tuntun_contracts.memory import ProposalContext
+from tuntun_core.api.memory_review import PreparedMemoryReview
 from tuntun_core.api.owner_auth import OwnerRequestContext
 from tuntun_core.services.actions.executor import (
     ActionMutationCoordinatorPort,
@@ -54,6 +55,7 @@ class PreparedMutation:
     proposal: ValidatedActionProposal
     display_text: str
     expires_at: datetime
+    prepared_review: PreparedMemoryReview | None = None
 
     def __post_init__(self) -> None:
         if type(self.id) is not UUID:
@@ -88,6 +90,14 @@ class _AuthorityPort(Protocol):
 
 
 class _MapperPort(Protocol):
+    async def review_in_uow(
+        self,
+        uow: object,
+        context: OwnerRequestContext,
+        intent: object,
+        action: ValidatedActionProposal,
+    ) -> PreparedMemoryReview | None: ...
+
     def intent_commitment(
         self,
         context: OwnerRequestContext,
@@ -270,6 +280,7 @@ class MutationCoordinator:
                     idempotency_key,
                     supplied_commitment,
                     existing,
+                    intent,
                 )
                 await self._require_current(uow, context, _require_now(self._clock.now()))
                 await uow.commit()
@@ -317,10 +328,13 @@ class MutationCoordinator:
                 expires_at=expiry,
                 executed_at=None,
             )
-            stored = await uow.prepared_mutations.insert_once_in_uow(candidate, now=now)
+            stored = await uow.prepared_mutations.insert_once_in_uow(
+                candidate, now=_require_now(self._clock.now())
+            )
             if type(stored) is not PreparedMutationRecord or stored != candidate:
                 raise PermissionError("prepared_mutation_record_mismatch")
             display_text = self._open_display(stored)
+            review = await self._mapper.review_in_uow(uow, context, intent, staged.validated)
             await self._require_current(uow, context, _require_now(self._clock.now()))
             await uow.commit()
             return PreparedMutation(
@@ -328,6 +342,7 @@ class MutationCoordinator:
                 proposal=staged.validated,
                 display_text=display_text,
                 expires_at=stored.expires_at,
+                prepared_review=review,
             )
 
     async def execute(
@@ -393,6 +408,14 @@ class MutationCoordinator:
                     or receipt.occurred_at != stored.executed_at
                 ):
                     raise PermissionError("prepared_mutation_replay_mismatch")
+                await self._actions.require_durable_acceptance_in_uow(
+                    uow,
+                    proposal_id=stored.proposal_id,
+                    grant_id=step_up_grant_id,
+                    claim_id=stored.claim_id,
+                    provider_name=stored.provider_name,
+                    receipt=receipt,
+                )
                 return receipt
             if stored.state == "external_pending":
                 if (
@@ -418,6 +441,14 @@ class MutationCoordinator:
                         stored,
                         observed_at,
                         require_active_observation=False,
+                    )
+                    await self._actions.require_durable_acceptance_in_uow(
+                        uow,
+                        proposal_id=stored.proposal_id,
+                        grant_id=step_up_grant_id,
+                        claim_id=stored.claim_id,
+                        provider_name=stored.provider_name,
+                        receipt=receipt,
                     )
                     await self._mark_executed(
                         uow,
@@ -549,6 +580,14 @@ class MutationCoordinator:
                 observed_at,
                 require_active_observation=False,
             )
+            await self._actions.require_durable_acceptance_in_uow(
+                uow,
+                proposal_id=stored.proposal_id,
+                grant_id=step_up_grant_id,
+                claim_id=stored.claim_id,
+                provider_name=stored.provider_name,
+                receipt=receipt,
+            )
             if stored.state == "executed":
                 if (
                     stored.receipt_id != receipt.receipt_id
@@ -608,6 +647,7 @@ class MutationCoordinator:
         idempotency_key: UUID,
         supplied_commitment: Commitment,
         stored: PreparedMutationRecord,
+        intent: object,
     ) -> PreparedMutation:
         self._require_record_scope(stored, context, idempotency_key)
         _require_exact_commitment(
@@ -617,11 +657,13 @@ class MutationCoordinator:
         )
         staged = await self._proposals.reload_validated_in_uow(uow, stored.proposal_id)
         self._require_persisted_proposal(staged, stored)
+        review = await self._mapper.review_in_uow(uow, context, intent, staged.validated)
         return PreparedMutation(
             id=stored.id,
             proposal=staged.validated,
             display_text=self._open_display(stored),
             expires_at=stored.expires_at,
+            prepared_review=review,
         )
 
     def _open_display(self, stored: PreparedMutationRecord) -> str:

@@ -67,6 +67,7 @@ class FakeOps:
         self.fail_recovery_stop = fail_recovery_stop
         self.stop_calls = 0
         self.resume_calls: list[UUID] = []
+        self.recovery_storage_error: Exception | None = None
 
     def activate_privacy_shield(self) -> None:
         self.events.append("privacy:activate")
@@ -129,9 +130,43 @@ class FakeOps:
         self.events.append("backup:restore")
         assert backup == self.backup_path
 
+    def verify_recovery_storage(self) -> None:
+        self.events.append("storage:verify")
+        if self.recovery_storage_error is not None:
+            raise self.recovery_storage_error
+
     def resume_recovery(self, record_id: UUID) -> None:
         self.resume_calls.append(record_id)
         self.events.append("recovery:resume")
+
+    def prepare_installation_ownership(
+        self,
+        preflight: object,
+        claim: object,
+        record_id: UUID,
+    ) -> None:
+        self.events.append("ownership:prepare")
+
+
+class _AuthorityOrderingOps(ProductionLifecycleOps):
+    def prepare_installation_ownership(
+        self,
+        preflight: object,
+        claim: object,
+        record_id: UUID,
+    ) -> None:
+        assert type(preflight) is VerifiedBootstrapPreflight
+        assert claim is None
+        assert record_id.int != 0
+
+    def initialize_sqlcipher(self) -> None:
+        self._run_candidate_tuntunctl(
+            "storage",
+            "sqlcipher-init",
+            "--path",
+            str(self.layout.database),
+            "--json",
+        )
 
 
 def _verified_preflight(bundle: Path, version: str = "0.1.0-beta.1") -> VerifiedBootstrapPreflight:
@@ -674,7 +709,7 @@ def test_storage_migration_graph_accepts_packaged_current_authoritative_head() -
 
     assert (
         storage_commands._verify_linear_migration_graph(root / "apps/core/migrations/versions")
-        == "0014_argon2id_human_credentials"
+        == "0026_owner_lockout_transaction"
     )
 
 
@@ -932,7 +967,7 @@ def test_clean_install_publishes_and_reopens_installed_authority_before_side_eff
     monkeypatch.setattr(lifecycle_module, "owner_home", lambda: tmp_path)
     layout = ReleaseLayout.for_home(tmp_path)
     bundle = _current_aware_candidate_bundle(tmp_path, monkeypatch)
-    ops = ProductionLifecycleOps(layout)
+    ops = _AuthorityOrderingOps(layout)
     monkeypatch.setattr(ops, "start_service", lambda: None)
     monkeypatch.setattr(ops, "stop_service", lambda: None)
     monkeypatch.setattr(ops, "check_readiness", lambda: True)
@@ -961,6 +996,8 @@ def test_clean_install_publishes_and_reopens_installed_authority_before_side_eff
     publish = completed.index("installed_authority:publish")
     reopen = completed.index("installed_authority:reopen")
     assert completed.index("installed_authority:material") < publish < reopen
+    assert completed.index("keychain:init") < completed.index("ownership:prepare")
+    assert completed.index("ownership:prepare") < completed.index("sqlcipher:init")
     for side_effect in (
         "keychain:init",
         "sqlcipher:init",
@@ -983,7 +1020,7 @@ def test_clean_install_authority_bootstrap_uses_candidate_runtime_before_current
     monkeypatch.setattr(lifecycle_module, "owner_home", lambda: tmp_path)
     layout = ReleaseLayout.for_home(tmp_path)
     bundle = _real_authority_cli_candidate_bundle(tmp_path, monkeypatch)
-    ops = ProductionLifecycleOps(layout)
+    ops = _AuthorityOrderingOps(layout)
     monkeypatch.setattr(ops, "start_service", lambda: None)
     monkeypatch.setattr(ops, "stop_service", lambda: None)
     monkeypatch.setattr(ops, "check_readiness", lambda: True)
@@ -1449,8 +1486,12 @@ def test_upgrade_drains_providers_backs_up_before_switch_and_rolls_back_on_readi
         "service:stop",
         "link:restore",
         "backup:restore",
+        "storage:verify",
+        "storage:verify",
         "service:start",
+        "storage:verify",
         "protocol:verify",
+        "storage:verify",
     ]
 
 
@@ -1487,28 +1528,35 @@ def test_upgrade_recovery_attempts_all_inverses_when_recovery_stop_fails(tmp_pat
     assert record is not None
     assert record.state == "needs_owner_recovery"
     assert layout.current.resolve() == prior
-    assert ops.events[-5:] == [
+    assert ops.events[-9:] == [
         "service:stop",
         "link:restore",
         "backup:restore",
+        "storage:verify",
+        "storage:verify",
         "service:start",
+        "storage:verify",
         "protocol:verify",
+        "storage:verify",
     ]
     attempted_recovery = [
         item for item in record.recovery if item.get("state", "attempted") != "planned"
     ]
     assert [item["name"] for item in attempted_recovery] == [
+        "ownership:close",
         "service:stop",
         "link:restore",
         "database:restore",
+        "storage:verify",
         "candidate:remove",
         "staging:remove",
         "service:start",
         "protocol:verify",
     ]
-    assert attempted_recovery[0]["ok"] is False
-    assert attempted_recovery[1]["ok"] is True
+    assert attempted_recovery[0]["ok"] is True
+    assert attempted_recovery[1]["ok"] is False
     assert attempted_recovery[2]["ok"] is True
+    assert attempted_recovery[3]["ok"] is True
     assert record.primary_error == "candidate readiness unavailable"
 
     ops.fail_recovery_stop = False
@@ -1614,7 +1662,15 @@ def test_recovery_resume_continues_after_completed_recovery_phase(tmp_path: Path
 
     RecoveryCoordinator(layout, ops).resume(record.record_id)
 
-    assert ops.events == ["backup:restore", "service:start", "protocol:verify"]
+    assert ops.events == [
+        "backup:restore",
+        "storage:verify",
+        "storage:verify",
+        "service:start",
+        "storage:verify",
+        "protocol:verify",
+        "storage:verify",
+    ]
     assert LifecycleJournal(layout).load(record.record_id).state == "recovered"
 
 
@@ -1705,8 +1761,12 @@ def test_recovery_coordinator_resume_replays_durable_upgrade_inverses(tmp_path: 
         "service:stop",
         "link:restore",
         "backup:restore",
+        "storage:verify",
+        "storage:verify",
         "service:start",
+        "storage:verify",
         "protocol:verify",
+        "storage:verify",
     ]
 
 

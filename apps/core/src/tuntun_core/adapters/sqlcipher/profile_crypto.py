@@ -70,11 +70,33 @@ class ProfileCrypto:
             profile_version,
             "profile-persona-traits",
             encrypted_persona_traits,
+            invalid_reason="encrypted_persona_traits_invalid",
         )
         try:
             return PersonaTraits.model_validate_json(payload)
         except ValueError as error:
             raise PermissionError("encrypted_persona_traits_invalid") from error
+
+    def open_display_label(
+        self,
+        household_id: UUID,
+        subject_id: UUID,
+        profile_version: int,
+        encrypted_display_label: bytes,
+    ) -> str:
+        payload = self._open(
+            self._DISPLAY_MAGIC,
+            household_id,
+            subject_id,
+            profile_version,
+            "profile-display-label",
+            encrypted_display_label,
+            invalid_reason="encrypted_display_label_invalid",
+        )
+        try:
+            return payload.decode("utf-8")
+        except UnicodeDecodeError as error:
+            raise PermissionError("encrypted_display_label_invalid") from error
 
     def _seal(
         self,
@@ -110,15 +132,17 @@ class ProfileCrypto:
         profile_version: int,
         purpose: Literal["profile-display-label", "profile-persona-traits"],
         envelope: bytes,
+        *,
+        invalid_reason: str,
     ) -> bytes:
         if not envelope.startswith(magic):
-            raise PermissionError("encrypted_persona_traits_invalid")
+            raise PermissionError(invalid_reason)
         offset = len(magic)
         if len(envelope) < offset + 2:
-            raise PermissionError("encrypted_persona_traits_invalid")
+            raise PermissionError(invalid_reason)
         schema_version = envelope[offset]
         if schema_version != self._SCHEMA_VERSION_BYTE:
-            raise PermissionError("encrypted_persona_traits_invalid")
+            raise PermissionError(invalid_reason)
         key_id_length = envelope[offset + 1]
         key_id_start = offset + 2
         key_id_end = key_id_start + key_id_length
@@ -130,13 +154,13 @@ class ProfileCrypto:
         wrapped_dek_end = wrapped_dek_start + self._WRAPPED_DEK_BYTES
         ciphertext_start = wrapped_dek_end
         if key_id_length == 0 or len(envelope) < ciphertext_start + self._GCM_TAG_BYTES:
-            raise PermissionError("encrypted_persona_traits_invalid")
+            raise PermissionError(invalid_reason)
         try:
             key_id = envelope[key_id_start:key_id_end].decode("ascii")
         except UnicodeDecodeError as error:
-            raise PermissionError("encrypted_persona_traits_invalid") from error
+            raise PermissionError(invalid_reason) from error
         if key_id != self.key_id:
-            raise PermissionError("encrypted_persona_traits_invalid")
+            raise PermissionError(invalid_reason)
         record = EncryptedRecord(
             ciphertext=envelope[ciphertext_start:],
             nonce=envelope[nonce_start:nonce_end],
@@ -150,7 +174,7 @@ class ProfileCrypto:
                 self._context(household_id, subject_id, profile_version, purpose),
             )
         except (InvalidTag, ValueError) as error:
-            raise PermissionError("encrypted_persona_traits_invalid") from error
+            raise PermissionError(invalid_reason) from error
 
     @staticmethod
     def _context(

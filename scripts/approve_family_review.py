@@ -9,7 +9,7 @@ from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
 from hashlib import sha256
 from pathlib import Path
-from typing import Any, Literal, Protocol
+from typing import Any, Literal, Protocol, TypeGuard
 from uuid import NAMESPACE_URL, UUID, uuid5
 
 from tuntun_contracts.actions import ActionBinding, FamilyStageReviewActionDraft
@@ -122,14 +122,43 @@ class FamilyReviewApprovalService(Protocol):
     ) -> FamilyReviewReceiptApproval: ...
 
 
+class _FamilyReviewActionFlow(Protocol):
+    def execute_family_review(
+        self,
+        request: FamilyReviewApprovalRequest,
+        expected_binding: ActionBinding,
+    ) -> object: ...
+
+
+class _FamilyReviewReceiptVerifier(Protocol):
+    def commitment(self, purpose: str, parameters: dict[str, Any]) -> object: ...
+
+    def verify_owner(
+        self,
+        receipt_id: UUID,
+        expected_binding: ActionBinding,
+        approved_at: datetime,
+    ) -> object: ...
+
+
+def _is_family_review_flow(value: object) -> TypeGuard[_FamilyReviewActionFlow]:
+    return callable(getattr(value, "execute_family_review", None))
+
+
+def _is_family_review_receipt_verifier(
+    value: object,
+) -> TypeGuard[_FamilyReviewReceiptVerifier]:
+    return callable(getattr(value, "commitment", None)) and callable(
+        getattr(value, "verify_owner", None)
+    )
+
+
 class PersistedFamilyReviewApprovalService:
     """Execute and reopen the persisted owner action before review signing."""
 
     def __init__(self, action_flow: object, receipt_verifier: object) -> None:
-        if (
-            not callable(getattr(action_flow, "execute_family_review", None))
-            or not callable(getattr(receipt_verifier, "commitment", None))
-            or not callable(getattr(receipt_verifier, "verify_owner", None))
+        if not _is_family_review_flow(action_flow) or not _is_family_review_receipt_verifier(
+            receipt_verifier
         ):
             raise TypeError("production family review approval dependencies required")
         self._action_flow = action_flow

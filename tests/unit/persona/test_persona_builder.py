@@ -8,6 +8,7 @@ import pytest
 import tuntun_core.services.persona_builder as persona_builder_module
 from tuntun_contracts.identity import PersonaProjection
 from tuntun_core.services.persona_builder import PersonaBuilder, _read_prompt_text
+from tuntun_core.services.providers.redactor import Redactor
 
 
 def test_child_persona_contains_no_identity_or_adult_private_fact() -> None:
@@ -145,6 +146,29 @@ def test_prompt_files_are_the_executable_prompt_not_dead_documentation(tmp_path:
     assert (
         PersonaBuilder.from_directory(changed).prompt_bundle_sha256 != builder.prompt_bundle_sha256
     )
+
+
+def test_canonical_persona_prompt_is_accepted_by_redactor() -> None:
+    prompt = PersonaBuilder.from_directory(Path("prompts")).build(
+        PersonaProjection(
+            role="guest",
+            context="general",
+            tone="neutral",
+            depth="brief",
+            learning_level="none",
+        ),
+        language="en",
+    )
+
+    draft = Redactor(root_key=b"k" * 32, key_id="route-hmac-v1").sanitize(
+        purpose="cloud_reasoning",
+        session_label="session-1",
+        system_text=prompt,
+        user_text="hello",
+        memory_texts=(),
+    )
+
+    assert draft.system_text == prompt
 
 
 @pytest.mark.parametrize(

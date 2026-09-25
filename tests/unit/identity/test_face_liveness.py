@@ -3,7 +3,8 @@ from __future__ import annotations
 
 import asyncio
 import hashlib
-from collections.abc import Sequence
+from collections.abc import AsyncIterator, Sequence
+from contextlib import asynccontextmanager
 from datetime import UTC, datetime, timedelta
 from typing import cast
 from uuid import UUID, uuid4
@@ -14,6 +15,7 @@ from tuntun_contracts.base import Commitment, canonical_bytes, canonical_mapping
 from tuntun_core.services.identity.face_liveness import (
     FACE_LIVENESS_SECONDS,
     FaceChallenge,
+    FaceChallengeBindingMismatch,
     FaceChallengeSnapshot,
     FaceLivenessService,
     FaceLivenessUnitOfWorkFactoryPort,
@@ -74,21 +76,29 @@ class Clock:
 
 
 class ChallengeRepository:
-    def __init__(self) -> None:
+    def __init__(self, steps: SequenceSteps | None = None) -> None:
         self.challenges: dict[UUID, FaceChallenge] = {}
         self.failures: dict[UUID, str] = {}
         self.successes = 0
+        self.steps = steps or SequenceSteps()
 
     async def create(
         self,
         *,
         kind: str,
         binding: ActionBinding,
-        steps: tuple[str, str],
         issued_at: datetime,
         expires_at: datetime,
     ) -> FaceChallenge:
         challenge_id = uuid4()
+        steps = self.steps.two_distinct(("blink", "left", "right"))
+        if (
+            type(steps) is not tuple
+            or len(steps) != 2
+            or steps[0] == steps[1]
+            or any(step not in {"blink", "left", "right"} for step in steps)
+        ):
+            raise ValueError("face_challenge_steps_distinct")
         challenge = FaceChallenge(
             id=challenge_id,
             kind=kind,
@@ -109,21 +119,39 @@ class ChallengeRepository:
         self.challenges[challenge.id] = challenge
         return challenge
 
-    async def get_open_snapshot(self, challenge_id: UUID, now: datetime) -> FaceChallengeSnapshot:
-        challenge = await self.lock_open(challenge_id, now)
+    async def get_open_snapshot(
+        self, challenge_id: UUID, supplied_binding: ActionBinding, now: datetime
+    ) -> FaceChallengeSnapshot:
+        challenge = await self.lock_open(challenge_id, supplied_binding, now)
         return FaceChallengeSnapshot.from_challenge(challenge)
 
-    async def lock_open(self, challenge_id: UUID, now: datetime) -> FaceChallenge:
+    async def lock_open(
+        self, challenge_id: UUID, supplied_binding: ActionBinding, now: datetime
+    ) -> FaceChallenge:
         del now
         challenge = self.challenges[challenge_id]
         if challenge.state != "open":
             raise PermissionError("face_challenge_consumed")
+        if challenge.binding != supplied_binding:
+            raise FaceChallengeBindingMismatch("face_challenge_binding")
         return challenge
 
-    async def consume_success(self, challenge_id: UUID, now: datetime) -> None:
+    async def consume_success(
+        self,
+        challenge_id: UUID,
+        supplied_binding: ActionBinding,
+        now: datetime,
+        *,
+        expected_snapshot_commitment: bytes,
+    ) -> None:
         challenge = self.challenges[challenge_id]
         if challenge.state != "open":
             raise PermissionError("face_challenge_consumed")
+        if (
+            challenge.binding != supplied_binding
+            or challenge.snapshot_commitment != expected_snapshot_commitment
+        ):
+            raise PermissionError("face_challenge_changed")
         self.successes += 1
         self.challenges[challenge_id] = challenge.with_state("succeeded", now)
 
@@ -167,10 +195,10 @@ def service(
     clock: Clock | None = None,
     landmarks: Landmarks | None = None,
 ) -> FaceLivenessService:
+    repository.steps = steps or SequenceSteps()
     return FaceLivenessService(
         cast(FaceLivenessUnitOfWorkFactoryPort, ChallengeUowFactory(repository)),
         landmarks or Landmarks(),
-        steps or SequenceSteps(),
         clock or Clock(NOW),
     )
 
@@ -178,9 +206,9 @@ def service(
 def test_face_liveness_requires_trusted_clock() -> None:
     factory = cast(FaceLivenessUnitOfWorkFactoryPort, ChallengeUowFactory(ChallengeRepository()))
     with pytest.raises(TypeError):
-        FaceLivenessService(factory, Landmarks(), SequenceSteps())  # type: ignore[call-arg]
+        FaceLivenessService(factory, Landmarks())  # type: ignore[call-arg]
     with pytest.raises(TypeError, match="face_clock_required"):
-        FaceLivenessService(factory, Landmarks(), SequenceSteps(), None)  # type: ignore[arg-type]
+        FaceLivenessService(factory, Landmarks(), None)  # type: ignore[arg-type]
 
 
 @pytest.mark.asyncio
@@ -251,6 +279,54 @@ async def test_stale_reordered_replay_and_binding_mismatch_fail_closed() -> None
             mismatched.id, other_binding, ("blink", "left"), NOW + timedelta(seconds=2)
         )
     assert repository.failures[mismatched.id] == "face_challenge_binding"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("reason", ["face_challenge_binding", "face_challenge_expired"])
+async def test_early_denial_closes_read_transaction_before_consuming_failure(reason: str) -> None:
+    repository = ChallengeRepository()
+    landmarks = Landmarks()
+    active = False
+    transactions: list[ChallengeUow] = []
+
+    @asynccontextmanager
+    async def exclusive_uow() -> AsyncIterator[ChallengeUow]:
+        nonlocal active
+        # Model the shared production transaction lease without waiting on a
+        # nested acquisition: a sequencing regression must fail, not hang.
+        assert not active, "face liveness attempted a nested transaction"
+        active = True
+        try:
+            async with ChallengeUow(repository) as uow:
+                transactions.append(uow)
+                yield uow
+        finally:
+            active = False
+
+    read_at = NOW + timedelta(seconds=10 if reason == "face_challenge_expired" else 2)
+    consumed_at = NOW + timedelta(seconds=11)
+    live = FaceLivenessService(
+        exclusive_uow,
+        landmarks,
+        Clock(NOW, read_at, consumed_at),
+    )
+    challenge = await live.start(binding(), now=NOW)
+    supplied_binding = (
+        binding(session_id=UUID("77777777-7777-4777-8777-777777777777"))
+        if reason == "face_challenge_binding"
+        else challenge.binding
+    )
+
+    with pytest.raises(PermissionError, match=f"^{reason}$"):
+        await live.verify(challenge.id, supplied_binding, ("blink", "left"), NOW)
+
+    assert not active
+    assert [uow.commits for uow in transactions] == [1, 0, 1]
+    assert repository.failures == {challenge.id: reason}
+    assert repository.challenges[challenge.id].state == "failed"
+    assert repository.challenges[challenge.id].consumed_at == consumed_at
+    assert repository.successes == 0
+    assert landmarks.calls == 0
 
 
 @pytest.mark.asyncio
@@ -389,7 +465,6 @@ async def test_missing_challenge_repository_seam_fails_closed() -> None:
         await FaceLivenessService(
             cast(FaceLivenessUnitOfWorkFactoryPort, MissingChallengeUow),
             Landmarks(),
-            SequenceSteps(),
             Clock(NOW),
         ).start(binding(), now=NOW)
 
@@ -445,22 +520,38 @@ class InterleavingChallengeRepository(ChallengeRepository):
         self._both_locked = asyncio.Event()
         self._consume_lock = asyncio.Lock()
 
-    async def get_open_snapshot(self, challenge_id: UUID, now: datetime) -> FaceChallengeSnapshot:
-        challenge = await ChallengeRepository.lock_open(self, challenge_id, now)
+    async def get_open_snapshot(
+        self, challenge_id: UUID, supplied_binding: ActionBinding, now: datetime
+    ) -> FaceChallengeSnapshot:
+        challenge = await ChallengeRepository.lock_open(self, challenge_id, supplied_binding, now)
         return FaceChallengeSnapshot.from_challenge(challenge)
 
-    async def lock_open(self, challenge_id: UUID, now: datetime) -> FaceChallenge:
+    async def lock_open(
+        self, challenge_id: UUID, supplied_binding: ActionBinding, now: datetime
+    ) -> FaceChallenge:
         self._lock_calls += 1
         if self._lock_calls in {1, 2}:
             if self._lock_calls == 1:
                 await self._both_locked.wait()
             else:
                 self._both_locked.set()
-        return await super().lock_open(challenge_id, now)
+        return await super().lock_open(challenge_id, supplied_binding, now)
 
-    async def consume_success(self, challenge_id: UUID, now: datetime) -> None:
+    async def consume_success(
+        self,
+        challenge_id: UUID,
+        supplied_binding: ActionBinding,
+        now: datetime,
+        *,
+        expected_snapshot_commitment: bytes,
+    ) -> None:
         async with self._consume_lock:
-            await super().consume_success(challenge_id, now)
+            await super().consume_success(
+                challenge_id,
+                supplied_binding,
+                now,
+                expected_snapshot_commitment=expected_snapshot_commitment,
+            )
 
 
 class MutatingSnapshotRepository(ChallengeRepository):
@@ -468,13 +559,17 @@ class MutatingSnapshotRepository(ChallengeRepository):
         super().__init__()
         self._snapshotted: set[UUID] = set()
 
-    async def get_open_snapshot(self, challenge_id: UUID, now: datetime) -> FaceChallengeSnapshot:
-        snapshot = await super().get_open_snapshot(challenge_id, now)
+    async def get_open_snapshot(
+        self, challenge_id: UUID, supplied_binding: ActionBinding, now: datetime
+    ) -> FaceChallengeSnapshot:
+        snapshot = await super().get_open_snapshot(challenge_id, supplied_binding, now)
         self._snapshotted.add(challenge_id)
         return snapshot
 
-    async def lock_open(self, challenge_id: UUID, now: datetime) -> FaceChallenge:
-        challenge = await super().lock_open(challenge_id, now)
+    async def lock_open(
+        self, challenge_id: UUID, supplied_binding: ActionBinding, now: datetime
+    ) -> FaceChallenge:
+        challenge = await super().lock_open(challenge_id, supplied_binding, now)
         if challenge_id in self._snapshotted:
             changed = FaceChallenge(
                 id=challenge.id,
@@ -497,13 +592,17 @@ class ExpiringOnRelockRepository(ChallengeRepository):
         super().__init__()
         self._snapshotted: set[UUID] = set()
 
-    async def get_open_snapshot(self, challenge_id: UUID, now: datetime) -> FaceChallengeSnapshot:
-        snapshot = await super().get_open_snapshot(challenge_id, now)
+    async def get_open_snapshot(
+        self, challenge_id: UUID, supplied_binding: ActionBinding, now: datetime
+    ) -> FaceChallengeSnapshot:
+        snapshot = await super().get_open_snapshot(challenge_id, supplied_binding, now)
         self._snapshotted.add(challenge_id)
         return snapshot
 
-    async def lock_open(self, challenge_id: UUID, now: datetime) -> FaceChallenge:
-        challenge = await super().lock_open(challenge_id, now)
+    async def lock_open(
+        self, challenge_id: UUID, supplied_binding: ActionBinding, now: datetime
+    ) -> FaceChallenge:
+        challenge = await super().lock_open(challenge_id, supplied_binding, now)
         if challenge_id in self._snapshotted:
             expired = FaceChallenge(
                 id=challenge.id,

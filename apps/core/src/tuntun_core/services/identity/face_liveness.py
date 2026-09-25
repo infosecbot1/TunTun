@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import hmac
 from collections.abc import Sequence
 from contextlib import AbstractAsyncContextManager
 from dataclasses import dataclass
@@ -127,30 +128,38 @@ class FaceChallengeSnapshot:
         )
 
 
+class FaceChallengeBindingMismatch(PermissionError):
+    """Authenticated challenge metadata does not match the supplied binding."""
+
+
 class FaceChallengeRepositoryPort(Protocol):
     async def create(
         self,
         *,
         kind: str,
         binding: ActionBinding,
-        steps: tuple[str, str],
         issued_at: datetime,
         expires_at: datetime,
     ) -> FaceChallenge: ...
 
     async def get_open_snapshot(
-        self, challenge_id: UUID, now: datetime
+        self, challenge_id: UUID, binding: ActionBinding, now: datetime
     ) -> FaceChallengeSnapshot: ...
 
-    async def lock_open(self, challenge_id: UUID, now: datetime) -> FaceChallenge: ...
+    async def lock_open(
+        self, challenge_id: UUID, binding: ActionBinding, now: datetime
+    ) -> FaceChallenge: ...
 
-    async def consume_success(self, challenge_id: UUID, now: datetime) -> None: ...
+    async def consume_success(
+        self,
+        challenge_id: UUID,
+        binding: ActionBinding,
+        now: datetime,
+        *,
+        expected_snapshot_commitment: bytes,
+    ) -> None: ...
 
     async def consume_failed(self, challenge_id: UUID, reason: str, now: datetime) -> None: ...
-
-
-class FaceStepGeneratorPort(Protocol):
-    def two_distinct(self, allowed: Sequence[str]) -> tuple[str, str]: ...
 
 
 class LandmarkClassifierPort(Protocol):
@@ -176,25 +185,20 @@ class FaceLivenessService:
         self,
         uow_factory: FaceLivenessUnitOfWorkFactoryPort,
         landmark_model: LandmarkClassifierPort,
-        step_generator: FaceStepGeneratorPort,
         clock: ClockPort,
     ) -> None:
         self._uow_factory = uow_factory
         self._landmarks = landmark_model
-        self._steps = step_generator
         self._clock = _require_clock(clock)
 
     async def start(self, binding: ActionBinding, *, now: datetime) -> FaceChallenge:
         del now
-        issued_at = self._trusted_now()
-        steps = self._steps.two_distinct(FACE_LIVENESS_STEPS)
-        _require_two_distinct_steps(steps)
         async with self._uow_factory() as uow:
+            issued_at = self._trusted_now()
             challenges = _require_challenge_repository(uow)
             challenge = await challenges.create(
                 kind=FACE_CHALLENGE_KIND,
                 binding=binding,
-                steps=steps,
                 issued_at=issued_at,
                 expires_at=issued_at + timedelta(seconds=FACE_LIVENESS_SECONDS),
             )
@@ -209,16 +213,21 @@ class FaceLivenessService:
         now: datetime,
     ) -> LivenessEvidence:
         del now
-        read_now = self._trusted_now()
-        async with self._uow_factory() as read_uow:
-            read_challenges = _require_challenge_repository(read_uow)
-            snapshot = await read_challenges.get_open_snapshot(challenge_id, read_now)
-            if snapshot.binding != binding:
-                await self._consume_failed(challenge_id, "face_challenge_binding")
-                raise PermissionError("face_challenge_binding")
-            if read_now >= snapshot.expires_at:
-                await self._consume_failed(challenge_id, "face_challenge_expired")
-                raise PermissionError("face_challenge_expired")
+        try:
+            async with self._uow_factory() as read_uow:
+                read_now = self._trusted_now()
+                read_challenges = _require_challenge_repository(read_uow)
+                snapshot = await read_challenges.get_open_snapshot(
+                    challenge_id,
+                    binding,
+                    read_now,
+                )
+        except FaceChallengeBindingMismatch:
+            await self._consume_failed(challenge_id, "face_challenge_binding")
+            raise PermissionError("face_challenge_binding") from None
+        if read_now >= snapshot.expires_at:
+            await self._consume_failed(challenge_id, "face_challenge_expired")
+            raise PermissionError("face_challenge_expired")
 
         bounded_observations = _canonical_liveness_observations(observations)
         observed = self._landmarks.classify_ordered_steps(bounded_observations)
@@ -226,10 +235,19 @@ class FaceLivenessService:
         async with self._uow_factory() as uow:
             final_now = self._trusted_now()
             challenges = _require_challenge_repository(uow)
-            challenge = await challenges.lock_open(challenge_id, final_now)
-            if (
-                challenge.binding != binding
-                or challenge.snapshot_commitment != snapshot.snapshot_commitment
+            try:
+                challenge = await challenges.lock_open(challenge_id, binding, final_now)
+            except FaceChallengeBindingMismatch:
+                await challenges.consume_failed(
+                    challenge_id,
+                    "face_challenge_changed",
+                    final_now,
+                )
+                await uow.commit()
+                raise PermissionError("face_challenge_changed") from None
+            if challenge.binding != binding or not hmac.compare_digest(
+                challenge.snapshot_commitment,
+                snapshot.snapshot_commitment,
             ):
                 await challenges.consume_failed(challenge.id, "face_challenge_changed", final_now)
                 await uow.commit()
@@ -243,7 +261,12 @@ class FaceLivenessService:
                 await uow.commit()
                 raise PermissionError("face_challenge_sequence")
 
-            await challenges.consume_success(challenge.id, final_now)
+            await challenges.consume_success(
+                challenge.id,
+                binding,
+                final_now,
+                expected_snapshot_commitment=snapshot.snapshot_commitment,
+            )
             await uow.commit()
             return LivenessEvidence(
                 accepted=True,
@@ -261,8 +284,7 @@ class FaceLivenessService:
         async with self._uow_factory() as uow:
             failure_now = self._trusted_now()
             challenges = _require_challenge_repository(uow)
-            challenge = await challenges.lock_open(challenge_id, failure_now)
-            await challenges.consume_failed(challenge.id, reason, failure_now)
+            await challenges.consume_failed(challenge_id, reason, failure_now)
             await uow.commit()
 
     def _trusted_now(self) -> datetime:

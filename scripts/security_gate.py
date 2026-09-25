@@ -1083,11 +1083,11 @@ class _ProductionSuppressionAuthority(
     async def __aenter__(self) -> PersistedSuppressionReceiptVerifier:
         from tuntun_core.adapters.keychain.macos import MacOSKeychainSecretProvider
         from tuntun_core.adapters.sqlcipher.engine import create_sqlcipher_engine
-        from tuntun_core.bootstrap.action_memory import build_sqlcipher_action_memory_runtime
-        from tuntun_core.bootstrap.container import (
-            build_task1_identity_container,
-            build_task1_sqlcipher_uow_factory,
+        from tuntun_core.bootstrap.action_memory import (
+            build_sqlcipher_action_evidence_authentication,
+            build_sqlcipher_action_evidence_runtime,
         )
+        from tuntun_core.bootstrap.container import build_task1_sqlcipher_uow_factory
         from tuntun_core.services.budget.evidence import BudgetEvidenceService
         from tuntun_core.services.identity.runtime import SecretProviderTask1IdentityKeyProvider
 
@@ -1107,17 +1107,16 @@ class _ProductionSuppressionAuthority(
             keys = SecretProviderTask1IdentityKeyProvider(provider).current_keys()
             uow_factory = build_task1_sqlcipher_uow_factory(engine, clock, keys)
             self._uow_factory = uow_factory
-            identity = build_task1_identity_container(
+            authentication = build_sqlcipher_action_evidence_authentication(
                 uow_factory,
                 clock,
                 keys,
-                action_authorities_installed=True,
             )
-            action_memory = build_sqlcipher_action_memory_runtime(
+            action_evidence = build_sqlcipher_action_evidence_runtime(
                 uow_factory,
                 clock,
                 keys,
-                identity_services=identity.identity_services,
+                authentication=authentication,
                 budget_evidence=BudgetEvidenceService(
                     keys.receipt.root_key,
                     keys.receipt.key_id,
@@ -1128,11 +1127,11 @@ class _ProductionSuppressionAuthority(
                 uow_factory=cast(_SuppressionUnitOfWorkFactory, uow_factory),
                 proposals=cast(
                     _ActionProposalReaderPort,
-                    action_memory.action_proposals,
+                    action_evidence.action_proposals,
                 ),
                 authentication=cast(
                     _ConsumedAuthenticationReaderPort,
-                    identity.identity_services.authentication,
+                    authentication,
                 ),
                 parameter_verifier=ActionParameterBindingVerifier(
                     keys.action_parameters.root_key,

@@ -1,6 +1,8 @@
 from __future__ import annotations
 
+import asyncio
 import hmac
+import logging
 import os
 import platform
 import pwd
@@ -18,12 +20,15 @@ from tuntun_contracts.audit import AuditDraft
 from tuntun_contracts.base import canonical_bytes, canonical_mapping_bytes
 from tuntun_contracts.commitments import commit_private
 from tuntun_core.services.actions.parameter_binding import ActionBindingVerifier
+from tuntun_core.services.auth.owner_recovery_epoch import read_current_owner_recovery_epoch_in_tx
 from tuntun_core.services.storage_time import parse_utc_storage, utc_storage
 from tuntun_core.services.transactions.identity_uow import (
     IdentityUnitOfWork,
     IdentityUnitOfWorkFactory,
 )
 from tuntun_core.services.transactions.protocols import UnitOfWorkProtocol
+
+_LOGGER = logging.getLogger(__name__)
 
 LOCAL_PRESENCE_PURPOSE_ID = "tuntun.local-presence.v1"
 _LOCAL_PRESENCE_SECONDS = 60
@@ -92,6 +97,160 @@ class MacOSGuiSession:
     screen_locked: bool
 
 
+@dataclass(frozen=True, slots=True)
+class _LocalConsoleSnapshot:
+    current_user: str
+    console_user: str
+    login_session_id: str
+    security_session: MacOSSecuritySession
+    gui_session: MacOSGuiSession
+    screen_sharing: bool
+    ssh_connection: bool
+
+    def observation(self, *, confirmed: bool = False) -> LocalConsoleObservation:
+        return LocalConsoleObservation(
+            interactive=(
+                self.current_user == self.console_user
+                and self.security_session.initialized
+                and self.security_session.has_graphic_access
+                and self.gui_session.on_console
+                and self.gui_session.login_done
+                and not self.gui_session.screen_locked
+            ),
+            remote=(self.ssh_connection or self.security_session.remote or self.screen_sharing),
+            ssh_connection=self.ssh_connection,
+            os_user_confirmed=confirmed,
+            login_session_id=f"{self.login_session_id}:{self.security_session.session_id}",
+        )
+
+
+class _PresenceAttempt:
+    def __init__(self) -> None:
+        self.lock = threading.Lock()
+        self.wake = threading.Event()
+        self.cancelled = False
+        self.closed = False
+        self.success = False
+
+    def cancel(self) -> None:
+        with self.lock:
+            self.cancelled = True
+            self.closed = True
+            self.success = False
+            self.wake.set()
+
+    def check(self) -> None:
+        with self.lock:
+            if self.cancelled:
+                raise RuntimeError("macos_local_authentication_cancelled")
+
+    def deny(self) -> None:
+        with self.lock:
+            self.closed = True
+            self.success = False
+            self.wake.set()
+
+    def reply(self, success: object, error: object) -> None:
+        del error
+        with self.lock:
+            if not self.closed:
+                self.success = success is True
+                self.closed = True
+                self.wake.set()
+
+    def result(self) -> bool:
+        with self.lock:
+            return self.closed and not self.cancelled and self.success
+
+
+class AsyncMacOSLocalConsoleInspector:
+    def __init__(
+        self,
+        inspector: MacOSLocalConsoleInspector | None = None,
+        *,
+        cleanup_seconds: float = 0.25,
+    ) -> None:
+        if type(cleanup_seconds) not in {int, float} or not 0 <= cleanup_seconds <= 1:
+            raise ValueError("local presence cleanup must be bounded")
+        self._inspector = inspector or MacOSLocalConsoleInspector()
+        self._cleanup_seconds = float(cleanup_seconds)
+        self._worker: asyncio.Task[LocalConsoleObservation] | None = None
+        self._worker_terminal: threading.Event | None = None
+        self._loop: asyncio.AbstractEventLoop | None = None
+
+    def _finished(self, worker: asyncio.Task[LocalConsoleObservation]) -> None:
+        if not worker.cancelled():
+            worker.exception()
+        if (
+            self._worker is worker
+            and self._worker_terminal is not None
+            and self._worker_terminal.is_set()
+        ):
+            self._worker = None
+            self._worker_terminal = None
+
+    async def observe(self) -> LocalConsoleObservation:
+        loop = asyncio.get_running_loop()
+        if self._loop is not None and self._loop is not loop:
+            raise RuntimeError("macos_local_presence_loop_changed")
+        self._loop = loop
+        if self._worker is not None:
+            if self._worker_terminal is None or not self._worker_terminal.is_set():
+                raise RuntimeError("macos_local_presence_busy")
+            if self._worker.done():
+                self._finished(self._worker)
+            else:
+                raise RuntimeError("macos_local_presence_busy")
+        attempt = _PresenceAttempt()
+        terminal = threading.Event()
+
+        def run() -> LocalConsoleObservation:
+            try:
+                attempt.check()
+                return self._inspector._observe(attempt)
+            except BaseException as worker_error:
+                # The asyncio wrapper can be cancelled while this thread keeps
+                # running. Observe failures here, independently of that wrapper.
+                with attempt.lock:
+                    acknowledged_cancellation = (
+                        attempt.cancelled
+                        and type(worker_error) is RuntimeError
+                        and worker_error.args == ("macos_local_authentication_cancelled",)
+                    )
+                if acknowledged_cancellation:
+                    _LOGGER.debug("local presence worker acknowledged cancellation")
+                else:
+                    _LOGGER.error("local presence worker failed")
+                raise
+            finally:
+                terminal.set()
+
+        worker = asyncio.create_task(asyncio.to_thread(run))
+        self._worker = worker
+        self._worker_terminal = terminal
+        worker.add_done_callback(self._finished)
+        try:
+            observation = await asyncio.shield(worker)
+            attempt.check()
+            return observation
+        except asyncio.CancelledError as cancelled:
+            attempt.cancel()
+            try:
+                await asyncio.wait_for(asyncio.shield(worker), self._cleanup_seconds)
+            except TimeoutError:
+                cancelled.add_note("local presence worker drain deadline reached")
+            except asyncio.CancelledError:
+                cancelled.add_note("local presence worker drain interrupted")
+            except RuntimeError as cleanup_error:
+                if str(cleanup_error) == "macos_local_authentication_cancelled":
+                    cancelled.add_note("local presence worker acknowledged cancellation")
+                else:
+                    cancelled.add_note("local presence worker ended with a cleanup failure")
+            except Exception:
+                cancelled.add_note("local presence worker ended with a cleanup failure")
+            raise
+
+
 class MacOSLocalUserPresenceVerifier:
     """Bounded adapter for fresh macOS user-presence confirmation."""
 
@@ -110,10 +269,23 @@ class MacOSLocalUserPresenceVerifier:
             raise TypeError("local authentication evaluator must be callable")
         self._localized_reason = localized_reason
         self._timeout_seconds = float(timeout_seconds)
-        self._evaluator = evaluator or _evaluate_macos_local_authentication
+        self._evaluator = evaluator
 
     def verify(self) -> None:
-        if not self._evaluator(self._localized_reason, self._timeout_seconds):
+        self._verify(None)
+
+    def _verify(self, attempt: _PresenceAttempt | None) -> None:
+        if attempt is not None:
+            attempt.check()
+        if self._evaluator is None:
+            accepted = _evaluate_macos_local_authentication(
+                self._localized_reason, self._timeout_seconds, attempt=attempt
+            )
+        else:
+            accepted = self._evaluator(self._localized_reason, self._timeout_seconds)
+        if attempt is not None:
+            attempt.check()
+        if not accepted:
             raise PermissionError("macos_local_user_presence_denied")
 
 
@@ -162,6 +334,37 @@ class MacOSLocalConsoleInspector:
         self._presence_verifier = presence_verifier or MacOSLocalUserPresenceVerifier()
 
     def observe(self) -> LocalConsoleObservation:
+        return self._observe(None)
+
+    def _observe(self, attempt: _PresenceAttempt | None) -> LocalConsoleObservation:
+        if attempt is not None:
+            attempt.check()
+        before = self._sample()
+        if attempt is not None:
+            attempt.check()
+        observation = before.observation()
+        if not observation.interactive or observation.remote:
+            return observation
+        try:
+            if (
+                attempt is not None
+                and type(self._presence_verifier) is MacOSLocalUserPresenceVerifier
+            ):
+                self._presence_verifier._verify(attempt)
+            else:
+                self._presence_verifier.verify()
+        except (PermissionError, RuntimeError):
+            if attempt is not None:
+                attempt.check()
+            return observation
+        if attempt is not None:
+            attempt.check()
+        after = self._sample()
+        if attempt is not None:
+            attempt.check()
+        return after.observation(confirmed=after == before)
+
+    def _sample(self) -> _LocalConsoleSnapshot:
         system_name = self._platform_name()
         if type(system_name) is not str or system_name != "Darwin":
             raise RuntimeError("macos_local_console_required")
@@ -184,28 +387,14 @@ class MacOSLocalConsoleInspector:
             "macos screen sharing state",
         )
         ssh_connection = any(bool(self._environment.get(key)) for key in _REMOTE_ENVIRONMENT_KEYS)
-        remote = ssh_connection or security_session.remote or screen_sharing
-        interactive = (
-            current_user == console_user
-            and security_session.initialized
-            and security_session.has_graphic_access
-            and gui_session.on_console
-            and gui_session.login_done
-            and not gui_session.screen_locked
-        )
-        os_user_confirmed = False
-        if interactive and not remote:
-            try:
-                self._presence_verifier.verify()
-                os_user_confirmed = True
-            except (PermissionError, RuntimeError):
-                os_user_confirmed = False
-        return LocalConsoleObservation(
-            interactive=interactive,
-            remote=remote,
+        return _LocalConsoleSnapshot(
+            current_user=current_user,
+            console_user=console_user,
+            login_session_id=login_session_id,
+            security_session=security_session,
+            gui_session=gui_session,
+            screen_sharing=screen_sharing,
             ssh_connection=ssh_connection,
-            os_user_confirmed=os_user_confirmed,
-            login_session_id=f"{login_session_id}:{security_session.session_id}",
         )
 
     @staticmethod
@@ -420,6 +609,10 @@ class LocalPresenceService:
     def uow_factory(self) -> IdentityUnitOfWork:
         return self._uow_factory()
 
+    def require_uow_factory(self, factory: object) -> None:
+        if factory is not self._uow_factory:
+            raise TypeError("owner_lockout_presence_factory_mismatch")
+
     async def issue(
         self,
         console: LocalConsoleObservation,
@@ -438,6 +631,15 @@ class LocalPresenceService:
             )
             raise
         now = _require_aware_time(self._clock.now(), "local presence issue clock")
+        async with self._uow_factory() as uow:
+            recovery_generation = await uow.run_sync(
+                lambda tx: _local_presence_recovery_generation(
+                    tx,
+                    household_id=binding.household_id,
+                    subject_id=cast(UUID, binding.subject_id),
+                )
+            )
+            await uow.rollback()
         nonce = self._nonce_factory(_NONCE_BYTES)
         if type(nonce) is not bytes or len(nonce) != _NONCE_BYTES:
             raise RuntimeError("local_presence_nonce_invalid")
@@ -475,6 +677,7 @@ class LocalPresenceService:
                     receipt=receipt,
                     payload_json=payload_json,
                     binding_json=canonical_bytes(binding),
+                    expected_recovery_generation=recovery_generation,
                 )
             )
             await self._audit.append(
@@ -494,7 +697,7 @@ class LocalPresenceService:
             await uow.commit()
         return receipt
 
-    async def verify(
+    def _verify_receipt_without_denial_audit(
         self,
         receipt: LocalPresenceReceipt,
         binding: ActionBinding,
@@ -502,28 +705,39 @@ class LocalPresenceService:
         receipt = _require_presence_receipt(receipt)
         binding = _require_presence_binding(binding)
         try:
-            try:
-                self._bindings.require_exact(receipt.binding, binding)
-            except PermissionError as error:
-                raise PermissionError("local_presence_binding_mismatch") from error
-            if (
-                receipt.household_id != binding.household_id
-                or receipt.subject_id != binding.subject_id
-                or receipt.purpose_id != LOCAL_PRESENCE_PURPOSE_ID
-                or receipt.issued_at >= receipt.expires_at
-            ):
-                raise PermissionError("local_presence_binding_mismatch")
-            now = _require_aware_time(self._clock.now(), "local presence verify clock")
-            if receipt.expires_at <= now:
-                raise PermissionError("local_presence_receipt_expired")
-            payload_json = _payload_for_receipt(receipt)
-            if not self._authority.verify(
-                key_id=receipt.key_id,
-                purpose_id=receipt.purpose_id,
-                payload_json=payload_json,
-                signature=receipt.signature,
-            ):
-                raise PermissionError("local_presence_signature_invalid")
+            self._bindings.require_exact(receipt.binding, binding)
+        except PermissionError as error:
+            raise PermissionError("local_presence_binding_mismatch") from error
+        if (
+            receipt.household_id != binding.household_id
+            or receipt.subject_id != binding.subject_id
+            or receipt.purpose_id != LOCAL_PRESENCE_PURPOSE_ID
+            or receipt.issued_at >= receipt.expires_at
+        ):
+            raise PermissionError("local_presence_binding_mismatch")
+        now = _require_aware_time(self._clock.now(), "local presence verify clock")
+        if receipt.expires_at <= now:
+            raise PermissionError("local_presence_receipt_expired")
+        payload_json = _payload_for_receipt(receipt)
+        if not self._authority.verify(
+            key_id=receipt.key_id,
+            purpose_id=receipt.purpose_id,
+            payload_json=payload_json,
+            signature=receipt.signature,
+        ):
+            raise PermissionError("local_presence_signature_invalid")
+        return receipt
+
+    async def verify(
+        self,
+        receipt: LocalPresenceReceipt,
+        binding: ActionBinding,
+    ) -> LocalPresenceReceipt:
+        # Keep malformed input validation outside the audited-denial try, as today.
+        receipt = _require_presence_receipt(receipt)
+        binding = _require_presence_binding(binding)
+        try:
+            return self._verify_receipt_without_denial_audit(receipt, binding)
         except PermissionError as error:
             await self._record_denial(
                 "auth.local_presence.verify_denied",
@@ -536,15 +750,47 @@ class LocalPresenceService:
                 },
             )
             raise
-        return receipt
+
+    async def _append_verification_denial_in_uow(
+        self,
+        uow: IdentityUnitOfWork,
+        receipt: LocalPresenceReceipt,
+        binding: ActionBinding,
+        reason_code: str,
+    ) -> None:
+        await self._audit.append(
+            uow,
+            self._audit_draft(
+                "auth.local_presence.verify_denied",
+                "deny",
+                reason_code,
+                receipt.binding,
+                correlation_id=receipt.receipt_id,
+                payload={
+                    "receipt_id": str(receipt.receipt_id),
+                    "supplied_action_name": binding.action_name,
+                },
+            ),
+        )
 
     async def consume_verified_in_uow(
         self,
         uow: IdentityUnitOfWork,
         receipt: LocalPresenceReceipt,
     ) -> None:
+        await self._consume_verified_in_uow_at(uow, receipt, now=self._clock.now())
+
+    async def _consume_verified_in_uow_at(
+        self,
+        uow: IdentityUnitOfWork,
+        receipt: LocalPresenceReceipt,
+        *,
+        now: datetime,
+    ) -> None:
         receipt = _require_presence_receipt(receipt)
-        now = _require_aware_time(self._clock.now(), "local presence consume clock")
+        now = _require_aware_time(now, "local presence consume clock")
+        if now < receipt.issued_at:
+            raise PermissionError("local_presence_receipt_not_yet_valid")
         if receipt.expires_at <= now:
             raise PermissionError("local_presence_receipt_expired")
         await uow.run_sync(
@@ -703,12 +949,18 @@ def _macos_security_flag(security_module: object, name: str, bits: int) -> bool:
 def _evaluate_macos_local_authentication(
     localized_reason: str,
     timeout_seconds: float,
+    *,
+    attempt: _PresenceAttempt | None = None,
 ) -> bool:
+    state = attempt or _PresenceAttempt()
+    state.check()
     try:
         import LocalAuthentication
     except Exception:
         raise RuntimeError("macos_local_authentication_unavailable") from None
+    context = None
     try:
+        state.check()
         context = LocalAuthentication.LAContext.alloc().init()
         policy = LocalAuthentication.LAPolicyDeviceOwnerAuthentication
         can_evaluate = context.canEvaluatePolicy_error_(policy, None)
@@ -716,22 +968,27 @@ def _evaluate_macos_local_authentication(
             can_evaluate = can_evaluate[0]
         if can_evaluate is not True:
             raise RuntimeError("macos_local_authentication_unavailable")
-        completed = threading.Event()
-        result: dict[str, bool] = {}
-
-        def reply(success: object, error: object) -> None:
-            del error
-            result["success"] = success is True
-            completed.set()
-
-        context.evaluatePolicy_localizedReason_reply_(policy, localized_reason, reply)
-        if not completed.wait(timeout_seconds):
+        state.check()
+        context.evaluatePolicy_localizedReason_reply_(policy, localized_reason, state.reply)
+        if not state.wake.wait(timeout_seconds):
+            state.deny()
             raise RuntimeError("macos_local_authentication_timeout")
-        return result.get("success") is True
+        state.check()
+        return state.result()
     except RuntimeError:
         raise
     except Exception:
         raise RuntimeError("macos_local_authentication_unavailable") from None
+    finally:
+        # Preserve a successful result, but seal exceptional/no-reply paths.
+        with state.lock:
+            state.closed = True
+        if context is not None:
+            try:
+                context.invalidate()
+            except Exception:
+                state.deny()
+                raise RuntimeError("macos_local_authentication_unavailable") from None
 
 
 def _console_denial_payload(console: object) -> Mapping[str, object]:
@@ -836,12 +1093,15 @@ def _insert_presence_receipt(
     receipt: LocalPresenceReceipt,
     payload_json: bytes,
     binding_json: bytes,
+    expected_recovery_generation: int | None,
 ) -> None:
-    _require_current_local_presence_subject(
+    current_generation = _local_presence_recovery_generation(
         tx,
         household_id=receipt.household_id,
         subject_id=receipt.subject_id,
     )
+    if current_generation != expected_recovery_generation:
+        raise PermissionError("owner_lockout_recovery_generation_changed")
     tx.exec_driver_sql(
         "INSERT INTO local_presence_receipts "
         "(id,household_id,subject_id,binding_json,payload_json,purpose_id,key_id,"
@@ -929,12 +1189,25 @@ def _consume_presence_receipt(
         raise PermissionError("local_presence_receipt_consumed")
 
 
+def _local_presence_recovery_generation(
+    tx: UnitOfWorkProtocol, *, household_id: UUID, subject_id: UUID
+) -> int | None:
+    profile_class = _require_current_local_presence_subject(
+        tx, household_id=household_id, subject_id=subject_id
+    )
+    if profile_class == "adult":
+        return None
+    return read_current_owner_recovery_epoch_in_tx(
+        tx, household_id=household_id, subject_id=subject_id
+    )
+
+
 def _require_current_local_presence_subject(
     tx: UnitOfWorkProtocol,
     *,
     household_id: UUID,
     subject_id: UUID,
-) -> None:
+) -> str:
     row = (
         tx.exec_driver_sql(
             "SELECT profile_class,active,revoked_at FROM subjects WHERE household_id=? AND id=?",
@@ -945,8 +1218,10 @@ def _require_current_local_presence_subject(
     )
     if row is None or int(str(row["active"])) != 1 or row["revoked_at"] is not None:
         raise PermissionError("current_subject_authority_required")
-    if str(row["profile_class"]) not in {"owner", "adult"}:
+    profile_class = str(row["profile_class"])
+    if profile_class not in {"owner", "adult"}:
         raise PermissionError("adult_local_presence_required")
+    return profile_class
 
 
 def _blob(value: object) -> bytes:

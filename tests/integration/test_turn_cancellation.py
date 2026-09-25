@@ -33,6 +33,22 @@ class _BudgetFake:
         return ()
 
 
+class _DrainObservingBudget(_BudgetFake):
+    def __init__(self, work_drained: asyncio.Event) -> None:
+        super().__init__()
+        self._work_drained = work_drained
+        self.invoked = asyncio.Event()
+        self.observed_scan_drained: list[bool] = []
+
+    async def reconcile_turn(
+        self,
+        request: BudgetReconciliationRequest,
+    ) -> tuple[()]:
+        self.observed_scan_drained.append(self._work_drained.is_set())
+        self.invoked.set()
+        return await super().reconcile_turn(request)
+
+
 class _ReachyFake:
     def __init__(self) -> None:
         self.stopped_turns: list[UUID | None] = []
@@ -433,6 +449,131 @@ async def test_physical_stop_invokes_reachy_before_cancelling_tracked_work() -> 
 
 
 @pytest.mark.asyncio
+async def test_budget_reconciliation_starts_only_after_registered_work_drains(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    cleanup_entered = asyncio.Event()
+    allow_cleanup_finish = asyncio.Event()
+    work_drained = asyncio.Event()
+    join_stage_entered = asyncio.Event()
+    reconciliation_spawned = asyncio.Event()
+    budget = _DrainObservingBudget(work_drained)
+    coordinator = _coordinator(budget=budget)
+    turn_id = uuid4()
+    await coordinator.start(turn_id)
+
+    async def registered_work() -> None:
+        try:
+            await asyncio.Event().wait()
+        except asyncio.CancelledError:
+            cleanup_entered.set()
+            await allow_cleanup_finish.wait()
+        finally:
+            work_drained.set()
+
+    task = asyncio.create_task(registered_work())
+    coordinator.track_task(turn_id, task)
+    original_join = coordinator._join_tracked
+    original_spawn = coordinator._spawn_owned
+
+    async def observe_join_stage(
+        observed_turn_id: UUID,
+        tasks: tuple[asyncio.Task[Any], ...],
+    ) -> tuple[asyncio.Task[Any], ...]:
+        join_stage_entered.set()
+        return await original_join(observed_turn_id, tasks)
+
+    def observe_spawn(
+        factory: Any,
+        *,
+        name: str,
+    ) -> asyncio.Task[Any]:
+        spawned = original_spawn(factory, name=name)
+        if name.startswith("budget_reconciliation:"):
+            reconciliation_spawned.set()
+        return spawned
+
+    monkeypatch.setattr(coordinator, "_join_tracked", observe_join_stage)
+    monkeypatch.setattr(coordinator, "_spawn_owned", observe_spawn)
+    cancellation = asyncio.create_task(coordinator.cancel(turn_id, "privacy"))
+    try:
+        await asyncio.wait_for(cleanup_entered.wait(), timeout=1)
+        await asyncio.wait_for(join_stage_entered.wait(), timeout=1)
+        if reconciliation_spawned.is_set():
+            await asyncio.wait_for(budget.invoked.wait(), timeout=1)
+        allow_cleanup_finish.set()
+        await asyncio.wait_for(task, timeout=1)
+        await asyncio.wait_for(cancellation, timeout=1)
+    finally:
+        allow_cleanup_finish.set()
+        await asyncio.wait_for(
+            asyncio.gather(task, cancellation, return_exceptions=True),
+            timeout=1,
+        )
+
+    assert budget.observed_scan_drained == [True]
+    assert coordinator.state is CoordinatorState.IDLE
+    assert coordinator.active_turn_id() is None
+
+
+@pytest.mark.asyncio
+async def test_failed_empty_join_blocks_release_without_budget_scan(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    budget = _BudgetFake()
+    coordinator = _coordinator(budget=budget)
+    turn_id = uuid4()
+    await coordinator.start(turn_id)
+
+    async def fail_join(
+        observed_turn_id: UUID,
+        tasks: tuple[asyncio.Task[Any], ...],
+    ) -> tuple[asyncio.Task[Any], ...]:
+        del observed_turn_id, tasks
+        raise RuntimeError("injected join observation failure")
+
+    monkeypatch.setattr(coordinator, "_join_tracked", fail_join)
+
+    with pytest.raises(SafetyBlockedError, match="tracked_task_restart_required"):
+        await coordinator.cancel(turn_id, "privacy")
+
+    assert coordinator.state is CoordinatorState.SAFETY_BLOCKED
+    assert coordinator.active_turn_id() == turn_id
+    assert budget.reconciliations == []
+
+
+@pytest.mark.asyncio
+async def test_failed_physical_safety_still_reconciles_after_successful_drain() -> None:
+    work_drained = asyncio.Event()
+    budget = _DrainObservingBudget(work_drained)
+    coordinator = TurnCoordinator(
+        budget=budget,
+        reachy=_SafetyCaseReachy("raise"),
+        clock=FakeClock(datetime(2026, 8, 27, tzinfo=UTC)),
+        safety_retry_limit=1,
+    )
+    turn_id = uuid4()
+    await coordinator.start(turn_id)
+
+    async def registered_work() -> None:
+        try:
+            await asyncio.Event().wait()
+        finally:
+            work_drained.set()
+
+    task = asyncio.create_task(registered_work())
+    coordinator.track_task(turn_id, task)
+
+    with pytest.raises(SafetyBlockedError, match="owner_recovery_required"):
+        await coordinator.cancel(turn_id, "privacy")
+
+    await asyncio.wait_for(asyncio.gather(task, return_exceptions=True), timeout=1)
+    assert budget.observed_scan_drained == [True]
+    assert coordinator.state is CoordinatorState.SAFETY_BLOCKED
+    assert coordinator.active_turn_id() == turn_id
+
+
+@pytest.mark.asyncio
 async def test_late_work_registration_is_rejected_after_cancel_publication() -> None:
     reachy = _GatedReachy()
     coordinator = _coordinator(reachy=reachy)
@@ -565,8 +706,9 @@ async def test_tracked_task_timeout_remains_blocked_until_task_is_terminal() -> 
 
     proof = object()
     owner = _OwnerRecoveryFake(proof)
+    budget = _BudgetFake()
     coordinator = TurnCoordinator(
-        budget=_BudgetFake(),
+        budget=budget,
         reachy=_ReachyFake(),
         clock=FakeClock(datetime(2026, 8, 27, tzinfo=UTC)),
         owner_recovery=owner,
@@ -581,10 +723,12 @@ async def test_tracked_task_timeout_remains_blocked_until_task_is_terminal() -> 
         await coordinator.cancel(turn_id, "privacy")
     assert coordinator.requires_process_restart is False
     assert coordinator.active_turn_id() == turn_id
+    assert budget.reconciliations == []
 
     release.set()
     await asyncio.wait_for(asyncio.gather(task, return_exceptions=True), timeout=1)
     await coordinator.recover_safety_block(turn_id, proof)
+    assert len(budget.reconciliations) == 1
     assert coordinator.state is CoordinatorState.IDLE
 
 

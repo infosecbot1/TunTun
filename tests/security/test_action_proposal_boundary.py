@@ -25,6 +25,7 @@ from tuntun_core.offline.actions import (
     OfflineTimerDraftMapper,
     OfflineTurnRequestContextFactory,
 )
+from tuntun_core.services.actions.approval_evidence import ApprovalEvidenceCommitments
 from tuntun_core.services.actions.parameter_binding import (
     ActionBindingVerifier,
     ActionResourceScopeBuilder,
@@ -32,8 +33,11 @@ from tuntun_core.services.actions.parameter_binding import (
 from tuntun_core.services.actions.proposals import ActionProposalService
 from tuntun_core.services.actions.provenance import ActionProposalProvenance
 from tuntun_core.services.actions.validator import ActionValidator
+from tuntun_core.services.identity.runtime import PrivateCommitmentService
 from tuntun_core.services.personalized_turn_context import ActiveSessionContext
 from tuntun_core.services.policy.action_registry import ActionRegistry
+
+from tests.identity_support import task1_test_identity_keys
 
 _NOW = datetime(2026, 9, 4, 19, 0, tzinfo=UTC)
 
@@ -143,7 +147,7 @@ class _ActionProposals:
         self.lookups += 1
         return self.rows_by_scope.get(scope)
 
-    async def insert(self, row):
+    async def insert(self, row, *, now):
         self.insert_count += 1
         self.rows_by_scope[row.idempotency_scope] = row
         self.rows_by_id[row.proposal_id] = row
@@ -290,6 +294,20 @@ def _non_proposal_draft(action_name: str):
     )
 
 
+class _ApprovalEvidence:
+    def __init__(self):
+        self.requests = {}
+
+    async def put_request_in_uow(self, uow, value):
+        self.requests[value.key] = value
+
+    async def require_existing_request_in_uow(self, uow, *, key, household_id):
+        value = self.requests.get(key)
+        if value is not None and value.household_id != household_id:
+            raise ValueError("approval scope mismatch")
+        return value
+
+
 def _service(context: ProposalContext, clock: object | None = None):
     active_clock = _Clock() if clock is None else clock
     proposals = _ActionProposals()
@@ -299,6 +317,10 @@ def _service(context: ProposalContext, clock: object | None = None):
     uow = _Uow(profiles, proposals)
     provenance = ActionProposalProvenance(b"p" * 32, key_id="provenance-test-v1")
     service = ActionProposalService(
+        approval_evidence=_ApprovalEvidence(),
+        approval_commitments=ApprovalEvidenceCommitments(
+            PrivateCommitmentService(task1_test_identity_keys().action_parameters)
+        ),
         validator=ActionValidator(
             ActionRegistry.default(),
             ActionResourceScopeBuilder(),
@@ -317,6 +339,36 @@ def _service(context: ProposalContext, clock: object | None = None):
         clock=active_clock,
     )
     return service, provenance, evidence, audit, uow
+
+
+@pytest.mark.asyncio
+async def test_stage_samples_fresh_time_at_proposal_insert(monkeypatch) -> None:
+    context = _context()
+    clock = _MutableClock()
+    service, provenance, _, _, uow = _service(context, clock)
+    draft = _draft()
+    provenance.attach_local(draft, context, source_receipt_id=uuid4(), origin="local")
+    repository = uow.action_proposals
+    original_lookup = repository.find_scope_locked
+    original_insert = repository.insert
+    observed = []
+
+    async def lookup(scope):
+        result = await original_lookup(scope)
+        clock.advance(timedelta(seconds=1))
+        return result
+
+    async def insert(row, *, now=None):
+        observed.append((row.created_at, now))
+        await original_insert(row, now=now)
+
+    monkeypatch.setattr(repository, "find_scope_locked", lookup)
+    monkeypatch.setattr(repository, "insert", insert)
+    await service.stage(draft, context)
+
+    assert observed == [(_NOW, _NOW + timedelta(seconds=1))]
+    assert repository.insert_count == 1
+    assert uow.commits == 1
 
 
 @pytest.mark.asyncio

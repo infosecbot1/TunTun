@@ -166,6 +166,22 @@ class ManagedBackup:
 
 
 @dataclass(frozen=True, slots=True)
+class FailedBackupCreation:
+    backup_id: UUID
+    path: Path
+    created_at: datetime
+    completed_at: datetime
+    state: Literal["failed"] = "failed"
+    integrity_state: Literal["failed"] = "failed"
+    confirmation_label: None = None
+    manifest: None = None
+    manifest_sha256: None = None
+    verified_at: None = None
+    restore_run_id: None = None
+    restored_at: None = None
+
+
+@dataclass(frozen=True, slots=True)
 class BackupVerificationResult:
     backup_id: UUID
     manifest_sha256: str
@@ -282,7 +298,7 @@ class BackupCatalogPort(Protocol):
         restore_id: UUID | None = None,
     ) -> None: ...
 
-    async def list_backups(self) -> tuple[ManagedBackup, ...]: ...
+    async def list_backups(self) -> tuple[ManagedBackup | FailedBackupCreation, ...]: ...
 
     async def require_backup(self, backup_id: UUID) -> ManagedBackup: ...
 
@@ -352,6 +368,8 @@ class InMemoryManagedBackupCatalog:
     def __init__(self, *, clock: Callable[[], datetime] | None = None) -> None:
         self._clock = clock or _utc_now
         self._backups: dict[UUID, ManagedBackup] = {}
+        self._pending_creates: dict[UUID, tuple[BackupCreateCommand, datetime]] = {}
+        self._failed_creates: dict[UUID, FailedBackupCreation] = {}
         self._create_idempotency: dict[UUID, UUID] = {}
 
     async def begin_create(self, command: BackupCreateCommand) -> ManagedBackup | None:
@@ -364,7 +382,16 @@ class InMemoryManagedBackupCatalog:
             if existing.state == "failed":
                 raise PermissionError("managed_backup_create_failed")
             return existing
+        if command.backup_id in self._failed_creates:
+            if self._create_idempotency.get(command.backup_id) != command.idempotency_key:
+                raise PermissionError("managed_backup_idempotency_conflict")
+            raise PermissionError("managed_backup_create_failed")
+        if command.backup_id in self._pending_creates:
+            if self._create_idempotency.get(command.backup_id) != command.idempotency_key:
+                raise PermissionError("managed_backup_idempotency_conflict")
+            return None
         self._create_idempotency[command.backup_id] = command.idempotency_key
+        self._pending_creates[command.backup_id] = (command, self._clock())
         return None
 
     async def complete_create(
@@ -377,6 +404,8 @@ class InMemoryManagedBackupCatalog:
         content_profile_ids: Sequence[UUID] | None = None,
     ) -> ManagedBackup:
         del content_profile_ids
+        if command.backup_id in self._failed_creates:
+            raise PermissionError("managed_backup_create_failed")
         now = self._clock()
         record = ManagedBackup(
             backup_id=command.backup_id,
@@ -390,6 +419,7 @@ class InMemoryManagedBackupCatalog:
             completed_at=now,
         )
         self._backups[record.backup_id] = record
+        self._pending_creates.pop(record.backup_id, None)
         self._create_idempotency[record.backup_id] = command.idempotency_key
         return record
 
@@ -414,11 +444,24 @@ class InMemoryManagedBackupCatalog:
                 state="failed",
                 integrity_state="failed",
             )
+            return
+        if restore_id is not None or backup_id in self._failed_creates:
+            return
+        pending = self._pending_creates.pop(backup_id, None)
+        if pending is None:
+            return
+        command, created_at = pending
+        self._failed_creates[backup_id] = FailedBackupCreation(
+            backup_id=backup_id,
+            path=command.destination,
+            created_at=created_at,
+            completed_at=self._clock(),
+        )
 
-    async def list_backups(self) -> tuple[ManagedBackup, ...]:
+    async def list_backups(self) -> tuple[ManagedBackup | FailedBackupCreation, ...]:
         return tuple(
             sorted(
-                self._backups.values(),
+                (*self._backups.values(), *self._failed_creates.values()),
                 key=lambda backup: (backup.created_at, backup.backup_id.int),
                 reverse=True,
             )
@@ -743,10 +786,13 @@ class BackupService:
                 content_profile_ids=content_profile_ids,
             )
         except BaseException as error:
-            await self._catalog.mark_failed(command.backup_id, type(error).__name__)
+            try:
+                await self._catalog.mark_failed(command.backup_id, type(error).__name__)
+            except Exception:
+                error.add_note("backup failure state persistence failed")
             raise
 
-    async def list(self) -> tuple[ManagedBackup, ...]:
+    async def list(self) -> tuple[ManagedBackup | FailedBackupCreation, ...]:
         return await self._catalog.list_backups()
 
     async def verify(
@@ -830,11 +876,20 @@ class BackupService:
             )
             return receipt
         except BaseException as error:
-            await self._catalog.mark_failed(
-                command.backup_id,
-                type(error).__name__,
-                restore_id=command.idempotency_key,
+            from tuntun_core.services.data_lifecycle.restore_reconciliation import (
+                restore_requires_reconciliation,
             )
+
+            if restore_requires_reconciliation(error):
+                raise
+            try:
+                await self._catalog.mark_failed(
+                    command.backup_id,
+                    type(error).__name__,
+                    restore_id=command.idempotency_key,
+                )
+            except Exception:
+                error.add_note("backup failure state persistence failed")
             raise
 
     async def read_private_key_again(self, recipient_id: str) -> None:
@@ -1543,6 +1598,7 @@ __all__ = [
     "BackupSwitcherPort",
     "BackupVerificationResult",
     "BackupVerifyCommand",
+    "FailedBackupCreation",
     "FailClosedBackupOperations",
     "InMemoryBackupRecipientRepository",
     "InMemoryManagedBackupCatalog",

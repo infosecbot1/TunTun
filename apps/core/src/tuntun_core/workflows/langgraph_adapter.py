@@ -21,6 +21,7 @@ from tuntun_core.workflows.conversation import (
     TurnOutcome,
     TurnRequest,
     WorkflowPorts,
+    _release_context_preparation,
     _require_controlled_search,
     _require_provider_egress,
 )
@@ -216,7 +217,10 @@ class LangGraphConversationEngine:
             context = self.ephemeral.get(turn_id)
         except BaseException:
             return False
-        return type(context.get(_SEARCH_BRANCH_KEY)) is ControlledSearchPlannedBranch
+        branch = context.get(_SEARCH_BRANCH_KEY)
+        return type(branch) is ControlledSearchPlannedBranch or (
+            context.get(_SEARCH_DECISION_STARTED_KEY) is True and branch is None
+        )
 
     async def _close_controlled_search_once(
         self,
@@ -301,6 +305,11 @@ class LangGraphConversationEngine:
             raise
         finally:
             cleanup_errors: list[BaseException] = []
+            try:
+                _release_context_preparation(self._context_provider, turn_id)
+            except BaseException as error:
+                cleanup_errors.append(error)
+                self.cleanup_reason_codes.append("context_preparation_release_failed")
             cancellation_observed = False
             if ephemeral_written:
                 cleanup_context: dict[str, object] | None = None

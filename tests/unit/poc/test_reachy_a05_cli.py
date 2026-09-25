@@ -44,6 +44,14 @@ EDGE_WAKE_MODULE = (
     b'if __name__ == "__main__":\n'
     b"    raise SystemExit(main())\n"
 )
+EDGE_WAKE_PLAYBACK_MODULE = (
+    b"def main():\n"
+    b"    return 0\n\n"
+    b"def wake_playback():\n"
+    b"    raise SystemExit(main())\n\n"
+    b'if __name__ == "__main__":\n'
+    b"    raise SystemExit(main())\n"
+)
 
 
 def _wheel_bytes(
@@ -60,6 +68,7 @@ def _wheel_bytes(
             archive.writestr("tuntun_edge/cli/__init__.py", b"")
             archive.writestr("tuntun_edge/cli/ptt.py", EDGE_PTT_MODULE)
             archive.writestr("tuntun_edge/cli/wake.py", EDGE_WAKE_MODULE)
+            archive.writestr("tuntun_edge/cli/wake_playback.py", EDGE_WAKE_PLAYBACK_MODULE)
     return output.getvalue()
 
 

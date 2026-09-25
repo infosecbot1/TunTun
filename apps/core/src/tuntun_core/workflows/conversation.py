@@ -10,7 +10,11 @@ from uuid import UUID
 from tuntun_contracts.base import Commitment
 from tuntun_contracts.search import SearchRouteAuthorization, WebModeDecision
 from tuntun_core.domain.offline import ConsentChallenge
-from tuntun_core.services.personalized_turn_context import ProviderTurnContext, TranscribedTurn
+from tuntun_core.services.personalized_turn_context import (
+    PersonalizedTurnContextProvider,
+    ProviderTurnContext,
+    TranscribedTurn,
+)
 from tuntun_core.services.providers.route_authorization import (
     ConsentEvidenceReader,
     ConsentReceiptAttachable,
@@ -23,6 +27,11 @@ from tuntun_core.services.sessions.turn_coordinator import (
     route_post_wake,
 )
 from tuntun_core.workflows.ephemeral_turn_context import EphemeralTurnContext
+
+
+def _release_context_preparation(provider: object, turn_id: UUID) -> None:
+    if type(provider) is PersonalizedTurnContextProvider:
+        provider.on_turn_ended(turn_id)
 
 
 @dataclass(frozen=True, slots=True)
@@ -480,6 +489,10 @@ class LinearConversationEngine:
             raise
         finally:
             cleanup_error: BaseException | None = None
+            try:
+                _release_context_preparation(self._context_provider, turn.turn_id)
+            except BaseException as error:
+                cleanup_error = error
             decision_failed_before_branch = (
                 primary_error is not None and search_decision_started and search_branch is None
             )
@@ -502,8 +515,11 @@ class LinearConversationEngine:
                     controlled_search.close_turn(turn.turn_id, reason)
                 )
                 if close_error is not None:
-                    cleanup_error = close_error
-                elif cancellation_observed and primary_error is None:
+                    if cleanup_error is None:
+                        cleanup_error = close_error
+                    else:
+                        cleanup_error.add_note("additional controlled search close failure")
+                elif cancellation_observed and primary_error is None and cleanup_error is None:
                     cleanup_error = asyncio.CancelledError()
             try:
                 self.ephemeral.clear(turn.turn_id)

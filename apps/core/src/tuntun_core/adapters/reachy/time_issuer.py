@@ -115,6 +115,14 @@ class CoreTimeProofIssuer:
             "secure_time_sequence_invalid",
         )
         self._require_unchanged_endpoint()
+        current_health = await self._authority.require_synchronized_no_step()
+        self._require_unchanged_endpoint()
+        current_authority_generation = self._positive_int(
+            getattr(current_health, "generation", None),
+            "secure_time_authority_generation_invalid",
+        )
+        if current_authority_generation != authority_generation:
+            raise PermissionError("secure_time_authority_generation_changed")
         core_utc = self._normalize_utc(self._clock.now())
         self._require_unchanged_endpoint()
         unsigned = CoreTimeProofV1(

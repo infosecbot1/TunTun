@@ -936,13 +936,24 @@ def test_production_recovery_cli_runtime_injects_process_file_lock(
             return request
 
     from tuntun_core.adapters.keychain import macos as macos_keychain
+    from tuntun_core.adapters.sqlcipher import fresh_mac_restore
+
+    def forbid_restore_sql(*args: object, **kwargs: object) -> None:
+        raise AssertionError("construction must not open a restore SQL scope")
 
     monkeypatch.setenv(recovery_commands._STATE_ROOT_ENV, str(tmp_path))
     monkeypatch.setattr(macos_keychain, "MacOSKeychainSecretProvider", FakeSecrets)
     monkeypatch.setattr(recovery_service, "RecoveryBootstrap", FakeBootstrap)
+    monkeypatch.setattr(fresh_mac_restore, "create_sqlcipher_engine", forbid_restore_sql)
 
     recovery_commands.build_recovery_cli_runtime()
 
+    from tuntun_core.adapters.sqlcipher.fresh_mac_restore import SqlCipherFreshMacRestoreBoundary
+
+    switcher = captured["switcher"]
+    assert type(switcher) is recovery_service.KeychainRestoreSwitcher
+    assert type(switcher._restore_boundary) is SqlCipherFreshMacRestoreBoundary
+    assert switcher._database_path == tmp_path / "data" / "tuntun.db"
     lock = captured.get("recovery_lock")
     assert type(lock) is recovery_service.FileRecoveryLock
     lease = lock.acquire()

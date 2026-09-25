@@ -30,6 +30,16 @@ class LoopbackDpopVerification:
     iat: int
 
 
+def require_dpop_iat_freshness(iat: int, *, now: datetime) -> None:
+    """Recheck the ordinary proof's existing integer-second freshness rule."""
+    if type(now) is not datetime or now.tzinfo is None:
+        raise TypeError("DPoP verification time must be an aware datetime")
+    if type(iat) is not int:
+        raise LoopbackDpopRejected("iat")
+    if abs(int(now.timestamp()) - iat) > _MAX_IAT_SKEW_SECONDS:
+        raise LoopbackDpopRejected("iat")
+
+
 class LoopbackDpopVerifier:
     def __init__(self, *, proof_public_key_p256_jwk_json: bytes) -> None:
         canonical = canonicalize_p256_jwk_json(proof_public_key_p256_jwk_json)
@@ -83,8 +93,7 @@ class LoopbackDpopVerifier:
         iat = payload.get("iat")
         if type(iat) is not int:
             raise LoopbackDpopRejected("iat")
-        if abs(int(now.timestamp()) - iat) > _MAX_IAT_SKEW_SECONDS:
-            raise LoopbackDpopRejected("iat")
+        require_dpop_iat_freshness(iat, now=now)
         jti = payload.get("jti")
         if type(jti) is not str or not 1 <= len(jti.encode("utf-8")) <= 128:
             raise LoopbackDpopRejected("jti")
@@ -193,4 +202,5 @@ __all__ = (
     "LoopbackDpopVerification",
     "LoopbackDpopVerifier",
     "canonicalize_p256_jwk_json",
+    "require_dpop_iat_freshness",
 )

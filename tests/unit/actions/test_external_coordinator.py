@@ -248,6 +248,32 @@ class _State:
     transactional_events: list[str] = field(default_factory=list)
 
 
+class _History:
+    def __init__(self, state: _State) -> None:
+        self.state = state
+        self.calls = []
+        self.fail_at = None
+        self.error = PermissionError("original_history_unavailable")
+
+    async def require_action_request_in_uow(self, uow, *, proposal):
+        raise AssertionError("retained external claim is never a new request")
+
+    async def record_accepted_action_in_uow(self, uow, **kwargs):
+        raise AssertionError("retained external claim must never replace its original event")
+
+    async def require_accepted_action_in_uow(
+        self, uow, *, proposal, claim_id, receipt_id, grant_id=None
+    ):
+        del grant_id
+        assert type(proposal) is StagedActionProposal
+        assert proposal.validated == self.state.proposal.validated
+        assert claim_id == self.state.claim.claim_id and receipt_id is None
+        assert isinstance(uow, _Uow)
+        self.calls.append((uow, claim_id))
+        if len(self.calls) == self.fail_at:
+            raise self.error
+
+
 class _Claims:
     def __init__(self, state: _State) -> None:
         self._state = state
@@ -739,6 +765,7 @@ def _environment(
     audit = _Audit()
     locks = _Locks()
     coordinator = ActionMutationCoordinator(
+        history=_History(state),
         proposals=_Proposals(state),
         authentication=_Authentication(state),
         executor=executor,
@@ -771,6 +798,62 @@ async def test_external_execute_commits_sent_marker_before_provider_io() -> None
     assert locks.keys == [state.proposal.proposal_id, state.claim.claim_id]
     assert [transition for transition, *_rest in claim_audits.calls] == ["sent"]
     assert len(audit.calls) == 2
+
+
+@pytest.mark.asyncio
+async def test_completion_history_denial_precedes_send_and_provider_io():
+    state, scope, provider, _, _, _, _, coordinator = _environment()
+    coordinator._history.fail_at = 1
+    with pytest.raises(PermissionError, match="original_history_unavailable"):
+        await coordinator.complete_post_commit(state.claim.claim_id)
+    assert state.claim.state == "pending"
+    assert state.commits == 0 and provider.calls == []
+    assert state.stored_receipt is None
+    assert all(uow.action_execution_claims.mark_sent_calls == 0 for uow in scope.opened)
+
+
+@pytest.mark.asyncio
+async def test_finalizer_rechecks_history_before_any_final_storage():
+    state, scope, provider, _, _, _, _, coordinator = _environment()
+    coordinator._history.fail_at = 2
+    with pytest.raises(
+        PermissionError, match="execution_ambiguous_requires_reconciliation"
+    ) as caught:
+        await coordinator.complete_post_commit(state.claim.claim_id)
+    assert caught.value.__cause__ is coordinator._history.error
+    assert len(provider.calls) == 1
+    assert state.stored_receipt is None and state.proposal.status == "pending"
+    assert state.claim.state == "ambiguous"
+    assert len(coordinator._history.calls) == 3  # Entry, finalizer, fresh cleanup transaction.
+    assert len(scope.opened) == 3
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("cancel", [False, True])
+@pytest.mark.parametrize("reason", ["missing_original_history", "bad_original_history"])
+async def test_cleanup_history_denial_preserves_primary_and_prevents_cleanup_write(cancel, reason):
+    state, scope, provider, _, claim_audits, _, _, coordinator = _environment()
+    primary = (
+        asyncio.CancelledError("cancelled provider") if cancel else RuntimeError("provider failed")
+    )
+    state.provider_error = primary
+    coordinator._history.fail_at = 2  # Completion entry passes; fresh failure cleanup denies.
+    coordinator._history.error = PermissionError(reason)
+    if cancel:
+        with pytest.raises(asyncio.CancelledError) as caught:
+            await coordinator.complete_post_commit(state.claim.claim_id)
+        assert caught.value is primary
+    else:
+        with pytest.raises(
+            PermissionError, match="execution_ambiguous_requires_reconciliation"
+        ) as caught:
+            await coordinator.complete_post_commit(state.claim.claim_id)
+        assert caught.value.__cause__ is primary
+    assert any(reason in note for note in primary.__notes__)
+    assert state.claim.state == "sent" and state.commits == 1
+    assert state.stored_receipt is None and len(provider.calls) == 1
+    assert [transition for transition, *_ in claim_audits.calls] == ["sent"]
+    assert all(uow.action_execution_claims.mark_ambiguous_calls == 0 for uow in scope.opened)
 
 
 @pytest.mark.asyncio

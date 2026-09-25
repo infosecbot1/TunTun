@@ -2,15 +2,18 @@ from __future__ import annotations
 
 import asyncio
 import inspect
+import sys
 from collections.abc import Callable, Mapping
 from concurrent.futures import ThreadPoolExecutor
+from dataclasses import replace
 from threading import Lock
 from types import TracebackType
-from typing import Protocol, TypeVar, cast, runtime_checkable
+from typing import Any, Protocol, TypeVar, cast, runtime_checkable
 
 from sqlalchemy import Engine
-from tuntun_core.services.transactions.protocols import UnitOfWorkProtocol
+from tuntun_core.services.transactions.protocols import TransactionOutcome, UnitOfWorkProtocol
 
+from .native_terminal import PublisherInvocation
 from .repository_facade import (
     _OwnedResultEnvelope,
     _reject_awaitable,
@@ -40,9 +43,11 @@ def _record_cleanup_failure(
     action: str,
     cleanup_error: BaseException,
 ) -> None:
-    primary.add_note(
-        f"{_ASYNC_CLEANUP_NOTE} ({action}): {type(cleanup_error).__name__}: {cleanup_error}"
-    )
+    try:  # noqa: SIM105 - do not allocate a context manager on the retention path.
+        BaseException.add_note(primary, f"{_ASYNC_CLEANUP_NOTE} ({action})")
+    except BaseException:
+        # Diagnostic failure cannot replace the original cleanup/cancellation error.
+        pass
 
 
 @runtime_checkable
@@ -108,6 +113,9 @@ class AsyncUnitOfWork:
         self._quarantine_rejected = quarantine_rejected
         self._signals_after_commit: set[str] = set()
         self._sync: UnitOfWork | None = None
+        self._last_outcome: TransactionOutcome | None = None
+        self._terminal_release_complete = False
+        self._terminal_cleanup_failed = False
         self._entered = False
         self._terminal_closed = False
         self._owns_lock = False
@@ -118,6 +126,18 @@ class AsyncUnitOfWork:
         self._result_source_ids: set[int] = set()
         self._captured_sources_until_unlock: list[object] = []
         self._captured_source_ids: set[int] = set()
+
+    @property
+    def transaction_outcome(self) -> TransactionOutcome | None:
+        sync = self._sync
+        if sync is not None:
+            return replace(sync.transaction_outcome, exit_complete=False)
+        return self._last_outcome
+
+    @property
+    def terminal_release_complete(self) -> bool:
+        """Whether this original has completed every native release stage."""
+        return self._terminal_release_complete
 
     async def _call(self, operation: Callable[[], ResultT]) -> ResultT:
         loop = asyncio.get_running_loop()
@@ -256,9 +276,13 @@ class AsyncUnitOfWork:
         self._captured_sources_until_unlock.clear()
 
     def _release_terminal_ownership(self) -> None:
+        if self._terminal_release_complete:
+            return
         sync = self._sync
         if sync is not None and not sync.closed:
             return
+        if sync is not None:
+            self._last_outcome = replace(sync.transaction_outcome, exit_complete=False)
         self._signals_after_commit.clear()
         self._sync = None
         self._terminal_closed = True
@@ -268,11 +292,15 @@ class AsyncUnitOfWork:
                 self._owner_claimed = False
             self._transaction_lock.release()
             self._owns_lock = False
-            self._task_owner = None
-            # Caller record sources can acquire Python-level finalizers after
-            # validation. Drop their last component-owned references only
-            # after both SQL close and writer-lock release.
-            self._release_result_sources_after_unlock()
+        # This stage can fail after the writer lock has already been released.
+        # Retain the original task's recovery authority until it succeeds, and
+        # retry it independently of _owns_lock. Source drops stay after SQL
+        # close and unlock because their last reference can run finalizers.
+        self._release_result_sources_after_unlock()
+        self._task_owner = None
+        if self._last_outcome is not None:
+            self._last_outcome = replace(self._last_outcome, exit_complete=True)
+        self._terminal_release_complete = True
 
     async def _finish_exit(
         self,
@@ -412,14 +440,12 @@ class AsyncUnitOfWork:
         if self._task_owner is not None:
             self._require_task_owner()
         sync = self._sync
-        if sync is None:
-            self._release_terminal_ownership()
-            return
         primary: BaseException | None = None
-        try:
-            await self._terminal_call(sync.close)
-        except BaseException as close_error:
-            primary = close_error
+        if sync is not None:
+            try:
+                await self._terminal_call(sync.close)
+            except BaseException as close_error:
+                primary = close_error
         try:
             self._release_terminal_ownership()
         except BaseException as release_error:
@@ -428,7 +454,9 @@ class AsyncUnitOfWork:
             else:
                 _record_cleanup_failure(primary, "ownership release", release_error)
         if primary is not None:
+            self._terminal_cleanup_failed = not self._terminal_release_complete
             raise primary
+        self._terminal_cleanup_failed = False
 
     async def __aexit__(
         self,
@@ -470,6 +498,9 @@ class AsyncUnitOfWorkFactory:
         self._transaction_lock = asyncio.Lock()
         self._shutdown_task: asyncio.Task[None] | None = None
         self._active_owner: asyncio.Task[object] | None = None
+        self._terminal_quarantine_original: AsyncUnitOfWork | None = None
+        self._active_publisher: PublisherInvocation | None = None
+        self._publisher_quarantine: PublisherInvocation | None = None
         self._quarantined_results: list[object] = []
         self._quarantined_result_ids: set[int] = set()
         self._quarantined_result_total = 0
@@ -553,12 +584,74 @@ class AsyncUnitOfWorkFactory:
         self._quarantined_results.clear()
 
     def _ensure_entry_allowed(self) -> None:
+        self._require_no_publisher_quarantine()
+        self._require_no_terminal_quarantine()
         if self._closed:
             raise RuntimeError("unit-of-work factory is shut down")
         if self._closing:
             raise RuntimeError("unit-of-work factory is shutting down")
         if self._quarantine_overflowed:
             raise RuntimeError("unit-of-work factory rejected too many unsafe results")
+
+    @property
+    def terminal_cleanup_quarantined(self) -> bool:
+        return (
+            self._terminal_quarantine_original is not None or self._publisher_quarantine is not None
+        )
+
+    def _require_no_terminal_quarantine(self) -> None:
+        if self._terminal_quarantine_original is not None:
+            raise RuntimeError("sqlcipher_terminal_cleanup_quarantined")
+
+    def _require_no_publisher_quarantine(self) -> None:
+        if self._publisher_quarantine is not None:
+            raise RuntimeError("sqlcipher_publisher_terminal_quarantined")
+
+    def quarantine_original_uow(self, original: AsyncUnitOfWork) -> None:
+        self._require_loop()
+        caller = asyncio.current_task()
+        if (
+            type(original) is not AsyncUnitOfWork
+            or caller is None
+            or original._task_owner is not caller
+            or original._engine is not self._engine
+            or original._executor is not self._executor
+            or original._transaction_lock is not self._transaction_lock
+            or original.terminal_release_complete
+            or original._terminal_cleanup_failed is not True
+        ):
+            raise RuntimeError("original_terminal_quarantine_required")
+        prior = self._terminal_quarantine_original
+        if prior is not None and prior is not original:
+            raise RuntimeError("original_terminal_quarantine_conflict")
+        self._terminal_quarantine_original = original
+
+    def quarantine_original_publisher(self, invocation: PublisherInvocation) -> None:
+        self._require_loop()
+        original = invocation.pending if type(invocation) is PublisherInvocation else None
+        if (
+            type(invocation) is not PublisherInvocation
+            or self._active_publisher is not invocation
+            or invocation.factory is not self
+            or invocation.owner is not asyncio.current_task()
+            or self._active_owner is not invocation.owner
+            or not invocation.finished
+            or original is None
+            or original is not invocation.original
+            or original.complete
+            or not original.failed
+            or (
+                original.native is None
+                and original._rejected_native is None
+                and original._pending_initialization is None
+            )
+            or not invocation.lease.retained
+        ):
+            raise RuntimeError("failed_issued_publisher_original_required")
+        prior = self._publisher_quarantine
+        if prior is not None and prior is not invocation:
+            raise RuntimeError("failed_issued_publisher_original_required")
+        self._publisher_quarantine = invocation
 
     def _require_loop(self) -> None:
         current_loop = asyncio.get_running_loop()
@@ -600,6 +693,8 @@ class AsyncUnitOfWorkFactory:
     async def run_exclusive_sync(
         self,
         operation: Callable[[Engine], ResultT],
+        *,
+        _publisher_lease: Any | None = None,
     ) -> ResultT:
         self._require_loop()
         self._ensure_entry_allowed()
@@ -610,10 +705,22 @@ class AsyncUnitOfWorkFactory:
             raise RuntimeError("cannot enter exclusive storage boundary from active transaction")
         await self._transaction_lock.acquire()
         self._active_owner = owner
+        invocation: PublisherInvocation | None = None
         try:
             self._ensure_entry_allowed()
+            if _publisher_lease is not None:
+                invocation = PublisherInvocation(self, owner, _publisher_lease)
+                self._active_publisher = invocation
+                _publisher_lease.invocation = invocation
+
+            def invoke() -> ResultT:
+                if invocation is None:
+                    return operation(self._engine)
+                with invocation.worker_scope():
+                    return operation(self._engine)
+
             loop = asyncio.get_running_loop()
-            worker_call = loop.run_in_executor(self._executor, operation, self._engine)
+            worker_call = loop.run_in_executor(self._executor, invoke)
             cancellation: asyncio.CancelledError | None = None
             while not worker_call.done():
                 try:
@@ -638,8 +745,19 @@ class AsyncUnitOfWorkFactory:
                 raise cancellation
             return result
         finally:
-            self._active_owner = None
-            self._transaction_lock.release()
+            if invocation is not None and invocation.pending is not None:
+                self._publisher_quarantine = invocation
+                primary = sys.exception()
+                try:
+                    self.quarantine_original_publisher(invocation)
+                except BaseException as error:
+                    if primary is None:
+                        raise
+                    _record_cleanup_failure(primary, "publisher quarantine", error)
+            else:
+                self._active_publisher = None
+                self._active_owner = None
+                self._transaction_lock.release()
 
     async def _shutdown(self) -> None:
         await self._transaction_lock.acquire()
@@ -652,6 +770,8 @@ class AsyncUnitOfWorkFactory:
 
     async def aclose(self) -> None:
         self._require_loop()
+        self._require_no_publisher_quarantine()
+        self._require_no_terminal_quarantine()
         if self._closed:
             return
         if self._active_owner is asyncio.current_task():

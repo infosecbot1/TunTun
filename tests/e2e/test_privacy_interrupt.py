@@ -104,7 +104,8 @@ from tuntun_core.workflows.conversation import (
 )
 from tuntun_testing.fake_clock import FakeClock
 
-from tests.identity_support import _cancel_enrollment_command
+from tests.fixtures.privacy_worker_boundary import WorkerOnlyPrivacyBoundary
+from tests.identity_support import FakeEnrollmentActionOwnership, _cancel_enrollment_command
 
 _ACTIVE_STAGES = ("audio", "start", "stt", "identity", "llm", "tts", "playback")
 _NOW = datetime(2026, 8, 27, tzinfo=UTC)
@@ -498,8 +499,28 @@ class _PrivacyEffectPort:
         job: object,
         *,
         idempotency_key: str,
+        scope: object,
     ) -> PrivacyPostResponseEffectReceipt:
+        del scope
         return self._receipt(job, idempotency_key=idempotency_key)
+
+    async def reconcile_all_open_once(
+        self,
+        *,
+        authority_generation: int,
+        idempotency_key: str,
+        scope: object,
+    ) -> PrivacyPostResponseEffectReceipt:
+        del scope
+        return PrivacyPostResponseEffectReceipt(
+            job_id=_uuid(f"global:{authority_generation}:{self._effect_name}"),
+            effect_name=self._effect_name,
+            authority_generation=authority_generation,
+            idempotency_key=idempotency_key,
+            downstream_receipt_id=_uuid(
+                f"global:{authority_generation}:{self._effect_name}:receipt"
+            ),
+        )
 
     async def append_privacy_once(
         self,
@@ -670,6 +691,7 @@ class _SqlPrivacySupervisorHarness:
             audit=_PrivacyEffectPort("audit"),
             receipt_factory=PrivacyRecoveryReceiptFactory(),
             clock=self.clock,
+            reconciliation_boundary=WorkerOnlyPrivacyBoundary(self.authority),
             authority=self.authority,
             capacity=1 if saturated else 128,
         )
@@ -741,6 +763,8 @@ def _enrollment_service_with_privacy(
         identity_env.binding_verifier,
         identity_env.audit,
         identity_env.clock,
+        FakeEnrollmentActionOwnership(),
+        lockout_family=identity_env.lockout_family,
         privacy_authority=authority,
     )
 
@@ -1003,6 +1027,7 @@ async def test_privacy_supervisor_keeps_sqlcipher_backup_delete_pending_under_sa
     )
     auth = _auth(binding, profile_id)
     service = ProfileDeletionService(
+        source_integrity=_CleanProfileSearchIntegrity(),
         sessions=_ProfileSessions(),
         profile_data=_ProfileData(),
         deletion_jobs=SqlProfileDeletionJobRepository(factory, FakeClock(_NOW)),
@@ -1156,3 +1181,8 @@ async def test_privacy_supervisor_blocks_restore_preparation_publish_after_backu
     assert authority.is_closed
     assert harness.worker.global_sweep_requested
     assert harness.activation_job_count(privacy.receipt_id) == 0
+
+
+class _CleanProfileSearchIntegrity:
+    async def require_profile_search_cleanup_complete(self, profile_id: UUID) -> None:
+        assert type(profile_id) is UUID

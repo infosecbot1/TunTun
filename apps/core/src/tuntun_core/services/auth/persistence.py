@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+from collections.abc import Mapping
 from dataclasses import dataclass
 from datetime import datetime
 from typing import Literal, Protocol
@@ -8,10 +9,29 @@ from uuid import UUID
 from tuntun_contracts.base import Commitment
 from tuntun_contracts.policy import AdminSessionPrincipal
 from tuntun_core.api.auth_dtos import OwnerCredentialCapability
+from tuntun_core.services.storage_time import parse_utc_storage, utc_storage
+
+
+def retirement_time_from_row(row: Mapping[str, object], key: str) -> datetime | None:
+    if key not in row:
+        raise PermissionError("owner_authority_retirement_schema_required")
+    value = row[key]
+    if value is None:
+        return None
+    if type(value) is not str or len(value) != 27 or len(value.encode("utf-8")) != 27:
+        raise PermissionError("owner_authority_retirement_invalid")
+    try:
+        result = parse_utc_storage(value)
+    except (TypeError, ValueError) as error:
+        raise PermissionError("owner_authority_retirement_invalid") from error
+    if utc_storage(result) != value:
+        raise PermissionError("owner_authority_retirement_invalid")
+    return result
+
 
 PreparedMutationState = Literal["open", "external_pending", "executed", "expired"]
 OwnerAccessMode = Literal["loopback", "lan_https"]
-WebAuthnChallengePurpose = Literal["login", "registration", "step_up", "restore"]
+WebAuthnChallengePurpose = Literal["login", "registration", "step_up", "restore", "owner_recovery"]
 PasskeyTransport = Literal["ble", "hybrid", "internal", "nfc", "usb"]
 
 
@@ -44,6 +64,7 @@ class PreparedMutationRecord:
     created_at: datetime
     expires_at: datetime
     executed_at: datetime | None
+    authority_retired_at: datetime | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -113,6 +134,8 @@ class WebAuthnCredentialRecord:
 
 
 class PreparedMutationRepositoryPort(Protocol):
+    async def expire_stale_in_uow(self, *, now: datetime, limit: int) -> int: ...
+
     async def insert_once_in_uow(
         self,
         record: PreparedMutationRecord,
@@ -220,6 +243,13 @@ class LanAdminSessionRepositoryPort(Protocol):
 
 
 class WebAuthnChallengeRepositoryPort(Protocol):
+    async def find_open_by_id_in_uow(
+        self,
+        purpose: WebAuthnChallengePurpose,
+        challenge_id: UUID,
+        *,
+        now: datetime,
+    ) -> WebAuthnChallengeRecord: ...
     async def insert_in_uow(self, record: WebAuthnChallengeRecord) -> WebAuthnChallengeRecord: ...
 
     async def find_open_by_challenge_hash_in_uow(

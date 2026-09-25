@@ -112,7 +112,7 @@ test("privacy planes render independent Core effect statuses", async ({
   await mockAdminGet(page, "/api/v1/access", {
     access_mode: "loopback",
     lan_https: null,
-    updated_at: "2026-08-27T09:00:00Z",
+    observed_at: "2026-08-27T09:00:00Z",
   } satisfies AccessConfigView);
 
   await loginWithMockPasskey(page, {

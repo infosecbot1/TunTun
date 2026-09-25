@@ -714,11 +714,11 @@ while True:
                 "-c",
                 bootstrap,
                 nonce,
-                "65536",
+                str(module._MAX_CHILD_FILE_BYTES) if target == "runner" else "65536",
                 layout.manifest_b64,
             ),
             payload=b"{}",
-            cwd=root,
+            cwd=moved,
             environment={},
             supervision_nonce=nonce,
             inherited_descriptors=layout.descriptors,
@@ -820,7 +820,7 @@ while True:
                 "-c",
                 bootstrap,
                 nonce,
-                "65536",
+                str(module._MAX_CHILD_FILE_BYTES) if target == "runner" else "65536",
                 layout.manifest_b64,
             ),
             payload=b"{}",
@@ -1042,7 +1042,7 @@ def test_isolated_launcher_owns_mypy_path_instead_of_trusting_the_caller(
     )
 
     assert result.returncode == 0, result.stdout.decode("utf-8", errors="replace")
-    assert b"Success: no issues found in 14 source files" in result.stdout
+    assert b"Success: no issues found in 16 source files" in result.stdout
     assert result.stderr == b""
 
 
@@ -1390,10 +1390,20 @@ with Path(os.environ["TUNTUN_UV_LOG"]).open("a", encoding="utf-8") as handle:
     assert "0012_managed_backups" in makefile
     assert "0013_restore_webauthn_challenge_compat" in makefile
     assert "0014_argon2id_human_credentials" in makefile
-    assert '[("0014_argon2id_human_credentials",)]' in makefile
+    assert "0015_owner_action_sessions" in makefile
+    assert "0016_private_beta_child_trial_consent" in makefile
+    assert "0017_failed_backup_creation" in makefile
+    assert "0018_owner_backup_page_index" in makefile
+    assert "0019_child_memory_proposal_auth" in makefile
+    assert "0020_child_memory_record_auth" in makefile
+    assert "0021_child_memory_locators" in makefile
+    assert '[("0021_child_memory_locators",)]' in makefile
+    assert "private_beta_child_trial" in makefile
+    assert "guardian_generation IS NOT NULL" in makefile
     assert '"lifecycle_action_results" in lifecycle_tables' in makefile
     assert '"local_presence_receipts" in lifecycle_tables' in makefile
     assert '"managed_backups" in lifecycle_tables' in makefile
+    assert '"child_memory_approval_locators" in lifecycle_tables' in makefile
     assert '"synthetic_template_id" in enrollment_columns' in makefile
     assert '"enrollment_session_id" in template_columns' in makefile
     assert '"content_json" in memory_columns' in makefile
@@ -1454,6 +1464,27 @@ with Path(os.environ["TUNTUN_UV_LOG"]).open("a", encoding="utf-8") as handle:
     )
     assert force_include["migrations/versions/0014_argon2id_human_credentials.py"] == (
         "tuntun_core/_migration_assets/migrations/versions/0014_argon2id_human_credentials.py"
+    )
+    assert force_include["migrations/versions/0015_owner_action_sessions.py"] == (
+        "tuntun_core/_migration_assets/migrations/versions/0015_owner_action_sessions.py"
+    )
+    assert force_include["migrations/versions/0016_private_beta_child_trial_consent.py"] == (
+        "tuntun_core/_migration_assets/migrations/versions/0016_private_beta_child_trial_consent.py"
+    )
+    assert force_include["migrations/versions/0017_failed_backup_creation.py"] == (
+        "tuntun_core/_migration_assets/migrations/versions/0017_failed_backup_creation.py"
+    )
+    assert force_include["migrations/versions/0018_owner_backup_page_index.py"] == (
+        "tuntun_core/_migration_assets/migrations/versions/0018_owner_backup_page_index.py"
+    )
+    assert force_include["migrations/versions/0019_child_memory_proposal_auth.py"] == (
+        "tuntun_core/_migration_assets/migrations/versions/0019_child_memory_proposal_auth.py"
+    )
+    assert force_include["migrations/versions/0020_child_memory_record_auth.py"] == (
+        "tuntun_core/_migration_assets/migrations/versions/0020_child_memory_record_auth.py"
+    )
+    assert force_include["migrations/versions/0021_child_memory_locators.py"] == (
+        "tuntun_core/_migration_assets/migrations/versions/0021_child_memory_locators.py"
     )
     assert all("policies/default.yaml" not in source for source in force_include)
 

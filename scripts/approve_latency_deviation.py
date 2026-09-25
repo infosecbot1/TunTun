@@ -43,6 +43,7 @@ from scripts.evidence import (
     parse_control_json,
     read_stable_bytes,
 )
+from scripts.release_async import drain
 from scripts.verify_soak_evidence import (
     FIRST_AUDIO_P95_LIMIT_MS,
     RELEASE_LATENCY_ACTION,
@@ -199,9 +200,9 @@ class PersistedLatencyDeviationReceiptVerifier:
             return
         runner = self._runner
         if runner is not None:
-            await asyncio.to_thread(self._close_runner, runner)
+            await drain(asyncio.to_thread(self._close_runner, runner))
             return
-        await self._close_dependencies()
+        await drain(self._close_dependencies())
 
     def close(self) -> None:
         if self._closed:
@@ -219,13 +220,13 @@ class PersistedLatencyDeviationReceiptVerifier:
     async def _close_dependencies(self) -> asyncio.Runner | None:
         if self._closed:
             return None
-        self._closed = True
-        closer = getattr(self._uow_factory, "aclose", None)
-        if callable(closer):
-            await closer()
-        runner = self._runner
-        self._runner = None
-        return runner
+        try:
+            closer = getattr(self._uow_factory, "aclose", None)
+            if callable(closer):
+                await closer()
+            return self._runner
+        finally:
+            self._closed = True
 
     def _require_runner(self) -> asyncio.Runner:
         runner = self._runner
@@ -237,12 +238,26 @@ class PersistedLatencyDeviationReceiptVerifier:
         return runner
 
     def _close_runner(self, runner: asyncio.Runner) -> None:
+        primary: BaseException | None = None
+        closed_runner: asyncio.Runner | None = None
         try:
             closed_runner = runner.run(self._close_dependencies())
+        except BaseException as error:
+            primary = error
         finally:
             if self._runner is runner:
                 self._runner = None
-        (closed_runner or runner).close()
+            try:
+                (closed_runner or runner).close()
+            except BaseException as cleanup_error:
+                if primary is None:
+                    raise
+                primary.add_note(
+                    "additional latency verifier Runner cleanup failure: "
+                    f"{type(cleanup_error).__name__}: {cleanup_error}"
+                )
+        if primary is not None:
+            raise primary
 
     def commitment(self, purpose: str, parameters: Mapping[str, Any]) -> Commitment:
         if purpose != RELEASE_LATENCY_ACTION:
@@ -300,11 +315,7 @@ class PersistedLatencyDeviationReceiptVerifier:
         request: LatencyDeviationApprovalRequest | None,
     ) -> AuthContext:
         try:
-            if (
-                self._closed
-                or type(receipt_id) is not UUID
-                or type(approved_at) is not datetime
-            ):
+            if self._closed or type(receipt_id) is not UUID or type(approved_at) is not datetime:
                 raise PermissionError("latency_deviation_receipt_invalid")
             approved_at = _require_aware(approved_at, name="approved_at")
             async with self._uow_factory() as uow:

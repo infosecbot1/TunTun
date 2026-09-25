@@ -2,12 +2,18 @@ from __future__ import annotations
 
 from datetime import UTC, datetime, timedelta
 from types import SimpleNamespace
+from typing import Literal
 from uuid import UUID, uuid4
 
 import pytest
-from tuntun_contracts.actions import TimerCreateActionDraft
+from pydantic import ValidationError
+from tuntun_contracts.actions import (
+    ChildMemoryDecisionEvidence,
+    MemoryActionDraft,
+    TimerCreateActionDraft,
+)
 from tuntun_contracts.base import Commitment
-from tuntun_contracts.memory import ProposalContext
+from tuntun_contracts.memory import PreferenceContent, ProposalContext
 from tuntun_contracts.policy import AssuranceLevel
 from tuntun_core.services.actions.parameter_binding import ActionResourceScopeBuilder
 from tuntun_core.services.actions.validator import ActionValidator
@@ -56,6 +62,54 @@ def _draft(**updates) -> TimerCreateActionDraft:
     }
     values.update(updates)
     return TimerCreateActionDraft(**values)
+
+
+def _memory_decision_draft(
+    action_name: Literal["memory.approve", "memory.edit_approve", "memory.reject"],
+    *,
+    child_evidence: bool,
+) -> MemoryActionDraft:
+    memory_proposal_id = uuid4()
+    result_memory_id = None if action_name == "memory.reject" else uuid4()
+    return MemoryActionDraft(
+        proposal_id=uuid4(),
+        schema_version="1.0",
+        action_name=action_name,
+        resource_type="memory",
+        resource_id=memory_proposal_id,
+        parameters_commitment=_commitment(),
+        uncertainty_micros=100_000,
+        expires_at=_NOW + timedelta(minutes=5),
+        idempotency_key=uuid4(),
+        subject_id=uuid4(),
+        proposal_id_ref=memory_proposal_id,
+        expected_version=1,
+        decision="reject" if action_name == "memory.reject" else "approve",
+        edited_content=(
+            PreferenceContent(
+                category="food",
+                key="breakfast",
+                value="idli",
+                strength_micros=875_000,
+            )
+            if action_name == "memory.edit_approve"
+            else None
+        ),
+        child_decision_evidence=(
+            ChildMemoryDecisionEvidence(
+                original_kind="preference",
+                subject_authority_generation=2,
+                guardian_id=uuid4(),
+                guardian_generation=3,
+                child_consent_receipt_id=uuid4(),
+                proposal_authority_commitment=_commitment(),
+                result_memory_id=result_memory_id,
+                target_valid_until=None,
+            )
+            if child_evidence
+            else None
+        ),
+    )
 
 
 def test_validator_builds_exact_binding_and_scope() -> None:
@@ -122,6 +176,67 @@ def test_validator_rejects_constructed_model_with_missing_required_field() -> No
 
     with pytest.raises(PermissionError, match="invalid_action_draft"):
         validator.validate(draft, _context())
+
+
+@pytest.mark.parametrize(
+    "action_name",
+    ("memory.approve", "memory.edit_approve", "memory.reject"),
+)
+def test_child_memory_decision_evidence_raises_only_that_proposal_to_passkey(
+    action_name: Literal["memory.approve", "memory.edit_approve", "memory.reject"],
+) -> None:
+    validator = ActionValidator(
+        ActionRegistry.default(),
+        ActionResourceScopeBuilder(),
+        _Clock(),
+    )
+
+    child = validator.validate(
+        _memory_decision_draft(action_name, child_evidence=True),
+        _context(),
+    )
+    adult = validator.validate(
+        _memory_decision_draft(action_name, child_evidence=False),
+        _context(),
+    )
+
+    assert child.required_assurance == AssuranceLevel.PASSKEY_VERIFIED.value
+    assert adult.required_assurance == AssuranceLevel.PIN_VERIFIED.value
+
+
+def test_validator_rejects_constructed_child_memory_evidence() -> None:
+    draft = _memory_decision_draft("memory.approve", child_evidence=True)
+    assert draft.child_decision_evidence is not None
+    malformed = draft.model_copy(
+        update={
+            "child_decision_evidence": draft.child_decision_evidence.model_copy(
+                update={"guardian_generation": 0}
+            )
+        }
+    )
+    validator = ActionValidator(
+        ActionRegistry.default(),
+        ActionResourceScopeBuilder(),
+        _Clock(),
+    )
+
+    with pytest.raises(PermissionError, match="invalid_action_draft"):
+        validator.validate(malformed, _context())
+
+
+def test_child_evidence_requires_original_kind_without_fallback() -> None:
+    evidence = _memory_decision_draft("memory.approve", child_evidence=True).child_decision_evidence
+    values = evidence.model_dump(mode="python", exclude={"original_kind"})
+    with pytest.raises(ValidationError, match="original_kind"):
+        ChildMemoryDecisionEvidence.model_validate(values, strict=True)
+
+
+@pytest.mark.parametrize("original_kind", (None, "working", "POLICY", "", 1, True))
+def test_child_evidence_rejects_invalid_original_kind(original_kind) -> None:
+    evidence = _memory_decision_draft("memory.approve", child_evidence=True).child_decision_evidence
+    values = {**evidence.model_dump(mode="python"), "original_kind": original_kind}
+    with pytest.raises(ValidationError, match="original_kind"):
+        ChildMemoryDecisionEvidence.model_validate(values, strict=True)
 
 
 @pytest.mark.parametrize(

@@ -69,6 +69,134 @@ def test_face_template_codec_binds_biometric_record_context_to_template_id() -> 
         )
 
 
+def test_face_template_codec_manages_plaintext_buffer_lifetime() -> None:
+    template_id = uuid4()
+    codec = SqlCipherFaceTemplateCodec(RecordCipher(ROOT_KEY))
+    plaintext = bytearray(b"face-template-secret")
+    encrypted = codec.encrypt_face_template(
+        plaintext,
+        household_id=HOUSEHOLD_ID,
+        template_id=template_id,
+    )
+
+    with codec.decrypted_face_template(
+        encrypted,
+        household_id=HOUSEHOLD_ID,
+        template_id=template_id,
+    ) as managed:
+        assert managed == plaintext
+        retained_after_success = managed
+    assert retained_after_success == bytearray(len(plaintext))
+
+    with (
+        pytest.raises(
+            RuntimeError,
+            match="synthetic matcher failure",
+        ),
+        codec.decrypted_face_template(
+            encrypted,
+            household_id=HOUSEHOLD_ID,
+            template_id=template_id,
+        ) as managed,
+    ):
+        retained_after_error = managed
+        raise RuntimeError("synthetic matcher failure")
+    assert retained_after_error == bytearray(len(plaintext))
+
+
+def test_face_template_codec_decryption_rejects_wrong_context_and_key() -> None:
+    template_id = uuid4()
+    codec = SqlCipherFaceTemplateCodec(RecordCipher(ROOT_KEY))
+    encrypted = codec.encrypt_face_template(
+        bytearray(b"face-template-secret"),
+        household_id=HOUSEHOLD_ID,
+        template_id=template_id,
+    )
+
+    with (
+        pytest.raises(InvalidTag),
+        codec.decrypted_face_template(
+            encrypted,
+            household_id=HOUSEHOLD_ID,
+            template_id=uuid4(),
+        ),
+    ):
+        raise AssertionError("wrong context must not yield plaintext")
+    with (
+        pytest.raises(
+            ValueError,
+            match="record root key id mismatch",
+        ),
+        SqlCipherFaceTemplateCodec(
+            RecordCipher(ROOT_KEY, root_key_id="replacement-root-v1")
+        ).decrypted_face_template(
+            encrypted,
+            household_id=HOUSEHOLD_ID,
+            template_id=template_id,
+        ),
+    ):
+        raise AssertionError("unknown root must not yield plaintext")
+    with pytest.raises(TypeError, match="exact UUID"):
+        codec.decrypted_face_template(
+            encrypted,
+            household_id=cast(Any, str(HOUSEHOLD_ID)),
+            template_id=template_id,
+        )
+
+
+def test_face_template_codec_revalidates_bypassed_envelope_before_decrypt() -> None:
+    class DecryptProbe:
+        def __init__(self) -> None:
+            self.called = False
+
+        def decrypt(self, record: object, context: object) -> bytes:
+            del record, context
+            self.called = True
+            raise AssertionError("invalid envelope reached record cipher")
+
+    probe = DecryptProbe()
+    codec = SqlCipherFaceTemplateCodec(cast(Any, probe))
+    bypassed = object.__new__(FaceTemplateCiphertext)
+    object.__setattr__(bypassed, "ciphertext", b"c" * (MAX_TEMPLATE_BYTES + 17))
+    object.__setattr__(bypassed, "nonce_envelope", (b"n" * 12) + (b"w" * 12))
+    object.__setattr__(bypassed, "wrapped_dek", b"d" * 48)
+    object.__setattr__(bypassed, "root_key_id", "records-v1")
+
+    with pytest.raises(ValueError, match="face_template_ciphertext_invalid"):
+        codec.decrypted_face_template(
+            bypassed,
+            household_id=HOUSEHOLD_ID,
+            template_id=uuid4(),
+        )
+    assert probe.called is False
+
+
+@pytest.mark.parametrize("plaintext", (b"", b"x" * (MAX_TEMPLATE_BYTES + 1)))
+def test_face_template_codec_rejects_plaintext_outside_matcher_bound(plaintext: bytes) -> None:
+    class PlaintextCipher:
+        def decrypt(self, record: object, context: object) -> bytes:
+            del record, context
+            return plaintext
+
+    codec = SqlCipherFaceTemplateCodec(cast(Any, PlaintextCipher()))
+    encrypted = FaceTemplateCiphertext(
+        ciphertext=b"c" * 17,
+        nonce_envelope=(b"n" * 12) + (b"w" * 12),
+        wrapped_dek=b"d" * 48,
+        root_key_id="records-v1",
+    )
+
+    with (
+        pytest.raises(ValueError, match="face_template_plaintext_invalid"),
+        codec.decrypted_face_template(
+            encrypted,
+            household_id=HOUSEHOLD_ID,
+            template_id=uuid4(),
+        ),
+    ):
+        raise AssertionError("out-of-bound plaintext must not be yielded")
+
+
 @pytest.mark.parametrize(
     "kwargs",
     (

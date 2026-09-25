@@ -11,6 +11,7 @@ from datetime import datetime
 from typing import Any, Protocol, cast
 from uuid import UUID, uuid4
 
+from tuntun_core.bootstrap.live_voice import GuestVoiceContextAdmission
 from tuntun_core.bootstrap.managed_live_cloud import LiveCloudAdmission
 from tuntun_core.domain.profile import GuestConsentPurpose
 from tuntun_core.services.identity.guest_cloud_consent import (
@@ -36,6 +37,10 @@ class _InstalledContextResolver(Protocol):
 
 
 class _InstalledGuestSessions(Protocol):
+    async def open_context(self, household_id: UUID, *, context_session_id: UUID) -> object: ...
+
+    async def abort_context(self) -> object: ...
+
     async def open(
         self,
         household_id: UUID,
@@ -442,7 +447,6 @@ class InstalledGuestLiveAdmissionService:
         disclosure_collector: object,
         guest_cloud_consents: object,
         clock: object,
-        ceremony_turn_id_factory: object = uuid4,
     ) -> None:
         if (
             not _has_async_method(context_resolver, "resolve")
@@ -451,8 +455,6 @@ class InstalledGuestLiveAdmissionService:
             or not _has_async_method(disclosure_collector, "collect")
             or not _has_async_method(guest_cloud_consents, "accept_session_cloud")
             or not _has_sync_method(clock, "now")
-            or not callable(ceremony_turn_id_factory)
-            or _is_async_callable(ceremony_turn_id_factory)
         ):
             raise TypeError("installed guest cloud admission dependency required")
         self._context_resolver = cast(_InstalledContextResolver, context_resolver)
@@ -466,13 +468,10 @@ class InstalledGuestLiveAdmissionService:
         )
         self._guest_cloud_consents = cast(_GuestCloudConsents, guest_cloud_consents)
         self._clock = cast(_AdmissionClock, clock)
-        self._ceremony_turn_id_factory = cast(Callable[[], object], ceremony_turn_id_factory)
 
     async def admit(self) -> LiveCloudAdmission:
         sessions: _InstalledGuestSessions | None = None
-        ceremony_turn_id: UUID | None = None
         opened = False
-        finished = False
         admission: LiveCloudAdmission | None = None
         primary: BaseException | None = None
         try:
@@ -481,17 +480,14 @@ class InstalledGuestLiveAdmissionService:
                 if type(context) is not InstalledGuestLiveContext:
                     raise TypeError(_ADMISSION_UNAVAILABLE)
                 sessions = _require_guest_sessions(self._session_factory(context))
-                ceremony_turn_id = _require_generated_uuid(self._ceremony_turn_id_factory())
-                session_admission = await sessions.open(
+                context_admission = await sessions.open_context(
                     context.household_id,
-                    ceremony_turn_id,
                     context_session_id=context.context_session_id,
                 )
                 opened = True
-                _require_session_admission(
-                    session_admission,
+                _require_context_admission(
+                    context_admission,
                     context=context,
-                    turn_id=ceremony_turn_id,
                 )
                 ceremony = await self._disclosure_collector.collect(
                     household_id=context.household_id,
@@ -514,9 +510,6 @@ class InstalledGuestLiveAdmissionService:
                     context=context,
                     now=_trusted_datetime(self._clock.now()),
                 )
-                if await sessions.finish(ceremony_turn_id) is not True:
-                    raise RuntimeError(_ADMISSION_UNAVAILABLE)
-                finished = True
                 evidence = InstalledGuestLiveAdmissionEvidence(
                     household_id=context.household_id,
                     device_id=context.device_id,
@@ -531,11 +524,9 @@ class InstalledGuestLiveAdmissionService:
 
         cleanup_error: BaseException | None = None
         cleanup_cancellation: asyncio.CancelledError | None = None
-        if primary is not None and opened and sessions is not None and ceremony_turn_id is not None:
+        if primary is not None and opened and sessions is not None:
             cleanup_error, cleanup_cancellation = await _cleanup_failed_admission(
                 sessions,
-                ceremony_turn_id,
-                finished=finished,
             )
 
         if primary is not None:
@@ -575,23 +566,22 @@ def _has_sync_method(candidate: object, name: str) -> bool:
 def _require_guest_sessions(candidate: object) -> _InstalledGuestSessions:
     if not all(
         _has_async_method(candidate, method)
-        for method in ("open", "finish", "cancel", "close_context")
+        for method in ("open_context", "abort_context", "open", "finish", "cancel", "close_context")
     ):
         raise TypeError(_ADMISSION_UNAVAILABLE)
     return cast(_InstalledGuestSessions, candidate)
 
 
-def _require_session_admission(
+def _require_context_admission(
     candidate: object,
     *,
     context: InstalledGuestLiveContext,
-    turn_id: UUID,
 ) -> None:
     if (
-        getattr(candidate, "household_id", None) != context.household_id
-        or getattr(candidate, "turn_id", None) != turn_id
-        or getattr(candidate, "context_session_id", None) != context.context_session_id
-        or getattr(candidate, "one_turn_context", None) is not False
+        type(candidate) is not GuestVoiceContextAdmission
+        or candidate.household_id != context.household_id
+        or candidate.device_id != context.device_id
+        or candidate.context_session_id != context.context_session_id
     ):
         raise PermissionError(_ADMISSION_UNAVAILABLE)
 
@@ -658,15 +648,10 @@ def _trusted_datetime(candidate: object) -> datetime:
 
 async def _cleanup_failed_admission(
     sessions: _InstalledGuestSessions,
-    ceremony_turn_id: UUID,
-    *,
-    finished: bool,
 ) -> tuple[BaseException | None, asyncio.CancelledError | None]:
     cleanup = asyncio.create_task(
         _run_failed_admission_cleanup(
             sessions,
-            ceremony_turn_id,
-            finished=finished,
         ),
         name="installed-guest-cloud-admission-cleanup",
     )
@@ -687,21 +672,9 @@ async def _cleanup_failed_admission(
 
 async def _run_failed_admission_cleanup(
     sessions: _InstalledGuestSessions,
-    ceremony_turn_id: UUID,
-    *,
-    finished: bool,
 ) -> BaseException | None:
     try:
-        if finished:
-            if await sessions.close_context() is not True:
-                raise RuntimeError(_ADMISSION_UNAVAILABLE)
-        elif (
-            await sessions.cancel(
-                ceremony_turn_id,
-                "installed_guest_cloud_admission_failed",
-            )
-            is not None
-        ):
+        if await sessions.abort_context() is not None:
             raise RuntimeError(_ADMISSION_UNAVAILABLE)
     except BaseException as error:
         return error

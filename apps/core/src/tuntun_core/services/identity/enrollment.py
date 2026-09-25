@@ -1,9 +1,8 @@
 from __future__ import annotations
 
-from collections.abc import Awaitable, Callable
 from contextlib import AbstractAsyncContextManager
 from datetime import datetime, timedelta
-from typing import Protocol, TypeVar
+from typing import Protocol
 from uuid import UUID, uuid4
 
 from tuntun_contracts.actions import ActionBinding
@@ -23,6 +22,7 @@ from tuntun_core.services.actions.parameter_binding import (
     enrollment_cancel_parameters,
     enrollment_request_parameters,
 )
+from tuntun_core.services.auth.owner_lockout_ports import OwnerLockoutFamilyQualificationPort
 from tuntun_core.services.identity.consent import ConsentDenied
 from tuntun_core.services.transactions.identity_uow import (
     IdentityUnitOfWork,
@@ -33,7 +33,6 @@ _FRESH_OWNER_PASSKEY_SECONDS = 120
 _ENROLLMENT_SESSION_TTL = timedelta(minutes=30)
 _CHILD_BIOMETRIC_HARD_EXPIRY = timedelta(days=365)
 _CHILD_PROFILE_CLASSES = frozenset({ProfileClass.K2, ProfileClass.N1})
-ResultT = TypeVar("ResultT", bound=EnrollmentSession)
 
 
 class EnrollmentDenied(RuntimeError):
@@ -77,6 +76,14 @@ class AuthenticationPort(Protocol):
     ) -> AuthContext: ...
 
 
+class EnrollmentActionOwnershipPort(Protocol):
+    async def require_unstaged_in_uow(
+        self,
+        uow: IdentityUnitOfWork,
+        binding: ActionBinding,
+    ) -> None: ...
+
+
 class EnrollmentService:
     def __init__(
         self,
@@ -87,8 +94,16 @@ class EnrollmentService:
         action_binding_verifier: ActionBindingVerifier,
         audit_ledger: AuditLedgerPort,
         clock: ClockPort,
+        action_ownership: EnrollmentActionOwnershipPort,
+        *,
+        lockout_family: OwnerLockoutFamilyQualificationPort,
         privacy_authority: PrivacyAuthorityPort | None = None,
     ) -> None:
+        if not callable(getattr(lockout_family, "require_uow_factory", None)) or not callable(
+            getattr(lockout_family, "require_lockout_recovery_qualified_in_uow", None)
+        ):
+            raise TypeError("owner_lockout_family_guard_required")
+        lockout_family.require_uow_factory(uow_factory)
         self._uow_factory = uow_factory
         self._scope = mutation_scope
         self._consents = consents
@@ -96,6 +111,8 @@ class EnrollmentService:
         self._bindings = action_binding_verifier
         self._audit = audit_ledger
         self._clock = clock
+        self._action_ownership = action_ownership
+        self._lockout_family = lockout_family
         if privacy_authority is not None and not callable(
             getattr(privacy_authority, "require_open", None)
         ):
@@ -107,11 +124,22 @@ class EnrollmentService:
         self._require_request_authorization(command, auth)
         uow = self._active_uow_or_none()
         if uow is not None:
+            await self.require_direct_entry_in_uow(uow, command.action_binding)
             return await self._request_in_active_uow(uow, command, auth)
         async with self._scope.open() as opened_uow:
+            await self.require_direct_entry_in_uow(opened_uow, command.action_binding)
             session = await self._request_in_active_uow(opened_uow, command, auth)
             await opened_uow.commit()
             return session
+
+    async def require_direct_entry_in_uow(
+        self,
+        uow: IdentityUnitOfWork,
+        binding: ActionBinding,
+    ) -> None:
+        if self._scope.require_active_uow() is not uow:
+            raise RuntimeError("enrollment_uow_scope_mismatch")
+        await self._action_ownership.require_unstaged_in_uow(uow, binding)
 
     async def request_in_uow(
         self,
@@ -318,6 +346,11 @@ class EnrollmentService:
             raise EnrollmentDenied("enrollment_parameter_binding_mismatch") from exc
 
     def _require_fresh_owner_passkey(self, auth: AuthContext, binding: ActionBinding) -> None:
+        self._require_fresh_owner_passkey_at(auth, binding, now=self._clock.now())
+
+    def _require_fresh_owner_passkey_at(
+        self, auth: AuthContext, binding: ActionBinding, *, now: datetime
+    ) -> None:
         if (
             auth.assurance is not AssuranceLevel.PASSKEY_VERIFIED
             or auth.assurance_source != "passkey"
@@ -328,7 +361,7 @@ class EnrollmentService:
             self._bindings.require_exact(auth.binding, binding)
         except PermissionError as exc:
             raise EnrollmentDenied("fresh_owner_passkey_required") from exc
-        age = self._clock.now() - auth.consumed_at
+        age = now - auth.consumed_at
         if age < timedelta(0) or age > timedelta(seconds=_FRESH_OWNER_PASSKEY_SECONDS):
             raise EnrollmentDenied("fresh_owner_passkey_required")
 
@@ -379,11 +412,41 @@ class EnrollmentService:
             or consent.id != command.expected_consent_receipt_id
         ):
             raise EnrollmentDenied("enrollment_consent_state_changed")
+        await self._lockout_family.require_lockout_recovery_qualified_in_uow(
+            uow,
+            household_id=command.action_binding.household_id,
+            owner_subject_id=auth.subject_id,
+            now=now,
+        )
+        checked_at = self._clock.now()
+        if checked_at < now:
+            raise PermissionError("owner_lockout_family_clock_regressed")
+        try:
+            current_consent = await self._consents.require_current_in_uow(
+                uow,
+                command.subject_id,
+                command.modality.consent_purpose,
+                checked_at,
+            )
+        except ConsentDenied as exc:
+            raise EnrollmentDenied("enrollment_consent_state_changed") from exc
+        now = self._clock.now()
+        if now < checked_at:
+            raise PermissionError("owner_lockout_family_clock_regressed")
+        self._require_fresh_owner_passkey_at(auth, command.action_binding, now=now)
+        if (
+            current_consent != consent
+            or not current_consent.granted
+            or current_consent.created_at > now
+            or (current_consent.expires_at is not None and current_consent.expires_at <= now)
+        ):
+            raise EnrollmentDenied("enrollment_consent_state_changed")
+        self._require_privacy_open()
         session = await uow.enrollments.create(
             command,
             auth,
             household_id=profile.household_id,
-            consent_receipt_id=consent.id,
+            consent_receipt_id=current_consent.id,
             subject_is_child=profile.profile_class in _CHILD_PROFILE_CLASSES,
             now=now,
             expires_at=now + _ENROLLMENT_SESSION_TTL,
@@ -409,24 +472,17 @@ class EnrollmentMutationCoordinator:
         return self._scope
 
     async def request(self, command: RequestEnrollment, grant_id: UUID) -> EnrollmentSession:
-        return await self._run(command.action_binding, grant_id, self._enrollments.request, command)
-
-    async def cancel(self, command: CancelEnrollment, grant_id: UUID) -> EnrollmentSession:
         async with self._scope.open() as uow:
+            await self._enrollments.require_direct_entry_in_uow(uow, command.action_binding)
             auth = await self._auth.consume_in_uow(uow, grant_id, command.action_binding)
-            result = await self._enrollments.cancel_in_uow(uow, command, auth)
+            result = await self._enrollments.request(command, auth)
             await uow.commit()
             return result
 
-    async def _run(
-        self,
-        binding: ActionBinding,
-        grant_id: UUID,
-        operation: Callable[[RequestEnrollment, AuthContext], Awaitable[ResultT]],
-        command: RequestEnrollment,
-    ) -> ResultT:
+    async def cancel(self, command: CancelEnrollment, grant_id: UUID) -> EnrollmentSession:
         async with self._scope.open() as uow:
-            auth = await self._auth.consume_in_uow(uow, grant_id, binding)
-            result = await operation(command, auth)
+            await self._enrollments.require_direct_entry_in_uow(uow, command.action_binding)
+            auth = await self._auth.consume_in_uow(uow, grant_id, command.action_binding)
+            result = await self._enrollments.cancel_in_uow(uow, command, auth)
             await uow.commit()
             return result

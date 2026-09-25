@@ -37,6 +37,7 @@ _ACTION_CODES = frozenset(
         "auth.local_presence",
         "identity",
         "privacy.post_response.reconciled",
+        "privacy.post_response.request_recorded",
         "profile.export",
         "provider.response.receipt.created",
         "timer",

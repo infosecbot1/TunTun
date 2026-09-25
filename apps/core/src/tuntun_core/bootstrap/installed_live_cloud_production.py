@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 import asyncio
-import hashlib
 import hmac
 import os
 import stat
@@ -18,10 +17,9 @@ from uuid import UUID
 
 from platformdirs import user_data_path
 from sqlalchemy import Engine
-from tuntun_contracts.base import Sensitivity, canonical_mapping_bytes
+from tuntun_contracts.base import Sensitivity
 from tuntun_core.adapters.keychain.macos import MacOSKeychainSecretProvider
 from tuntun_core.adapters.keychain.provider import SECRET_IDS
-from tuntun_core.adapters.local_audio.player import FixedPromptPlayer, PlaybackReceipt
 from tuntun_core.adapters.openai.poc_voice import OpenAILiveVoiceTurnFactory
 from tuntun_core.adapters.openai.runtime_identity import (
     OPENAI_RUNTIME_IDENTITY_RECEIPT_RELATIVE_PATH,
@@ -35,7 +33,10 @@ from tuntun_core.adapters.reachy.production_ptt import (
     ReachyLivePttSafetyAuthority,
     ReachyLiveVoiceTurnFactory,
 )
-from tuntun_core.adapters.sqlcipher.async_unit_of_work import AsyncUnitOfWorkFactory
+from tuntun_core.adapters.sqlcipher.async_unit_of_work import (
+    AsyncUnitOfWork,
+    AsyncUnitOfWorkFactory,
+)
 from tuntun_core.adapters.sqlcipher.cloud_activation_evidence import (
     SqlCloudActivationEvidenceStore,
 )
@@ -51,6 +52,7 @@ from tuntun_core.bootstrap.installed_live_cloud import (
     InstalledGuestLiveContextResolver,
 )
 from tuntun_core.bootstrap.installed_live_cloud_composer import InstalledLiveCloudComposer
+from tuntun_core.bootstrap.lifecycle import CoreProcessLease
 from tuntun_core.bootstrap.live_cloud_poc import (
     LiveCloudPocDependencies,
     LiveCloudPocInstalledEvidence,
@@ -65,6 +67,7 @@ from tuntun_core.resources.live_cloud_bundle import (
 from tuntun_core.services.budget.evidence import BudgetEvidenceService
 from tuntun_core.services.context_builder import ContextBuilder
 from tuntun_core.services.identity.runtime import (
+    PrivateCommitmentService,
     SecretProviderTask1IdentityKeyProvider,
     Task1IdentityKeyBundle,
 )
@@ -75,9 +78,10 @@ from tuntun_core.services.personalized_turn_context import (
 from tuntun_core.services.poc.production_live_attempts import LiveVoicePolicySnapshot
 from tuntun_core.services.providers.fallback import ProductionReasoningTemplateFactory
 from tuntun_core.services.providers.openai_speech_activation_commissioning import (
+    CurrentOpenAISpeechActivation,
     OpenAISpeechActivationPolicySnapshot,
     SqlOpenAISpeechActivationPolicyGuard,
-    openai_speech_activation_snapshot_uuid,
+    require_current_openai_speech_activation,
 )
 from tuntun_core.services.providers.redactor import Redactor
 from tuntun_core.services.providers.tts_activation import (
@@ -92,9 +96,13 @@ from tuntun_core.services.providers.tts_activation import (
     parse_cloud_stt_activation_evidence,
     parse_cloud_tts_activation_evidence,
 )
+from tuntun_core.services.transactions.protocols import TransactionOutcome, UnitOfWorkProtocol
 
 _EVIDENCE_UNAVAILABLE = "installed_live_cloud_evidence_unavailable"
 _COMPOSITION_UNAVAILABLE = "installed_live_cloud_composition_unavailable"
+_TIMER_CONFLICT = "installed_guest_ptt_timer_conflict"
+_TIMER_CHECK_CLEANUP_FAILURE = "additional installed guest PTT timer check cleanup failure"
+_TIMER_CHECK_CLEANUP_INCOMPLETE = "installed_guest_ptt_timer_cleanup_incomplete"
 _DATABASE_NAME = "tuntun.db"
 _STT_EVIDENCE_KEY = "provider.openai.cloud_stt.activation.current"
 _TTS_EVIDENCE_KEY = "provider.openai.cloud_tts.activation.current"
@@ -111,17 +119,7 @@ class _InstalledPaths:
         return "_InstalledPaths()"
 
 
-@dataclass(frozen=True, repr=False, slots=True)
-class _CurrentOpenAISpeechActivation:
-    policy: OpenAISpeechActivationPolicySnapshot
-    stt: CloudRequestBoundSttEvidence
-    tts: CloudRequestBoundTtsEvidence
-    authority_id: str
-    generation: int
-    observed_at: datetime
-
-    def __repr__(self) -> str:
-        return "_CurrentOpenAISpeechActivation()"
+_CurrentOpenAISpeechActivation = CurrentOpenAISpeechActivation
 
 
 class _SystemClock:
@@ -377,84 +375,15 @@ def _current_openai_speech_activation(
     *,
     observed_at: datetime,
 ) -> _CurrentOpenAISpeechActivation:
-    """Bind an atomically read STT/TTS pair to one exact provider policy."""
-
     try:
-        if (
-            type(policy) is not OpenAISpeechActivationPolicySnapshot
-            or type(stt) is not CloudRequestBoundSttEvidence
-            or type(tts) is not CloudRequestBoundTtsEvidence
-        ):
-            raise PermissionError(_EVIDENCE_UNAVAILABLE)
-        observed = _trusted_time(observed_at)
-        measured_at = _required_matching_time(stt.measured_at, tts.measured_at)
-        issued_at = _required_matching_time(stt.issued_at, tts.issued_at)
-        expires_at = _required_matching_time(stt.expires_at, tts.expires_at)
-        review_id = openai_speech_activation_snapshot_uuid("review", policy)
-        expected_stt_provenance = openai_speech_activation_snapshot_uuid("stt-provenance", policy)
-        expected_tts_provenance = openai_speech_activation_snapshot_uuid("tts-provenance", policy)
-        stt_receipt_id = _required_uuid(stt.receipt_id)
-        tts_receipt_id = _required_uuid(tts.receipt_id)
-        if (
-            observed >= _trusted_time(policy.provider_review_expires_at)
-            or stt.review_receipt_id != review_id
-            or tts.review_receipt_id != review_id
-            or stt.provenance_receipt_id != expected_stt_provenance
-            or tts.provenance_receipt_id != expected_tts_provenance
-            or stt_receipt_id == tts_receipt_id
-            or stt.provider != policy.provider
-            or tts.provider != policy.provider
-            or stt.model != policy.stt_model
-            or tts.model != policy.tts_model
-            or stt.receipt_hmac_key_id != tts.receipt_hmac_key_id
-            or type(stt.receipt_hmac_key_id) is not str
-            or not stt.receipt_hmac_key_id
-            or not measured_at <= issued_at <= observed < expires_at
-        ):
-            raise PermissionError(_EVIDENCE_UNAVAILABLE)
-        authority_body = canonical_mapping_bytes(
-            {
-                "expires_at": expires_at,
-                "policy_commitment_sha256": policy.commitment_sha256(),
-                "provider": policy.provider,
-                "review_receipt_id": str(review_id),
-                "review_version": policy.review_version,
-                "stt_receipt_id": str(stt_receipt_id),
-                "tts_receipt_id": str(tts_receipt_id),
-            }
+        return require_current_openai_speech_activation(
+            policy,
+            stt,
+            tts,
+            observed_at=observed_at,
         )
-        return _CurrentOpenAISpeechActivation(
-            policy=policy,
-            stt=stt,
-            tts=tts,
-            authority_id=f"openai-speech:{hashlib.sha256(authority_body).hexdigest()}",
-            generation=policy.review_version,
-            observed_at=observed,
-        )
-    except PermissionError:
+    except Exception:
         raise PermissionError(_EVIDENCE_UNAVAILABLE) from None
-    except (AttributeError, TypeError, ValueError):
-        raise PermissionError(_EVIDENCE_UNAVAILABLE) from None
-
-
-def _required_matching_time(left: object, right: object) -> datetime:
-    left_time = _trusted_time(left)
-    right_time = _trusted_time(right)
-    if left_time != right_time:
-        raise PermissionError(_EVIDENCE_UNAVAILABLE)
-    return left_time
-
-
-def _trusted_time(value: object) -> datetime:
-    if type(value) is not datetime or value.tzinfo is None or value.utcoffset() is None:
-        raise PermissionError(_EVIDENCE_UNAVAILABLE)
-    return value.astimezone(UTC)
-
-
-def _required_uuid(value: object) -> UUID:
-    if type(value) is not UUID or value.int == 0:
-        raise PermissionError(_EVIDENCE_UNAVAILABLE)
-    return value
 
 
 def _same_activation(
@@ -464,7 +393,11 @@ def _same_activation(
     return (
         type(expected) is type(actual) is _CurrentOpenAISpeechActivation
         and hmac.compare_digest(expected.authority_id, actual.authority_id)
-        and expected == actual
+        and expected.generation == actual.generation
+        and expected.policy == actual.policy
+        and expected.stt == actual.stt
+        and expected.tts == actual.tts
+        and actual.observed_at >= expected.observed_at
     )
 
 
@@ -478,16 +411,96 @@ class _FixedTask1IdentityKeyProvider:
         return self._keys
 
 
-class _UnavailableFixedPromptSink:
-    async def play_fixed_asset(
-        self,
-        turn_id: UUID,
-        prompt_id: str,
-        audio: bytes,
-        sha256: str,
-    ) -> PlaybackReceipt:
-        del turn_id, prompt_id, audio, sha256
-        raise RuntimeError("installed_timer_prompt_sink_unavailable")
+class _InstalledTimerPreflight:
+    """Retain the native original until its owning runtime finishes cleanup."""
+
+    __slots__ = ("original",)
+
+    def __init__(self) -> None:
+        self.original: AsyncUnitOfWork | None = None
+
+    def __repr__(self) -> str:
+        return "_InstalledTimerPreflight()"
+
+
+def _pending_timer_announcements(transaction: UnitOfWorkProtocol) -> bool:
+    value = transaction.exec_driver_sql(
+        "SELECT EXISTS(SELECT 1 FROM timers WHERE state IN (?, ?))",
+        ("scheduled", "announcing"),
+    ).scalar_one()
+    if type(value) is not int or value not in (0, 1):
+        raise PermissionError(_COMPOSITION_UNAVAILABLE)
+    return value == 1
+
+
+async def _require_no_pending_timer_announcements(
+    *,
+    access: _InstalledAccess,
+    container: ProductionContainer,
+    preflight: _InstalledTimerPreflight,
+) -> None:
+    try:
+        if (
+            type(access) is not _InstalledAccess
+            or type(container) is not ProductionContainer
+            or type(access.uow_factory) is not AsyncUnitOfWorkFactory
+            or type(container.core_process_lease) is not CoreProcessLease
+            or container.task1_identity is None
+            or container.task1_identity.uow_factory is not access.uow_factory
+            or container.timer_runtime is not None
+            or container.timer_lifecycle is not None
+            or type(preflight) is not _InstalledTimerPreflight
+            or preflight.original is not None
+        ):
+            raise PermissionError(_COMPOSITION_UNAVAILABLE)
+        container.core_process_lease.require_held()
+        original = access.uow_factory()
+        if type(original) is not AsyncUnitOfWork:
+            raise TypeError(_COMPOSITION_UNAVAILABLE)
+        preflight.original = original
+        pending: bool | None = None
+        primary: BaseException | None = None
+        try:
+            async with original:
+                pending = await original.run_sync(_pending_timer_announcements)
+                await original.rollback()
+        except BaseException as error:
+            primary = error
+
+        if not original.terminal_release_complete:
+            try:
+                await original.aclose()
+            except BaseException as cleanup_error:
+                if primary is None:
+                    primary = cleanup_error
+                else:
+                    primary.add_note(_TIMER_CHECK_CLEANUP_FAILURE)
+        if not original.terminal_release_complete:
+            if primary is None:
+                primary = RuntimeError(_COMPOSITION_UNAVAILABLE)
+            primary.add_note("installed guest PTT timer check original release incomplete")
+        if primary is not None:
+            raise primary
+
+        outcome = original.transaction_outcome
+        if (
+            type(pending) is not bool
+            or type(outcome) is not TransactionOutcome
+            or outcome.state != "rolled_back"
+            or outcome.exit_complete is not True
+            or original.terminal_release_complete is not True
+        ):
+            raise PermissionError(_COMPOSITION_UNAVAILABLE)
+        container.core_process_lease.require_held()
+    except asyncio.CancelledError:
+        raise
+    except Exception as error:
+        unavailable = PermissionError(_COMPOSITION_UNAVAILABLE)
+        for _note in getattr(error, "__notes__", ()):
+            unavailable.add_note(_TIMER_CHECK_CLEANUP_FAILURE)
+        raise unavailable from None
+    if pending:
+        raise PermissionError(_TIMER_CONFLICT)
 
 
 class _GuestOnlyIdentity:
@@ -584,6 +597,7 @@ class _InstalledProviderFreeRuntime:
         "_container",
         "_phase",
         "_ptt_safety_authority",
+        "_timer_preflight",
         "readiness_dependencies",
     )
 
@@ -606,6 +620,7 @@ class _InstalledProviderFreeRuntime:
         self._ptt_safety_authority = ptt_safety_authority
         self._container: ProductionContainer | None = None
         self._phase = "fresh"
+        self._timer_preflight = _InstalledTimerPreflight()
         self.readiness_dependencies = (_InstalledRuntimeReadiness(self),)
 
     @property
@@ -633,14 +648,9 @@ class _InstalledProviderFreeRuntime:
             current_paths = _require_existing_installation_root(access.paths.root)
             if current_paths != access.paths:
                 raise PermissionError(_COMPOSITION_UNAVAILABLE)
-            prompt_player = FixedPromptPlayer(
-                _UnavailableFixedPromptSink(),
-                self._bundle.offline_prompt_manifest,
-            )
-            container = ProductionContainer.build(
+            container = ProductionContainer.build_guest_ptt(
                 reachy=self._ptt_safety_authority,
                 sqlcipher_uow_factory=access.uow_factory,
-                timer_prompt_player=prompt_player,
                 task1_identity_key_provider=_FixedTask1IdentityKeyProvider(access.task1_keys),
                 clock=access.clock,
                 price_catalog=self._bundle.price_catalog,
@@ -652,6 +662,11 @@ class _InstalledProviderFreeRuntime:
                 provider_defaults_path=self._bundle.provider_defaults_path,
             )
             self._container = container
+            await _require_no_pending_timer_announcements(
+                access=access,
+                container=container,
+                preflight=self._timer_preflight,
+            )
             await container.start()
             self._phase = "started"
         except BaseException:
@@ -672,6 +687,12 @@ class _InstalledProviderFreeRuntime:
     async def stop(self) -> None:
         if self._phase == "stopped":
             return
+        original = self._timer_preflight.original
+        if original is not None and original.terminal_release_complete is not True:
+            self._phase = "cleanup_incomplete"
+            incomplete = RuntimeError(_TIMER_CHECK_CLEANUP_INCOMPLETE)
+            incomplete.add_note(_TIMER_CHECK_CLEANUP_INCOMPLETE)
+            raise incomplete
         primary: BaseException | None = None
         container = self._container
         if container is not None:
@@ -689,6 +710,7 @@ class _InstalledProviderFreeRuntime:
                 else:
                     primary.add_note("additional installed live cloud storage cleanup failure")
         self._phase = "stopped"
+        self._timer_preflight.original = None
         if primary is not None:
             raise primary
 
@@ -768,7 +790,7 @@ class _InstalledLiveCloudAssembly:
                 SqlLocalGuestDisclosurePresentationWriter(
                     access.uow_factory,
                     access.clock,
-                    action_memory.action_parameter_commitments,
+                    PrivateCommitmentService(access.task1_keys.audit_payload),
                 ),
             )
             admission = await InstalledGuestLiveAdmissionService(
@@ -836,6 +858,7 @@ class _InstalledLiveCloudAssembly:
         resilience = container.resilience
         privacy_receipts = container.core.privacy_route_receipt_repository
         turn_attempts = container.turn_coordinator
+        operations = container.core.operations
         if (
             identity is None
             or session_manager is None
@@ -843,6 +866,8 @@ class _InstalledLiveCloudAssembly:
             or resilience is None
             or privacy_receipts is None
             or turn_attempts is None
+            or operations is None
+            or turn_attempts.operations is not operations
         ):
             raise RuntimeError(_COMPOSITION_UNAVAILABLE)
         languages = SessionLanguageRegistry()
@@ -874,6 +899,7 @@ class _InstalledLiveCloudAssembly:
             authority=container.core.route_authorizer,
             budget=container.core.budget_guard,
             turn_attempts=turn_attempts,
+            operations=operations,
             wall_clock=access.clock,
             consent=identity.identity_services.consent_evidence,
             contexts=contexts,

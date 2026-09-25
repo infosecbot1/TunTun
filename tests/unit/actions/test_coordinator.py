@@ -18,6 +18,7 @@ from tuntun_core.services.actions.executor import (
     ActionMutationCoordinator,
     PreparedExternalExecution,
 )
+from tuntun_core.services.actions.local_execution import LocalActionExecution
 from tuntun_core.services.actions.proposals import StagedActionProposal
 
 _NOW = datetime(2026, 9, 4, 20, 0, tzinfo=UTC)
@@ -136,6 +137,18 @@ class _Authentication:
     def __init__(self, auth: AuthContext) -> None:
         self.auth = auth
         self.calls: list[tuple[object, UUID, ActionBinding]] = []
+        self.consumed_context_calls: list[tuple[object, UUID, ActionBinding]] = []
+
+    async def require_consumed_context_in_uow(
+        self,
+        uow: object,
+        grant_id: UUID,
+        binding: ActionBinding,
+    ) -> AuthContext:
+        assert grant_id == self.auth.grant_id
+        assert binding is self.auth.binding
+        self.consumed_context_calls.append((uow, grant_id, binding))
+        return self.auth
 
     async def consume_in_uow(
         self,
@@ -149,7 +162,9 @@ class _Authentication:
 
 class _Executor:
     def __init__(self, result: ActionReceipt | PreparedExternalExecution) -> None:
-        self.result = result
+        self.result = (
+            LocalActionExecution(result, None) if type(result) is ActionReceipt else result
+        )
         self.prepare_calls: list[tuple[object, ValidatedActionProposal, AuthContext]] = []
         self.validate_calls: list[tuple[ValidatedActionProposal, ActionReceipt]] = []
 
@@ -158,7 +173,7 @@ class _Executor:
         uow: object,
         proposal: ValidatedActionProposal,
         auth: AuthContext,
-    ) -> ActionReceipt | PreparedExternalExecution:
+    ) -> LocalActionExecution | PreparedExternalExecution:
         self.prepare_calls.append((uow, proposal, auth))
         return self.result
 
@@ -171,6 +186,45 @@ class _Executor:
             raise PermissionError("action_receipt_mismatch")
         self.validate_calls.append((proposal, receipt))
         return receipt
+
+
+class _History:
+    def __init__(self, expected: StagedActionProposal) -> None:
+        self.expected = expected
+        self.calls = []
+
+    def _check(self, uow, proposal):
+        assert type(proposal) is StagedActionProposal
+        assert proposal == self.expected
+        assert isinstance(uow, _Uow)
+
+    async def require_action_request_in_uow(self, uow, *, proposal):
+        self._check(uow, proposal)
+        self.calls.append(("initial", proposal.proposal_id))
+
+    async def record_accepted_action_in_uow(
+        self, uow, *, proposal, auth, claim_id, receipt_id, enrollment_id
+    ):
+        self._check(uow, proposal)
+        assert type(auth) is AuthContext and auth.binding == proposal.validated.binding
+        assert type(auth.grant_id) is UUID
+        assert (claim_id is None) != (receipt_id is None)
+        assert enrollment_id is None
+        if receipt_id is not None:
+            assert (proposal.proposal_id, receipt_id) in uow.action_proposals.executed
+        self.calls.append(("record", claim_id, receipt_id, auth.grant_id, auth.consumed_at))
+
+    async def require_accepted_action_in_uow(
+        self, uow, *, proposal, claim_id, receipt_id, grant_id=None
+    ):
+        del grant_id
+        self._check(uow, proposal)
+        assert (claim_id is None) != (receipt_id is None)
+        if receipt_id is not None:
+            assert receipt_id == proposal.execution_receipt_id
+        else:
+            assert claim_id == uow.action_execution_claims.claim.claim_id
+        self.calls.append(("require", claim_id, receipt_id))
 
 
 class _Receipts:
@@ -312,6 +366,7 @@ async def test_local_coordinator_finalizes_inside_exact_caller_uow_without_commi
     audit = _Audit()
     uow = _Uow(_Receipts())
     coordinator = ActionMutationCoordinator(
+        history=_History(proposal),
         proposals=proposals,
         authentication=authentication,
         executor=executor,
@@ -346,6 +401,7 @@ async def test_duplicate_receipt_requires_fresh_grant_then_skips_second_effect()
     executor = _Executor(_receipt(proposal))
     uow = _Uow(_Receipts(receipt))
     coordinator = ActionMutationCoordinator(
+        history=_History(proposal),
         proposals=proposals,
         authentication=authentication,
         executor=executor,
@@ -392,6 +448,7 @@ async def test_coordinator_rejects_substituted_consumed_auth_context(
     proposals = _ProposalService(proposal)
     uow = _Uow(_Receipts())
     coordinator = ActionMutationCoordinator(
+        history=_History(proposal),
         proposals=proposals,
         authentication=authentication,
         executor=executor,
@@ -416,6 +473,7 @@ async def test_public_execute_opens_scope_and_commits_local_result_once() -> Non
     uow = _Uow(_Receipts())
     scope = _MutationScope(uow)
     coordinator = ActionMutationCoordinator(
+        history=_History(proposal),
         proposals=_ProposalService(proposal),
         authentication=_Authentication(auth),
         executor=_Executor(receipt),
@@ -445,7 +503,7 @@ async def test_existing_pending_external_claim_resumes_without_consuming_new_gra
     existing = ActionExecutionClaim(
         claim_id=uuid4(),
         proposal_id=proposal.proposal_id,
-        grant_id=uuid4(),
+        grant_id=auth.grant_id,
         provider_name="reachy_external",
         state="pending",
         receipt_id=None,
@@ -456,6 +514,7 @@ async def test_existing_pending_external_claim_resumes_without_consuming_new_gra
     claims = _ExistingClaims(existing)
     uow.action_execution_claims = claims
     coordinator = ActionMutationCoordinator(
+        history=_History(proposal),
         proposals=proposals,
         authentication=authentication,
         executor=executor,
@@ -478,7 +537,10 @@ async def test_existing_pending_external_claim_resumes_without_consuming_new_gra
     )
     assert claims.calls == [proposal.proposal_id]
     assert authentication.calls == []
-    assert proposals.pending_calls == []
+    assert authentication.consumed_context_calls == [
+        (uow, existing.grant_id, proposal.validated.binding)
+    ]
+    assert proposals.pending_calls == [(uow, proposal.proposal_id, proposal.validated.binding)]
     assert executor.prepare_calls == []
 
 
@@ -504,6 +566,7 @@ async def test_existing_pending_external_claim_rejects_unrelated_grant() -> None
     claims = _ExistingClaims(existing)
     uow.action_execution_claims = claims
     coordinator = ActionMutationCoordinator(
+        history=_History(proposal),
         proposals=proposals,
         authentication=authentication,
         executor=executor,
@@ -549,6 +612,7 @@ async def test_new_external_claim_appends_prepared_audit_in_caller_uow() -> None
     audits = _Audit()
     claim_audits = _ClaimAudits()
     coordinator = ActionMutationCoordinator(
+        history=_History(proposal),
         proposals=_ProposalService(proposal),
         authentication=_Authentication(auth),
         executor=_Executor(prepared),

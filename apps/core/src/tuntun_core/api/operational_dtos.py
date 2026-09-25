@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+from datetime import datetime, timezone
 from typing import Annotated, Final, Literal, Self
 from unicodedata import category
 
@@ -89,6 +90,13 @@ def _validate_display_text(value: str) -> str:
     ):
         raise ValueError("owner operational display text must be bounded canonical text")
     return value
+
+
+def _fixed_offset_datetime(value: datetime) -> datetime:
+    offset = value.utcoffset()
+    if offset is None:
+        raise ValueError("privacy effect timestamps must be aware")
+    return value.replace(tzinfo=timezone(offset))
 
 
 class OperationalRouteModel(OwnerApiModel):
@@ -198,15 +206,35 @@ class PrivacyEffectStatusView(OperationalRouteModel):
 
     @model_validator(mode="after")
     def truthful_effect_progress(self) -> Self:
-        if (
-            self.state in {"stop_requested", "acknowledged", "physically_verified"}
-            and self.stop_requested_at is None
-        ):
-            raise ValueError("requested privacy effects require request time")
-        if self.state in {"acknowledged", "physically_verified"} and self.acknowledged_at is None:
-            raise ValueError("acknowledged privacy effects require acknowledgement time")
-        if self.state == "physically_verified" and self.physically_verified_at is None:
-            raise ValueError("physically verified privacy effects require verification time")
+        ordered = tuple(
+            _fixed_offset_datetime(value)
+            for value in (
+                self.authority_revoked_at,
+                self.stop_requested_at,
+                self.acknowledged_at,
+                self.physically_verified_at,
+            )
+            if value is not None
+        )
+        if ordered != tuple(sorted(ordered)):
+            raise ValueError("privacy effect timestamps must be chronological")
+        required = {
+            "authority_revoked": (False, False, False),
+            "stop_requested": (True, False, False),
+            "acknowledged": (True, True, False),
+            "physically_verified": (True, True, True),
+        }.get(self.state)
+        present = (
+            self.stop_requested_at is not None,
+            self.acknowledged_at is not None,
+            self.physically_verified_at is not None,
+        )
+        if required is not None and present != required:
+            raise ValueError("privacy effect state and evidence must agree")
+        if self.deadline_at is not None and _fixed_offset_datetime(
+            self.deadline_at
+        ) < _fixed_offset_datetime(self.authority_revoked_at):
+            raise ValueError("privacy effect deadline cannot precede revocation")
         return self
 
 

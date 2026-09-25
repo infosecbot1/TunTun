@@ -9,8 +9,10 @@ from uuid import UUID
 from tuntun_contracts.reachy_wire import FramePurpose
 
 
-@dataclass(frozen=True, slots=True)
-class _CurrentAuthenticatedSession:
+@dataclass(frozen=True, slots=True, eq=False)
+class CurrentReachySessionSnapshot:
+    """Process-local observation; authority requires channel revalidation."""
+
     device_id: UUID
     session: object
 
@@ -63,7 +65,7 @@ class CurrentReachySessionChannel:
         self._safety = safety
         self._lock = asyncio.Lock()
         self._ready = asyncio.Event()
-        self._current: _CurrentAuthenticatedSession | None = None
+        self._current: CurrentReachySessionSnapshot | None = None
         self._readiness_withdrawn = True
         self._publication_open = True
         self._draining = False
@@ -117,11 +119,19 @@ class CurrentReachySessionChannel:
             current = self._current
             if current is not None:
                 if current.device_id == device_id and current.session is session:
+                    if self._readiness_withdrawn:
+                        self._current = CurrentReachySessionSnapshot(
+                            device_id=device_id,
+                            session=session,
+                        )
                     self._readiness_withdrawn = False
                     self._ready.set()
                     return
                 raise RuntimeError("reachy_authenticated_session_already_published")
-            self._current = _CurrentAuthenticatedSession(device_id=device_id, session=session)
+            self._current = CurrentReachySessionSnapshot(
+                device_id=device_id,
+                session=session,
+            )
             self._readiness_withdrawn = False
             self._ready.set()
 
@@ -147,6 +157,24 @@ class CurrentReachySessionChannel:
             if self._readiness_withdrawn or self._draining:
                 return None
             return current.session
+
+    async def snapshot(self) -> CurrentReachySessionSnapshot:
+        async with self._lock:
+            current = self._current
+            if current is None or self._readiness_withdrawn or self._draining:
+                raise RuntimeError("reachy_authenticated_session_unavailable")
+            return current
+
+    async def revalidate(
+        self,
+        snapshot: CurrentReachySessionSnapshot,
+    ) -> CurrentReachySessionSnapshot:
+        if type(snapshot) is not CurrentReachySessionSnapshot:
+            raise TypeError("current Reachy session snapshot required")
+        async with self._lock:
+            if self._current is not snapshot or self._readiness_withdrawn or self._draining:
+                raise RuntimeError("reachy_authenticated_session_unavailable")
+            return snapshot
 
     async def wait_authenticated(self, timeout: float) -> None:
         timeout_seconds = _bounded_timeout(timeout)
@@ -208,4 +236,8 @@ def _bounded_timeout(value: float) -> float:
     return timeout
 
 
-__all__ = ("CoreDisconnectSafetyFacade", "CurrentReachySessionChannel")
+__all__ = (
+    "CoreDisconnectSafetyFacade",
+    "CurrentReachySessionChannel",
+    "CurrentReachySessionSnapshot",
+)

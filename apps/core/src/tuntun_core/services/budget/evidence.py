@@ -16,9 +16,14 @@ from tuntun_contracts.base import (
     parse_bounded_json_value,
     parse_contract_json,
 )
-from tuntun_contracts.budget import ProviderUsageReceiptV1, UsageUnits, usage_total
+from tuntun_contracts.budget import (
+    MAX_CHARGE_MICROS_SGD,
+    ProviderUsageReceiptV1,
+    UsageUnits,
+    usage_total,
+)
 from tuntun_contracts.commitments import commit_private
-from tuntun_core.services.budget.pricing import PriceQuote
+from tuntun_core.services.budget.pricing import PriceQuote, Pricing
 from tuntun_core.services.storage_time import utc_storage
 
 UsageAdapter: TypeAdapter[Any] = TypeAdapter(UsageUnits)
@@ -144,6 +149,40 @@ class BudgetEvidenceService:
         return SignedPricingSnapshot(canonical.decode("utf-8"), commitment)
 
     def require_pricing_snapshot(self, reservation: Any) -> PriceQuote:
+        quote = self._require_authenticated_pricing_snapshot(reservation)
+        try:
+            if quote.amount_micros_sgd != reservation["reserved_micros_sgd"]:
+                raise ValueError("pricing binding mismatch")
+        except (KeyError, TypeError, ValueError, OverflowError) as error:
+            raise BudgetEvidenceQuarantined("budget_pricing_snapshot_invalid") from error
+        return quote
+
+    def require_denied_hard_limit_pricing_snapshot(self, reservation: Any) -> PriceQuote:
+        """Verify the retained positive quote of a real zero-reserved hard denial."""
+        try:
+            if (
+                reservation["state"] != "denied"
+                or reservation["outcome"] != "deny_hard_limit"
+                or type(reservation["reserved_micros_sgd"]) is not int
+                or reservation["reserved_micros_sgd"] != 0
+            ):
+                raise ValueError("hard-limit denial shape invalid")
+            quote = self._require_authenticated_pricing_snapshot(reservation)
+            if (
+                type(quote.amount_micros_sgd) is not int
+                or not 0 < quote.amount_micros_sgd <= MAX_CHARGE_MICROS_SGD
+                or quote.amount_micros_sgd
+                != Pricing.amount_from_snapshot(
+                    quote,
+                    parse_usage_units_json(reservation["usage_ceiling_json"]),
+                )
+            ):
+                raise ValueError("denied quote amount invalid")
+            return quote
+        except (KeyError, TypeError, ValueError, OverflowError, PermissionError) as error:
+            raise BudgetEvidenceQuarantined("budget_pricing_snapshot_invalid") from error
+
+    def _require_authenticated_pricing_snapshot(self, reservation: Any) -> PriceQuote:
         try:
             raw = reservation["price_snapshot_json"]
             if not isinstance(raw, str):
@@ -202,7 +241,6 @@ class BudgetEvidenceService:
                 or str(payload.attempt_id) != reservation["attempt_id"]
                 or payload.usage_ceiling
                 != parse_usage_units_json(reservation["usage_ceiling_json"])
-                or quote.amount_micros_sgd != reservation["reserved_micros_sgd"]
             ):
                 raise ValueError("pricing binding mismatch")
             return quote

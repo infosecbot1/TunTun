@@ -71,8 +71,8 @@ type HexSha256 = Annotated[
 type ModelSlug = Annotated[str, Field(min_length=1, max_length=128, pattern=_MODEL_SLUG_PATTERN)]
 type MonthKey = Annotated[str, Field(pattern=_MONTH_KEY_PATTERN)]
 type MicrosSgd = Annotated[int, Field(ge=0, le=1_000_000_000_000)]
-type ApprovalStorageImpact = Literal["none", "low", "moderate", "high"]
-type ApprovalCountImpact = Literal["none", "single", "few", "many"]
+type ApprovalStorageImpact = Literal["none", "low", "moderate", "high", "unavailable"]
+type ApprovalCountImpact = Literal["none", "single", "few", "many", "unavailable"]
 type OwnerApiSurfacePath = Annotated[
     str,
     Field(min_length=7, max_length=128, pattern=_OWNER_API_PATH_PATTERN),
@@ -108,9 +108,9 @@ type ApprovalKind = Literal[
     "budget",
     "provider",
 ]
-type ApprovalState = Literal["pending", "approved", "rejected", "expired"]
-type ApprovalRisk = Literal["low", "medium", "high", "critical"]
-type ApprovalSensitivityBand = Literal["low", "moderate", "high", "restricted"]
+type ApprovalState = Literal["pending", "approved", "rejected", "expired", "closed"]
+type ApprovalRisk = Literal["low", "medium", "high", "critical", "unavailable"]
+type ApprovalSensitivityBand = Literal["low", "moderate", "high", "restricted", "unavailable"]
 type ProviderPurpose = Literal["cloud_stt", "cloud_reasoning", "cloud_tts"]
 type ProviderCategory = Literal["stt", "llm", "tts"]
 type ProviderFreshnessState = Literal["current", "stale", "missing", "drifted"]
@@ -219,19 +219,13 @@ class ApprovalSummaryView(OwnerApiModel):
     def lifecycle_state_matches_timestamps(self) -> Self:
         if self.expires_at is not None and self.expires_at <= self.created_at:
             raise ValueError("approval expiry must be after created_at")
-        if self.state == "pending":
+        if self.state in {"pending", "expired"}:
+            if self.reviewed_at is not None or self.expires_at is None:
+                raise ValueError("undecided approvals require deadline and no review")
+        elif self.state == "closed":
             if self.reviewed_at is not None:
-                raise ValueError("pending approvals cannot have reviewed_at")
-            if self.expires_at is None:
-                raise ValueError("pending approvals require expires_at")
-        elif self.state == "expired":
-            if self.reviewed_at is not None:
-                raise ValueError("expired approvals cannot have reviewed_at")
-            if self.expires_at is None:
-                raise ValueError("expired approvals require expires_at")
-        else:
-            if self.reviewed_at is None:
-                raise ValueError("reviewed_at is required for decided approvals")
+                raise ValueError("closed approvals cannot have reviewed_at")
+        elif self.state in {"approved", "rejected"} and self.reviewed_at is not None:
             if self.reviewed_at < self.created_at:
                 raise ValueError("reviewed_at cannot be before created_at")
             if self.expires_at is not None and self.reviewed_at >= self.expires_at:

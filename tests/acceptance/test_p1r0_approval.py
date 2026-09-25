@@ -489,18 +489,21 @@ async def test_approval_verifies_exact_evidence_before_owner_passkey_and_round_t
     verified = _verified_evidence()
     gate_calls: list[tuple[object, ...]] = []
 
-    def verified_gate(*args: object, **kwargs: object) -> VerifiedEvidenceSet:
+    async def verified_gate(*args: object, **kwargs: object) -> VerifiedEvidenceSet:
         gate_calls.append((*args, kwargs))
         return verified
 
-    monkeypatch.setattr(module, "verify_evidence_set", verified_gate)
-    service = _ApprovalService()
-    signer = EvidenceSigner(
-        "p1r0-approval-owner-v1",
-        "p1r0_approval",
-        Ed25519PrivateKey.from_private_bytes(bytes([7]) * 32),
-        _Clock(),
+    monkeypatch.setattr(module, "verify_evidence_set_async", verified_gate, raising=False)
+    monkeypatch.setattr(
+        module,
+        "verify_evidence_set",
+        lambda *_args, **_kwargs: (_ for _ in ()).throw(
+            AssertionError("synchronous evidence gate must not be used")
+        ),
+        raising=False,
     )
+    service = _ApprovalService()
+    signer = _CountingSigner()
 
     envelope = await approve_p1r0(
         {
@@ -545,18 +548,21 @@ async def test_failed_evidence_gate_never_offers_passkey_or_signs(
 ) -> None:
     from scripts import approve_p1r0 as module
 
-    def failed_gate(*args: object, **kwargs: object) -> VerifiedEvidenceSet:
+    async def failed_gate(*args: object, **kwargs: object) -> VerifiedEvidenceSet:
         del args, kwargs
         raise ReleaseEvidenceError("family_trial semantic gate rejected")
 
-    monkeypatch.setattr(module, "verify_evidence_set", failed_gate)
-    service = _ApprovalService()
-    signer = EvidenceSigner(
-        "p1r0-approval-owner-v1",
-        "p1r0_approval",
-        Ed25519PrivateKey.from_private_bytes(bytes([7]) * 32),
-        _Clock(),
+    monkeypatch.setattr(module, "verify_evidence_set_async", failed_gate, raising=False)
+    monkeypatch.setattr(
+        module,
+        "verify_evidence_set",
+        lambda *_args, **_kwargs: (_ for _ in ()).throw(
+            AssertionError("synchronous evidence gate must not be used")
+        ),
+        raising=False,
     )
+    service = _ApprovalService()
+    signer = _CountingSigner()
 
     with pytest.raises(ReleaseEvidenceError, match="family_trial"):
         await approve_p1r0(
@@ -577,6 +583,42 @@ async def test_failed_evidence_gate_never_offers_passkey_or_signs(
         )
 
     assert service.approval_calls == []
+    assert signer.calls == 0
+
+
+@pytest.mark.asyncio
+async def test_cancelled_evidence_gate_never_offers_passkey_or_signs(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from scripts import approve_p1r0 as module
+
+    async def cancelled_gate(*_args: object, **_kwargs: object) -> VerifiedEvidenceSet:
+        raise asyncio.CancelledError
+
+    monkeypatch.setattr(module, "verify_evidence_set_async", cancelled_gate)
+    service = _ApprovalService()
+    signer = _CountingSigner()
+
+    with pytest.raises(asyncio.CancelledError):
+        await approve_p1r0(
+            {
+                role: Path(f"{role}.json")
+                for role in ("security", "acceptance", "soak_bundle", "family_trial")
+            },
+            {"p1r0_approval": _schema()},
+            _registry(),
+            version=VERSION,
+            commit=COMMIT,
+            now=STARTED_AT,
+            expires_at=EXPIRES_AT,
+            verification_dependencies=cast(VerificationDependencies, object()),
+            binding_context=_context(),
+            approval_service=service,
+            signer=signer,
+        )
+
+    assert service.approval_calls == []
+    assert signer.calls == 0
 
 
 @pytest.mark.asyncio
@@ -585,7 +627,18 @@ async def test_unreopenable_persisted_receipt_blocks_before_signing(
 ) -> None:
     from scripts import approve_p1r0 as module
 
-    monkeypatch.setattr(module, "verify_evidence_set", lambda *args, **kwargs: _verified_evidence())
+    async def verified_gate(*_args: object, **_kwargs: object) -> VerifiedEvidenceSet:
+        return _verified_evidence()
+
+    monkeypatch.setattr(module, "verify_evidence_set_async", verified_gate, raising=False)
+    monkeypatch.setattr(
+        module,
+        "verify_evidence_set",
+        lambda *_args, **_kwargs: (_ for _ in ()).throw(
+            AssertionError("synchronous evidence gate must not be used")
+        ),
+        raising=False,
+    )
     service = _ApprovalService()
     service.reject = True
     signer = _CountingSigner()
@@ -619,7 +672,18 @@ async def test_approval_rejects_substituted_persisted_binding(
 ) -> None:
     from scripts import approve_p1r0 as module
 
-    monkeypatch.setattr(module, "verify_evidence_set", lambda *args, **kwargs: _verified_evidence())
+    async def verified_gate(*_args: object, **_kwargs: object) -> VerifiedEvidenceSet:
+        return _verified_evidence()
+
+    monkeypatch.setattr(module, "verify_evidence_set_async", verified_gate, raising=False)
+    monkeypatch.setattr(
+        module,
+        "verify_evidence_set",
+        lambda *_args, **_kwargs: (_ for _ in ()).throw(
+            AssertionError("synchronous evidence gate must not be used")
+        ),
+        raising=False,
+    )
     service = _ApprovalService(substitute_binding=True)
     signer = EvidenceSigner(
         "p1r0-approval-owner-v1",

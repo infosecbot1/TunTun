@@ -1,13 +1,19 @@
 from __future__ import annotations
 
 import asyncio
+import importlib
+import os
 import threading
 from collections.abc import Callable
+from contextlib import asynccontextmanager
 from datetime import datetime, timedelta
+from pathlib import Path
 from uuid import UUID, uuid4
 
 import pytest
 import sqlalchemy as sa
+from alembic.operations import Operations
+from alembic.runtime.migration import MigrationContext
 from tuntun_contracts.actions import ActionBinding
 from tuntun_contracts.base import canonical_bytes, canonical_mapping_bytes
 from tuntun_contracts.commitments import commit_private
@@ -20,10 +26,8 @@ from tuntun_contracts.policy import (
     AuthGrant,
 )
 from tuntun_core.adapters.sqlcipher.async_unit_of_work import AsyncUnitOfWorkFactory
-from tuntun_core.bootstrap.container import (
-    build_task1_identity_container,
-    build_task1_sqlcipher_uow_factory,
-)
+from tuntun_core.adapters.sqlcipher.engine import create_sqlcipher_engine
+from tuntun_core.adapters.sqlcipher.foundation_0001 import FOUNDATION_0001_METADATA
 from tuntun_core.services.auth import local as local_auth_module
 from tuntun_core.services.auth.local import (
     _ARGON2ID_CAPACITY_REASON,
@@ -38,7 +42,22 @@ from tuntun_core.services.auth.local import (
 from tuntun_core.services.data_lifecycle.export import profile_delete_parameters
 from tuntun_core.services.storage_time import utc_storage
 
-from tests.identity_support import task1_test_identity_keys
+from tests.fixtures.owner_lockout_custody import (
+    close_owner_custody,
+    new_owner_custody,
+    observe_owner_engine,
+    owner_original,
+    owner_sync_connection,
+    require_owner_observation,
+)
+from tests.identity_support import (
+    build_test_local_authentication,
+    build_test_task1_accounting_factory,
+    task1_test_identity_keys,
+)
+from tests.owner_lockout_support import _canonical_await, _canonical_sql
+
+pytest_plugins = ("tests.owner_lockout_support",)
 
 _OWNER_PASSKEY_SECRET = "owner-passkey-fixture-0123456789abcdef0123456789abcdef"
 _GUARDIAN_PASSKEY_SECRET = "guardian-passkey-fixture-0123456789abcdef0123456789ab"
@@ -114,17 +133,13 @@ async def test_local_passkey_grant_is_exact_expiring_and_single_use(
         profile_class="owner",
         now=now,
     )
-    uow_factory = build_task1_sqlcipher_uow_factory(
+    uow_factory, _uow_factory_budget_guard = build_test_task1_accounting_factory(
         migrated_sqlcipher_engine.engine,
         clock,
         keys,
     )
     try:
-        auth = build_task1_identity_container(
-            uow_factory,
-            clock,
-            keys,
-        ).identity_services.authentication
+        auth = build_test_local_authentication(uow_factory, clock, keys)
         assert auth.__class__.__name__ == "LocalAuthenticationService"
         await _bootstrap(auth).provision_credential(
             household_id=household_id,
@@ -260,17 +275,13 @@ async def test_consumed_grant_context_can_be_recovered_after_grant_expiry(
         profile_class="owner",
         now=now,
     )
-    uow_factory = build_task1_sqlcipher_uow_factory(
+    uow_factory, _uow_factory_budget_guard = build_test_task1_accounting_factory(
         migrated_sqlcipher_engine.engine,
         clock,
         keys,
     )
     try:
-        auth = build_task1_identity_container(
-            uow_factory,
-            clock,
-            keys,
-        ).identity_services.authentication
+        auth = build_test_local_authentication(uow_factory, clock, keys)
         binding = _binding(
             keys,
             household_id=household_id,
@@ -311,6 +322,105 @@ async def test_consumed_grant_context_can_be_recovered_after_grant_expiry(
             await uow.rollback()
 
         assert recovered == context
+    finally:
+        await uow_factory.aclose()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "consumed_at_from_window",
+    (
+        lambda issued_at, _expires_at: issued_at - timedelta(microseconds=1),
+        lambda _issued_at, expires_at: expires_at,
+        lambda _issued_at, expires_at: expires_at + timedelta(microseconds=1),
+    ),
+    ids=("before-issued-at", "at-expires-at", "after-expires-at"),
+)
+async def test_consumed_grant_context_rejects_consumption_outside_issuance_window(
+    migrated_sqlcipher_engine,
+    clock,
+    consumed_at_from_window: Callable[[datetime, datetime], datetime],
+) -> None:
+    uow_factory, auth, _owner_id, now, binding, challenge = await _start_confirmed_timer_challenge(
+        migrated_sqlcipher_engine, clock
+    )
+    try:
+        grant = await _verify_confirmed_grant(auth, challenge, now)
+        with migrated_sqlcipher_engine.engine.begin() as connection:
+            issued_at, expires_at = connection.exec_driver_sql(
+                "SELECT issued_at,expires_at FROM authentication_grants WHERE id=?",
+                (str(grant.grant_id),),
+            ).one()
+            invalid_consumed_at = consumed_at_from_window(
+                datetime.fromisoformat(str(issued_at).replace("Z", "+00:00")),
+                datetime.fromisoformat(str(expires_at).replace("Z", "+00:00")),
+            )
+            connection.exec_driver_sql(
+                "UPDATE authentication_grants SET consumed_at=? WHERE id=?",
+                (utc_storage(invalid_consumed_at), str(grant.grant_id)),
+            )
+
+        async with uow_factory() as uow:
+            with pytest.raises(PermissionError, match="auth_grant_time_bounds_invalid"):
+                await auth.require_consumed_context_in_uow(uow, grant.grant_id, binding)
+            await uow.rollback()
+    finally:
+        await uow_factory.aclose()
+
+
+@pytest.mark.asyncio
+async def test_local_auth_consume_rejects_grant_before_issuance(
+    migrated_sqlcipher_engine,
+    clock,
+) -> None:
+    uow_factory, auth, _owner_id, now, binding, challenge = await _start_confirmed_timer_challenge(
+        migrated_sqlcipher_engine, clock
+    )
+    try:
+        grant = await _verify_confirmed_grant(auth, challenge, now)
+        with migrated_sqlcipher_engine.engine.begin() as connection:
+            connection.exec_driver_sql(
+                "UPDATE authentication_grants SET issued_at=? WHERE id=?",
+                (utc_storage(now + timedelta(seconds=1)), str(grant.grant_id)),
+            )
+
+        async with uow_factory() as uow:
+            with pytest.raises(PermissionError, match="auth_grant_not_yet_valid"):
+                await auth.consume_in_uow(uow, grant.grant_id, binding)
+            await uow.rollback()
+
+        with migrated_sqlcipher_engine.engine.connect() as connection:
+            consumed_at = connection.exec_driver_sql(
+                "SELECT consumed_at FROM authentication_grants WHERE id=?",
+                (str(grant.grant_id),),
+            ).scalar_one()
+        assert consumed_at is None
+    finally:
+        await uow_factory.aclose()
+
+
+@pytest.mark.asyncio
+async def test_local_auth_rejects_invalid_persisted_grant_issuance_window(
+    migrated_sqlcipher_engine,
+    clock,
+) -> None:
+    uow_factory, auth, _owner_id, now, binding, challenge = await _start_confirmed_timer_challenge(
+        migrated_sqlcipher_engine, clock
+    )
+    try:
+        grant = await _verify_confirmed_grant(auth, challenge, now)
+        with migrated_sqlcipher_engine.engine.begin() as connection:
+            connection.exec_driver_sql("PRAGMA ignore_check_constraints=ON")
+            connection.exec_driver_sql(
+                "UPDATE authentication_grants SET issued_at=expires_at WHERE id=?",
+                (str(grant.grant_id),),
+            )
+            connection.exec_driver_sql("PRAGMA ignore_check_constraints=OFF")
+
+        async with uow_factory() as uow:
+            with pytest.raises(PermissionError, match="auth_grant_time_bounds_invalid"):
+                await auth.consume_in_uow(uow, grant.grant_id, binding)
+            await uow.rollback()
     finally:
         await uow_factory.aclose()
 
@@ -462,17 +572,13 @@ async def test_local_auth_recovers_consumed_self_delete_context_after_exact_revo
         profile_class="owner",
         now=now,
     )
-    uow_factory = build_task1_sqlcipher_uow_factory(
+    uow_factory, _uow_factory_budget_guard = build_test_task1_accounting_factory(
         migrated_sqlcipher_engine.engine,
         clock,
         keys,
     )
     try:
-        auth = build_task1_identity_container(
-            uow_factory,
-            clock,
-            keys,
-        ).identity_services.authentication
+        auth = build_test_local_authentication(uow_factory, clock, keys)
         if not isinstance(auth, LocalAuthenticationService):
             raise TypeError("local authentication service required")
         await _bootstrap(auth).provision_credential(
@@ -547,17 +653,13 @@ async def test_local_auth_self_delete_recovery_rejects_different_profile_delete(
         profile_class="owner",
         now=now,
     )
-    uow_factory = build_task1_sqlcipher_uow_factory(
+    uow_factory, _uow_factory_budget_guard = build_test_task1_accounting_factory(
         migrated_sqlcipher_engine.engine,
         clock,
         keys,
     )
     try:
-        auth = build_task1_identity_container(
-            uow_factory,
-            clock,
-            keys,
-        ).identity_services.authentication
+        auth = build_test_local_authentication(uow_factory, clock, keys)
         if not isinstance(auth, LocalAuthenticationService):
             raise TypeError("local authentication service required")
         await _bootstrap(auth).provision_credential(
@@ -628,17 +730,13 @@ async def test_local_owner_admin_session_consumes_passkey_grant_on_loopback_only
         profile_class="owner",
         now=now,
     )
-    uow_factory = build_task1_sqlcipher_uow_factory(
+    uow_factory, _uow_factory_budget_guard = build_test_task1_accounting_factory(
         migrated_sqlcipher_engine.engine,
         clock,
         keys,
     )
     try:
-        auth = build_task1_identity_container(
-            uow_factory,
-            clock,
-            keys,
-        ).identity_services.authentication
+        auth = build_test_local_authentication(uow_factory, clock, keys)
         await _bootstrap(auth).provision_credential(
             household_id=household_id,
             subject_id=owner_id,
@@ -718,17 +816,13 @@ async def test_local_admin_session_rejects_non_access_change_grant_without_consu
         profile_class="owner",
         now=now,
     )
-    uow_factory = build_task1_sqlcipher_uow_factory(
+    uow_factory, _uow_factory_budget_guard = build_test_task1_accounting_factory(
         migrated_sqlcipher_engine.engine,
         clock,
         keys,
     )
     try:
-        auth = build_task1_identity_container(
-            uow_factory,
-            clock,
-            keys,
-        ).identity_services.authentication
+        auth = build_test_local_authentication(uow_factory, clock, keys)
         await _bootstrap(auth).provision_credential(
             household_id=household_id,
             subject_id=owner_id,
@@ -791,17 +885,13 @@ async def test_local_admin_session_rejects_access_binding_without_version_commit
         profile_class="owner",
         now=now,
     )
-    uow_factory = build_task1_sqlcipher_uow_factory(
+    uow_factory, _uow_factory_budget_guard = build_test_task1_accounting_factory(
         migrated_sqlcipher_engine.engine,
         clock,
         keys,
     )
     try:
-        auth = build_task1_identity_container(
-            uow_factory,
-            clock,
-            keys,
-        ).identity_services.authentication
+        auth = build_test_local_authentication(uow_factory, clock, keys)
         await _bootstrap(auth).provision_credential(
             household_id=household_id,
             subject_id=owner_id,
@@ -868,17 +958,13 @@ async def test_current_owner_guardian_can_authenticate_child_prepared_action_loc
         guardian_generation=1,
         now=now,
     )
-    uow_factory = build_task1_sqlcipher_uow_factory(
+    uow_factory, _uow_factory_budget_guard = build_test_task1_accounting_factory(
         migrated_sqlcipher_engine.engine,
         clock,
         keys,
     )
     try:
-        auth = build_task1_identity_container(
-            uow_factory,
-            clock,
-            keys,
-        ).identity_services.authentication
+        auth = build_test_local_authentication(uow_factory, clock, keys)
         await _bootstrap(auth).provision_credential(
             household_id=household_id,
             subject_id=owner_id,
@@ -941,17 +1027,13 @@ async def test_explicit_confirmation_grant_is_bound_to_the_prepared_action(
         profile_class="adult",
         now=now,
     )
-    uow_factory = build_task1_sqlcipher_uow_factory(
+    uow_factory, _uow_factory_budget_guard = build_test_task1_accounting_factory(
         migrated_sqlcipher_engine.engine,
         clock,
         keys,
     )
     try:
-        auth = build_task1_identity_container(
-            uow_factory,
-            clock,
-            keys,
-        ).identity_services.authentication
+        auth = build_test_local_authentication(uow_factory, clock, keys)
         binding = _binding(
             keys,
             household_id=household_id,
@@ -1003,17 +1085,13 @@ async def test_local_auth_grant_rejects_wrong_binding_and_expiry(
         profile_class="owner",
         now=now,
     )
-    uow_factory = build_task1_sqlcipher_uow_factory(
+    uow_factory, _uow_factory_budget_guard = build_test_task1_accounting_factory(
         migrated_sqlcipher_engine.engine,
         clock,
         keys,
     )
     try:
-        auth = build_task1_identity_container(
-            uow_factory,
-            clock,
-            keys,
-        ).identity_services.authentication
+        auth = build_test_local_authentication(uow_factory, clock, keys)
         await _bootstrap(auth).provision_credential(
             household_id=household_id,
             subject_id=owner_id,
@@ -1083,17 +1161,13 @@ async def test_local_auth_challenge_rejects_binding_hmac_tampering(
         profile_class="owner",
         now=now,
     )
-    uow_factory = build_task1_sqlcipher_uow_factory(
+    uow_factory, _uow_factory_budget_guard = build_test_task1_accounting_factory(
         migrated_sqlcipher_engine.engine,
         clock,
         keys,
     )
     try:
-        auth = build_task1_identity_container(
-            uow_factory,
-            clock,
-            keys,
-        ).identity_services.authentication
+        auth = build_test_local_authentication(uow_factory, clock, keys)
         await _bootstrap(auth).provision_credential(
             household_id=household_id,
             subject_id=owner_id,
@@ -1160,17 +1234,13 @@ async def test_local_auth_challenge_rejects_binding_key_id_tampering(
         profile_class="owner",
         now=now,
     )
-    uow_factory = build_task1_sqlcipher_uow_factory(
+    uow_factory, _uow_factory_budget_guard = build_test_task1_accounting_factory(
         migrated_sqlcipher_engine.engine,
         clock,
         keys,
     )
     try:
-        auth = build_task1_identity_container(
-            uow_factory,
-            clock,
-            keys,
-        ).identity_services.authentication
+        auth = build_test_local_authentication(uow_factory, clock, keys)
         await _bootstrap(auth).provision_credential(
             household_id=household_id,
             subject_id=owner_id,
@@ -1228,17 +1298,13 @@ async def test_local_auth_grant_rejects_binding_hmac_tampering(
         profile_class="owner",
         now=now,
     )
-    uow_factory = build_task1_sqlcipher_uow_factory(
+    uow_factory, _uow_factory_budget_guard = build_test_task1_accounting_factory(
         migrated_sqlcipher_engine.engine,
         clock,
         keys,
     )
     try:
-        auth = build_task1_identity_container(
-            uow_factory,
-            clock,
-            keys,
-        ).identity_services.authentication
+        auth = build_test_local_authentication(uow_factory, clock, keys)
         await _bootstrap(auth).provision_credential(
             household_id=household_id,
             subject_id=owner_id,
@@ -1308,17 +1374,13 @@ async def test_local_auth_grant_rejects_binding_key_id_tampering(
         profile_class="owner",
         now=now,
     )
-    uow_factory = build_task1_sqlcipher_uow_factory(
+    uow_factory, _uow_factory_budget_guard = build_test_task1_accounting_factory(
         migrated_sqlcipher_engine.engine,
         clock,
         keys,
     )
     try:
-        auth = build_task1_identity_container(
-            uow_factory,
-            clock,
-            keys,
-        ).identity_services.authentication
+        auth = build_test_local_authentication(uow_factory, clock, keys)
         await _bootstrap(auth).provision_credential(
             household_id=household_id,
             subject_id=owner_id,
@@ -1379,17 +1441,13 @@ async def test_local_auth_passkey_requires_high_entropy_secret(
         profile_class="owner",
         now=now,
     )
-    uow_factory = build_task1_sqlcipher_uow_factory(
+    uow_factory, _uow_factory_budget_guard = build_test_task1_accounting_factory(
         migrated_sqlcipher_engine.engine,
         clock,
         keys,
     )
     try:
-        auth = build_task1_identity_container(
-            uow_factory,
-            clock,
-            keys,
-        ).identity_services.authentication
+        auth = build_test_local_authentication(uow_factory, clock, keys)
 
         with pytest.raises(ValueError, match="passkey secret must be high entropy material"):
             await _bootstrap(auth).provision_credential(
@@ -1427,17 +1485,13 @@ async def test_local_auth_human_credentials_use_memory_hard_verifiers(
         profile_class="owner",
         now=now,
     )
-    uow_factory = build_task1_sqlcipher_uow_factory(
+    uow_factory, _uow_factory_budget_guard = build_test_task1_accounting_factory(
         migrated_sqlcipher_engine.engine,
         clock,
         keys,
     )
     try:
-        auth = build_task1_identity_container(
-            uow_factory,
-            clock,
-            keys,
-        ).identity_services.authentication
+        auth = build_test_local_authentication(uow_factory, clock, keys)
         await _bootstrap(auth).provision_credential(
             household_id=household_id,
             subject_id=owner_id,
@@ -1512,17 +1566,13 @@ async def test_local_auth_legacy_scrypt_pin_success_rehashes_to_current_argon2id
         profile_class="owner",
         now=now,
     )
-    uow_factory = build_task1_sqlcipher_uow_factory(
+    uow_factory, _uow_factory_budget_guard = build_test_task1_accounting_factory(
         migrated_sqlcipher_engine.engine,
         clock,
         keys,
     )
     try:
-        auth = build_task1_identity_container(
-            uow_factory,
-            clock,
-            keys,
-        ).identity_services.authentication
+        auth = build_test_local_authentication(uow_factory, clock, keys)
         if not isinstance(auth, LocalAuthenticationService):
             raise TypeError("local authentication service required")
         pin = "75395142"
@@ -1599,17 +1649,13 @@ async def test_local_auth_legacy_scrypt_upgrade_rolls_back_with_grant_failure(
         profile_class="owner",
         now=now,
     )
-    uow_factory = build_task1_sqlcipher_uow_factory(
+    uow_factory, _uow_factory_budget_guard = build_test_task1_accounting_factory(
         migrated_sqlcipher_engine.engine,
         clock,
         keys,
     )
     try:
-        auth = build_task1_identity_container(
-            uow_factory,
-            clock,
-            keys,
-        ).identity_services.authentication
+        auth = build_test_local_authentication(uow_factory, clock, keys)
         if not isinstance(auth, LocalAuthenticationService):
             raise TypeError("local authentication service required")
         pin = "75395142"
@@ -1690,17 +1736,13 @@ async def test_local_auth_legacy_scrypt_wrong_secret_does_not_rehash(
         profile_class="owner",
         now=now,
     )
-    uow_factory = build_task1_sqlcipher_uow_factory(
+    uow_factory, _uow_factory_budget_guard = build_test_task1_accounting_factory(
         migrated_sqlcipher_engine.engine,
         clock,
         keys,
     )
     try:
-        auth = build_task1_identity_container(
-            uow_factory,
-            clock,
-            keys,
-        ).identity_services.authentication
+        auth = build_test_local_authentication(uow_factory, clock, keys)
         if not isinstance(auth, LocalAuthenticationService):
             raise TypeError("local authentication service required")
         credential_id = await _bootstrap(auth).provision_credential(
@@ -1779,17 +1821,13 @@ async def test_local_auth_weak_argon2id_success_rehashes_to_current_parameters(
         profile_class="owner",
         now=now,
     )
-    uow_factory = build_task1_sqlcipher_uow_factory(
+    uow_factory, _uow_factory_budget_guard = build_test_task1_accounting_factory(
         migrated_sqlcipher_engine.engine,
         clock,
         keys,
     )
     try:
-        auth = build_task1_identity_container(
-            uow_factory,
-            clock,
-            keys,
-        ).identity_services.authentication
+        auth = build_test_local_authentication(uow_factory, clock, keys)
         if not isinstance(auth, LocalAuthenticationService):
             raise TypeError("local authentication service required")
         pin = "75395142"
@@ -1870,17 +1908,13 @@ async def test_local_auth_current_argon2id_success_does_not_rewrite_verifier(
         profile_class="owner",
         now=now,
     )
-    uow_factory = build_task1_sqlcipher_uow_factory(
+    uow_factory, _uow_factory_budget_guard = build_test_task1_accounting_factory(
         migrated_sqlcipher_engine.engine,
         clock,
         keys,
     )
     try:
-        auth = build_task1_identity_container(
-            uow_factory,
-            clock,
-            keys,
-        ).identity_services.authentication
+        auth = build_test_local_authentication(uow_factory, clock, keys)
         credential_id = await _bootstrap(auth).provision_credential(
             household_id=household_id,
             subject_id=owner_id,
@@ -1937,17 +1971,13 @@ async def test_local_auth_pin_rejects_credential_change_after_kdf_snapshot(
         profile_class="owner",
         now=now,
     )
-    uow_factory = build_task1_sqlcipher_uow_factory(
+    uow_factory, _uow_factory_budget_guard = build_test_task1_accounting_factory(
         migrated_sqlcipher_engine.engine,
         clock,
         keys,
     )
     try:
-        auth = build_task1_identity_container(
-            uow_factory,
-            clock,
-            keys,
-        ).identity_services.authentication
+        auth = build_test_local_authentication(uow_factory, clock, keys)
         if not isinstance(auth, LocalAuthenticationService):
             raise TypeError("local authentication service required")
         await _bootstrap(auth).provision_credential(
@@ -2018,17 +2048,13 @@ async def test_local_auth_pin_rejects_challenge_change_after_kdf_snapshot(
         profile_class="owner",
         now=now,
     )
-    uow_factory = build_task1_sqlcipher_uow_factory(
+    uow_factory, _uow_factory_budget_guard = build_test_task1_accounting_factory(
         migrated_sqlcipher_engine.engine,
         clock,
         keys,
     )
     try:
-        auth = build_task1_identity_container(
-            uow_factory,
-            clock,
-            keys,
-        ).identity_services.authentication
+        auth = build_test_local_authentication(uow_factory, clock, keys)
         if not isinstance(auth, LocalAuthenticationService):
             raise TypeError("local authentication service required")
         await _bootstrap(auth).provision_credential(
@@ -2102,17 +2128,13 @@ async def test_local_auth_pin_revalidates_challenge_expiry_after_kdf(
         profile_class="owner",
         now=now,
     )
-    uow_factory = build_task1_sqlcipher_uow_factory(
+    uow_factory, _uow_factory_budget_guard = build_test_task1_accounting_factory(
         migrated_sqlcipher_engine.engine,
         clock,
         keys,
     )
     try:
-        auth = build_task1_identity_container(
-            uow_factory,
-            clock,
-            keys,
-        ).identity_services.authentication
+        auth = build_test_local_authentication(uow_factory, clock, keys)
         if not isinstance(auth, LocalAuthenticationService):
             raise TypeError("local authentication service required")
         await _bootstrap(auth).provision_credential(
@@ -2190,17 +2212,13 @@ async def test_local_auth_owner_pin_revalidates_admin_session_after_kdf(
         profile_class="owner",
         now=now,
     )
-    uow_factory = build_task1_sqlcipher_uow_factory(
+    uow_factory, _uow_factory_budget_guard = build_test_task1_accounting_factory(
         migrated_sqlcipher_engine.engine,
         clock,
         keys,
     )
     try:
-        auth = build_task1_identity_container(
-            uow_factory,
-            clock,
-            keys,
-        ).identity_services.authentication
+        auth = build_test_local_authentication(uow_factory, clock, keys)
         if not isinstance(auth, LocalAuthenticationService):
             raise TypeError("local authentication service required")
         await _bootstrap(auth).provision_credential(
@@ -2313,7 +2331,7 @@ async def test_local_auth_pin_revalidates_challenge_expiry_after_final_uow_lock(
         profile_class="owner",
         now=now,
     )
-    uow_factory = build_task1_sqlcipher_uow_factory(
+    uow_factory, _uow_factory_budget_guard = build_test_task1_accounting_factory(
         migrated_sqlcipher_engine.engine,
         clock,
         keys,
@@ -2321,11 +2339,7 @@ async def test_local_auth_pin_revalidates_challenge_expiry_after_final_uow_lock(
     held_final_lock = False
     task: asyncio.Task[AuthGrant] | None = None
     try:
-        auth = build_task1_identity_container(
-            uow_factory,
-            clock,
-            keys,
-        ).identity_services.authentication
+        auth = build_test_local_authentication(uow_factory, clock, keys)
         if not isinstance(auth, LocalAuthenticationService):
             raise TypeError("local authentication service required")
         await _bootstrap(auth).provision_credential(
@@ -2430,7 +2444,7 @@ async def test_local_auth_owner_pin_revalidates_admin_session_after_final_uow_lo
         profile_class="owner",
         now=now,
     )
-    uow_factory = build_task1_sqlcipher_uow_factory(
+    uow_factory, _uow_factory_budget_guard = build_test_task1_accounting_factory(
         migrated_sqlcipher_engine.engine,
         clock,
         keys,
@@ -2438,11 +2452,7 @@ async def test_local_auth_owner_pin_revalidates_admin_session_after_final_uow_lo
     held_final_lock = False
     task: asyncio.Task[AuthGrant] | None = None
     try:
-        auth = build_task1_identity_container(
-            uow_factory,
-            clock,
-            keys,
-        ).identity_services.authentication
+        auth = build_test_local_authentication(uow_factory, clock, keys)
         if not isinstance(auth, LocalAuthenticationService):
             raise TypeError("local authentication service required")
         await _bootstrap(auth).provision_credential(
@@ -2578,7 +2588,7 @@ async def test_replace_owner_credentials_revalidates_admin_session_after_final_u
         profile_class="owner",
         now=now,
     )
-    uow_factory = build_task1_sqlcipher_uow_factory(
+    uow_factory, _uow_factory_budget_guard = build_test_task1_accounting_factory(
         migrated_sqlcipher_engine.engine,
         clock,
         keys,
@@ -2586,11 +2596,7 @@ async def test_replace_owner_credentials_revalidates_admin_session_after_final_u
     held_final_lock = False
     task: asyncio.Task[None] | None = None
     try:
-        auth = build_task1_identity_container(
-            uow_factory,
-            clock,
-            keys,
-        ).identity_services.authentication
+        auth = build_test_local_authentication(uow_factory, clock, keys)
         if not isinstance(auth, LocalAuthenticationService):
             raise TypeError("local authentication service required")
         await _bootstrap(auth).provision_credential(
@@ -2728,17 +2734,13 @@ async def test_local_auth_human_kdf_admission_releases_slot_when_submit_fails(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     keys = task1_test_identity_keys()
-    uow_factory = build_task1_sqlcipher_uow_factory(
+    uow_factory, _uow_factory_budget_guard = build_test_task1_accounting_factory(
         migrated_sqlcipher_engine.engine,
         clock,
         keys,
     )
     try:
-        auth = build_task1_identity_container(
-            uow_factory,
-            clock,
-            keys,
-        ).identity_services.authentication
+        auth = build_test_local_authentication(uow_factory, clock, keys)
         if not isinstance(auth, LocalAuthenticationService):
             raise TypeError("local authentication service required")
         active_before = local_auth_module._ARGON2ID_ACTIVE_JOBS
@@ -2774,29 +2776,21 @@ async def test_local_auth_human_kdf_admission_limits_concurrent_verifiers_across
         profile_class="owner",
         now=now,
     )
-    uow_factory = build_task1_sqlcipher_uow_factory(
+    uow_factory, _uow_factory_budget_guard = build_test_task1_accounting_factory(
         migrated_sqlcipher_engine.engine,
         clock,
         keys,
     )
-    uow_factory_peer = build_task1_sqlcipher_uow_factory(
+    uow_factory_peer, _uow_factory_peer_budget_guard = build_test_task1_accounting_factory(
         migrated_sqlcipher_engine.engine,
         clock,
         keys,
     )
     try:
-        auth = build_task1_identity_container(
-            uow_factory,
-            clock,
-            keys,
-        ).identity_services.authentication
+        auth = build_test_local_authentication(uow_factory, clock, keys)
         if not isinstance(auth, LocalAuthenticationService):
             raise TypeError("local authentication service required")
-        auth_peer = build_task1_identity_container(
-            uow_factory_peer,
-            clock,
-            keys,
-        ).identity_services.authentication
+        auth_peer = build_test_local_authentication(uow_factory_peer, clock, keys)
         if not isinstance(auth_peer, LocalAuthenticationService):
             raise TypeError("local authentication service required")
         auth_services = (auth, auth_peer)
@@ -2915,17 +2909,13 @@ async def test_local_auth_passkey_verify_bypasses_saturated_human_kdf_admission(
         profile_class="owner",
         now=now,
     )
-    uow_factory = build_task1_sqlcipher_uow_factory(
+    uow_factory, _uow_factory_budget_guard = build_test_task1_accounting_factory(
         migrated_sqlcipher_engine.engine,
         clock,
         keys,
     )
     try:
-        auth = build_task1_identity_container(
-            uow_factory,
-            clock,
-            keys,
-        ).identity_services.authentication
+        auth = build_test_local_authentication(uow_factory, clock, keys)
         if not isinstance(auth, LocalAuthenticationService):
             raise TypeError("local authentication service required")
         await _bootstrap(auth).provision_credential(
@@ -3060,17 +3050,13 @@ async def test_local_auth_human_kdf_capacity_recovers_after_cancelled_workers_co
         profile_class="owner",
         now=now,
     )
-    uow_factory = build_task1_sqlcipher_uow_factory(
+    uow_factory, _uow_factory_budget_guard = build_test_task1_accounting_factory(
         migrated_sqlcipher_engine.engine,
         clock,
         keys,
     )
     try:
-        auth = build_task1_identity_container(
-            uow_factory,
-            clock,
-            keys,
-        ).identity_services.authentication
+        auth = build_test_local_authentication(uow_factory, clock, keys)
         if not isinstance(auth, LocalAuthenticationService):
             raise TypeError("local authentication service required")
         await _bootstrap(auth).provision_credential(
@@ -3202,7 +3188,7 @@ def test_local_auth_human_kdf_capacity_recovers_after_cancelled_loop_closes(
     clock,
 ) -> None:
     keys = task1_test_identity_keys()
-    uow_factory = build_task1_sqlcipher_uow_factory(
+    uow_factory, _uow_factory_budget_guard = build_test_task1_accounting_factory(
         migrated_sqlcipher_engine.engine,
         clock,
         keys,
@@ -3243,11 +3229,7 @@ def test_local_auth_human_kdf_capacity_recovers_after_cancelled_loop_closes(
         assert all(isinstance(result, asyncio.CancelledError) for result in results)
 
     try:
-        auth = build_task1_identity_container(
-            uow_factory,
-            clock,
-            keys,
-        ).identity_services.authentication
+        auth = build_test_local_authentication(uow_factory, clock, keys)
         if not isinstance(auth, LocalAuthenticationService):
             raise TypeError("local authentication service required")
 
@@ -3310,17 +3292,13 @@ async def test_local_auth_rejects_factor_verifier_scheme_mismatch_rows(
         profile_class="owner",
         now=now,
     )
-    uow_factory = build_task1_sqlcipher_uow_factory(
+    uow_factory, _uow_factory_budget_guard = build_test_task1_accounting_factory(
         migrated_sqlcipher_engine.engine,
         clock,
         keys,
     )
     try:
-        auth = build_task1_identity_container(
-            uow_factory,
-            clock,
-            keys,
-        ).identity_services.authentication
+        auth = build_test_local_authentication(uow_factory, clock, keys)
         if not isinstance(auth, LocalAuthenticationService):
             raise TypeError("local authentication service required")
         credential_id = await _bootstrap(auth).provision_credential(
@@ -3386,17 +3364,13 @@ async def test_local_auth_malformed_argon2id_parameters_fail_before_kdf(
         profile_class="owner",
         now=now,
     )
-    uow_factory = build_task1_sqlcipher_uow_factory(
+    uow_factory, _uow_factory_budget_guard = build_test_task1_accounting_factory(
         migrated_sqlcipher_engine.engine,
         clock,
         keys,
     )
     try:
-        auth = build_task1_identity_container(
-            uow_factory,
-            clock,
-            keys,
-        ).identity_services.authentication
+        auth = build_test_local_authentication(uow_factory, clock, keys)
         if not isinstance(auth, LocalAuthenticationService):
             raise TypeError("local authentication service required")
         credential_id = await _bootstrap(auth).provision_credential(
@@ -3456,17 +3430,13 @@ async def test_local_auth_passkey_failures_apply_bounded_backoff_without_sleep(
         profile_class="owner",
         now=now,
     )
-    uow_factory = build_task1_sqlcipher_uow_factory(
+    uow_factory, _uow_factory_budget_guard = build_test_task1_accounting_factory(
         migrated_sqlcipher_engine.engine,
         clock,
         keys,
     )
     try:
-        auth = build_task1_identity_container(
-            uow_factory,
-            clock,
-            keys,
-        ).identity_services.authentication
+        auth = build_test_local_authentication(uow_factory, clock, keys)
         await _bootstrap(auth).provision_credential(
             household_id=household_id,
             subject_id=owner_id,
@@ -3554,17 +3524,13 @@ async def test_local_auth_tables_do_not_store_plaintext_secret_responses(
         profile_class="owner",
         now=now,
     )
-    uow_factory = build_task1_sqlcipher_uow_factory(
+    uow_factory, _uow_factory_budget_guard = build_test_task1_accounting_factory(
         migrated_sqlcipher_engine.engine,
         clock,
         keys,
     )
     try:
-        auth = build_task1_identity_container(
-            uow_factory,
-            clock,
-            keys,
-        ).identity_services.authentication
+        auth = build_test_local_authentication(uow_factory, clock, keys)
         await _bootstrap(auth).provision_credential(
             household_id=household_id,
             subject_id=owner_id,
@@ -3630,33 +3596,25 @@ async def test_local_auth_tables_do_not_store_plaintext_secret_responses(
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("lockout_case", ["identity_base"], indirect=True)
 async def test_subject_revocation_closes_local_auth_authorities(
-    migrated_sqlcipher_engine,
-    clock,
+    lockout_case,
 ) -> None:
-    keys = task1_test_identity_keys()
-    household_id = uuid4()
-    owner_id = uuid4()
-    now = clock.now()
-    _seed_subject(
-        migrated_sqlcipher_engine.engine,
-        household_id=household_id,
-        subject_id=owner_id,
-        profile_class="owner",
-        now=now,
-    )
-    uow_factory = build_task1_sqlcipher_uow_factory(
-        migrated_sqlcipher_engine.engine,
-        clock,
-        keys,
-    )
-    try:
-        container = build_task1_identity_container(
-            uow_factory,
-            clock,
-            keys,
-        )
-        auth = container.identity_services.authentication
+    case = lockout_case
+    assert case.phase == "identity_base"
+    container = case.identity
+    assert container.identity_services is case.services
+    auth = case.services.authentication
+    uow_factory = case.factory
+    assert case.custody["factory"] is uow_factory
+    auth.require_uow_factory(uow_factory)
+    keys = case.keys
+    household_id = case.household_id
+    owner_id = case.owner_subject_id
+    now = case.clock.now()
+
+    async def exercise() -> None:
+        # Existing offline local-secret flow, not WebAuthn/recovery qualification.
         await _bootstrap(auth).provision_credential(
             household_id=household_id,
             subject_id=owner_id,
@@ -3732,7 +3690,7 @@ async def test_subject_revocation_closes_local_auth_authorities(
             access_mode="loopback",
         )
 
-        async with uow_factory() as uow:
+        async with owner_original(uow_factory) as uow:
             await container.transactional_subject_revocation_handlers[
                 "action_authorities"
             ].revoke_in_uow(
@@ -3745,34 +3703,39 @@ async def test_subject_revocation_closes_local_auth_authorities(
             )
             await uow.commit()
 
-        with migrated_sqlcipher_engine.engine.connect() as connection:
-            credential = connection.exec_driver_sql(
+        def read_closed_authorities(tx):
+            credential = tx.exec_driver_sql(
                 "SELECT active,revoked_at FROM auth_credentials WHERE subject_id=?",
                 (str(owner_id),),
             ).one()
-            challenge = connection.exec_driver_sql(
+            challenge = tx.exec_driver_sql(
                 "SELECT state,verified_at FROM authentication_challenges WHERE id=?",
                 (str(open_challenge.challenge_id),),
             ).one()
-            grant = connection.exec_driver_sql(
+            grant = tx.exec_driver_sql(
                 "SELECT consumed_at FROM authentication_grants WHERE id=?",
                 (str(unconsumed_grant.grant_id),),
             ).one()
-            session = connection.exec_driver_sql(
+            session = tx.exec_driver_sql(
                 "SELECT revoked_at FROM admin_sessions WHERE id=?",
                 (str(principal.admin_session_id),),
             ).one()
+            return tuple(credential), tuple(challenge), tuple(grant), tuple(session)
+
+        credential, challenge, grant, session = await _canonical_sql(
+            uow_factory, read_closed_authorities
+        )
 
         assert tuple(credential) == (0, utc_storage(now))
         assert tuple(challenge) == ("expired", utc_storage(now))
         assert grant[0] == utc_storage(now)
         assert session[0] == utc_storage(now)
-        async with uow_factory() as uow:
+        async with owner_original(uow_factory) as uow:
             with pytest.raises(PermissionError, match="auth_grant_already_consumed"):
                 await auth.consume_in_uow(uow, unconsumed_grant.grant_id, grant_binding)
             await uow.rollback()
-    finally:
-        await uow_factory.aclose()
+
+    await _canonical_await(uow_factory, exercise())
 
 
 def _bootstrap(auth: object) -> LocalCredentialBootstrapService:
@@ -3870,16 +3833,12 @@ async def _start_confirmed_timer_challenge(
         profile_class="owner",
         now=now,
     )
-    uow_factory = build_task1_sqlcipher_uow_factory(
+    uow_factory, _uow_factory_budget_guard = build_test_task1_accounting_factory(
         migrated_sqlcipher_engine.engine,
         clock,
         keys,
     )
-    auth = build_task1_identity_container(
-        uow_factory,
-        clock,
-        keys,
-    ).identity_services.authentication
+    auth = build_test_local_authentication(uow_factory, clock, keys)
     if not isinstance(auth, LocalAuthenticationService):
         raise TypeError("local authentication service required")
     binding = _binding(
@@ -4049,3 +4008,235 @@ def _binding(
         session_id=uuid4(),
         subject_id=actor_id,
     )
+
+
+def _lockout_local_identity_schema(custody):
+    revisions = (
+        "0002_profiles_consent_enrollment",
+        "0003_biometric_template_enrollment_binding",
+        "0004_authentication",
+        "0014_argon2id_human_credentials",
+        "0015_owner_action_sessions",
+        "0016_private_beta_child_trial_consent",
+    )
+    with owner_sync_connection(custody, commit=True) as connection:
+        assert connection.exec_driver_sql("PRAGMA foreign_keys").scalar_one() == 1
+        FOUNDATION_0001_METADATA.create_all(bind=connection)
+        context = MigrationContext.configure(connection)
+        with pytest.MonkeyPatch.context() as migration_scope:
+            for revision in revisions:
+                migration = importlib.import_module("apps.core.migrations.versions." + revision)
+                migration_scope.setattr(migration, "op", Operations(context))
+                migration.upgrade()
+            lockout = importlib.import_module(
+                "apps.core.migrations.versions.0026_owner_lockout_transaction"
+            )
+            migration_scope.setattr(lockout, "op", Operations(context))
+            lockout.upgrade_identity_retirement_columns()
+        assert connection.exec_driver_sql("PRAGMA foreign_key_check").fetchall() == []
+        tables = set(sa.inspect(connection).get_table_names())
+        assert "webauthn_challenges" not in tables
+        assert "owner_lockout_runs" not in tables and "search_operations" not in tables
+        assert "revoked_at" in {
+            column["name"] for column in sa.inspect(connection).get_columns("authentication_grants")
+        }
+        assert "authority_retired_at" in {
+            column["name"] for column in sa.inspect(connection).get_columns("action_proposals")
+        }
+
+
+def _lockout_local_seed_owner(custody, household_id, owner_id, now):
+    # Exact owner branch of the module's _seed_subject, through the real
+    # synchronous connection scope instead of a proxy or a second factory.
+    with owner_sync_connection(custody, commit=True) as connection:
+        connection.exec_driver_sql(
+            "INSERT INTO households(id,display_label_ciphertext,timezone,created_at) "
+            "VALUES(?,?,?,?)",
+            (str(household_id), b"household-label", "Asia/Singapore", utc_storage(now)),
+        )
+        connection.exec_driver_sql(
+            "INSERT INTO subjects "
+            "(id,household_id,guardian_id,guardian_generation,profile_class,"
+            "encrypted_display_label,encrypted_persona_traits,current_consent_receipt_ids,"
+            "active,authority_generation,version,next_reenrollment_reminder_at,"
+            "created_at,updated_at,revoked_at) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
+            (
+                str(owner_id),
+                str(household_id),
+                None,
+                0,
+                "owner",
+                b"profile-label-ciphertext",
+                None,
+                b"[]",
+                1,
+                1,
+                1,
+                None,
+                utc_storage(now),
+                utc_storage(now),
+                None,
+            ),
+        )
+        connection.exec_driver_sql(
+            "INSERT INTO current_owner_authority"
+            "(household_id,subject_id,owner_generation,changed_at) VALUES (?,?,?,?)",
+            (str(household_id), str(owner_id), 1, utc_storage(now)),
+        )
+
+
+@asynccontextmanager
+async def _lockout_local_grant_runtime(tmp_path, clock):
+    private = Path(os.path.realpath(tmp_path)) / "lockout-local-grant"
+    private.mkdir(mode=0o700)
+    path = private / "identity.db"
+    custody = new_owner_custody(path)  # Capture hooks precede every native open.
+    primary = None
+    try:
+        engine = create_sqlcipher_engine(path, bytes(range(32)))
+        observe_owner_engine(custody, engine)
+        _lockout_local_identity_schema(custody)
+        keys = task1_test_identity_keys()
+        household_id, owner_id = uuid4(), uuid4()
+        now = clock.now()
+        _lockout_local_seed_owner(custody, household_id, owner_id, now)
+        factory, _budget_guard = build_test_task1_accounting_factory(engine, clock, keys)
+        assert custody["factory"] is factory and custody["factory_initialized"]
+        auth = build_test_local_authentication(factory, clock, keys)
+        assert isinstance(auth, LocalAuthenticationService)
+        require_owner_observation(custody)
+        yield factory, auth, keys, household_id, owner_id, now, custody
+    except BaseException as error:
+        primary = error
+        raise
+    finally:
+        await close_owner_custody(custody, primary)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "consumer",
+    ("unused", "consumed", "consumed_expired", "self_delete", "self_delete_expired"),
+)
+async def test_lockout_retired_grant_denies_real_local_context_and_preserves_history(
+    tmp_path: Path,
+    clock,
+    consumer: str,
+) -> None:
+    async with _lockout_local_grant_runtime(tmp_path, clock) as runtime:
+        factory, auth, keys, household_id, owner_id, issued_at, custody = runtime
+        self_delete = consumer.startswith("self_delete")
+        if self_delete:
+            await _bootstrap(auth).provision_credential(
+                household_id=household_id,
+                subject_id=owner_id,
+                factor="passkey",
+                capability="owner_admin",
+                secret=_OWNER_PASSKEY_SECRET,
+            )
+            binding = _binding(
+                keys,
+                household_id=household_id,
+                actor_id=owner_id,
+                action_name="profile.delete",
+                resource_type="profile",
+                resource_id=owner_id,
+                parameters=profile_delete_parameters(profile_id=owner_id, expected_version=1),
+            )
+            assurance = AssuranceLevel.PASSKEY_VERIFIED
+            response = _OWNER_PASSKEY_SECRET
+        else:
+            binding = _binding(
+                keys,
+                household_id=household_id,
+                actor_id=owner_id,
+                action_name="timer.create",
+                resource_type="timer",
+                resource_id=uuid4(),
+                parameters={"duration_seconds": 60, "label": "tea"},
+            )
+            assurance = AssuranceLevel.CONFIRMED
+            response = "CONFIRM"
+        challenge = await auth.start(
+            AuthenticationRequest(
+                subject_id=owner_id,
+                binding=binding,
+                requested_assurance=assurance,
+            )
+        )
+        grant = await auth.verify(
+            AuthenticationResponse(
+                challenge_id=challenge.challenge_id,
+                response=response,
+                occurred_at=issued_at,
+            )
+        )
+        if consumer != "unused":
+            async with owner_original(factory) as uow:
+                context = await auth.consume_in_uow(uow, grant.grant_id, binding)
+                assert context.subject_id == owner_id
+                assert context.binding == binding
+                await uow.commit()
+        if consumer.endswith("_expired"):
+            clock.advance(seconds=121)
+            assert clock.now() >= grant.expires_at
+        retired_at = utc_storage(clock.now())
+
+        # Deliberately change only retirement state. These are consumer tests,
+        # not evidence that the full replacement writer issued this marker.
+        with owner_sync_connection(custody, commit=True) as connection:
+            before = tuple(
+                connection.exec_driver_sql(
+                    "SELECT binding_json,binding_hmac_key_id,binding_hmac,consumed_at,"
+                    "issued_at,expires_at,subject_authority_generation "
+                    "FROM authentication_grants WHERE id=?",
+                    (str(grant.grant_id),),
+                ).one()
+            )
+            assert before[3] == (None if consumer == "unused" else utc_storage(issued_at))
+            changed = connection.exec_driver_sql(
+                "UPDATE authentication_grants SET revoked_at=? WHERE id=? AND revoked_at IS NULL",
+                (retired_at, str(grant.grant_id)),
+            ).rowcount
+            assert changed == 1
+            if self_delete:
+                changed = connection.exec_driver_sql(
+                    "UPDATE subjects SET active=0,authority_generation=2,version=2,"
+                    "revoked_at=?,updated_at=? WHERE id=? AND active=1 "
+                    "AND authority_generation=1 AND version=1",
+                    (retired_at, retired_at, str(owner_id)),
+                ).rowcount
+                assert changed == 1
+
+        async with owner_original(factory) as uow:
+            with pytest.raises(PermissionError, match="^auth_grant_revoked$"):
+                if self_delete:
+                    await auth.require_consumed_self_delete_context_after_revocation_in_uow(
+                        uow,
+                        grant.grant_id,
+                        binding,
+                    )
+                elif consumer == "unused":
+                    await auth.consume_in_uow(uow, grant.grant_id, binding)
+                else:
+                    await auth.require_consumed_context_in_uow(uow, grant.grant_id, binding)
+            await uow.rollback()
+        assert uow.transaction_outcome.state == "rolled_back"
+        assert uow.transaction_outcome.exit_complete and uow.terminal_release_complete
+
+        with owner_sync_connection(custody) as connection:
+            after = tuple(
+                connection.exec_driver_sql(
+                    "SELECT binding_json,binding_hmac_key_id,binding_hmac,consumed_at,"
+                    "issued_at,expires_at,subject_authority_generation "
+                    "FROM authentication_grants WHERE id=?",
+                    (str(grant.grant_id),),
+                ).one()
+            )
+            marker = connection.exec_driver_sql(
+                "SELECT revoked_at FROM authentication_grants WHERE id=?",
+                (str(grant.grant_id),),
+            ).scalar_one()
+        assert after == before
+        assert marker == retired_at
+        require_owner_observation(custody)

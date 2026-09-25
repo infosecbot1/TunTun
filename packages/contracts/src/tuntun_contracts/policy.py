@@ -39,6 +39,7 @@ class PolicyRequest(ContractModel):
     action: ActionProposalDraft
     requested_risk: RiskTier
     assurance: AssuranceLevel
+    proposal_required_assurance: AssuranceLevel | None = None
 
 
 class PolicyDecision(ContractModel):

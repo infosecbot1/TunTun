@@ -609,6 +609,7 @@ def _memory_action_values(factory: FixtureFactory) -> dict[str, JSONValue]:
         "edited_content": None,
         "memory_proposal": _model_json(proposal),
         "export_format": None,
+        "child_decision_evidence": None,
     }
 
 
@@ -1511,6 +1512,7 @@ def semantic_specs() -> dict[type[ContractModel], SemanticSpec]:
                     "edited_content",
                     "memory_proposal",
                     "export_format",
+                    "child_decision_evidence",
                 }
             ),
             _memory_action_values,
@@ -2191,6 +2193,7 @@ SCHEMA_ONLY_MODELS: frozenset[type[ContractModel]] = frozenset(
         actions.ActionDraftBase,
         actions.ActionBinding,
         actions.ActionReceipt,
+        actions.ChildMemoryDecisionEvidence,
         policy.AuthenticationResponse,
         policy.CurrentOwnerAuthority,
         privacy.PrivacyActivation,

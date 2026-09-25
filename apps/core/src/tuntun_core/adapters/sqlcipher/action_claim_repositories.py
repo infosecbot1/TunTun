@@ -248,6 +248,18 @@ class SqlActionExecutionClaimRepository:
             return current
         if current.state != "pending":
             raise PermissionError("action_execution_claim_state_invalid")
+        authority = await self._authority.require_claim_authority_in_uow(
+            self._uow,
+            proposal_id=current.proposal_id,
+            grant_id=current.grant_id,
+            now=now,
+        )
+        if (
+            type(authority) is not ActionExecutionClaimAuthority
+            or authority.proposal_id != current.proposal_id
+            or authority.grant_id != current.grant_id
+        ):
+            raise PermissionError("action_execution_claim_authority_mismatch")
         updated = replace(current, state="sent", sent_at=now)
         await self._replace_exact(current, updated)
         return updated

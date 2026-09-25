@@ -4,12 +4,13 @@ import asyncio
 import base64
 import json
 from collections.abc import Awaitable, Callable
-from datetime import UTC, datetime, timedelta
+from datetime import UTC, datetime, timedelta, timezone
 from threading import Event, Thread
 from typing import Any, Protocol, cast
 from uuid import uuid4
 
 import pytest
+import tuntun_core.adapters.sqlcipher.cloud_activation_evidence as activation_evidence
 import tuntun_core.services.providers.openai_speech_activation_commissioning as speech_commissioning
 from sqlalchemy import event
 from sqlalchemy.engine import Engine
@@ -20,6 +21,7 @@ from tuntun_core.adapters.sqlcipher.async_unit_of_work import AsyncUnitOfWorkFac
 from tuntun_core.adapters.sqlcipher.cloud_activation_evidence import (
     SqlCloudActivationEvidenceStore,
 )
+from tuntun_core.adapters.sqlcipher.unit_of_work import UnitOfWork
 from tuntun_core.services.providers.tts_activation import (
     CloudRequestBoundSttEvidence,
     CloudRequestBoundTtsEvidence,
@@ -848,6 +850,118 @@ async def test_sql_cloud_activation_store_reads_openai_speech_pair_as_exact_tupl
 
     assert await store.read_current_openai_speech_pair() == (stt, tts)
     assert clock.calls == 1
+
+
+def test_sql_cloud_activation_store_reads_pair_in_caller_transaction_without_clock_or_write(
+    migrated_sqlcipher_engine: EngineFixture,
+) -> None:
+    clock = SingleSampleClock()
+    store = _store(migrated_sqlcipher_engine.engine, clock=clock)
+    stt = _stt_raw()
+    tts = _tts_raw()
+    with migrated_sqlcipher_engine.engine.begin() as connection:
+        connection.exec_driver_sql(
+            "INSERT INTO runtime_settings(key,value_json,version,updated_at) VALUES(?,?,1,?)",
+            (STT_KEY, stt.decode("utf-8"), utc_storage(NOW)),
+        )
+        connection.exec_driver_sql(
+            "INSERT INTO runtime_settings(key,value_json,version,updated_at) VALUES(?,?,1,?)",
+            (TTS_KEY, tts.decode("utf-8"), utc_storage(NOW)),
+        )
+
+    assert hasattr(
+        store,
+        "read_current_openai_speech_pair_in_uow",
+    ), "caller-UoW OpenAI speech pair reader required"
+    with UnitOfWork(migrated_sqlcipher_engine.engine) as transaction:
+        before = transaction.exec_driver_sql(
+            "SELECT key,value_json,version,updated_at FROM runtime_settings ORDER BY key"
+        ).fetchall()
+        pair = store.read_current_openai_speech_pair_in_uow(transaction, observed_at=NOW)
+        after = transaction.exec_driver_sql(
+            "SELECT key,value_json,version,updated_at FROM runtime_settings ORDER BY key"
+        ).fetchall()
+        transaction.rollback()
+
+    assert pair == (stt, tts)
+    assert after == before
+    assert clock.calls == 0
+
+
+@pytest.mark.parametrize("present_key", (None, STT_KEY, TTS_KEY))
+def test_caller_transaction_pair_read_distinguishes_genuine_absence(
+    migrated_sqlcipher_engine: EngineFixture,
+    present_key: str | None,
+) -> None:
+    store = _store(migrated_sqlcipher_engine.engine)
+    if present_key is not None:
+        raw = _stt_raw() if present_key == STT_KEY else _tts_raw()
+        with migrated_sqlcipher_engine.engine.begin() as connection:
+            connection.exec_driver_sql(
+                "INSERT INTO runtime_settings(key,value_json,version,updated_at) VALUES(?,?,1,?)",
+                (present_key, raw.decode("utf-8"), utc_storage(NOW)),
+            )
+    assert hasattr(
+        activation_evidence,
+        "CloudActivationEvidenceMissing",
+    ), "typed cloud activation absence required"
+
+    with UnitOfWork(migrated_sqlcipher_engine.engine) as transaction:
+        with pytest.raises(activation_evidence.CloudActivationEvidenceMissing) as captured:
+            store.read_current_openai_speech_pair_in_uow(transaction, observed_at=NOW)
+        transaction.rollback()
+
+    assert str(captured.value) == "cloud_activation_evidence_missing"
+    assert captured.value.__cause__ is None
+
+
+@pytest.mark.parametrize(
+    "malformed",
+    (
+        "{}",
+        _stt_raw().decode("utf-8") + " ",
+        json.dumps({"value": "x" * 8_193}, separators=(",", ":")),
+    ),
+    ids=("invalid-shape", "noncanonical", "oversize"),
+)
+def test_caller_transaction_pair_read_never_relabels_present_malformed_row_as_missing(
+    migrated_sqlcipher_engine: EngineFixture,
+    malformed: str,
+) -> None:
+    store = _store(migrated_sqlcipher_engine.engine)
+    with migrated_sqlcipher_engine.engine.begin() as connection:
+        connection.exec_driver_sql(
+            "INSERT INTO runtime_settings(key,value_json,version,updated_at) VALUES(?,?,1,?)",
+            (STT_KEY, malformed, utc_storage(NOW)),
+        )
+    assert hasattr(
+        store,
+        "read_current_openai_speech_pair_in_uow",
+    ), "caller-UoW OpenAI speech pair reader required"
+
+    with UnitOfWork(migrated_sqlcipher_engine.engine) as transaction:
+        with pytest.raises(PermissionError) as captured:
+            store.read_current_openai_speech_pair_in_uow(transaction, observed_at=NOW)
+        transaction.rollback()
+
+    assert type(captured.value) is PermissionError
+    assert str(captured.value) == "cloud_activation_evidence_unavailable"
+    assert captured.value.__cause__ is None
+
+
+def test_caller_transaction_pair_read_rejects_non_utc_observation_before_absence(
+    migrated_sqlcipher_engine: EngineFixture,
+) -> None:
+    store = _store(migrated_sqlcipher_engine.engine)
+    non_utc = NOW.astimezone(timezone(timedelta(hours=1)))
+
+    with UnitOfWork(migrated_sqlcipher_engine.engine) as transaction:
+        with pytest.raises(PermissionError) as captured:
+            store.read_current_openai_speech_pair_in_uow(transaction, observed_at=non_utc)
+        transaction.rollback()
+
+    assert type(captured.value) is PermissionError
+    assert str(captured.value) == "cloud_activation_evidence_unavailable"
 
 
 @pytest.mark.asyncio

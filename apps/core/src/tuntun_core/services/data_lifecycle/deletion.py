@@ -68,6 +68,10 @@ class BackupReconciliationResult:
     deleted_backup_ids: tuple[UUID, ...]
 
 
+class ProfileDeletionSourceIntegrityPort(Protocol):
+    async def require_profile_search_cleanup_complete(self, profile_id: UUID) -> None: ...
+
+
 class ProfileSessionRevocationPort(Protocol):
     async def revoke_subject(self, profile_id: UUID) -> None: ...
 
@@ -180,6 +184,7 @@ class ProfileDeletionService:
         self,
         *,
         sessions: ProfileSessionRevocationPort,
+        source_integrity: ProfileDeletionSourceIntegrityPort,
         profile_data: ProfileDataDestroyerPort,
         deletion_jobs: ProfileDeletionJobRepositoryPort,
         backups: ManagedBackupCatalogPort,
@@ -190,6 +195,9 @@ class ProfileDeletionService:
         action_results: ProfileActionResultCleanupPort | None = None,
         privacy_authority: PrivacyAuthorityPort | None = None,
     ) -> None:
+        if not callable(getattr(source_integrity, "require_profile_search_cleanup_complete", None)):
+            raise TypeError("source integrity must expose require_profile_search_cleanup_complete")
+        self._source_integrity = source_integrity
         self._sessions = sessions
         self._profile_data = profile_data
         self._deletion_jobs = deletion_jobs
@@ -270,6 +278,7 @@ class ProfileDeletionService:
         household_id: UUID,
         revoke_sessions: bool,
     ) -> ProfileDeletionOutcome:
+        await self._source_integrity.require_profile_search_cleanup_complete(job.profile_id)
         if revoke_sessions:
             await self._sessions.revoke_subject(job.profile_id)
         await self._cancel_action_results_for_deleted_profile(job.profile_id)

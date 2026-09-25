@@ -1,10 +1,13 @@
 from __future__ import annotations
 
+import contextlib
 import hmac
 import unicodedata
 from collections.abc import Callable
 from dataclasses import dataclass
-from typing import Any, Literal, Protocol, cast
+from datetime import datetime
+from types import TracebackType
+from typing import TYPE_CHECKING, Any, Literal, Protocol, Self, cast
 from uuid import UUID, uuid4
 
 from tuntun_contracts.base import Commitment, Sensitivity, canonical_mapping_bytes
@@ -21,6 +24,7 @@ from tuntun_contracts.search import (
 )
 from tuntun_core.domain.profile import ProfileClass
 from tuntun_core.services.personalized_turn_context import ProviderTurnContext
+from tuntun_core.services.privacy.operation_lifetime import PrivacyOperationTracker
 from tuntun_core.services.providers.attempts import AttemptRunner
 from tuntun_core.services.search.citation_inspection import (
     CitationInspectionPresenter,
@@ -30,18 +34,32 @@ from tuntun_core.services.search.citation_inspection import (
 from tuntun_core.services.search.citation_registry import CitationRegistry
 from tuntun_core.services.search.mode_policy import CloudPreflight, SearchDenied, SearchModeContext
 from tuntun_core.services.search.normalizer import SourceNormalizer
+from tuntun_core.services.search.operation_handoff import _OperationHandoff, _Record
 from tuntun_core.services.search.query_minimizer import QueryMinimizer
 from tuntun_core.services.search.reasoning_execution import (
     SearchReasoningAttemptContext,
     SearchReasoningAttemptExecutionAuthority,
     SearchReasoningGatewayPort,
 )
+from tuntun_core.services.search.receipts import _BudgetEvidence, _Clock
 from tuntun_core.services.search.source_gate import SourceGate
+from tuntun_core.services.search.status_lifecycle import SearchOperationKey, SearchOperationPhase
+from tuntun_core.services.search.status_writes import (
+    SearchStatusMutationPermit,
+    SearchStatusStartPermit,
+    _RouteOriginalUoW,
+    _SearchStatusBridge,
+    _SourceIds,
+)
 from tuntun_core.services.search.two_pass import (
     SearchReasoningInput,
+    SearchReceiptWriterPort,
     TwoPassSearchOrchestrator,
     TwoPassSearchOutcome,
+    _ValidationStatusWriter,
 )
+from tuntun_core.services.sessions.manager import SessionAdmission
+from tuntun_core.services.transactions.protocols import UnitOfWorkProtocol
 from tuntun_core.workflows.conversation import (
     BaselineNoWebBranch,
     ControlledSearchAnswerBranch,
@@ -50,6 +68,96 @@ from tuntun_core.workflows.conversation import (
     SearchBranchDecision,
     SearchCloseReason,
 )
+
+if TYPE_CHECKING:
+    from tuntun_core.services.search.operation_handoff import _Cleanup
+    from tuntun_core.services.search.status_lifecycle import SearchStatusTransitionEvent
+    from tuntun_core.services.search.status_writes import _RouteRemovalToken
+
+
+class _StatusOriginalUoW(_RouteOriginalUoW, Protocol):
+    async def __aenter__(self) -> Self: ...
+
+    async def __aexit__(
+        self,
+        exc_type: type[BaseException] | None,
+        exc: BaseException | None,
+        traceback: TracebackType | None,
+    ) -> bool: ...
+
+    async def aclose(self) -> None: ...
+
+
+class _StatusUoWFactory(Protocol):
+    def __call__(self) -> _StatusOriginalUoW: ...
+
+
+class _WorkflowStatusWriter(Protocol):
+    def mark_cleanup_complete_in_uow(
+        self,
+        uow: UnitOfWorkProtocol,
+        *,
+        key: SearchOperationKey,
+        expected_revision: int,
+        ownership: SearchStatusMutationPermit,
+    ) -> int:
+        raise NotImplementedError
+
+    def start_in_uow(
+        self,
+        uow: UnitOfWorkProtocol,
+        *,
+        household_id: UUID,
+        operation_id: UUID,
+        turn_id: UUID,
+        context_session_id: UUID,
+        admitted_at: datetime,
+        ownership: SearchStatusStartPermit,
+    ) -> SearchOperationKey: ...
+
+    def transition_in_uow(
+        self,
+        uow: UnitOfWorkProtocol,
+        *,
+        key: SearchOperationKey,
+        expected_revision: int,
+        phase: SearchOperationPhase,
+        validation_entered: bool,
+        event: SearchStatusTransitionEvent,
+        ownership: SearchStatusMutationPermit,
+    ) -> int: ...
+
+    def verify_started_in_uow(
+        self,
+        uow: UnitOfWorkProtocol,
+        *,
+        key: SearchOperationKey,
+        household_id: UUID,
+        operation_id: UUID,
+        turn_id: UUID,
+        context_session_id: UUID,
+        admitted_at: datetime,
+    ) -> None: ...
+
+    def capture_route_removal_in_uow(
+        self,
+        db: UnitOfWorkProtocol,
+        *,
+        preparation: _RouteRemovalToken,
+    ) -> None: ...
+
+    def remove_route_source_in_uow(
+        self,
+        db: UnitOfWorkProtocol,
+        *,
+        ownership: SearchStatusMutationPermit,
+    ) -> None: ...
+
+
+def _status_note(primary: BaseException, note: str) -> None:
+    with contextlib.suppress(BaseException):
+        BaseException.add_note(primary, note)
+
 
 _MAX_FIRST_PASS_QUERY_CHARS = 512
 _MAX_SEARCH_RESULTS = 8
@@ -246,6 +354,9 @@ class SearchModePolicyPort(Protocol):
         self,
         preflight: CloudPreflight,
         context: SearchModeContext,
+        *,
+        handoff: _OperationHandoff,
+        record: _Record,
     ) -> WebModeDecision: ...
 
 
@@ -270,6 +381,10 @@ class SearchOrchestratorPort(Protocol):
         request: SanitizedSearchRequest,
         route: SearchRouteAuthorization,
         session_id: UUID,
+        handoff: _OperationHandoff,
+        record: _Record,
+        first_pass_key: SearchOperationKey,
+        first_pass_revision: int,
     ) -> TwoPassSearchOutcome: ...
 
 
@@ -297,6 +412,15 @@ class CitationRegistryManagerPort(Protocol):
 
 class SearchRouteTurnLifecyclePort(Protocol):
     async def close_turn(self, *, turn_id: UUID, reason: SearchCloseReason) -> None: ...
+
+    async def close_owned_turn(
+        self,
+        *,
+        handoff: _OperationHandoff,
+        record: _Record,
+        cleanup: _Cleanup,
+        reason: SearchCloseReason,
+    ) -> None: ...
 
 
 class SearchReasoningAttemptContextFactoryPort(Protocol):
@@ -670,7 +794,11 @@ class AttemptBackedSearchOrchestratorFactory:
         search: SearchAdapterRegistryPort,
         source_gate: SourceGate,
         normalizer: SourceNormalizer,
-        receipts: Any,
+        receipts: SearchReceiptWriterPort,
+        uow_factory: _StatusUoWFactory,
+        budget_evidence: _BudgetEvidence,
+        clock: _Clock,
+        status_repository: _ValidationStatusWriter,
         wire_request_builder: SearchReasoningWireRequestBuilderPort,
         reasoner_builder: SearchReasonerBuilderPort,
         attempt_runner: AttemptRunner,
@@ -703,6 +831,10 @@ class AttemptBackedSearchOrchestratorFactory:
         self._source_gate = source_gate
         self._normalizer = normalizer
         self._receipts = receipts
+        self._uow_factory = uow_factory
+        self._budget_evidence = budget_evidence
+        self._clock = clock
+        self._status_repository = status_repository
         self._wire_request_builder = wire_request_builder
         self._reasoner_builder = reasoner_builder
         self._attempt_runner = attempt_runner
@@ -736,6 +868,10 @@ class AttemptBackedSearchOrchestratorFactory:
                 request_commitment_key_id=self._request_commitment_key_id,
             ),
             receipts=self._receipts,
+            uow_factory=self._uow_factory,
+            budget_evidence=self._budget_evidence,
+            clock=self._clock,
+            status_repository=self._status_repository,
         )
 
 
@@ -745,6 +881,8 @@ class ControlledSearchWorkflow:
     def __init__(
         self,
         *,
+        operations: PrivacyOperationTracker,
+        resolve_admission: Callable[[UUID], SessionAdmission],
         authority_provider: SearchTurnAuthorityProviderPort,
         intent_builder: SearchIntentBuilderPort,
         mode_policy: SearchModePolicyPort,
@@ -755,7 +893,16 @@ class ControlledSearchWorkflow:
         first_pass_wire_body_builder: SearchFirstPassWireBodyBuilderPort,
         commitment_root: bytes,
         request_commitment_key_id: str,
+        uow_factory: _StatusUoWFactory,
+        status: _SearchStatusBridge,
+        status_repository: _WorkflowStatusWriter,
     ) -> None:
+        if type(operations) is not PrivacyOperationTracker:
+            raise TypeError("exact search operation tracker required")
+        if not callable(resolve_admission):
+            raise TypeError("search admission resolver required")
+        self._operations = operations
+        self._resolve_admission = resolve_admission
         if not callable(getattr(authority_provider, "prepare", None)):
             raise TypeError("search authority provider required")
         if not callable(getattr(intent_builder, "build", None)):
@@ -770,7 +917,9 @@ class ControlledSearchWorkflow:
             getattr(citation_registries, "close_turn", None)
         ):
             raise TypeError("citation registry manager required")
-        if not callable(getattr(route_lifecycle, "close_turn", None)):
+        if not callable(getattr(route_lifecycle, "close_turn", None)) or not callable(
+            getattr(route_lifecycle, "close_owned_turn", None)
+        ):
             raise TypeError("search route turn lifecycle required")
         if not callable(first_pass_wire_body_builder):
             raise TypeError("search first-pass wire body builder required")
@@ -781,31 +930,354 @@ class ControlledSearchWorkflow:
         self._orchestrator_factory = orchestrator_factory
         self._citation_registries = citation_registries
         self._route_lifecycle = route_lifecycle
+        self._handoff = _OperationHandoff(
+            operations,
+            resolve_admission,
+            route_lifecycle,
+            citation_registries,
+            status=status,
+            uow_factory=uow_factory,
+            status_repository=status_repository,
+        )
+        self._uow_factory = uow_factory
+        self._status_repository = status_repository
         self._first_pass_wire_body_builder = first_pass_wire_body_builder
         self._commitment_root = _require_commitment_root(commitment_root)
         self._request_commitment_key_id = _require_key_id(request_commitment_key_id)
 
-    async def decide(
-        self,
-        turn_id: UUID,
-        context: ProviderTurnContext,
-    ) -> SearchBranchDecision:
+    async def decide(self, turn_id: UUID, context: ProviderTurnContext) -> SearchBranchDecision:
         checked_turn_id = _require_turn_id(turn_id)
         if type(context) is not ProviderTurnContext:
             raise TypeError("exact provider turn context required")
         try:
-            authority = await self._authority_provider.prepare(
-                turn_id=checked_turn_id,
-                provider_context=context,
+            # Preserve actual admission before any authority/provider read, but
+            # always retire this exact preparation if admission was withdrawn.
+            admission, _binding = self._handoff._admitted(checked_turn_id)
+            try:
+                subject = self._handoff.status._subject_for_context(checked_turn_id, context)
+                authority = await self._authority_provider.prepare(
+                    turn_id=checked_turn_id, provider_context=context
+                )
+            except PermissionError:
+                return _fail_closed_offline("search_authority_unavailable")
+            except (TypeError, ValueError, RuntimeError):
+                return _fail_closed_no_web("search_authority_unavailable")
+            if type(authority) is not SearchTurnAuthorityContext:
+                raise TypeError("exact search turn authority context required")
+            if (
+                authority.turn_id != checked_turn_id
+                or authority.household_id != admission.household_id
+                or authority.session_id != admission.context_session_id
+            ):
+                raise PermissionError("search_authority_admission_mismatch")
+            if subject is not None and (
+                authority.subject_id != subject.subject_id
+                or authority.profile_class is not subject.profile_class
+                or authority.subject_authority_generation
+                != (
+                    1
+                    if subject.subject_authority_generation is None
+                    else subject.subject_authority_generation
+                )
+                or authority.identity_state
+                != ("guest" if subject.kind == "guest" else "identified")
+            ):
+                raise PermissionError("search_authority_subject_mismatch")
+            record = self._handoff.begin(checked_turn_id, provider_context=context)
+            try:
+                ownership = self._handoff.status_start(record)
+                await self._start_status(record, ownership=ownership)
+                await self._enter_decision(record)
+                branch = await self._decide(checked_turn_id, context, record, authority)
+                self._handoff.check(record)
+                if type(branch) is ControlledSearchPlannedBranch:
+                    self._handoff.publish_plan(record, branch)
+                else:
+                    self._handoff.finish(record, "NO_WEB")
+                return branch
+            except BaseException as error:
+                await self._handoff.failed(record, error)
+                raise
+        finally:
+            self._handoff.status._release_subject_context(checked_turn_id, context)
+
+    async def _start_status(self, record: _Record, *, ownership: SearchStatusStartPermit) -> None:
+        self._handoff.check(record)
+        if self._handoff.status_start(record) is not ownership:
+            raise PermissionError("search_start_ownership_mismatch")
+        household_id = ownership._household_id
+        operation_id = ownership._operation_id
+        turn_id = ownership._turn_id
+        context_session_id = ownership._context_session_id
+        admitted_at = ownership._admitted_at
+
+        def write(db: UnitOfWorkProtocol) -> None:
+            self._status_repository.start_in_uow(
+                db,
+                household_id=household_id,
+                operation_id=operation_id,
+                turn_id=turn_id,
+                context_session_id=context_session_id,
+                admitted_at=admitted_at,
+                ownership=ownership,
             )
-        except PermissionError:
-            return _fail_closed_offline("search_authority_unavailable")
-        except (TypeError, ValueError, RuntimeError):
-            return _fail_closed_no_web("search_authority_unavailable")
-        if type(authority) is not SearchTurnAuthorityContext:
-            raise TypeError("exact search turn authority context required")
-        if authority.turn_id != checked_turn_id:
-            raise PermissionError("search_authority_turn_mismatch")
+
+        original = self._uow_factory()
+        primary: BaseException | None = None
+        entered = bound = False
+        acknowledgment = "unclaimed"
+        try:
+            await original.__aenter__()
+            entered = True
+            self._handoff.status_bind_transaction(record, ownership, original)
+            bound = True
+            await original.run_sync(write)
+            await original.commit()
+        except BaseException as error:
+            primary = error
+        finally:
+            if entered:
+                try:
+                    await original.__aexit__(
+                        None if primary is None else type(primary),
+                        primary,
+                        None if primary is None else primary.__traceback__,
+                    )
+                except BaseException as error:
+                    if primary is None:
+                        primary = error
+                    else:
+                        _status_note(primary, "search start original exit also failed")
+            outcome = original.transaction_outcome
+            if outcome is None or not outcome.exit_complete:
+                try:
+                    await original.aclose()
+                except BaseException as error:
+                    if primary is None:
+                        primary = error
+                    else:
+                        _status_note(primary, "search start original close also failed")
+            if bound:
+                try:
+                    acknowledgment = self._handoff.status_acknowledge(record, ownership)
+                except BaseException as error:
+                    if primary is None:
+                        primary = error
+                    else:
+                        _status_note(primary, "search start acknowledgment also failed")
+        if primary is not None:
+            raise primary
+        if acknowledgment != "committed":
+            raise PermissionError("search_start_pending_recovery")
+
+    async def _enter_decision(self, record: _Record) -> None:
+        self._handoff.check(record)
+        ownership = self._handoff.status_mutation(
+            record, event="decision_entered", sources=_SourceIds()
+        )
+        key = ownership._key
+        assert key is not None
+        revision = ownership._expected_revision
+
+        def write(db: UnitOfWorkProtocol) -> None:
+            self._status_repository.transition_in_uow(
+                db,
+                key=key,
+                expected_revision=revision,
+                phase="deciding",
+                validation_entered=False,
+                event="decision_entered",
+                ownership=ownership,
+            )
+
+        original = self._uow_factory()
+        primary: BaseException | None = None
+        entered = bound = False
+        acknowledgment = "unclaimed"
+        try:
+            await original.__aenter__()
+            entered = True
+            self._handoff.status_bind_transaction(record, ownership, original)
+            bound = True
+            await original.run_sync(write)
+            await original.commit()
+        except BaseException as error:
+            primary = error
+        finally:
+            if entered:
+                try:
+                    await original.__aexit__(
+                        None if primary is None else type(primary),
+                        primary,
+                        None if primary is None else primary.__traceback__,
+                    )
+                except BaseException as error:
+                    if primary is None:
+                        primary = error
+                    else:
+                        _status_note(primary, "search decision original exit also failed")
+            outcome = original.transaction_outcome
+            if outcome is None or not outcome.exit_complete:
+                try:
+                    await original.aclose()
+                except BaseException as error:
+                    if primary is None:
+                        primary = error
+                    else:
+                        _status_note(primary, "search decision original close also failed")
+            if bound:
+                try:
+                    acknowledgment = self._handoff.status_acknowledge(record, ownership)
+                except BaseException as error:
+                    if primary is None:
+                        primary = error
+                    else:
+                        _status_note(primary, "search decision acknowledgment also failed")
+        if primary is not None:
+            raise primary
+        if acknowledgment != "committed":
+            raise PermissionError("search_decision_pending_recovery")
+
+    async def _enter_first_pass(
+        self, record: _Record, *, route: SearchRouteAuthorization
+    ) -> tuple[SearchOperationKey, int]:
+        self._handoff.check(record)
+        ownership = self._handoff.status_mutation(
+            record,
+            event="first_pass_entered",
+            sources=_SourceIds(
+                reservation_id=route.budget_reservation_id,
+                route_authorization_id=route.route_authorization_id,
+            ),
+        )
+        key = ownership._key
+        assert key is not None
+        revision = ownership._expected_revision
+
+        def write(db: UnitOfWorkProtocol) -> None:
+            self._status_repository.transition_in_uow(
+                db,
+                key=key,
+                expected_revision=revision,
+                phase="first_pass",
+                validation_entered=False,
+                event="first_pass_entered",
+                ownership=ownership,
+            )
+
+        original = self._uow_factory()
+        primary: BaseException | None = None
+        entered = bound = False
+        acknowledgment = "unclaimed"
+        try:
+            await original.__aenter__()
+            entered = True
+            self._handoff.status_bind_transaction(record, ownership, original)
+            bound = True
+            await original.run_sync(write)
+            await original.commit()
+        except BaseException as error:
+            primary = error
+        finally:
+            if entered:
+                try:
+                    await original.__aexit__(
+                        None if primary is None else type(primary),
+                        primary,
+                        None if primary is None else primary.__traceback__,
+                    )
+                except BaseException as error:
+                    if primary is None:
+                        primary = error
+                    else:
+                        _status_note(primary, "search first-pass original exit also failed")
+            outcome = original.transaction_outcome
+            if outcome is None or not outcome.exit_complete:
+                try:
+                    await original.aclose()
+                except BaseException as error:
+                    if primary is None:
+                        primary = error
+                    else:
+                        _status_note(primary, "search first-pass original close also failed")
+            if bound:
+                try:
+                    acknowledgment = self._handoff.status_acknowledge(record, ownership)
+                except BaseException as error:
+                    if primary is None:
+                        primary = error
+                    else:
+                        _status_note(primary, "search first-pass acknowledgment also failed")
+        if primary is not None:
+            raise primary
+        if acknowledgment != "committed":
+            raise PermissionError("search_first_pass_pending_recovery")
+        return key, revision + 1
+
+    async def _read_committed_start(
+        self, record: _Record, *, ownership: SearchStatusStartPermit
+    ) -> None:
+        retained = self._handoff._status_committed_start(record, ownership)
+        household_id, operation_id, turn_id, context_session_id, admitted_at, key = retained
+
+        def read(db: UnitOfWorkProtocol) -> None:
+            self._status_repository.verify_started_in_uow(
+                db,
+                key=key,
+                household_id=household_id,
+                operation_id=operation_id,
+                turn_id=turn_id,
+                context_session_id=context_session_id,
+                admitted_at=admitted_at,
+            )
+
+        original = self._uow_factory()
+        primary: BaseException | None = None
+        entered = False
+        try:
+            await original.__aenter__()
+            entered = True
+            await original.run_sync(read)
+        except BaseException as error:
+            primary = error
+        finally:
+            if entered:
+                try:
+                    await original.__aexit__(
+                        None if primary is None else type(primary),
+                        primary,
+                        None if primary is None else primary.__traceback__,
+                    )
+                except BaseException as error:
+                    if primary is None:
+                        primary = error
+                    else:
+                        _status_note(primary, "search start read exit also failed")
+            outcome = original.transaction_outcome
+            if outcome is None or not outcome.exit_complete:
+                try:
+                    await original.aclose()
+                except BaseException as error:
+                    if primary is None:
+                        primary = error
+                    else:
+                        _status_note(primary, "search start read close also failed")
+        if primary is not None:
+            raise primary
+        outcome = original.transaction_outcome
+        if outcome is None or not outcome.exit_complete:
+            raise PermissionError("search_start_read_incomplete")
+        if self._handoff._status_committed_start(record, ownership) != retained:
+            raise PermissionError("search_start_ownership_mismatch")
+
+    async def _decide(
+        self,
+        checked_turn_id: UUID,
+        context: ProviderTurnContext,
+        record: _Record,
+        authority: SearchTurnAuthorityContext,
+    ) -> SearchBranchDecision:
+        self._handoff.check(record)
         try:
             intent = self._intent_builder.build(provider_context=context, authority=authority)
         except (TypeError, ValueError, RuntimeError, PermissionError):
@@ -845,9 +1317,12 @@ class ControlledSearchWorkflow:
                     input_token_ceiling=authority.first_pass_input_token_ceiling,
                     output_token_ceiling=authority.first_pass_output_token_ceiling,
                 ),
+                handoff=self._handoff,
+                record=record,
             )
         except SearchDenied as error:
             return _fail_closed_no_web(str(error) or "search_denied")
+        self._handoff.check(record)
         if type(decision) is not WebModeDecision:
             raise TypeError("exact web-mode decision required")
         if decision.cloud_state == "OFFLINE_ONLY":
@@ -861,6 +1336,7 @@ class ControlledSearchWorkflow:
             raise TypeError("controlled search route authorization required")
         if (
             route.turn_id != checked_turn_id
+            or route.household_id != record.admission.household_id
             or route.session_id != authority.session_id
             or route.provider != authority.provider
             or route.model != authority.model
@@ -887,6 +1363,34 @@ class ControlledSearchWorkflow:
             raise TypeError("exact search request intent required")
         if plan.route.turn_id != checked_turn_id or intent.turn_id != checked_turn_id:
             raise PermissionError("search_plan_turn_mismatch")
+        record = self._handoff.answer(checked_turn_id, plan)
+        try:
+            self._handoff.check(record)
+            answer = await self._answer(checked_turn_id, plan, intent, record)
+            self._handoff.check(record)
+        except BaseException as error:
+            await self._handoff.failed(record, error)
+            raise
+        try:
+            completion = self._handoff.finish(record, "SUCCEEDED")
+            if type(completion) is not SearchStatusMutationPermit:
+                raise PermissionError("search_receipt_completion_missing")
+            await self._handoff._complete_receipt(record, completion)
+        except BaseException as error:
+            try:
+                self._handoff._fault()
+            except BaseException:
+                _status_note(error, "search finish coverage reporting also failed")
+            raise
+        return answer
+
+    async def _answer(
+        self,
+        checked_turn_id: UUID,
+        plan: ControlledSearchPlannedBranch,
+        intent: SearchRequestIntent,
+        record: _Record,
+    ) -> ControlledSearchAnswerBranch:
         request = await self._adapter_authorizer.authorize(
             route_authorization_id=plan.route.route_authorization_id,
             turn_id=checked_turn_id,
@@ -896,8 +1400,12 @@ class ControlledSearchWorkflow:
             result_cap=intent.result_cap,
             pass_number=plan.route.pass_number,
         )
+        self._handoff.check(record)
         if type(request) is not SanitizedSearchRequest:
             raise TypeError("exact sanitized search request required")
+        from .two_pass import _require_route_binding
+
+        _require_route_binding(request, plan.route, plan.route.session_id)
         citations = self._citation_registries.registry_for(
             session_id=plan.route.session_id,
             turn_id=checked_turn_id,
@@ -907,11 +1415,17 @@ class ControlledSearchWorkflow:
         orchestrator = self._orchestrator_factory.build_for(planned=plan, citations=citations)
         if not callable(getattr(orchestrator, "run", None)):
             raise TypeError("search orchestrator required")
+        first_pass_key, first_pass_revision = await self._enter_first_pass(record, route=plan.route)
         outcome = await orchestrator.run(
             request=request,
             route=plan.route,
             session_id=plan.route.session_id,
+            handoff=self._handoff,
+            record=record,
+            first_pass_key=first_pass_key,
+            first_pass_revision=first_pass_revision,
         )
+        self._handoff.check(record)
         if type(outcome) is not TwoPassSearchOutcome:
             raise TypeError("exact two-pass search outcome required")
         return ControlledSearchAnswerBranch(
@@ -925,22 +1439,7 @@ class ControlledSearchWorkflow:
 
     async def close_turn(self, turn_id: UUID, reason: SearchCloseReason) -> None:
         checked_turn_id = _require_turn_id(turn_id)
-        primary_error: BaseException | None = None
-        try:
-            await self._route_lifecycle.close_turn(turn_id=checked_turn_id, reason=reason)
-        except BaseException as error:
-            primary_error = error
-        try:
-            await self._citation_registries.close_turn(turn_id=checked_turn_id, reason=reason)
-        except BaseException as error:
-            if primary_error is None:
-                primary_error = error
-            else:
-                primary_error.add_note(
-                    f"additional citation lifecycle close failure: {type(error).__name__}"
-                )
-        if primary_error is not None:
-            raise primary_error
+        await self._handoff.close(checked_turn_id, reason)
 
 
 class AttemptBackedSearchReasoner:

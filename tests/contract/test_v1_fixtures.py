@@ -75,7 +75,7 @@ EXPECTED_GROUP_MODULES: Mapping[str, tuple[str, ...]] = {
     "speech": ("speech",),
 }
 EXPECTED_GROUP_COUNTS = {
-    "actions": 23,
+    "actions": 24,
     "audit": 2,
     "budget": 12,
     "events": 8,
@@ -303,14 +303,14 @@ def _independent_fixture_registry() -> dict[str, dict[str, type[ContractModel]]]
     return dict(sorted(result.items()))
 
 
-def test_fixture_registry_matches_the_independent_132_model_oracle() -> None:
+def test_fixture_registry_matches_the_independent_133_model_oracle() -> None:
     preview = FixtureFactory.preview()
     assert preview.uuid_json() == "00000000-0000-0000-0000-000000000001"
     assert preview.time_json() == "2026-08-27T00:00:00+00:00"
     expected = _independent_fixture_registry()
     expected_models = {model_type for models in expected.values() for model_type in models.values()}
     assert {name: len(models) for name, models in expected.items()} == EXPECTED_GROUP_COUNTS
-    assert len(expected_models) == 132
+    assert len(expected_models) == 133
     assert expected_models == set(registered_contract_models())
     assert fixture_registry() == expected
     assert set(BUILDERS) == expected_models
@@ -323,7 +323,7 @@ def test_fixture_registry_matches_the_independent_132_model_oracle() -> None:
 def test_semantic_partition_matches_an_independent_exact_oracle() -> None:
     expected_semantic_models = _expected_semantic_models()
     assert len(expected_semantic_models) == 82
-    assert len(SCHEMA_ONLY_MODELS) == 50
+    assert len(SCHEMA_ONLY_MODELS) == 51
     assert set(semantic_specs()) == set(expected_semantic_models)
     assert set(REQUIRED_SEMANTIC_MODELS) == set(expected_semantic_models)
     assert not (set(REQUIRED_SEMANTIC_MODELS) & set(SCHEMA_ONLY_MODELS))

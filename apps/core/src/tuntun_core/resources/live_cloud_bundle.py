@@ -23,6 +23,7 @@ from tuntun_core.services.providers.defaults import (
     ProviderDefaultsDocumentV1,
     load_provider_defaults,
 )
+from tuntun_core.services.search.reasoning_controls import search_reasoning_prompt_sha256
 
 ResourceName = Literal[
     "provider-defaults",
@@ -118,6 +119,7 @@ class LiveCloudPocResourceBundle:
     commitments: tuple[ResourceCommitment, ...]
     bundle_sha256: str
     prompt_bundle_sha256: str
+    search_reasoning_prompt_sha256: str
     model_manifest_sha256: str
     validity_expires_at: datetime
 
@@ -133,6 +135,9 @@ class LiveCloudPocResourceBundle:
             or _DIGEST.fullmatch(self.model_manifest_sha256) is None
             or self.bundle_sha256 != _bundle_sha256(self.commitments)
             or self.model_manifest_sha256 != self.resource_sha256("model-manifest")
+            or type(self.search_reasoning_prompt_sha256) is not str
+            or _DIGEST.fullmatch(self.search_reasoning_prompt_sha256) is None
+            or self.search_reasoning_prompt_sha256 != search_reasoning_prompt_sha256()
             or not isinstance(self.provider_defaults_path, Path)
             or not isinstance(self.offline_prompt_manifest_path, Path)
             or type(self.offline_prompt_manifest) is not FixedPromptManifest
@@ -234,6 +239,7 @@ def _load_live_cloud_poc_resource_bundle_from_paths(
         commitments=commitments,
         bundle_sha256=_bundle_sha256(commitments),
         prompt_bundle_sha256=persona_builder.prompt_bundle_sha256,
+        search_reasoning_prompt_sha256=search_reasoning_prompt_sha256(),
         model_manifest_sha256=_sha256(paths.model_manifest),
         validity_expires_at=_validity_expires_at(price_catalog),
     )

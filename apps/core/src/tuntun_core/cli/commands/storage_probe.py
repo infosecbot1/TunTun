@@ -10,12 +10,16 @@ from contextlib import suppress
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Annotated
+from uuid import uuid4
 
 import typer
 from tuntun_core.adapters.keychain.macos import MacOSKeychainSecretProvider
 from tuntun_core.adapters.sqlcipher.connection import open_sqlcipher
 from tuntun_core.adapters.sqlcipher.migrations import encrypted_backup, upgrade_encrypted
+from tuntun_core.adapters.sqlcipher.native_terminal import publisher_cleanup_pending
 from tuntun_core.adapters.sqlcipher.probe import probe_storage
+from tuntun_core.config.secure_paths import absolute_lexical_path
+from tuntun_core.deploy.installation_ownership import initialize_installed_ownership
 from tuntun_core.deploy.lifecycle import InstallationError, ReleaseLayout
 from tuntun_core.services.identity.capability_state import (
     SEARCH_FEATURE_HEAD as _SEARCH_FEATURE_HEAD,
@@ -139,8 +143,11 @@ def sqlcipher_init(
     """Initialize a SQLCipher database through the hardened migration path."""
     key = _read_lifecycle_database_key()
     try:
-        upgrade_encrypted(path, key, backup=None)
-    except (RuntimeError, PermissionError) as error:
+        current_layout = layout()
+        if absolute_lexical_path(path) != current_layout.database:
+            raise PermissionError("ownership_database_mismatch")
+        initialize_installed_ownership(current_layout, key)
+    except (RuntimeError, PermissionError, OSError) as error:
         fail_closed(f"storage initialization failed: {error}")
     emit_json({"ok": True}, enabled=json_output)
 
@@ -242,6 +249,25 @@ class _RestoreFileIdentity:
 
 
 def _restore_verified_sqlcipher_backup(backup_path: Path, database: Path, key: bytes) -> None:
+    from tuntun_core.adapters.sqlcipher.restore_ownership import restore_with_sql_closure
+
+    restore_with_sql_closure(
+        database=database,
+        key=key,
+        operation_id=uuid4(),
+        publish=lambda: _restore_verified_sqlcipher_backup_locked(
+            backup_path,
+            database,
+            key,
+        ),
+    )
+
+
+def _restore_verified_sqlcipher_backup_locked(
+    backup_path: Path,
+    database: Path,
+    key: bytes,
+) -> None:
     parent = database.parent
     parent.mkdir(parents=True, mode=0o700, exist_ok=True)
     parent_fd = _open_restore_directory(parent)
@@ -291,6 +317,8 @@ def _restore_verified_sqlcipher_backup(backup_path: Path, database: Path, key: b
                 rollback_identity = None
                 os.fsync(parent_fd)
     except BaseException:
+        if publisher_cleanup_pending():
+            raise
         if staging_fd >= 0:
             _close_fd(staging_fd)
         if rollback_fd >= 0:

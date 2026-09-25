@@ -15,7 +15,7 @@ from fastapi import FastAPI, Response
 from fastapi.routing import APIRoute
 from platformdirs import user_data_path
 from sqlalchemy import Engine
-from tuntun_contracts.base import Commitment, Sensitivity
+from tuntun_contracts.base import Commitment, Sensitivity, canonical_bytes, parse_contract_json
 from tuntun_contracts.budget import LlmUsageUnits
 from tuntun_contracts.identity import IdentityDecision, IdentityStatus, PersonaProjection
 from tuntun_contracts.ports import ClockPort
@@ -46,6 +46,7 @@ from tuntun_core.adapters.reachy.current_session import (
     CurrentReachySessionChannel,
 )
 from tuntun_core.adapters.reachy.gateway import ReachyGateway
+from tuntun_core.adapters.reachy.production_ptt import ReachyLivePttSafetyAuthority
 from tuntun_core.adapters.reachy.sequence_store import PersistentSequenceStore
 from tuntun_core.adapters.reachy.session import CoreReachySession, ReachyTransportSupervisorState
 from tuntun_core.adapters.reachy.signed_event_ingress import ProductionReachySignedEventIngress
@@ -74,16 +75,35 @@ from tuntun_core.adapters.reachy.wss_server import (
 from tuntun_core.adapters.reachy.wss_server import (
     TimeIssuer as ReachyTimeIssuer,
 )
+from tuntun_core.adapters.sqlcipher.action_repositories import (
+    SqlEnrollmentActionOwnershipBoundary,
+)
+from tuntun_core.adapters.sqlcipher.approval_action_history import (
+    SqlActionApprovalClosureWriter,
+)
+from tuntun_core.adapters.sqlcipher.approval_evidence import ApprovalEvidenceRepository
 from tuntun_core.adapters.sqlcipher.async_unit_of_work import AsyncUnitOfWorkFactory
+from tuntun_core.adapters.sqlcipher.cloud_activation_evidence import (
+    SqlCloudActivationEvidenceStore,
+)
+from tuntun_core.adapters.sqlcipher.fresh_mac_restore import SqlCipherFreshMacRestoreBoundary
 from tuntun_core.adapters.sqlcipher.identity_repositories import (
-    SqlBudgetReservationsRevocationPort,
     SqlProviderCallsRevocationPort,
     task1_identity_repository_facades,
+    task1_revocation_accounting_repository_facades,
 )
 from tuntun_core.adapters.sqlcipher.owner_auth_repositories import (
     owner_auth_repository_facades,
 )
+from tuntun_core.adapters.sqlcipher.owner_lockout_repositories import (
+    OwnerLockoutFactorVerifier,
+)
+from tuntun_core.adapters.sqlcipher.ownership_reconciliation import (
+    InstallationOwnershipReconciler,
+)
 from tuntun_core.adapters.sqlcipher.profile_crypto import ProfileCrypto
+from tuntun_core.adapters.sqlcipher.search_status_repository import SqlSearchStatusRepository
+from tuntun_core.adapters.sqlcipher.search_subject_authority import require_current_search_subject
 from tuntun_core.adapters.sqlcipher.subject_revocation_effect_repository import (
     SubjectRevocationEffectRepository,
 )
@@ -96,6 +116,7 @@ from tuntun_core.api.dependencies import (
     ReadinessDependency,
     SimulatedGuestAppDependencies,
 )
+from tuntun_core.api.middleware import OwnerApiBoundaryConfig
 from tuntun_core.bootstrap.action_memory import (
     ActionMemoryRuntime,
     build_backup_external_action_provider,
@@ -114,10 +135,17 @@ from tuntun_core.bootstrap.lifecycle import (
     StartupTurnRecovery,
     start_identity_runtime,
 )
+from tuntun_core.bootstrap.local_presence import build_local_presence_service
 from tuntun_core.bootstrap.operational_views import (
     OperationalViews,
     build_production_operational_views,
 )
+from tuntun_core.bootstrap.owner_offline_sources import OwnerOfflineReadSources
+from tuntun_core.bootstrap.owner_provider_budget_sources import (
+    OwnerProviderBudgetReadSources,
+)
+from tuntun_core.bootstrap.owner_reachy_access_sources import OwnerReachyAccessReadSources
+from tuntun_core.bootstrap.search_process_binding import _SearchProcessBinding
 from tuntun_core.bootstrap.timers import (
     FixedPromptPlayerPort,
     TimerRuntime,
@@ -126,6 +154,8 @@ from tuntun_core.bootstrap.timers import (
     install_timer_action_provider,
 )
 from tuntun_core.config.paths import ApplicationPaths
+from tuntun_core.deploy.lifecycle import ReleaseLayout, owner_home
+from tuntun_core.deploy.owner_lockout_scope import ClosedEnrollmentAuthority
 from tuntun_core.domain.profile import ConsentPurpose, ConsentReceipt, ProfileClass
 from tuntun_core.offline.actions import (
     OfflineActionRouter,
@@ -145,6 +175,9 @@ from tuntun_core.offline.local_asr import (
     ModelRegistryPort,
     VoskZipLocalAsrDecoder,
 )
+from tuntun_core.offline.readiness import OfflineAsrStatusLifecycle
+from tuntun_core.services.actions.approval_closures import ApprovalClosureHistory
+from tuntun_core.services.actions.approval_evidence import ApprovalEvidenceCommitments
 from tuntun_core.services.actions.parameter_binding import (
     ActionBindingVerifier,
     ActionParameterBindingVerifier,
@@ -154,9 +187,26 @@ from tuntun_core.services.auth.local import (
     ActionAuthoritySubjectRevocationHandler,
     LocalAuthenticationService,
 )
+from tuntun_core.services.auth.local_presence import LocalPresenceKeychainAuthority
+from tuntun_core.services.auth.owner_lockout_challenge import OwnerLockoutChallengeVerifier
+from tuntun_core.services.auth.owner_lockout_family import OwnerLockoutFamilyQualificationGuard
+from tuntun_core.services.auth.owner_lockout_ports import (
+    ClosedEnrollmentAuthority as ClosedEnrollmentAuthorityPort,
+)
+from tuntun_core.services.auth.owner_lockout_ports import OwnerLockoutUnitOfWorkFactory
+from tuntun_core.services.auth.owner_lockout_records import OwnerLockoutRecordAuthenticator
+from tuntun_core.services.auth.prepared_expiry import (
+    ExpiredPreparedMutationReconciler,
+    PreparedExpiryUnitOfWorkFactoryPort,
+)
+from tuntun_core.services.auth.recovery import AuditPort as RecoveryAuditPort
+from tuntun_core.services.auth.recovery import RecoveryService
 from tuntun_core.services.budget.catalog import PriceCatalog
 from tuntun_core.services.budget.evidence import BudgetEvidenceService
 from tuntun_core.services.budget.guard import BudgetGuard
+from tuntun_core.services.budget.privacy_reconciliation import (
+    PrivacyBudgetReconciliationAdapter,
+)
 from tuntun_core.services.budget.reconciler import ExpiredBudgetReconciler
 from tuntun_core.services.context_builder import ContextBuilder
 from tuntun_core.services.data_lifecycle.recovery import (
@@ -193,13 +243,14 @@ from tuntun_core.services.identity.guest_cloud_consent import (
     GuestCloudConsentBootstrapService,
 )
 from tuntun_core.services.identity.profiles import ProfileService
-from tuntun_core.services.identity.revocation_handlers import BiometricConsentRevocationHandler
+from tuntun_core.services.identity.revocation_handlers import (
+    BiometricConsentRevocationHandler,
+    ChildMemoryConsentRevocationHandler,
+)
 from tuntun_core.services.identity.runtime import (
     HmacReceiptSigner,
     IdentityAuditLedger,
-    IdentityUnitOfWorkContextFactory,
     PrivateCommitmentService,
-    SqlIdentityMutationScope,
     Task1ConsentRevocationAuditMapper,
     Task1IdentityKeyBundle,
     Task1IdentityKeyProviderPort,
@@ -220,7 +271,6 @@ from tuntun_core.services.identity.subject_revocation import (
 )
 from tuntun_core.services.identity.subject_revocation_handlers import (
     ActionAuthorityRevocationHandler,
-    BudgetReservationsRevocationPort,
     LeaseHeartbeatRunner,
     MemoryAuthorityRevocationHandler,
     NotInstalledAuthorityRevocationHandler,
@@ -236,6 +286,7 @@ from tuntun_core.services.identity.subject_revocation_processor import SubjectRe
 from tuntun_core.services.models.registry import ModelRegistry
 from tuntun_core.services.persona_builder import PersonaBuilder
 from tuntun_core.services.personalized_turn_context import (
+    _GUEST_PROJECTION,
     ActiveSessionContext,
     IdentityContextPort,
     PersonalizedTurnContextProvider,
@@ -245,11 +296,17 @@ from tuntun_core.services.personalized_turn_context import (
 )
 from tuntun_core.services.policy.action_registry import ActionRegistry
 from tuntun_core.services.policy.engine import PolicyEngine
+from tuntun_core.services.privacy.authority_store import PrivacyAuthorityStore
 from tuntun_core.services.privacy.component_reconciliation import (
     ACK_NAMES,
     PrivacyComponentReconciler,
 )
+from tuntun_core.services.privacy.operation_lifetime import PrivacyOperationTracker
+from tuntun_core.services.privacy.reconciliation_boundary import PrivacyReconciliationBoundary
 from tuntun_core.services.privacy.route_receipts import PrivacyRouteReceiptRepository
+from tuntun_core.services.privacy.transport_reconciliation import (
+    PrivacyTransportReconciliationAdapter,
+)
 from tuntun_core.services.providers.attempts import (
     AttemptRunner,
     AttemptTemplate,
@@ -298,6 +355,10 @@ from tuntun_core.services.providers.route_authorization import (
 from tuntun_core.services.providers.router import ProviderRouter
 from tuntun_core.services.providers.search_capability_probe import SearchCapabilityProbeRecord
 from tuntun_core.services.providers.search_output_validator import SearchOutputValidator
+from tuntun_core.services.providers.tts_activation import (
+    ProductionCloudSttActivationEvidenceVerifier,
+    ProductionCloudTtsActivationEvidenceVerifier,
+)
 from tuntun_core.services.reachy.stop_loop import ReachyStopLoop
 from tuntun_core.services.resilience import (
     CircuitBreaker,
@@ -306,6 +367,7 @@ from tuntun_core.services.resilience import (
     build_production_resilience_runtime,
 )
 from tuntun_core.services.search.mode_policy import CloudPreflight, ProviderReviewRecordPort
+from tuntun_core.services.search.operation_handoff import _OperationHandoff, _Record
 from tuntun_core.services.search.reasoning_execution import (
     SearchReasoningAttemptExecutionAuthority,
 )
@@ -322,7 +384,17 @@ from tuntun_core.services.search.route_authorization import (
     SqlSearchRouteAuthoritativePrerequisites,
     SqlSearchRouteAuthorizations,
     StaticSearchPolicyVersion,
+    _require_issued_route_source_in_uow,
+    _require_route_input,
+    parse_persisted_search_route_authorization,
 )
+from tuntun_core.services.search.status_lifecycle import SearchStatusLifecycle
+from tuntun_core.services.search.status_writes import (
+    SearchStatusMutationPermit,
+    _SearchStatusBridge,
+    _WorkerFacet,
+)
+from tuntun_core.services.search.subject_binding import SearchSubjectCapture, SearchSubjectSnapshot
 from tuntun_core.services.search.workflow import (
     AttemptBackedSearchOrchestratorFactory,
     ControlledSearchWorkflow,
@@ -333,7 +405,7 @@ from tuntun_core.services.search.workflow import (
     SearchRequestIntent,
     SearchTurnAuthorityContext,
 )
-from tuntun_core.services.sessions.manager import SessionManager
+from tuntun_core.services.sessions.manager import SessionAdmission, SessionManager
 from tuntun_core.services.sessions.turn_coordinator import (
     OfflineActionRouterPort,
     OfflineRecognizerPort,
@@ -343,6 +415,9 @@ from tuntun_core.services.storage_time import utc_storage
 from tuntun_core.services.transactions.identity_uow import (
     IdentityUnitOfWork,
     IdentityUnitOfWorkFactory,
+)
+from tuntun_core.services.transactions.installation_mutation_scope import (
+    InstallationOwnedMutationScope,
 )
 from tuntun_core.services.transactions.protocols import (
     AsyncUnitOfWorkProtocol,
@@ -377,6 +452,8 @@ if TYPE_CHECKING:
     from tuntun_core.adapters.openai.search import SearchExecutionPort
     from tuntun_core.services.search.two_pass import SearchReasoningInput
 
+    from .owner_privacy_sources import OwnerPrivacyReadSources
+
 _SIMULATED_GUEST_ROUTE_NAMES = frozenset(
     {"health.ready", "session.simulated_end", "session.simulated_turn"}
 )
@@ -405,7 +482,6 @@ TASK1_REQUIRED_IDENTITY_REPOSITORY_FACADES = frozenset(
         "subject_revocation_outbox",
         "subject_revocation_effects",
         "provider_calls",
-        "budget_reservations",
     }
 )
 
@@ -1036,6 +1112,7 @@ def _build_production_qwen_fallback_runtime(
     provider_defaults: ProviderDefaultsDocumentV1,
     activation_store: SqlQwenActivationStore,
     provider_circuit_breakers: Mapping[ProviderCircuitKey, CircuitBreaker] | None = None,
+    operations: PrivacyOperationTracker | None = None,
     provider_secret_provider: SecretProvider | None,
     commitment_root: bytes,
     commitment_key_id: str,
@@ -1118,6 +1195,7 @@ def _build_production_qwen_fallback_runtime(
                 clock=clock,
             ),
             provider_circuit_breakers=provider_circuit_breakers,
+            operations=operations,
         ),
         primary_client=primary_client,
         fallback_client=fallback_client,
@@ -1159,7 +1237,17 @@ class CoreContainer:
         "provider_gateway",
         "resilience",
         "qwen_fallback",
+        "operations",
     )
+
+    def require_sqlcipher_factory_binding(self, factory: object) -> None:
+        """Require this production core's exact current transaction owner."""
+        if (
+            type(self) is not CoreContainer
+            or type(factory) is not AsyncUnitOfWorkFactory
+            or self.sqlcipher_uow_factory is not factory
+        ):
+            raise RuntimeError("privacy_reconciliation_composition_invalid")
 
     def __init__(
         self,
@@ -1171,12 +1259,14 @@ class CoreContainer:
         provider_reviews: CurrentProviderReviews,
         budget_evidence: BudgetEvidenceService,
         provider_defaults: ProviderDefaultsDocumentV1,
+        budget_guard: BudgetGuard | None = None,
         qwen_activation_store: SqlQwenActivationStore | None = None,
         qwen_commitment_root: bytes | None = None,
         qwen_commitment_key_id: str | None = None,
         qwen_action_parameter_root: bytes | None = None,
         resilience: ProductionResilienceRuntime | None = None,
         privacy_route_receipt_repository: PrivacyRouteReceiptRepository | None = None,
+        operations: PrivacyOperationTracker | None = None,
     ) -> None:
         if type(route_authorizer) is not RouteAuthorizationService:
             raise TypeError("production route authorization service required")
@@ -1184,6 +1274,12 @@ class CoreContainer:
             raise TypeError("production budget evidence service required")
         if type(provider_defaults) is not ProviderDefaultsDocumentV1:
             raise TypeError("validated provider defaults document required")
+        if operations is not None and (
+            type(operations) is not PrivacyOperationTracker
+            or operations.authority is not route_authorizer._privacy_authority
+        ):
+            raise TypeError("production_operation_authority_mismatch")
+        self.operations = operations
         if privacy_route_receipt_repository is not None:
             prerequisites = route_authorizer._prerequisites
             if (
@@ -1209,16 +1305,31 @@ class CoreContainer:
             sqlcipher_uow_factory,
             clock,
         )
-        self.budget_guard = BudgetGuard(
-            sqlcipher_uow_factory,
-            clock,
-            price_catalog,
-            provider_reviews,
-            budget_evidence,
-            hard_limit=provider_defaults.budget.hard_limit_micros_sgd,
-            soft_limit=provider_defaults.budget.soft_limit_micros_sgd,
-            reservation_expiry_seconds=provider_defaults.budget.reservation_expiry_seconds,
-        )
+        if budget_guard is None:
+            budget_guard = BudgetGuard(
+                sqlcipher_uow_factory,
+                clock,
+                price_catalog,
+                provider_reviews,
+                budget_evidence,
+                hard_limit=provider_defaults.budget.hard_limit_micros_sgd,
+                soft_limit=provider_defaults.budget.soft_limit_micros_sgd,
+                reservation_expiry_seconds=provider_defaults.budget.reservation_expiry_seconds,
+            )
+        elif (
+            type(budget_guard) is not BudgetGuard
+            or budget_guard._uow_factory is not sqlcipher_uow_factory
+            or budget_guard._clock is not clock
+            or budget_guard._pricing.catalog is not price_catalog
+            or budget_guard._reviews is not provider_reviews
+            or budget_guard._evidence is not budget_evidence
+            or budget_guard._hard_limit != provider_defaults.budget.hard_limit_micros_sgd
+            or budget_guard._soft_limit != provider_defaults.budget.soft_limit_micros_sgd
+            or budget_guard._reservation_expiry.total_seconds()
+            != provider_defaults.budget.reservation_expiry_seconds
+        ):
+            raise TypeError("production budget guard composition mismatch")
+        self.budget_guard = budget_guard
         self.provider_call_repository = ProviderCallRepository(
             sqlcipher_uow_factory,
             clock,
@@ -1265,6 +1376,7 @@ class CoreContainer:
             provider_defaults=provider_defaults,
             activation_store=activation_store,
             provider_circuit_breakers=self.resilience.provider_circuit_breakers,
+            operations=operations,
             provider_secret_provider=None,
             runtime_provider_identities=runtime_provider_identities,
             commitment_root=commitment_root,
@@ -1328,7 +1440,11 @@ class _IdentityRuntimeTaskRegistry:
         self,
         coroutine: Coroutine[object, object, None],
     ) -> asyncio.Task[None]:
-        task = asyncio.create_task(coroutine, name="subject-revocation-worker")
+        try:
+            task = asyncio.create_task(coroutine, name="identity-maintenance-worker")
+        except BaseException:
+            coroutine.close()
+            raise
         self._tasks.add(task)
         task.add_done_callback(self._discard_task)
         task.add_done_callback(self._observe_done)
@@ -1342,26 +1458,63 @@ class _IdentityRuntimeTaskRegistry:
         return tuple(self._tasks)
 
 
+class _PreparedMutationReconcilerPort(Protocol):
+    async def drain_before_ready(self) -> None: ...
+
+    async def run_periodically(self, stop: asyncio.Event) -> None: ...
+
+
 class Task1IdentityRuntimeSupervisor:
-    """Production readiness boundary for Task 1 subject-authority revocation."""
+    """Own identity revocation and unexecuted owner-preparation expiry."""
 
-    __slots__ = ("identity", "_readiness", "_stop", "_tasks", "_started", "_failure_code")
+    __slots__ = (
+        "identity",
+        "prepared_mutations",
+        "_readiness",
+        "_stop",
+        "_tasks",
+        "_started",
+        "_failure_code",
+        "_start_task",
+        "_cleanup_tasks",
+        "_prepared_task",
+        "_close_factory_on_failed_start",
+    )
 
-    def __init__(self, identity: Task1IdentityContainer) -> None:
+    def __init__(
+        self,
+        identity: Task1IdentityContainer,
+        *,
+        prepared_mutations: _PreparedMutationReconcilerPort,
+    ) -> None:
         self.identity = identity
+        self.prepared_mutations = prepared_mutations
         self._readiness = asyncio.Event()
         self._stop = asyncio.Event()
         self._tasks = _IdentityRuntimeTaskRegistry(self._observe_worker_done)
         self._started = False
         self._failure_code: str | None = "not_started"
+        self._start_task: asyncio.Task[Any] | None = None
+        self._cleanup_tasks: set[asyncio.Task[Any]] = set()
+        self._prepared_task: asyncio.Task[None] | None = None
+        self._close_factory_on_failed_start = True
 
     async def start(self) -> None:
-        if self._started or self._tasks.tasks:
+        if self._started or self._tasks.tasks or self._start_task or self._cleanup_tasks:
             raise RuntimeError("identity_revocation_runtime_already_started")
+        self._start_task = asyncio.current_task()
+        try:
+            await self._start_owned()
+        finally:
+            self._start_task = None
+
+    async def _start_owned(self) -> None:
+        self._close_factory_on_failed_start = True
         self._stop = asyncio.Event()
         self._tasks = _IdentityRuntimeTaskRegistry(self._observe_worker_done)
         self._failure_code = "starting"
         try:
+            await self.prepared_mutations.drain_before_ready()
             await start_identity_runtime(
                 self.identity.post_commit_revocation_handlers,
                 self.identity.revocation_worker,
@@ -1370,15 +1523,28 @@ class Task1IdentityRuntimeSupervisor:
                 self._stop,
                 search_route_revocation_worker=self.identity.search_route_revocation_worker,
             )
+            self._prepared_task = self._tasks.create_task(
+                self.prepared_mutations.run_periodically(self._stop)
+            )
+            await asyncio.sleep(0)
+            if (
+                not self._readiness.is_set()
+                or not self._tasks.tasks
+                or self._failure_code != "starting"
+                or any(task.done() for task in self._tasks.tasks)
+            ):
+                raise RuntimeError("identity_revocation_runtime_unhealthy")
+        except asyncio.CancelledError as error:
+            await self._await_cleanup(self._cleanup_failed_start, cancellation=error)
+            raise
         except RuntimeError:
-            await self._cleanup_failed_start()
+            await self._await_cleanup(self._cleanup_failed_start)
             raise
         except BaseException as error:
-            await self._cleanup_failed_start()
+            await self._await_cleanup(self._cleanup_failed_start)
+            if not isinstance(error, Exception):
+                raise
             raise RuntimeError("identity_revocation_runtime_unhealthy") from error
-        if not self._readiness.is_set() or not self._tasks.tasks:
-            await self._cleanup_failed_start()
-            raise RuntimeError("identity_revocation_runtime_unhealthy")
         self._started = True
         self._failure_code = None
 
@@ -1390,7 +1556,61 @@ class Task1IdentityRuntimeSupervisor:
         try:
             await self._cancel_workers()
         finally:
-            await self.identity.uow_factory.aclose()
+            if self._close_factory_on_failed_start:
+                await self.identity.uow_factory.aclose()
+
+    async def _await_cleanup(
+        self,
+        operation: Callable[[], Coroutine[Any, Any, None]],
+        *,
+        cancellation: asyncio.CancelledError | None = None,
+    ) -> None:
+        cleanup = StartupTurnRecovery._spawn_owned(operation, "identity-maintenance-cleanup")
+        self._cleanup_tasks.add(cleanup)
+        failure: BaseException | None = None
+        try:
+            while not cleanup.done():
+                try:
+                    await asyncio.shield(cleanup)
+                except asyncio.CancelledError as error:
+                    if cancellation is None:
+                        cancellation = error
+                except BaseException:
+                    break
+            try:
+                cleanup.result()
+            except BaseException as error:
+                failure = error
+        finally:
+            self._cleanup_tasks.discard(cleanup)
+        if cancellation is not None:
+            if failure is not None:
+                cancellation.add_note("identity_cleanup_failed")
+            raise cancellation from None
+        if failure is not None:
+            raise failure
+
+    async def stop_prepared_mutations(self) -> None:
+        """Quiesce expiry before lease release, retaining identity and shared storage."""
+        if asyncio.current_task() is self._start_task:
+            raise RuntimeError("identity_revocation_runtime_stop_from_start")
+        self._readiness.clear()
+        await self._await_cleanup(self._stop_prepared_mutations_owned)
+
+    async def _stop_prepared_mutations_owned(self) -> None:
+        starting = self._start_task
+        if starting is not None:
+            # Only identity startup is tracked here, never the later foundation
+            # startup whose own failed-start cleanup invokes this gate.
+            self._close_factory_on_failed_start = False
+            starting.cancel()
+            result = (await asyncio.gather(starting, return_exceptions=True))[0]
+            if isinstance(result, BaseException) and not isinstance(result, asyncio.CancelledError):
+                raise result
+        task = self._prepared_task
+        if task is not None:
+            task.cancel()
+            await asyncio.gather(task, return_exceptions=True)
 
     def _observe_worker_done(self, task: asyncio.Task[None]) -> None:
         self._readiness.clear()
@@ -1428,13 +1648,26 @@ class Task1IdentityRuntimeSupervisor:
     async def stop(self, *, close_factory: bool = True) -> None:
         self._readiness.clear()
         self._stop.set()
+        caller = asyncio.current_task()
+        if caller is self._start_task:
+            raise RuntimeError("identity_revocation_runtime_stop_from_start")
+        await self._await_cleanup(lambda: self._stop_owned(close_factory, caller))
+
+    async def _stop_owned(self, close_factory: bool, caller: asyncio.Task[Any] | None) -> None:
         self.identity.revocation_worker.offer_nowait()
         self.identity.search_route_revocation_worker.offer_nowait()
         primary: BaseException | None = None
+        starting = self._start_task
+        if starting is not None and starting is not caller:
+            starting.cancel()
+            result = (await asyncio.gather(starting, return_exceptions=True))[0]
+            if isinstance(result, BaseException) and not isinstance(result, asyncio.CancelledError):
+                primary = result
         try:
             await self._cancel_workers()
         except BaseException as error:
-            primary = error
+            if primary is None:
+                primary = error
         if close_factory:
             try:
                 await self.identity.uow_factory.aclose()
@@ -1448,8 +1681,11 @@ class Task1IdentityRuntimeSupervisor:
 
 
 class _SqlCurrentOwnerGuardianRouteSubjectAuthority:
-    def __init__(self, clock: ClockPort) -> None:
+    def __init__(self, clock: ClockPort, *, profiles: ProfileService) -> None:
+        if type(profiles) is not ProfileService:
+            raise TypeError("route_subject_profile_service_required")
         self._clock = clock
+        self._profiles = profiles
 
     async def require_current_in_uow(
         self,
@@ -1458,15 +1694,37 @@ class _SqlCurrentOwnerGuardianRouteSubjectAuthority:
         subject_id: UUID,
         expected_generation: int | None,
     ) -> int:
-        generation = await cast(
-            IdentityUnitOfWork,
-            uow,
-        ).profiles.require_current_owner_guardian_generation(
+        profile = await self._profiles.require_current_active_in_uow(
+            cast(IdentityUnitOfWork, uow),
             household_id,
             subject_id,
-            self._clock.now(),
         )
-        if expected_generation is not None and generation != expected_generation:
+        if profile.profile_class not in {
+            ProfileClass.OWNER,
+            ProfileClass.ADULT,
+            ProfileClass.K2,
+            ProfileClass.N1,
+        }:
+            raise PermissionError("subject_authority_profile_class")
+        generation = profile.authority_generation
+        if type(generation) is not int or generation < 1:
+            raise PermissionError("subject_authority_generation_mismatch")
+        if profile.profile_class is ProfileClass.OWNER:
+            owner_generation = await cast(
+                IdentityUnitOfWork,
+                uow,
+            ).profiles.require_current_owner_guardian_generation(
+                household_id,
+                subject_id,
+                self._clock.now(),
+            )
+            if type(owner_generation) is not int or owner_generation != generation:
+                raise PermissionError("subject_authority_generation_mismatch")
+        if expected_generation is not None and (
+            type(expected_generation) is not int
+            or expected_generation < 1
+            or generation != expected_generation
+        ):
             raise PermissionError("subject_authority_generation_mismatch")
         return generation
 
@@ -1479,6 +1737,7 @@ def _build_production_route_authorizer(
     runtime_provider_identities: _FixedPathKeychainRuntimeProviderIdentityReader,
     privacy_receipts: PrivacyRouteReceiptRepository,
     qwen_activation_store: RouteQwenActivationStore | None = None,
+    privacy_authority: PrivacyAuthorityStore | None = None,
 ) -> RouteAuthorizationService:
     if type(privacy_receipts) is not PrivacyRouteReceiptRepository:
         raise TypeError("production privacy route receipt repository required")
@@ -1486,7 +1745,10 @@ def _build_production_route_authorizer(
         raise TypeError("production runtime provider identity reader exact type required")
     prerequisites = SqlRoutePrerequisites(
         clock,
-        _SqlCurrentOwnerGuardianRouteSubjectAuthority(clock),
+        _SqlCurrentOwnerGuardianRouteSubjectAuthority(
+            clock,
+            profiles=task1_identity.identity_services.profiles,
+        ),
         task1_identity.identity_services.consent_hmac_verifier,
         runtime_provider_identities,
         privacy_receipts=privacy_receipts,
@@ -1496,6 +1758,7 @@ def _build_production_route_authorizer(
         sqlcipher_uow_factory,
         prerequisites,
         clock,
+        privacy_authority=privacy_authority,
     )
 
 
@@ -1505,18 +1768,183 @@ class _SqlSearchRoutePersistence:
         *,
         uow_factory: AsyncUnitOfWorkFactory,
         routes: SqlSearchRouteAuthorizations,
+        status: _WorkerFacet,
+        status_repository: SqlSearchStatusRepository,
     ) -> None:
         if type(routes) is not SqlSearchRouteAuthorizations:
             raise TypeError("exact search route repository required")
         self._uow_factory = uow_factory
         self._routes = routes
+        self._status = status
+        self._repository = status_repository
 
-    async def persist_issued(self, route: SearchRouteAuthorization) -> None:
+    async def persist_issued(
+        self,
+        route: SearchRouteAuthorization,
+        *,
+        handoff: _OperationHandoff,
+        record: _Record,
+        ownership: SearchStatusMutationPermit,
+    ) -> None:
         if type(route) is not SearchRouteAuthorization:
             raise TypeError("exact search route authorization required")
-        async with self._uow_factory() as uow:
-            await self._routes.persist_issued_in_uow(uow, route)
-            await uow.commit()
+        handoff.check(record)
+        if type(ownership) is not SearchStatusMutationPermit or ownership._key is None:
+            raise PermissionError("search_route_ownership_mismatch")
+        _require_route_input(
+            route,
+            key=ownership._key,
+            expected_revision=ownership._expected_revision,
+            ownership=ownership,
+        )
+        original = self._uow_factory()
+        primary: BaseException | None = None
+        entered = bound = False
+        acknowledgment = "unclaimed"
+        try:
+            await original.__aenter__()
+            entered = True
+            handoff.status_bind_transaction(record, ownership, original)
+            bound = True
+            await self._routes.persist_issued_in_uow(
+                original,
+                route,
+                key=ownership._key,
+                expected_revision=ownership._expected_revision,
+                ownership=ownership,
+                status=self._status,
+                status_repository=self._repository,
+            )
+            await original.commit()
+        except BaseException as error:
+            primary = error
+        finally:
+            if entered:
+                try:
+                    await original.__aexit__(
+                        None if primary is None else type(primary),
+                        primary,
+                        None if primary is None else primary.__traceback__,
+                    )
+                except BaseException as error:
+                    if primary is None:
+                        primary = error
+                    else:
+                        BaseException.add_note(primary, "search route original exit also failed")
+            outcome = original.transaction_outcome
+            if outcome is None or not outcome.exit_complete:
+                try:
+                    await original.aclose()
+                except BaseException as error:
+                    if primary is None:
+                        primary = error
+                    else:
+                        BaseException.add_note(primary, "search route original close also failed")
+            if bound:
+                try:
+                    acknowledgment = handoff.status_acknowledge(record, ownership)
+                except BaseException as error:
+                    if primary is None:
+                        primary = error
+                    else:
+                        BaseException.add_note(primary, "search route acknowledgment also failed")
+        if primary is not None:
+            raise primary
+        if acknowledgment != "committed":
+            raise PermissionError("search_route_pending_recovery")
+
+    async def _resume_issued(
+        self,
+        *,
+        handoff: _OperationHandoff,
+        record: _Record,
+    ) -> SearchRouteAuthorization:
+        permit, outcome = handoff._status_route_attempt(record)
+        assert permit._route_input is not None
+        route = parse_persisted_search_route_authorization(permit._route_input.decode("utf-8"))
+        if outcome == "committed":
+            return await self._read_committed_issued(
+                handoff=handoff,
+                record=record,
+                ownership=permit,
+            )
+        handoff.status_retry(record, permit)
+        await self.persist_issued(route, handoff=handoff, record=record, ownership=permit)
+        return route
+
+    async def _read_committed_issued(
+        self,
+        *,
+        handoff: _OperationHandoff,
+        record: _Record,
+        ownership: SearchStatusMutationPermit,
+    ) -> SearchRouteAuthorization:
+        retained, outcome = handoff._status_route_attempt(record)
+        if (
+            retained is not ownership
+            or outcome != "committed"
+            or ownership._key is None
+            or ownership._route_input is None
+        ):
+            raise PermissionError("search_route_ownership_mismatch")
+        route = parse_persisted_search_route_authorization(ownership._route_input.decode("utf-8"))
+
+        def read(db: UnitOfWorkProtocol) -> SearchRouteAuthorization:
+            source = _require_issued_route_source_in_uow(db, route.route_authorization_id)
+            if canonical_bytes(source) != ownership._route_input:
+                raise PermissionError("search_route_input_mismatch")
+            assert ownership._key is not None
+            self._repository.verify_bound_route_in_uow(
+                db,
+                key=ownership._key,
+                resulting_revision=ownership._expected_revision + 1,
+                route_authorization_id=route.route_authorization_id,
+                budget_reservation_id=route.budget_reservation_id,
+                issued_at=route.issued_at.astimezone(UTC),
+            )
+            return source
+
+        original = self._uow_factory()
+        primary: BaseException | None = None
+        entered = False
+        result: SearchRouteAuthorization | None = None
+        try:
+            await original.__aenter__()
+            entered = True
+            result = await original.run_sync(read)
+        except BaseException as error:
+            primary = error
+        finally:
+            if entered:
+                try:
+                    await original.__aexit__(
+                        None if primary is None else type(primary),
+                        primary,
+                        None if primary is None else primary.__traceback__,
+                    )
+                except BaseException as error:
+                    if primary is None:
+                        primary = error
+                    else:
+                        BaseException.add_note(primary, "search route read exit also failed")
+            observed = original.transaction_outcome
+            if observed is None or not observed.exit_complete:
+                try:
+                    await original.aclose()
+                except BaseException as error:
+                    if primary is None:
+                        primary = error
+                    else:
+                        BaseException.add_note(primary, "search route read close also failed")
+        if primary is not None:
+            raise primary
+        observed = original.transaction_outcome
+        if observed is None or not observed.exit_complete or result is None:
+            raise PermissionError("search_route_read_incomplete")
+        retained, outcome = handoff._status_route_attempt(record)
+        if retained is not ownership or outcome != "committed":
+            raise PermissionError("search_route_ownership_mismatch")
+        return result
 
 
 class _SqlSearchRouteLookup:
@@ -1671,19 +2099,20 @@ class _AsyncSqlcipherProviderReviewsForSearchPolicy:
         purpose: str,
         now: datetime,
     ) -> ProviderReviewRecordPort:
-        async with self._uow_factory() as uow:
-            review = await uow.run_sync(
-                lambda transaction: self._provider_reviews.require_current(
-                    transaction,
-                    provider,
-                    model,
-                    purpose,
-                    now,
-                )
+        def read(transaction: UnitOfWorkProtocol) -> bytes:
+            review = self._provider_reviews.require_current(
+                transaction, provider, model, purpose, now
             )
+            if type(review) is not ProviderReviewV1:
+                raise PermissionError("provider_review_not_current")
+            return canonical_bytes(review)
+
+        async with self._uow_factory() as uow:
+            payload = await uow.run_sync(read)
             await uow.rollback()
-        if type(review) is not ProviderReviewV1:
-            raise PermissionError("provider_review_not_current")
+        review = parse_contract_json(
+            ProviderReviewV1, payload, max_bytes=32_768, require_canonical=True
+        )
         return cast(ProviderReviewRecordPort, review)
 
 
@@ -1698,6 +2127,7 @@ class _ProductionSearchTurnAuthorityProvider:
         privacy_authority: _PrivacyReceiptAuthorityPort,
         consent_evidence: _SearchConsentEvidencePort,
         clock: ClockPort,
+        status: _SearchStatusBridge | None = None,
     ) -> None:
         if type(sessions) is not SessionManager:
             raise TypeError("production session manager required")
@@ -1720,6 +2150,148 @@ class _ProductionSearchTurnAuthorityProvider:
         self._privacy_authority = privacy_authority
         self._consent_evidence = consent_evidence
         self._clock = clock
+        self._status = status
+        self._context_producer: PersonalizedTurnContextProvider | None = None
+
+    def _binding_status(self) -> _SearchStatusBridge:
+        status = self._status
+        if type(status) is not _SearchStatusBridge:
+            raise PermissionError("search_subject_binding_required")
+        status._require_subject_source(self)
+        return status
+
+    def bind_producer(self, producer: PersonalizedTurnContextProvider) -> None:
+        self._binding_status()
+        if (
+            type(producer) is not PersonalizedTurnContextProvider
+            or self._context_producer is not None
+            or producer._sessions is not self._sessions
+            or producer._identity is not self._identity
+            or producer._profiles is not self._profiles
+            or producer._clock is not self._clock
+            or producer._search_subjects is not self
+        ):
+            raise PermissionError("search_context_producer_mismatch")
+        self._context_producer = producer
+
+    def require_producer(self, producer: PersonalizedTurnContextProvider) -> None:
+        self._binding_status()
+        if (
+            type(producer) is not PersonalizedTurnContextProvider
+            or producer is not self._context_producer
+        ):
+            raise PermissionError("search_context_producer_mismatch")
+
+    def _release_unstarted_producer(self, producer: PersonalizedTurnContextProvider) -> None:
+        self.require_producer(producer)
+        status = self._binding_status()
+        # Installation is synchronous. Never reset an issued capture or original
+        # in order to make a failed installation retryable.
+        with status._lock:
+            if status._subject_preparation is not None or status._slot is not None:
+                raise RuntimeError("search_context_producer_already_used")
+            self._context_producer = None
+
+    async def prepare_subject(
+        self,
+        producer: PersonalizedTurnContextProvider,
+        session: ActiveSessionContext,
+        turn_id: UUID,
+    ) -> tuple[PersonaProjection, SearchSubjectCapture]:
+        self.require_producer(producer)
+        status = self._binding_status()
+        capture = status._prepare_subject(self, session.household_id, turn_id, session.id)
+        try:
+            decision = await self._identity.require_current_for_turn(turn_id)
+            now = self._clock.now()
+            if (
+                type(decision) is not IdentityDecision
+                or type(decision.status) is not IdentityStatus
+                or type(decision.expires_at) is not datetime
+                or decision.expires_at.tzinfo is None
+                or decision.expires_at.utcoffset() is None
+                or decision.expires_at <= now
+            ):
+                raise PermissionError("search_identity_unavailable")
+            subject_id = decision.subject_id
+            if decision.status is IdentityStatus.VERIFIED:
+                if type(subject_id) is not UUID or subject_id.int == 0:
+                    raise PermissionError("search_identity_unavailable")
+
+                def read(tx: UnitOfWorkProtocol) -> tuple[str, int]:
+                    assert subject_id is not None
+                    return require_current_search_subject(
+                        tx, household_id=session.household_id, subject_id=subject_id
+                    )
+
+                async with self._uow_factory() as uow:
+                    class_value, generation = await uow.run_sync(read)
+                    await uow.rollback()
+                subject = SearchSubjectSnapshot(
+                    session.household_id,
+                    turn_id,
+                    session.id,
+                    "verified",
+                    subject_id,
+                    generation,
+                    ProfileClass(class_value),
+                    decision.expires_at,
+                )
+            else:
+                if subject_id is not None:
+                    raise PermissionError("search_identity_unavailable")
+                subject = SearchSubjectSnapshot(
+                    session.household_id,
+                    turn_id,
+                    session.id,
+                    "guest",
+                    None,
+                    None,
+                    ProfileClass.GUEST,
+                    decision.expires_at,
+                )
+            if subject.expires_at <= self._clock.now():
+                raise PermissionError("search_identity_unavailable")
+            status._set_subject(self, capture, subject)
+            projection = (
+                _GUEST_PROJECTION
+                if subject.subject_id is None
+                else await self._profiles.get_persona_projection(
+                    subject.household_id, subject.subject_id, now
+                )
+            )
+            if (
+                type(projection) is not PersonaProjection
+                or projection.role != subject.profile_class.value
+            ):
+                raise PermissionError("search_profile_projection_stale")
+            return projection, capture
+        except BaseException:
+            status._release_subject_capture(self, capture)
+            raise
+
+    def bind_context(
+        self,
+        producer: PersonalizedTurnContextProvider,
+        capture: SearchSubjectCapture,
+        context: ProviderTurnContext,
+    ) -> None:
+        self.require_producer(producer)
+        self._binding_status()._bind_subject_context(self, capture, context)
+
+    def release_turn(self, producer: PersonalizedTurnContextProvider, turn_id: UUID) -> None:
+        self.require_producer(producer)
+        self._binding_status()._release_subject_preparation(self, turn=turn_id)
+
+    def release_capture(
+        self, producer: PersonalizedTurnContextProvider, capture: SearchSubjectCapture
+    ) -> None:
+        self.require_producer(producer)
+        self._binding_status()._release_subject_capture(self, capture)
+
+    def release_session(self, producer: PersonalizedTurnContextProvider, session_id: UUID) -> None:
+        self.require_producer(producer)
+        self._binding_status()._release_subject_preparation(self, session=session_id)
 
     async def prepare(
         self,
@@ -1733,19 +2305,22 @@ class _ProductionSearchTurnAuthorityProvider:
             raise TypeError("exact provider turn context required")
         async with self._sessions.active_context_lease(turn_id) as session:
             now = self._clock.now()
-            decision = await self._identity.require_current_for_turn(turn_id)
-            subject_id = _verified_subject_id(decision, now)
-            if subject_id is None:
-                profile_class = ProfileClass.GUEST
-                identity_state = "guest"
-                subject_generation = 1
-            else:
-                profile_class, subject_generation = await self._subject_authority(
-                    session,
-                    subject_id,
-                    now,
-                )
-                identity_state = "identified"
+            subject = self._binding_status()._subject_for_context(turn_id, provider_context)
+            if (
+                subject is None
+                or subject.household_id != session.household_id
+                or subject.context_session_id != session.id
+                or subject.expires_at <= now
+            ):
+                raise PermissionError("search_subject_binding_required")
+            subject_id = subject.subject_id
+            profile_class = subject.profile_class
+            identity_state = "guest" if subject.kind == "guest" else "identified"
+            subject_generation = (
+                1
+                if subject.subject_authority_generation is None
+                else subject.subject_authority_generation
+            )
             self._privacy_authority.require_open()
             privacy_generation = getattr(self._privacy_authority, "current_generation", None)
             if type(privacy_generation) is not int or privacy_generation < 1:
@@ -1805,6 +2380,14 @@ class _ProductionSearchTurnAuthorityProvider:
         subject_id: UUID,
         now: datetime,
     ) -> tuple[ProfileClass, int]:
+        if (
+            type(session) is not ActiveSessionContext
+            or type(session.household_id) is not UUID
+            or session.household_id.int == 0
+            or type(subject_id) is not UUID
+            or subject_id.int == 0
+        ):
+            raise PermissionError("search_subject_authority_unavailable")
         projection = await self._profiles.get_persona_projection(
             session.household_id,
             subject_id,
@@ -1817,28 +2400,15 @@ class _ProductionSearchTurnAuthorityProvider:
         except ValueError:
             raise PermissionError("search_profile_projection_stale") from None
 
-        def require_subject(transaction: UnitOfWorkProtocol) -> tuple[ProfileClass, int]:
-            row = transaction.exec_driver_sql(
-                "SELECT profile_class,active,revoked_at,authority_generation "
-                "FROM subjects WHERE id=? AND household_id=?",
-                (str(subject_id), str(session.household_id)),
-            ).fetchone()
-            if row is None:
-                raise PermissionError("search_subject_authority_unavailable")
-            try:
-                profile_class = ProfileClass(str(row[0]))
-                active = int(str(row[1]))
-                revoked_at = row[2]
-                authority_generation = int(str(row[3]))
-            except (TypeError, ValueError):
-                raise PermissionError("search_subject_authority_unavailable") from None
-            if active != 1 or revoked_at is not None or authority_generation < 1:
-                raise PermissionError("search_subject_authority_unavailable")
-            return profile_class, authority_generation
+        def require_subject(transaction: UnitOfWorkProtocol) -> tuple[str, int]:
+            return require_current_search_subject(
+                transaction, household_id=session.household_id, subject_id=subject_id
+            )
 
         async with self._uow_factory() as uow:
-            profile_class, authority_generation = await uow.run_sync(require_subject)
+            profile_value, authority_generation = await uow.run_sync(require_subject)
             await uow.rollback()
+        profile_class = ProfileClass(profile_value)
         if profile_class is not projected_profile:
             raise PermissionError("search_profile_projection_stale")
         return profile_class, authority_generation
@@ -1906,12 +2476,19 @@ class ProductionContainer:
         "action_memory",
         "timer_runtime",
         "timer_lifecycle",
+        "offline_asr_lifecycle",
         "operational_views",
         "resilience",
         "readiness_dependencies",
         "simulated_guest_app",
         "_provider_secret_provider",
         "_runtime_provider_identities",
+        "_owner_provider_budget_read_sources",
+        "_start_claimed",
+        "_stop_requested",
+        "_search_status_lifecycle",
+        "_search_status_bridge",
+        "_search_status_repository",
     )
 
     def __init__(
@@ -1942,6 +2519,9 @@ class ProductionContainer:
         timer_lifecycle: TimerRuntimeSupervisor | None = None,
         operational_views: OperationalViews | None = None,
         resilience: ProductionResilienceRuntime | None = None,
+        search_status_lifecycle: SearchStatusLifecycle | None = None,
+        search_status_bridge: _SearchStatusBridge | None = None,
+        search_status_repository: SqlSearchStatusRepository | None = None,
     ) -> None:
         if budget_lifecycle.reconciler is not budget_reconciler:
             raise TypeError("production reconciler identity mismatch")
@@ -1969,12 +2549,19 @@ class ProductionContainer:
         self.identity_lifecycle = identity_lifecycle
         self.privacy_post_response = privacy_post_response
         self.controlled_search = controlled_search
+        self._search_status_lifecycle = search_status_lifecycle
+        self._search_status_bridge = search_status_bridge
+        self._search_status_repository = search_status_repository
         self.action_memory = action_memory
         self.timer_runtime = timer_runtime
         self.timer_lifecycle = timer_lifecycle
+        self.offline_asr_lifecycle = OfflineAsrStatusLifecycle(core.clock)
         self.operational_views = operational_views
         self._provider_secret_provider: SecretProvider | None = None
         self._runtime_provider_identities: RuntimeProviderIdentityReader | None = None
+        self._owner_provider_budget_read_sources: OwnerProviderBudgetReadSources | None = None
+        self._start_claimed = False
+        self._stop_requested = False
         core_resilience = getattr(core, "resilience", None)
         if (
             resilience is not None
@@ -2031,6 +2618,48 @@ class ProductionContainer:
             raise RuntimeError("production_operational_views_not_configured")
         return self.operational_views
 
+    def require_owner_provider_budget_read_sources(self) -> OwnerProviderBudgetReadSources:
+        sources = self._owner_provider_budget_read_sources
+        if type(sources) is not OwnerProviderBudgetReadSources:
+            raise RuntimeError("production_owner_provider_budget_read_sources_not_configured")
+        return sources
+
+    def owner_reachy_access_read_sources(
+        self, boundary: OwnerApiBoundaryConfig
+    ) -> OwnerReachyAccessReadSources:
+        privacy_authority = (
+            None if self.privacy_post_response is None else self.privacy_post_response.authority
+        )
+        if privacy_authority is not None and type(privacy_authority) is not PrivacyAuthorityStore:
+            raise TypeError("production owner privacy authority must be exact")
+        return OwnerReachyAccessReadSources(
+            boundary=boundary,
+            supervisor=self.reachy_transport_supervisor,
+            current_session=self.current_reachy_session,
+            privacy_authority=privacy_authority,
+        )
+
+    def owner_offline_read_sources(
+        self, boundary: OwnerApiBoundaryConfig
+    ) -> OwnerOfflineReadSources:
+        privacy_authority = (
+            None if self.privacy_post_response is None else self.privacy_post_response.authority
+        )
+        if privacy_authority is not None and type(privacy_authority) is not PrivacyAuthorityStore:
+            raise TypeError("production owner privacy authority must be exact")
+        return OwnerOfflineReadSources(
+            boundary=boundary,
+            lifecycle=self.offline_asr_lifecycle,
+            privacy_authority=privacy_authority,
+        )
+
+    def owner_privacy_read_sources(
+        self, boundary: OwnerApiBoundaryConfig
+    ) -> OwnerPrivacyReadSources:
+        from .owner_privacy_sources import OwnerPrivacyReadSources
+
+        return OwnerPrivacyReadSources.from_production(self, boundary)
+
     @classmethod
     def build(
         cls,
@@ -2059,10 +2688,96 @@ class ProductionContainer:
         privacy_post_response_enabled: bool = False,
         privacy_process_epoch: UUID | None = None,
         privacy_component_ports: Mapping[str, object] | None = None,
-        privacy_transport_reconciler: object | None = None,
-        privacy_budget_reconciler: object | None = None,
         privacy_audit_appender: object | None = None,
     ) -> ProductionContainer:
+        if timer_prompt_player is None:
+            raise TypeError("timer_prompt_player_required")
+        return cls._build_shared(
+            reachy=reachy,
+            sqlcipher_uow_factory=sqlcipher_uow_factory,
+            timer_prompt_player=timer_prompt_player,
+            task1_identity_key_provider=task1_identity_key_provider,
+            clock=clock,
+            price_catalog=price_catalog,
+            budget_evidence=budget_evidence,
+            provider_defaults_path=provider_defaults_path,
+            task1_capability_stage=task1_capability_stage,
+            task1_search_feature_state=task1_search_feature_state,
+            reachy_endpoint=reachy_endpoint,
+            reachy_tls_context=reachy_tls_context,
+            reachy_device_registry=reachy_device_registry,
+            reachy_pairing_keys=reachy_pairing_keys,
+            reachy_duplex_state=reachy_duplex_state,
+            reachy_handler=reachy_handler,
+            reachy_time_issuer=reachy_time_issuer,
+            reachy_serve_factory=reachy_serve_factory,
+            reachy_client_certificate_verifier=reachy_client_certificate_verifier,
+            reachy_session_ready_timeout=reachy_session_ready_timeout,
+            timer_tick_seconds=timer_tick_seconds,
+            privacy_post_response_enabled=privacy_post_response_enabled,
+            privacy_process_epoch=privacy_process_epoch,
+            privacy_component_ports=privacy_component_ports,
+            privacy_audit_appender=privacy_audit_appender,
+        )
+
+    @classmethod
+    def build_guest_ptt(
+        cls,
+        *,
+        reachy: ReachyLivePttSafetyAuthority,
+        sqlcipher_uow_factory: AsyncUnitOfWorkFactory,
+        task1_identity_key_provider: Task1IdentityKeyProviderPort,
+        clock: ClockPort,
+        price_catalog: PriceCatalog,
+        budget_evidence: BudgetEvidenceService,
+        provider_defaults_path: Path,
+    ) -> ProductionContainer:
+        """Build the tool-free installed Guest/PTT lifetime without a timer owner."""
+        if type(reachy) is not ReachyLivePttSafetyAuthority:
+            raise TypeError("production_guest_ptt_safety_authority_required")
+        return cls._build_shared(
+            reachy=reachy,
+            sqlcipher_uow_factory=sqlcipher_uow_factory,
+            timer_prompt_player=None,
+            task1_identity_key_provider=task1_identity_key_provider,
+            clock=clock,
+            price_catalog=price_catalog,
+            budget_evidence=budget_evidence,
+            provider_defaults_path=provider_defaults_path,
+        )
+
+    @classmethod
+    def _build_shared(
+        cls,
+        *,
+        reachy: Any,
+        sqlcipher_uow_factory: AsyncUnitOfWorkFactory,
+        timer_prompt_player: FixedPromptPlayerPort | None,
+        task1_identity_key_provider: Task1IdentityKeyProviderPort,
+        clock: ClockPort,
+        price_catalog: PriceCatalog,
+        budget_evidence: BudgetEvidenceService,
+        provider_defaults_path: Path,
+        task1_capability_stage: CapabilityStagePort | None = None,
+        task1_search_feature_state: Literal["absent", "present"] = "absent",
+        reachy_endpoint: Any | None = None,
+        reachy_tls_context: object | None = None,
+        reachy_device_registry: Any | None = None,
+        reachy_pairing_keys: Any | None = None,
+        reachy_duplex_state: Any | None = None,
+        reachy_handler: Any | None = None,
+        reachy_time_issuer: Any | None = None,
+        reachy_serve_factory: Any | None = None,
+        reachy_client_certificate_verifier: Any | None = None,
+        reachy_session_ready_timeout: float = 2.0,
+        timer_tick_seconds: float = 1.0,
+        privacy_post_response_enabled: bool = False,
+        privacy_process_epoch: UUID | None = None,
+        privacy_component_ports: Mapping[str, object] | None = None,
+        privacy_audit_appender: object | None = None,
+    ) -> ProductionContainer:
+        if timer_prompt_player is None and type(reachy) is not ReachyLivePttSafetyAuthority:
+            raise TypeError("production_guest_ptt_safety_authority_required")
         application_paths = ApplicationPaths.create()
         configured_state_root = application_paths.data
         if type(application_paths) is not ApplicationPaths:
@@ -2072,6 +2787,18 @@ class ProductionContainer:
             raise ValueError("production_state_root_requires_absolute_path")
         if configured_state_root != application_paths.data:
             raise ValueError("production_state_root_application_paths_mismatch")
+        installation_layout = ReleaseLayout.for_home(owner_home())
+        if (
+            installation_layout.root != application_paths.root
+            or installation_layout.data != application_paths.data
+            or installation_layout.database != configured_state_root / _PRODUCTION_DATABASE_NAME
+        ):
+            raise ValueError("production_owner_lockout_layout_mismatch")
+        owner_lockout_authority = ClosedEnrollmentAuthority(
+            installation_layout,
+            sqlcipher_uow_factory,
+            execution_provenance="installed_intact",
+        )
         provider_defaults = load_provider_defaults(provider_defaults_path)
         lease = CoreProcessLease.acquire(
             configured_state_root / "core-process.lock",
@@ -2108,17 +2835,56 @@ class ProductionContainer:
                     if privacy_process_epoch is None
                     else privacy_process_epoch,
                     initial_generation=1,
+                    observation_clock=clock,
+                )
+            operations = PrivacyOperationTracker(privacy_authority)
+            search_status_lifecycle = None
+            search_status_bridge = None
+            search_status_repository = None
+            if privacy_authority is not None:
+                process_epoch = privacy_authority.state_snapshot().process_epoch
+                search_status_lifecycle = SearchStatusLifecycle(process_epoch)
+                search_status_bridge = _SearchStatusBridge(process_epoch=process_epoch, clock=clock)
+                search_status_bridge._configure_process_binding(
+                    _SearchProcessBinding(
+                        lease=lease,
+                        factory=sqlcipher_uow_factory,
+                        database=configured_state_root / _PRODUCTION_DATABASE_NAME,
+                        epoch=process_epoch,
+                    )
+                )
+                search_status_repository = SqlSearchStatusRepository(
+                    budget_evidence=budget_evidence,
+                    clock=clock,
+                    status=search_status_bridge._worker_facet(),
                 )
             task1_keys = task1_identity_key_provider.current_keys()
+            runtime_provider_identities = _production_runtime_provider_identities()
+            provider_reviews = SqlcipherCurrentProviderReviews(
+                runtime_provider_identities,
+            )
+            budget_guard = BudgetGuard(
+                sqlcipher_uow_factory,
+                clock,
+                price_catalog,
+                provider_reviews,
+                budget_evidence,
+                hard_limit=provider_defaults.budget.hard_limit_micros_sgd,
+                soft_limit=provider_defaults.budget.soft_limit_micros_sgd,
+                reservation_expiry_seconds=provider_defaults.budget.reservation_expiry_seconds,
+            )
             install_task1_sqlcipher_repository_facades(
                 sqlcipher_uow_factory,
                 clock,
                 task1_keys,
+                budget_guard,
             )
             task1_identity = build_task1_identity_container(
                 sqlcipher_uow_factory,
                 clock,
                 task1_keys,
+                owner_lockout_authority=owner_lockout_authority,
+                budget_guard=budget_guard,
                 capability_stage=task1_capability_stage,
                 search_feature_state=task1_search_feature_state,
                 action_authorities_installed=True,
@@ -2132,21 +2898,42 @@ class ProductionContainer:
                 budget_evidence=budget_evidence,
                 privacy_authority=privacy_authority,
             )
-            identity_lifecycle = Task1IdentityRuntimeSupervisor(task1_identity)
-            timer_runtime = build_sqlcipher_timer_runtime(
-                sqlcipher_uow_factory,
-                clock,
-                task1_keys,
+            identity_lifecycle = Task1IdentityRuntimeSupervisor(
+                task1_identity,
+                prepared_mutations=ExpiredPreparedMutationReconciler(
+                    cast(PreparedExpiryUnitOfWorkFactoryPort, sqlcipher_uow_factory), clock
+                ),
             )
-            timer_lifecycle = TimerRuntimeSupervisor(
-                timer_runtime,
-                clock,
-                timer_prompt_player,
-                tick_seconds=timer_tick_seconds,
-            )
-            runtime_provider_identities = _production_runtime_provider_identities()
-            provider_reviews = SqlcipherCurrentProviderReviews(
-                runtime_provider_identities,
+            timer_runtime: TimerRuntime | None = None
+            timer_lifecycle: TimerRuntimeSupervisor | None = None
+            if timer_prompt_player is not None:
+                timer_runtime = build_sqlcipher_timer_runtime(
+                    sqlcipher_uow_factory,
+                    clock,
+                    task1_keys,
+                )
+                timer_lifecycle = TimerRuntimeSupervisor(
+                    timer_runtime,
+                    clock,
+                    timer_prompt_player,
+                    tick_seconds=timer_tick_seconds,
+                )
+            owner_provider_budget_read_sources = OwnerProviderBudgetReadSources(
+                provider_defaults=provider_defaults,
+                price_catalog=price_catalog,
+                runtime_identities=runtime_provider_identities,
+                activation_evidence=SqlCloudActivationEvidenceStore(
+                    sqlcipher_uow_factory,
+                    stt_verifier=ProductionCloudSttActivationEvidenceVerifier(
+                        commitment_root=task1_keys.receipt.root_key,
+                        key_id=task1_keys.receipt.key_id,
+                    ),
+                    tts_verifier=ProductionCloudTtsActivationEvidenceVerifier(
+                        commitment_root=task1_keys.receipt.root_key,
+                        key_id=task1_keys.receipt.key_id,
+                    ),
+                    clock=clock,
+                ),
             )
             resilience = build_production_resilience_runtime(
                 clock=clock,
@@ -2171,6 +2958,7 @@ class ProductionContainer:
                 runtime_provider_identities=runtime_provider_identities,
                 privacy_receipts=privacy_route_receipts,
                 qwen_activation_store=qwen_activation_store,
+                privacy_authority=privacy_authority,
             )
             core = CoreContainer(
                 sqlcipher_uow_factory=sqlcipher_uow_factory,
@@ -2180,12 +2968,14 @@ class ProductionContainer:
                 provider_reviews=provider_reviews,
                 budget_evidence=budget_evidence,
                 provider_defaults=provider_defaults,
+                budget_guard=budget_guard,
                 qwen_activation_store=qwen_activation_store,
                 qwen_commitment_root=task1_keys.receipt.root_key,
                 qwen_commitment_key_id=task1_keys.receipt.key_id,
                 qwen_action_parameter_root=task1_keys.action_parameters.root_key,
                 resilience=resilience,
                 privacy_route_receipt_repository=privacy_route_receipts,
+                operations=operations,
             )
             turn_coordinator: TurnCoordinator | None = None
             reachy_stop_input: ReachySignedStopInputPort | None = None
@@ -2228,6 +3018,7 @@ class ProductionContainer:
                 clock,
                 task1_keys,
                 receipts=action_memory.action_receipts,
+                budget_guard=core.budget_guard,
                 action_results=action_memory.action_results,
                 memory_queries=action_memory.memory_queries,
                 subject_revocations=task1_identity.subject_revocation_cascade,
@@ -2237,6 +3028,7 @@ class ProductionContainer:
             )
             data_lifecycle_reconciler = DataLifecycleStartupReconciler(
                 restore_switcher=KeychainRestoreSwitcher(
+                    restore_boundary=SqlCipherFreshMacRestoreBoundary(),
                     secret_provider=secrets,
                     database_path=configured_state_root / _PRODUCTION_DATABASE_NAME,
                 ),
@@ -2244,6 +3036,10 @@ class ProductionContainer:
                     secret_provider=secrets,
                     staging_inventory_path=configured_state_root / _RECOVERY_STAGING_INVENTORY_NAME,
                 ),
+                ownership_reconcile=InstallationOwnershipReconciler(
+                    configured_state_root / _PRODUCTION_DATABASE_NAME,
+                    sqlcipher_uow_factory,
+                ).reconcile,
                 profile_deletions=lifecycle_provider.profile_deletions,
                 action_results=action_memory.action_results,
             )
@@ -2263,21 +3059,14 @@ class ProductionContainer:
             lifecycle = BudgetReconciliationSupervisor(
                 reconciler,
                 startup_recovery,
-            )
-            privacy_post_response = cls._build_privacy_post_response_runtime(
-                enabled=privacy_post_response_enabled,
-                authority=privacy_authority,
-                sqlcipher_uow_factory=sqlcipher_uow_factory,
-                clock=clock,
-                component_ports=privacy_component_ports,
-                transport_reconciler=privacy_transport_reconciler,
-                budget_reconciler=privacy_budget_reconciler,
-                audit_appender=privacy_audit_appender,
+                before_lease_release=identity_lifecycle.stop_prepared_mutations,
             )
             turn_coordinator = TurnCoordinator(
                 core.budget_guard,
                 reachy_runtime,
                 clock,
+                privacy_authority=privacy_authority,
+                operations=operations,
             )
             if owns_reachy_transport:
                 if (
@@ -2332,11 +3121,22 @@ class ProductionContainer:
                 reachy_wss_server = None
                 reachy_transport_lifecycle = None
             session_manager = SessionManager(turn_coordinator)
-            install_timer_action_provider(
-                action_memory.action_provider_registry,
-                timer_runtime,
-                action_memory.action_receipts,
+            privacy_post_response = cls._build_privacy_post_response_runtime(
+                enabled=privacy_post_response_enabled,
+                core=core,
+                sessions=session_manager,
+                coordinator=turn_coordinator,
+                reconciler=reconciler,
+                clock=clock,
+                component_ports=privacy_component_ports,
+                audit_appender=privacy_audit_appender,
             )
+            if timer_runtime is not None:
+                install_timer_action_provider(
+                    action_memory.action_provider_registry,
+                    timer_runtime,
+                    action_memory.action_receipts,
+                )
             install_lifecycle_external_action_provider(
                 action_memory.action_provider_registry,
                 lifecycle_provider,
@@ -2348,6 +3148,7 @@ class ProductionContainer:
                 task1_keys,
                 receipts=action_memory.action_receipts,
                 destination_root=configured_state_root / "backups",
+                database_path=configured_state_root / _PRODUCTION_DATABASE_NAME,
                 async_uow_factory=sqlcipher_uow_factory,
                 clock=clock,
                 secret_provider=secrets,
@@ -2379,6 +3180,9 @@ class ProductionContainer:
                 task1_identity=task1_identity,
                 identity_lifecycle=identity_lifecycle,
                 privacy_post_response=privacy_post_response,
+                search_status_lifecycle=search_status_lifecycle,
+                search_status_bridge=search_status_bridge,
+                search_status_repository=search_status_repository,
                 action_memory=action_memory,
                 timer_runtime=timer_runtime,
                 timer_lifecycle=timer_lifecycle,
@@ -2386,6 +3190,7 @@ class ProductionContainer:
             )
             container._provider_secret_provider = controlled_search_provider_secret_provider
             container._runtime_provider_identities = runtime_provider_identities
+            container._owner_provider_budget_read_sources = owner_provider_budget_read_sources
             container.operational_views = build_production_operational_views(
                 sqlcipher_uow_factory=sqlcipher_uow_factory,
                 clock=clock,
@@ -2452,8 +3257,29 @@ class ProductionContainer:
             raise RuntimeError("controlled_search_identity_runtime_required")
         if self.privacy_post_response is None:
             raise RuntimeError("controlled_search_privacy_runtime_required")
+        status = self._search_status_bridge
+        status_repository = self._search_status_repository
+        if status is None or status_repository is None or self._search_status_lifecycle is None:
+            raise RuntimeError("controlled_search_status_graph_required")
+        process = status._process_binding
+        if (
+            type(process) is not _SearchProcessBinding
+            or process._lease is not self.core_process_lease
+            or process._factory is not self.core.sqlcipher_uow_factory
+            or process._epoch != status.process_epoch
+        ):
+            raise TypeError("production_search_process_binding_required")
+        process._lease.require_held()
         if self.turn_coordinator is None or self.session_manager is None:
             raise RuntimeError("controlled_search_turn_runtime_required")
+        sessions = self.session_manager
+
+        def resolve_search_admission(turn_id: UUID) -> SessionAdmission:
+            admission = sessions.active
+            if admission is None or admission.turn_id != turn_id:
+                raise PermissionError("search_admission_unavailable")
+            return admission
+
         runtime_provider_identities = self._runtime_provider_identities
         provider_secret_provider = self._provider_secret_provider
         if (
@@ -2601,19 +3427,23 @@ class ProductionContainer:
                 head_transport=head_transport,
                 clock=clock,
             )
-            workflow = ControlledSearchWorkflow(
-                authority_provider=_ProductionSearchTurnAuthorityProvider(
-                    sessions=self.session_manager,
-                    identity=identity,
-                    profiles=profiles,
-                    uow_factory=uow_factory,
-                    privacy_authority=privacy_authority,
-                    consent_evidence=cast(
-                        _SearchConsentEvidencePort,
-                        self.task1_identity.identity_services.consent_evidence,
-                    ),
-                    clock=clock,
+            subject_contexts = _ProductionSearchTurnAuthorityProvider(
+                sessions=sessions,
+                identity=identity,
+                profiles=profiles,
+                uow_factory=uow_factory,
+                privacy_authority=privacy_authority,
+                consent_evidence=cast(
+                    _SearchConsentEvidencePort,
+                    self.task1_identity.identity_services.consent_evidence,
                 ),
+                clock=clock,
+                status=status,
+            )
+            workflow = ControlledSearchWorkflow(
+                operations=cast(PrivacyOperationTracker, self.core.operations),
+                resolve_admission=resolve_search_admission,
+                authority_provider=subject_contexts,
                 intent_builder=ProviderContextSearchIntentBuilder(),
                 mode_policy=WebModePolicy(
                     clock=clock.now,
@@ -2621,10 +3451,16 @@ class ProductionContainer:
                         uow_factory=identity_uow_factory,
                         consents=self.task1_identity.identity_services.consents,
                     ),
-                    budget=SearchBudgetService(self.core.budget_guard),
+                    budget=SearchBudgetService(
+                        self.core.budget_guard,
+                        status=status._worker_facet(),
+                        status_repository=status_repository,
+                    ),
                     routes=_SqlSearchRoutePersistence(
                         uow_factory=uow_factory,
                         routes=routes,
+                        status=status._worker_facet(),
+                        status_repository=status_repository,
                     ),
                     citation_compliance=citation_compliance,
                     provider_reviews=_AsyncSqlcipherProviderReviewsForSearchPolicy(
@@ -2640,6 +3476,10 @@ class ProductionContainer:
                     clock=clock.now,
                 ),
                 orchestrator_factory=AttemptBackedSearchOrchestratorFactory(
+                    uow_factory=uow_factory,
+                    budget_evidence=self.core.budget_evidence,
+                    clock=clock,
+                    status_repository=status_repository,
                     search=search_adapters,
                     source_gate=source_gate,
                     normalizer=SourceNormalizer(
@@ -2647,6 +3487,8 @@ class ProductionContainer:
                         key_id=commitment_key_id,
                     ),
                     receipts=ControlledSearchReceiptStore(
+                        status=status._worker_facet(),
+                        status_repository=status_repository,
                         uow_factory=uow_factory,
                         routes=routes,
                         clock=clock,
@@ -2661,6 +3503,7 @@ class ProductionContainer:
                         self.core.budget_guard,
                         self.turn_coordinator,
                         clock,
+                        operations=self.core.operations,
                         provider_circuit_breakers=(
                             self.resilience.provider_circuit_breakers
                             if self.resilience is not None
@@ -2689,11 +3532,15 @@ class ProductionContainer:
                 first_pass_wire_body_builder=build_first_pass_wire_body,
                 commitment_root=commitment_root,
                 request_commitment_key_id=commitment_key_id,
+                uow_factory=uow_factory,
+                status=status,
+                status_repository=status_repository,
             )
             runtime = ControlledSearchProductionRuntime(
                 workflow=workflow,
                 citation_inspection=citation_registries,
             )
+            status._configure_subject_source(subject_contexts)
             self.controlled_search = runtime
             return runtime
         except BaseException:
@@ -2704,25 +3551,19 @@ class ProductionContainer:
     def _build_privacy_post_response_runtime(
         *,
         enabled: bool,
-        authority: Any | None,
-        sqlcipher_uow_factory: AsyncUnitOfWorkFactory,
+        core: CoreContainer,
+        sessions: SessionManager,
+        coordinator: TurnCoordinator,
+        reconciler: ExpiredBudgetReconciler,
         clock: ClockPort,
         component_ports: Mapping[str, object] | None,
-        transport_reconciler: object | None,
-        budget_reconciler: object | None,
         audit_appender: object | None,
     ) -> PrivacyPostResponseProductionRuntime | None:
         if not enabled:
             return None
-        if authority is None:
-            raise RuntimeError("privacy_post_response_authority_missing")
         missing: list[str] = []
         if component_ports is None:
             missing.append("privacy_component_ports")
-        if transport_reconciler is None:
-            missing.append("privacy_transport_reconciler")
-        if budget_reconciler is None:
-            missing.append("privacy_budget_reconciler")
         if audit_appender is None:
             missing.append("privacy_audit_appender")
         if missing:
@@ -2748,20 +3589,37 @@ class ProductionContainer:
             PrivacySupervisor,
         )
 
+        boundary = PrivacyReconciliationBoundary.from_production_core(
+            core=core,
+            sessions=sessions,
+            coordinator=coordinator,
+            reconciler=reconciler,
+        )
+        authority = boundary.authority
+        transport = PrivacyTransportReconciliationAdapter(boundary)
+        budget = PrivacyBudgetReconciliationAdapter(
+            core.budget_guard,
+            reconciliation_boundary=boundary,
+            reconciler=reconciler,
+        )
         finish_registry = PrivacyFinishRegistry()
-        job_repository = PrivacyPostResponseJobRepository(sqlcipher_uow_factory)
+        job_repository = PrivacyPostResponseJobRepository(core.sqlcipher_uow_factory)
+        observations = authority.observations
         component_reconciler = PrivacyComponentReconciler(
             cast(Mapping[Any, Any], component_ports),
+            observations=observations,
         )
         worker = PrivacyPostResponseWorker(
             repository=job_repository,
             components=component_reconciler,
-            transport=transport_reconciler,
-            budget=budget_reconciler,
+            transport=transport,
+            budget=budget,
             audit=audit_appender,
             receipt_factory=PrivacyRecoveryReceiptFactory(),
             clock=_PrivacyRuntimeClock(clock),
+            reconciliation_boundary=boundary,
             authority=authority,
+            observation_store=observations,
         )
         supervisor = PrivacySupervisor(
             authority=authority,
@@ -2769,6 +3627,7 @@ class ProductionContainer:
             post_response=worker,
             components=component_reconciler,
             activation_lock=CancellationSafePrivacyActivationLock(),
+            observation_store=observations,
         )
         lifecycle = PrivacyPostResponseLifecycle(worker=worker)
         return PrivacyPostResponseProductionRuntime(
@@ -2782,12 +3641,25 @@ class ProductionContainer:
         )
 
     async def start(self) -> None:
+        # The process lease and shared storage belong to one lifetime startup.
+        # Reject duplicate/concurrent calls before they can enter owned cleanup.
+        if self._start_claimed or self._stop_requested:
+            raise RuntimeError("production_container_already_started")
+        self._start_claimed = True
         identity_started = False
         privacy_started = False
         timer_started = False
+        offline_asr_start_attempted = False
         foundation_started = False
         if self.identity_lifecycle is not None:
-            await self.identity_lifecycle.start()
+            try:
+                await self.identity_lifecycle.start()
+            except BaseException:
+                # No later runtime has started or accepted traffic. A concurrent
+                # stop owns lease release and deferred shared-storage finalization.
+                if not self._stop_requested:
+                    self.core_process_lease.release_after_shutdown()
+                raise
             identity_started = True
         try:
             if self.reachy_transport_lifecycle is not None:
@@ -2802,7 +3674,17 @@ class ProductionContainer:
             if self.timer_lifecycle is not None:
                 await self.timer_lifecycle.start()
                 timer_started = True
+            offline_asr_start_attempted = True
+            await self.offline_asr_lifecycle.start()
         except BaseException as error:
+            if offline_asr_start_attempted:
+                try:
+                    await self.offline_asr_lifecycle.stop()
+                except BaseException as cleanup_error:
+                    error.add_note(
+                        "offline ASR cleanup after production start failure raised "
+                        f"{type(cleanup_error).__name__}: {cleanup_error}"
+                    )
             if timer_started and self.timer_lifecycle is not None:
                 try:
                     await self.timer_lifecycle.stop()
@@ -2847,12 +3729,19 @@ class ProductionContainer:
             raise
 
     async def stop(self) -> None:
+        # A concurrent start must leave the lease to the foundation stop gate.
+        self._stop_requested = True
         primary: BaseException | None = None
+        try:
+            await self.offline_asr_lifecycle.stop()
+        except BaseException as error:
+            primary = error
         if self.timer_lifecycle is not None:
             try:
                 await self.timer_lifecycle.stop()
             except BaseException as error:
-                primary = error
+                if primary is None:
+                    primary = error
         if self.privacy_post_response is not None:
             try:
                 await self.privacy_post_response.lifecycle.stop()
@@ -3000,140 +3889,201 @@ class ProductionContainer:
             raise RuntimeError("simulated_guest_roots_unavailable")
         if type(provider_egress) is not ProviderEgressAuthorizer:
             raise TypeError("production provider egress authorizer required")
-        if context_provider is None:
-            if identity is None or profiles is None:
-                raise TypeError("personalized identity and profile ports required")
-            context_builder = ContextBuilder(PersonaBuilder.from_directory(prompt_root))
-            context_provider = PersonalizedTurnContextProvider(
-                self.session_manager,
-                identity,
-                profiles,
-                SessionLanguageRegistry(),
-                context_builder,
-                self.core.clock,
-            )
-        effective_controlled_search = controlled_search
-        citation_inspection: CitationInspectionPort | None = None
+        subject_contexts: _ProductionSearchTurnAuthorityProvider | None = None
         if self.controlled_search is not None:
-            citation_inspection = self.controlled_search.citation_inspection
-            if effective_controlled_search is None:
-                effective_controlled_search = self.controlled_search.workflow
-            elif effective_controlled_search is not self.controlled_search.workflow:
-                raise TypeError("simulated guest controlled search must use production runtime")
-        if (
-            offline_recognizer is None
-            and offline_actions is None
-            and turn_context_factory is None
-            and self._can_build_default_offline_stack()
-        ):
-            if identity is None:
-                raise TypeError("offline identity context port required")
-            stack = self._build_default_offline_stack(
-                identity=identity,
-                model_registry=offline_model_registry,
-                asr_decoder=offline_asr_decoder,
-                confirmation_prompt_player=offline_confirmation_prompt_player,
-                confirmation_responses=offline_confirmation_responses,
-            )
-            offline_recognizer = stack.recognizer
-            offline_actions = stack.actions
-            turn_context_factory = stack.turn_context_factory
-        if turn_context_factory is None and (
-            offline_recognizer is not None or offline_actions is not None
-        ):
-            if identity is None:
-                raise TypeError("offline identity context port required")
-            consent_challenges = self._default_consent_challenge_source()
-            turn_context_factory = OfflineTurnRequestContextFactory(
-                sessions=self.session_manager,
-                identity=identity,
-                clock=self.core.clock,
-                consent_challenges=consent_challenges,
-            )
-        self.session_manager.register_session_ended_handler(context_provider.on_session_ended)
-        linear_engine: LinearConversationEngine | None = None
-        langgraph_engine: LangGraphConversationEngine | None = None
-        if workflow_name == "linear":
-            linear_engine = LinearConversationEngine(
+            search_workflow = self.controlled_search.workflow
+            if type(search_workflow) is not ControlledSearchWorkflow:
+                raise TypeError("production search subject binding required")
+            authority = search_workflow._authority_provider
+            if type(authority) is not _ProductionSearchTurnAuthorityProvider:
+                raise TypeError("production search subject binding required")
+            if (
+                self.task1_identity is None
+                or self.privacy_post_response is None
+                or self._search_status_bridge is None
+                or authority._sessions is not self.session_manager
+                or authority._clock is not self.core.clock
+                or authority._uow_factory is not self.core.sqlcipher_uow_factory
+                or authority._status is not self._search_status_bridge
+                or authority._privacy_authority is not self.privacy_post_response.authority
+                or authority._consent_evidence
+                is not self.task1_identity.identity_services.consent_evidence
+                or search_workflow._uow_factory is not self.core.sqlcipher_uow_factory
+                or search_workflow._status_repository is not self._search_status_repository
+                or search_workflow._operations is not self.core.operations
+                or search_workflow._handoff.status is not self._search_status_bridge
+                or search_workflow._handoff._uow_factory is not self.core.sqlcipher_uow_factory
+                or search_workflow._handoff._status_repository is not self._search_status_repository
+                or search_workflow._handoff.operations is not self.core.operations
+            ):
+                raise TypeError("production search receiving root mismatch")
+            process = self._search_status_bridge._process_binding
+            if (
+                type(process) is not _SearchProcessBinding
+                or process._lease is not self.core_process_lease
+                or process._factory is not self.core.sqlcipher_uow_factory
+                or process._epoch != self._search_status_bridge.process_epoch
+            ):
+                raise TypeError("production_search_process_binding_required")
+            process._lease.require_held()
+            authority._binding_status()
+            subject_contexts = authority
+            if identity is not None and identity is not authority._identity:
+                raise TypeError("production search identity context mismatch")
+            if profiles is not None and profiles is not authority._profiles:
+                raise TypeError("production search profile projection mismatch")
+            identity = authority._identity
+            profiles = authority._profiles
+        elif controlled_search is not None:
+            raise TypeError("production search subject binding required")
+        created_context_provider: PersonalizedTurnContextProvider | None = None
+        try:
+            if context_provider is None:
+                if identity is None or profiles is None:
+                    raise TypeError("personalized identity and profile ports required")
+                context_builder = ContextBuilder(PersonaBuilder.from_directory(prompt_root))
+                context_provider = PersonalizedTurnContextProvider(
+                    self.session_manager,
+                    identity,
+                    profiles,
+                    SessionLanguageRegistry(),
+                    context_builder,
+                    self.core.clock,
+                    search_subjects=subject_contexts,
+                )
+                created_context_provider = context_provider
+            if subject_contexts is not None:
+                subject_contexts.require_producer(context_provider)
+            effective_controlled_search = controlled_search
+            citation_inspection: CitationInspectionPort | None = None
+            if self.controlled_search is not None:
+                citation_inspection = self.controlled_search.citation_inspection
+                if effective_controlled_search is None:
+                    effective_controlled_search = self.controlled_search.workflow
+                elif effective_controlled_search is not self.controlled_search.workflow:
+                    raise TypeError("simulated guest controlled search must use production runtime")
+            if (
+                offline_recognizer is None
+                and offline_actions is None
+                and turn_context_factory is None
+                and self._can_build_default_offline_stack()
+            ):
+                if identity is None:
+                    raise TypeError("offline identity context port required")
+                stack = self._build_default_offline_stack(
+                    identity=identity,
+                    model_registry=offline_model_registry,
+                    asr_decoder=offline_asr_decoder,
+                    confirmation_prompt_player=offline_confirmation_prompt_player,
+                    confirmation_responses=offline_confirmation_responses,
+                )
+                offline_recognizer = stack.recognizer
+                offline_actions = stack.actions
+                turn_context_factory = stack.turn_context_factory
+            if turn_context_factory is None and (
+                offline_recognizer is not None or offline_actions is not None
+            ):
+                if identity is None:
+                    raise TypeError("offline identity context port required")
+                consent_challenges = self._default_consent_challenge_source()
+                turn_context_factory = OfflineTurnRequestContextFactory(
+                    sessions=self.session_manager,
+                    identity=identity,
+                    clock=self.core.clock,
+                    consent_challenges=consent_challenges,
+                )
+            linear_engine: LinearConversationEngine | None = None
+            langgraph_engine: LangGraphConversationEngine | None = None
+            if workflow_name == "linear":
+                linear_engine = LinearConversationEngine(
+                    ports,
+                    context_provider=context_provider,
+                    provider_egress=provider_egress,
+                    controlled_search=effective_controlled_search,
+                    offline_recognizer=offline_recognizer,
+                    offline_actions=offline_actions,
+                    accepts_results=self.session_manager.accepts_results,
+                )
+                engine: ConversationEngine = linear_engine
+            elif workflow_name == "langgraph":
+                langgraph_engine = LangGraphConversationEngine(
+                    cast(WorkflowPorts, ports),
+                    context_provider=context_provider,
+                    provider_egress=provider_egress,
+                    controlled_search=effective_controlled_search,
+                    offline_recognizer=offline_recognizer,
+                    offline_actions=offline_actions,
+                    accepts_results=self.session_manager.accepts_results,
+                )
+                engine = langgraph_engine
+            else:
+                raise ValueError("unknown workflow")
+            workflow = build_workflow(
                 ports,
+                completed_audio,
+                self.turn_coordinator,
                 context_provider=context_provider,
                 provider_egress=provider_egress,
                 controlled_search=effective_controlled_search,
                 offline_recognizer=offline_recognizer,
                 offline_actions=offline_actions,
-                accepts_results=self.session_manager.accepts_results,
+                turn_context_factory=turn_context_factory,
+                engine=engine,
+                session_manager=self.session_manager,
+                workflow_name=workflow_name,
             )
-            engine: ConversationEngine = linear_engine
-        elif workflow_name == "langgraph":
-            langgraph_engine = LangGraphConversationEngine(
-                cast(WorkflowPorts, ports),
-                context_provider=context_provider,
-                provider_egress=provider_egress,
-                controlled_search=effective_controlled_search,
-                offline_recognizer=offline_recognizer,
-                offline_actions=offline_actions,
-                accepts_results=self.session_manager.accepts_results,
-            )
-            engine = langgraph_engine
-        else:
-            raise ValueError("unknown workflow")
-        workflow = build_workflow(
-            ports,
-            completed_audio,
-            self.turn_coordinator,
-            context_provider=context_provider,
-            provider_egress=provider_egress,
-            controlled_search=effective_controlled_search,
-            offline_recognizer=offline_recognizer,
-            offline_actions=offline_actions,
-            turn_context_factory=turn_context_factory,
-            engine=engine,
-            session_manager=self.session_manager,
-            workflow_name=workflow_name,
-        )
-        dependencies = SimulatedGuestAppDependencies(
-            session_manager=self.session_manager,
-            workflow=workflow,
-            household_id=household_id,
-            device_id=device_id,
-            loopback_host=loopback_host,
-            readiness_dependencies=self.readiness_dependencies,
-            citation_inspection=citation_inspection,
-        )
-        app = create_app(dependencies)
-        route_id_sequence = tuple(
-            route.name for route in app.router.routes if isinstance(route, APIRoute)
-        )
-        duplicate_route_ids = _duplicate_route_ids(route_id_sequence)
-        route_ids = set(route_id_sequence)
-        expected_route_names = (
-            _SIMULATED_GUEST_SEARCH_ROUTE_NAMES
-            if citation_inspection is not None
-            else _SIMULATED_GUEST_ROUTE_NAMES
-        )
-        if frozenset(route_ids) != expected_route_names or duplicate_route_ids:
-            raise RuntimeError("simulated_guest_route_inventory_mismatch")
-        installed = InstalledSimulatedGuestApp(
-            composition=SimulatedGuestComposition(
-                app=app,
+            dependencies = SimulatedGuestAppDependencies(
+                session_manager=self.session_manager,
                 workflow=workflow,
-                dependencies=dependencies,
-                linear_engine=linear_engine,
-                langgraph_engine=langgraph_engine,
-                context_provider=context_provider,
-            ),
-            coordinator=self.turn_coordinator,
-            session_manager=self.session_manager,
-            household_id=household_id,
-            device_id=device_id,
-            loopback_host=loopback_host,
-            readiness_dependencies=self.readiness_dependencies,
-            route_ids=route_ids,
-            duplicate_route_ids=duplicate_route_ids,
-            listener_bindings=_LOOPBACK_LISTENER_BINDINGS,
-        )
-        self.simulated_guest_app = installed
-        return installed
+                household_id=household_id,
+                device_id=device_id,
+                loopback_host=loopback_host,
+                readiness_dependencies=self.readiness_dependencies,
+                citation_inspection=citation_inspection,
+            )
+            app = create_app(dependencies)
+            route_id_sequence = tuple(
+                route.name for route in app.router.routes if isinstance(route, APIRoute)
+            )
+            duplicate_route_ids = _duplicate_route_ids(route_id_sequence)
+            route_ids = set(route_id_sequence)
+            expected_route_names = (
+                _SIMULATED_GUEST_SEARCH_ROUTE_NAMES
+                if citation_inspection is not None
+                else _SIMULATED_GUEST_ROUTE_NAMES
+            )
+            if frozenset(route_ids) != expected_route_names or duplicate_route_ids:
+                raise RuntimeError("simulated_guest_route_inventory_mismatch")
+            installed = InstalledSimulatedGuestApp(
+                composition=SimulatedGuestComposition(
+                    app=app,
+                    workflow=workflow,
+                    dependencies=dependencies,
+                    linear_engine=linear_engine,
+                    langgraph_engine=langgraph_engine,
+                    context_provider=context_provider,
+                ),
+                coordinator=self.turn_coordinator,
+                session_manager=self.session_manager,
+                household_id=household_id,
+                device_id=device_id,
+                loopback_host=loopback_host,
+                readiness_dependencies=self.readiness_dependencies,
+                route_ids=route_ids,
+                duplicate_route_ids=duplicate_route_ids,
+                listener_bindings=_LOOPBACK_LISTENER_BINDINGS,
+            )
+            self.offline_asr_lifecycle.bind(offline_recognizer)
+            self.session_manager.register_session_ended_handler(context_provider.on_session_ended)
+            self.simulated_guest_app = installed
+            return installed
+        except BaseException as primary:
+            if subject_contexts is not None and created_context_provider is not None:
+                try:
+                    subject_contexts._release_unstarted_producer(created_context_provider)
+                except BaseException:
+                    primary.add_note("unstarted search context producer rollback was denied")
+            raise
 
 
 def production_installed_phase1_application(
@@ -3314,12 +4264,20 @@ def _sqlite_revision_rows(engine: Engine, table_name: str) -> frozenset[str]:
         )
 
 
-def _require_task1_identity_facades(async_uow_factory: AsyncUnitOfWorkFactory) -> None:
+def _require_task1_identity_facades(
+    async_uow_factory: AsyncUnitOfWorkFactory,
+    budget_guard: BudgetGuard,
+) -> None:
     missing = TASK1_REQUIRED_IDENTITY_REPOSITORY_FACADES - _repository_facade_names(
         async_uow_factory
     )
     if missing:
         raise RuntimeError("task1_identity_repository_facades_required")
+    registered = async_uow_factory._repository_facades
+    for name in ("provider_calls",):
+        exact = getattr(registered[name], "requires_settlement_authority", None)
+        if not callable(exact) or exact(budget_guard) is not True:
+            raise RuntimeError("task1_revocation_accounting_authority_mismatch")
 
 
 def _sqlcipher_engine_from_factory(async_uow_factory: AsyncUnitOfWorkFactory) -> Engine:
@@ -3399,8 +4357,14 @@ def build_task1_sqlcipher_uow_factory(
     clock: ClockPort,
     keys: Task1IdentityKeyBundle,
 ) -> AsyncUnitOfWorkFactory:
+    """Build the base identity repository factory without provider accounting."""
     factory = AsyncUnitOfWorkFactory(engine)
-    install_task1_sqlcipher_repository_facades(factory, clock, keys)
+    _require_task1_clock(clock)
+    audit_commitments = PrivateCommitmentService(keys.audit_payload)
+    factory.register_repository_facades(
+        task1_identity_repository_facades(clock.now, audit_commitments)
+    )
+    factory.register_repository_facades(owner_auth_repository_facades())
     return factory
 
 
@@ -3408,11 +4372,15 @@ def install_task1_sqlcipher_repository_facades(
     async_uow_factory: AsyncUnitOfWorkFactory,
     clock: ClockPort,
     keys: Task1IdentityKeyBundle,
+    budget_guard: BudgetGuard,
 ) -> None:
     _require_task1_clock(clock)
     audit_commitments = PrivateCommitmentService(keys.audit_payload)
     async_uow_factory.register_repository_facades(
         task1_identity_repository_facades(clock.now, audit_commitments)
+    )
+    async_uow_factory.register_repository_facades(
+        task1_revocation_accounting_repository_facades(clock.now, budget_guard)
     )
     async_uow_factory.register_repository_facades(owner_auth_repository_facades())
 
@@ -3424,10 +4392,17 @@ def _build_task1_identity_services(
     search_route_revocation_effects: SearchRouteRevocationAfterCommitPort,
     clock: ClockPort,
     keys: Task1IdentityKeyBundle,
+    *,
+    owner_lockout_authority: ClosedEnrollmentAuthority,
     privacy_authority: Any | None = None,
 ) -> Task1IdentityMutationServices:
-    mutation_scope = SqlIdentityMutationScope(
-        cast(IdentityUnitOfWorkContextFactory, async_uow_factory)
+    owner_lockout_factory = cast(OwnerLockoutUnitOfWorkFactory, async_uow_factory)
+    mutation_scope = InstallationOwnedMutationScope(
+        owner_lockout_factory,
+        cast(ClosedEnrollmentAuthorityPort, owner_lockout_authority),
+    )
+    lockout_family = OwnerLockoutFamilyQualificationGuard(
+        owner_lockout_factory, mutation_scope, clock
     )
     audit_ledger = AsyncAuditLedger(
         AuditLedger(keys.audit_chain.key_id, keys.audit_chain.root_key, clock)
@@ -3451,6 +4426,15 @@ def _build_task1_identity_services(
         search_route_revocation_effects,
     )
     biometric_revocation = BiometricConsentRevocationHandler(identity_audit_ledger)
+    child_memory_closure_commitments = ApprovalEvidenceCommitments(
+        PrivateCommitmentService(keys.action_parameters)
+    )
+    child_memory_revocation = ChildMemoryConsentRevocationHandler(
+        closures=ApprovalClosureHistory(
+            evidence=ApprovalEvidenceRepository(commitments=child_memory_closure_commitments),
+            commitments=child_memory_closure_commitments,
+        )
+    )
     consent_revocations = ConsentRevocationCascade(
         {
             ConsentPurpose.FACE: biometric_revocation,
@@ -3459,6 +4443,7 @@ def _build_task1_identity_services(
             ConsentPurpose.CLOUD_REASONING: cloud_route_revocation,
             ConsentPurpose.CLOUD_TTS: cloud_route_revocation,
             ConsentPurpose.WEB_SEARCH: search_route_revocation,
+            ConsentPurpose.CHILD_DURABLE_MEMORY: child_memory_revocation,
         },
         Task1ConsentRevocationAuditMapper(audit_commitments),
         identity_audit_ledger,
@@ -3481,6 +4466,8 @@ def _build_task1_identity_services(
         binding_verifier,
         identity_audit_ledger,
         clock,
+        SqlEnrollmentActionOwnershipBoundary(),
+        lockout_family=lockout_family,
         privacy_authority=privacy_authority,
     )
     profiles = ProfileService(
@@ -3493,6 +4480,7 @@ def _build_task1_identity_services(
         parameter_verifier,
         binding_verifier,
         clock,
+        lockout_family=lockout_family,
     )
     authentication = LocalAuthenticationService(
         identity_uow_factory,
@@ -3503,6 +4491,40 @@ def _build_task1_identity_services(
         secret_key_id=keys.receipt.key_id,
         binding_root=keys.action_parameters.root_key,
         binding_key_id=keys.action_parameters.key_id,
+    )
+    owner_lockout_factors = OwnerLockoutFactorVerifier(
+        authentication,
+        LocalPresenceKeychainAuthority(keys.receipt.root_key, key_id=keys.receipt.key_id),
+        AuditLedger(keys.audit_chain.key_id, keys.audit_chain.root_key, clock),
+        audit_root=keys.audit_payload.root_key,
+        audit_key_id=keys.audit_payload.key_id,
+    )
+    owner_lockout_factors.require_uow_factory(async_uow_factory)
+    owner_lockout_facade = owner_auth_repository_facades(
+        owner_lockout_authenticator=OwnerLockoutRecordAuthenticator(
+            PrivateCommitmentService(keys.action_parameters)
+        ),
+        owner_lockout_challenges=OwnerLockoutChallengeVerifier(
+            binding_root=keys.action_parameters.root_key,
+            binding_key_id=keys.action_parameters.key_id,
+        ),
+        owner_lockout_factors=owner_lockout_factors,
+    )["owner_lockout"]
+    async_uow_factory.register_repository_facades({"owner_lockout": owner_lockout_facade})
+    local_presence = build_local_presence_service(
+        async_uow_factory=async_uow_factory,
+        clock=clock,
+        keys=keys,
+        audit=audit_ledger,
+    )
+    recovery = RecoveryService(
+        identity_uow_factory,
+        clock,
+        authentication,
+        local_presence,
+        cast(RecoveryAuditPort, audit_ledger),
+        audit_root=keys.audit_payload.root_key,
+        audit_key_id=keys.audit_payload.key_id,
     )
     mutations = IdentityMutationCoordinator(
         mutation_scope,
@@ -3538,14 +4560,117 @@ def _build_task1_identity_services(
         consent_evidence=consent_evidence,
         consent_hmac_verifier=consent_hmac_verifier,
         authentication=authentication,
+        local_presence=local_presence,
+        recovery=recovery,
         policy=policy,
         audit_ledger=identity_audit_ledger,
     )
 
 
 @dataclass(frozen=True, slots=True)
+class Task1IdentityServicesContainer:
+    uow_factory: AsyncUnitOfWorkFactory
+    identity_services: Task1IdentityMutationServices
+    search_route_revocation_outbox: SearchRouteRevocationOutbox
+    revocation_outbox: SubjectRevocationOutboxRepository
+    revocation_effects: SubjectRevocationEffectRepository
+    revocation_heartbeats: LeaseHeartbeatRunner
+    transactional_subject_revocation_handlers: Mapping[str, SubjectAuthorityRevocationHandler]
+    subject_revocation_cascade: SubjectAuthorityRevocationCascade
+    capability_stage: CapabilityStagePort
+    runtime_clock: _Task1RuntimeClock
+
+
+def build_task1_identity_services_container(
+    async_uow_factory: AsyncUnitOfWorkFactory,
+    clock: ClockPort,
+    keys: Task1IdentityKeyBundle,
+    *,
+    owner_lockout_authority: ClosedEnrollmentAuthority,
+    capability_stage: CapabilityStagePort | None = None,
+    search_feature_state: Literal["absent", "present"] = "absent",
+    privacy_authority: Any | None = None,
+) -> Task1IdentityServicesContainer:
+    if type(owner_lockout_authority) is not ClosedEnrollmentAuthority:
+        raise TypeError("task1_owner_lockout_authority_required")
+    owner_lockout_authority.require_uow_factory(async_uow_factory)
+    base_required = TASK1_REQUIRED_IDENTITY_REPOSITORY_FACADES - {"provider_calls"}
+    if base_required - _repository_facade_names(async_uow_factory):
+        raise RuntimeError("task1_identity_repository_facades_required")
+    stage = (
+        Task1CapabilityStage.from_uow_factory(async_uow_factory)
+        if capability_stage is None
+        else capability_stage
+    )
+    runtime_clock = _Task1RuntimeClock(clock)
+    identity_uow_factory = cast(IdentityUnitOfWorkFactory, async_uow_factory)
+    revocation_clock = cast(RevocationHandlerClockPort, runtime_clock)
+    revocation_outbox = SubjectRevocationOutboxRepository(identity_uow_factory)
+    revocation_effects = SubjectRevocationEffectRepository(identity_uow_factory)
+    revocation_heartbeats = LeaseHeartbeatRunner(revocation_clock)
+    search_route_revocation_outbox = SearchRouteRevocationOutbox(identity_uow_factory)
+    action_approval_commitments = ApprovalEvidenceCommitments(
+        PrivateCommitmentService(keys.action_parameters)
+    )
+    action_approval_closures = SqlActionApprovalClosureWriter(
+        evidence=ApprovalEvidenceRepository(commitments=action_approval_commitments),
+        commitments=action_approval_commitments,
+    )
+    memory_closure_commitments = ApprovalEvidenceCommitments(
+        PrivateCommitmentService(keys.action_parameters)
+    )
+    memory_approval_closures = ApprovalClosureHistory(
+        evidence=ApprovalEvidenceRepository(commitments=memory_closure_commitments),
+        commitments=memory_closure_commitments,
+    )
+    transactional_handlers: dict[str, SubjectAuthorityRevocationHandler] = {
+        "sessions": SessionSubjectAuthorityRevocationHandler(),
+        "consents": ConsentSubjectAuthorityRevocationHandler(),
+        "enrollments": EnrollmentSubjectAuthorityRevocationHandler(),
+        "biometric_templates": BiometricTemplateSubjectAuthorityRevocationHandler(),
+        "provider_routes": ProviderRouteSubjectAuthorityRevocationHandler(
+            search_route_authorizations=SqlSearchRouteAuthorizations(),
+        ),
+        "search_capabilities": SearchCapabilitySubjectAuthorityRevocationHandler(
+            stage,
+            feature_state=search_feature_state,
+        ),
+        "action_authorities": ActionAuthoritySubjectRevocationHandler(
+            closures=action_approval_closures
+        ),
+        "memory_authorities": MemorySubjectAuthorityRevocationHandler(
+            closures=memory_approval_closures
+        ),
+    }
+    cascade = SubjectAuthorityRevocationCascade(transactional_handlers, revocation_outbox)
+    identity_services = _build_task1_identity_services(
+        async_uow_factory,
+        identity_uow_factory,
+        cascade,
+        SearchRouteRevocationEffects(search_route_revocation_outbox),
+        runtime_clock,
+        keys,
+        owner_lockout_authority=owner_lockout_authority,
+        privacy_authority=privacy_authority,
+    )
+    return Task1IdentityServicesContainer(
+        uow_factory=async_uow_factory,
+        identity_services=identity_services,
+        search_route_revocation_outbox=search_route_revocation_outbox,
+        revocation_outbox=revocation_outbox,
+        revocation_effects=revocation_effects,
+        revocation_heartbeats=revocation_heartbeats,
+        transactional_subject_revocation_handlers=transactional_handlers,
+        subject_revocation_cascade=cascade,
+        capability_stage=stage,
+        runtime_clock=runtime_clock,
+    )
+
+
+@dataclass(frozen=True, slots=True)
 class Task1IdentityContainer:
     uow_factory: AsyncUnitOfWorkFactory
+    budget_guard: BudgetGuard
     identity_services: Task1IdentityMutationServices
     search_route_revocation_outbox: SearchRouteRevocationOutbox
     search_active_tasks: SearchActiveTaskRegistry
@@ -3565,6 +4690,8 @@ def build_task1_identity_container(
     clock: ClockPort,
     keys: Task1IdentityKeyBundle,
     *,
+    owner_lockout_authority: ClosedEnrollmentAuthority,
+    budget_guard: BudgetGuard,
     capability_stage: CapabilityStagePort | None = None,
     search_feature_state: Literal["absent", "present"] = "absent",
     action_authorities_installed: bool = False,
@@ -3572,55 +4699,37 @@ def build_task1_identity_container(
 ) -> Task1IdentityContainer:
     if type(action_authorities_installed) is not bool:
         raise TypeError("action authority install state must be boolean")
-    _require_task1_identity_facades(async_uow_factory)
-    stage = (
-        Task1CapabilityStage.from_uow_factory(async_uow_factory)
-        if capability_stage is None
-        else capability_stage
+    if type(budget_guard) is not BudgetGuard or budget_guard._uow_factory is not async_uow_factory:
+        raise TypeError("task1_revocation_accounting_authority_required")
+    _require_task1_identity_facades(async_uow_factory, budget_guard)
+    services = build_task1_identity_services_container(
+        async_uow_factory,
+        clock,
+        keys,
+        owner_lockout_authority=owner_lockout_authority,
+        capability_stage=capability_stage,
+        search_feature_state=search_feature_state,
+        privacy_authority=privacy_authority,
     )
-    runtime_clock = _Task1RuntimeClock(clock)
+    stage = services.capability_stage
+    runtime_clock = services.runtime_clock
     identity_uow_factory = cast(IdentityUnitOfWorkFactory, async_uow_factory)
-    revocation_clock = cast(RevocationHandlerClockPort, runtime_clock)
     worker_clock = cast(RevocationWorkerClockPort, runtime_clock)
-    revocation_outbox = SubjectRevocationOutboxRepository(identity_uow_factory)
-    revocation_effects = SubjectRevocationEffectRepository(identity_uow_factory)
-    revocation_heartbeats = LeaseHeartbeatRunner(revocation_clock)
-    search_route_revocation_outbox = SearchRouteRevocationOutbox(identity_uow_factory)
+    revocation_outbox = services.revocation_outbox
+    revocation_effects = services.revocation_effects
+    revocation_heartbeats = services.revocation_heartbeats
+    search_route_revocation_outbox = services.search_route_revocation_outbox
     search_active_tasks = SearchActiveTaskRegistry()
-    search_provider_calls = SqlProviderCallsRevocationPort(identity_uow_factory, clock.now)
+    search_provider_calls = SqlProviderCallsRevocationPort(
+        identity_uow_factory,
+        clock.now,
+        budget_guard,
+    )
     search_route_revocation_worker = SearchRouteRevocationWorker(
         search_route_revocation_outbox,
         search_active_tasks,
         cast(ProviderCallsRevocationPort, search_provider_calls),
         runtime_clock,
-    )
-    transactional_subject_revocation_handlers: dict[str, SubjectAuthorityRevocationHandler] = {
-        "sessions": SessionSubjectAuthorityRevocationHandler(),
-        "consents": ConsentSubjectAuthorityRevocationHandler(),
-        "enrollments": EnrollmentSubjectAuthorityRevocationHandler(),
-        "biometric_templates": BiometricTemplateSubjectAuthorityRevocationHandler(),
-        "provider_routes": ProviderRouteSubjectAuthorityRevocationHandler(
-            search_route_authorizations=SqlSearchRouteAuthorizations(),
-        ),
-        "search_capabilities": SearchCapabilitySubjectAuthorityRevocationHandler(
-            stage,
-            feature_state=search_feature_state,
-        ),
-        "action_authorities": ActionAuthoritySubjectRevocationHandler(),
-        "memory_authorities": MemorySubjectAuthorityRevocationHandler(),
-    }
-    subject_revocation_cascade = SubjectAuthorityRevocationCascade(
-        transactional_subject_revocation_handlers,
-        revocation_outbox,
-    )
-    identity_services = _build_task1_identity_services(
-        async_uow_factory,
-        identity_uow_factory,
-        subject_revocation_cascade,
-        SearchRouteRevocationEffects(search_route_revocation_outbox),
-        runtime_clock,
-        keys,
-        privacy_authority=privacy_authority,
     )
     action_authority_handler: _OnceHandler
     if action_authorities_installed:
@@ -3644,13 +4753,10 @@ def build_task1_identity_container(
             identity_uow_factory,
             provider_calls=cast(
                 ProviderCallsRevocationPort,
-                SqlProviderCallsRevocationPort(identity_uow_factory, clock.now),
-            ),
-            budget_reservations=cast(
-                BudgetReservationsRevocationPort,
-                SqlBudgetReservationsRevocationPort(
+                SqlProviderCallsRevocationPort(
                     identity_uow_factory,
                     clock.now,
+                    budget_guard,
                 ),
             ),
             search_active_tasks=search_active_tasks,
@@ -3685,15 +4791,16 @@ def build_task1_identity_container(
     )
     return Task1IdentityContainer(
         uow_factory=async_uow_factory,
-        identity_services=identity_services,
+        budget_guard=budget_guard,
+        identity_services=services.identity_services,
         search_route_revocation_outbox=search_route_revocation_outbox,
         search_active_tasks=search_active_tasks,
         search_route_revocation_worker=search_route_revocation_worker,
         revocation_outbox=revocation_outbox,
         revocation_effects=revocation_effects,
         revocation_heartbeats=revocation_heartbeats,
-        transactional_subject_revocation_handlers=transactional_subject_revocation_handlers,
-        subject_revocation_cascade=subject_revocation_cascade,
+        transactional_subject_revocation_handlers=services.transactional_subject_revocation_handlers,
+        subject_revocation_cascade=services.subject_revocation_cascade,
         post_commit_revocation_handlers=post_commit_revocation_handlers,
         revocation_processor=revocation_processor,
         revocation_worker=revocation_worker,

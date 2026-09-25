@@ -1,0 +1,155 @@
+@@ -181,6 +181,7 @@
+                 "gateway_ordering_version": "1",
+                 "transport_phase": "claim_begun",
+                 "started_at": str(started_at),
++                "finished_at": None,
+                 "provider_usage_json": None,
+                 "provider_usage_receipt_key_id": None,
+                 "provider_usage_receipt_hmac_b64": None,
+@@ -203,7 +204,46 @@
+                             call_id,
+                             1,
+                             call["transport_phase"],
++                            call["outcome"],
++                            call["provider_usage_json"],
++                            call["provider_usage_receipt_key_id"],
++                            call["provider_usage_receipt_hmac_b64"],
++                        )
++                    )
++            return Result(rows=rows)
++        if sql.startswith(
++            "SELECT id,request_id,attempt_id,authorization_id,budget_reservation_id,purpose,"
++            "provider,model,redaction_receipt_id,request_hmac_key_id,request_hmac_b64,"
++            "category,outcome,gateway_ordering_version,transport_phase,finished_at,"
++            "provider_usage_json,provider_usage_receipt_key_id,provider_usage_receipt_hmac_b64 "
++            "FROM provider_calls"
++        ):
++            authorization_id, reservation_id, attempt_id = params
++            rows = []
++            for call_id, call in self.provider_calls.items():
++                if (
++                    call["authorization_id"] == str(authorization_id)
++                    or call["budget_reservation_id"] == str(reservation_id)
++                    or call["attempt_id"] == str(attempt_id)
++                ):
++                    rows.append(
++                        (
++                            call_id,
++                            call["request_id"],
++                            call["attempt_id"],
++                            call["authorization_id"],
++                            call["budget_reservation_id"],
++                            call["purpose"],
++                            call["provider"],
++                            call["model"],
++                            call["redaction_receipt_id"],
++                            call["request_hmac_key_id"],
++                            call["request_hmac_b64"],
++                            call["category"],
+                             call["outcome"],
++                            1,
++                            call["transport_phase"],
++                            call["finished_at"],
+                             call["provider_usage_json"],
+                             call["provider_usage_receipt_key_id"],
+                             call["provider_usage_receipt_hmac_b64"],
+@@ -219,6 +259,7 @@
+                 return Result(rowcount=0)
+             call_record["outcome"] = "cancelled"
+             call_record["transport_phase"] = "finished"
++            call_record["finished_at"] = str(_finished_at)
+             return Result()
+         if sql.startswith("UPDATE budget_reservations SET state='released'"):
+             _reconciled_at, reservation_id, attempt_id, phase = params
+@@ -269,6 +310,31 @@
+             _, operation, scope, idempotency_key, *_ = params
+             self.idempotency.add((operation, scope, idempotency_key))
+             return Result()
++        if sql.startswith("SELECT id,idempotency_key,state,expires_at FROM idempotency_receipts"):
++            scope = str(params[0])
++            matches = sorted(
++                marker
++                for marker in self.idempotency
++                if marker[0] == "search.route.consume" and marker[1] == scope
++            )
++            return Result(
++                rows=[
++                    (
++                        str(UUID(int=90_000 + index)),
++                        marker[2],
++                        "consumed",
++                        utc_storage(route().expires_at),
++                    )
++                    for index, marker in enumerate(matches)
++                ]
++            )
++        if sql.startswith("DELETE FROM idempotency_receipts"):
++            scope, idempotency_key = (str(value) for value in params)
++            marker = ("search.route.consume", scope, idempotency_key)
++            if marker not in self.idempotency:
++                return Result(rowcount=0)
++            self.idempotency.remove(marker)
++            return Result()
+         if sql.startswith("SELECT 1 FROM idempotency_receipts"):
+             if len(params) == 3:
+                 operation, scope, idempotency_key = params
+@@ -460,8 +526,59 @@
+     assert event[0].revoked_route_authorization_ids == (authorized_route.route_authorization_id,)
+     assert factory.opened[0].signals == ["search_route_revocation"]
+     assert factory.opened[0].committed is True
++
++
++@pytest.mark.asyncio
++async def test_turn_lifecycle_releases_consumed_unsent_route_and_exact_marker() -> None:
++    db = Db()
++    factory = AsyncUowFactory(db)
++    authorized_route = route()
++    db.budgets[str(authorized_route.budget_reservation_id)] = (
++        str(authorized_route.request_id),
++        str(authorized_route.attempt_id),
++        authorized_route.provider,
++        authorized_route.model,
++        authorized_route.purpose,
++        authorized_route.pricing_version,
++        "reserved",
++    )
++    routes = SqlSearchRouteAuthorizations()
++    await routes.persist_issued_in_uow(Uow(db), authorized_route)
++    await routes.consume_once_in_uow(
++        Uow(db),
++        authorized_route.route_authorization_id,
++        datetime(2026, 8, 27, 12, 0, 1, tzinfo=UTC),
++    )
++    exact_marker = (
++        "search.route.consume",
++        str(authorized_route.route_authorization_id),
++        str(authorized_route.attempt_id),
++    )
++    unrelated_marker = (
++        "search.route.consume",
++        str(UUID(int=3331)),
++        str(UUID(int=3332)),
++    )
++    db.idempotency.add(unrelated_marker)
++    lifecycle = SearchRouteTurnLifecycle(
++        uow_factory=factory,
++        revocation_effects=SearchRouteRevocationEffects(SearchRouteRevocationOutbox()),
++        clock=lambda: datetime(2026, 8, 27, 12, 0, 2, tzinfo=UTC),
++        event_id_factory=lambda: UUID(int=3333),
++    )
+ 
++    await lifecycle.close_turn(turn_id=authorized_route.turn_id, reason="cancel")
+ 
++    assert routes._key(authorized_route.route_authorization_id) not in db.settings
++    assert exact_marker not in db.idempotency
++    assert unrelated_marker in db.idempotency
++    assert db.budget_states[str(authorized_route.budget_reservation_id)] == "released"
++    assert db.budget_phases[str(authorized_route.budget_reservation_id)] == "finished"
++    provider_call = next(iter(db.provider_calls.values()))
++    assert provider_call["outcome"] == "cancelled"
++    assert provider_call["transport_phase"] == "finished"
++
++
+ @pytest.mark.asyncio
+ async def test_turn_lifecycle_reconciles_in_flight_route_without_unsent_release() -> None:
+     db = Db()

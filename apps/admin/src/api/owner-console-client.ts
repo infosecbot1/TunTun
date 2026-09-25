@@ -1,5 +1,6 @@
 import {abortableDelay, parseBoundedEventStream} from "./bounded-event-stream";
 import {parseCanonicalJson, readBoundedJson} from "./bounded-json";
+import {requireConsentListView, type ConsentListView} from "./consent-contract";
 import {
   browserLanHttpsTransport,
   browserLoopbackTransport,
@@ -8,9 +9,11 @@ import {
   TuntunClientProtocolError,
   type LoopbackProofInput,
   type LoopbackTransportRequest,
+  type OwnerDownloadArtifact,
   type StepUpRequired,
 } from "./client";
 import type {components, paths} from "./generated/admin-v1";
+import {requireProfileDeleteResult, requireProfileExportResult} from "./profile-lifecycle-contract";
 import {
   createStatusEventAccumulator,
   isStatusEventView,
@@ -71,7 +74,7 @@ export type LoopbackSessionView =
 export type PasskeyOptionsView =
   Schema<"tuntun_core.api.auth_dtos.PasskeyOptionsView">;
 export type StepUpGrantView = Schema<"tuntun_core.api.dtos.StepUpGrantView">;
-export type {StepUpRequired};
+export type {OwnerDownloadArtifact, StepUpRequired};
 export type PrivacyView =
   Schema<"tuntun_core.api.operational_dtos.PrivacyView">;
 export type PasskeyListView =
@@ -121,6 +124,12 @@ export type StatusStreamStaleReason = "stale_sequence" | "stream_unavailable";
 export type AdminMutationRequest =
   | {
       method: "DELETE";
+      path: "/api/v1/profiles/{profile_id}";
+      pathParams: PathParameters<"/api/v1/profiles/{profile_id}", "delete">;
+      payload: PreparedMutationBody<"/api/v1/profiles/{profile_id}", "delete">;
+    }
+  | {
+      method: "DELETE";
       path: "/api/v1/memories/{memory_id}";
       pathParams: PathParameters<"/api/v1/memories/{memory_id}", "delete">;
       payload: PreparedMutationBody<"/api/v1/memories/{memory_id}", "delete">;
@@ -154,6 +163,18 @@ export type AdminMutationRequest =
       >;
       payload: PreparedMutationBody<
         "/api/v1/approvals/{approval_id}/approve",
+        "post"
+      >;
+    }
+  | {
+      method: "POST";
+      path: "/api/v1/profiles/{profile_id}/exports";
+      pathParams: PathParameters<
+        "/api/v1/profiles/{profile_id}/exports",
+        "post"
+      >;
+      payload: PreparedMutationBody<
+        "/api/v1/profiles/{profile_id}/exports",
         "post"
       >;
     }
@@ -227,13 +248,16 @@ export type AdminMutationRequest =
 export type AdminApiClient = {
   activatePrivacyShield: () => Promise<PrivacyView>;
   authorityFreshMs: () => number;
+  backupPage: (cursor?: string | null) => Promise<AdminReadViews["backups"]>;
   capabilities: () => Promise<OwnerConsoleCapabilitiesView>;
   clearSession: () => void;
   completeStepUp: (
     required: StepUpRequired,
     response?: {pin?: string},
   ) => Promise<string>;
-  downloadOneTime: (oneTimeToken: string) => Promise<Uint8Array>;
+  downloadOneTime: (oneTimeToken: string, options?: {signal?: AbortSignal}) => Promise<OwnerDownloadArtifact>;
+  profileConsents: (profileId: string) => Promise<ConsentListView>;
+  profilePage: (cursor?: string | null) => Promise<AdminReadViews["profiles"]>;
   isAuthenticated: () => boolean;
   loginWithPasskey: () => Promise<void>;
   logout: () => Promise<void>;
@@ -243,6 +267,8 @@ export type AdminApiClient = {
   ) => Promise<Result>;
   read: <Key extends AdminReadKey>(key: Key) => Promise<AdminReadViews[Key]>;
   searchOwnerConsole: (query: string, limit?: number) => Promise<OwnerSearchView>;
+  sessionRevision: () => number;
+  subscribeSessionChanges: (listener: (revision: number) => void) => () => void;
   subscribeStatusEvents: (
     onEvent: (event: StatusEventView) => void,
     options?: {
@@ -279,36 +305,71 @@ export function createAdminApiClient(
     options.initialSession === undefined
       ? null
       : clientFromSession(options.initialSession);
+  let loginOwnershipRevision = 0;
+  let sessionRevision = 0;
+  const intentionallyClearedClients = new Set<TuntunClient>();
+  const sessionChangeListeners = new Set<(revision: number) => void>();
+
+  function invalidateLoginOwnership(): number {
+    loginOwnershipRevision += 1;
+    return loginOwnershipRevision;
+  }
+
+  function publishSessionChange(): void {
+    sessionRevision += 1;
+    for (const listener of sessionChangeListeners) listener(sessionRevision);
+  }
+
+  function handleConcreteClientAuthenticationCleared(
+    clearedClient: TuntunClient,
+  ): void {
+    if (client !== clearedClient) return;
+    if (!intentionallyClearedClients.has(clearedClient)) {
+      invalidateLoginOwnership();
+    }
+    client = null;
+    proofKey = null;
+    publishSessionChange();
+  }
 
   function clientFromSession(session: LoopbackSessionView): TuntunClient {
     if (!isOwnerSessionView(session)) {
       throw new TuntunClientProtocolError("owner session is invalid");
     }
+    let concreteClient: TuntunClient | null = null;
+    const onAuthenticationCleared = () => {
+      if (concreteClient !== null) {
+        handleConcreteClientAuthenticationCleared(concreteClient);
+      }
+    };
     if (session.access_mode === "lan_https") {
       const csrfToken = session.csrf_token;
       if (typeof csrfToken !== "string") {
         throw new TuntunClientProtocolError("owner session is invalid");
       }
-      return new TuntunClient({
+      concreteClient = new TuntunClient({
         accessMode: "lan_https",
         baseOrigin,
         csrfToken,
         idempotencyKey: options.idempotencyKey,
+        onAuthenticationCleared,
         transport:
           options.fetch === undefined
             ? browserLanHttpsTransport(baseOrigin)
             : injectedLoopbackTransport(baseOrigin, fetchImpl),
       });
+      return concreteClient;
     }
     const proofNonce = session.proof_nonce;
     const token = session.loopback_token;
     if (typeof proofNonce !== "string" || typeof token !== "string") {
       throw new TuntunClientProtocolError("owner session is invalid");
     }
-    return new TuntunClient({
+    concreteClient = new TuntunClient({
       accessMode: "loopback",
       baseOrigin,
       idempotencyKey: options.idempotencyKey,
+      onAuthenticationCleared,
       proofNonce,
       signProof: options.signProof ?? defaultSignProof,
       token,
@@ -317,6 +378,7 @@ export function createAdminApiClient(
           ? browserLoopbackTransport(baseOrigin)
           : injectedLoopbackTransport(baseOrigin, fetchImpl),
     });
+    return concreteClient;
   }
 
   function requireClient(): TuntunClient {
@@ -362,7 +424,94 @@ export function createAdminApiClient(
     });
   }
 
+  async function readBackupPage(
+    cursor?: string | null,
+  ): Promise<AdminReadViews["backups"]> {
+    const requestClient = requireClient();
+    let value: unknown;
+    try {
+      value = await requestClient.read(
+        "/api/v1/backups",
+        cursor === undefined || cursor === null ? undefined : {query: {cursor}},
+      );
+    } catch (error) {
+      if (client === requestClient && !requestClient.isAuthenticated()) {
+        invalidateLoginOwnership();
+        client = null;
+        proofKey = null;
+        publishSessionChange();
+      }
+      throw error;
+    }
+    if (client !== requestClient || !requestClient.isAuthenticated()) {
+      throw new TuntunClientProtocolError(
+        "owner session changed during backup request",
+      );
+    }
+    return validateAdminRead("backups", value);
+  }
+
+  async function readProfilePage(cursor?: string | null): Promise<AdminReadViews["profiles"]> {
+    const requestClient = requireClient();
+    let value: unknown;
+    try {
+      value = await requestClient.read("/api/v1/profiles",
+        cursor === undefined || cursor === null ? undefined : {query: {cursor}});
+    } catch (error) {
+      if (client === requestClient && !requestClient.isAuthenticated()) {
+        invalidateLoginOwnership();
+        client = null;
+        proofKey = null;
+        publishSessionChange();
+      }
+      throw error;
+    }
+    if (client !== requestClient || !requestClient.isAuthenticated()) {
+      throw new TuntunClientProtocolError("owner session changed during profile request");
+    }
+    return validateAdminRead("profiles", value);
+  }
+
+  async function readProfileConsents(profileId: string): Promise<ConsentListView> {
+    if (!canonicalUuidPattern.test(profileId)) {
+      throw new TuntunClientProtocolError("profile id is invalid");
+    }
+    const requestClient = requireClient();
+    const requestSessionRevision = sessionRevision;
+    let value: unknown;
+    try {
+      value = await requestClient.read("/api/v1/profiles/{profile_id}/consents", {
+        path: {profile_id: profileId},
+      });
+    } catch (error) {
+      if (client !== requestClient || sessionRevision !== requestSessionRevision) {
+        throw new TuntunClientProtocolError(
+          "owner session changed during consent request",
+        );
+      }
+      if (!requestClient.isAuthenticated()) {
+        invalidateLoginOwnership();
+        client = null;
+        proofKey = null;
+        publishSessionChange();
+      }
+      throw error;
+    }
+    if (
+      client !== requestClient ||
+      sessionRevision !== requestSessionRevision ||
+      !requestClient.isAuthenticated()
+    ) {
+      throw new TuntunClientProtocolError(
+        "owner session changed during consent request",
+      );
+    }
+    return requireConsentListView(value, profileId);
+  }
+
   return {
+    profileConsents: readProfileConsents,
+    profilePage: readProfilePage,
     async activatePrivacyShield() {
       const result = await requireClient().mutate(
         "POST",
@@ -377,6 +526,9 @@ export function createAdminApiClient(
     authorityFreshMs() {
       return authorityFreshMs;
     },
+    backupPage(cursor) {
+      return readBackupPage(cursor);
+    },
     async capabilities() {
       const result = await requireClient().read("/api/v1/capabilities");
       if (!isOwnerConsoleCapabilitiesView(result)) {
@@ -385,9 +537,22 @@ export function createAdminApiClient(
       return result;
     },
     clearSession() {
-      client?.clear();
-      client = null;
-      proofKey = null;
+      invalidateLoginOwnership();
+      const concreteClient = client;
+      const sessionChanged = client !== null || proofKey !== null;
+      if (concreteClient !== null) {
+        intentionallyClearedClients.add(concreteClient);
+        try {
+          concreteClient.clear();
+        } finally {
+          intentionallyClearedClients.delete(concreteClient);
+        }
+      }
+      if (client === concreteClient) {
+        client = null;
+        proofKey = null;
+        if (sessionChanged) publishSessionChange();
+      }
     },
     async completeStepUp(required, response = {}) {
       const authenticated = requireClient();
@@ -461,50 +626,88 @@ export function createAdminApiClient(
       }
       throw new TuntunClientProtocolError("step-up factor is unavailable");
     },
-    downloadOneTime(oneTimeToken) {
-      return requireClient().download("/api/v1/downloads/{one_time_token}", {
+    downloadOneTime(oneTimeToken, options) {
+      return requireClient().downloadArtifact("/api/v1/downloads/{one_time_token}", {
         path: {one_time_token: oneTimeToken},
-      });
+      }, options);
     },
     isAuthenticated() {
-      return client !== null;
+      return client?.isAuthenticated() ?? false;
     },
     async loginWithPasskey() {
-      const nextProofKey = await createProofKey();
-      const optionsView = await publicJson(LOGIN_OPTIONS_PATH, {});
-      if (!isPasskeyOptionsView(optionsView)) {
-        throw new TuntunClientProtocolError("passkey options are invalid");
+      const ownership = invalidateLoginOwnership();
+      const ownsLogin = () => loginOwnershipRevision === ownership;
+      try {
+        const nextProofKey = await createProofKey();
+        if (!ownsLogin()) return;
+        const optionsView = await publicJson(LOGIN_OPTIONS_PATH, {});
+        if (!ownsLogin()) return;
+        if (!isPasskeyOptionsView(optionsView)) {
+          throw new TuntunClientProtocolError("passkey options are invalid");
+        }
+        const credential = await globalThis.navigator.credentials.get({
+          publicKey: decodePasskeyRequestOptions(
+            optionsView.public_key_options_json_b64,
+          ),
+        });
+        if (!ownsLogin()) return;
+        const proofPublicKey = await exportProofPublicKey(nextProofKey.publicKey);
+        if (!ownsLogin()) return;
+        const verified = await publicJson(LOGIN_VERIFY_PATH, {
+          assertion: encodeAssertion(credential),
+          proof_public_key_p256_jwk_b64: proofPublicKey,
+        });
+        if (!ownsLogin()) return;
+        if (!isOwnerSessionView(verified)) {
+          throw new TuntunClientProtocolError("owner session is invalid");
+        }
+        const nextClient = clientFromSession(verified);
+        if (!ownsLogin()) {
+          nextClient.clear();
+          return;
+        }
+        proofKey = nextProofKey;
+        client = nextClient;
+        publishSessionChange();
+      } catch (error) {
+        if (!ownsLogin()) return;
+        throw error;
       }
-      const credential = await globalThis.navigator.credentials.get({
-        publicKey: decodePasskeyRequestOptions(
-          optionsView.public_key_options_json_b64,
-        ),
-      });
-      const verified = await publicJson(LOGIN_VERIFY_PATH, {
-        assertion: encodeAssertion(credential),
-        proof_public_key_p256_jwk_b64: await exportProofPublicKey(
-          nextProofKey.publicKey,
-        ),
-      });
-      if (!isOwnerSessionView(verified)) {
-        throw new TuntunClientProtocolError("owner session is invalid");
-      }
-      proofKey = nextProofKey;
-      client = clientFromSession(verified);
     },
     async logout() {
+      invalidateLoginOwnership();
+      const concreteClient = client;
+      const sessionChanged = client !== null || proofKey !== null;
+      if (concreteClient !== null) {
+        intentionallyClearedClients.add(concreteClient);
+      }
       try {
-        await client?.logout();
+        await concreteClient?.logout();
       } finally {
-        client?.clear();
-        client = null;
-        proofKey = null;
+        try {
+          concreteClient?.clear();
+        } finally {
+          if (concreteClient !== null) {
+            intentionallyClearedClients.delete(concreteClient);
+          }
+        }
+        if (client === concreteClient) {
+          client = null;
+          proofKey = null;
+          if (sessionChanged) publishSessionChange();
+        }
       }
     },
     async mutate(request, stepUp) {
       return runC15Mutation(requireClient(), request, stepUp);
     },
     read(key) {
+      if (key === "profiles") {
+        return readProfilePage() as Promise<AdminReadViews[typeof key]>;
+      }
+      if (key === "backups") {
+        return readBackupPage() as Promise<AdminReadViews[typeof key]>;
+      }
       return readAdminView(requireClient(), key);
     },
     async searchOwnerConsole(query, limit = 8) {
@@ -515,6 +718,13 @@ export function createAdminApiClient(
         throw new TuntunClientProtocolError("search response is invalid");
       }
       return result;
+    },
+    sessionRevision() {
+      return sessionRevision;
+    },
+    subscribeSessionChanges(listener) {
+      sessionChangeListeners.add(listener);
+      return () => sessionChangeListeners.delete(listener);
     },
     subscribeStatusEvents(onEvent, optionsForStream = {}) {
       const controller = new AbortController();
@@ -655,6 +865,14 @@ function runC15Mutation<Result>(
   stepUp: (required: StepUpRequired) => Promise<string>,
 ): Promise<Result> {
   switch (request.path) {
+    case "/api/v1/profiles/{profile_id}":
+      requireMethod(request.method, "DELETE");
+      return client.mutate(
+        "DELETE",
+        "/api/v1/profiles/{profile_id}",
+        {body: request.payload, path: request.pathParams},
+        stepUp,
+      ).then(requireProfileDeleteResult) as Promise<Result>;
     case "/api/v1/memories/{memory_id}":
       requireMethod(request.method, "DELETE");
       return client.mutate(
@@ -711,6 +929,14 @@ function runC15Mutation<Result>(
         {body: request.payload},
         stepUp,
       ) as Promise<Result>;
+    case "/api/v1/profiles/{profile_id}/exports":
+      requireMethod(request.method, "POST");
+      return client.mutate(
+        "POST",
+        "/api/v1/profiles/{profile_id}/exports",
+        {body: request.payload, path: request.pathParams},
+        stepUp,
+      ).then(requireProfileExportResult) as Promise<Result>;
     case "/api/v1/memories/{memory_id}/expire":
       requireMethod(request.method, "POST");
       return client.mutate(
@@ -920,14 +1146,22 @@ async function createProofKey(): Promise<ProofKeyState> {
 
 async function exportProofPublicKey(publicKey: CryptoKey): Promise<string> {
   const jwk = await globalThis.crypto.subtle.exportKey("jwk", publicKey);
-  return stringToBase64Url(JSON.stringify(jwk));
+  if (
+    jwk.crv !== "P-256" ||
+    jwk.kty !== "EC" ||
+    typeof jwk.x !== "string" ||
+    typeof jwk.y !== "string"
+  ) {
+    throw new TuntunClientProtocolError("proof public key is invalid");
+  }
+  const publicJwk = {crv: jwk.crv, kty: jwk.kty, x: jwk.x, y: jwk.y};
+  return bytesToBase64(new TextEncoder().encode(JSON.stringify(publicJwk)));
 }
 
 async function createDpopProof(
   input: LoopbackProofInput,
   privateKey: CryptoKey,
 ): Promise<string> {
-  const header = stringToBase64Url(JSON.stringify({alg: "ES256", typ: "dpop+jwt"}));
   const tokenHash = await globalThis.crypto.subtle.digest(
     "SHA-256",
     new TextEncoder().encode(input.token),
@@ -935,24 +1169,25 @@ async function createDpopProof(
   const bodyBytes = new ArrayBuffer(input.body.byteLength);
   new Uint8Array(bodyBytes).set(input.body);
   const bodyHash = await globalThis.crypto.subtle.digest("SHA-256", bodyBytes);
-  const payload = stringToBase64Url(
+  // Fixed ASCII fields in canonical key order match the server's v1 payload.
+  const payload = new TextEncoder().encode(
     JSON.stringify({
       ath: bytesToBase64Url(new Uint8Array(tokenHash)),
-      bht: bytesToBase64Url(new Uint8Array(bodyHash)),
+      body_sha256: bytesToBase64Url(new Uint8Array(bodyHash)),
       htm: input.method,
       htu: input.url,
       iat: Math.floor(Date.now() / 1000),
       jti: globalThis.crypto.randomUUID(),
       nonce: input.proofNonce,
+      v: 1,
     }),
   );
-  const signingInput = `${header}.${payload}`;
   const signature = await globalThis.crypto.subtle.sign(
     {hash: "SHA-256", name: "ECDSA"},
     privateKey,
-    new TextEncoder().encode(signingInput),
+    payload,
   );
-  return `${signingInput}.${bytesToBase64Url(new Uint8Array(signature))}`;
+  return `tuntun-dpop-v1.${bytesToBase64Url(payload)}.${bytesToBase64Url(new Uint8Array(signature))}`;
 }
 
 function decodePasskeyRequestOptions(encoded: string): PublicKeyCredentialRequestOptions {
@@ -989,35 +1224,35 @@ function encodeAssertion(
   }
   const response = credential.response;
   return {
-    authenticator_data_b64: bufferSourceToBase64Url(response.authenticatorData),
-    client_data_json_b64: bufferSourceToBase64Url(response.clientDataJSON),
-    credential_id_b64: bufferSourceToBase64Url(credential.rawId),
-    signature_b64: bufferSourceToBase64Url(response.signature),
+    authenticator_data_b64: bufferSourceToBase64(response.authenticatorData),
+    client_data_json_b64: bufferSourceToBase64(response.clientDataJSON),
+    credential_id_b64: bufferSourceToBase64(credential.rawId),
+    signature_b64: bufferSourceToBase64(response.signature),
     user_handle_b64:
       response.userHandle === null || response.userHandle === undefined
         ? null
-        : bufferSourceToBase64Url(response.userHandle),
+        : bufferSourceToBase64(response.userHandle),
   };
 }
 
-function bufferSourceToBase64Url(value: unknown): string {
-  if (value instanceof ArrayBuffer) return bytesToBase64Url(new Uint8Array(value));
+function bufferSourceToBase64(value: unknown): string {
+  if (value instanceof ArrayBuffer) return bytesToBase64(new Uint8Array(value));
   if (ArrayBuffer.isView(value)) {
-    return bytesToBase64Url(
+    return bytesToBase64(
       new Uint8Array(value.buffer, value.byteOffset, value.byteLength),
     );
   }
   throw new TuntunClientProtocolError("passkey binary field is invalid");
 }
 
-function stringToBase64Url(value: string): string {
-  return bytesToBase64Url(new TextEncoder().encode(value));
+function bytesToBase64(bytes: Uint8Array): string {
+  let binary = "";
+  for (const byte of bytes) binary += String.fromCharCode(byte);
+  return btoa(binary);
 }
 
 function bytesToBase64Url(bytes: Uint8Array): string {
-  let binary = "";
-  for (const byte of bytes) binary += String.fromCharCode(byte);
-  return btoa(binary).replaceAll("+", "-").replaceAll("/", "_").replace(/=+$/u, "");
+  return bytesToBase64(bytes).replaceAll("+", "-").replaceAll("/", "_").replace(/=+$/u, "");
 }
 
 function base64UrlToBytes(value: string): Uint8Array {
@@ -1039,6 +1274,17 @@ const canonicalPrivacyEffectIds = [
   "shared_display_projection",
 ] as const;
 const privacyEffectIds = new Set<string>(canonicalPrivacyEffectIds);
+const canonicalPrivacyAcknowledgements = [
+  "reachy",
+  "stt",
+  "llm",
+  "tts",
+  "outputs",
+  "graph",
+  "ephemeral",
+  "identity_buffers",
+  "admin_cache",
+] as const;
 const privacyEffectStates = new Set([
   "acknowledged",
   "authority_revoked",
@@ -1059,6 +1305,8 @@ const ownerCredentialCapabilities = new Set([
 ]);
 const canonicalUuidPattern =
   /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/u;
+const approvalHandlePattern = /^appr_[A-Za-z0-9_-]{11,123}$/u;
+const approvalCursorPattern = /^[A-Za-z0-9_-]{16,512}$/u;
 const consentHealthStates = new Set(["ok", "needs_attention", "unavailable"]);
 const approvalKinds = new Set([
   "budget",
@@ -1067,16 +1315,31 @@ const approvalKinds = new Set([
   "provider",
   "sensitive_change",
 ]);
-const approvalStates = new Set(["approved", "expired", "pending", "rejected"]);
-const approvalRisks = new Set(["critical", "high", "low", "medium"]);
+const approvalStates = new Set(["approved", "closed", "expired", "pending", "rejected"]);
+const approvalRisks = new Set(["critical", "high", "low", "medium", "unavailable"]);
 const approvalSensitivityBands = new Set([
   "high",
   "low",
   "moderate",
   "restricted",
+  "unavailable",
 ]);
-const storageImpactBands = new Set(["high", "low", "moderate", "none"]);
-const countImpactBands = new Set(["few", "many", "none", "single"]);
+const storageImpactBands = new Set(["high", "low", "moderate", "none", "unavailable"]);
+const countImpactBands = new Set(["few", "many", "none", "single", "unavailable"]);
+const memoryStorageImpactBands = new Set([
+  "high",
+  "low",
+  "moderate",
+  "none",
+  "unavailable",
+]);
+const memoryCountImpactBands = new Set([
+  "few",
+  "many",
+  "none",
+  "single",
+  "unavailable",
+]);
 const auditCategories = new Set([
   "access",
   "auth",
@@ -1121,29 +1384,65 @@ const backupIntegrityStates = new Set([
   "unavailable",
   "verified",
 ]);
-const lifecycleSizeBands = new Set(["empty", "large", "medium", "small"]);
+const backupSummaryCountBands = new Set(["few", "many", "none", "single"]);
+const backupSummarySizeBands = new Set(["empty", "large", "medium", "small"]);
+const backupConfirmationLabelPattern =
+  /^(?:backup-[A-Za-z0-9][A-Za-z0-9._-]{0,120}|post-deletion-[0-9a-f]{12}-[0-9a-f]{12})$/u;
+const backupHandlePattern = /^backh_v1_[A-Za-z0-9_]+$/u;
+const lifecycleCursorPattern = /^curh_v1_[A-Za-z0-9_]+$/u;
+const integrityHashPattern = /^[0-9a-f]{64}$/u;
 const profileClasses = new Set(["adult", "guest", "k2", "n1", "owner"]);
 const providerNames = new Set(["openai", "qwen"]);
-const providerAvailabilities = new Set([
+const providerReadAvailabilities = new Set([
+  "blocked",
   "disabled",
-  "enabled",
-  "pricing_required",
-  "review_required",
+  "ready",
   "unavailable",
 ]);
 const providerReviewStates = new Set([
   "current",
   "drifted",
+  "invalid",
   "missing",
-  "rejected",
+  "not_covered",
+  "not_yet_valid",
   "stale",
+  "unavailable",
 ]);
-const providerFreshnessStates = new Set([
+const providerPriceStates = new Set([
+  "ambiguous",
   "current",
-  "drifted",
+  "invalid",
   "missing",
+  "not_yet_valid",
   "stale",
 ]);
+const providerFxStates = new Set(["current", "invalid", "missing", "not_yet_valid", "stale"]);
+const providerActivationStates = new Set(["current", "missing", "not_required", "unavailable"]);
+const providerRouteAvailabilities = new Set(["blocked", "ready", "unavailable"]);
+const providerAccountingStates = new Set(["recorded", "unknown", "unavailable"]);
+const providerBudgetStates = new Set(["hard_stopped", "ok", "soft_warning", "unavailable"]);
+const providerFreezeStates = new Set(["invalid", "none", "present", "unavailable"]);
+const providerFreezeReasons = new Set([
+  "budget_total_invalid_unknown_overage",
+  "budget_total_missing_unknown_overage",
+  "deployment_lifecycle",
+  "estimate_overrun",
+  "hard_cap_actual_exceeded",
+  "privacy_shield",
+  "provider_usage_missing_unknown_overage",
+  "provider_usage_out_of_range_unknown_overage",
+  "provider_usage_partial_unknown_overage",
+]);
+const unknownOverageFreezeReasons = new Set([
+  "budget_total_invalid_unknown_overage",
+  "budget_total_missing_unknown_overage",
+  "provider_usage_missing_unknown_overage",
+  "provider_usage_out_of_range_unknown_overage",
+  "provider_usage_partial_unknown_overage",
+]);
+const digestPattern = /^[0-9a-f]{64}$/u;
+const modelSlugPattern = /^[A-Za-z0-9_.:-]{1,128}$/u;
 const providerPurposes = new Set([
   "cloud_reasoning",
   "cloud_stt",
@@ -1166,20 +1465,13 @@ const memoryStates = new Set([
   "suspended",
 ]);
 const memorySensitivityBands = new Set(["high", "low", "personal"]);
-const memorySensitivityValues = new Set([
-  "household",
-  "personal",
-  "public",
-  "restricted",
-  "sensitive",
+const memoryConsentStates = new Set([
+  "blocked",
+  "current",
+  "review_due",
+  "stale",
+  "unavailable",
 ]);
-const memoryAudienceValues = new Set([
-  "guardian_child",
-  "household_adults",
-  "household_all",
-  "subject_private",
-]);
-const memoryConsentStates = new Set(["blocked", "current", "review_due", "stale"]);
 const ownerSearchResultKinds = new Set(["device", "owner_record", "route"]);
 const searchCitationStates = new Set([
   "not_started",
@@ -1196,7 +1488,7 @@ const searchWebModes = new Set([
 ]);
 const searchReasonCodePattern = /^[a-z0-9][a-z0-9._-]{0,127}$/u;
 const awareRfc3339TimestampPattern =
-  /^(\d{4})-(\d{2})-(\d{2})T(\d{2}):(\d{2}):(\d{2})(?:\.\d+)?(?:Z|[+-]\d{2}:\d{2})$/u;
+  /^(\d{4})-(\d{2})-(\d{2})T(\d{2}):(\d{2}):(\d{2})(?:\.(\d+))?(Z|[+-]\d{2}:\d{2})$/u;
 const ownerConsoleRouteIds = new Set([
   "ai-budget",
   "approvals",
@@ -1226,70 +1518,34 @@ function isValidAdminRead(key: AdminReadKey, value: unknown): boolean {
   if (!isRecord(value)) return false;
   switch (key) {
     case "access":
-      return (
-        hasExactKeys(value, ["access_mode", "lan_https", "updated_at"]) &&
-        (value.access_mode === "loopback" || value.access_mode === "lan_https") &&
-        (value.lan_https === null || isRecord(value.lan_https)) &&
-        typeof value.updated_at === "string"
-      );
+      return isOwnerAccessStatusView(value);
     case "approvals":
-      return isPagedItemsView(value, isApprovalSummaryView);
+      return isApprovalListView(value);
     case "audit":
       return isPagedItemsView(value, isAuditEventSummaryView);
     case "backups":
-      return isPagedItemsView(value, isBackupSummaryView);
+      return (
+        hasExactKeys(value, ["items", "next_cursor"]) &&
+        (value.next_cursor === null ||
+          (typeof value.next_cursor === "string" &&
+            value.next_cursor.length >= 16 &&
+            value.next_cursor.length <= 512 &&
+            lifecycleCursorPattern.test(value.next_cursor))) &&
+        isArrayOf(value.items, isBackupSummaryView)
+      );
     case "memories":
-      return isPagedItemsView(value, isMemoryView);
+      return isPagedItemsView(value, isOpaqueMemoryView);
     case "profiles":
       return (
         hasExactKeys(value, ["next_cursor", "profiles"]) &&
-        isNullableString(value.next_cursor) &&
+        (value.next_cursor === null || (typeof value.next_cursor === "string" &&
+          /^[A-Za-z0-9_-]{16,512}$/u.test(value.next_cursor))) &&
         isArrayOf(value.profiles, isProfileSummaryView)
       );
     case "budget":
-      return (
-        hasExactKeys(value, [
-          "generated_at",
-          "hard_limit_micros_sgd",
-          "month_key",
-          "pricing_state",
-          "projected_micros_sgd",
-          "provider_review_state",
-          "reserved_micros_sgd",
-          "soft_limit_micros_sgd",
-          "spent_micros_sgd",
-          "state",
-          "timezone",
-          "updated_at",
-        ]) &&
-        typeof value.generated_at === "string" &&
-        typeof value.month_key === "string" &&
-        typeof value.pricing_state === "string" &&
-        typeof value.provider_review_state === "string" &&
-        typeof value.state === "string" &&
-        typeof value.timezone === "string" &&
-        typeof value.updated_at === "string" &&
-        Number.isSafeInteger(value.hard_limit_micros_sgd) &&
-        Number.isSafeInteger(value.projected_micros_sgd) &&
-        Number.isSafeInteger(value.reserved_micros_sgd) &&
-        Number.isSafeInteger(value.soft_limit_micros_sgd) &&
-        Number.isSafeInteger(value.spent_micros_sgd)
-      );
+      return isOwnerBudgetView(value);
     case "offline":
-      return (
-        hasExactKeys(value, [
-          "offline_asr_available",
-          "prompt_catalog_version",
-          "prompt_tests",
-          "state",
-          "updated_at",
-        ]) &&
-        typeof value.offline_asr_available === "boolean" &&
-        typeof value.prompt_catalog_version === "string" &&
-        Array.isArray(value.prompt_tests) &&
-        typeof value.state === "string" &&
-        typeof value.updated_at === "string"
-      );
+      return isOwnerOfflineStatusView(value);
     case "overview":
       return (
         hasExactKeys(value, [
@@ -1299,11 +1555,14 @@ function isValidAdminRead(key: AdminReadKey, value: unknown): boolean {
           "pending_operation_count",
           "profile_count",
         ]) &&
-        Number.isSafeInteger(value.active_profile_count) &&
-        typeof value.consent_health === "string" &&
-        typeof value.generated_at === "string" &&
-        Number.isSafeInteger(value.pending_operation_count) &&
-        Number.isSafeInteger(value.profile_count)
+        isBoundedSafeInteger(value.active_profile_count, 0, 16) &&
+        isBoundedSafeInteger(value.profile_count, 0, 16) &&
+        Number(value.active_profile_count) <= Number(value.profile_count) &&
+        isBoundedSafeInteger(value.pending_operation_count, 0, 128) &&
+        ["ok", "needs_attention", "unavailable"].includes(
+          value.consent_health as string,
+        ) &&
+        isAwareRfc3339Timestamp(value.generated_at)
       );
     case "passkeys":
       return (
@@ -1315,26 +1574,100 @@ function isValidAdminRead(key: AdminReadKey, value: unknown): boolean {
     case "privacy":
       return isPrivacyView(value);
     case "providers":
-      return hasExactKeys(value, ["providers"]) &&
-        isArrayOf(value.providers, isProviderView);
+      return isOwnerProviderListView(value);
     case "reachy":
-      return (
-        hasExactKeys(value, [
-          "gesture_tests",
-          "privacy_blocked",
-          "ready",
-          "state",
-          "updated_at",
-        ]) &&
-        Array.isArray(value.gesture_tests) &&
-        typeof value.privacy_blocked === "boolean" &&
-        typeof value.ready === "boolean" &&
-        typeof value.state === "string" &&
-        typeof value.updated_at === "string"
-      );
+      return isOwnerReachyStatusView(value);
     case "searchStatus":
       return isSearchStatusView(value);
   }
+}
+
+const offlineInitializationStates = [
+  "not_configured", "unverified", "checking", "ready", "unavailable", "stale", "stopped",
+];
+const offlinePromptRegistry = ([
+  ["guest_cloud_stt", "STT"],
+  ["guest_cloud_reasoning", "reasoning"],
+  ["guest_cloud_tts", "TTS"],
+] as const).flatMap(([prompt_id, label]) => ([
+  ["en", ""], ["hi", " Hindi"], ["hinglish", " Hinglish"],
+] as const).map(([language, languageLabel]) => ({
+  prompt_id, language, catalog_version: "guest-1",
+  display_text: `Cloud ${label}${languageLabel} consent prompt.`,
+})));
+
+function isOwnerOfflineStatusView(value: Record<string, unknown>): boolean {
+  if (!hasExactKeys(value, [
+    "state", "initialization_state", "offline_asr_available", "privacy_closed",
+    "asr_observed_at", "observed_at", "prompt_catalog_version", "prompt_tests",
+  ]) || typeof value.initialization_state !== "string" ||
+    !offlineInitializationStates.includes(value.initialization_state) ||
+    typeof value.offline_asr_available !== "boolean" ||
+    !(value.privacy_closed === null || typeof value.privacy_closed === "boolean") ||
+    !isUtcRfc3339Timestamp(value.asr_observed_at) ||
+    !isUtcRfc3339Timestamp(value.observed_at) ||
+    compareAwareRfc3339Timestamps(value.asr_observed_at, value.observed_at) > 0 ||
+    value.prompt_catalog_version !== "guest-1" ||
+    !Array.isArray(value.prompt_tests) || value.prompt_tests.length !== offlinePromptRegistry.length ||
+    !value.prompt_tests.every((item: unknown, index: number) => {
+      const expected = offlinePromptRegistry[index];
+      return expected !== undefined && isRecord(item) &&
+        hasExactKeys(item, ["prompt_id", "language", "catalog_version", "display_text"]) &&
+        item.prompt_id === expected.prompt_id && item.language === expected.language &&
+        item.catalog_version === expected.catalog_version && item.display_text === expected.display_text;
+    })) return false;
+  const available = value.initialization_state === "ready" && value.privacy_closed !== null;
+  const expected = available ? (value.privacy_closed ? "privacy_blocked" : "ready") : "unavailable";
+  return value.offline_asr_available === available && value.state === expected;
+}
+
+function isOwnerAccessStatusView(value: Record<string, unknown>): boolean {
+  return hasExactKeys(value, ["access_mode", "lan_https", "observed_at"]) &&
+    value.access_mode === "loopback" &&
+    value.lan_https === null &&
+    isUtcRfc3339Timestamp(value.observed_at);
+}
+
+function isOwnerReachyStatusView(value: Record<string, unknown>): boolean {
+  if (!hasExactKeys(value, [
+    "authenticated_session_available",
+    "gesture_tests",
+    "observed_at",
+    "privacy_closed",
+    "state",
+    "transport_configured",
+    "transport_ready",
+  ]) || typeof value.transport_configured !== "boolean" ||
+    !(value.transport_ready === null || typeof value.transport_ready === "boolean") ||
+    !(value.authenticated_session_available === null ||
+      typeof value.authenticated_session_available === "boolean") ||
+    !(value.privacy_closed === null || typeof value.privacy_closed === "boolean") ||
+    !isExactReachyGestureRegistry(value.gesture_tests) ||
+    !isUtcRfc3339Timestamp(value.observed_at)) {
+    return false;
+  }
+
+  let expected: string;
+  if (!value.transport_configured) {
+    expected = "not_configured";
+    if (value.transport_ready !== null ||
+      value.authenticated_session_available !== null) return false;
+  } else if (value.transport_ready === false) {
+    expected = "degraded";
+  } else if (value.transport_ready !== true ||
+    value.authenticated_session_available !== true ||
+    value.privacy_closed === null) {
+    expected = "unavailable";
+  } else {
+    expected = value.privacy_closed ? "privacy_blocked" : "ready";
+  }
+  return value.state === expected;
+}
+
+function isExactReachyGestureRegistry(value: unknown): boolean {
+  return Array.isArray(value) && value.length === 1 && isRecord(value[0]) &&
+    hasExactKeys(value[0], ["display_text", "gesture"]) &&
+    value[0].gesture === "nod" && value[0].display_text === "Nod once.";
 }
 
 function isSearchStatusView(value: Record<string, unknown>): boolean {
@@ -1425,6 +1758,55 @@ function isAwareRfc3339Timestamp(value: unknown): value is string {
   }
   if (hour > 23 || minute > 59 || second > 59) return false;
   return Number.isFinite(Date.parse(value));
+}
+
+function compareAwareRfc3339Timestamps(left: string, right: string): number {
+  const leftMatch = awareRfc3339TimestampPattern.exec(left);
+  const rightMatch = awareRfc3339TimestampPattern.exec(right);
+  if (leftMatch === null || rightMatch === null) {
+    throw new TypeError("timestamp comparison requires aware RFC3339 values");
+  }
+  const leftSeconds = Date.parse(`${left.slice(0, 19)}${leftMatch[8]}`) / 1_000;
+  const rightSeconds = Date.parse(`${right.slice(0, 19)}${rightMatch[8]}`) / 1_000;
+  if (leftSeconds !== rightSeconds) return leftSeconds < rightSeconds ? -1 : 1;
+
+  const leftFraction = leftMatch[7] ?? "";
+  const rightFraction = rightMatch[7] ?? "";
+  const width = Math.max(leftFraction.length, rightFraction.length);
+  const normalizedLeft = leftFraction.padEnd(width, "0");
+  const normalizedRight = rightFraction.padEnd(width, "0");
+  if (normalizedLeft === normalizedRight) return 0;
+  return normalizedLeft < normalizedRight ? -1 : 1;
+}
+
+function compareApprovalTimestamps(left: string, right: string): number {
+  const atPythonMicrosecondPrecision = (value: string): string => {
+    const match = awareRfc3339TimestampPattern.exec(value);
+    if (match === null) {
+      throw new TypeError("timestamp comparison requires aware RFC3339 values");
+    }
+    const fraction = (match[7] ?? "").slice(0, 6).padEnd(6, "0");
+    return `${value.slice(0, 19)}.${fraction}${match[8]}`;
+  };
+  return compareAwareRfc3339Timestamps(
+    atPythonMicrosecondPrecision(left),
+    atPythonMicrosecondPrecision(right),
+  );
+}
+
+function isDurationAtMostDays(start: string, end: string, days: number): boolean {
+  const startMatch = awareRfc3339TimestampPattern.exec(start);
+  const endMatch = awareRfc3339TimestampPattern.exec(end);
+  if (startMatch === null || endMatch === null) return false;
+  const width = Math.max((startMatch[7] ?? "").length, (endMatch[7] ?? "").length);
+  const scale = 10n ** BigInt(width);
+  const exactUnits = (value: string, match: RegExpExecArray): bigint => {
+    const seconds = Date.parse(`${value.slice(0, 19)}${match[8]}`) / 1_000;
+    const fraction = (match[7] ?? "").padEnd(width, "0") || "0";
+    return BigInt(seconds) * scale + BigInt(fraction);
+  };
+  const duration = exactUnits(end, endMatch) - exactUnits(start, startMatch);
+  return duration <= BigInt(days * 86_400) * scale;
 }
 
 function isBoundedSafeInteger(value: unknown, minimum: number, maximum: number): boolean {
@@ -1521,13 +1903,9 @@ function enumHas(values: ReadonlySet<string>, value: unknown): boolean {
   return typeof value === "string" && values.has(value);
 }
 
-function isStringArray(value: unknown): boolean {
-  return isArrayOf(value, isString);
-}
-
 function isApprovalSummaryView(value: unknown): boolean {
   if (!isRecord(value)) return false;
-  return (
+  const shapeIsValid =
     hasExactKeys(value, [
       "approval_id",
       "consent_health",
@@ -1544,18 +1922,63 @@ function isApprovalSummaryView(value: unknown): boolean {
       "summary",
     ]) &&
     isString(value.approval_id) &&
+    approvalHandlePattern.test(value.approval_id) &&
     enumHas(approvalKinds, value.kind) &&
     enumHas(approvalStates, value.state) &&
     enumHas(approvalRisks, value.risk) &&
     enumHas(approvalSensitivityBands, value.sensitivity) &&
-    isString(value.summary) &&
-    isString(value.created_at) &&
-    isNullableString(value.reviewed_at) &&
-    isNullableString(value.expires_at) &&
+    isBoundedDisplayText(value.summary, 256) &&
+    isAwareRfc3339Timestamp(value.created_at) &&
+    (value.reviewed_at === null || isAwareRfc3339Timestamp(value.reviewed_at)) &&
+    (value.expires_at === null || isAwareRfc3339Timestamp(value.expires_at)) &&
     enumHas(storageImpactBands, value.storage_impact) &&
     enumHas(countImpactBands, value.count_impact) &&
     enumHas(consentHealthStates, value.consent_health) &&
-    typeof value.requires_step_up === "boolean"
+    typeof value.requires_step_up === "boolean";
+  if (!shapeIsValid) return false;
+
+  const createdAt = value.created_at as string;
+  const reviewedAt = value.reviewed_at as string | null;
+  const expiresAt = value.expires_at as string | null;
+  const state = value.state as string;
+  if (
+    expiresAt !== null &&
+    compareApprovalTimestamps(expiresAt, createdAt) <= 0
+  ) {
+    return false;
+  }
+  if (state === "pending" || state === "expired") {
+    return reviewedAt === null && expiresAt !== null;
+  }
+  if (state === "closed") return reviewedAt === null;
+  if (reviewedAt === null) return true;
+  return (
+    compareApprovalTimestamps(reviewedAt, createdAt) >= 0 &&
+    (expiresAt === null || compareApprovalTimestamps(reviewedAt, expiresAt) < 0)
+  );
+}
+
+function isBoundedDisplayText(value: unknown, maximumCodePoints: number): value is string {
+  if (typeof value !== "string") return false;
+  if (
+    Array.from(value).some((character) => {
+      const codePoint = character.codePointAt(0);
+      return codePoint !== undefined && (codePoint <= 31 || codePoint === 127);
+    })
+  ) {
+    return false;
+  }
+  const codePoints = Array.from(value.normalize("NFC")).length;
+  return codePoints >= 1 && codePoints <= maximumCodePoints;
+}
+
+function isApprovalListView(value: unknown): boolean {
+  return (
+    isRecord(value) &&
+    hasExactKeys(value, ["items", "next_cursor"]) &&
+    (value.next_cursor === null ||
+      (typeof value.next_cursor === "string" && approvalCursorPattern.test(value.next_cursor))) &&
+    isArrayOf(value.items, isApprovalSummaryView)
   );
 }
 
@@ -1583,8 +2006,8 @@ function isAuditEventSummaryView(value: unknown): boolean {
 
 function isBackupSummaryView(value: unknown): boolean {
   if (!isRecord(value)) return false;
-  return (
-    hasExactKeys(value, [
+  if (
+    !hasExactKeys(value, [
       "backup_handle",
       "chunk_count_band",
       "completed_at",
@@ -1595,18 +2018,81 @@ function isBackupSummaryView(value: unknown): boolean {
       "manifest_hash_hex",
       "size_band",
       "state",
-    ]) &&
-    isString(value.backup_handle) &&
-    isString(value.confirmation_label) &&
-    enumHas(backupLifecycleStates, value.state) &&
-    isString(value.created_at) &&
-    isNullableString(value.completed_at) &&
-    isNullableString(value.expires_at) &&
-    enumHas(lifecycleSizeBands, value.size_band) &&
-    enumHas(countImpactBands, value.chunk_count_band) &&
-    enumHas(backupIntegrityStates, value.integrity_state) &&
-    isNullableString(value.manifest_hash_hex)
-  );
+    ]) ||
+    typeof value.backup_handle !== "string" ||
+    value.backup_handle.length < 16 ||
+    value.backup_handle.length > 128 ||
+    !backupHandlePattern.test(value.backup_handle) ||
+    !enumHas(backupLifecycleStates, value.state) ||
+    !isAwareRfc3339Timestamp(value.created_at) ||
+    (value.completed_at !== null && !isAwareRfc3339Timestamp(value.completed_at)) ||
+    (value.expires_at !== null && !isAwareRfc3339Timestamp(value.expires_at)) ||
+    !enumHas(backupIntegrityStates, value.integrity_state) ||
+    (value.manifest_hash_hex !== null &&
+      (typeof value.manifest_hash_hex !== "string" ||
+        !integrityHashPattern.test(value.manifest_hash_hex)))
+  ) {
+    return false;
+  }
+  const createdAt = Date.parse(value.created_at);
+  const completedAt = value.completed_at === null
+    ? null
+    : Date.parse(value.completed_at);
+  const expiresAt = value.expires_at === null ? null : Date.parse(value.expires_at);
+  if (completedAt !== null && completedAt < createdAt) return false;
+  if (
+    expiresAt !== null &&
+    (expiresAt <= createdAt || (completedAt !== null && expiresAt <= completedAt))
+  ) {
+    return false;
+  }
+  if (value.state === "expired" && expiresAt === null) return false;
+  if (
+    (value.state === "creating" || value.state === "verifying") &&
+    completedAt !== null
+  ) {
+    return false;
+  }
+  if (
+    value.state !== "creating" &&
+    value.state !== "verifying" &&
+    completedAt === null
+  ) {
+    return false;
+  }
+  if (
+    (value.state === "verified" ||
+      value.state === "restore_pending" ||
+      value.state === "restored") &&
+    value.integrity_state !== "verified"
+  ) {
+    return false;
+  }
+  const metadata = [
+    value.confirmation_label,
+    value.size_band,
+    value.chunk_count_band,
+  ];
+  const metadataMissing = metadata.some((item) => item === null);
+  if (metadataMissing) {
+    if (!metadata.every((item) => item === null)) return false;
+    const incompleteStateMatches =
+      (value.state === "creating" && value.integrity_state === "unavailable") ||
+      (value.state === "failed" && value.integrity_state === "failed");
+    return incompleteStateMatches && value.manifest_hash_hex === null;
+  }
+  if (
+    typeof value.confirmation_label !== "string" ||
+    !backupConfirmationLabelPattern.test(value.confirmation_label) ||
+    !enumHas(backupSummarySizeBands, value.size_band) ||
+    !enumHas(backupSummaryCountBands, value.chunk_count_band)
+  ) {
+    return false;
+  }
+  if (value.integrity_state === "verified") {
+    return value.manifest_hash_hex !== null;
+  }
+  return value.manifest_hash_hex === null;
 }
 
 function isProfileSummaryView(value: unknown): boolean {
@@ -1620,145 +2106,362 @@ function isProfileSummaryView(value: unknown): boolean {
       "profile_id",
       "updated_at",
     ]) &&
-    isString(value.profile_id) &&
+    typeof value.profile_id === "string" && canonicalUuidPattern.test(value.profile_id) &&
     enumHas(profileClasses, value.profile_class) &&
-    isString(value.display_label) &&
+    typeof value.display_label === "string" && value.display_label.length >= 1 &&
+    Array.from(value.display_label).length <= 128 &&
+    Array.from(value.display_label).every(character => {
+      const point = character.codePointAt(0)!;
+      return point >= 32 && point !== 127;
+    }) &&
     typeof value.active === "boolean" &&
     enumHas(consentHealthStates, value.consent_health) &&
-    isString(value.updated_at)
+    isAwareRfc3339Timestamp(value.updated_at)
   );
 }
 
-function isProviderView(value: unknown): boolean {
-  if (!isRecord(value)) return false;
-  return (
-    hasExactKeys(value, [
-      "availability",
-      "enabled",
-      "hard_limit",
-      "pricing",
-      "provider",
-      "review",
-      "routes",
-      "updated_at",
-    ]) &&
-    enumHas(providerNames, value.provider) &&
-    typeof value.enabled === "boolean" &&
-    enumHas(providerAvailabilities, value.availability) &&
-    isProviderReviewStatusView(value.review) &&
-    isProviderPricingStatusView(value.pricing) &&
-    (value.hard_limit === null || isProviderHardLimitView(value.hard_limit)) &&
-    isArrayOf(value.routes, isProviderRouteView) &&
-    isString(value.updated_at)
+function isOwnerProviderListView(value: Record<string, unknown>): boolean {
+  if (
+    !hasExactKeys(value, [
+      "fx",
+      "generated_at",
+      "providers",
+      "runtime_identity_observed_at",
+    ]) ||
+    !isUtcRfc3339Timestamp(value.generated_at) ||
+    (value.runtime_identity_observed_at !== null &&
+      !isUtcRfc3339Timestamp(value.runtime_identity_observed_at)) ||
+    !isOwnerFxEvidenceView(value.fx) ||
+    !Array.isArray(value.providers) ||
+    value.providers.length < 1 ||
+    value.providers.length > 2 ||
+    !value.providers.every(isOwnerProviderView)
+  ) {
+    return false;
+  }
+  if (
+    typeof value.runtime_identity_observed_at === "string" &&
+    compareAwareRfc3339Timestamps(
+      value.runtime_identity_observed_at,
+      value.generated_at,
+    ) > 0
+  ) {
+    return false;
+  }
+  const providers = value.providers as Record<string, unknown>[];
+  const fx = value.fx as Record<string, unknown>;
+  if (
+    providers[0].provider !== "openai" ||
+    (providers.length === 2 && providers[1].provider !== "qwen")
+  ) {
+    return false;
+  }
+  const openai = providers[0];
+  if (!isRecord(openai.review) || !Array.isArray(openai.routes)) return false;
+  const review = openai.review;
+  const routes = openai.routes;
+  if (
+    value.runtime_identity_observed_at === null &&
+    routes.some((route) => isRecord(route) &&
+      (route.review_state === "current" || route.review_state === "drifted"))
+  ) {
+    return false;
+  }
+  if (
+    !hasTemporalEvidenceState(
+      fx.state,
+      fx.effective_at,
+      fx.expires_at,
+      value.generated_at,
+    ) ||
+    !hasTemporalEvidenceState(
+      review.state,
+      review.reviewed_at,
+      review.expires_at,
+      value.generated_at,
+    )
+  ) {
+    return false;
+  }
+  const structuralReviewStates = new Set(["invalid", "missing", "not_yet_valid", "stale"]);
+  const routeReviewStates = routes.map((route) =>
+    isRecord(route) ? route.review_state : undefined
+  );
+  if (
+    structuralReviewStates.has(String(review.state))
+      ? routeReviewStates.some((state) => state !== review.state)
+      : routeReviewStates.some((state) => structuralReviewStates.has(String(state)))
+  ) {
+    return false;
+  }
+  return routes.every((route) =>
+    isRecord(route) &&
+    isRecord(route.pricing) &&
+    isRecord(route.activation) &&
+    hasTemporalEvidenceState(
+      route.pricing.state,
+      route.pricing.effective_at,
+      route.pricing.expires_at,
+      value.generated_at as string,
+    ) &&
+    (route.activation.state !== "current" ||
+      (typeof route.activation.issued_at === "string" &&
+        typeof route.activation.expires_at === "string" &&
+        compareAwareRfc3339Timestamps(route.activation.issued_at, value.generated_at as string) <= 0 &&
+        compareAwareRfc3339Timestamps(value.generated_at as string, route.activation.expires_at) < 0)) &&
+    route.availability === expectedRouteAvailability(route, fx)
   );
 }
 
-function isProviderReviewStatusView(value: unknown): boolean {
-  if (!isRecord(value)) return false;
-  return (
-    hasExactKeys(value, [
-      "accepted",
-      "dashboard_sha256",
-      "expires_at",
-      "reviewed_at",
-      "source_sha256",
-      "state",
-    ]) &&
-    enumHas(providerReviewStates, value.state) &&
-    typeof value.accepted === "boolean" &&
-    isNullableString(value.reviewed_at) &&
-    isNullableString(value.expires_at) &&
-    isNullableString(value.source_sha256) &&
-    isNullableString(value.dashboard_sha256)
+function isOwnerProviderView(value: unknown): boolean {
+  if (!isRecord(value) || !hasExactKeys(value, [
+    "availability",
+    "configuration_enabled",
+    "provider",
+    "review",
+    "routes",
+    "toggle_supported",
+    "updated_at",
+  ]) || !enumHas(providerNames, value.provider) ||
+    !enumHas(providerReadAvailabilities, value.availability) ||
+    typeof value.toggle_supported !== "boolean" || value.updated_at !== null ||
+    !Array.isArray(value.routes) || value.routes.length > 3 ||
+    !value.routes.every(isOwnerProviderRouteView)) {
+    return false;
+  }
+  if (value.provider === "qwen") {
+    return typeof value.configuration_enabled === "boolean" &&
+      value.toggle_supported && value.review === null && value.routes.length === 0 &&
+      value.availability === (value.configuration_enabled ? "unavailable" : "disabled");
+  }
+  if (value.configuration_enabled !== null || value.toggle_supported ||
+    !isOwnerReviewEvidenceView(value.review) || value.routes.length !== 3) {
+    return false;
+  }
+  const routes = value.routes;
+  const matrix = [
+    ["cloud_stt", "stt", "gpt-transcribe"],
+    ["cloud_reasoning", "llm", "gpt-5.6-sol"],
+    ["cloud_tts", "tts", "tts-1"],
+  ];
+  if (!routes.every((route, index) =>
+    isRecord(route) && route.purpose === matrix[index][0] &&
+    route.category === matrix[index][1] && route.model === matrix[index][2]
+  )) return false;
+  const precedence = [
+    "invalid", "drifted", "unavailable", "missing", "not_covered",
+    "not_yet_valid", "stale", "current",
+  ];
+  const aggregateReview = precedence.find((state) =>
+    routes.some((route) => isRecord(route) && route.review_state === state)
   );
+  if (!isRecord(value.review) || value.review.state !== aggregateReview) return false;
+  const routeStates = routes.map((route) => isRecord(route) ? route.availability : undefined);
+  const aggregate = routeStates.every((state) => state === "ready")
+    ? "ready"
+    : routeStates.includes("unavailable") ? "unavailable" : "blocked";
+  return value.availability === aggregate;
 }
 
-function isProviderPricingStatusView(value: unknown): boolean {
-  if (!isRecord(value)) return false;
-  return (
-    hasExactKeys(value, [
-      "effective_at",
-      "expires_at",
-      "fx_source_sha256",
-      "fx_version",
-      "price_source_sha256",
-      "pricing_version",
-      "state",
-    ]) &&
-    enumHas(providerFreshnessStates, value.state) &&
-    isNullableString(value.pricing_version) &&
-    isNullableString(value.fx_version) &&
-    isNullableString(value.effective_at) &&
-    isNullableString(value.expires_at) &&
-    isNullableString(value.price_source_sha256) &&
-    isNullableString(value.fx_source_sha256)
-  );
+function isOwnerReviewEvidenceView(value: unknown): boolean {
+  if (!isRecord(value) || !hasExactKeys(value, [
+    "dashboard_sha256", "expires_at", "hard_limit_micros_usd",
+    "reviewed_at", "source_sha256", "state",
+  ]) || !enumHas(providerReviewStates, value.state)) return false;
+  const metadata = [value.reviewed_at, value.expires_at, value.source_sha256,
+    value.dashboard_sha256, value.hard_limit_micros_usd];
+  if (value.state === "missing" || value.state === "invalid") {
+    return metadata.every((item) => item === null);
+  }
+  return isUtcRfc3339Timestamp(value.reviewed_at) &&
+    isUtcRfc3339Timestamp(value.expires_at) &&
+    isDigest(value.source_sha256) && isDigest(value.dashboard_sha256) &&
+    isBoundedSafeInteger(value.hard_limit_micros_usd, 1, 100_000_000) &&
+    compareAwareRfc3339Timestamps(value.reviewed_at, value.expires_at) < 0 &&
+    isDurationAtMostDays(value.reviewed_at, value.expires_at, 90);
 }
 
-function isProviderHardLimitView(value: unknown): boolean {
-  if (!isRecord(value)) return false;
-  return (
-    hasExactKeys(value, [
-      "currency",
-      "enforcement_status",
-      "interval",
-      "project_identity_state",
-      "runtime_admin_key_present",
-      "runtime_credential_kind",
-      "threshold_micros_usd",
-    ]) &&
-    Number.isSafeInteger(value.threshold_micros_usd) &&
-    value.currency === "USD" &&
-    value.interval === "provider_month" &&
-    value.enforcement_status === "enforcing" &&
-    value.runtime_credential_kind === "project_service_account" &&
-    value.runtime_admin_key_present === false &&
-    value.project_identity_state === "bound"
-  );
+function isOwnerPriceEvidenceView(value: unknown): boolean {
+  if (!isRecord(value) || !hasExactKeys(value, [
+    "effective_at", "expires_at", "pricing_version", "source_sha256", "state",
+  ]) || !enumHas(providerPriceStates, value.state)) return false;
+  const metadata = [value.pricing_version, value.effective_at, value.expires_at, value.source_sha256];
+  if (["ambiguous", "invalid", "missing"].includes(String(value.state))) {
+    return metadata.every((item) => item === null);
+  }
+  return isBoundedVersion(value.pricing_version) && isUtcRfc3339Timestamp(value.effective_at) &&
+    isUtcRfc3339Timestamp(value.expires_at) && isDigest(value.source_sha256) &&
+    compareAwareRfc3339Timestamps(value.effective_at, value.expires_at) < 0;
 }
 
-function isProviderRouteView(value: unknown): boolean {
-  if (!isRecord(value)) return false;
-  return (
-    hasExactKeys(value, [
-      "availability",
-      "category",
-      "configured_model",
-      "pricing_state",
-      "purpose",
-      "review_state",
-    ]) &&
-    enumHas(providerPurposes, value.purpose) &&
-    enumHas(providerCategories, value.category) &&
-    isString(value.configured_model) &&
-    enumHas(providerAvailabilities, value.availability) &&
-    enumHas(providerReviewStates, value.review_state) &&
-    enumHas(providerFreshnessStates, value.pricing_state)
-  );
+function isOwnerFxEvidenceView(value: unknown): boolean {
+  if (!isRecord(value) || !hasExactKeys(value, [
+    "effective_at", "expires_at", "fx_version", "micros_sgd_per_usd",
+    "source_sha256", "state",
+  ]) || !enumHas(providerFxStates, value.state)) return false;
+  const metadata = [value.fx_version, value.effective_at, value.expires_at,
+    value.source_sha256, value.micros_sgd_per_usd];
+  if (value.state === "invalid" || value.state === "missing") {
+    return metadata.every((item) => item === null);
+  }
+  return isBoundedVersion(value.fx_version) && isUtcRfc3339Timestamp(value.effective_at) &&
+    isUtcRfc3339Timestamp(value.expires_at) && isDigest(value.source_sha256) &&
+    isBoundedSafeInteger(value.micros_sgd_per_usd, 1, 10_000_000) &&
+    compareAwareRfc3339Timestamps(value.effective_at, value.expires_at) < 0;
 }
 
-function isMemoryView(value: unknown): boolean {
-  if (!isRecord(value)) return false;
-  if (value.projection_kind === "opaque_admin") return isOpaqueMemoryView(value);
-  if (value.projection_kind === "authorized_body") return isMemoryBodyView(value);
-  return false;
+function isOwnerActivationEvidenceView(value: unknown): boolean {
+  if (!isRecord(value) || !hasExactKeys(value, ["expires_at", "issued_at", "state"]) ||
+    !enumHas(providerActivationStates, value.state)) return false;
+  if (value.state !== "current") return value.issued_at === null && value.expires_at === null;
+  return isUtcRfc3339Timestamp(value.issued_at) && isUtcRfc3339Timestamp(value.expires_at) &&
+    compareAwareRfc3339Timestamps(value.issued_at, value.expires_at) < 0;
+}
+
+function isOwnerProviderRouteView(value: unknown): boolean {
+  if (!isRecord(value) || !hasExactKeys(value, [
+    "activation", "availability", "category", "model", "pricing", "purpose", "review_state",
+  ]) || !enumHas(providerPurposes, value.purpose) || !enumHas(providerCategories, value.category) ||
+    !modelSlugPattern.test(String(value.model)) ||
+    !enumHas(providerRouteAvailabilities, value.availability) ||
+    !enumHas(providerReviewStates, value.review_state) ||
+    !isOwnerPriceEvidenceView(value.pricing) || !isOwnerActivationEvidenceView(value.activation)) {
+    return false;
+  }
+  const expected = value.purpose === "cloud_stt" ? ["stt", "gpt-transcribe"]
+    : value.purpose === "cloud_reasoning" ? ["llm", "gpt-5.6-sol"] : ["tts", "tts-1"];
+  if (value.category !== expected[0] || value.model !== expected[1] || !isRecord(value.activation)) {
+    return false;
+  }
+  if ((value.purpose === "cloud_reasoning") !== (value.activation.state === "not_required")) {
+    return false;
+  }
+  const unavailable = value.review_state === "unavailable" || value.activation.state === "unavailable";
+  const locallyReady = value.review_state === "current" && isRecord(value.pricing) &&
+    value.pricing.state === "current" && ["current", "not_required"].includes(String(value.activation.state));
+  return unavailable ? value.availability === "unavailable"
+    : value.availability !== "unavailable" && (value.availability !== "ready" || locallyReady);
+}
+
+function expectedRouteAvailability(
+  route: Record<string, unknown>,
+  fx: Record<string, unknown>,
+): string {
+  if (!isRecord(route.activation) || !isRecord(route.pricing)) return "blocked";
+  if (route.review_state === "unavailable" || route.activation.state === "unavailable") {
+    return "unavailable";
+  }
+  return route.review_state === "current" && route.pricing.state === "current" &&
+    fx.state === "current" && ["current", "not_required"].includes(String(route.activation.state))
+    ? "ready" : "blocked";
+}
+
+function hasTemporalEvidenceState(
+  state: unknown,
+  startsAt: unknown,
+  expiresAt: unknown,
+  generatedAt: string,
+): boolean {
+  if (typeof startsAt !== "string" || typeof expiresAt !== "string") return true;
+  if (state === "not_yet_valid") {
+    return compareAwareRfc3339Timestamps(startsAt, generatedAt) > 0;
+  }
+  if (state === "stale") {
+    return compareAwareRfc3339Timestamps(expiresAt, generatedAt) <= 0;
+  }
+  return compareAwareRfc3339Timestamps(startsAt, generatedAt) <= 0 &&
+    compareAwareRfc3339Timestamps(generatedAt, expiresAt) < 0;
+}
+
+function isDigest(value: unknown): value is string {
+  return typeof value === "string" && digestPattern.test(value) && value !== "0".repeat(64);
+}
+
+function isBoundedVersion(value: unknown): value is string {
+  if (typeof value !== "string") return false;
+  const points = Array.from(value);
+  return points.length >= 1 && points.length <= 128 && points.every((character) => {
+    const point = character.codePointAt(0);
+    return point !== undefined && point > 31 && (point < 127 || point > 159) &&
+      (point < 0xd800 || point > 0xdfff);
+  });
+}
+
+function isUtcRfc3339Timestamp(value: unknown): value is string {
+  return isAwareRfc3339Timestamp(value) && /(?:Z|\+00:00)$/u.test(value);
+}
+
+function isOwnerBudgetView(value: Record<string, unknown>): boolean {
+  if (!hasExactKeys(value, [
+    "accounting_state", "freeze", "generated_at", "hard_limit_micros_sgd", "month_key",
+    "pricing_state", "projected_micros_sgd", "provider_review_state", "reserved_micros_sgd",
+    "soft_limit_micros_sgd", "spent_micros_sgd", "state", "timezone", "updated_at",
+  ]) || !isUtcRfc3339Timestamp(value.generated_at) || value.timezone !== "Asia/Singapore" ||
+    typeof value.month_key !== "string" || !enumHas(providerPriceStates, value.pricing_state) ||
+    !enumHas(providerReviewStates, value.provider_review_state) ||
+    !enumHas(providerAccountingStates, value.accounting_state) ||
+    !enumHas(providerBudgetStates, value.state) || value.updated_at !== null ||
+    !isBoundedSafeInteger(value.soft_limit_micros_sgd, 0, 150_000_000) ||
+    !isBoundedSafeInteger(value.hard_limit_micros_sgd, 0, 150_000_000) ||
+    Number(value.soft_limit_micros_sgd) > Number(value.hard_limit_micros_sgd) ||
+    !isOwnerBudgetFreezeView(value.freeze)) return false;
+  const generated = new Date(Date.parse(value.generated_at) + 8 * 3_600_000);
+  const expectedMonth = `${generated.getUTCFullYear().toString().padStart(4, "0")}-${(generated.getUTCMonth() + 1).toString().padStart(2, "0")}`;
+  if (value.month_key !== expectedMonth) return false;
+  const amounts = [value.spent_micros_sgd, value.reserved_micros_sgd, value.projected_micros_sgd];
+  const amountValid = (amount: unknown) => amount === null || isBoundedSafeInteger(amount, 0, 9_000_000_000_000_000);
+  if (!amounts.every(amountValid)) return false;
+  if (value.accounting_state === "unavailable") {
+    if (!amounts.every((amount) => amount === null)) return false;
+  } else if (amounts.some((amount) => amount === null) ||
+    Number(value.spent_micros_sgd) + Number(value.reserved_micros_sgd) !== Number(value.projected_micros_sgd)) {
+    return false;
+  }
+  const freeze = value.freeze as Record<string, unknown>;
+  if (typeof freeze.recorded_at === "string" &&
+    compareAwareRfc3339Timestamps(freeze.recorded_at, value.generated_at) > 0) return false;
+  if ((freeze.state === "invalid" ||
+    (freeze.state === "present" && unknownOverageFreezeReasons.has(String(freeze.reason_code)))) &&
+    value.accounting_state === "recorded") return false;
+  const projected = value.projected_micros_sgd;
+  const expectedState = ["invalid", "present"].includes(String(freeze.state)) ? "hard_stopped"
+    : freeze.state === "unavailable" || value.accounting_state !== "recorded" || projected === null
+      ? "unavailable"
+      : Number(projected) > Number(value.hard_limit_micros_sgd) ? "hard_stopped"
+        : value.provider_review_state !== "current" || value.pricing_state !== "current" ? "unavailable"
+          : Number(projected) > Number(value.soft_limit_micros_sgd) ? "soft_warning" : "ok";
+  return value.state === expectedState;
+}
+
+function isOwnerBudgetFreezeView(value: unknown): boolean {
+  if (!isRecord(value) || !hasExactKeys(value, ["reason_code", "recorded_at", "state"]) ||
+    !enumHas(providerFreezeStates, value.state)) return false;
+  if (value.state === "present") {
+    return enumHas(providerFreezeReasons, value.reason_code) &&
+      isUtcRfc3339Timestamp(value.recorded_at);
+  }
+  return value.reason_code === null && value.recorded_at === null;
 }
 
 function hasCommonMemoryKeys(value: Record<string, unknown>): boolean {
   return (
-    isString(value.memory_handle) &&
+    typeof value.memory_handle === "string" &&
+    value.memory_handle.length >= 16 &&
+    value.memory_handle.length <= 128 &&
+    /^memh_v1_[A-Za-z0-9_]+$/u.test(value.memory_handle) &&
     enumHas(memoryKinds, value.kind) &&
     enumHas(memoryStates, value.state) &&
-    isString(value.created_at) &&
-    isNullableString(value.review_at) &&
-    isNullableString(value.expires_at) &&
+    isAwareRfc3339Timestamp(value.created_at) &&
+    (value.review_at === null || isAwareRfc3339Timestamp(value.review_at)) &&
+    (value.expires_at === null || isAwareRfc3339Timestamp(value.expires_at)) &&
     isMemoryStorageImpactView(value.storage_impact) &&
     isMemoryCountImpactView(value.count_impact) &&
     isMemoryConsentHealthView(value.consent_health)
   );
 }
 
-function isOpaqueMemoryView(value: Record<string, unknown>): boolean {
+function isOpaqueMemoryView(value: unknown): boolean {
+  if (!isRecord(value)) return false;
   return (
     hasExactKeys(value, [
       "consent_health",
@@ -1773,32 +2476,10 @@ function isOpaqueMemoryView(value: Record<string, unknown>): boolean {
       "state",
       "storage_impact",
     ]) &&
+    value.projection_kind === "opaque_admin" &&
     hasCommonMemoryKeys(value) &&
-    enumHas(memorySensitivityBands, value.sensitivity_band)
-  );
-}
-
-function isMemoryBodyView(value: Record<string, unknown>): boolean {
-  return (
-    hasExactKeys(value, [
-      "audience",
-      "consent_health",
-      "content",
-      "count_impact",
-      "created_at",
-      "expires_at",
-      "kind",
-      "memory_handle",
-      "projection_kind",
-      "review_at",
-      "sensitivity",
-      "state",
-      "storage_impact",
-    ]) &&
-    hasCommonMemoryKeys(value) &&
-    enumHas(memoryAudienceValues, value.audience) &&
-    enumHas(memorySensitivityValues, value.sensitivity) &&
-    isMemoryContentView(value.content)
+    enumHas(memorySensitivityBands, value.sensitivity_band) &&
+    hasCoherentMemoryLifecycle(value)
   );
 }
 
@@ -1807,7 +2488,7 @@ function isMemoryStorageImpactView(value: unknown): boolean {
   return (
     hasExactKeys(value, ["pending_erasure", "storage_band"]) &&
     typeof value.pending_erasure === "boolean" &&
-    enumHas(storageImpactBands, value.storage_band)
+    enumHas(memoryStorageImpactBands, value.storage_band)
   );
 }
 
@@ -1815,8 +2496,8 @@ function isMemoryCountImpactView(value: unknown): boolean {
   if (!isRecord(value)) return false;
   return (
     hasExactKeys(value, ["pending_lifecycle_actions", "related_count_band"]) &&
-    Number.isSafeInteger(value.pending_lifecycle_actions) &&
-    enumHas(countImpactBands, value.related_count_band)
+    isBoundedSafeInteger(value.pending_lifecycle_actions, 0, 64) &&
+    enumHas(memoryCountImpactBands, value.related_count_band)
   );
 }
 
@@ -1825,78 +2506,71 @@ function isMemoryConsentHealthView(value: unknown): boolean {
   return (
     hasExactKeys(value, ["next_review_at", "state"]) &&
     enumHas(memoryConsentStates, value.state) &&
-    isNullableString(value.next_review_at)
+    (value.next_review_at === null || isAwareRfc3339Timestamp(value.next_review_at))
   );
 }
 
-function isMemoryContentView(value: unknown): boolean {
-  if (!isRecord(value) || typeof value.kind !== "string") return false;
-  switch (value.kind) {
-    case "working":
-      return (
-        hasExactKeys(value, ["kind", "state_summary", "unresolved_intents"]) &&
-        isString(value.state_summary) &&
-        isStringArray(value.unresolved_intents)
-      );
-    case "episodic":
-      return (
-        hasExactKeys(value, [
-          "event_summary",
-          "kind",
-          "occurred_at",
-          "participant_handles",
-        ]) &&
-        isString(value.event_summary) &&
-        isString(value.occurred_at) &&
-        isStringArray(value.participant_handles)
-      );
-    case "semantic":
-      return (
-        hasExactKeys(value, ["kind", "object", "predicate", "subject"]) &&
-        isString(value.subject) &&
-        isString(value.predicate) &&
-        isString(value.object)
-      );
-    case "preference":
-      return (
-        hasExactKeys(value, ["category", "key", "kind", "strength_micros", "value"]) &&
-        isString(value.category) &&
-        isString(value.key) &&
-        isString(value.value) &&
-        Number.isSafeInteger(value.strength_micros)
-      );
-    case "procedural":
-      return (
-        hasExactKeys(value, ["kind", "name", "steps", "tool_label"]) &&
-        isString(value.name) &&
-        isStringArray(value.steps) &&
-        isNullableString(value.tool_label)
-      );
-    case "relational":
-      return (
-        hasExactKeys(value, [
-          "kind",
-          "note",
-          "object_profile_handle",
-          "relation",
-          "subject_profile_handle",
-        ]) &&
-        isString(value.subject_profile_handle) &&
-        isString(value.relation) &&
-        isString(value.object_profile_handle) &&
-        isNullableString(value.note)
-      );
-    case "policy":
-      return (
-        hasExactKeys(value, ["key", "kind", "value"]) &&
-        isString(value.key) &&
-        (isString(value.value) ||
-          typeof value.value === "boolean" ||
-          Number.isSafeInteger(value.value))
-      );
-    default:
-      return false;
+function hasCoherentMemoryLifecycle(value: Record<string, unknown>): boolean {
+  if (
+    typeof value.created_at !== "string" ||
+    (value.review_at !== null && typeof value.review_at !== "string") ||
+    (value.expires_at !== null && typeof value.expires_at !== "string") ||
+    !isRecord(value.storage_impact) ||
+    !isRecord(value.count_impact) ||
+    !isRecord(value.consent_health)
+  ) {
+    return false;
   }
+  if (
+    value.review_at !== null &&
+    compareAwareRfc3339Timestamps(value.review_at, value.created_at) < 0
+  ) {
+    return false;
+  }
+  if (
+    value.expires_at !== null &&
+    compareAwareRfc3339Timestamps(value.expires_at, value.created_at) < 0
+  ) {
+    return false;
+  }
+  if (
+    value.review_at !== null &&
+    value.expires_at !== null &&
+    compareAwareRfc3339Timestamps(value.expires_at, value.review_at) < 0
+  ) {
+    return false;
+  }
+  if (value.state === "expired" && value.expires_at === null) return false;
+  if (value.state !== "pending_delete" && value.storage_impact.pending_erasure) {
+    return false;
+  }
+  if (
+    value.state === "pending_delete" &&
+    value.storage_impact.pending_erasure === false &&
+    value.count_impact.pending_lifecycle_actions === 0
+  ) {
+    return false;
+  }
+
+  const nextReviewAt = value.consent_health.next_review_at;
+  if (
+    (value.consent_health.state === "review_due" ||
+      value.consent_health.state === "stale") &&
+    nextReviewAt === null
+  ) {
+    return false;
+  }
+  if (
+    (value.consent_health.state === "blocked" ||
+      value.consent_health.state === "unavailable") &&
+    nextReviewAt !== null
+  ) {
+    return false;
+  }
+  return !(
+    typeof nextReviewAt === "string" &&
+    compareAwareRfc3339Timestamps(nextReviewAt, value.created_at) < 0
+  );
 }
 
 function isOwnerConsoleCapabilitiesView(
@@ -1985,8 +2659,8 @@ function isOwnerApiSurfacePath(value: unknown): value is string {
 
 function isPrivacyEffectStatusView(value: unknown): boolean {
   if (!isRecord(value)) return false;
-  return (
-    hasExactKeys(value, [
+  if (
+    !hasExactKeys(value, [
       "acknowledged_at",
       "authority_revoked_at",
       "controller",
@@ -1998,20 +2672,60 @@ function isPrivacyEffectStatusView(value: unknown): boolean {
       "safe_message_id",
       "state",
       "stop_requested_at",
-    ]) &&
-    privacyEffectIds.has(String(value.effect_id)) &&
-    Number.isSafeInteger(value.privacy_generation) &&
-    Number(value.privacy_generation) >= 0 &&
-    privacyEffectStates.has(String(value.state)) &&
-    typeof value.authority_revoked_at === "string" &&
-    (value.stop_requested_at === null || typeof value.stop_requested_at === "string") &&
-    (value.acknowledged_at === null || typeof value.acknowledged_at === "string") &&
-    (value.physically_verified_at === null || typeof value.physically_verified_at === "string") &&
-    (value.deadline_at === null || typeof value.deadline_at === "string") &&
-    typeof value.controller === "string" &&
-    typeof value.reason_code === "string" &&
-    typeof value.safe_message_id === "string"
-  );
+    ]) ||
+    !enumHas(privacyEffectIds, value.effect_id) ||
+    !Number.isSafeInteger(value.privacy_generation) ||
+    Number(value.privacy_generation) < 0 ||
+    !enumHas(privacyEffectStates, value.state) ||
+    !isAwareRfc3339Timestamp(value.authority_revoked_at) ||
+    (value.stop_requested_at !== null && !isAwareRfc3339Timestamp(value.stop_requested_at)) ||
+    (value.acknowledged_at !== null && !isAwareRfc3339Timestamp(value.acknowledged_at)) ||
+    (value.physically_verified_at !== null &&
+      !isAwareRfc3339Timestamp(value.physically_verified_at)) ||
+    (value.deadline_at !== null && !isAwareRfc3339Timestamp(value.deadline_at)) ||
+    !isPrivacyDisplayText(value.controller) ||
+    !isPrivacyDisplayText(value.reason_code) ||
+    !isPrivacyDisplayText(value.safe_message_id)
+  ) {
+    return false;
+  }
+
+  const present = [
+    value.stop_requested_at !== null,
+    value.acknowledged_at !== null,
+    value.physically_verified_at !== null,
+  ];
+  const patterns: Record<string, readonly boolean[]> = {
+    authority_revoked: [false, false, false],
+    stop_requested: [true, false, false],
+    acknowledged: [true, true, false],
+    physically_verified: [true, true, true],
+  };
+  const required = typeof value.state === "string" ? patterns[value.state] : undefined;
+  if (required && present.some((item, index) => item !== required[index])) {
+    return false;
+  }
+
+  const ordered = [
+    value.authority_revoked_at,
+    value.stop_requested_at,
+    value.acknowledged_at,
+    value.physically_verified_at,
+  ].filter((item): item is string => typeof item === "string");
+  if (ordered.some((item, index) => index > 0 &&
+    compareAwareRfc3339Timestamps(ordered[index - 1], item) > 0)) {
+    return false;
+  }
+  return !(typeof value.deadline_at === "string" &&
+    compareAwareRfc3339Timestamps(value.deadline_at, ordered[0]) < 0);
+}
+
+function isPrivacyDisplayText(value: unknown): value is string {
+  if (typeof value !== "string" || value !== value.trim()) return false;
+  const points = Array.from(value);
+  return points.length >= 1 && points.length <= 256 && points.every(character =>
+    !/\p{C}/u.test(character) &&
+    (character === " " || !/\p{White_Space}/u.test(character)));
 }
 
 export function isCanonicalPrivacyEffectRegistry(
@@ -2020,11 +2734,16 @@ export function isCanonicalPrivacyEffectRegistry(
   return (
     Array.isArray(value) &&
     value.length === canonicalPrivacyEffectIds.length &&
-    value.every(
-      (effect, index) =>
-        isPrivacyEffectStatusView(effect) &&
-        isRecord(effect) &&
-        effect.effect_id === canonicalPrivacyEffectIds[index],
+    canonicalPrivacyEffectIds.every(
+      (effectId, index) => {
+        if (!Object.hasOwn(value, index)) return false;
+        const effect = value[index];
+        return (
+          isPrivacyEffectStatusView(effect) &&
+          isRecord(effect) &&
+          effect.effect_id === effectId
+        );
+      },
     )
   );
 }
@@ -2067,25 +2786,53 @@ function isStepUpGrantView(value: unknown): value is StepUpGrantView {
 }
 
 function isPrivacyView(value: unknown): value is PrivacyView {
-  return (
-    isRecord(value) &&
-    hasExactKeys(value, [
+  if (
+    !isRecord(value) ||
+    !hasExactKeys(value, [
       "edge_acknowledged",
       "local_authority_closed",
       "missing_acknowledgements",
       "privacy_effects",
       "state",
       "updated_at",
-    ]) &&
-    privacyStates.has(String(value.state)) &&
-    typeof value.local_authority_closed === "boolean" &&
-    typeof value.edge_acknowledged === "boolean" &&
-    Array.isArray(value.missing_acknowledgements) &&
-    (value.state === "active" || value.state === "degraded_local_blocked"
-      ? isCanonicalPrivacyEffectRegistry(value.privacy_effects)
-      : Array.isArray(value.privacy_effects) && value.privacy_effects.length === 0) &&
-    typeof value.updated_at === "string"
-  );
+    ]) ||
+    !enumHas(privacyStates, value.state) ||
+    typeof value.local_authority_closed !== "boolean" ||
+    typeof value.edge_acknowledged !== "boolean" ||
+    !isCanonicalPrivacyAcknowledgementSubset(value.missing_acknowledgements) ||
+    !isAwareRfc3339Timestamp(value.updated_at)
+  ) {
+    return false;
+  }
+
+  const missing = value.missing_acknowledgements;
+  if (value.state === "inactive" || value.state === "failed_local_authority") {
+    return !value.local_authority_closed &&
+      !value.edge_acknowledged &&
+      missing.length === 0 &&
+      Array.isArray(value.privacy_effects) &&
+      value.privacy_effects.length === 0;
+  }
+  if (!value.local_authority_closed ||
+    !isCanonicalPrivacyEffectRegistry(value.privacy_effects)) {
+    return false;
+  }
+  if (value.state === "active") {
+    return value.edge_acknowledged && missing.length === 0;
+  }
+  return missing.length > 0 &&
+    value.edge_acknowledged === !missing.includes("reachy");
+}
+
+function isCanonicalPrivacyAcknowledgementSubset(value: unknown): value is string[] {
+  if (!Array.isArray(value) ||
+    !value.every(item => typeof item === "string")) {
+    return false;
+  }
+  const selected = new Set(value);
+  const canonical = canonicalPrivacyAcknowledgements.filter(name => selected.has(name));
+  return canonical.length === value.length &&
+    canonical.every((name, index) => name === value[index]);
 }
 
 function isRecord(value: unknown): value is Record<string, unknown> {

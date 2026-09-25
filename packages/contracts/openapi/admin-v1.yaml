@@ -911,7 +911,7 @@ paths:
           default: []
           items:
             $ref: '#/components/schemas/tuntun_core.api.identity_memory_dtos.MemoryFilter/$defs/MemoryConsentHealthState'
-          maxItems: 4
+          maxItems: 5
           minItems: 0
           title: Consent Health
           type: array
@@ -1325,17 +1325,17 @@ paths:
     get:
       operationId: owner_get_providers
       x-tuntun-request-dto: Empty
-      x-tuntun-response-dto: ProviderListView
+      x-tuntun-response-dto: OwnerProviderListView
       security:
       - TuntunAuthorization: []
         TuntunDPoP: []
       responses:
         '200':
-          description: ProviderListView
+          description: OwnerProviderListView
           content:
             application/json:
               schema:
-                $ref: '#/components/schemas/tuntun_core.api.owner_admin_dtos.ProviderListView'
+                $ref: '#/components/schemas/tuntun_core.api.provider_budget_read_dtos.OwnerProviderListView'
   /api/v1/providers/{provider}:
     patch:
       operationId: owner_patch_providers_by_provider
@@ -1418,17 +1418,17 @@ paths:
     get:
       operationId: owner_get_budget
       x-tuntun-request-dto: Empty
-      x-tuntun-response-dto: BudgetView
+      x-tuntun-response-dto: OwnerBudgetView
       security:
       - TuntunAuthorization: []
         TuntunDPoP: []
       responses:
         '200':
-          description: BudgetView
+          description: OwnerBudgetView
           content:
             application/json:
               schema:
-                $ref: '#/components/schemas/tuntun_core.api.owner_admin_dtos.BudgetView'
+                $ref: '#/components/schemas/tuntun_core.api.provider_budget_read_dtos.OwnerBudgetView'
     patch:
       operationId: owner_patch_budget
       x-tuntun-request-dto: BudgetPatchRequest
@@ -1466,17 +1466,17 @@ paths:
     get:
       operationId: owner_get_reachy
       x-tuntun-request-dto: Empty
-      x-tuntun-response-dto: ReachyView
+      x-tuntun-response-dto: OwnerReachyStatusView
       security:
       - TuntunAuthorization: []
         TuntunDPoP: []
       responses:
         '200':
-          description: ReachyView
+          description: OwnerReachyStatusView
           content:
             application/json:
               schema:
-                $ref: '#/components/schemas/tuntun_core.api.operational_dtos.ReachyView'
+                $ref: '#/components/schemas/tuntun_core.api.operational_read_dtos.OwnerReachyStatusView'
   /api/v1/reachy/gestures/{gesture}/test:
     post:
       operationId: owner_post_reachy_gestures_by_gesture_test
@@ -1522,17 +1522,17 @@ paths:
     get:
       operationId: owner_get_offline
       x-tuntun-request-dto: Empty
-      x-tuntun-response-dto: OfflineCapabilityView
+      x-tuntun-response-dto: OwnerOfflineStatusView
       security:
       - TuntunAuthorization: []
         TuntunDPoP: []
       responses:
         '200':
-          description: OfflineCapabilityView
+          description: OwnerOfflineStatusView
           content:
             application/json:
               schema:
-                $ref: '#/components/schemas/tuntun_core.api.operational_dtos.OfflineCapabilityView'
+                $ref: '#/components/schemas/tuntun_core.api.operational_read_dtos.OwnerOfflineStatusView'
   /api/v1/offline/prompts/test:
     post:
       operationId: owner_post_offline_prompts_test
@@ -1648,17 +1648,17 @@ paths:
     get:
       operationId: owner_get_access
       x-tuntun-request-dto: Empty
-      x-tuntun-response-dto: AccessConfigView
+      x-tuntun-response-dto: OwnerAccessStatusView
       security:
       - TuntunAuthorization: []
         TuntunDPoP: []
       responses:
         '200':
-          description: AccessConfigView
+          description: OwnerAccessStatusView
           content:
             application/json:
               schema:
-                $ref: '#/components/schemas/tuntun_core.api.operational_dtos.AccessConfigView'
+                $ref: '#/components/schemas/tuntun_core.api.operational_read_dtos.OwnerAccessStatusView'
     patch:
       operationId: owner_patch_access
       x-tuntun-request-dto: AccessConfigPatchRequest
@@ -1842,11 +1842,20 @@ paths:
   /api/v1/backups:
     get:
       operationId: owner_get_backups
-      x-tuntun-request-dto: Empty
+      x-tuntun-request-dto: BackupFilter
       x-tuntun-response-dto: BackupListView
       security:
       - TuntunAuthorization: []
         TuntunDPoP: []
+      parameters:
+      - name: cursor
+        in: query
+        required: false
+        schema:
+          anyOf:
+          - $ref: '#/components/schemas/tuntun_core.api.lifecycle_dtos.BackupFilter/$defs/OpaqueLifecycleCursor'
+          - type: 'null'
+          default: null
       responses:
         '200':
           description: BackupListView
@@ -2408,6 +2417,86 @@ components:
       - action_name
       title: BackupActionDraft
       type: object
+    tuntun_contracts.actions.ChildMemoryDecisionEvidence:
+      $defs:
+        Commitment:
+          additionalProperties: false
+          properties:
+            algorithm:
+              const: HMAC-SHA-256
+              title: Algorithm
+              type: string
+            key_id:
+              maxLength: 128
+              minLength: 8
+              pattern: ^[A-Za-z0-9_.:-]+$
+              title: Key Id
+              type: string
+            value_b64:
+              maxLength: 44
+              minLength: 44
+              pattern: ^[A-Za-z0-9+/]{43}=$
+              title: Value B64
+              type: string
+          required:
+          - algorithm
+          - key_id
+          - value_b64
+          title: Commitment
+          type: object
+      additionalProperties: false
+      properties:
+        original_kind:
+          enum:
+          - episodic
+          - semantic
+          - preference
+          - procedural
+          - relational
+          - policy
+          title: Original Kind
+          type: string
+        subject_authority_generation:
+          minimum: 1
+          title: Subject Authority Generation
+          type: integer
+        guardian_id:
+          format: uuid
+          title: Guardian Id
+          type: string
+        guardian_generation:
+          minimum: 1
+          title: Guardian Generation
+          type: integer
+        child_consent_receipt_id:
+          format: uuid
+          title: Child Consent Receipt Id
+          type: string
+        proposal_authority_commitment:
+          $ref: '#/components/schemas/tuntun_contracts.actions.ChildMemoryDecisionEvidence/$defs/Commitment'
+        result_memory_id:
+          anyOf:
+          - format: uuid
+            type: string
+          - type: 'null'
+          title: Result Memory Id
+        target_valid_until:
+          anyOf:
+          - format: date-time
+            type: string
+          - type: 'null'
+          title: Target Valid Until
+      required:
+      - original_kind
+      - subject_authority_generation
+      - guardian_id
+      - guardian_generation
+      - child_consent_receipt_id
+      - proposal_authority_commitment
+      - result_memory_id
+      - target_valid_until
+      title: ChildMemoryDecisionEvidence
+      type: object
     tuntun_contracts.actions.ComponentStatusActionDraft:
       $defs:
         Commitment:
@@ -2577,6 +2666,7 @@ components:
           - cloud_tts
           - web_search
           - child_durable_memory_v1
+          - private_beta_child_trial
           title: Purpose
           type: string
         expected_latest_receipt_id:
@@ -3162,6 +3252,60 @@ components:
       type: object
     tuntun_contracts.actions.MemoryActionDraft:
       $defs:
+        ChildMemoryDecisionEvidence:
+          additionalProperties: false
+          properties:
+            original_kind:
+              enum:
+              - episodic
+              - semantic
+              - preference
+              - procedural
+              - relational
+              - policy
+              title: Original Kind
+              type: string
+            subject_authority_generation:
+              minimum: 1
+              title: Subject Authority Generation
+              type: integer
+            guardian_id:
+              format: uuid
+              title: Guardian Id
+              type: string
+            guardian_generation:
+              minimum: 1
+              title: Guardian Generation
+              type: integer
+            child_consent_receipt_id:
+              format: uuid
+              title: Child Consent Receipt Id
+              type: string
+            proposal_authority_commitment:
+              $ref: '#/components/schemas/tuntun_contracts.actions.MemoryActionDraft/$defs/Commitment'
+            result_memory_id:
+              anyOf:
+              - format: uuid
+                type: string
+              - type: 'null'
+              title: Result Memory Id
+            target_valid_until:
+              anyOf:
+              - format: date-time
+                type: string
+              - type: 'null'
+              title: Target Valid Until
+          required:
+          - original_kind
+          - subject_authority_generation
+          - guardian_id
+          - guardian_generation
+          - child_consent_receipt_id
+          - proposal_authority_commitment
+          - result_memory_id
+          - target_valid_until
+          title: ChildMemoryDecisionEvidence
+          type: object
         Commitment:
           additionalProperties: false
           properties:
@@ -3645,6 +3789,11 @@ components:
           - type: 'null'
           default: null
           title: Export Format
+        child_decision_evidence:
+          anyOf:
+          - $ref: '#/components/schemas/tuntun_contracts.actions.MemoryActionDraft/$defs/ChildMemoryDecisionEvidence'
+          - type: 'null'
+          default: null
       required:
       - proposal_id
       - schema_version
@@ -4953,6 +5102,60 @@ components:
           - action_name
           title: BackupActionDraft
           type: object
+        ChildMemoryDecisionEvidence:
+          additionalProperties: false
+          properties:
+            original_kind:
+              enum:
+              - episodic
+              - semantic
+              - preference
+              - procedural
+              - relational
+              - policy
+              title: Original Kind
+              type: string
+            subject_authority_generation:
+              minimum: 1
+              title: Subject Authority Generation
+              type: integer
+            guardian_id:
+              format: uuid
+              title: Guardian Id
+              type: string
+            guardian_generation:
+              minimum: 1
+              title: Guardian Generation
+              type: integer
+            child_consent_receipt_id:
+              format: uuid
+              title: Child Consent Receipt Id
+              type: string
+            proposal_authority_commitment:
+              $ref: '#/components/schemas/tuntun_contracts.actions.ValidatedActionProposal/$defs/Commitment'
+            result_memory_id:
+              anyOf:
+              - format: uuid
+                type: string
+              - type: 'null'
+              title: Result Memory Id
+            target_valid_until:
+              anyOf:
+              - format: date-time
+                type: string
+              - type: 'null'
+              title: Target Valid Until
+          required:
+          - original_kind
+          - subject_authority_generation
+          - guardian_id
+          - guardian_generation
+          - child_consent_receipt_id
+          - proposal_authority_commitment
+          - result_memory_id
+          - target_valid_until
+          title: ChildMemoryDecisionEvidence
+          type: object
         Commitment:
           additionalProperties: false
           properties:
@@ -5095,6 +5298,7 @@ components:
               - cloud_tts
               - web_search
               - child_durable_memory_v1
+              - private_beta_child_trial
               title: Purpose
               type: string
             expected_latest_receipt_id:
@@ -5694,6 +5898,11 @@ components:
               - type: 'null'
               default: null
               title: Export Format
+            child_decision_evidence:
+              anyOf:
+              - $ref: '#/components/schemas/tuntun_contracts.actions.ValidatedActionProposal/$defs/ChildMemoryDecisionEvidence'
+              - type: 'null'
+              default: null
           required:
           - proposal_id
           - schema_version
@@ -12530,6 +12739,60 @@ components:
           - action_name
           title: BackupActionDraft
           type: object
+        ChildMemoryDecisionEvidence:
+          additionalProperties: false
+          properties:
+            original_kind:
+              enum:
+              - episodic
+              - semantic
+              - preference
+              - procedural
+              - relational
+              - policy
+              title: Original Kind
+              type: string
+            subject_authority_generation:
+              minimum: 1
+              title: Subject Authority Generation
+              type: integer
+            guardian_id:
+              format: uuid
+              title: Guardian Id
+              type: string
+            guardian_generation:
+              minimum: 1
+              title: Guardian Generation
+              type: integer
+            child_consent_receipt_id:
+              format: uuid
+              title: Child Consent Receipt Id
+              type: string
+            proposal_authority_commitment:
+              $ref: '#/components/schemas/tuntun_contracts.policy.PolicyRequest/$defs/Commitment'
+            result_memory_id:
+              anyOf:
+              - format: uuid
+                type: string
+              - type: 'null'
+              title: Result Memory Id
+            target_valid_until:
+              anyOf:
+              - format: date-time
+                type: string
+              - type: 'null'
+              title: Target Valid Until
+          required:
+          - original_kind
+          - subject_authority_generation
+          - guardian_id
+          - guardian_generation
+          - child_consent_receipt_id
+          - proposal_authority_commitment
+          - result_memory_id
+          - target_valid_until
+          title: ChildMemoryDecisionEvidence
+          type: object
         Commitment:
           additionalProperties: false
           properties:
@@ -12672,6 +12935,7 @@ components:
               - cloud_tts
               - web_search
               - child_durable_memory_v1
+              - private_beta_child_trial
               title: Purpose
               type: string
             expected_latest_receipt_id:
@@ -13271,6 +13535,11 @@ components:
               - type: 'null'
               default: null
               title: Export Format
+            child_decision_evidence:
+              anyOf:
+              - $ref: '#/components/schemas/tuntun_contracts.policy.PolicyRequest/$defs/ChildMemoryDecisionEvidence'
+              - type: 'null'
+              default: null
           required:
           - proposal_id
           - schema_version
@@ -14554,6 +14823,11 @@ components:
           $ref: '#/components/schemas/tuntun_contracts.policy.PolicyRequest/$defs/RiskTier'
         assurance:
           $ref: '#/components/schemas/tuntun_contracts.policy.PolicyRequest/$defs/AssuranceLevel'
+        proposal_required_assurance:
+          anyOf:
+          - $ref: '#/components/schemas/tuntun_contracts.policy.PolicyRequest/$defs/AssuranceLevel'
+          - type: 'null'
+          default: null
       required:
       - household_id
       - subject_id
@@ -19733,6 +20007,31 @@ components:
       - hard_limit_micros_sgd
       title: BudgetPatchRequest
       type: object
+    tuntun_core.api.dtos.ExactLabelMutationRequest:
+      additionalProperties: false
+      properties:
+        idempotency_key:
+          format: uuid
+          title: Idempotency Key
+          type: string
+        step_up_grant_id:
+          anyOf:
+          - format: uuid
+            type: string
+          - type: 'null'
+          title: Step Up Grant Id
+        exact_label:
+          maxLength: 128
+          minLength: 1
+          pattern: ^[^\x00-\x1f\x7f-\x9f]+$
+          title: Exact Label
+          type: string
+      required:
+      - idempotency_key
+      - step_up_grant_id
+      - exact_label
+      title: ExactLabelMutationRequest
+      type: object
     tuntun_core.api.dtos.OneTimeDownloadView:
       additionalProperties: false
       properties:
@@ -19743,7 +20042,8 @@ components:
           title: One Time Token
           type: string
         expires_in_seconds:
-          const: 60
+          maximum: 60
+          minimum: 1
           title: Expires In Seconds
           type: integer
       required:
@@ -19804,9 +20104,16 @@ components:
             type: string
           - type: 'null'
           title: Step Up Grant Id
+        exact_label:
+          maxLength: 128
+          minLength: 1
+          pattern: ^[^\x00-\x1f\x7f-\x9f]+$
+          title: Exact Label
+          type: string
       required:
       - idempotency_key
       - step_up_grant_id
+      - exact_label
       title: ProfileDeleteRequest
       type: object
     tuntun_core.api.dtos.StepUpGrantView:
@@ -20073,6 +20380,7 @@ components:
           - review_due
           - stale
           - blocked
+          - unavailable
           type: string
         MemoryConsentHealthView:
           additionalProperties: false
@@ -20115,6 +20423,7 @@ components:
           - single
           - few
           - many
+          - unavailable
           type: string
         MemoryCountImpactView:
           additionalProperties: false
@@ -20162,6 +20471,7 @@ components:
           - low
           - moderate
           - high
+          - unavailable
           type: string
         MemoryStorageImpactView:
           additionalProperties: false
@@ -20422,6 +20732,7 @@ components:
           - review_due
           - stale
           - blocked
+          - unavailable
           type: string
       additionalProperties: false
       properties:
@@ -20446,6 +20757,7 @@ components:
           - single
           - few
           - many
+          - unavailable
           type: string
       additionalProperties: false
       properties:
@@ -20569,6 +20881,7 @@ components:
           - review_due
           - stale
           - blocked
+          - unavailable
           type: string
         MemoryKindValue:
           enum:
@@ -20635,7 +20948,7 @@ components:
           default: []
           items:
             $ref: '#/components/schemas/tuntun_core.api.identity_memory_dtos.MemoryFilter/$defs/MemoryConsentHealthState'
-          maxItems: 4
+          maxItems: 5
           minItems: 0
           title: Consent Health
           type: array
@@ -20682,103 +20995,13 @@ components:
       type: object
     tuntun_core.api.identity_memory_dtos.MemoryListView:
       $defs:
-        EpisodicMemoryContentView:
-          additionalProperties: false
-          properties:
-            kind:
-              const: episodic
-              title: Kind
-              type: string
-            event_summary:
-              $ref: '#/components/schemas/tuntun_core.api.identity_memory_dtos.MemoryListView/$defs/SafeMemoryText2000'
-            occurred_at:
-              format: date-time
-              title: Occurred At
-              type: string
-            participant_handles:
-              items:
-                $ref: '#/components/schemas/tuntun_core.api.identity_memory_dtos.MemoryListView/$defs/OpaqueParticipantHandle'
-              maxItems: 16
-              minItems: 0
-              title: Participant Handles
-              type: array
-          required:
-          - kind
-          - event_summary
-          - occurred_at
-          - participant_handles
-          title: EpisodicMemoryContentView
-          type: object
-        MemoryAudienceValue:
-          enum:
-          - subject_private
-          - guardian_child
-          - household_adults
-          - household_all
-          type: string
-        MemoryBodyView:
-          additionalProperties: false
-          properties:
-            projection_kind:
-              const: authorized_body
-              title: Projection Kind
-              type: string
-            memory_handle:
-              $ref: '#/components/schemas/tuntun_core.api.identity_memory_dtos.MemoryListView/$defs/OpaqueMemoryHandle'
-            kind:
-              $ref: '#/components/schemas/tuntun_core.api.identity_memory_dtos.MemoryListView/$defs/MemoryKindValue'
-            state:
-              $ref: '#/components/schemas/tuntun_core.api.identity_memory_dtos.MemoryListView/$defs/MemoryLifecycleState'
-            audience:
-              $ref: '#/components/schemas/tuntun_core.api.identity_memory_dtos.MemoryListView/$defs/MemoryAudienceValue'
-            sensitivity:
-              $ref: '#/components/schemas/tuntun_core.api.identity_memory_dtos.MemoryListView/$defs/MemorySensitivityValue'
-            created_at:
-              format: date-time
-              title: Created At
-              type: string
-            review_at:
-              anyOf:
-              - format: date-time
-                type: string
-              - type: 'null'
-              title: Review At
-            expires_at:
-              anyOf:
-              - format: date-time
-                type: string
-              - type: 'null'
-              title: Expires At
-            storage_impact:
-              $ref: '#/components/schemas/tuntun_core.api.identity_memory_dtos.MemoryListView/$defs/MemoryStorageImpactView'
-            count_impact:
-              $ref: '#/components/schemas/tuntun_core.api.identity_memory_dtos.MemoryListView/$defs/MemoryCountImpactView'
-            consent_health:
-              $ref: '#/components/schemas/tuntun_core.api.identity_memory_dtos.MemoryListView/$defs/MemoryConsentHealthView'
-            content:
-              $ref: '#/components/schemas/tuntun_core.api.identity_memory_dtos.MemoryListView/$defs/MemoryContentView'
-          required:
-          - projection_kind
-          - memory_handle
-          - kind
-          - state
-          - audience
-          - sensitivity
-          - created_at
-          - review_at
-          - expires_at
-          - storage_impact
-          - count_impact
-          - consent_health
-          - content
-          title: MemoryBodyView
-          type: object
         MemoryConsentHealthState:
           enum:
           - current
           - review_due
           - stale
           - blocked
+          - unavailable
           type: string
         MemoryConsentHealthView:
           additionalProperties: false
@@ -20796,31 +21019,13 @@ components:
           - next_review_at
           title: MemoryConsentHealthView
           type: object
-        MemoryContentView:
-          discriminator:
-            mapping:
-              episodic: '#/components/schemas/tuntun_core.api.identity_memory_dtos.MemoryListView/$defs/EpisodicMemoryContentView'
-              policy: '#/components/schemas/tuntun_core.api.identity_memory_dtos.MemoryListView/$defs/PolicyMemoryContentView'
-              preference: '#/components/schemas/tuntun_core.api.identity_memory_dtos.MemoryListView/$defs/PreferenceMemoryContentView'
-              procedural: '#/components/schemas/tuntun_core.api.identity_memory_dtos.MemoryListView/$defs/ProceduralMemoryContentView'
-              relational: '#/components/schemas/tuntun_core.api.identity_memory_dtos.MemoryListView/$defs/RelationalMemoryContentView'
-              semantic: '#/components/schemas/tuntun_core.api.identity_memory_dtos.MemoryListView/$defs/SemanticMemoryContentView'
-              working: '#/components/schemas/tuntun_core.api.identity_memory_dtos.MemoryListView/$defs/WorkingMemoryContentView'
-            propertyName: kind
-          oneOf:
-          - $ref: '#/components/schemas/tuntun_core.api.identity_memory_dtos.MemoryListView/$defs/WorkingMemoryContentView'
-          - $ref: '#/components/schemas/tuntun_core.api.identity_memory_dtos.MemoryListView/$defs/EpisodicMemoryContentView'
-          - $ref: '#/components/schemas/tuntun_core.api.identity_memory_dtos.MemoryListView/$defs/SemanticMemoryContentView'
-          - $ref: '#/components/schemas/tuntun_core.api.identity_memory_dtos.MemoryListView/$defs/PreferenceMemoryContentView'
-          - $ref: '#/components/schemas/tuntun_core.api.identity_memory_dtos.MemoryListView/$defs/ProceduralMemoryContentView'
-          - $ref: '#/components/schemas/tuntun_core.api.identity_memory_dtos.MemoryListView/$defs/RelationalMemoryContentView'
-          - $ref: '#/components/schemas/tuntun_core.api.identity_memory_dtos.MemoryListView/$defs/PolicyMemoryContentView'
         MemoryCountBand:
           enum:
           - none
           - single
           - few
           - many
+          - unavailable
           type: string
         MemoryCountImpactView:
           additionalProperties: false
@@ -20860,20 +21065,13 @@ components:
           - personal
           - high
           type: string
-        MemorySensitivityValue:
-          enum:
-          - public
-          - household
-          - personal
-          - sensitive
-          - restricted
-          type: string
         MemoryStorageBand:
           enum:
           - none
           - low
           - moderate
           - high
+          - unavailable
           type: string
         MemoryStorageImpactView:
           additionalProperties: false
@@ -20888,15 +21086,6 @@ components:
           - pending_erasure
           title: MemoryStorageImpactView
           type: object
-        MemoryView:
-          discriminator:
-            mapping:
-              authorized_body: '#/components/schemas/tuntun_core.api.identity_memory_dtos.MemoryListView/$defs/MemoryBodyView'
-              opaque_admin: '#/components/schemas/tuntun_core.api.identity_memory_dtos.MemoryListView/$defs/OpaqueAdminMemoryView'
-            propertyName: projection_kind
-          oneOf:
-          - $ref: '#/components/schemas/tuntun_core.api.identity_memory_dtos.MemoryListView/$defs/OpaqueAdminMemoryView'
-          - $ref: '#/components/schemas/tuntun_core.api.identity_memory_dtos.MemoryListView/$defs/MemoryBodyView'
         OpaqueAdminMemoryView:
           additionalProperties: false
           properties:
@@ -20953,193 +21142,16 @@ components:
           minLength: 16
           pattern: ^memh_v1_[A-Za-z0-9_]+$
           type: string
-        OpaqueParticipantHandle:
-          maxLength: 128
-          minLength: 16
-          pattern: ^parth_v1_[A-Za-z0-9_]+$
-          type: string
-        OpaqueProfileHandle:
-          maxLength: 128
-          minLength: 16
-          pattern: ^profh_v1_[A-Za-z0-9_]+$
-          type: string
         OwnerApiCursor:
           maxLength: 512
           minLength: 1
           pattern: ^[A-Za-z0-9._~:/?#\[\]@!$&'()*+,;=%-]+$
           type: string
-        PolicyMemoryContentView:
-          additionalProperties: false
-          properties:
-            kind:
-              const: policy
-              title: Kind
-              type: string
-            key:
-              $ref: '#/components/schemas/tuntun_core.api.identity_memory_dtos.MemoryListView/$defs/SafeMemoryText128'
-            value:
-              anyOf:
-              - $ref: '#/components/schemas/tuntun_core.api.identity_memory_dtos.MemoryListView/$defs/SafeMemoryText2000'
-              - type: boolean
-              - type: integer
-              title: Value
-          required:
-          - kind
-          - key
-          - value
-          title: PolicyMemoryContentView
-          type: object
-        PreferenceMemoryContentView:
-          additionalProperties: false
-          properties:
-            kind:
-              const: preference
-              title: Kind
-              type: string
-            category:
-              $ref: '#/components/schemas/tuntun_core.api.identity_memory_dtos.MemoryListView/$defs/SafeMemoryText128'
-            key:
-              $ref: '#/components/schemas/tuntun_core.api.identity_memory_dtos.MemoryListView/$defs/SafeMemoryText128'
-            value:
-              $ref: '#/components/schemas/tuntun_core.api.identity_memory_dtos.MemoryListView/$defs/SafeMemoryText2000'
-            strength_micros:
-              maximum: 1000000
-              minimum: 0
-              title: Strength Micros
-              type: integer
-          required:
-          - kind
-          - category
-          - key
-          - value
-          - strength_micros
-          title: PreferenceMemoryContentView
-          type: object
-        ProceduralMemoryContentView:
-          additionalProperties: false
-          properties:
-            kind:
-              const: procedural
-              title: Kind
-              type: string
-            name:
-              $ref: '#/components/schemas/tuntun_core.api.identity_memory_dtos.MemoryListView/$defs/SafeMemoryText256'
-            steps:
-              items:
-                maxLength: 512
-                minLength: 1
-                pattern: ^[^\x00-\x1F\x7F]*$
-                type: string
-              maxItems: 32
-              minItems: 1
-              title: Steps
-              type: array
-            tool_label:
-              anyOf:
-              - $ref: '#/components/schemas/tuntun_core.api.identity_memory_dtos.MemoryListView/$defs/SafeMemoryText128'
-              - type: 'null'
-              default: null
-          required:
-          - kind
-          - name
-          - steps
-          title: ProceduralMemoryContentView
-          type: object
-        RelationalMemoryContentView:
-          additionalProperties: false
-          properties:
-            kind:
-              const: relational
-              title: Kind
-              type: string
-            subject_profile_handle:
-              $ref: '#/components/schemas/tuntun_core.api.identity_memory_dtos.MemoryListView/$defs/OpaqueProfileHandle'
-            relation:
-              $ref: '#/components/schemas/tuntun_core.api.identity_memory_dtos.MemoryListView/$defs/SafeMemoryText128'
-            object_profile_handle:
-              $ref: '#/components/schemas/tuntun_core.api.identity_memory_dtos.MemoryListView/$defs/OpaqueProfileHandle'
-            note:
-              anyOf:
-              - $ref: '#/components/schemas/tuntun_core.api.identity_memory_dtos.MemoryListView/$defs/SafeMemoryText1000'
-              - type: 'null'
-              default: null
-          required:
-          - kind
-          - subject_profile_handle
-          - relation
-          - object_profile_handle
-          title: RelationalMemoryContentView
-          type: object
-        SafeMemoryText1000:
-          maxLength: 1000
-          minLength: 1
-          pattern: ^[^\x00-\x1F\x7F]*$
-          type: string
-        SafeMemoryText128:
-          maxLength: 128
-          minLength: 1
-          pattern: ^[^\x00-\x1F\x7F]*$
-          type: string
-        SafeMemoryText2000:
-          maxLength: 2000
-          minLength: 1
-          pattern: ^[^\x00-\x1F\x7F]*$
-          type: string
-        SafeMemoryText256:
-          maxLength: 256
-          minLength: 1
-          pattern: ^[^\x00-\x1F\x7F]*$
-          type: string
-        SemanticMemoryContentView:
-          additionalProperties: false
-          properties:
-            kind:
-              const: semantic
-              title: Kind
-              type: string
-            subject:
-              $ref: '#/components/schemas/tuntun_core.api.identity_memory_dtos.MemoryListView/$defs/SafeMemoryText256'
-            predicate:
-              $ref: '#/components/schemas/tuntun_core.api.identity_memory_dtos.MemoryListView/$defs/SafeMemoryText128'
-            object:
-              $ref: '#/components/schemas/tuntun_core.api.identity_memory_dtos.MemoryListView/$defs/SafeMemoryText2000'
-          required:
-          - kind
-          - subject
-          - predicate
-          - object
-          title: SemanticMemoryContentView
-          type: object
-        WorkingMemoryContentView:
-          additionalProperties: false
-          properties:
-            kind:
-              const: working
-              title: Kind
-              type: string
-            state_summary:
-              $ref: '#/components/schemas/tuntun_core.api.identity_memory_dtos.MemoryListView/$defs/SafeMemoryText2000'
-            unresolved_intents:
-              items:
-                maxLength: 256
-                minLength: 1
-                pattern: ^[^\x00-\x1F\x7F]*$
-                type: string
-              maxItems: 8
-              minItems: 0
-              title: Unresolved Intents
-              type: array
-          required:
-          - kind
-          - state_summary
-          - unresolved_intents
-          title: WorkingMemoryContentView
-          type: object
       additionalProperties: false
       properties:
         items:
           items:
-            $ref: '#/components/schemas/tuntun_core.api.identity_memory_dtos.MemoryListView/$defs/MemoryView'
+            $ref: '#/components/schemas/tuntun_core.api.identity_memory_dtos.MemoryListView/$defs/OpaqueAdminMemoryView'
           maxItems: 100
           minItems: 0
           title: Items
@@ -21161,6 +21173,7 @@ components:
           - low
           - moderate
           - high
+          - unavailable
           type: string
       additionalProperties: false
       properties:
@@ -21191,6 +21204,7 @@ components:
           - review_due
           - stale
           - blocked
+          - unavailable
           type: string
         MemoryConsentHealthView:
           additionalProperties: false
@@ -21214,6 +21228,7 @@ components:
           - single
           - few
           - many
+          - unavailable
           type: string
         MemoryCountImpactView:
           additionalProperties: false
@@ -21259,6 +21274,7 @@ components:
           - low
           - moderate
           - high
+          - unavailable
           type: string
         MemoryStorageImpactView:
           additionalProperties: false
@@ -21951,12 +21967,28 @@ components:
       - scope
       title: BackupCreateRequest
       type: object
+    tuntun_core.api.lifecycle_dtos.BackupFilter:
+      $defs:
+        OpaqueLifecycleCursor:
+          maxLength: 512
+          minLength: 16
+          pattern: ^curh_v1_[A-Za-z0-9_]+$
+          type: string
+      additionalProperties: false
+      properties:
+        cursor:
+          anyOf:
+          - $ref: '#/components/schemas/tuntun_core.api.lifecycle_dtos.BackupFilter/$defs/OpaqueLifecycleCursor'
+          - type: 'null'
+          default: null
+      title: BackupFilter
+      type: object
     tuntun_core.api.lifecycle_dtos.BackupListView:
       $defs:
         BackupConfirmationLabel:
           maxLength: 128
           minLength: 8
-          pattern: ^backup-[A-Za-z0-9][A-Za-z0-9._-]{0,120}$
+          pattern: ^(?:backup-[A-Za-z0-9][A-Za-z0-9._-]{0,120}|post-deletion-[0-9a-f]{12}-[0-9a-f]{12})$
           type: string
         BackupIntegrityState:
           enum:
@@ -21983,7 +22015,9 @@ components:
             backup_handle:
               $ref: '#/components/schemas/tuntun_core.api.lifecycle_dtos.BackupListView/$defs/OpaqueBackupHandle'
             confirmation_label:
-              $ref: '#/components/schemas/tuntun_core.api.lifecycle_dtos.BackupListView/$defs/BackupConfirmationLabel'
+              anyOf:
+              - $ref: '#/components/schemas/tuntun_core.api.lifecycle_dtos.BackupListView/$defs/BackupConfirmationLabel'
+              - type: 'null'
             state:
               $ref: '#/components/schemas/tuntun_core.api.lifecycle_dtos.BackupListView/$defs/BackupLifecycleState'
             created_at:
@@ -22003,9 +22037,13 @@ components:
               - type: 'null'
               title: Expires At
             size_band:
-              $ref: '#/components/schemas/tuntun_core.api.lifecycle_dtos.BackupListView/$defs/LifecycleSizeBand'
+              anyOf:
+              - $ref: '#/components/schemas/tuntun_core.api.lifecycle_dtos.BackupListView/$defs/LifecycleSizeBand'
+              - type: 'null'
             chunk_count_band:
-              $ref: '#/components/schemas/tuntun_core.api.lifecycle_dtos.BackupListView/$defs/LifecycleCountBand'
+              anyOf:
+              - $ref: '#/components/schemas/tuntun_core.api.lifecycle_dtos.BackupListView/$defs/LifecycleCountBand'
+              - type: 'null'
             integrity_state:
               $ref: '#/components/schemas/tuntun_core.api.lifecycle_dtos.BackupListView/$defs/BackupIntegrityState'
             manifest_hash_hex:
@@ -22077,7 +22115,7 @@ components:
         BackupConfirmationLabel:
           maxLength: 128
           minLength: 8
-          pattern: ^backup-[A-Za-z0-9][A-Za-z0-9._-]{0,120}$
+          pattern: ^(?:backup-[A-Za-z0-9][A-Za-z0-9._-]{0,120}|post-deletion-[0-9a-f]{12}-[0-9a-f]{12})$
           type: string
       additionalProperties: false
       properties:
@@ -22104,7 +22142,7 @@ components:
         BackupConfirmationLabel:
           maxLength: 128
           minLength: 8
-          pattern: ^backup-[A-Za-z0-9][A-Za-z0-9._-]{0,120}$
+          pattern: ^(?:backup-[A-Za-z0-9][A-Za-z0-9._-]{0,120}|post-deletion-[0-9a-f]{12}-[0-9a-f]{12})$
           type: string
         BackupIntegrityState:
           enum:
@@ -22154,7 +22192,9 @@ components:
         backup_handle:
           $ref: '#/components/schemas/tuntun_core.api.lifecycle_dtos.BackupSummaryView/$defs/OpaqueBackupHandle'
         confirmation_label:
-          $ref: '#/components/schemas/tuntun_core.api.lifecycle_dtos.BackupSummaryView/$defs/BackupConfirmationLabel'
+          anyOf:
+          - $ref: '#/components/schemas/tuntun_core.api.lifecycle_dtos.BackupSummaryView/$defs/BackupConfirmationLabel'
+          - type: 'null'
         state:
           $ref: '#/components/schemas/tuntun_core.api.lifecycle_dtos.BackupSummaryView/$defs/BackupLifecycleState'
         created_at:
@@ -22174,9 +22214,13 @@ components:
           - type: 'null'
           title: Expires At
         size_band:
-          $ref: '#/components/schemas/tuntun_core.api.lifecycle_dtos.BackupSummaryView/$defs/LifecycleSizeBand'
+          anyOf:
+          - $ref: '#/components/schemas/tuntun_core.api.lifecycle_dtos.BackupSummaryView/$defs/LifecycleSizeBand'
+          - type: 'null'
         chunk_count_band:
-          $ref: '#/components/schemas/tuntun_core.api.lifecycle_dtos.BackupSummaryView/$defs/LifecycleCountBand'
+          anyOf:
+          - $ref: '#/components/schemas/tuntun_core.api.lifecycle_dtos.BackupSummaryView/$defs/LifecycleCountBand'
+          - type: 'null'
         integrity_state:
           $ref: '#/components/schemas/tuntun_core.api.lifecycle_dtos.BackupSummaryView/$defs/BackupIntegrityState'
         manifest_hash_hex:
@@ -22279,7 +22323,7 @@ components:
         BackupConfirmationLabel:
           maxLength: 128
           minLength: 8
-          pattern: ^backup-[A-Za-z0-9][A-Za-z0-9._-]{0,120}$
+          pattern: ^(?:backup-[A-Za-z0-9][A-Za-z0-9._-]{0,120}|post-deletion-[0-9a-f]{12}-[0-9a-f]{12})$
           type: string
         BackupIntegrityState:
           enum:
@@ -22964,6 +23008,195 @@ components:
       - updated_at
       title: ReachyView
       type: object
+    tuntun_core.api.operational_read_dtos.OwnerAccessStatusView:
+      $defs:
+        UtcDatetime:
+          format: date-time
+          type: string
+      additionalProperties: false
+      properties:
+        access_mode:
+          const: loopback
+          title: Access Mode
+          type: string
+        lan_https:
+          title: Lan Https
+          type: 'null'
+        observed_at:
+          $ref: '#/components/schemas/tuntun_core.api.operational_read_dtos.OwnerAccessStatusView/$defs/UtcDatetime'
+      required:
+      - access_mode
+      - lan_https
+      - observed_at
+      title: OwnerAccessStatusView
+      type: object
+    tuntun_core.api.operational_read_dtos.OwnerOfflineStatusView:
+      $defs:
+        DisplayText:
+          maxLength: 256
+          minLength: 1
+          type: string
+        OfflineAsrInitializationState:
+          enum:
+          - not_configured
+          - unverified
+          - checking
+          - ready
+          - unavailable
+          - stale
+          - stopped
+          type: string
+        OfflinePromptOptionView:
+          additionalProperties: false
+          properties:
+            prompt_id:
+              enum:
+              - guest_cloud_stt
+              - guest_cloud_reasoning
+              - guest_cloud_tts
+              title: Prompt Id
+              type: string
+            language:
+              enum:
+              - en
+              - hi
+              - hinglish
+              title: Language
+              type: string
+            catalog_version:
+              const: guest-1
+              title: Catalog Version
+              type: string
+            display_text:
+              $ref: '#/components/schemas/tuntun_core.api.operational_read_dtos.OwnerOfflineStatusView/$defs/DisplayText'
+          required:
+          - prompt_id
+          - language
+          - catalog_version
+          - display_text
+          title: OfflinePromptOptionView
+          type: object
+        UtcDatetime:
+          format: date-time
+          type: string
+      additionalProperties: false
+      properties:
+        state:
+          enum:
+          - ready
+          - privacy_blocked
+          - unavailable
+          title: State
+          type: string
+        initialization_state:
+          $ref: '#/components/schemas/tuntun_core.api.operational_read_dtos.OwnerOfflineStatusView/$defs/OfflineAsrInitializationState'
+        offline_asr_available:
+          title: Offline Asr Available
+          type: boolean
+        privacy_closed:
+          anyOf:
+          - type: boolean
+          - type: 'null'
+          title: Privacy Closed
+        asr_observed_at:
+          $ref: '#/components/schemas/tuntun_core.api.operational_read_dtos.OwnerOfflineStatusView/$defs/UtcDatetime'
+        observed_at:
+          $ref: '#/components/schemas/tuntun_core.api.operational_read_dtos.OwnerOfflineStatusView/$defs/UtcDatetime'
+        prompt_catalog_version:
+          const: guest-1
+          title: Prompt Catalog Version
+          type: string
+        prompt_tests:
+          items:
+            $ref: '#/components/schemas/tuntun_core.api.operational_read_dtos.OwnerOfflineStatusView/$defs/OfflinePromptOptionView'
+          maxItems: 9
+          minItems: 9
+          title: Prompt Tests
+          type: array
+      required:
+      - state
+      - initialization_state
+      - offline_asr_available
+      - privacy_closed
+      - asr_observed_at
+      - observed_at
+      - prompt_catalog_version
+      - prompt_tests
+      title: OwnerOfflineStatusView
+      type: object
+    tuntun_core.api.operational_read_dtos.OwnerReachyStatusView:
+      $defs:
+        DisplayText:
+          maxLength: 256
+          minLength: 1
+          type: string
+        ReachyGestureId:
+          const: nod
+          type: string
+        ReachyGestureOptionView:
+          additionalProperties: false
+          properties:
+            gesture:
+              $ref: '#/components/schemas/tuntun_core.api.operational_read_dtos.OwnerReachyStatusView/$defs/ReachyGestureId'
+            display_text:
+              $ref: '#/components/schemas/tuntun_core.api.operational_read_dtos.OwnerReachyStatusView/$defs/DisplayText'
+          required:
+          - gesture
+          - display_text
+          title: ReachyGestureOptionView
+          type: object
+        ReachyState:
+          enum:
+          - not_configured
+          - ready
+          - privacy_blocked
+          - unavailable
+          - degraded
+          type: string
+        UtcDatetime:
+          format: date-time
+          type: string
+      additionalProperties: false
+      properties:
+        state:
+          $ref: '#/components/schemas/tuntun_core.api.operational_read_dtos.OwnerReachyStatusView/$defs/ReachyState'
+        transport_configured:
+          title: Transport Configured
+          type: boolean
+        transport_ready:
+          anyOf:
+          - type: boolean
+          - type: 'null'
+          title: Transport Ready
+        authenticated_session_available:
+          anyOf:
+          - type: boolean
+          - type: 'null'
+          title: Authenticated Session Available
+        privacy_closed:
+          anyOf:
+          - type: boolean
+          - type: 'null'
+          title: Privacy Closed
+        gesture_tests:
+          items:
+            $ref: '#/components/schemas/tuntun_core.api.operational_read_dtos.OwnerReachyStatusView/$defs/ReachyGestureOptionView'
+          maxItems: 8
+          minItems: 1
+          title: Gesture Tests
+          type: array
+        observed_at:
+          $ref: '#/components/schemas/tuntun_core.api.operational_read_dtos.OwnerReachyStatusView/$defs/UtcDatetime'
+      required:
+      - state
+      - transport_configured
+      - transport_ready
+      - authenticated_session_available
+      - privacy_closed
+      - gesture_tests
+      - observed_at
+      title: OwnerReachyStatusView
+      type: object
     tuntun_core.api.owner_admin_dtos.ApprovalDecisionFields:
       additionalProperties: false
       properties:
@@ -23085,6 +23318,7 @@ components:
           - medium
           - high
           - critical
+          - unavailable
           type: string
         ApprovalState:
           enum:
@@ -23092,6 +23326,7 @@ components:
           - approved
           - rejected
           - expired
+          - closed
           type: string
         OpaquePageCursor:
           maxLength: 512
@@ -23141,6 +23376,7 @@ components:
           - single
           - few
           - many
+          - unavailable
           type: string
         ApprovalHandle:
           maxLength: 128
@@ -23161,6 +23397,7 @@ components:
           - medium
           - high
           - critical
+          - unavailable
           type: string
         ApprovalSensitivityBand:
           enum:
@@ -23168,6 +23405,7 @@ components:
           - moderate
           - high
           - restricted
+          - unavailable
           type: string
         ApprovalState:
           enum:
@@ -23175,6 +23413,7 @@ components:
           - approved
           - rejected
           - expired
+          - closed
           type: string
         ApprovalStorageImpact:
           enum:
@@ -23182,6 +23421,7 @@ components:
           - low
           - moderate
           - high
+          - unavailable
           type: string
         ApprovalSummaryView:
           additionalProperties: false
@@ -23279,6 +23519,7 @@ components:
           - single
           - few
           - many
+          - unavailable
           type: string
         ApprovalHandle:
           maxLength: 128
@@ -23299,6 +23540,7 @@ components:
           - medium
           - high
           - critical
+          - unavailable
           type: string
         ApprovalSensitivityBand:
           enum:
@@ -23306,6 +23548,7 @@ components:
           - moderate
           - high
           - restricted
+          - unavailable
           type: string
         ApprovalState:
           enum:
@@ -23313,6 +23556,7 @@ components:
           - approved
           - rejected
           - expired
+          - closed
           type: string
         ApprovalStorageImpact:
           enum:
@@ -23320,6 +23564,7 @@ components:
           - low
           - moderate
           - high
+          - unavailable
           type: string
         ConsentHealth:
           enum:
@@ -23395,6 +23640,7 @@ components:
           - single
           - few
           - many
+          - unavailable
           type: string
         ApprovalHandle:
           maxLength: 128
@@ -23415,6 +23661,7 @@ components:
           - medium
           - high
           - critical
+          - unavailable
           type: string
         ApprovalSensitivityBand:
           enum:
@@ -23422,6 +23669,7 @@ components:
           - moderate
           - high
           - restricted
+          - unavailable
           type: string
         ApprovalState:
           enum:
@@ -23429,6 +23677,7 @@ components:
           - approved
           - rejected
           - expired
+          - closed
           type: string
         ApprovalStorageImpact:
           enum:
@@ -23436,6 +23685,7 @@ components:
           - low
           - moderate
           - high
+          - unavailable
           type: string
         ConsentHealth:
           enum:
@@ -24743,6 +24993,7 @@ components:
           - cloud_tts
           - web_search
           - child_durable_memory_v1
+          - private_beta_child_trial
           title: ConsentPurpose
           type: string
       additionalProperties: false
@@ -24784,6 +25035,7 @@ components:
           - cloud_tts
           - web_search
           - child_durable_memory_v1
+          - private_beta_child_trial
           title: ConsentPurpose
           type: string
       additionalProperties: false
@@ -24808,6 +25060,15 @@ components:
       type: object
     tuntun_core.api.profile_consent_dtos.ConsentListView:
       $defs:
+        ConsentListState:
+          enum:
+          - granted
+          - revoked
+          - expired
+          - missing
+          - not_yet_valid
+          - authority_changed
+          type: string
         ConsentPurpose:
           enum:
           - face
@@ -24818,14 +25079,8 @@ components:
           - cloud_tts
           - web_search
           - child_durable_memory_v1
+          - private_beta_child_trial
           title: ConsentPurpose
-          type: string
-        ConsentState:
-          enum:
-          - granted
-          - revoked
-          - expired
-          - missing
           type: string
         ConsentView:
           additionalProperties: false
@@ -24833,7 +25088,7 @@ components:
             purpose:
               $ref: '#/components/schemas/tuntun_core.api.profile_consent_dtos.ConsentListView/$defs/ConsentPurpose'
             state:
-              $ref: '#/components/schemas/tuntun_core.api.profile_consent_dtos.ConsentListView/$defs/ConsentState'
+              $ref: '#/components/schemas/tuntun_core.api.profile_consent_dtos.ConsentListView/$defs/ConsentListState'
             display_text:
               $ref: '#/components/schemas/tuntun_core.api.profile_consent_dtos.ConsentListView/$defs/DisplayText'
             granted_at:
@@ -24851,9 +25106,11 @@ components:
               default: null
               title: Expires At
             updated_at:
-              format: date-time
+              anyOf:
+              - format: date-time
+                type: string
+              - type: 'null'
               title: Updated At
-              type: string
           required:
           - purpose
           - state
@@ -24900,6 +25157,7 @@ components:
           - cloud_tts
           - web_search
           - child_durable_memory_v1
+          - private_beta_child_trial
           title: ConsentPurpose
           type: string
         ConsentState:
@@ -24989,6 +25247,15 @@ components:
       type: object
     tuntun_core.api.profile_consent_dtos.ConsentView:
       $defs:
+        ConsentListState:
+          enum:
+          - granted
+          - revoked
+          - expired
+          - missing
+          - not_yet_valid
+          - authority_changed
+          type: string
         ConsentPurpose:
           enum:
           - face
@@ -24999,14 +25266,8 @@ components:
           - cloud_tts
           - web_search
           - child_durable_memory_v1
+          - private_beta_child_trial
           title: ConsentPurpose
-          type: string
-        ConsentState:
-          enum:
-          - granted
-          - revoked
-          - expired
-          - missing
           type: string
         DisplayText:
           maxLength: 256
@@ -25018,7 +25279,7 @@ components:
         purpose:
           $ref: '#/components/schemas/tuntun_core.api.profile_consent_dtos.ConsentView/$defs/ConsentPurpose'
         state:
-          $ref: '#/components/schemas/tuntun_core.api.profile_consent_dtos.ConsentView/$defs/ConsentState'
+          $ref: '#/components/schemas/tuntun_core.api.profile_consent_dtos.ConsentView/$defs/ConsentListState'
         display_text:
           $ref: '#/components/schemas/tuntun_core.api.profile_consent_dtos.ConsentView/$defs/DisplayText'
         granted_at:
@@ -25036,9 +25297,11 @@ components:
           default: null
           title: Expires At
         updated_at:
-          format: date-time
+          anyOf:
+          - format: date-time
+            type: string
+          - type: 'null'
           title: Updated At
-          type: string
       required:
       - purpose
       - state
@@ -25157,12 +25420,10 @@ components:
     tuntun_core.api.profile_consent_dtos.ProfileExportFields:
       $defs:
         ProfileExportFormat:
-          const: json
+          const: ttbk
           type: string
         ProfileExportScope:
-          enum:
-          - profile_metadata
-          - profile_and_consent_status
+          const: whole_profile
           type: string
       additionalProperties: false
       properties:
@@ -25190,12 +25451,10 @@ components:
           title: ProfileExportFields
           type: object
         ProfileExportFormat:
-          const: json
+          const: ttbk
           type: string
         ProfileExportScope:
-          enum:
-          - profile_metadata
-          - profile_and_consent_status
+          const: whole_profile
           type: string
       additionalProperties: false
       properties:
@@ -25209,11 +25468,18 @@ components:
             type: string
           - type: 'null'
           title: Step Up Grant Id
+        exact_label:
+          maxLength: 128
+          minLength: 1
+          pattern: ^[^\x00-\x1f\x7f-\x9f]+$
+          title: Exact Label
+          type: string
         desired_export:
           $ref: '#/components/schemas/tuntun_core.api.profile_consent_dtos.ProfileExportRequest/$defs/ProfileExportFields'
       required:
       - idempotency_key
       - step_up_grant_id
+      - exact_label
       - desired_export
       title: ProfileExportRequest
       type: object
@@ -25562,6 +25828,1037 @@ components:
       - occurred_at
       - summary
       title: StatusEventView
+      type: object
+    tuntun_core.api.provider_budget_read_dtos.OwnerActivationEvidenceView:
+      $defs:
+        ActivationState:
+          enum:
+          - current
+          - missing
+          - unavailable
+          - not_required
+          type: string
+        UtcDatetime:
+          format: date-time
+          type: string
+      additionalProperties: false
+      properties:
+        state:
+          $ref: '#/components/schemas/tuntun_core.api.provider_budget_read_dtos.OwnerActivationEvidenceView/$defs/ActivationState'
+        issued_at:
+          anyOf:
+          - $ref: '#/components/schemas/tuntun_core.api.provider_budget_read_dtos.OwnerActivationEvidenceView/$defs/UtcDatetime'
+          - type: 'null'
+        expires_at:
+          anyOf:
+          - $ref: '#/components/schemas/tuntun_core.api.provider_budget_read_dtos.OwnerActivationEvidenceView/$defs/UtcDatetime'
+          - type: 'null'
+      required:
+      - state
+      - issued_at
+      - expires_at
+      title: OwnerActivationEvidenceView
+      type: object
+    tuntun_core.api.provider_budget_read_dtos.OwnerBudgetFreezeView:
+      $defs:
+        FreezeReasonCode:
+          enum:
+          - provider_usage_partial_unknown_overage
+          - provider_usage_missing_unknown_overage
+          - provider_usage_out_of_range_unknown_overage
+          - budget_total_missing_unknown_overage
+          - budget_total_invalid_unknown_overage
+          - hard_cap_actual_exceeded
+          - estimate_overrun
+          - privacy_shield
+          - deployment_lifecycle
+          type: string
+        FreezeState:
+          enum:
+          - none
+          - present
+          - invalid
+          - unavailable
+          type: string
+        UtcDatetime:
+          format: date-time
+          type: string
+      additionalProperties: false
+      properties:
+        state:
+          $ref: '#/components/schemas/tuntun_core.api.provider_budget_read_dtos.OwnerBudgetFreezeView/$defs/FreezeState'
+        reason_code:
+          anyOf:
+          - $ref: '#/components/schemas/tuntun_core.api.provider_budget_read_dtos.OwnerBudgetFreezeView/$defs/FreezeReasonCode'
+          - type: 'null'
+        recorded_at:
+          anyOf:
+          - $ref: '#/components/schemas/tuntun_core.api.provider_budget_read_dtos.OwnerBudgetFreezeView/$defs/UtcDatetime'
+          - type: 'null'
+      required:
+      - state
+      - reason_code
+      - recorded_at
+      title: OwnerBudgetFreezeView
+      type: object
+    tuntun_core.api.provider_budget_read_dtos.OwnerBudgetView:
+      $defs:
+        AccountingState:
+          enum:
+          - recorded
+          - unknown
+          - unavailable
+          type: string
+        AggregateMicrosSgd:
+          maximum: 9000000000000000
+          minimum: 0
+          type: integer
+        BudgetState:
+          enum:
+          - ok
+          - soft_warning
+          - hard_stopped
+          - unavailable
+          type: string
+        FreezeReasonCode:
+          enum:
+          - provider_usage_partial_unknown_overage
+          - provider_usage_missing_unknown_overage
+          - provider_usage_out_of_range_unknown_overage
+          - budget_total_missing_unknown_overage
+          - budget_total_invalid_unknown_overage
+          - hard_cap_actual_exceeded
+          - estimate_overrun
+          - privacy_shield
+          - deployment_lifecycle
+          type: string
+        FreezeState:
+          enum:
+          - none
+          - present
+          - invalid
+          - unavailable
+          type: string
+        OwnerBudgetFreezeView:
+          additionalProperties: false
+          properties:
+            state:
+              $ref: '#/components/schemas/tuntun_core.api.provider_budget_read_dtos.OwnerBudgetView/$defs/FreezeState'
+            reason_code:
+              anyOf:
+              - $ref: '#/components/schemas/tuntun_core.api.provider_budget_read_dtos.OwnerBudgetView/$defs/FreezeReasonCode'
+              - type: 'null'
+            recorded_at:
+              anyOf:
+              - $ref: '#/components/schemas/tuntun_core.api.provider_budget_read_dtos.OwnerBudgetView/$defs/UtcDatetime'
+              - type: 'null'
+          required:
+          - state
+          - reason_code
+          - recorded_at
+          title: OwnerBudgetFreezeView
+          type: object
+        PriceState:
+          enum:
+          - current
+          - missing
+          - stale
+          - not_yet_valid
+          - ambiguous
+          - invalid
+          type: string
+        ReviewState:
+          enum:
+          - missing
+          - invalid
+          - not_yet_valid
+          - stale
+          - not_covered
+          - unavailable
+          - drifted
+          - current
+          type: string
+        UtcDatetime:
+          format: date-time
+          type: string
+      additionalProperties: false
+      properties:
+        generated_at:
+          $ref: '#/components/schemas/tuntun_core.api.provider_budget_read_dtos.OwnerBudgetView/$defs/UtcDatetime'
+        month_key:
+          pattern: ^[0-9]{4}-(?:0[1-9]|1[0-2])$
+          title: Month Key
+          type: string
+        timezone:
+          const: Asia/Singapore
+          title: Timezone
+          type: string
+        soft_limit_micros_sgd:
+          maximum: 150000000
+          minimum: 0
+          title: Soft Limit Micros Sgd
+          type: integer
+        hard_limit_micros_sgd:
+          maximum: 150000000
+          minimum: 0
+          title: Hard Limit Micros Sgd
+          type: integer
+        spent_micros_sgd:
+          anyOf:
+          - $ref: '#/components/schemas/tuntun_core.api.provider_budget_read_dtos.OwnerBudgetView/$defs/AggregateMicrosSgd'
+          - type: 'null'
+        reserved_micros_sgd:
+          anyOf:
+          - $ref: '#/components/schemas/tuntun_core.api.provider_budget_read_dtos.OwnerBudgetView/$defs/AggregateMicrosSgd'
+          - type: 'null'
+        projected_micros_sgd:
+          anyOf:
+          - $ref: '#/components/schemas/tuntun_core.api.provider_budget_read_dtos.OwnerBudgetView/$defs/AggregateMicrosSgd'
+          - type: 'null'
+        accounting_state:
+          $ref: '#/components/schemas/tuntun_core.api.provider_budget_read_dtos.OwnerBudgetView/$defs/AccountingState'
+        freeze:
+          $ref: '#/components/schemas/tuntun_core.api.provider_budget_read_dtos.OwnerBudgetView/$defs/OwnerBudgetFreezeView'
+        state:
+          $ref: '#/components/schemas/tuntun_core.api.provider_budget_read_dtos.OwnerBudgetView/$defs/BudgetState'
+        provider_review_state:
+          $ref: '#/components/schemas/tuntun_core.api.provider_budget_read_dtos.OwnerBudgetView/$defs/ReviewState'
+        pricing_state:
+          $ref: '#/components/schemas/tuntun_core.api.provider_budget_read_dtos.OwnerBudgetView/$defs/PriceState'
+        updated_at:
+          title: Updated At
+          type: 'null'
+      required:
+      - generated_at
+      - month_key
+      - timezone
+      - soft_limit_micros_sgd
+      - hard_limit_micros_sgd
+      - spent_micros_sgd
+      - reserved_micros_sgd
+      - projected_micros_sgd
+      - accounting_state
+      - freeze
+      - state
+      - provider_review_state
+      - pricing_state
+      - updated_at
+      title: OwnerBudgetView
+      type: object
+    tuntun_core.api.provider_budget_read_dtos.OwnerFxEvidenceView:
+      $defs:
+        FxState:
+          enum:
+          - current
+          - missing
+          - stale
+          - not_yet_valid
+          - invalid
+          type: string
+        HexSha256:
+          pattern: ^[0-9a-f]{64}$
+          type: string
+        UtcDatetime:
+          format: date-time
+          type: string
+        Version:
+          maxLength: 128
+          minLength: 1
+          pattern: ^[^\x00-\x1f\x7f-\x9f]+$
+          type: string
+      additionalProperties: false
+      properties:
+        state:
+          $ref: '#/components/schemas/tuntun_core.api.provider_budget_read_dtos.OwnerFxEvidenceView/$defs/FxState'
+        fx_version:
+          anyOf:
+          - $ref: '#/components/schemas/tuntun_core.api.provider_budget_read_dtos.OwnerFxEvidenceView/$defs/Version'
+          - type: 'null'
+        effective_at:
+          anyOf:
+          - $ref: '#/components/schemas/tuntun_core.api.provider_budget_read_dtos.OwnerFxEvidenceView/$defs/UtcDatetime'
+          - type: 'null'
+        expires_at:
+          anyOf:
+          - $ref: '#/components/schemas/tuntun_core.api.provider_budget_read_dtos.OwnerFxEvidenceView/$defs/UtcDatetime'
+          - type: 'null'
+        source_sha256:
+          anyOf:
+          - $ref: '#/components/schemas/tuntun_core.api.provider_budget_read_dtos.OwnerFxEvidenceView/$defs/HexSha256'
+          - type: 'null'
+        micros_sgd_per_usd:
+          anyOf:
+          - maximum: 10000000
+            minimum: 1
+            type: integer
+          - type: 'null'
+          title: Micros Sgd Per Usd
+      required:
+      - state
+      - fx_version
+      - effective_at
+      - expires_at
+      - source_sha256
+      - micros_sgd_per_usd
+      title: OwnerFxEvidenceView
+      type: object
+    tuntun_core.api.provider_budget_read_dtos.OwnerPriceEvidenceView:
+      $defs:
+        HexSha256:
+          pattern: ^[0-9a-f]{64}$
+          type: string
+        PriceState:
+          enum:
+          - current
+          - missing
+          - stale
+          - not_yet_valid
+          - ambiguous
+          - invalid
+          type: string
+        UtcDatetime:
+          format: date-time
+          type: string
+        Version:
+          maxLength: 128
+          minLength: 1
+          pattern: ^[^\x00-\x1f\x7f-\x9f]+$
+          type: string
+      additionalProperties: false
+      properties:
+        state:
+          $ref: '#/components/schemas/tuntun_core.api.provider_budget_read_dtos.OwnerPriceEvidenceView/$defs/PriceState'
+        pricing_version:
+          anyOf:
+          - $ref: '#/components/schemas/tuntun_core.api.provider_budget_read_dtos.OwnerPriceEvidenceView/$defs/Version'
+          - type: 'null'
+        effective_at:
+          anyOf:
+          - $ref: '#/components/schemas/tuntun_core.api.provider_budget_read_dtos.OwnerPriceEvidenceView/$defs/UtcDatetime'
+          - type: 'null'
+        expires_at:
+          anyOf:
+          - $ref: '#/components/schemas/tuntun_core.api.provider_budget_read_dtos.OwnerPriceEvidenceView/$defs/UtcDatetime'
+          - type: 'null'
+        source_sha256:
+          anyOf:
+          - $ref: '#/components/schemas/tuntun_core.api.provider_budget_read_dtos.OwnerPriceEvidenceView/$defs/HexSha256'
+          - type: 'null'
+      required:
+      - state
+      - pricing_version
+      - effective_at
+      - expires_at
+      - source_sha256
+      title: OwnerPriceEvidenceView
+      type: object
+    tuntun_core.api.provider_budget_read_dtos.OwnerProviderListView:
+      $defs:
+        ActivationState:
+          enum:
+          - current
+          - missing
+          - unavailable
+          - not_required
+          type: string
+        FxState:
+          enum:
+          - current
+          - missing
+          - stale
+          - not_yet_valid
+          - invalid
+          type: string
+        HexSha256:
+          pattern: ^[0-9a-f]{64}$
+          type: string
+        ModelSlug:
+          maxLength: 128
+          minLength: 1
+          pattern: ^[A-Za-z0-9_.:-]+$
+          type: string
+        OwnerActivationEvidenceView:
+          additionalProperties: false
+          properties:
+            state:
+              $ref: '#/components/schemas/tuntun_core.api.provider_budget_read_dtos.OwnerProviderListView/$defs/ActivationState'
+            issued_at:
+              anyOf:
+              - $ref: '#/components/schemas/tuntun_core.api.provider_budget_read_dtos.OwnerProviderListView/$defs/UtcDatetime'
+              - type: 'null'
+            expires_at:
+              anyOf:
+              - $ref: '#/components/schemas/tuntun_core.api.provider_budget_read_dtos.OwnerProviderListView/$defs/UtcDatetime'
+              - type: 'null'
+          required:
+          - state
+          - issued_at
+          - expires_at
+          title: OwnerActivationEvidenceView
+          type: object
+        OwnerFxEvidenceView:
+          additionalProperties: false
+          properties:
+            state:
+              $ref: '#/components/schemas/tuntun_core.api.provider_budget_read_dtos.OwnerProviderListView/$defs/FxState'
+            fx_version:
+              anyOf:
+              - $ref: '#/components/schemas/tuntun_core.api.provider_budget_read_dtos.OwnerProviderListView/$defs/Version'
+              - type: 'null'
+            effective_at:
+              anyOf:
+              - $ref: '#/components/schemas/tuntun_core.api.provider_budget_read_dtos.OwnerProviderListView/$defs/UtcDatetime'
+              - type: 'null'
+            expires_at:
+              anyOf:
+              - $ref: '#/components/schemas/tuntun_core.api.provider_budget_read_dtos.OwnerProviderListView/$defs/UtcDatetime'
+              - type: 'null'
+            source_sha256:
+              anyOf:
+              - $ref: '#/components/schemas/tuntun_core.api.provider_budget_read_dtos.OwnerProviderListView/$defs/HexSha256'
+              - type: 'null'
+            micros_sgd_per_usd:
+              anyOf:
+              - maximum: 10000000
+                minimum: 1
+                type: integer
+              - type: 'null'
+              title: Micros Sgd Per Usd
+          required:
+          - state
+          - fx_version
+          - effective_at
+          - expires_at
+          - source_sha256
+          - micros_sgd_per_usd
+          title: OwnerFxEvidenceView
+          type: object
+        OwnerPriceEvidenceView:
+          additionalProperties: false
+          properties:
+            state:
+              $ref: '#/components/schemas/tuntun_core.api.provider_budget_read_dtos.OwnerProviderListView/$defs/PriceState'
+            pricing_version:
+              anyOf:
+              - $ref: '#/components/schemas/tuntun_core.api.provider_budget_read_dtos.OwnerProviderListView/$defs/Version'
+              - type: 'null'
+            effective_at:
+              anyOf:
+              - $ref: '#/components/schemas/tuntun_core.api.provider_budget_read_dtos.OwnerProviderListView/$defs/UtcDatetime'
+              - type: 'null'
+            expires_at:
+              anyOf:
+              - $ref: '#/components/schemas/tuntun_core.api.provider_budget_read_dtos.OwnerProviderListView/$defs/UtcDatetime'
+              - type: 'null'
+            source_sha256:
+              anyOf:
+              - $ref: '#/components/schemas/tuntun_core.api.provider_budget_read_dtos.OwnerProviderListView/$defs/HexSha256'
+              - type: 'null'
+          required:
+          - state
+          - pricing_version
+          - effective_at
+          - expires_at
+          - source_sha256
+          title: OwnerPriceEvidenceView
+          type: object
+        OwnerProviderRouteView:
+          additionalProperties: false
+          properties:
+            purpose:
+              $ref: '#/components/schemas/tuntun_core.api.provider_budget_read_dtos.OwnerProviderListView/$defs/ProviderPurpose'
+            category:
+              $ref: '#/components/schemas/tuntun_core.api.provider_budget_read_dtos.OwnerProviderListView/$defs/ProviderCategory'
+            model:
+              $ref: '#/components/schemas/tuntun_core.api.provider_budget_read_dtos.OwnerProviderListView/$defs/ModelSlug'
+            availability:
+              $ref: '#/components/schemas/tuntun_core.api.provider_budget_read_dtos.OwnerProviderListView/$defs/ProviderRouteAvailability'
+            review_state:
+              $ref: '#/components/schemas/tuntun_core.api.provider_budget_read_dtos.OwnerProviderListView/$defs/ReviewState'
+            pricing:
+              $ref: '#/components/schemas/tuntun_core.api.provider_budget_read_dtos.OwnerProviderListView/$defs/OwnerPriceEvidenceView'
+            activation:
+              $ref: '#/components/schemas/tuntun_core.api.provider_budget_read_dtos.OwnerProviderListView/$defs/OwnerActivationEvidenceView'
+          required:
+          - purpose
+          - category
+          - model
+          - availability
+          - review_state
+          - pricing
+          - activation
+          title: OwnerProviderRouteView
+          type: object
+        OwnerProviderView:
+          additionalProperties: false
+          properties:
+            provider:
+              enum:
+              - openai
+              - qwen
+              title: Provider
+              type: string
+            configuration_enabled:
+              anyOf:
+              - type: boolean
+              - type: 'null'
+              title: Configuration Enabled
+            toggle_supported:
+              title: Toggle Supported
+              type: boolean
+            availability:
+              $ref: '#/components/schemas/tuntun_core.api.provider_budget_read_dtos.OwnerProviderListView/$defs/ProviderAvailability'
+            review:
+              anyOf:
+              - $ref: '#/components/schemas/tuntun_core.api.provider_budget_read_dtos.OwnerProviderListView/$defs/OwnerReviewEvidenceView'
+              - type: 'null'
+            routes:
+              items:
+                $ref: '#/components/schemas/tuntun_core.api.provider_budget_read_dtos.OwnerProviderListView/$defs/OwnerProviderRouteView'
+              maxItems: 3
+              title: Routes
+              type: array
+            updated_at:
+              title: Updated At
+              type: 'null'
+          required:
+          - provider
+          - configuration_enabled
+          - toggle_supported
+          - availability
+          - review
+          - routes
+          - updated_at
+          title: OwnerProviderView
+          type: object
+        OwnerReviewEvidenceView:
+          additionalProperties: false
+          properties:
+            state:
+              $ref: '#/components/schemas/tuntun_core.api.provider_budget_read_dtos.OwnerProviderListView/$defs/ReviewState'
+            reviewed_at:
+              anyOf:
+              - $ref: '#/components/schemas/tuntun_core.api.provider_budget_read_dtos.OwnerProviderListView/$defs/UtcDatetime'
+              - type: 'null'
+            expires_at:
+              anyOf:
+              - $ref: '#/components/schemas/tuntun_core.api.provider_budget_read_dtos.OwnerProviderListView/$defs/UtcDatetime'
+              - type: 'null'
+            source_sha256:
+              anyOf:
+              - $ref: '#/components/schemas/tuntun_core.api.provider_budget_read_dtos.OwnerProviderListView/$defs/HexSha256'
+              - type: 'null'
+            dashboard_sha256:
+              anyOf:
+              - $ref: '#/components/schemas/tuntun_core.api.provider_budget_read_dtos.OwnerProviderListView/$defs/HexSha256'
+              - type: 'null'
+            hard_limit_micros_usd:
+              anyOf:
+              - maximum: 100000000
+                minimum: 1
+                type: integer
+              - type: 'null'
+              title: Hard Limit Micros Usd
+          required:
+          - state
+          - reviewed_at
+          - expires_at
+          - source_sha256
+          - dashboard_sha256
+          - hard_limit_micros_usd
+          title: OwnerReviewEvidenceView
+          type: object
+        PriceState:
+          enum:
+          - current
+          - missing
+          - stale
+          - not_yet_valid
+          - ambiguous
+          - invalid
+          type: string
+        ProviderAvailability:
+          enum:
+          - ready
+          - blocked
+          - disabled
+          - unavailable
+          type: string
+        ProviderCategory:
+          enum:
+          - stt
+          - llm
+          - tts
+          type: string
+        ProviderPurpose:
+          enum:
+          - cloud_stt
+          - cloud_reasoning
+          - cloud_tts
+          type: string
+        ProviderRouteAvailability:
+          enum:
+          - ready
+          - blocked
+          - unavailable
+          type: string
+        ReviewState:
+          enum:
+          - missing
+          - invalid
+          - not_yet_valid
+          - stale
+          - not_covered
+          - unavailable
+          - drifted
+          - current
+          type: string
+        UtcDatetime:
+          format: date-time
+          type: string
+        Version:
+          maxLength: 128
+          minLength: 1
+          pattern: ^[^\x00-\x1f\x7f-\x9f]+$
+          type: string
+      additionalProperties: false
+      properties:
+        generated_at:
+          $ref: '#/components/schemas/tuntun_core.api.provider_budget_read_dtos.OwnerProviderListView/$defs/UtcDatetime'
+        runtime_identity_observed_at:
+          anyOf:
+          - $ref: '#/components/schemas/tuntun_core.api.provider_budget_read_dtos.OwnerProviderListView/$defs/UtcDatetime'
+          - type: 'null'
+        fx:
+          $ref: '#/components/schemas/tuntun_core.api.provider_budget_read_dtos.OwnerProviderListView/$defs/OwnerFxEvidenceView'
+        providers:
+          items:
+            $ref: '#/components/schemas/tuntun_core.api.provider_budget_read_dtos.OwnerProviderListView/$defs/OwnerProviderView'
+          maxItems: 2
+          minItems: 1
+          title: Providers
+          type: array
+      required:
+      - generated_at
+      - runtime_identity_observed_at
+      - fx
+      - providers
+      title: OwnerProviderListView
+      type: object
+    tuntun_core.api.provider_budget_read_dtos.OwnerProviderRouteView:
+      $defs:
+        ActivationState:
+          enum:
+          - current
+          - missing
+          - unavailable
+          - not_required
+          type: string
+        HexSha256:
+          pattern: ^[0-9a-f]{64}$
+          type: string
+        ModelSlug:
+          maxLength: 128
+          minLength: 1
+          pattern: ^[A-Za-z0-9_.:-]+$
+          type: string
+        OwnerActivationEvidenceView:
+          additionalProperties: false
+          properties:
+            state:
+              $ref: '#/components/schemas/tuntun_core.api.provider_budget_read_dtos.OwnerProviderRouteView/$defs/ActivationState'
+            issued_at:
+              anyOf:
+              - $ref: '#/components/schemas/tuntun_core.api.provider_budget_read_dtos.OwnerProviderRouteView/$defs/UtcDatetime'
+              - type: 'null'
+            expires_at:
+              anyOf:
+              - $ref: '#/components/schemas/tuntun_core.api.provider_budget_read_dtos.OwnerProviderRouteView/$defs/UtcDatetime'
+              - type: 'null'
+          required:
+          - state
+          - issued_at
+          - expires_at
+          title: OwnerActivationEvidenceView
+          type: object
+        OwnerPriceEvidenceView:
+          additionalProperties: false
+          properties:
+            state:
+              $ref: '#/components/schemas/tuntun_core.api.provider_budget_read_dtos.OwnerProviderRouteView/$defs/PriceState'
+            pricing_version:
+              anyOf:
+              - $ref: '#/components/schemas/tuntun_core.api.provider_budget_read_dtos.OwnerProviderRouteView/$defs/Version'
+              - type: 'null'
+            effective_at:
+              anyOf:
+              - $ref: '#/components/schemas/tuntun_core.api.provider_budget_read_dtos.OwnerProviderRouteView/$defs/UtcDatetime'
+              - type: 'null'
+            expires_at:
+              anyOf:
+              - $ref: '#/components/schemas/tuntun_core.api.provider_budget_read_dtos.OwnerProviderRouteView/$defs/UtcDatetime'
+              - type: 'null'
+            source_sha256:
+              anyOf:
+              - $ref: '#/components/schemas/tuntun_core.api.provider_budget_read_dtos.OwnerProviderRouteView/$defs/HexSha256'
+              - type: 'null'
+          required:
+          - state
+          - pricing_version
+          - effective_at
+          - expires_at
+          - source_sha256
+          title: OwnerPriceEvidenceView
+          type: object
+        PriceState:
+          enum:
+          - current
+          - missing
+          - stale
+          - not_yet_valid
+          - ambiguous
+          - invalid
+          type: string
+        ProviderCategory:
+          enum:
+          - stt
+          - llm
+          - tts
+          type: string
+        ProviderPurpose:
+          enum:
+          - cloud_stt
+          - cloud_reasoning
+          - cloud_tts
+          type: string
+        ProviderRouteAvailability:
+          enum:
+          - ready
+          - blocked
+          - unavailable
+          type: string
+        ReviewState:
+          enum:
+          - missing
+          - invalid
+          - not_yet_valid
+          - stale
+          - not_covered
+          - unavailable
+          - drifted
+          - current
+          type: string
+        UtcDatetime:
+          format: date-time
+          type: string
+        Version:
+          maxLength: 128
+          minLength: 1
+          pattern: ^[^\x00-\x1f\x7f-\x9f]+$
+          type: string
+      additionalProperties: false
+      properties:
+        purpose:
+          $ref: '#/components/schemas/tuntun_core.api.provider_budget_read_dtos.OwnerProviderRouteView/$defs/ProviderPurpose'
+        category:
+          $ref: '#/components/schemas/tuntun_core.api.provider_budget_read_dtos.OwnerProviderRouteView/$defs/ProviderCategory'
+        model:
+          $ref: '#/components/schemas/tuntun_core.api.provider_budget_read_dtos.OwnerProviderRouteView/$defs/ModelSlug'
+        availability:
+          $ref: '#/components/schemas/tuntun_core.api.provider_budget_read_dtos.OwnerProviderRouteView/$defs/ProviderRouteAvailability'
+        review_state:
+          $ref: '#/components/schemas/tuntun_core.api.provider_budget_read_dtos.OwnerProviderRouteView/$defs/ReviewState'
+        pricing:
+          $ref: '#/components/schemas/tuntun_core.api.provider_budget_read_dtos.OwnerProviderRouteView/$defs/OwnerPriceEvidenceView'
+        activation:
+          $ref: '#/components/schemas/tuntun_core.api.provider_budget_read_dtos.OwnerProviderRouteView/$defs/OwnerActivationEvidenceView'
+      required:
+      - purpose
+      - category
+      - model
+      - availability
+      - review_state
+      - pricing
+      - activation
+      title: OwnerProviderRouteView
+      type: object
+    tuntun_core.api.provider_budget_read_dtos.OwnerProviderView:
+      $defs:
+        ActivationState:
+          enum:
+          - current
+          - missing
+          - unavailable
+          - not_required
+          type: string
+        HexSha256:
+          pattern: ^[0-9a-f]{64}$
+          type: string
+        ModelSlug:
+          maxLength: 128
+          minLength: 1
+          pattern: ^[A-Za-z0-9_.:-]+$
+          type: string
+        OwnerActivationEvidenceView:
+          additionalProperties: false
+          properties:
+            state:
+              $ref: '#/components/schemas/tuntun_core.api.provider_budget_read_dtos.OwnerProviderView/$defs/ActivationState'
+            issued_at:
+              anyOf:
+              - $ref: '#/components/schemas/tuntun_core.api.provider_budget_read_dtos.OwnerProviderView/$defs/UtcDatetime'
+              - type: 'null'
+            expires_at:
+              anyOf:
+              - $ref: '#/components/schemas/tuntun_core.api.provider_budget_read_dtos.OwnerProviderView/$defs/UtcDatetime'
+              - type: 'null'
+          required:
+          - state
+          - issued_at
+          - expires_at
+          title: OwnerActivationEvidenceView
+          type: object
+        OwnerPriceEvidenceView:
+          additionalProperties: false
+          properties:
+            state:
+              $ref: '#/components/schemas/tuntun_core.api.provider_budget_read_dtos.OwnerProviderView/$defs/PriceState'
+            pricing_version:
+              anyOf:
+              - $ref: '#/components/schemas/tuntun_core.api.provider_budget_read_dtos.OwnerProviderView/$defs/Version'
+              - type: 'null'
+            effective_at:
+              anyOf:
+              - $ref: '#/components/schemas/tuntun_core.api.provider_budget_read_dtos.OwnerProviderView/$defs/UtcDatetime'
+              - type: 'null'
+            expires_at:
+              anyOf:
+              - $ref: '#/components/schemas/tuntun_core.api.provider_budget_read_dtos.OwnerProviderView/$defs/UtcDatetime'
+              - type: 'null'
+            source_sha256:
+              anyOf:
+              - $ref: '#/components/schemas/tuntun_core.api.provider_budget_read_dtos.OwnerProviderView/$defs/HexSha256'
+              - type: 'null'
+          required:
+          - state
+          - pricing_version
+          - effective_at
+          - expires_at
+          - source_sha256
+          title: OwnerPriceEvidenceView
+          type: object
+        OwnerProviderRouteView:
+          additionalProperties: false
+          properties:
+            purpose:
+              $ref: '#/components/schemas/tuntun_core.api.provider_budget_read_dtos.OwnerProviderView/$defs/ProviderPurpose'
+            category:
+              $ref: '#/components/schemas/tuntun_core.api.provider_budget_read_dtos.OwnerProviderView/$defs/ProviderCategory'
+            model:
+              $ref: '#/components/schemas/tuntun_core.api.provider_budget_read_dtos.OwnerProviderView/$defs/ModelSlug'
+            availability:
+              $ref: '#/components/schemas/tuntun_core.api.provider_budget_read_dtos.OwnerProviderView/$defs/ProviderRouteAvailability'
+            review_state:
+              $ref: '#/components/schemas/tuntun_core.api.provider_budget_read_dtos.OwnerProviderView/$defs/ReviewState'
+            pricing:
+              $ref: '#/components/schemas/tuntun_core.api.provider_budget_read_dtos.OwnerProviderView/$defs/OwnerPriceEvidenceView'
+            activation:
+              $ref: '#/components/schemas/tuntun_core.api.provider_budget_read_dtos.OwnerProviderView/$defs/OwnerActivationEvidenceView'
+          required:
+          - purpose
+          - category
+          - model
+          - availability
+          - review_state
+          - pricing
+          - activation
+          title: OwnerProviderRouteView
+          type: object
+        OwnerReviewEvidenceView:
+          additionalProperties: false
+          properties:
+            state:
+              $ref: '#/components/schemas/tuntun_core.api.provider_budget_read_dtos.OwnerProviderView/$defs/ReviewState'
+            reviewed_at:
+              anyOf:
+              - $ref: '#/components/schemas/tuntun_core.api.provider_budget_read_dtos.OwnerProviderView/$defs/UtcDatetime'
+              - type: 'null'
+            expires_at:
+              anyOf:
+              - $ref: '#/components/schemas/tuntun_core.api.provider_budget_read_dtos.OwnerProviderView/$defs/UtcDatetime'
+              - type: 'null'
+            source_sha256:
+              anyOf:
+              - $ref: '#/components/schemas/tuntun_core.api.provider_budget_read_dtos.OwnerProviderView/$defs/HexSha256'
+              - type: 'null'
+            dashboard_sha256:
+              anyOf:
+              - $ref: '#/components/schemas/tuntun_core.api.provider_budget_read_dtos.OwnerProviderView/$defs/HexSha256'
+              - type: 'null'
+            hard_limit_micros_usd:
+              anyOf:
+              - maximum: 100000000
+                minimum: 1
+                type: integer
+              - type: 'null'
+              title: Hard Limit Micros Usd
+          required:
+          - state
+          - reviewed_at
+          - expires_at
+          - source_sha256
+          - dashboard_sha256
+          - hard_limit_micros_usd
+          title: OwnerReviewEvidenceView
+          type: object
+        PriceState:
+          enum:
+          - current
+          - missing
+          - stale
+          - not_yet_valid
+          - ambiguous
+          - invalid
+          type: string
+        ProviderAvailability:
+          enum:
+          - ready
+          - blocked
+          - disabled
+          - unavailable
+          type: string
+        ProviderCategory:
+          enum:
+          - stt
+          - llm
+          - tts
+          type: string
+        ProviderPurpose:
+          enum:
+          - cloud_stt
+          - cloud_reasoning
+          - cloud_tts
+          type: string
+        ProviderRouteAvailability:
+          enum:
+          - ready
+          - blocked
+          - unavailable
+          type: string
+        ReviewState:
+          enum:
+          - missing
+          - invalid
+          - not_yet_valid
+          - stale
+          - not_covered
+          - unavailable
+          - drifted
+          - current
+          type: string
+        UtcDatetime:
+          format: date-time
+          type: string
+        Version:
+          maxLength: 128
+          minLength: 1
+          pattern: ^[^\x00-\x1f\x7f-\x9f]+$
+          type: string
+      additionalProperties: false
+      properties:
+        provider:
+          enum:
+          - openai
+          - qwen
+          title: Provider
+          type: string
+        configuration_enabled:
+          anyOf:
+          - type: boolean
+          - type: 'null'
+          title: Configuration Enabled
+        toggle_supported:
+          title: Toggle Supported
+          type: boolean
+        availability:
+          $ref: '#/components/schemas/tuntun_core.api.provider_budget_read_dtos.OwnerProviderView/$defs/ProviderAvailability'
+        review:
+          anyOf:
+          - $ref: '#/components/schemas/tuntun_core.api.provider_budget_read_dtos.OwnerProviderView/$defs/OwnerReviewEvidenceView'
+          - type: 'null'
+        routes:
+          items:
+            $ref: '#/components/schemas/tuntun_core.api.provider_budget_read_dtos.OwnerProviderView/$defs/OwnerProviderRouteView'
+          maxItems: 3
+          title: Routes
+          type: array
+        updated_at:
+          title: Updated At
+          type: 'null'
+      required:
+      - provider
+      - configuration_enabled
+      - toggle_supported
+      - availability
+      - review
+      - routes
+      - updated_at
+      title: OwnerProviderView
+      type: object
+    tuntun_core.api.provider_budget_read_dtos.OwnerReviewEvidenceView:
+      $defs:
+        HexSha256:
+          pattern: ^[0-9a-f]{64}$
+          type: string
+        ReviewState:
+          enum:
+          - missing
+          - invalid
+          - not_yet_valid
+          - stale
+          - not_covered
+          - unavailable
+          - drifted
+          - current
+          type: string
+        UtcDatetime:
+          format: date-time
+          type: string
+      additionalProperties: false
+      properties:
+        state:
+          $ref: '#/components/schemas/tuntun_core.api.provider_budget_read_dtos.OwnerReviewEvidenceView/$defs/ReviewState'
+        reviewed_at:
+          anyOf:
+          - $ref: '#/components/schemas/tuntun_core.api.provider_budget_read_dtos.OwnerReviewEvidenceView/$defs/UtcDatetime'
+          - type: 'null'
+        expires_at:
+          anyOf:
+          - $ref: '#/components/schemas/tuntun_core.api.provider_budget_read_dtos.OwnerReviewEvidenceView/$defs/UtcDatetime'
+          - type: 'null'
+        source_sha256:
+          anyOf:
+          - $ref: '#/components/schemas/tuntun_core.api.provider_budget_read_dtos.OwnerReviewEvidenceView/$defs/HexSha256'
+          - type: 'null'
+        dashboard_sha256:
+          anyOf:
+          - $ref: '#/components/schemas/tuntun_core.api.provider_budget_read_dtos.OwnerReviewEvidenceView/$defs/HexSha256'
+          - type: 'null'
+        hard_limit_micros_usd:
+          anyOf:
+          - maximum: 100000000
+            minimum: 1
+            type: integer
+          - type: 'null'
+          title: Hard Limit Micros Usd
+      required:
+      - state
+      - reviewed_at
+      - expires_at
+      - source_sha256
+      - dashboard_sha256
+      - hard_limit_micros_usd
+      title: OwnerReviewEvidenceView
       type: object
     tuntun_core.api.search_dtos.SearchModeSummaryV1:
       additionalProperties: false

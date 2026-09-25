@@ -10,6 +10,7 @@ from tuntun_contracts.actions import (
     ActionBinding,
     ActionReceipt,
     DiagnosticActionDraft,
+    IdentityActionDraft,
     TimerCreateActionDraft,
     ValidatedActionProposal,
 )
@@ -27,6 +28,7 @@ from tuntun_core.services.actions.executor import (
     ActionExecutor,
     PreparedExternalExecution,
 )
+from tuntun_core.services.actions.local_execution import LocalActionExecution
 from tuntun_core.services.actions.provider_registry import ActionProviderRegistration
 from tuntun_core.services.actions.receipts import ActionReceiptValidator
 
@@ -641,6 +643,54 @@ async def test_action_executor_denies_step_up_before_provider_lookup() -> None:
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("assurance", "assurance_source"),
+    (
+        (AssuranceLevel.CONFIRMED, "explicit_confirmation"),
+        (AssuranceLevel.RECOVERY_VERIFIED, "recovery"),
+    ),
+)
+async def test_action_executor_proposal_floor_cannot_be_bypassed_by_allow_policy(
+    assurance: AssuranceLevel,
+    assurance_source: str,
+) -> None:
+    original = _proposal()
+    proposal = original.model_copy(update={"required_assurance": "passkey_verified"})
+    auth = _auth(proposal).model_copy(
+        update={"assurance": assurance, "assurance_source": assurance_source}
+    )
+    providers = _Providers()
+    executor = ActionExecutor(
+        policy=_Policy(_decision(PolicyEffect.ALLOW)),
+        policy_requests=_PolicyRequests(),
+        providers=providers,
+        receipt_validator=ActionReceiptValidator(),
+        clock=_Clock(),
+    )
+
+    with pytest.raises(PermissionError, match="passkey_verified_assurance_required"):
+        await executor.prepare_in_uow(object(), proposal, auth)
+
+    assert providers.lookups == []
+
+
+@pytest.mark.asyncio
+async def test_action_executor_rejects_constructed_invalid_proposal_floor() -> None:
+    original = _proposal()
+    proposal = original.model_copy(update={"required_assurance": "biometric"})
+    executor = ActionExecutor(
+        policy=_Policy(_decision(PolicyEffect.ALLOW)),
+        policy_requests=_PolicyRequests(),
+        providers=_Providers(),
+        receipt_validator=ActionReceiptValidator(),
+        clock=_Clock(),
+    )
+
+    with pytest.raises(PermissionError, match="invalid_proposal_required_assurance"):
+        await executor.prepare_in_uow(object(), proposal, _auth(proposal))
+
+
+@pytest.mark.asyncio
 async def test_action_executor_runs_local_provider_in_exact_caller_uow() -> None:
     proposal = _proposal()
     auth = _auth(proposal)
@@ -662,8 +712,81 @@ async def test_action_executor_runs_local_provider_in_exact_caller_uow() -> None
         clock=_Clock(),
     )
 
-    assert await executor.prepare_in_uow(uow, proposal, auth) == receipt
+    assert await executor.prepare_in_uow(uow, proposal, auth) == LocalActionExecution(receipt, None)
     assert provider.calls == [(uow, proposal, auth)]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("identity", [False, True])
+@pytest.mark.parametrize("shape", ["valid", "missing", "unexpected", "bad_receipt"])
+async def test_local_carrier_preserves_only_exact_allowed_enrollment_shape(identity, shape):
+    proposal = _proposal()
+    if identity:
+        target = uuid4()
+        base = proposal.draft
+        draft = IdentityActionDraft(
+            proposal_id=base.proposal_id,
+            schema_version="1.0",
+            action_name="identity.enroll",
+            resource_type="identity",
+            resource_id=target,
+            parameters_commitment=base.parameters_commitment,
+            uncertainty_micros=0,
+            expires_at=base.expires_at,
+            idempotency_key=base.idempotency_key,
+            subject_id=target,
+            modality="face",
+            expected_profile_version=1,
+            expected_consent_receipt_id=uuid4(),
+            reenrollment_days=30,
+        )
+        proposal = ValidatedActionProposal(
+            draft=draft,
+            binding=proposal.binding.model_copy(
+                update={
+                    "action_name": draft.action_name,
+                    "resource_type": "identity",
+                    "resource_id": target,
+                }
+            ),
+            resource_scope=f"identity:{target}",
+            required_assurance="confirmed",
+        )
+    receipt = _receipt(proposal)
+    enrollment = uuid4() if identity else None
+    if shape == "missing":
+        result = receipt
+    else:
+        if shape == "unexpected":
+            enrollment = "not-a-uuid" if identity else uuid4()
+        result = LocalActionExecution(receipt, None)
+        object.__setattr__(result, "enrollment_id", enrollment)
+        if shape == "bad_receipt":
+            object.__setattr__(
+                result, "receipt", receipt.model_copy(update={"proposal_id": uuid4()})
+            )
+    provider = _LocalProvider(result, action_names=frozenset({proposal.draft.action_name}))
+    registration = ActionProviderRegistration(
+        action_name=proposal.draft.action_name,
+        effect_kind="database_local",
+        replay_policy="not_applicable",
+        provider_name=provider.provider_name,
+        provider=provider,
+    )
+    executor = ActionExecutor(
+        policy=_Policy(_decision(PolicyEffect.ALLOW)),
+        policy_requests=_PolicyRequests(),
+        providers=_Providers(registration),
+        receipt_validator=ActionReceiptValidator(),
+        clock=_Clock(),
+    )
+    if shape in {"unexpected", "bad_receipt"} or (identity and shape == "missing"):
+        with pytest.raises((PermissionError, ValueError, TypeError)):
+            await executor.prepare_in_uow(object(), proposal, _auth(proposal))
+    else:
+        actual = await executor.prepare_in_uow(object(), proposal, _auth(proposal))
+        assert type(actual) is LocalActionExecution
+        assert actual.receipt == receipt and actual.enrollment_id == enrollment
 
 
 @pytest.mark.asyncio
@@ -863,6 +986,40 @@ async def test_external_completion_rechecks_current_policy_and_exact_provider() 
     assert len(policy.calls) == 1
     assert policy.calls[0][0] is uow
     assert provider.calls == []
+
+
+@pytest.mark.asyncio
+async def test_external_completion_rechecks_proposal_assurance_floor() -> None:
+    original = _external_proposal()
+    proposal = original.model_copy(update={"required_assurance": "passkey_verified"})
+    auth = _auth(proposal)
+    provider = _ExternalProvider()
+    providers = _Providers(
+        ActionProviderRegistration(
+            action_name="reachy.gesture_test",
+            effect_kind="external_post_commit",
+            replay_policy="deny",
+            provider_name=provider.provider_name,
+            provider=provider,
+        )
+    )
+    executor = ActionExecutor(
+        policy=_Policy(_decision(PolicyEffect.ALLOW)),
+        policy_requests=_PolicyRequests(),
+        providers=providers,
+        receipt_validator=ActionReceiptValidator(),
+        clock=_Clock(),
+    )
+
+    with pytest.raises(PermissionError, match="passkey_verified_assurance_required"):
+        await executor.require_external_completion_in_uow(
+            object(),
+            proposal,
+            auth,
+            provider.provider_name,
+        )
+
+    assert providers.lookups == []
 
 
 @pytest.mark.asyncio

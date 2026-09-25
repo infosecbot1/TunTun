@@ -83,6 +83,35 @@ def test_policy_request_uses_registered_risk_and_consumed_auth() -> None:
     assert request.action == proposal.draft
     assert request.requested_risk is RiskTier.LOW
     assert request.assurance is AssuranceLevel.CONFIRMED
+    assert request.proposal_required_assurance is AssuranceLevel.CONFIRMED
+
+
+def test_policy_request_preserves_stronger_proposal_assurance_floor() -> None:
+    original = _proposal()
+    proposal = original.model_copy(update={"required_assurance": "passkey_verified"})
+    factory = ActionPolicyRequestFactory(ActionRegistry.default(), ActionBindingVerifier())
+
+    request = factory.build(proposal, _auth(proposal))
+
+    assert request.proposal_required_assurance is AssuranceLevel.PASSKEY_VERIFIED
+
+
+def test_policy_request_rejects_floor_below_current_registry_rule() -> None:
+    original = _proposal()
+    proposal = original.model_copy(update={"required_assurance": "guest"})
+    factory = ActionPolicyRequestFactory(ActionRegistry.default(), ActionBindingVerifier())
+
+    with pytest.raises(PermissionError, match="proposal_required_assurance_below_registry_floor"):
+        factory.build(proposal, _auth(proposal))
+
+
+def test_policy_request_rejects_constructed_invalid_assurance_floor() -> None:
+    original = _proposal()
+    proposal = original.model_copy(update={"required_assurance": "biometric"})
+    factory = ActionPolicyRequestFactory(ActionRegistry.default(), ActionBindingVerifier())
+
+    with pytest.raises(PermissionError, match="invalid_validated_action_proposal"):
+        factory.build(proposal, _auth(proposal))
 
 
 def test_policy_request_rejects_any_auth_binding_substitution() -> None:

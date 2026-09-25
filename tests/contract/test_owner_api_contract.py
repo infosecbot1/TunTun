@@ -153,7 +153,7 @@ EXPECTED_OWNER_API_V1_ROUTES: tuple[tuple[str, str, str, str], ...] = (
         "ApprovalDecisionRequest",
         "ApprovalView",
     ),
-    ("GET", "/api/v1/providers", "Empty", "ProviderListView"),
+    ("GET", "/api/v1/providers", "Empty", "OwnerProviderListView"),
     ("PATCH", "/api/v1/providers/{provider}", "ProviderPatchRequest", "ProviderView"),
     (
         "POST",
@@ -161,16 +161,16 @@ EXPECTED_OWNER_API_V1_ROUTES: tuple[tuple[str, str, str, str], ...] = (
         "ProviderReviewRequest",
         "ProviderReviewView",
     ),
-    ("GET", "/api/v1/budget", "Empty", "BudgetView"),
+    ("GET", "/api/v1/budget", "Empty", "OwnerBudgetView"),
     ("PATCH", "/api/v1/budget", "BudgetPatchRequest", "BudgetView"),
-    ("GET", "/api/v1/reachy", "Empty", "ReachyView"),
+    ("GET", "/api/v1/reachy", "Empty", "OwnerReachyStatusView"),
     (
         "POST",
         "/api/v1/reachy/gestures/{gesture}/test",
         "GestureTestRequest",
         "AcceptedOperationView",
     ),
-    ("GET", "/api/v1/offline", "Empty", "OfflineCapabilityView"),
+    ("GET", "/api/v1/offline", "Empty", "OwnerOfflineStatusView"),
     (
         "POST",
         "/api/v1/offline/prompts/test",
@@ -180,12 +180,12 @@ EXPECTED_OWNER_API_V1_ROUTES: tuple[tuple[str, str, str, str], ...] = (
     ("GET", "/api/v1/privacy", "Empty", "PrivacyView"),
     ("POST", "/api/v1/privacy/activate", "PrivacyActivateRequest", "PrivacyView"),
     ("POST", "/api/v1/privacy/deactivate", "PrivacyDeactivateRequest", "PrivacyView"),
-    ("GET", "/api/v1/access", "Empty", "AccessConfigView"),
+    ("GET", "/api/v1/access", "Empty", "OwnerAccessStatusView"),
     ("PATCH", "/api/v1/access", "AccessConfigPatchRequest", "AccessConfigView"),
     ("GET", "/api/v1/audit", "AuditFilter", "AuditListView"),
     ("POST", "/api/v1/audit/verify", "AuditVerifyRequest", "AuditVerificationView"),
     ("POST", "/api/v1/audit/exports", "AuditExportRequest", "OneTimeDownloadView"),
-    ("GET", "/api/v1/backups", "Empty", "BackupListView"),
+    ("GET", "/api/v1/backups", "BackupFilter", "BackupListView"),
     ("POST", "/api/v1/backups", "BackupCreateRequest", "BackupView"),
     (
         "POST",
@@ -346,6 +346,7 @@ def test_mutation_dto_foundation_requires_idempotency_and_nullable_grant() -> No
     assert set(models) == {
         dtos.BoundMutationRequest,
         dtos.BudgetPatchRequest,
+        dtos.ExactLabelMutationRequest,
         dtos.PrivacyActivateRequest,
         dtos.PrivacyDeactivateRequest,
         dtos.ProfileDeleteRequest,
@@ -374,6 +375,7 @@ def test_mutation_dto_foundation_requires_idempotency_and_nullable_grant() -> No
     assert tuple(dtos.ProfileDeleteRequest.model_fields) == (
         "idempotency_key",
         "step_up_grant_id",
+        "exact_label",
     )
     assert tuple(dtos.PrivacyDeactivateRequest.model_fields) == (
         "idempotency_key",
@@ -477,6 +479,18 @@ def test_step_up_and_shared_views_are_minimal_strict_public_dtos() -> None:
         display_text="Confirm this exact owner-console action.",
     )
     assert step_up.prepared_mutation_id == prepared_mutation_id
+    decomposed_display = "Delete Cafe\u0301 exactly."
+    parsed_step_up = dtos.StepUpRequiredView.model_validate_json(
+        "{"
+        '"code":"step_up_required",'
+        f'"prepared_mutation_id":"{prepared_mutation_id}",'
+        f'"idempotency_key":"{idempotency_key}",'
+        '"required_assurance":"confirmed",'
+        '"display_text":"Delete Cafe\\u0301 exactly."'
+        "}"
+    )
+    assert parsed_step_up.display_text == decomposed_display
+    assert parsed_step_up.model_dump(mode="json")["display_text"] == decomposed_display
     with pytest.raises(ValidationError, match="required_assurance"):
         dtos.StepUpRequiredView(
             code="step_up_required",
@@ -493,18 +507,19 @@ def test_step_up_and_shared_views_are_minimal_strict_public_dtos() -> None:
     )
     assert grant.expires_at > issued_at
 
-    download = dtos.OneTimeDownloadView(
-        one_time_token="x" * 32,
-        expires_in_seconds=60,
-    )
-    assert download.expires_in_seconds == 60
+    for remaining_seconds in (1, 59, 60):
+        download = dtos.OneTimeDownloadView(
+            one_time_token="x" * 32,
+            expires_in_seconds=remaining_seconds,
+        )
+        assert download.expires_in_seconds == remaining_seconds
     for unsafe_token in ("x" * 31 + "/", "x" * 31 + "%", "x" * 31 + "é"):
         with pytest.raises(ValidationError, match="one_time_token"):
             dtos.OneTimeDownloadView(
                 one_time_token=unsafe_token,
                 expires_in_seconds=60,
             )
-    for unsafe_expiry_seconds in (1, 59, 61, 600, 3_600):
+    for unsafe_expiry_seconds in (0, 61, 600, 3_600, True):
         with pytest.raises(ValidationError, match="expires_in_seconds"):
             dtos.OneTimeDownloadView(
                 one_time_token="x" * 32,

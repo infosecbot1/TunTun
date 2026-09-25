@@ -1,7 +1,11 @@
 from __future__ import annotations
 
 import asyncio
+import gc
+import warnings
+from collections.abc import Coroutine
 from dataclasses import dataclass, field
+from typing import Any
 
 import pytest
 from tuntun_core.services.resilience.faults import (
@@ -132,6 +136,48 @@ async def test_successful_restart_recovery_reports_only_content_free_step_names(
     assert report.failed_steps == ()
     assert report.error_safe_latched is False
     assert events == ["settle", "idempotency", "media", "proposals"]
+
+
+@pytest.mark.asyncio
+async def test_task_factory_cancellation_remains_primary_without_invoking_recovery() -> None:
+    events: list[str] = []
+    operation = Step("operation", events).run
+    recovery = RestartRecovery(
+        settle_ambiguous=operation,
+        reconcile_idempotency=operation,
+        discard_stale_media=operation,
+        preserve_unapproved_proposals=operation,
+        error_safe=ErrorSafe(events),
+    )
+    cancellation = asyncio.CancelledError("synthetic_task_factory_cancellation")
+
+    def cancelling_factory(
+        loop: asyncio.AbstractEventLoop,
+        coroutine: Coroutine[Any, Any, Any],
+        **kwargs: Any,
+    ) -> asyncio.Task[Any]:
+        del loop, coroutine, kwargs
+        raise cancellation
+
+    loop = asyncio.get_running_loop()
+    previous_factory = loop.get_task_factory()
+    caught: BaseException | None = None
+    with warnings.catch_warnings(record=True) as captured:
+        warnings.simplefilter("always")
+        loop.set_task_factory(cancelling_factory)
+        try:
+            try:
+                await recovery.reconcile()
+            except BaseException as error:
+                caught = error
+        finally:
+            loop.set_task_factory(previous_factory)
+        cancellation.__traceback__ = None
+        gc.collect()
+
+    assert caught is cancellation
+    assert events == []
+    assert not any("was never awaited" in str(item.message) for item in captured)
 
 
 @pytest.mark.asyncio

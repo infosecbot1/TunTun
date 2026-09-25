@@ -35,9 +35,15 @@ type MemoryAudienceValue = Literal[
 ]
 type MemorySensitivityBand = Literal["low", "personal", "high"]
 type MemorySensitivityValue = Literal["public", "household", "personal", "sensitive", "restricted"]
-type MemoryConsentHealthState = Literal["current", "review_due", "stale", "blocked"]
-type MemoryStorageBand = Literal["none", "low", "moderate", "high"]
-type MemoryCountBand = Literal["none", "single", "few", "many"]
+type MemoryConsentHealthState = Literal[
+    "current",
+    "review_due",
+    "stale",
+    "blocked",
+    "unavailable",
+]
+type MemoryStorageBand = Literal["none", "low", "moderate", "high", "unavailable"]
+type MemoryCountBand = Literal["none", "single", "few", "many", "unavailable"]
 type SafeMemoryText128 = Annotated[
     str,
     Field(min_length=1, max_length=128, pattern=_NO_CONTROL_CHARS_PATTERN),
@@ -178,7 +184,7 @@ class MemoryFilter(IdentityMemoryOwnerApiModel):
     ] = ()
     consent_health: Annotated[
         tuple[MemoryConsentHealthState, ...],
-        Field(min_length=0, max_length=4),
+        Field(min_length=0, max_length=5),
     ] = ()
     created_after: AwareDatetime | None = None
     created_before: AwareDatetime | None = None
@@ -372,11 +378,13 @@ def _validate_memory_lifecycle(
         and count_impact.pending_lifecycle_actions == 0
     ):
         raise ValueError("pending-delete memory requires a pending erasure or lifecycle action")
-    if consent_health.state in {"current", "review_due", "stale"}:
-        if consent_health.next_review_at is None:
-            raise ValueError("non-blocked consent health requires next review time")
-        if consent_health.next_review_at < created_at:
-            raise ValueError("consent review time must not precede memory creation")
+    next_review_at = consent_health.next_review_at
+    if consent_health.state in {"review_due", "stale"} and next_review_at is None:
+        raise ValueError("review-due or stale consent requires next review time")
+    if consent_health.state in {"blocked", "unavailable"} and next_review_at is not None:
+        raise ValueError("blocked or unavailable consent cannot carry next review time")
+    if next_review_at is not None and next_review_at < created_at:
+        raise ValueError("consent review time must not precede memory creation")
 
 
 class OpaqueAdminMemoryView(IdentityMemoryOwnerApiModel):
@@ -444,7 +452,7 @@ type MemoryView = Annotated[
 
 
 class MemoryListView(IdentityMemoryOwnerApiModel):
-    items: Annotated[tuple[MemoryView, ...], Field(min_length=0, max_length=100)]
+    items: Annotated[tuple[OpaqueAdminMemoryView, ...], Field(min_length=0, max_length=100)]
     next_cursor: OwnerApiCursor | None
 
 

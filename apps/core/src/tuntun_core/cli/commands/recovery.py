@@ -116,6 +116,7 @@ def build_recovery_cli_runtime() -> RecoveryCliRuntime:
     from tuntun_core.adapters.keychain.macos import MacOSKeychainSecretProvider
     from tuntun_core.adapters.sqlcipher.connection import open_sqlcipher
     from tuntun_core.adapters.sqlcipher.engine import create_sqlcipher_engine
+    from tuntun_core.adapters.sqlcipher.fresh_mac_restore import SqlCipherFreshMacRestoreBoundary
     from tuntun_core.services.data_lifecycle.recovery import (
         BackupArchiveLabelVerifier,
         BackupArchiveRecoveryReader,
@@ -149,7 +150,11 @@ def build_recovery_cli_runtime() -> RecoveryCliRuntime:
             engine_factory=create_sqlcipher_engine,
         ),
         factor_verifier=RestoredOwnerFactorVerifier(database_opener=open_sqlcipher),
-        switcher=KeychainRestoreSwitcher(secret_provider=secrets, database_path=database_path),
+        switcher=KeychainRestoreSwitcher(
+            secret_provider=secrets,
+            database_path=database_path,
+            restore_boundary=SqlCipherFreshMacRestoreBoundary(),
+        ),
         state_recorder=FileOwnerRecoveryStateRepository(paths.logs / "owner-recovery-state.jsonl"),
         recovery_lock=FileRecoveryLock(paths.data / "owner-recovery.lock"),
     )

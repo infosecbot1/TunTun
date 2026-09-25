@@ -1,14 +1,23 @@
 from __future__ import annotations
 
 from collections.abc import Callable, Mapping
+from dataclasses import replace
+from threading import Lock
 from time import sleep
 from types import TracebackType
 from typing import Any, Literal
+from uuid import uuid4
 
 from sqlalchemy import Engine
 from sqlalchemy.engine import Connection, CursorResult
 from sqlalchemy.exc import OperationalError
 from sqlalchemy.sql import Executable
+from tuntun_core.adapters.sqlcipher.connection import (
+    QualifiedSQLCipherConnection,
+    SQLCipherCleanupError,
+)
+from tuntun_core.adapters.sqlcipher.native_terminal import NativeTerminal
+from tuntun_core.services.transactions.protocols import TransactionOutcome
 
 _BUSY_RETRY_DELAYS = (0.025, 0.050, 0.100)
 _CLEANUP_NOTE = "additional unit-of-work cleanup failure"
@@ -21,7 +30,7 @@ def _record_cleanup_failure(
     action: str,
     cleanup_error: BaseException,
 ) -> None:
-    primary.add_note(f"{_CLEANUP_NOTE} ({action}): {type(cleanup_error).__name__}: {cleanup_error}")
+    BaseException.add_note(primary, f"{_CLEANUP_NOTE} ({action})")
 
 
 def _is_busy_error(error: OperationalError) -> bool:
@@ -53,6 +62,26 @@ class UnitOfWork:
         self._entered = False
         self._begun = False
         self._closed = False
+        self._native_terminal = NativeTerminal()
+        self._outcome_lock = Lock()
+        self._outcome = TransactionOutcome(uuid4(), "not_started", False)
+
+    @property
+    def transaction_outcome(self) -> TransactionOutcome:
+        with self._outcome_lock:
+            return self._outcome
+
+    def _begin_terminal_outcome(self) -> bool:
+        with self._outcome_lock:
+            was_active = self._outcome.state == "active"
+            self._outcome = replace(self._outcome, state="unknown")
+            return was_active
+
+    def _record_closed_outcome(self) -> None:
+        with self._outcome_lock:
+            # Close alone is not affirmative rollback evidence.
+            state = "unknown" if self._outcome.state == "active" else self._outcome.state
+            self._outcome = replace(self._outcome, state=state, exit_complete=True)
 
     def __enter__(self) -> UnitOfWork:
         if self._closed:
@@ -61,15 +90,33 @@ class UnitOfWork:
             raise RuntimeError("unit of work cannot be reused")
         self._entered = True
         try:
-            self.connection = self.engine.connect()
-        except BaseException:
-            self._closed = True
+            with self._native_terminal.capture():
+                self.connection = self.engine.connect()
+                self._native_terminal.attach(self.connection)
+            returned_native = self.connection.connection.driver_connection
+            if isinstance(returned_native, QualifiedSQLCipherConnection) and (
+                self._native_terminal.native is not returned_native
+            ):
+                self._native_terminal.retain_rejected(returned_native)
+                raise RuntimeError("original_qualified_capture_required")
+        except BaseException as error:
+            if (
+                isinstance(error, SQLCipherCleanupError)
+                and error.connection is not self._native_terminal.native
+            ):
+                # The exact error strongly retains the uncaptured native and
+                # separate guard before any termination, allocation or callback.
+                # It grants neither captured-worker identity nor close authority.
+                self._native_terminal._pending_initialization = error
+            self._terminate(error)
             raise
         try:
             for attempt in range(len(_BUSY_RETRY_DELAYS) + 1):
                 try:
                     self.connection.exec_driver_sql("BEGIN IMMEDIATE")
                     self._begun = True
+                    with self._outcome_lock:
+                        self._outcome = replace(self._outcome, state="active")
                     return self
                 except OperationalError as error:
                     if not _is_busy_error(error) or attempt == len(_BUSY_RETRY_DELAYS):
@@ -77,12 +124,7 @@ class UnitOfWork:
                     self.sleeper(_BUSY_RETRY_DELAYS[attempt])
             raise AssertionError("unreachable")
         except BaseException as error:
-            try:
-                self.connection.close()
-            except BaseException as close_error:
-                _record_cleanup_failure(error, "close", close_error)
-            else:
-                self._closed = True
+            self._terminate(error)
             raise
 
     def _active_connection(self) -> Connection:
@@ -125,38 +167,47 @@ class UnitOfWork:
         return self._active_connection().exec_driver_sql(statement, parameters)
 
     def commit(self) -> None:
-        self._active_connection().commit()
+        connection = self._active_connection()
+        was_active = self._begin_terminal_outcome()
+        connection.commit()
+        if was_active:
+            with self._outcome_lock:
+                self._outcome = replace(self._outcome, state="committed")
         self._finished = True
 
     def rollback(self) -> None:
         connection = self._active_connection()
+        was_active = self._begin_terminal_outcome()
         try:
             connection.rollback()
+            if was_active:
+                with self._outcome_lock:
+                    self._outcome = replace(self._outcome, state="rolled_back")
         finally:
             self._finished = True
 
     def _terminate(self, primary: BaseException | None) -> BaseException | None:
-        if self.connection is None:
-            self._closed = True
-            return primary
-        if self._begun and not self._finished:
+        if primary is not None:
+            self._native_terminal.primary = primary
+        if self.connection is not None and self._begun and not self._finished:
             try:
                 self.rollback()
-            except BaseException as rollback_error:
+            except BaseException as error:
                 if primary is None:
-                    primary = rollback_error
+                    primary = error
                 else:
-                    _record_cleanup_failure(primary, "rollback", rollback_error)
+                    _record_cleanup_failure(primary, "rollback", error)
         if not self._closed:
             try:
-                self.connection.close()
-            except BaseException as close_error:
+                self._native_terminal.close_once()
+            except BaseException as error:
                 if primary is None:
-                    primary = close_error
+                    primary = error
                 else:
-                    _record_cleanup_failure(primary, "close", close_error)
-            else:
+                    _record_cleanup_failure(primary, "close", error)
+            if self._native_terminal.complete:
                 self._closed = True
+                self._record_closed_outcome()
         return primary
 
     def close(self) -> None:

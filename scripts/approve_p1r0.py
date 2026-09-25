@@ -11,10 +11,11 @@ from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from types import MappingProxyType
-from typing import Any, Protocol
+from typing import Any, Protocol, TypeGuard
 from uuid import UUID
 
 from tuntun_contracts.actions import ActionBinding
+from tuntun_contracts.base import Commitment
 from tuntun_contracts.policy import AssuranceLevel, AuthContext
 
 if __package__ in {None, ""}:
@@ -34,11 +35,12 @@ from scripts.evidence import (
 )
 from scripts.evidence_schema_paths import load_evidence_schema_paths
 from scripts.release_action_approval import ReleaseActionExecution
-from scripts.release_evidence_gate import (
-    VerificationDependencies,
-    VerifiedEvidenceSet,
-    verify_evidence_set,
+from scripts.release_async import drain
+from scripts.release_evidence_async import (
+    AsyncEvidenceVerification,
+    verify_evidence_set_async,
 )
+from scripts.release_evidence_gate import VerifiedEvidenceSet
 from scripts.verify_p1r0 import (
     P1R0BindingContext,
     P1R0PasskeyReceiptVerifier,
@@ -106,21 +108,44 @@ class P1R0ApprovalService(P1R0PasskeyReceiptVerifier, Protocol):
     ) -> P1R0ReceiptApproval: ...
 
 
+class _P1R0ActionFlow(Protocol):
+    async def execute_p1r0(
+        self,
+        request: P1R0ApprovalRequest,
+        expected_binding: ActionBinding,
+    ) -> object: ...
+
+
+class _P1R0ReceiptVerifier(Protocol):
+    def commitment(self, purpose: str, parameters: dict[str, Any]) -> Commitment: ...
+
+    async def verify(
+        self,
+        receipt_id: UUID,
+        expected_binding: ActionBinding,
+        approved_at: datetime,
+    ) -> object: ...
+
+
+def _is_p1r0_flow(value: object) -> TypeGuard[_P1R0ActionFlow]:
+    return callable(getattr(value, "execute_p1r0", None))
+
+
+def _is_p1r0_receipt_verifier(value: object) -> TypeGuard[_P1R0ReceiptVerifier]:
+    return callable(getattr(value, "commitment", None)) and callable(getattr(value, "verify", None))
+
+
 class PersistedP1R0ApprovalService:
     """Execute and reopen one persisted P1R0 owner action before signing."""
 
     def __init__(self, action_flow: object, receipt_verifier: object) -> None:
-        if (
-            not callable(getattr(action_flow, "execute_p1r0", None))
-            or not callable(getattr(receipt_verifier, "commitment", None))
-            or not callable(getattr(receipt_verifier, "verify", None))
-        ):
+        if not _is_p1r0_flow(action_flow) or not _is_p1r0_receipt_verifier(receipt_verifier):
             raise TypeError("production P1R0 approval dependencies required")
         self._action_flow = action_flow
         self._receipt_verifier = receipt_verifier
         self._used_receipts: set[UUID] = set()
 
-    def commitment(self, purpose: str, parameters: dict[str, Any]) -> Any:
+    def commitment(self, purpose: str, parameters: dict[str, Any]) -> Commitment:
         return self._receipt_verifier.commitment(purpose, parameters)
 
     async def approve(
@@ -161,7 +186,7 @@ async def approve_p1r0(
     commit: str,
     now: datetime,
     expires_at: datetime,
-    verification_dependencies: VerificationDependencies,
+    verification_dependencies: AsyncEvidenceVerification,
     binding_context: P1R0BindingContext,
     approval_service: P1R0ApprovalService,
     signer: EvidenceSigningService,
@@ -182,7 +207,7 @@ async def approve_p1r0(
         p1r0_schema = schemas["p1r0_approval"]
     except (KeyError, TypeError) as error:
         raise ValueError("P1R0 approval schema required") from error
-    verified = verify_evidence_set(
+    verified = await verify_evidence_set_async(
         paths,
         schemas,
         registry,
@@ -303,7 +328,7 @@ def _load_schemas(paths: Mapping[str, Path]) -> dict[str, dict[str, Any]]:
     return result
 
 
-def _cmd_approve(args: argparse.Namespace) -> int:
+async def _run_p1r0_approval(args: argparse.Namespace) -> SignedEvidence:
     from scripts.release_ceremony_composition import load_release_ceremony_composition
 
     if args.decision != "approve":
@@ -322,45 +347,51 @@ def _cmd_approve(args: argparse.Namespace) -> int:
         )
         schemas = _load_schemas(schema_paths)
         registry = composition.signer_registry()
-        dependencies = composition.release_verification_dependencies(
+        dependencies = composition.async_release_verification_dependencies(
             current_candidate=(args.version, args.commit),
             now=now,
         )
-        service = composition.p1r0_approval_service(
-            current_candidate=(args.version, args.commit)
+        service = composition.p1r0_approval_service(current_candidate=(args.version, args.commit))
+        envelope = await approve_p1r0(
+            {
+                "security": args.security,
+                "acceptance": args.acceptance,
+                "soak_bundle": args.soak_bundle,
+                "family_trial": args.trial,
+            },
+            schemas,
+            registry,
+            version=args.version,
+            commit=args.commit,
+            now=now,
+            expires_at=composition.p1r0_expires_at(now),
+            verification_dependencies=dependencies,
+            binding_context=composition.p1r0_binding_context(),
+            approval_service=service,
+            signer=composition.signer(
+                args.signer_service,
+                "p1r0_approval",
+                _SystemUtcClock(),
+            ),
         )
-        envelope = asyncio.run(
-            approve_p1r0(
-                {
-                    "security": args.security,
-                    "acceptance": args.acceptance,
-                    "soak_bundle": args.soak_bundle,
-                    "family_trial": args.trial,
-                },
-                schemas,
-                registry,
-                version=args.version,
-                commit=args.commit,
-                now=now,
-                expires_at=composition.p1r0_expires_at(now),
-                verification_dependencies=dependencies,
-                binding_context=composition.p1r0_binding_context(),
-                approval_service=service,
-                signer=composition.signer(
-                    args.signer_service,
-                    "p1r0_approval",
-                    _SystemUtcClock(),
-                ),
-            )
-        )
-        write_new_private_file(
-            args.output,
-            canonical(envelope.model_dump(mode="json")),
-            max_bytes=MAX_SIGNED_EVIDENCE_BYTES,
-        )
-        return 0
-    finally:
-        composition.close()
+    except BaseException as primary:
+        try:
+            await drain(composition.aclose())
+        except BaseException as cleanup:
+            raise primary from cleanup
+        raise
+    await drain(composition.aclose())
+    return envelope
+
+
+def _cmd_approve(args: argparse.Namespace) -> int:
+    envelope = asyncio.run(_run_p1r0_approval(args))
+    write_new_private_file(
+        args.output,
+        canonical(envelope.model_dump(mode="json")),
+        max_bytes=MAX_SIGNED_EVIDENCE_BYTES,
+    )
+    return 0
 
 
 def _parser() -> argparse.ArgumentParser:

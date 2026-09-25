@@ -20,7 +20,13 @@ from tuntun_core.services.providers.review import (
     RuntimeProviderIdentity,
     SqlcipherCurrentProviderReviews,
 )
+from tuntun_core.services.sessions.manager import SessionAdmission
 from tuntun_core.services.storage_time import utc_storage
+
+from tests.fixtures.search_status_owned import _owner, start_deciding
+from tests.integration.search.test_search_status_budget_writes import database as search_database
+
+__all__ = ["search_database"]
 
 pytest_plugins = ("tests.fixtures.provider_egress",)
 
@@ -303,22 +309,15 @@ async def test_missing_real_provider_review_denies_without_reservation_insert(
 
 @pytest.mark.asyncio
 async def test_web_search_budget_requires_exact_current_provider_review_purpose(
-    async_uow_factory,
+    search_database,
     route_clock,
     catalog,
     budget_evidence,
 ) -> None:
+    async_uow_factory = search_database.factory
     review = _valid_openai_provider_review(route_clock.now())
     review["purposes"] = ["cloud_stt", "cloud_reasoning", "cloud_tts"]
     await _insert_openai_provider_review(async_uow_factory, route_clock, review)
-    guard = BudgetGuard(
-        async_uow_factory,
-        route_clock,
-        catalog,
-        SqlcipherCurrentProviderReviews(RuntimeIdentities()),
-        budget_evidence,
-        hard_limit=150_000_000,
-    )
     request = BudgetReservationRequest(
         household_id=uuid4(),
         turn_id=uuid4(),
@@ -335,8 +334,25 @@ async def test_web_search_budget_requires_exact_current_provider_review_purpose(
         ),
         month_key="2026-08",
     )
-    with pytest.raises(PermissionError, match="provider_review_not_current"):
-        await guard.reserve(request)
+    database = search_database
+    admission = SessionAdmission(
+        request.household_id,
+        request.turn_id,
+        context_session_id=uuid4(),
+        one_turn_context=False,
+    )
+    async with _owner(
+        database, route_clock, catalog, budget_evidence, admission=admission
+    ) as owner:
+        await start_deciding(database, owner)
+        with pytest.raises(PermissionError, match="provider_review_not_current"):
+            await owner.service.reserve_one_call(
+                context=request,
+                input_token_ceiling=1,
+                output_token_ceiling=1,
+                handoff=owner.handoff,
+                record=owner.record,
+            )
     async with async_uow_factory() as uow:
         count = await uow.run_sync(
             lambda db: int(
@@ -352,23 +368,16 @@ async def test_web_search_budget_requires_exact_current_provider_review_purpose(
 
 @pytest.mark.asyncio
 async def test_web_search_budget_uses_real_provider_review_price_and_inserts_reservation(
-    async_uow_factory,
+    search_database,
     route_clock,
     catalog,
     budget_evidence,
 ) -> None:
+    async_uow_factory = search_database.factory
     await _insert_openai_provider_review(
         async_uow_factory,
         route_clock,
         _valid_openai_provider_review(route_clock.now()),
-    )
-    guard = BudgetGuard(
-        async_uow_factory,
-        route_clock,
-        catalog,
-        SqlcipherCurrentProviderReviews(RuntimeIdentities()),
-        budget_evidence,
-        hard_limit=150_000_000,
     )
     request = BudgetReservationRequest(
         household_id=uuid4(),
@@ -387,7 +396,24 @@ async def test_web_search_budget_uses_real_provider_review_price_and_inserts_res
         month_key="2026-08",
     )
 
-    reservation = await guard.reserve(request)
+    database = search_database
+    admission = SessionAdmission(
+        request.household_id,
+        request.turn_id,
+        context_session_id=uuid4(),
+        one_turn_context=False,
+    )
+    async with _owner(
+        database, route_clock, catalog, budget_evidence, admission=admission
+    ) as owner:
+        await start_deciding(database, owner)
+        reservation = await owner.service.reserve_one_call(
+            context=request,
+            input_token_ceiling=1,
+            output_token_ceiling=1,
+            handoff=owner.handoff,
+            record=owner.record,
+        )
 
     assert reservation.outcome == "allow"
     assert reservation.amount_micros_sgd > 0

@@ -38,17 +38,145 @@ def test_core_wheel_smoke_assertions_track_beta_package_metadata() -> None:
 
 
 def test_core_wheel_smoke_assertions_track_packaged_migration_head() -> None:
+    core_pyproject = tomllib.loads((_ROOT / "apps/core/pyproject.toml").read_text())
     makefile = (_ROOT / "Makefile").read_text()
+    force_include = core_pyproject["tool"]["hatch"]["build"]["targets"]["wheel"]["force-include"]
 
     assert (
         'assert (config_path.parent / "migrations" / "versions" / '
-        '"0014_argon2id_human_credentials.py").is_file()'
+        '"0015_owner_action_sessions.py").is_file()'
     ) in makefile
     assert (
-        'assert db.execute("SELECT version_num FROM alembic_version").fetchall() '
-        '== [("0014_argon2id_human_credentials",)]'
+        'assert (config_path.parent / "migrations" / "versions" / '
+        '"0016_private_beta_child_trial_consent.py").is_file()'
     ) in makefile
+    assert (
+        force_include["migrations/versions/0017_failed_backup_creation.py"]
+        == "tuntun_core/_migration_assets/migrations/versions/0017_failed_backup_creation.py"
+    )
+    assert (
+        'assert (config_path.parent / "migrations" / "versions" / '
+        '"0017_failed_backup_creation.py").is_file()'
+    ) in makefile
+    assert (
+        force_include["migrations/versions/0018_owner_backup_page_index.py"]
+        == "tuntun_core/_migration_assets/migrations/versions/0018_owner_backup_page_index.py"
+    )
+    assert (
+        'assert (config_path.parent / "migrations" / "versions" / '
+        '"0018_owner_backup_page_index.py").is_file()'
+    ) in makefile
+    assert (
+        force_include["migrations/versions/0019_child_memory_proposal_auth.py"]
+        == "tuntun_core/_migration_assets/migrations/versions/"
+        "0019_child_memory_proposal_auth.py"
+    )
+    assert (
+        'assert (config_path.parent / "migrations" / "versions" / '
+        '"0019_child_memory_proposal_auth.py").is_file()'
+    ) in makefile
+    assert (
+        force_include["migrations/versions/0020_child_memory_record_auth.py"]
+        == "tuntun_core/_migration_assets/migrations/versions/"
+        "0020_child_memory_record_auth.py"
+    )
+    assert (
+        'assert (config_path.parent / "migrations" / "versions" / '
+        '"0020_child_memory_record_auth.py").is_file()'
+    ) in makefile
+    assert (
+        force_include["migrations/versions/0021_child_memory_locators.py"]
+        == "tuntun_core/_migration_assets/migrations/versions/"
+        "0021_child_memory_locators.py"
+    )
+    assert (
+        'assert (config_path.parent / "migrations" / "versions" / '
+        '"0021_child_memory_locators.py").is_file()'
+    ) in makefile
+    assert (
+        force_include["migrations/versions/0022_owner_approval_evidence.py"]
+        == "tuntun_core/_migration_assets/migrations/versions/"
+        "0022_owner_approval_evidence.py"
+    )
+    assert (
+        'assert (config_path.parent / "migrations" / "versions" / '
+        '"0022_owner_approval_evidence.py").is_file()'
+    ) in makefile
+    assert (
+        force_include["migrations/versions/0023_search_status_lifecycle.py"]
+        == "tuntun_core/_migration_assets/migrations/versions/"
+        "0023_search_status_lifecycle.py"
+    )
+    assert (
+        force_include["migrations/versions/0024_installation_ownership.py"]
+        == "tuntun_core/_migration_assets/migrations/versions/"
+        "0024_installation_ownership.py"
+    )
+    assert (
+        'assert (config_path.parent / "migrations" / "versions" / '
+        '"0023_search_status_lifecycle.py").is_file()'
+    ) in makefile
+    assert (
+        'assert (config_path.parent / "migrations" / "versions" / '
+        '"0024_installation_ownership.py").is_file()'
+    ) in makefile
+    for revision in (
+        "0025_search_operation_subject_binding",
+        "0026_owner_lockout_transaction",
+    ):
+        name = revision + ".py"
+        assert force_include["migrations/versions/" + name] == (
+            "tuntun_core/_migration_assets/migrations/versions/" + name
+        )
+        assert (
+            f'assert (config_path.parent / "migrations" / "versions" / "{name}").is_file()'
+        ) in makefile
+    for table in (
+        "search_operation_subject_bindings",
+        "owner_lockout_runs",
+        "owner_lockout_qualifications",
+    ):
+        assert f'assert db.execute("SELECT COUNT(*) FROM {table}").fetchone() == (0,)' in makefile
+    assert (
+        'assert "revoked_at" in {row[1] for row in '
+        'db.execute("PRAGMA table_info(authentication_grants)")}' in makefile
+    )
+    assert (
+        'assert "authority_retired_at" in {row[1] for row in '
+        'db.execute("PRAGMA table_info(action_proposals)")}' in makefile
+    )
+    assert 'assert "authority_retired_at" in prepared_columns' in makefile
+    assert (
+        'assert {"owner_admin_recovery_epochs", "owner_lockout_runs", '
+        '"owner_lockout_retirement_snapshots", "owner_lockout_retirement_receipts", '
+        '"owner_lockout_login_evidence", "owner_lockout_qualifications"} <= lifecycle_tables'
+        in makefile
+    )
+    assert (
+        'assert db.execute("SELECT version_num FROM alembic_version").fetchall() '
+        '== [("0026_owner_lockout_transaction",)]'
+    ) in makefile
+    assert "private_beta_child_trial" in makefile
+    assert "guardian_generation IS NOT NULL" in makefile
     assert '"webauthn_credentials" in lifecycle_tables' in makefile
+    assert '"child_memory_approval_locators" in lifecycle_tables' in makefile
+    assert (
+        'assert {name for name in lifecycle_tables if name.startswith("search_status_")} '
+        '== {"search_status_coverage", "search_status_household", '
+        '"search_status_current", "search_status_route_index"}'
+    ) in makefile
+    assert (
+        'assert db.execute("SELECT singleton,projection_version,writer_protocol_version,'
+        "state,admission_baseline,installed_route_count,installed_receipt_count "
+        'FROM search_status_coverage").fetchall() '
+        '== [(1, 1, 1, "incomplete", 0, None, None)]'
+    ) in makefile
+    for table in (
+        "search_status_household",
+        "search_status_current",
+        "search_status_route_index",
+    ):
+        assert f'assert db.execute("SELECT COUNT(*) FROM {table}").fetchone() == (0,)' in makefile
 
 
 def test_core_wheel_smoke_assertions_track_live_cloud_resource_bundle() -> None:

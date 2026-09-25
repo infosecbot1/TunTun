@@ -2,7 +2,7 @@
 from __future__ import annotations
 
 from dataclasses import replace
-from datetime import UTC, datetime, timedelta
+from datetime import UTC, datetime, timedelta, timezone
 from uuid import UUID, uuid4, uuid5
 
 import pytest
@@ -158,8 +158,10 @@ class RecordingUow:
         self.sessions = RecordingSessions()
         self.consent_receipts = RecordingConsentReceipts()
         self.signals: list[str] = []
+        self.run_sync_calls = 0
 
     async def run_sync(self, operation):
+        self.run_sync_calls += 1
         return operation(self.transaction)
 
     def signal_after_commit(self, name: str) -> None:
@@ -215,6 +217,31 @@ class RecordingCascadeHandler:
     ) -> None:
         del uow
         self.calls.append((household_id, subject_id, through_generation, reason, now))
+
+
+class RecordingActionClosures:
+    def __init__(self, *, fail: bool = False) -> None:
+        self.fail = fail
+        self.calls: list[tuple[object, UUID, UUID, int, datetime]] = []
+        self.statements_before_close: tuple[tuple[str, tuple[object, ...]], ...] = ()
+
+    def close_pending_actor_requests_in_tx(
+        self,
+        tx: RecordingSqlTransaction,
+        *,
+        household_id: UUID,
+        actor_subject_id: UUID,
+        through_generation: int,
+        closed_at: datetime,
+    ) -> None:
+        self.statements_before_close = tuple(tx.statements)
+        self.calls.append((tx, household_id, actor_subject_id, through_generation, closed_at))
+        if self.fail:
+            raise RuntimeError("closure failed")
+
+
+def _action_handler(closures: RecordingActionClosures) -> ActionAuthoritySubjectRevocationHandler:
+    return ActionAuthoritySubjectRevocationHandler(closures=closures)
 
 
 class RecordingOutbox:
@@ -276,6 +303,7 @@ async def test_subject_revocation_transactional_handlers_delegate_exact_scope() 
     household_id = uuid4()
     routes = RecordingRoutes()
     search_routes = RecordingRoutes()
+    action_closures = RecordingActionClosures()
     provider_handler = ProviderRouteSubjectAuthorityRevocationHandler(routes, search_routes)
 
     await SessionSubjectAuthorityRevocationHandler().revoke_in_uow(
@@ -318,7 +346,7 @@ async def test_subject_revocation_transactional_handlers_delegate_exact_scope() 
         reason="profile_revoked",
         now=NOW,
     )
-    await ActionAuthoritySubjectRevocationHandler().revoke_in_uow(
+    await _action_handler(action_closures).revoke_in_uow(
         uow,
         household_id=household_id,
         subject_id=subject_id,
@@ -345,8 +373,94 @@ async def test_subject_revocation_transactional_handlers_delegate_exact_scope() 
         "UPDATE auth_credentials" in statement for statement, _ in uow.transaction.statements
     )
     assert any(
-        "UPDATE authentication_grants" in statement
-        for statement, _ in uow.transaction.statements
+        "UPDATE authentication_grants" in statement for statement, _ in uow.transaction.statements
+    )
+    assert action_closures.calls == [(uow.transaction, household_id, subject_id, 4, NOW)]
+
+
+@pytest.mark.asyncio
+async def test_action_authority_revocation_uses_one_worker_and_closes_after_updates() -> None:
+    uow = RecordingUow()
+    closures = RecordingActionClosures()
+    household_id, subject_id = uuid4(), uuid4()
+
+    await _action_handler(closures).revoke_in_uow(
+        uow,
+        household_id=household_id,
+        subject_id=subject_id,
+        through_generation=2**80,
+        reason="owner_replaced",
+        now=NOW,
+    )
+
+    assert uow.run_sync_calls == 1
+    assert closures.calls == [(uow.transaction, household_id, subject_id, 2**80, NOW)]
+    statements = tuple(statement for statement, _ in closures.statements_before_close)
+    assert any(statement.startswith("UPDATE auth_credentials") for statement in statements)
+    assert any(statement.startswith("UPDATE authentication_challenges") for statement in statements)
+    assert any(statement.startswith("UPDATE authentication_grants") for statement in statements)
+    assert any(statement.startswith("UPDATE admin_sessions") for statement in statements)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("overrides", "error"),
+    [
+        ({"household_id": str(uuid4())}, TypeError),
+        ({"subject_id": str(uuid4())}, TypeError),
+        ({"through_generation": True}, TypeError),
+        ({"through_generation": 1.0}, TypeError),
+        ({"through_generation": 0}, ValueError),
+        ({"now": "2026-08-27T08:00:00Z"}, TypeError),
+        ({"now": datetime(2026, 8, 27, 8, 0)}, ValueError),
+        (
+            {"now": datetime(2026, 8, 27, 16, 0, tzinfo=timezone(timedelta(hours=8)))},
+            ValueError,
+        ),
+    ],
+)
+async def test_action_authority_revocation_rejects_invalid_inputs_before_worker(
+    overrides, error
+) -> None:
+    uow = RecordingUow()
+    closures = RecordingActionClosures()
+    values = {
+        "household_id": uuid4(),
+        "subject_id": uuid4(),
+        "through_generation": 1,
+        "reason": "owner_replaced",
+        "now": NOW,
+    }
+    values.update(overrides)
+
+    with pytest.raises(error):
+        await _action_handler(closures).revoke_in_uow(uow, **values)
+
+    assert uow.run_sync_calls == 0
+    assert uow.transaction.statements == []
+    assert closures.calls == []
+
+
+@pytest.mark.asyncio
+async def test_action_authority_revocation_propagates_closure_failure_after_updates() -> None:
+    uow = RecordingUow()
+    closures = RecordingActionClosures(fail=True)
+
+    with pytest.raises(RuntimeError, match="closure failed"):
+        await _action_handler(closures).revoke_in_uow(
+            uow,
+            household_id=uuid4(),
+            subject_id=uuid4(),
+            through_generation=1,
+            reason="owner_replaced",
+            now=NOW,
+        )
+
+    assert uow.run_sync_calls == 1
+    assert len(closures.calls) == 1
+    assert any(
+        statement.startswith("UPDATE auth_credentials")
+        for statement, _ in closures.statements_before_close
     )
 
 

@@ -337,9 +337,15 @@ def test_every_registered_contract_model_is_strict_closed_and_frozen() -> None:
 
 def test_root_exports_registry_and_public_type_families_are_exact() -> None:
     exports = tuntun_contracts.__all__
+    registered = registered_contract_models()
     assert type(exports) is tuple
-    assert len(exports) == len(set(exports)) == 184
-    assert len(registered_contract_models()) == 132
+    assert len(exports) == len(set(exports)) == 186
+    assert len(registered) == 133
+
+    assert (
+        tuntun_contracts.ChildMemoryDecisionEvidence is action_contracts.ChildMemoryDecisionEvidence
+    )
+    assert tuntun_contracts.ChildMemoryDecisionEvidence in registered
 
     enum_names = {
         name
@@ -2107,6 +2113,7 @@ def test_prepared_consent_action_schema_has_exact_durable_purposes() -> None:
         "cloud_tts",
         "web_search",
         "child_durable_memory_v1",
+        "private_beta_child_trial",
     }
 
 

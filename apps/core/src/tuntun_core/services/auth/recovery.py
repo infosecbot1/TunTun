@@ -1,9 +1,10 @@
 from __future__ import annotations
 
 from collections.abc import Mapping
+from contextlib import suppress
 from dataclasses import dataclass
 from datetime import datetime, timedelta
-from typing import Any, Protocol, cast
+from typing import Any, Literal, Protocol, cast
 from uuid import UUID, uuid4
 
 from tuntun_contracts.actions import ActionBinding
@@ -13,8 +14,21 @@ from tuntun_contracts.commitments import commit_private
 from tuntun_contracts.policy import AssuranceLevel, AuthGrant
 from tuntun_core.services.auth.local import LocalAuthenticationService
 from tuntun_core.services.auth.local_presence import LocalPresenceReceipt, LocalPresenceService
-from tuntun_core.services.storage_time import utc_storage
-from tuntun_core.services.transactions.identity_uow import IdentityUnitOfWorkFactory
+from tuntun_core.services.auth.owner_lockout_ports import (
+    ClosedEnrollmentAuthority,
+    ClosedEnrollmentLease,
+    OwnerLockoutRepositoryPort,
+    OwnerLockoutUnitOfWork,
+)
+from tuntun_core.services.auth.owner_lockout_records import (
+    OwnerLockoutRun,
+    require_pending_finish_time,
+)
+from tuntun_core.services.storage_time import parse_utc_storage, utc_storage
+from tuntun_core.services.transactions.identity_uow import (
+    IdentityUnitOfWork,
+    IdentityUnitOfWorkFactory,
+)
 from tuntun_core.services.transactions.protocols import UnitOfWorkProtocol
 
 _RECOVERY_GRANT_SECONDS = 120
@@ -70,6 +84,7 @@ class RecoveryService:
         *,
         audit_root: bytes,
         audit_key_id: str,
+        owner_lockout_authority: ClosedEnrollmentAuthority | None = None,
     ) -> None:
         if not callable(uow_factory):
             raise TypeError("recovery unit-of-work factory required")
@@ -85,6 +100,11 @@ class RecoveryService:
             raise ValueError("recovery audit root must be 32 bytes")
         if type(audit_key_id) is not str or not 1 <= len(audit_key_id) <= 128:
             raise ValueError("recovery audit key id required")
+        if owner_lockout_authority is not None:
+            owner_lockout_authority.require_uow_factory(uow_factory)
+            authentication.require_uow_factory(uow_factory)
+            presence.require_uow_factory(uow_factory)
+        self._owner_lockout_authority = owner_lockout_authority
         self._uow_factory = uow_factory
         self._clock = clock
         self._authentication = authentication
@@ -99,88 +119,62 @@ class RecoveryService:
         recovery_code: str,
         presence_receipt: LocalPresenceReceipt,
         binding: ActionBinding,
+        *,
+        owner_lockout_run_id: UUID | None = None,
     ) -> AuthGrant:
         if type(pin_grant_id) is not UUID:
             raise TypeError("PIN grant id must be an exact UUID")
         binding = _require_recovery_binding(binding)
         if type(recovery_code) is not str:
             raise ValueError("recovery code must be text")
+        if binding.action_name == "credential.owner_lockout.replace":
+            if type(owner_lockout_run_id) is not UUID or owner_lockout_run_id.int == 0:
+                raise PermissionError("owner_lockout_factor_scope_required")
+            authority = self._owner_lockout_authority
+            if authority is None:
+                raise PermissionError("owner_lockout_factor_scope_required")
+            return await self._consume_lockout(
+                authority,
+                owner_lockout_run_id,
+                pin_grant_id,
+                recovery_code,
+                presence_receipt,
+                binding,
+            )
+        if owner_lockout_run_id is not None:
+            raise PermissionError("owner_lockout_factor_binding_required")
+
         candidates = await self._preflight(pin_grant_id, binding)
         match = await self._verify_recovery_code(candidates, recovery_code)
         verified_presence = await self._presence.verify(presence_receipt, binding)
-
         async with self._uow_factory() as uow:
-            context = await self._authentication.consume_in_uow(uow, pin_grant_id, binding)
-            _require_pin_context(context)
-            await self._presence.consume_verified_in_uow(uow, verified_presence)
-            now = self._clock.now()
-            final = await uow.run_sync(
-                lambda tx: _require_exact_active_recovery_candidate(
-                    self._authentication,
-                    tx,
-                    candidate=match.candidate,
-                    binding=binding,
-                    now=now,
-                )
-            )
-            if final != match.candidate:
-                raise PermissionError("recovery_code_consumed_or_invalid")
-            challenge_binding_hmac_key_id, challenge_binding_hmac = (
-                self._authentication.binding_hmac_material(binding)
-            )
-            issued = await uow.run_sync(
-                lambda tx: _consume_code_and_issue_recovery_grant(
-                    tx,
-                    authentication=self._authentication,
-                    candidate=match.candidate,
-                    binding=binding,
-                    challenge_binding_hmac_key_id=challenge_binding_hmac_key_id,
-                    challenge_binding_hmac=challenge_binding_hmac,
-                    now=now,
-                )
-            )
-            await self._audit.append(
+            grant = await self._produce_in_uow(
                 uow,
-                _recovery_audit_draft(
-                    "auth.recovery.code_consumed",
-                    "recovery_code_consumed",
-                    binding,
-                    now,
-                    audit_root=self._audit_root,
-                    audit_key_id=self._audit_key_id,
-                    correlation_id=match.candidate.credential.credential_id,
-                    binding_hmac_key_id=challenge_binding_hmac_key_id,
-                    binding_hmac=challenge_binding_hmac,
-                    payload={
-                        "credential_id": str(match.candidate.credential.credential_id),
-                        "credential_version": match.candidate.version,
-                        "owner_generation": match.candidate.owner_generation,
-                        "profile_version": match.candidate.profile_version,
-                    },
-                ),
-            )
-            await self._audit.append(
-                uow,
-                _recovery_audit_draft(
-                    "auth.recovery.grant_issued",
-                    "recovery_grant_issued",
-                    binding,
-                    now,
-                    audit_root=self._audit_root,
-                    audit_key_id=self._audit_key_id,
-                    correlation_id=issued.grant.grant_id,
-                    binding_hmac_key_id=challenge_binding_hmac_key_id,
-                    binding_hmac=challenge_binding_hmac,
-                    payload={
-                        "challenge_id": str(issued.challenge_id),
-                        "expires_at": utc_storage(issued.grant.expires_at),
-                        "grant_id": str(issued.grant.grant_id),
-                    },
-                ),
+                pin_grant_id,
+                match,
+                verified_presence,
+                binding,
             )
             await uow.commit()
-            return issued.grant
+            return grant
         raise RuntimeError("recovery_transaction_incomplete")
+
+    async def _preflight_in_uow(
+        self,
+        uow: IdentityUnitOfWork,
+        pin_grant_id: UUID,
+        binding: ActionBinding,
+    ) -> tuple[_RecoveryCandidate, ...]:
+        context = await self._authentication.consume_in_uow(uow, pin_grant_id, binding)
+        _require_pin_context(context)
+        return await uow.run_sync(
+            lambda tx: _active_recovery_candidates(
+                self._authentication,
+                tx,
+                binding=binding,
+                now=self._clock.now(),
+            )
+        )
 
     async def _preflight(
         self,
@@ -189,21 +183,322 @@ class RecoveryService:
     ) -> tuple[_RecoveryCandidate, ...]:
         async with self._uow_factory() as uow:
             try:
-                context = await self._authentication.consume_in_uow(uow, pin_grant_id, binding)
-                _require_pin_context(context)
-                candidates = await uow.run_sync(
-                    lambda tx: _active_recovery_candidates(
-                        self._authentication,
-                        tx,
-                        binding=binding,
-                        now=self._clock.now(),
-                    )
-                )
+                candidates = await self._preflight_in_uow(uow, pin_grant_id, binding)
             finally:
                 await uow.rollback()
         if not candidates:
             raise PermissionError("recovery_code_consumed_or_invalid")
         return candidates
+
+    async def _require_lockout_target(
+        self,
+        original: OwnerLockoutUnitOfWork,
+        lease: ClosedEnrollmentLease,
+        run_id: UUID,
+        binding: ActionBinding,
+    ) -> OwnerLockoutRun:
+        repository = getattr(original, "owner_lockout", None)
+        if any(
+            not callable(getattr(repository, name, None))
+            for name in (
+                "load_in_uow",
+                "require_factor_target_in_uow",
+                "record_factors_in_uow",
+            )
+        ):
+            raise PermissionError("owner_lockout_recorder_required")
+        repository = cast(OwnerLockoutRepositoryPort, repository)
+        observed = await repository.load_in_uow(run_id)
+        await lease.require_scope_in_uow(original, observed.scope)
+        target = await repository.require_factor_target_in_uow(
+            run_id,
+            binding,
+            now=self._clock.now(),
+        )
+        if target != observed:
+            raise PermissionError("owner_lockout_run_changed")
+        return target
+
+    async def _close_lockout_original(
+        self,
+        lease: ClosedEnrollmentLease,
+        original: OwnerLockoutUnitOfWork,
+        primary: BaseException | None,
+        *,
+        expected: Literal["committed", "rolled_back"],
+    ) -> None:
+        # Only this recovery path's exact originals use this small terminal check.
+        # The existing lease performs bounded close/retention/quarantine.
+        primary = await lease.close_original(original, primary)
+        outcome = original.transaction_outcome
+        if not original.terminal_release_complete or outcome is None or not outcome.exit_complete:
+            if primary is None:
+                primary = RuntimeError("owner_lockout_original_cleanup_incomplete")
+        elif primary is None and outcome.state != expected:
+            primary = RuntimeError("owner_lockout_terminal_outcome_unresolved")
+        if primary is not None:
+            raise primary.with_traceback(primary.__traceback__)
+
+    async def _lockout_preflight(
+        self,
+        lease: ClosedEnrollmentLease,
+        run_id: UUID,
+        pin_grant_id: UUID,
+        binding: ActionBinding,
+    ) -> tuple[_RecoveryCandidate, ...]:
+        original = cast(OwnerLockoutUnitOfWork, self._uow_factory())
+        lease.bind_original(original)  # Retain before the first native await.
+        primary: BaseException | None = None
+        candidates: tuple[_RecoveryCandidate, ...] | None = None
+        try:
+            await original.__aenter__()
+            await self._require_lockout_target(original, lease, run_id, binding)
+            candidates = await self._preflight_in_uow(original, pin_grant_id, binding)
+            await original.rollback()
+        except BaseException as error:
+            primary = error
+        await self._close_lockout_original(
+            lease,
+            original,
+            primary,
+            expected="rolled_back",
+        )
+        if candidates is None:
+            raise RuntimeError("recovery_transaction_incomplete")
+        if not candidates:
+            raise PermissionError("recovery_code_consumed_or_invalid")
+        return candidates
+
+    async def _record_lockout_presence_denial(
+        self,
+        lease: ClosedEnrollmentLease,
+        receipt: LocalPresenceReceipt,
+        binding: ActionBinding,
+        denial: PermissionError,
+    ) -> None:
+        # A denial audit is the existing required event, not a factor mutation.
+        # Preserve the verification denial if allocation, append, commit or close fails.
+        try:
+            original = cast(OwnerLockoutUnitOfWork, self._uow_factory())
+            lease.bind_original(original)
+        except BaseException as audit_error:
+            with suppress(BaseException):
+                BaseException.add_note(
+                    denial,
+                    "local presence denial audit failed: " + type(audit_error).__name__,
+                )
+            raise denial.with_traceback(denial.__traceback__) from audit_error
+        primary: BaseException | None = None
+        try:
+            await original.__aenter__()
+            await self._presence._append_verification_denial_in_uow(
+                original,
+                receipt,
+                binding,
+                str(denial),
+            )
+            await original.commit()
+        except BaseException as audit_error:
+            primary = audit_error
+        try:
+            await self._close_lockout_original(
+                lease,
+                original,
+                primary,
+                expected="committed",
+            )
+        except BaseException as audit_error:
+            with suppress(BaseException):
+                BaseException.add_note(
+                    denial,
+                    "local presence denial audit failed: " + type(audit_error).__name__,
+                )
+            raise denial.with_traceback(denial.__traceback__) from audit_error
+
+    async def _consume_lockout(
+        self,
+        authority: ClosedEnrollmentAuthority,
+        run_id: UUID,
+        pin_grant_id: UUID,
+        recovery_code: str,
+        presence_receipt: LocalPresenceReceipt,
+        binding: ActionBinding,
+    ) -> AuthGrant:
+        with authority.acquire() as lease:
+            candidates = await self._lockout_preflight(
+                lease,
+                run_id,
+                pin_grant_id,
+                binding,
+            )
+            # The preflight original is fully rolled back/released before KDF/signature work.
+            match = await self._verify_recovery_code(candidates, recovery_code)
+            try:
+                verified_presence = self._presence._verify_receipt_without_denial_audit(
+                    presence_receipt,
+                    binding,
+                )
+            except PermissionError as denial:
+                await self._record_lockout_presence_denial(
+                    lease,
+                    presence_receipt,
+                    binding,
+                    denial,
+                )
+                raise
+
+            original = cast(OwnerLockoutUnitOfWork, self._uow_factory())
+            lease.bind_original(original)
+            primary: BaseException | None = None
+            grant: AuthGrant | None = None
+            try:
+                await original.__aenter__()
+                run = await self._require_lockout_target(original, lease, run_id, binding)
+                grant = await self._produce_in_uow(
+                    original,
+                    pin_grant_id,
+                    match,
+                    verified_presence,
+                    binding,
+                    lockout_run=run,
+                )
+                await original.commit()
+            except BaseException as error:
+                primary = error
+            await self._close_lockout_original(
+                lease,
+                original,
+                primary,
+                expected="committed",
+            )
+            if grant is None:
+                raise RuntimeError("recovery_transaction_incomplete")
+            return grant
+
+    async def _produce_in_uow(
+        self,
+        uow: IdentityUnitOfWork,
+        pin_grant_id: UUID,
+        match: _RecoveryMatch,
+        verified_presence: LocalPresenceReceipt,
+        binding: ActionBinding,
+        *,
+        lockout_run: OwnerLockoutRun | None = None,
+    ) -> AuthGrant:
+        if lockout_run is not None:
+            # Current signed scope and target were checked after this writer entered.
+            now = self._clock.now()
+            context = await self._authentication._consume_in_uow_at(
+                uow,
+                pin_grant_id,
+                binding,
+                now=now,
+            )
+            _require_pin_context(context)
+            await self._presence._consume_verified_in_uow_at(uow, verified_presence, now=now)
+        else:
+            context = await self._authentication.consume_in_uow(uow, pin_grant_id, binding)
+            _require_pin_context(context)
+            await self._presence.consume_verified_in_uow(uow, verified_presence)
+            # Preserve ordinary recovery's actual post-presence issuance time.
+            now = self._clock.now()
+        final = await uow.run_sync(
+            lambda tx: _require_exact_active_recovery_candidate(
+                self._authentication,
+                tx,
+                candidate=match.candidate,
+                binding=binding,
+                now=now,
+            )
+        )
+        if final != match.candidate:
+            raise PermissionError("recovery_code_consumed_or_invalid")
+        challenge_binding_hmac_key_id, challenge_binding_hmac = (
+            self._authentication.binding_hmac_material(binding)
+        )
+        issued = await uow.run_sync(
+            lambda tx: _consume_code_and_issue_recovery_grant(
+                tx,
+                authentication=self._authentication,
+                candidate=match.candidate,
+                binding=binding,
+                challenge_binding_hmac_key_id=challenge_binding_hmac_key_id,
+                challenge_binding_hmac=challenge_binding_hmac,
+                now=now,
+            )
+        )
+        code_audit = _recovery_audit_draft(
+            "auth.recovery.code_consumed",
+            "recovery_code_consumed",
+            binding,
+            now,
+            audit_root=self._audit_root,
+            audit_key_id=self._audit_key_id,
+            correlation_id=match.candidate.credential.credential_id,
+            binding_hmac_key_id=challenge_binding_hmac_key_id,
+            binding_hmac=challenge_binding_hmac,
+            payload={
+                "credential_id": str(match.candidate.credential.credential_id),
+                "credential_version": match.candidate.version,
+                "owner_generation": match.candidate.owner_generation,
+                "profile_version": match.candidate.profile_version,
+            },
+        )
+        await self._audit.append(uow, code_audit)
+        grant_audit = _recovery_audit_draft(
+            "auth.recovery.grant_issued",
+            "recovery_grant_issued",
+            binding,
+            now,
+            audit_root=self._audit_root,
+            audit_key_id=self._audit_key_id,
+            correlation_id=issued.grant.grant_id,
+            binding_hmac_key_id=challenge_binding_hmac_key_id,
+            binding_hmac=challenge_binding_hmac,
+            payload={
+                "challenge_id": str(issued.challenge_id),
+                "expires_at": utc_storage(issued.grant.expires_at),
+                "grant_id": str(issued.grant.grant_id),
+            },
+        )
+        await self._audit.append(uow, grant_audit)
+        pin_expires_at = await uow.run_sync(
+            lambda tx: _consumed_pin_expiry_in_tx(tx, pin_grant_id, context.consumed_at)
+        )
+        # Preserve existing post-audit denial precedence before invoking the recorder.
+        observed_at = self._clock.now()
+        _require_recovery_factor_time(
+            observed_at,
+            consumed_at=now,
+            pin_expires_at=pin_expires_at,
+            presence_expires_at=verified_presence.expires_at,
+            grant_expires_at=issued.grant.expires_at,
+        )
+        if lockout_run is not None:
+            recorded = await cast(OwnerLockoutUnitOfWork, uow).owner_lockout.record_factors_in_uow(
+                lockout_run,
+                pin_grant_id=pin_grant_id,
+                presence_receipt_id=verified_presence.receipt_id,
+                recovery_grant_id=issued.grant.grant_id,
+                code_consumed_audit_event_id=code_audit.event_id,
+                grant_issued_audit_event_id=grant_audit.event_id,
+                consumed_at=now,
+                now=observed_at,
+            )
+            # Recorder awaits may cross any deadline. No redundant SQL expiry read.
+            final_now = self._clock.now()
+            _require_recovery_factor_time(
+                final_now,
+                consumed_at=now,
+                pin_expires_at=pin_expires_at,
+                presence_expires_at=verified_presence.expires_at,
+                grant_expires_at=issued.grant.expires_at,
+            )
+            if utc_storage(final_now) < recorded.updated_at:
+                raise PermissionError("recovery_transaction_clock_regressed")
+            require_pending_finish_time(recorded, final_now, consumed_at=now)
+        # No further awaited operation here; the caller's next await is its commit.
+        return issued.grant
 
     async def _verify_recovery_code(
         self,
@@ -224,6 +519,38 @@ class RecoveryService:
         if len(matches) != 1:
             raise PermissionError("recovery_code_consumed_or_invalid")
         return matches[0]
+
+
+def _require_recovery_factor_time(
+    now: datetime,
+    *,
+    consumed_at: datetime,
+    pin_expires_at: datetime,
+    presence_expires_at: datetime,
+    grant_expires_at: datetime,
+) -> None:
+    if now < consumed_at:
+        raise PermissionError("recovery_transaction_clock_regressed")
+    if now >= pin_expires_at:
+        raise PermissionError("auth_grant_expired")
+    if now >= presence_expires_at:
+        raise PermissionError("local_presence_receipt_expired")
+    if now >= grant_expires_at:
+        raise PermissionError("recovery_grant_expired")
+
+
+def _consumed_pin_expiry_in_tx(
+    tx: UnitOfWorkProtocol, pin_grant_id: UUID, consumed_at: datetime
+) -> datetime:
+    row = tx.exec_driver_sql(
+        "SELECT expires_at FROM authentication_grants WHERE id=? "
+        "AND assurance='pin_verified' AND assurance_source='pin' "
+        "AND consumed_at=? AND revoked_at IS NULL",
+        (str(pin_grant_id), utc_storage(consumed_at)),
+    ).fetchone()
+    if row is None or type(row[0]) is not str:
+        raise PermissionError("pin_binding_required")
+    return parse_utc_storage(row[0])
 
 
 def _require_recovery_binding(binding: ActionBinding) -> ActionBinding:

@@ -26,6 +26,8 @@ from typing import Any, Protocol, TypeVar, cast
 from uuid import UUID, uuid4
 
 from tuntun_core.deploy import native_bootstrap
+from tuntun_core.deploy.ownership_store import fence_installation, require_installation_fenced
+from tuntun_core.services.identity.installation_ownership import OwnershipIntent
 
 PHASE1_VERSION = "0.1.0-beta.1"
 _LOOPBACK = ipaddress.ip_address("127.0.0.1")
@@ -178,23 +180,35 @@ def _issue_test_verified_bootstrap_preflight(
 class DeploymentOps(Protocol):
     def verify_candidate_bundle(self, bundle: Path, version: str, release: Path) -> None: ...
 
+    def prepare_installation_ownership(
+        self,
+        preflight: object,
+        claim: object,
+        record_id: UUID,
+    ) -> None: ...
+
     def stop_service(self) -> None: ...
 
     def start_service(self) -> None: ...
 
     def check_readiness(self) -> bool: ...
 
+    def verify_recovery_storage(self) -> None: ...
+
 
 _UPGRADE_RECOVERY_INTENTS: tuple[tuple[str, str], ...] = (
+    ("ownership:close", "storage:migrate"),
     ("service:stop", "service:start"),
     ("link:restore", "link:switch"),
     ("database:restore", "storage:migrate"),
+    ("storage:verify", "storage:migrate"),
     ("candidate:remove", "bundle:verify"),
     ("staging:remove", "bundle:verify"),
     ("service:start", "service:stop"),
     ("protocol:verify", "service:start"),
 )
 _INSTALL_RECOVERY_INTENTS: tuple[tuple[str, str], ...] = (
+    ("ownership:close", "ownership:prepare"),
     ("service:stop", "service:load"),
     ("link:remove", "link:switch"),
     ("candidate:remove", "bundle:verify"),
@@ -604,7 +618,7 @@ class Installer:
             raise InstallationError("existing runtime detected; use upgrade")
 
         _event(self.ops, "bootstrap_nonce:claim")
-        _claim_bootstrap_and_consume(
+        consumed_claim = _claim_bootstrap_and_consume(
             layout=self.layout,
             bundle=bundle,
             version=version,
@@ -657,6 +671,16 @@ class Installer:
                 "keychain:init",
                 "initialize_keychain_items",
                 inverse="keychain:rollback",
+            )
+            self._step(
+                record,
+                "ownership:prepare",
+                lambda: self.ops.prepare_installation_ownership(
+                    preflight,
+                    consumed_claim,
+                    record.record_id,
+                ),
+                inverse="ownership:close",
             )
             self._optional_step(
                 record,
@@ -990,7 +1014,9 @@ class UpgradeCoordinator:
             ("service:start", self.ops.start_service),
             ("protocol:verify", lambda: _call_optional_or_event(self.ops, "verify_protocol")),
         )
-        _attempt_recovery_steps(self.journal, record, steps)
+        _attempt_recovery_steps(
+            self.journal, record, steps, verify_storage=lambda: self.ops.verify_recovery_storage()
+        )
         state = "needs_owner_recovery" if _recovery_failed(record) else "recovered"
         self.journal.finish(record, state, primary_error=_public_error(primary))
 
@@ -1034,7 +1060,16 @@ class RecoveryCoordinator:
         else:
             raise InstallationError("lifecycle record is not recoverable")
 
-        _attempt_recovery_steps(self.journal, record, steps)
+        _attempt_recovery_steps(
+            self.journal,
+            record,
+            steps,
+            verify_storage=(
+                (lambda: self.ops.verify_recovery_storage())
+                if record.mode in {"upgrade", "repair"}
+                else None
+            ),
+        )
         state = "needs_owner_recovery" if _recovery_failed(record) else "recovered"
         self.journal.finish(record, state, primary_error=record.primary_error)
         if state == "needs_owner_recovery":
@@ -1110,6 +1145,7 @@ class ProductionLifecycleOps:
         self.layout = layout
         self._candidate_release: Path | None = None
         self._last_verified_backup: Path | None = None
+        self._ownership_intent: OwnershipIntent | None = None
 
     def verify_candidate_bundle(self, bundle: Path, version: str, release: Path) -> None:
         _validate_version(version)
@@ -1135,6 +1171,27 @@ class ProductionLifecycleOps:
     def initialize_keychain_items(self) -> None:
         self._run_candidate_tuntunctl("authority", "keychain-init", "--json")
 
+    def prepare_installation_ownership(
+        self,
+        preflight: object,
+        claim: object,
+        record_id: UUID,
+    ) -> None:
+        from tuntun_core.deploy.bootstrap_preflight import (
+            VerifiedBootstrapPreflight as NativePreflight,
+        )
+        from tuntun_core.deploy.installation_ownership import prepare_installation_ownership
+        from tuntun_core.deploy.native_bootstrap import BootstrapConsumptionClaim
+
+        if type(preflight) is not NativePreflight or type(claim) is not BootstrapConsumptionClaim:
+            raise InstallationError("ownership_verified_install_required")
+        self._ownership_intent = prepare_installation_ownership(
+            self.layout,
+            preflight,
+            claim,
+            record_id,
+        )
+
     def publish_installed_authority(self) -> None:
         self._run_candidate_tuntunctl("authority", "publish-installed", "--json")
 
@@ -1142,13 +1199,66 @@ class ProductionLifecycleOps:
         self._run_candidate_tuntunctl("authority", "reopen-installed", "--json")
 
     def initialize_sqlcipher(self) -> None:
-        self._run_candidate_tuntunctl(
-            "storage",
-            "sqlcipher-init",
-            "--path",
-            str(self.layout.database),
-            "--json",
+        from tuntun_core.adapters.keychain.macos import MacOSKeychainSecretProvider
+        from tuntun_core.deploy.installation_ownership import (
+            reconcile_original_installation,
+            require_installed_ownership_ready,
         )
+
+        original = self._ownership_intent
+        if original is None:
+            raise InstallationError("ownership_original_operation_required")
+        invocation_id = uuid4()
+        terminal: list[_InitializationTerminal] = []
+        primary: BaseException | None = None
+        try:
+            self._run_candidate_tuntunctl(
+                "storage",
+                "sqlcipher-init",
+                "--path",
+                str(self.layout.database),
+                "--json",
+                initialization=(original, self.layout.database, invocation_id),
+                terminal_observer=terminal.append,
+            )
+        except BaseException as error:
+            primary = error
+        if primary is not None and not isinstance(primary, Exception):
+            raise primary.with_traceback(primary.__traceback__)
+        if len(terminal) != 1:
+            if primary is not None:
+                raise primary.with_traceback(primary.__traceback__)
+            raise InstallationError("ownership_original_terminal_required")
+        try:
+            key = MacOSKeychainSecretProvider().get("tuntun.database", "root-v1")
+        except BaseException as key_error:
+            if primary is not None:
+                BaseException.add_note(primary, "ownership database key unavailable")
+                raise primary.with_traceback(primary.__traceback__) from None
+            raise key_error.with_traceback(key_error.__traceback__) from None
+        if type(key) is not bytes or len(key) != 32:
+            if primary is not None:
+                BaseException.add_note(primary, "ownership database key unavailable")
+                raise primary.with_traceback(primary.__traceback__) from None
+            raise InstallationError("ownership_database_key_unavailable")
+        if primary is not None:
+            try:
+                reconcile_original_installation(
+                    self.layout,
+                    key,
+                    original,
+                    terminal=terminal[0],
+                    invocation_id=invocation_id,
+                )
+            except BaseException:
+                BaseException.add_note(
+                    primary, "ownership original initialization remains unresolved"
+                )
+                raise primary.with_traceback(primary.__traceback__) from None
+            return
+        _consume_initialization_terminal(terminal[0], original, self.layout.database, invocation_id)
+        if require_installed_ownership_ready(self.layout, key) != original:
+            raise InstallationError("ownership_initialization_scope_changed")
 
     def initialize_audit_genesis(self) -> None:
         self._run_candidate_tuntunctl("audit", "genesis", "--json")
@@ -1196,7 +1306,31 @@ class ProductionLifecycleOps:
         )
 
     def restore_encrypted_backup(self, backup: Path) -> None:
+        fence_installation(self.layout.database, "rollback", uuid4())
         self._run_tuntunctl("storage", "restore", "--backup", str(backup), "--json")
+
+    def verify_recovery_storage(self) -> None:
+        from tuntun_core.adapters.keychain.macos import MacOSKeychainSecretProvider
+        from tuntun_core.adapters.sqlcipher.restore_ownership import restore_with_sql_closure
+
+        first = require_installation_fenced(self.layout.database)
+        self._run_tuntunctl("storage", "verify-migration-graph", "--database-state", "--json")
+        if require_installation_fenced(self.layout.database) != first:
+            raise InstallationError("ownership recovery fence changed")
+        try:
+            key = MacOSKeychainSecretProvider().get("tuntun.database", "root-v1")
+        except Exception:
+            raise InstallationError("ownership_database_key_unavailable") from None
+        if type(key) is not bytes or len(key) != 32:
+            raise InstallationError("ownership_database_key_unavailable")
+        restore_with_sql_closure(
+            database=self.layout.database,
+            key=key,
+            operation_id=UUID(first.first_operation_id),
+            publish=lambda: None,
+        )
+        if require_installation_fenced(self.layout.database) != first:
+            raise InstallationError("ownership recovery fence changed")
 
     def verify_storage_compatibility(self) -> None:
         self._run_tuntunctl("storage", "probe", "--path", str(self.layout.database), "--json")
@@ -1306,7 +1440,12 @@ class ProductionLifecycleOps:
         )
         return _coerce_command_result(("tuntunctl", *argv), task1_result)
 
-    def _run_candidate_tuntunctl(self, *argv: str) -> None:
+    def _run_candidate_tuntunctl(
+        self,
+        *argv: str,
+        initialization: tuple[OwnershipIntent, Path, UUID] | None = None,
+        terminal_observer: Callable[[_InitializationTerminal], None] | None = None,
+    ) -> None:
         if self._candidate_release is None:
             raise InstallationError("candidate lifecycle command unavailable")
         executable_fd = _open_verified_relative_regular_file(
@@ -1332,6 +1471,8 @@ class ProductionLifecycleOps:
                 executable_fd,
                 command_argv,
                 extra_fds=extra_fds,
+                initialization=initialization,
+                terminal_observer=terminal_observer,
             )
         finally:
             if not handed_off:
@@ -1614,7 +1755,7 @@ def _claim_bootstrap_and_consume(
     bundle: Path,
     version: str,
     preflight: object,
-) -> None:
+) -> native_bootstrap.BootstrapConsumptionClaim | None:
     if type(preflight) is VerifiedBootstrapPreflight:
         _write_local_bootstrap_consumption_claim(layout, bundle, version, preflight)
         preflight._seal.consume(
@@ -1622,18 +1763,21 @@ def _claim_bootstrap_and_consume(
             version=version,
             nonce=preflight.approval.nonce,
         )
-        return
+        return None
     try:
-        module = import_module("tuntun_core.deploy.bootstrap_preflight")
-        preflight_consumer = getattr(module, "consume_verified_bootstrap_preflight", None)
-        if callable(preflight_consumer):
-            preflight_consumer(preflight, installer_id="installer:phase1-task2")
-            return
-        consumer = getattr(module, "consume_verified_preflight_seal", None)
-        seal = getattr(preflight, "verification_seal", None)
-        if not callable(consumer) or seal is None:
-            raise RuntimeError
-        consumer(seal, installer_id="installer:phase1-task2")
+        from tuntun_core.deploy.bootstrap_preflight import (
+            VerifiedBootstrapPreflight as NativePreflight,
+        )
+        from tuntun_core.deploy.bootstrap_preflight import (
+            consume_verified_bootstrap_preflight,
+        )
+
+        if type(preflight) is not NativePreflight:
+            raise RuntimeError("trusted bootstrap unavailable")
+        return consume_verified_bootstrap_preflight(
+            preflight,
+            installer_id="installer:phase1-task2",
+        )
     except Exception as error:
         raise InstallationError("trusted bootstrap unavailable") from error
 
@@ -1701,13 +1845,49 @@ def _digest_preflight_result(preflight: object) -> str:
     ).hexdigest()
 
 
-def _attempt_recovery_steps(
+def _attempt_install_recovery_steps(
     journal: LifecycleJournal,
     record: LifecycleRecord,
     steps: Sequence[tuple[str, Callable[[], None]]],
 ) -> None:
+    if record.mode != "install":
+        raise InstallationError("ownership_install_recovery_required")
+    fence_error: BaseException | None = None
+    try:
+        fence_installation(journal.layout.database, "failed_install", record.record_id)
+    except BaseException as error:
+        fence_error = error
+        journal.mark_recovery(record, "ownership:close", ok=False, error=_public_error(error))
+    else:
+        journal.mark_recovery(record, "ownership:close", ok=True, error=None)
+    dependent = {
+        "database:remove",
+        "keychain:rollback",
+        "roots:rollback",
+        "installed_authority:remove",
+        "backup_recipient:remove",
+        "household_ca:remove",
+        "audit_genesis:remove",
+        "link:restore",
+        "database:restore",
+        "service:start",
+        "protocol:verify",
+    }
     for name, operation in steps:
+        if name in dependent:
+            try:
+                if fence_error is not None:
+                    raise InstallationError("ownership recovery closure unavailable")
+                require_installation_fenced(journal.layout.database)
+            except BaseException as error:
+                journal.mark_recovery(record, name, ok=False, error=_public_error(error))
+                continue
         if _recovery_completed(record, name):
+            if name in dependent:
+                # The inverse already completed; its current fence prerequisite
+                # has just been revalidated above. Clear a later gate failure
+                # without executing the destructive inverse a second time.
+                journal.mark_recovery(record, name, ok=True, error=None)
             continue
         try:
             operation()
@@ -1715,6 +1895,114 @@ def _attempt_recovery_steps(
             journal.mark_recovery(record, name, ok=False, error=_public_error(error))
         else:
             journal.mark_recovery(record, name, ok=True, error=None)
+    try:
+        if fence_error is not None:
+            raise InstallationError("ownership recovery closure unavailable")
+        require_installation_fenced(journal.layout.database)
+    except BaseException as error:
+        journal.mark_recovery(record, "ownership:close", ok=False, error=_public_error(error))
+
+
+def _attempt_recovery_steps(
+    journal: LifecycleJournal,
+    record: LifecycleRecord,
+    steps: Sequence[tuple[str, Callable[[], None]]],
+    *,
+    verify_storage: Callable[[], None] | None = None,
+) -> None:
+    if record.mode == "install":
+        _attempt_install_recovery_steps(journal, record, steps)
+        return
+    if record.mode not in {"upgrade", "repair"}:
+        raise InstallationError("previous release recovery required")
+
+    attempted: dict[str, tuple[bool, str | None]] = {}
+
+    def mark(name: str, error: BaseException | None = None) -> None:
+        result = (error is None, _public_error(error) if error is not None else None)
+        if attempted.get(name) != result:
+            journal.mark_recovery(record, name, ok=result[0], error=result[1])
+            attempted[name] = result
+
+    fence_error: BaseException | None = None
+    try:
+        fence_installation(journal.layout.database, "rollback", record.record_id)
+    except BaseException as error:
+        fence_error = error
+    mark("ownership:close", fence_error)
+
+    def require_fence() -> None:
+        if fence_error is not None:
+            raise InstallationError("ownership recovery closure unavailable")
+        require_installation_fenced(journal.layout.database)
+
+    def require_previous() -> None:
+        if record.previous_current is None:
+            raise InstallationError("previous release recovery target unavailable")
+        previous = Path(record.previous_current)
+        _validate_record_path(previous, journal.layout.releases, expect_directory=True)
+        if _current_release_path(journal.layout) != previous:
+            raise InstallationError("previous release recovery target changed")
+
+    def storage_gate() -> BaseException | None:
+        try:
+            require_fence()
+            require_previous()
+            if (
+                record.backup is not None
+                and record.step_completed("backup:verify")
+                and not _recovery_completed(record, "database:restore")
+            ):
+                raise InstallationError("verified backup recovery incomplete")
+            if verify_storage is None:
+                raise InstallationError("recovery storage verification unavailable")
+            verify_storage()
+            require_previous()
+            require_fence()
+        except BaseException as error:
+            mark("storage:verify", error)
+            return error
+        mark("storage:verify")
+        return None
+
+    for name, operation in steps:
+        completed = _recovery_completed(record, name)
+        try:
+            if name == "link:restore":
+                require_fence()
+                if not completed:
+                    operation()
+                require_previous()
+            elif name == "database:restore":
+                require_fence()
+                require_previous()
+                if not completed:
+                    operation()
+                    # Persist the child effect before any fallible validity check.
+                    # Later False entries must never make an acknowledged restore replay.
+                    mark(name)
+                gate_error = storage_gate()
+                if gate_error is not None:
+                    raise gate_error
+            elif name in {"service:start", "protocol:verify"}:
+                gate_error = storage_gate()
+                if gate_error is not None:
+                    raise gate_error
+                if not completed:
+                    operation()
+            elif completed:
+                continue
+            else:
+                operation()
+        except BaseException as error:
+            mark(name, error)
+        else:
+            mark(name)
+
+    final_error = storage_gate()
+    for name in ("database:restore", "service:start", "protocol:verify"):
+        if final_error is not None or _recovery_completed(record, name):
+            mark(name, final_error)
 
 
 def _recovery_completed(record: LifecycleRecord, name: str) -> bool:
@@ -1763,6 +2051,11 @@ def _preflight_report_checks(preflight: object) -> tuple[str, ...]:
         return checks
     if type(checks) is list and all(type(item) is str for item in checks):
         return tuple(checks)
+    if type(checks) is tuple and all(
+        all(hasattr(item, attribute) for attribute in ("check_id", "passed", "reason"))
+        for item in checks
+    ):
+        return tuple(f"{item.check_id}:{item.passed}:{item.reason}" for item in checks)
     raise InstallationError("trusted bootstrap unavailable")
 
 
@@ -2672,27 +2965,91 @@ def _open_verified_regular_file(
     return fd
 
 
+@dataclass(frozen=True, slots=True, eq=False, weakref_slot=True)
+class _InitializationTerminal:
+    invocation_id: UUID
+    intent_sha256: str
+    database: Path
+
+
+_INITIALIZATION_TERMINALS: weakref.WeakSet[_InitializationTerminal] = weakref.WeakSet()
+
+
+def _acknowledge_initialization_terminal(
+    argv: Sequence[str],
+    intent: OwnershipIntent,
+    database: Path,
+    invocation_id: UUID,
+) -> _InitializationTerminal:
+    expected = ("storage", "sqlcipher-init", "--path", str(database), "--json")
+    if tuple(argv) != expected or type(invocation_id) is not UUID or invocation_id.int == 0:
+        raise InstallationError("ownership_initialization_invocation_invalid")
+    receipt = _InitializationTerminal(invocation_id, intent.digest(), database)
+    _INITIALIZATION_TERMINALS.add(receipt)
+    return receipt
+
+
+def _consume_initialization_terminal(
+    receipt: object,
+    intent: OwnershipIntent,
+    database: Path,
+    invocation_id: UUID,
+) -> None:
+    if type(receipt) is not _InitializationTerminal or receipt not in _INITIALIZATION_TERMINALS:
+        raise PermissionError("ownership_original_terminal_required")
+    _INITIALIZATION_TERMINALS.remove(receipt)
+    if (
+        receipt.invocation_id != invocation_id
+        or receipt.intent_sha256 != intent.digest()
+        or receipt.database != database
+    ):
+        raise PermissionError("ownership_original_terminal_mismatch")
+
+
 def _run_verified_runtime_command(
     executable_fd: int,
     argv: Sequence[str],
     *,
     extra_fds: Sequence[int] = (),
+    initialization: tuple[OwnershipIntent, Path, UUID] | None = None,
+    terminal_observer: Callable[[_InitializationTerminal], None] | None = None,
 ) -> subprocess.CompletedProcess[str]:
     pass_fds = tuple(dict.fromkeys((executable_fd, *extra_fds)))
+
+    def acknowledge() -> None:
+        if initialization is not None:
+            if terminal_observer is None:
+                raise InstallationError("ownership_terminal_observer_required")
+            intent, database, invocation_id = initialization
+            terminal_observer(
+                _acknowledge_initialization_terminal(
+                    argv,
+                    intent,
+                    database,
+                    invocation_id,
+                )
+            )
+
     try:
         for fd in pass_fds:
             os.set_inheritable(fd, True)
         descriptor_path = f"/dev/fd/{executable_fd}"
         command = _descriptor_execution_argv(executable_fd, descriptor_path, argv)
-        return subprocess.run(
-            command,
-            check=False,
-            capture_output=True,
-            text=True,
-            timeout=30,
-            pass_fds=pass_fds,
-            env=_runtime_environment(),
-        )
+        try:
+            result = subprocess.run(
+                command,
+                check=False,
+                capture_output=True,
+                text=True,
+                timeout=30,
+                pass_fds=pass_fds,
+                env=_runtime_environment(),
+            )
+        except subprocess.TimeoutExpired:
+            acknowledge()
+            raise
+        acknowledge()
+        return result
     finally:
         for fd in pass_fds:
             with suppress(OSError):

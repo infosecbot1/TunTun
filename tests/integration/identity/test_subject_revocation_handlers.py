@@ -13,6 +13,7 @@ import rfc8785
 from rfc8785._impl import _Value as Rfc8785Value
 from tuntun_contracts.actions import ActionBinding
 from tuntun_contracts.base import Commitment, Sensitivity, canonical_bytes
+from tuntun_contracts.budget import BudgetReservationRequest, WebSearchUsageUnits
 from tuntun_contracts.commitments import commit_private
 from tuntun_contracts.policy import AssuranceLevel, AuthContext
 from tuntun_contracts.provider import RouteAuthorization
@@ -23,6 +24,7 @@ from tuntun_core.adapters.sqlcipher.identity_repositories import (
     SqlProviderCallsRevocationPort,
     _receipt_ids_blob,
 )
+from tuntun_core.adapters.sqlcipher.search_status_repository import SqlSearchStatusRepository
 from tuntun_core.adapters.sqlcipher.subject_revocation_effect_repository import (
     DownstreamEffectReceipt,
 )
@@ -30,6 +32,7 @@ from tuntun_core.bootstrap.container import (
     SEARCH_FEATURE_HEAD,
     Task1CapabilityStage,
     build_task1_identity_container,
+    build_task1_identity_services_container,
     build_task1_sqlcipher_uow_factory,
 )
 from tuntun_core.domain.profile import (
@@ -41,6 +44,7 @@ from tuntun_core.domain.profile import (
 )
 from tuntun_core.services.actions.parameter_binding import consent_parameters
 from tuntun_core.services.audit.ledger import AsyncAuditLedger, AuditLedger
+from tuntun_core.services.budget.month import singapore_month_key
 from tuntun_core.services.identity.consent import _subject_consent_receipt_fields
 from tuntun_core.services.identity.runtime import (
     HmacReceiptSigner,
@@ -60,6 +64,7 @@ from tuntun_core.services.identity.subject_revocation_handlers import (
 from tuntun_core.services.providers.route_authorization import RouteAuthorizationEnvelopeV1
 from tuntun_core.services.search.active_tasks import SearchFirstPassTaskCanceller
 from tuntun_core.services.search.route_authorization import SqlSearchRouteAuthorizations
+from tuntun_core.services.search.status_writes import _SearchStatusBridge
 from tuntun_core.services.storage_time import utc_storage
 from tuntun_core.services.transactions.identity_uow import (
     IdentityUnitOfWork,
@@ -67,7 +72,19 @@ from tuntun_core.services.transactions.identity_uow import (
 )
 from tuntun_core.services.transactions.protocols import UnitOfWorkProtocol
 
-from tests.identity_support import FacadeFactory, FakeClock
+from tests import owner_lockout_support as lockout_support
+from tests.fixtures.owner_lockout_custody import owner_original, require_owner_observation
+from tests.identity_support import (
+    FacadeFactory,
+    FakeClock,
+    build_test_budget_guard,
+    build_test_task1_accounting_factory,
+)
+from tests.integration.actions.test_external_execution import (
+    head_sqlcipher_engine as head_sqlcipher_engine,
+)
+
+pytest_plugins = ("tests.owner_lockout_support",)
 
 EXPECTED_HANDLER_TYPES = {
     "provider_routes": ProviderRouteRevocationHandler,
@@ -75,6 +92,9 @@ EXPECTED_HANDLER_TYPES = {
     "action_authorities": NotInstalledAuthorityRevocationHandler,
     "memory_authorities": MemoryAuthorityRevocationHandler,
 }
+_DEFAULT_ROUTE_REQUEST_ID = UUID("00000000-0000-4000-8000-000000000211")
+_DEFAULT_ROUTE_ATTEMPT_ID = UUID("00000000-0000-4000-8000-000000000212")
+_DEFAULT_ROUTE_RESERVATION_ID = UUID("00000000-0000-4000-8000-000000000216")
 
 
 def _task1_test_root(seed: int) -> bytes:
@@ -377,36 +397,105 @@ def test_task1_sqlcipher_uow_factory_requires_application_clock(
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("cleanup_type", [RuntimeError, asyncio.CancelledError])
+async def test_identity_activation_cleanup_failure_preserves_primary(cleanup_type) -> None:
+    from tuntun_core.services.identity.runtime import (
+        SqlIdentityMutationScope,
+        _SqlIdentityMutationContext,
+    )
+
+    class FailingExitContext(_LeakTrackingUowContext):
+        async def __aexit__(self, exc_type, exc, traceback):
+            await super().__aexit__(exc_type, exc, traceback)
+            raise cleanup_type("exit fault")
+
+    class Factory(_LeakTrackingFactory):
+        def __call__(self):
+            if len(self.contexts) == 1:
+                context = FailingExitContext(_LeakTrackingUow())
+                self.contexts.append(context)
+                return context
+            return super().__call__()
+
+    factory = Factory()
+    delegate = SqlIdentityMutationScope(cast(AsyncUnitOfWorkFactory, factory))
+    scope = _PostOpenRejectingMutationScope(delegate)
+    async with _SqlIdentityMutationContext(cast(SqlIdentityMutationScope, scope)) as outer_uow:
+        with pytest.raises(RuntimeError, match="nested identity mutation scope") as raised:
+            async with _SqlIdentityMutationContext(cast(SqlIdentityMutationScope, scope)):
+                pytest.fail("activation must reject")
+        assert len(factory.contexts) == 2
+        assert factory.contexts[1].uow.closed is True
+        assert factory.contexts[1].exits == [(RuntimeError, "nested identity mutation scope")]
+        assert "cleanup failure after rejected activation" in raised.value.__notes__[0]
+        assert f"{cleanup_type.__name__}: exit fault" in raised.value.__notes__[0]
+        assert scope.require_active_uow() is outer_uow
+    assert factory.contexts[0].uow.closed is True
+    with pytest.raises(RuntimeError, match="no active atomic mutation scope"):
+        scope.require_active_uow()
+
+
+@pytest.mark.asyncio
 async def test_identity_mutation_scope_is_task_local(
     migrated_sqlcipher_engine,
     clock,
 ) -> None:
     from tuntun_core.services.identity.runtime import SqlIdentityMutationScope
+    from tuntun_core.services.transactions.mutation_scope import AtomicMutationScope
 
     uow_factory = build_task1_sqlcipher_uow_factory(
         migrated_sqlcipher_engine.engine,
         clock,
         _task1_test_keys(),
     )
-    scope = SqlIdentityMutationScope(uow_factory)
+    scopes = (SqlIdentityMutationScope(uow_factory), AtomicMutationScope(uow_factory))
+    wrong_calls = 0
 
-    async with scope.open() as parent_uow:
-        assert scope.require_active_uow() is parent_uow
+    def wrong_factory():
+        nonlocal wrong_calls
+        wrong_calls += 1
+        return uow_factory()
 
-        async def inherited_context_probe() -> str:
-            with pytest.raises(RuntimeError, match="no active atomic mutation scope"):
-                scope.require_active_uow()
-            return "isolated"
+    wrong = (SqlIdentityMutationScope(wrong_factory), AtomicMutationScope(wrong_factory))
+    try:
+        for outer in scopes:
+            async with outer.open() as parent_uow:
+                for scope in scopes:
+                    assert scope.require_active_uow() is parent_uow
+                for scope in wrong:
+                    with pytest.raises(RuntimeError, match="mutation scope factory mismatch"):
+                        scope.require_active_uow()
 
-        task = asyncio.create_task(inherited_context_probe())
-        assert await task == "isolated"
-        with pytest.raises(RuntimeError, match="nested identity mutation scope"):
-            async with scope.open():
-                pass
-        assert scope.require_active_uow() is parent_uow
+                async def inherited_context_probe():
+                    for scope in (*scopes, *wrong):
+                        with pytest.raises(RuntimeError, match="no active atomic mutation scope"):
+                            scope.require_active_uow()
+                        with pytest.raises(
+                            RuntimeError, match="copied .* mutation scope authority"
+                        ):
+                            async with scope.open():
+                                pytest.fail("copied context opened a transaction")
 
-    with pytest.raises(RuntimeError, match="no active atomic mutation scope"):
-        scope.require_active_uow()
+                task = None
+                try:
+                    task = asyncio.create_task(inherited_context_probe())
+                    await task
+                finally:
+                    if task is not None:
+                        if not task.done():
+                            task.cancel()
+                        await asyncio.gather(task, return_exceptions=True)
+                for scope in scopes:
+                    with pytest.raises(RuntimeError, match="nested .* mutation scope"):
+                        async with scope.open():
+                            pytest.fail("nested transaction opened")
+                    assert scope.require_active_uow() is parent_uow
+            for scope in scopes:
+                with pytest.raises(RuntimeError, match="no active atomic mutation scope"):
+                    scope.require_active_uow()
+        assert wrong_calls == 0
+    finally:
+        await uow_factory.aclose()
 
 
 def _test_commitment() -> Commitment:
@@ -424,11 +513,14 @@ def _route_envelope(
     subject_id: UUID,
     consent_id: UUID,
     expires_at: datetime,
+    request_id: UUID = _DEFAULT_ROUTE_REQUEST_ID,
+    attempt_id: UUID = _DEFAULT_ROUTE_ATTEMPT_ID,
+    reservation_id: UUID = _DEFAULT_ROUTE_RESERVATION_ID,
 ) -> RouteAuthorizationEnvelopeV1:
     route = RouteAuthorization(
         authorization_id=authorization_id,
-        request_id=UUID("00000000-0000-4000-8000-000000000211"),
-        attempt_id=UUID("00000000-0000-4000-8000-000000000212"),
+        request_id=request_id,
+        attempt_id=attempt_id,
         purpose="cloud_reasoning",
         household_id=household_id,
         subject_id=subject_id,
@@ -441,7 +533,7 @@ def _route_envelope(
         max_input_units=2048,
         privacy_receipt_id=UUID("00000000-0000-4000-8000-000000000215"),
         consent_receipt_ids=(consent_id,),
-        budget_reservation_id=UUID("00000000-0000-4000-8000-000000000216"),
+        budget_reservation_id=reservation_id,
         maximum_sensitivity=Sensitivity.HOUSEHOLD,
         expires_at=expires_at.astimezone(UTC),
     )
@@ -535,6 +627,7 @@ def _search_route_authorization(
     attempt_id: UUID,
     reservation_id: UUID,
     now: datetime,
+    pricing_version: str = "openai-web-search-2026-08-27",
 ) -> SearchRouteAuthorization:
     return SearchRouteAuthorization(
         schema_version="1.0",
@@ -556,7 +649,7 @@ def _search_route_authorization(
         model="gpt-5.6-sol",
         provider_review_version="provider-review-v1",
         policy_version="policy-v1",
-        pricing_version="openai-web-search-2026-08-27",
+        pricing_version=pricing_version,
         citation_review_version="citation-review-v1",
         source_cap=8,
         pass_cap=1,
@@ -673,6 +766,9 @@ def _insert_route_authorization_setting(
     consent_id: UUID,
     now: datetime,
     value_json: str | None = None,
+    request_id: UUID = _DEFAULT_ROUTE_REQUEST_ID,
+    attempt_id: UUID = _DEFAULT_ROUTE_ATTEMPT_ID,
+    reservation_id: UUID = _DEFAULT_ROUTE_RESERVATION_ID,
 ) -> str:
     route_json = (
         canonical_bytes(
@@ -682,6 +778,9 @@ def _insert_route_authorization_setting(
                 subject_id=subject_id,
                 consent_id=consent_id,
                 expires_at=now + timedelta(seconds=30),
+                request_id=request_id,
+                attempt_id=attempt_id,
+                reservation_id=reservation_id,
             )
         ).decode("utf-8")
         if value_json is None
@@ -710,6 +809,68 @@ def _provider_revocation_rows(engine, call_id: UUID, reservation_id: UUID):
             (str(reservation_id),),
         ).one()
     return tuple(call), tuple(reservation)
+
+
+async def _authentic_started_search_call(
+    uow_factory,
+    budget_guard,
+    clock,
+    *,
+    subject_id: UUID,
+    household_id: UUID,
+    session_id: UUID,
+    turn_id: UUID,
+    consent_id: UUID,
+    request_id: UUID,
+    attempt_id: UUID,
+    authorization_id: UUID,
+    mark_sent: bool = True,
+):
+    now = clock.now()
+    reservation = await budget_guard.reserve(
+        BudgetReservationRequest(
+            household_id=household_id,
+            turn_id=turn_id,
+            request_id=request_id,
+            attempt_id=attempt_id,
+            provider="openai",
+            model="gpt-5.6-sol",
+            category="web_search",
+            usage_ceiling=WebSearchUsageUnits(
+                category="web_search",
+                input_tokens=2_000,
+                output_tokens=1_000,
+                web_search_calls=1,
+            ),
+            month_key=singapore_month_key(now),
+        )
+    )
+    route = _search_route_authorization(
+        route_authorization_id=authorization_id,
+        household_id=household_id,
+        subject_id=subject_id,
+        session_id=session_id,
+        turn_id=turn_id,
+        consent_id=consent_id,
+        request_id=request_id,
+        attempt_id=attempt_id,
+        reservation_id=reservation.reservation_id,
+        now=now,
+        pricing_version=reservation.pricing_version,
+    )
+    routes = SqlSearchRouteAuthorizations()
+    async with uow_factory() as uow:
+        await routes.persist_issued_in_uow(uow, route)
+        consumed_route, claim = await routes.consume_for_adapter_in_uow(
+            uow,
+            route.route_authorization_id,
+            now,
+        )
+        assert consumed_route == route
+        await uow.commit()
+    if mark_sent:
+        await budget_guard.mark_sent(route.budget_reservation_id, route.attempt_id)
+    return route, claim, reservation
 
 
 def _subject_revocation_profile(
@@ -804,15 +965,17 @@ def test_action_authority_placeholder_waits_for_task8_facades() -> None:
 
 @pytest.mark.asyncio
 async def test_subject_revocation_cancels_matching_live_controlled_search_after_commit(
-    migrated_sqlcipher_engine,
+    head_sqlcipher_engine,
     clock,
 ) -> None:
-    engine = migrated_sqlcipher_engine.engine
-    uow_factory = build_task1_sqlcipher_uow_factory(engine, clock, _task1_test_keys())
+    engine = head_sqlcipher_engine
+    keys = _task1_test_keys()
+    uow_factory, budget_guard = build_test_task1_accounting_factory(engine, clock, keys)
     container = build_task1_identity_container(
         uow_factory,
         clock,
-        _task1_test_keys(),
+        keys,
+        budget_guard=budget_guard,
     )
     target_subject_id = UUID("00000000-0000-4000-8000-000000000761")
     other_subject_id = UUID("00000000-0000-4000-8000-000000000762")
@@ -820,11 +983,41 @@ async def test_subject_revocation_cancels_matching_live_controlled_search_after_
     session_id = UUID("00000000-0000-4000-8000-000000000764")
     turn_id = UUID("00000000-0000-4000-8000-000000000765")
     consent_id = UUID("00000000-0000-4000-8000-000000000766")
-    reservation_id = UUID("00000000-0000-4000-8000-000000000767")
     request_id = UUID("00000000-0000-4000-8000-000000000768")
     attempt_id = UUID("00000000-0000-4000-8000-000000000769")
     route_authorization_id = UUID("00000000-0000-4000-8000-00000000076a")
     now = clock.now()
+    with engine.begin() as connection:
+        assert connection.exec_driver_sql("PRAGMA foreign_keys").scalar_one() == 1
+        connection.exec_driver_sql(
+            "INSERT INTO households(id,display_label_ciphertext,timezone,created_at) "
+            "VALUES (?,?,?,?)",
+            (
+                str(household_id),
+                b"controlled-search-revocation-household",
+                "Asia/Singapore",
+                utc_storage(now),
+            ),
+        )
+    reservation = await budget_guard.reserve(
+        BudgetReservationRequest(
+            household_id=household_id,
+            turn_id=turn_id,
+            request_id=request_id,
+            attempt_id=attempt_id,
+            provider="openai",
+            model="gpt-5.6-sol",
+            category="web_search",
+            usage_ceiling=WebSearchUsageUnits(
+                category="web_search",
+                input_tokens=2_000,
+                output_tokens=1_000,
+                web_search_calls=1,
+            ),
+            month_key=singapore_month_key(now),
+        )
+    )
+    reservation_id = reservation.reservation_id
     route = _search_route_authorization(
         route_authorization_id=route_authorization_id,
         household_id=household_id,
@@ -836,17 +1029,9 @@ async def test_subject_revocation_cancels_matching_live_controlled_search_after_
         attempt_id=attempt_id,
         reservation_id=reservation_id,
         now=now,
+        pricing_version=reservation.pricing_version,
     )
     routes = SqlSearchRouteAuthorizations()
-    with engine.begin() as connection:
-        _insert_search_budget_reservation(
-            connection,
-            reservation_id=reservation_id,
-            request_id=request_id,
-            attempt_id=attempt_id,
-            transport_phase="not_claimed",
-            now=now,
-        )
     async with uow_factory() as uow:
         await routes.persist_issued_in_uow(uow, route)
         await uow.commit()
@@ -858,15 +1043,7 @@ async def test_subject_revocation_cancels_matching_live_controlled_search_after_
         )
         assert consumed_route == route
         await uow.commit()
-    with engine.begin() as connection:
-        connection.exec_driver_sql(
-            "UPDATE budget_reservations SET state='sent',transport_phase='marked_sent' WHERE id=?",
-            (str(reservation_id),),
-        )
-        connection.exec_driver_sql(
-            "UPDATE provider_calls SET transport_phase='marked_sent' WHERE id=?",
-            (str(consumption.provider_call_id),),
-        )
+    await budget_guard.mark_sent(reservation_id, attempt_id)
 
     active_tasks = SearchFirstPassTaskCanceller()
     container.search_active_tasks.register("controlled-openai-search", active_tasks)
@@ -897,6 +1074,7 @@ async def test_subject_revocation_cancels_matching_live_controlled_search_after_
     )
     try:
         async with uow_factory() as uow:
+            await uow.profiles.insert(revoked)
             await container.subject_revocation_cascade.apply_in_uow(
                 uow,
                 current,
@@ -918,8 +1096,21 @@ async def test_subject_revocation_cancels_matching_live_controlled_search_after_
         assert active_tasks.cancel_subject(other_subject_id, "web_search") == 1
         assert _provider_revocation_rows(engine, consumption.provider_call_id, reservation_id) == (
             ("ambiguous", "finished", utc_storage(clock.now())),
-            ("settled", "finished", 100, utc_storage(clock.now())),
+            (
+                "settled",
+                "finished",
+                reservation.amount_micros_sgd,
+                utc_storage(clock.now()),
+            ),
         )
+        with engine.connect() as connection:
+            assert (
+                connection.exec_driver_sql(
+                    "SELECT COUNT(*) FROM cost_ledger WHERE reservation_id=?",
+                    (str(reservation_id),),
+                ).scalar_one()
+                == 1
+            )
         assert await container.revocation_worker.run_one_periodic_drain() == 0
         assert active_tasks.cancel_subject(target_subject_id, "web_search") == 0
     finally:
@@ -1081,248 +1272,281 @@ async def test_stale_effect_lease_cannot_be_renewed_completed_or_abandoned(
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("lockout_case", ["identity_base"], indirect=True)
 async def test_biometric_consent_revocation_handler_revokes_live_face_authority_rows(
-    migrated_sqlcipher_engine,
-    clock,
+    lockout_case,
 ) -> None:
-    keys = _task1_test_keys()
-    uow_factory = build_task1_sqlcipher_uow_factory(
-        migrated_sqlcipher_engine.engine,
-        clock,
-        keys,
-    )
-    household_id = UUID("00000000-0000-4000-8000-00000000b001")
-    subject_id = UUID("00000000-0000-4000-8000-00000000b002")
-    device_id = UUID("00000000-0000-4000-8000-00000000b003")
-    session_id = UUID("00000000-0000-4000-8000-00000000b004")
-    face_consent_id = UUID("00000000-0000-4000-8000-00000000b005")
-    face_enrollment_id = UUID("00000000-0000-4000-8000-00000000b006")
-    face_template_id = UUID("00000000-0000-4000-8000-00000000b007")
-    voice_template_id = UUID("00000000-0000-4000-8000-00000000b008")
-    now = clock.now()
-    later = now + timedelta(days=30)
-    receipt_signer = HmacReceiptSigner(keys.receipt.root_key, key_id=keys.receipt.key_id)
-    receipt_key_id, receipt_hmac = receipt_signer.sign_fields(
-        "subject_consent_receipt",
-        _subject_consent_receipt_fields(
-            household_id=household_id,
-            subject_id=subject_id,
-            purpose=ConsentPurpose.FACE,
-            actor_id=subject_id,
-            guardian_id=None,
-            guardian_generation=None,
-            granted=True,
-            policy_version="phase1-v1",
-            disclosure_version="phase1-disclosure-v1",
-            created_at=now,
-            expires_at=None,
-        ),
-    )
-    with migrated_sqlcipher_engine.engine.begin() as connection:
-        connection.exec_driver_sql(
-            "INSERT INTO households(id,display_label_ciphertext,timezone,created_at) "
-            "VALUES (?,?,?,?)",
-            (str(household_id), b"household-label", "Asia/Singapore", utc_storage(now)),
-        )
-        connection.exec_driver_sql(
-            "INSERT INTO devices "
-            "(id,household_id,kind,certificate_fingerprint,signing_public_key,signing_key_id,"
-            "last_sequence,paired_at,revoked_at) VALUES (?,?,?,?,?,?,?,?,NULL)",
-            (
-                str(device_id),
-                str(household_id),
-                "reachy",
-                "fixture-face-voice-handler",
-                b"public-key",
-                "fixture-signing-key",
-                1,
-                utc_storage(now),
+    case = lockout_case
+
+    async def exercise():
+        container, services = case.identity, case.services
+        uow_factory, budget_guard = case.factory, case.budget_guard
+        keys, clock = case.keys, case.clock
+        assert case.phase == "identity_base"
+        assert case.custody["factory"] is uow_factory
+        assert container.identity_services is services
+        assert container.budget_guard is budget_guard
+        household_id = UUID("00000000-0000-4000-8000-00000000b001")
+        subject_id = UUID("00000000-0000-4000-8000-00000000b002")
+        device_id = UUID("00000000-0000-4000-8000-00000000b003")
+        session_id = UUID("00000000-0000-4000-8000-00000000b004")
+        face_consent_id = UUID("00000000-0000-4000-8000-00000000b005")
+        face_enrollment_id = UUID("00000000-0000-4000-8000-00000000b006")
+        face_template_id = UUID("00000000-0000-4000-8000-00000000b007")
+        voice_template_id = UUID("00000000-0000-4000-8000-00000000b008")
+        now = clock.now()
+        later = now + timedelta(days=30)
+        receipt_signer = HmacReceiptSigner(keys.receipt.root_key, key_id=keys.receipt.key_id)
+        receipt_key_id, receipt_hmac = receipt_signer.sign_fields(
+            "subject_consent_receipt",
+            _subject_consent_receipt_fields(
+                household_id=household_id,
+                subject_id=subject_id,
+                purpose=ConsentPurpose.FACE,
+                actor_id=subject_id,
+                guardian_id=None,
+                guardian_generation=None,
+                granted=True,
+                policy_version="phase1-v1",
+                disclosure_version="phase1-disclosure-v1",
+                created_at=now,
+                expires_at=None,
             ),
         )
-        connection.exec_driver_sql(
-            "INSERT INTO subjects "
-            "(id,household_id,guardian_id,guardian_generation,profile_class,"
-            "encrypted_display_label,encrypted_persona_traits,current_consent_receipt_ids,"
-            "active,authority_generation,version,next_reenrollment_reminder_at,"
-            "created_at,updated_at,revoked_at) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
-            (
-                str(subject_id),
-                str(household_id),
-                None,
-                0,
-                "adult",
-                b"profile-label-ciphertext-has-enough-bytes",
-                None,
-                _receipt_ids_blob((face_consent_id,)),
-                1,
-                1,
-                1,
-                None,
-                utc_storage(now),
-                utc_storage(now),
-                None,
-            ),
-        )
-        connection.exec_driver_sql(
-            "INSERT INTO sessions "
-            "(id,household_id,device_id,state,speaker_subject_id,opened_at,last_activity_at,"
-            "closed_at) VALUES (?,?,?,?,?,?,?,NULL)",
-            (
-                str(session_id),
-                str(household_id),
-                str(device_id),
-                "active",
-                str(subject_id),
-                utc_storage(now),
-                utc_storage(now),
-            ),
-        )
-        connection.exec_driver_sql(
-            "INSERT INTO consent_receipts "
-            "(id,household_id,subject_id,actor_id,guardian_id,guardian_generation,purpose,"
-            "granted,policy_version,disclosure_version,commitment_key_id,receipt_hmac,"
-            "created_at,expires_at) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,NULL)",
-            (
-                str(face_consent_id),
-                str(household_id),
-                str(subject_id),
-                str(subject_id),
-                None,
-                None,
-                "face",
-                1,
-                "phase1-v1",
-                "phase1-disclosure-v1",
-                receipt_key_id,
-                receipt_hmac,
-                utc_storage(now),
-            ),
-        )
-        connection.exec_driver_sql(
-            "INSERT INTO enrollment_sessions "
-            "(id,subject_id,modality,state,auth_receipt_id,consent_receipt_id,"
-            "reenrollment_days,created_at,expires_at,closed_at) "
-            "VALUES (?,?,?,?,?,?,?,?,?,NULL)",
-            (
-                str(face_enrollment_id),
-                str(subject_id),
-                "face",
-                "capturing",
-                str(uuid4()),
-                str(face_consent_id),
-                180,
-                utc_storage(now),
-                utc_storage(later),
-            ),
-        )
-        for template_id, modality in (
-            (face_template_id, "face"),
-            (voice_template_id, "voice"),
-        ):
+
+        def seed(connection):
             connection.exec_driver_sql(
-                "INSERT INTO biometric_templates "
-                "(id,enrollment_session_id,subject_id,modality,model_version,ciphertext,nonce,wrapped_dek,"
-                "root_key_id,consent_receipt_id,created_at,expires_at,revoked_at) "
-                "VALUES (?,?,?,?,?,?,?,?,?,?,?,?,NULL)",
+                "INSERT INTO households(id,display_label_ciphertext,timezone,created_at) "
+                "VALUES (?,?,?,?)",
+                (str(household_id), b"household-label", "Asia/Singapore", utc_storage(now)),
+            )
+            connection.exec_driver_sql(
+                "INSERT INTO devices "
+                "(id,household_id,kind,certificate_fingerprint,signing_public_key,signing_key_id,"
+                "last_sequence,paired_at,revoked_at) VALUES (?,?,?,?,?,?,?,?,NULL)",
                 (
-                    str(template_id),
-                    str(face_enrollment_id) if modality == "face" else None,
+                    str(device_id),
+                    str(household_id),
+                    "reachy",
+                    "fixture-face-voice-handler",
+                    b"public-key",
+                    "fixture-signing-key",
+                    1,
+                    utc_storage(now),
+                ),
+            )
+            connection.exec_driver_sql(
+                "INSERT INTO subjects "
+                "(id,household_id,guardian_id,guardian_generation,profile_class,"
+                "encrypted_display_label,encrypted_persona_traits,current_consent_receipt_ids,"
+                "active,authority_generation,version,next_reenrollment_reminder_at,"
+                "created_at,updated_at,revoked_at) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
+                (
                     str(subject_id),
-                    modality,
-                    f"{modality}-model-v1",
-                    b"template-ciphertext",
-                    b"n" * 12,
-                    b"wrapped-dek",
-                    keys.profile.key_id,
+                    str(household_id),
+                    None,
+                    0,
+                    "adult",
+                    b"profile-label-ciphertext-has-enough-bytes",
+                    None,
+                    _receipt_ids_blob((face_consent_id,)),
+                    1,
+                    1,
+                    1,
+                    None,
+                    utc_storage(now),
+                    utc_storage(now),
+                    None,
+                ),
+            )
+            connection.exec_driver_sql(
+                "INSERT INTO sessions "
+                "(id,household_id,device_id,state,speaker_subject_id,opened_at,last_activity_at,"
+                "closed_at) VALUES (?,?,?,?,?,?,?,NULL)",
+                (
+                    str(session_id),
+                    str(household_id),
+                    str(device_id),
+                    "active",
+                    str(subject_id),
+                    utc_storage(now),
+                    utc_storage(now),
+                ),
+            )
+            connection.exec_driver_sql(
+                "INSERT INTO consent_receipts "
+                "(id,household_id,subject_id,actor_id,guardian_id,guardian_generation,purpose,"
+                "granted,policy_version,disclosure_version,commitment_key_id,receipt_hmac,"
+                "created_at,expires_at) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,NULL)",
+                (
                     str(face_consent_id),
+                    str(household_id),
+                    str(subject_id),
+                    str(subject_id),
+                    None,
+                    None,
+                    "face",
+                    1,
+                    "phase1-v1",
+                    "phase1-disclosure-v1",
+                    receipt_key_id,
+                    receipt_hmac,
+                    utc_storage(now),
+                ),
+            )
+            connection.exec_driver_sql(
+                "INSERT INTO enrollment_sessions "
+                "(id,subject_id,modality,state,auth_receipt_id,consent_receipt_id,"
+                "reenrollment_days,created_at,expires_at,closed_at) "
+                "VALUES (?,?,?,?,?,?,?,?,?,NULL)",
+                (
+                    str(face_enrollment_id),
+                    str(subject_id),
+                    "face",
+                    "capturing",
+                    str(uuid4()),
+                    str(face_consent_id),
+                    180,
                     utc_storage(now),
                     utc_storage(later),
                 ),
             )
-    binding = ActionBinding(
-        household_id=household_id,
-        proposal_id=uuid4(),
-        turn_id=uuid4(),
-        idempotency_key=uuid4(),
-        action_name="consent.revoke",
-        resource_type="consent",
-        resource_id=subject_id,
-        parameter_commitment=Commitment(
-            algorithm="HMAC-SHA-256",
-            key_id=keys.action_parameters.key_id,
-            value_b64="AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=",
-        ),
-        policy_version="phase1-v1",
-        session_id=session_id,
-        subject_id=subject_id,
-    )
-    command = RevokeConsent(
-        subject_id=subject_id,
-        actor_id=subject_id,
-        purpose=ConsentPurpose.FACE,
-        expected_latest_receipt_id=face_consent_id,
-        guardian_generation=None,
-        policy_version="phase1-v1",
-        disclosure_version="phase1-disclosure-v1",
-        action_binding=binding,
-    )
-    bound_command = command.model_copy(
-        update={
-            "action_binding": binding.model_copy(
-                update={
-                    "parameter_commitment": commit_private(
-                        keys.action_parameters.root_key,
-                        keys.action_parameters.key_id,
-                        "action.parameters",
-                        rfc8785.dumps(cast(Rfc8785Value, consent_parameters(command))),
-                    )
-                }
-            )
-        }
-    )
-    auth = AuthContext(
-        grant_id=uuid4(),
-        subject_id=subject_id,
-        binding=bound_command.action_binding,
-        assurance=AssuranceLevel.PASSKEY_VERIFIED,
-        assurance_source="passkey",
-        consumed_at=now,
-    )
-    container = build_task1_identity_container(uow_factory, clock, keys)
+            for template_id, modality in (
+                (face_template_id, "face"),
+                (voice_template_id, "voice"),
+            ):
+                connection.exec_driver_sql(
+                    "INSERT INTO biometric_templates "
+                    "(id,enrollment_session_id,subject_id,modality,model_version,ciphertext,"
+                    "nonce,wrapped_dek,root_key_id,consent_receipt_id,created_at,"
+                    "expires_at,revoked_at) "
+                    "VALUES (?,?,?,?,?,?,?,?,?,?,?,?,NULL)",
+                    (
+                        str(template_id),
+                        str(face_enrollment_id) if modality == "face" else None,
+                        str(subject_id),
+                        modality,
+                        f"{modality}-model-v1",
+                        b"template-ciphertext",
+                        b"n" * 12,
+                        b"wrapped-dek",
+                        keys.profile.key_id,
+                        str(face_consent_id),
+                        utc_storage(now),
+                        utc_storage(later),
+                    ),
+                )
 
-    revoked = await container.identity_services.consents.revoke(bound_command, auth)
-    revocation_time = revoked.created_at
-
-    with migrated_sqlcipher_engine.engine.connect() as connection:
-        speaker_subject_id, last_activity_at = connection.exec_driver_sql(
-            "SELECT speaker_subject_id,last_activity_at FROM sessions WHERE id=?",
-            (str(session_id),),
-        ).one()
-        face_state, face_closed_at = connection.exec_driver_sql(
-            "SELECT state,closed_at FROM enrollment_sessions WHERE id=?",
-            (str(face_enrollment_id),),
-        ).one()
-        face_template = connection.exec_driver_sql(
-            "SELECT revoked_at,expires_at FROM biometric_templates WHERE id=?",
-            (str(face_template_id),),
-        ).one()
-        voice_template = connection.exec_driver_sql(
-            "SELECT revoked_at,expires_at FROM biometric_templates WHERE id=?",
-            (str(voice_template_id),),
-        ).one()
-        erasure_audit_count = sum(
-            json.loads(str(body))["action_code"] == "identity.biometric_template.erasure_requested"
-            for (body,) in connection.exec_driver_sql(
-                "SELECT canonical_body_json FROM audit_receipts",
-            ).all()
+        await lockout_support._canonical_sql(uow_factory, seed, commit=True)
+        binding = ActionBinding(
+            household_id=household_id,
+            proposal_id=uuid4(),
+            turn_id=uuid4(),
+            idempotency_key=uuid4(),
+            action_name="consent.revoke",
+            resource_type="consent",
+            resource_id=subject_id,
+            parameter_commitment=Commitment(
+                algorithm="HMAC-SHA-256",
+                key_id=keys.action_parameters.key_id,
+                value_b64="AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=",
+            ),
+            policy_version="phase1-v1",
+            session_id=session_id,
+            subject_id=subject_id,
+        )
+        command = RevokeConsent(
+            subject_id=subject_id,
+            actor_id=subject_id,
+            purpose=ConsentPurpose.FACE,
+            expected_latest_receipt_id=face_consent_id,
+            guardian_generation=None,
+            policy_version="phase1-v1",
+            disclosure_version="phase1-disclosure-v1",
+            action_binding=binding,
+        )
+        bound_command = command.model_copy(
+            update={
+                "action_binding": binding.model_copy(
+                    update={
+                        "parameter_commitment": commit_private(
+                            keys.action_parameters.root_key,
+                            keys.action_parameters.key_id,
+                            "action.parameters",
+                            rfc8785.dumps(cast(Rfc8785Value, consent_parameters(command))),
+                        )
+                    }
+                )
+            }
+        )
+        # Original nonfamily service input, not an issued grant or family qualification.
+        auth = AuthContext(
+            grant_id=uuid4(),
+            subject_id=subject_id,
+            binding=bound_command.action_binding,
+            assurance=AssuranceLevel.PASSKEY_VERIFIED,
+            assurance_source="passkey",
+            consumed_at=now,
         )
 
-    assert speaker_subject_id is None
-    assert last_activity_at == utc_storage(revocation_time)
-    assert (face_state, face_closed_at) == ("cancelled", utc_storage(revocation_time))
-    assert face_template == (utc_storage(revocation_time), utc_storage(revocation_time))
-    assert voice_template == (None, utc_storage(later))
-    assert erasure_audit_count == 1
+        revoked = await services.consents.revoke(bound_command, auth)
+        revocation_time = revoked.created_at
+
+        def read_state(connection):
+            speaker_subject_id, last_activity_at = connection.exec_driver_sql(
+                "SELECT speaker_subject_id,last_activity_at FROM sessions WHERE id=?",
+                (str(session_id),),
+            ).one()
+            face_state, face_closed_at = connection.exec_driver_sql(
+                "SELECT state,closed_at FROM enrollment_sessions WHERE id=?",
+                (str(face_enrollment_id),),
+            ).one()
+            face_template = tuple(
+                connection.exec_driver_sql(
+                    "SELECT revoked_at,expires_at FROM biometric_templates WHERE id=?",
+                    (str(face_template_id),),
+                ).one()
+            )
+            voice_template = tuple(
+                connection.exec_driver_sql(
+                    "SELECT revoked_at,expires_at FROM biometric_templates WHERE id=?",
+                    (str(voice_template_id),),
+                ).one()
+            )
+            erasure_audit_count = sum(
+                json.loads(str(body))["action_code"]
+                == "identity.biometric_template.erasure_requested"
+                for (body,) in connection.exec_driver_sql(
+                    "SELECT canonical_body_json FROM audit_receipts",
+                ).all()
+            )
+            return (
+                speaker_subject_id,
+                last_activity_at,
+                face_state,
+                face_closed_at,
+                face_template,
+                voice_template,
+                erasure_audit_count,
+            )
+
+        (
+            speaker_subject_id,
+            last_activity_at,
+            face_state,
+            face_closed_at,
+            face_template,
+            voice_template,
+            erasure_audit_count,
+        ) = await lockout_support._canonical_sql(uow_factory, read_state)
+        assert speaker_subject_id is None
+        assert last_activity_at == utc_storage(revocation_time)
+        assert (face_state, face_closed_at) == ("cancelled", utc_storage(revocation_time))
+        assert face_template == (utc_storage(revocation_time), utc_storage(revocation_time))
+        assert voice_template == (None, utc_storage(later))
+        assert erasure_audit_count == 1
+
+    await lockout_support._canonical_await(case.factory, exercise())
 
 
 def test_absent_search_build_uses_closed_concrete_no_authority_handler(
@@ -1403,11 +1627,15 @@ def test_task1_container_requires_sqlcipher_identity_facades(
     migrated_sqlcipher_engine,
     clock,
 ) -> None:
+    keys = _task1_test_keys()
+    uow_factory = AsyncUnitOfWorkFactory(migrated_sqlcipher_engine.engine)
+    budget_guard = build_test_budget_guard(uow_factory, clock, keys)
     with pytest.raises(RuntimeError, match="task1_identity_repository_facades_required"):
         build_task1_identity_container(
-            AsyncUnitOfWorkFactory(migrated_sqlcipher_engine.engine),
+            uow_factory,
             clock,
-            _task1_test_keys(),
+            keys,
+            budget_guard=budget_guard,
         )
 
 
@@ -1416,7 +1644,7 @@ def test_task1_container_rejects_ambiguous_action_authority_install_state(
     clock,
 ) -> None:
     keys = _task1_test_keys()
-    uow_factory = build_task1_sqlcipher_uow_factory(
+    uow_factory, budget_guard = build_test_task1_accounting_factory(
         migrated_sqlcipher_engine.engine,
         clock,
         keys,
@@ -1427,6 +1655,7 @@ def test_task1_container_rejects_ambiguous_action_authority_install_state(
             uow_factory,
             clock,
             keys,
+            budget_guard=budget_guard,
             action_authorities_installed=1,  # type: ignore[arg-type]
         )
 
@@ -1447,7 +1676,7 @@ def test_task1_container_fails_stale_action_placeholder_readiness(
             ("0004_authentication",),
         )
     keys = _task1_test_keys()
-    uow_factory = build_task1_sqlcipher_uow_factory(
+    uow_factory, budget_guard = build_test_task1_accounting_factory(
         migrated_sqlcipher_engine.engine,
         clock,
         keys,
@@ -1455,169 +1684,204 @@ def test_task1_container_fails_stale_action_placeholder_readiness(
     uow_factory.register_repository_facades({"action_proposals": FacadeFactory(object())})
 
     with pytest.raises(RuntimeError, match="not_installed_authority_handler_stale"):
-        build_task1_identity_container(uow_factory, clock, keys)
+        build_task1_identity_container(
+            uow_factory,
+            clock,
+            keys,
+            budget_guard=budget_guard,
+        )
 
 
-@pytest.mark.asyncio
-async def test_task1_sqlcipher_factory_exposes_required_identity_facades(
-    migrated_sqlcipher_engine,
-    clock,
+@pytest.mark.parametrize("lockout_case", ["identity_services_only_inputs"], indirect=True)
+def test_task1_identity_services_container_composes_without_provider_workers(
+    lockout_case,
 ) -> None:
-    keys = _task1_test_keys()
-    uow_factory = build_task1_sqlcipher_uow_factory(
-        migrated_sqlcipher_engine.engine,
-        clock,
-        keys,
+    case = lockout_case
+    assert case.phase == "identity_services_only_inputs"
+    uow_factory = case.factory
+    assert case.custody["factory"] is uow_factory
+    assert case.custody["originals"] == [] and not uow_factory._registration_closed
+    assert "provider_calls" not in uow_factory._repository_facades
+    assert "owner_lockout" not in uow_factory._repository_facades
+    assert uow_factory._commit_signals == {}
+    before_facades = set(uow_factory._repository_facades)
+    case.scope_authority.require_uow_factory(uow_factory)
+    require_owner_observation(case.custody)
+
+    services = build_task1_identity_services_container(
+        uow_factory,
+        case.clock,
+        case.keys,
+        owner_lockout_authority=case.scope_authority,
     )
-    container = build_task1_identity_container(uow_factory, clock, keys)
 
-    async with uow_factory() as uow:
-        for name in (
-            "profiles",
-            "consent_receipts",
-            "guest_disclosure_challenges",
-            "guest_session_consents",
-            "sessions",
-            "event_receipts",
-            "provider_calls",
-            "budget_reservations",
-        ):
-            assert hasattr(uow, name)
-        await uow.rollback()
-
-    assert set(container.post_commit_revocation_handlers) == set(EXPECTED_HANDLER_TYPES)
-    assert container.identity_services.profiles is not None
-    assert container.identity_services.consents is not None
-    assert container.identity_services.guest_consents is not None
-    assert container.identity_services.mutations is not None
+    assert services.identity_services.authentication is not None
+    assert services.identity_services.policy is not None
+    assert services.identity_services.consents is not None
+    assert services.identity_services.enrollments is not None
+    assert services.subject_revocation_cascade is not None
+    assert set(services.transactional_subject_revocation_handlers)
+    assert "provider_calls" not in uow_factory._repository_facades
+    assert not hasattr(services, "revocation_worker")
+    assert services.uow_factory is uow_factory
+    services.identity_services.authentication.require_uow_factory(uow_factory)
+    scope = services.identity_services.enrollment_mutations.mutation_scope
+    scope.require_uow_factory(uow_factory)
+    assert scope._installation_authority is case.scope_authority
+    assert set(uow_factory._repository_facades) - before_facades == {"owner_lockout"}
+    assert uow_factory._commit_signals == {}
+    assert case.custody["factory"] is uow_factory
+    assert case.custody["originals"] == [] and not uow_factory._registration_closed
+    require_owner_observation(case.custody)
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("lockout_case", ["identity_base"], indirect=True)
+async def test_task1_sqlcipher_factory_exposes_required_identity_facades(lockout_case) -> None:
+    case = lockout_case
+
+    async def exercise():
+        uow_factory = case.factory
+        container = case.identity
+        budget_guard = case.budget_guard
+        assert case.phase == "identity_base"
+        assert case.custody["factory"] is uow_factory
+        assert container.identity_services is case.services
+
+        async with owner_original(uow_factory) as uow:
+            for name in (
+                "profiles",
+                "consent_receipts",
+                "guest_disclosure_challenges",
+                "guest_session_consents",
+                "sessions",
+                "event_receipts",
+                "provider_calls",
+            ):
+                assert hasattr(uow, name)
+            await uow.rollback()
+
+        assert set(container.post_commit_revocation_handlers) == set(EXPECTED_HANDLER_TYPES)
+        assert container.identity_services.profiles is not None
+        assert container.identity_services.consents is not None
+        assert container.identity_services.guest_consents is not None
+        assert container.identity_services.mutations is not None
+        assert container.budget_guard is budget_guard
+
+    await lockout_support._canonical_await(case.factory, exercise())
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("lockout_case", ["identity_base"], indirect=True)
 async def test_task1_production_identity_services_fail_closed_without_auth_grant(
-    migrated_sqlcipher_engine,
-    clock,
+    lockout_case,
 ) -> None:
-    keys = _task1_test_keys()
-    subject_id = UUID("00000000-0000-4000-8000-000000000311")
-    binding = ActionBinding(
-        household_id=UUID("00000000-0000-4000-8000-000000000312"),
-        proposal_id=uuid4(),
-        turn_id=uuid4(),
-        idempotency_key=uuid4(),
-        action_name="profile.revoke",
-        resource_type="profile",
-        resource_id=subject_id,
-        parameter_commitment=Commitment(
-            algorithm="HMAC-SHA-256",
-            key_id=keys.action_parameters.key_id,
-            value_b64="AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=",
-        ),
-        policy_version="phase1-v1",
-        session_id=uuid4(),
-        subject_id=subject_id,
-    )
-    uow_factory = build_task1_sqlcipher_uow_factory(
-        migrated_sqlcipher_engine.engine,
-        clock,
-        keys,
-    )
-    container = build_task1_identity_container(uow_factory, clock, keys)
+    case = lockout_case
 
-    async with uow_factory() as uow:
-        identity_uow = cast(IdentityUnitOfWork, uow)
-        with pytest.raises(TypeError, match="action binding required"):
-            await container.identity_services.authentication.consume_in_uow(
-                identity_uow,
-                UUID("00000000-0000-4000-8000-000000000310"),
-                object(),
-            )
-        with pytest.raises(PermissionError, match="auth_grant_required"):
-            await container.identity_services.authentication.consume_in_uow(
-                identity_uow,
-                UUID("00000000-0000-4000-8000-000000000310"),
-                binding,
-            )
-        await uow.rollback()
+    async def exercise():
+        keys = case.keys
+        uow_factory = case.factory
+        container = case.identity
+        assert case.phase == "identity_base"
+        assert case.custody["factory"] is uow_factory
+        assert container.identity_services is case.services
+        assert container.budget_guard is case.budget_guard
+        subject_id = UUID("00000000-0000-4000-8000-000000000311")
+        binding = ActionBinding(
+            household_id=UUID("00000000-0000-4000-8000-000000000312"),
+            proposal_id=uuid4(),
+            turn_id=uuid4(),
+            idempotency_key=uuid4(),
+            action_name="profile.revoke",
+            resource_type="profile",
+            resource_id=subject_id,
+            parameter_commitment=Commitment(
+                algorithm="HMAC-SHA-256",
+                key_id=keys.action_parameters.key_id,
+                value_b64="AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=",
+            ),
+            policy_version="phase1-v1",
+            session_id=uuid4(),
+            subject_id=subject_id,
+        )
+        async with owner_original(uow_factory) as uow:
+            identity_uow = cast(IdentityUnitOfWork, uow)
+            with pytest.raises(TypeError, match="action binding required"):
+                await container.identity_services.authentication.consume_in_uow(
+                    identity_uow,
+                    UUID("00000000-0000-4000-8000-000000000310"),
+                    object(),
+                )
+            with pytest.raises(PermissionError, match="auth_grant_required"):
+                await container.identity_services.authentication.consume_in_uow(
+                    identity_uow,
+                    UUID("00000000-0000-4000-8000-000000000310"),
+                    binding,
+                )
+            await uow.rollback()
+
+    await lockout_support._canonical_await(case.factory, exercise())
 
 
 @pytest.mark.asyncio
 async def test_sql_provider_revocation_closes_call_and_settles_budget_atomically(
     migrated_sqlcipher_engine,
     clock,
-    monkeypatch,
 ) -> None:
-    from tuntun_core.adapters.sqlcipher import identity_repositories
-
     engine = migrated_sqlcipher_engine.engine
-    uow_factory = build_task1_sqlcipher_uow_factory(engine, clock, _task1_test_keys())
+    keys = _task1_test_keys()
+    uow_factory, budget_guard = build_test_task1_accounting_factory(engine, clock, keys)
     subject_id = UUID("00000000-0000-4000-8000-000000000511")
     household_id = UUID("00000000-0000-4000-8000-000000000512")
     consent_id = UUID("00000000-0000-4000-8000-000000000513")
-    call_id = UUID("00000000-0000-4000-8000-000000000514")
-    reservation_id = UUID("00000000-0000-4000-8000-000000000515")
     request_id = UUID("00000000-0000-4000-8000-000000000516")
     attempt_id = UUID("00000000-0000-4000-8000-000000000517")
     authorization_id = UUID("00000000-0000-4000-8000-000000000518")
     now = clock.now()
+    route, claim, reservation = await _authentic_started_search_call(
+        uow_factory,
+        budget_guard,
+        clock,
+        subject_id=subject_id,
+        household_id=household_id,
+        session_id=uuid4(),
+        turn_id=uuid4(),
+        consent_id=consent_id,
+        request_id=request_id,
+        attempt_id=attempt_id,
+        authorization_id=authorization_id,
+    )
+    call_id = claim.provider_call_id
+    reservation_id = route.budget_reservation_id
+    trigger = f"test_identity_ledger_ignore_{attempt_id.hex}"
     with engine.begin() as connection:
-        _insert_started_provider_call(
-            connection,
-            call_id=call_id,
-            reservation_id=reservation_id,
-            request_id=request_id,
-            attempt_id=attempt_id,
-            authorization_id=authorization_id,
-            transport_phase="marked_sent",
-            now=now,
+        connection.exec_driver_sql(
+            f"CREATE TRIGGER {trigger} BEFORE INSERT ON cost_ledger BEGIN SELECT RAISE(IGNORE); END"
         )
-        _insert_route_authorization_setting(
-            connection,
-            authorization_id=authorization_id,
-            household_id=household_id,
-            subject_id=subject_id,
-            consent_id=consent_id,
-            now=now,
-        )
-
-    original_settle = identity_repositories._settle_budget_reservation
-
-    def fail_settle(
-        tx: UnitOfWorkProtocol,
-        item: UUID,
-        settled_at: str,
-    ) -> int:
-        del tx, item, settled_at
-        raise RuntimeError("injected_settlement_failure")
-
-    monkeypatch.setattr(identity_repositories, "_settle_budget_reservation", fail_settle)
     port = SqlProviderCallsRevocationPort(
         cast(IdentityUnitOfWorkFactory, uow_factory),
         clock.now,
+        budget_guard,
     )
-    with pytest.raises(RuntimeError, match="injected_settlement_failure"):
-        await port.reconcile_revoked_subject_once(
-            event_id=UUID("00000000-0000-4000-8000-000000000519"),
-            family="provider_routes",
-            subject_id=subject_id,
-            through_generation=2,
-            idempotency_key=UUID("00000000-0000-4000-8000-00000000051a"),
-        )
+    try:
+        with pytest.raises(PermissionError, match="budget_ledger_insert_failed"):
+            await port.reconcile_revoked_subject_once(
+                event_id=UUID("00000000-0000-4000-8000-000000000519"),
+                family="provider_routes",
+                subject_id=subject_id,
+                through_generation=2,
+                idempotency_key=UUID("00000000-0000-4000-8000-00000000051a"),
+            )
+    finally:
+        with engine.begin() as connection:
+            connection.exec_driver_sql(f"DROP TRIGGER {trigger}")
 
     assert _provider_revocation_rows(engine, call_id, reservation_id) == (
         ("started", "marked_sent", None),
         ("sent", "marked_sent", None, None),
     )
 
-    monkeypatch.setattr(
-        identity_repositories,
-        "_settle_budget_reservation",
-        original_settle,
-    )
-    restarted_port = SqlProviderCallsRevocationPort(
-        cast(IdentityUnitOfWorkFactory, uow_factory),
-        clock.now,
-    )
-    summary = await restarted_port.reconcile_revoked_subject_once(
+    summary = await port.reconcile_revoked_subject_once(
         event_id=UUID("00000000-0000-4000-8000-000000000519"),
         family="provider_routes",
         subject_id=subject_id,
@@ -1628,19 +1892,27 @@ async def test_sql_provider_revocation_closes_call_and_settles_budget_atomically
     assert summary.network_started_reservation_ids == (reservation_id,)
     assert _provider_revocation_rows(engine, call_id, reservation_id) == (
         ("ambiguous", "finished", utc_storage(now)),
-        ("settled", "finished", 100, utc_storage(now)),
+        ("settled", "finished", reservation.amount_micros_sgd, utc_storage(now)),
     )
-    replay = await restarted_port.reconcile_revoked_subject_once(
+    with engine.connect() as connection:
+        assert (
+            connection.exec_driver_sql(
+                "SELECT COUNT(*) FROM cost_ledger WHERE reservation_id=?",
+                (str(reservation_id),),
+            ).scalar_one()
+            == 1
+        )
+    replay = await port.reconcile_revoked_subject_once(
         event_id=UUID("00000000-0000-4000-8000-000000000519"),
         family="provider_routes",
         subject_id=subject_id,
         through_generation=2,
         idempotency_key=UUID("00000000-0000-4000-8000-00000000051a"),
     )
-    assert replay.network_started_reservation_ids == ()
+    assert replay.network_started_reservation_ids == (reservation_id,)
     assert _provider_revocation_rows(engine, call_id, reservation_id) == (
         ("ambiguous", "finished", utc_storage(now)),
-        ("settled", "finished", 100, utc_storage(now)),
+        ("settled", "finished", reservation.amount_micros_sgd, utc_storage(now)),
     )
 
 
@@ -1650,62 +1922,38 @@ async def test_sql_provider_revocation_uses_consumed_search_route_metadata_to_se
     clock,
 ) -> None:
     engine = migrated_sqlcipher_engine.engine
-    uow_factory = build_task1_sqlcipher_uow_factory(engine, clock, _task1_test_keys())
+    keys = _task1_test_keys()
+    uow_factory, budget_guard = build_test_task1_accounting_factory(engine, clock, keys)
     subject_id = UUID("00000000-0000-4000-8000-000000000541")
     household_id = UUID("00000000-0000-4000-8000-000000000542")
     session_id = UUID("00000000-0000-4000-8000-000000000543")
     turn_id = UUID("00000000-0000-4000-8000-000000000544")
     consent_id = UUID("00000000-0000-4000-8000-000000000545")
-    reservation_id = UUID("00000000-0000-4000-8000-000000000547")
     request_id = UUID("00000000-0000-4000-8000-000000000548")
     attempt_id = UUID("00000000-0000-4000-8000-000000000549")
     authorization_id = UUID("00000000-0000-4000-8000-00000000054a")
-    issued_at = clock.now()
-    route = _search_route_authorization(
-        route_authorization_id=authorization_id,
-        household_id=household_id,
+    route, claim, reservation = await _authentic_started_search_call(
+        uow_factory,
+        budget_guard,
+        clock,
         subject_id=subject_id,
+        household_id=household_id,
         session_id=session_id,
         turn_id=turn_id,
         consent_id=consent_id,
         request_id=request_id,
         attempt_id=attempt_id,
-        reservation_id=reservation_id,
-        now=issued_at,
+        authorization_id=authorization_id,
     )
-    with engine.begin() as connection:
-        _insert_search_budget_reservation(
-            connection,
-            reservation_id=reservation_id,
-            request_id=request_id,
-            attempt_id=attempt_id,
-            transport_phase="not_claimed",
-            now=issued_at,
-        )
-    routes = SqlSearchRouteAuthorizations()
-    async with uow_factory() as uow:
-        await routes.persist_issued_in_uow(uow, route)
-        await uow.commit()
     clock.advance(seconds=1)
     now = clock.now()
-    async with uow_factory() as uow:
-        consumed_route, claim = await routes.consume_for_adapter_in_uow(uow, authorization_id, now)
-        assert consumed_route == route
-        await uow.commit()
     call_id = claim.provider_call_id
-    with engine.begin() as connection:
-        connection.exec_driver_sql(
-            "UPDATE budget_reservations SET state='sent',transport_phase='marked_sent' WHERE id=?",
-            (str(reservation_id),),
-        )
-        connection.exec_driver_sql(
-            "UPDATE provider_calls SET transport_phase='marked_sent' WHERE id=?",
-            (str(call_id),),
-        )
+    reservation_id = route.budget_reservation_id
 
     summary = await SqlProviderCallsRevocationPort(
         cast(IdentityUnitOfWorkFactory, uow_factory),
         clock.now,
+        budget_guard,
     ).reconcile_revoked_subject_once(
         event_id=UUID("00000000-0000-4000-8000-00000000054b"),
         family="provider_routes",
@@ -1717,8 +1965,16 @@ async def test_sql_provider_revocation_uses_consumed_search_route_metadata_to_se
     assert summary.network_started_reservation_ids == (reservation_id,)
     assert _provider_revocation_rows(engine, call_id, reservation_id) == (
         ("ambiguous", "finished", utc_storage(now)),
-        ("settled", "finished", 100, utc_storage(now)),
+        ("settled", "finished", reservation.amount_micros_sgd, utc_storage(now)),
     )
+    with engine.connect() as connection:
+        assert (
+            connection.exec_driver_sql(
+                "SELECT COUNT(*) FROM cost_ledger WHERE reservation_id=?",
+                (str(reservation_id),),
+            ).scalar_one()
+            == 1
+        )
 
 
 @pytest.mark.asyncio
@@ -1733,73 +1989,64 @@ async def test_sql_provider_revocation_requires_proven_conservative_reservation_
     reservation_phase,
 ) -> None:
     engine = migrated_sqlcipher_engine.engine
-    uow_factory = build_task1_sqlcipher_uow_factory(engine, clock, _task1_test_keys())
+    keys = _task1_test_keys()
+    uow_factory, budget_guard = build_test_task1_accounting_factory(engine, clock, keys)
     subject_id = UUID("00000000-0000-4000-8000-000000000531")
     household_id = UUID("00000000-0000-4000-8000-000000000532")
     consent_id = UUID("00000000-0000-4000-8000-000000000533")
-    call_id = UUID("00000000-0000-4000-8000-000000000534")
-    reservation_id = UUID("00000000-0000-4000-8000-000000000535")
+    request_id = UUID("00000000-0000-4000-8000-000000000536")
+    attempt_id = UUID("00000000-0000-4000-8000-000000000537")
     authorization_id = UUID("00000000-0000-4000-8000-000000000538")
     now = clock.now()
+    route, claim, reservation = await _authentic_started_search_call(
+        uow_factory,
+        budget_guard,
+        clock,
+        subject_id=subject_id,
+        household_id=household_id,
+        session_id=uuid4(),
+        turn_id=uuid4(),
+        consent_id=consent_id,
+        request_id=request_id,
+        attempt_id=attempt_id,
+        authorization_id=authorization_id,
+    )
+    call_id = claim.provider_call_id
+    reservation_id = route.budget_reservation_id
     with engine.begin() as connection:
-        _insert_started_provider_call(
-            connection,
-            call_id=call_id,
-            reservation_id=reservation_id,
-            request_id=UUID("00000000-0000-4000-8000-000000000536"),
-            attempt_id=UUID("00000000-0000-4000-8000-000000000537"),
-            authorization_id=authorization_id,
-            transport_phase="marked_sent",
-            now=now,
-        )
-        _insert_route_authorization_setting(
-            connection,
-            authorization_id=authorization_id,
-            household_id=household_id,
-            subject_id=subject_id,
-            consent_id=consent_id,
-            now=now,
-        )
         connection.exec_driver_sql(
             "UPDATE budget_reservations SET state=?,transport_phase=?,"
             "charged_micros_sgd=?,settled_at=? WHERE id=?",
             (
                 reservation_state,
                 reservation_phase,
-                100 if reservation_state == "settled" else None,
+                reservation.amount_micros_sgd if reservation_state == "settled" else None,
                 utc_storage(now) if reservation_state == "settled" else None,
                 str(reservation_id),
             ),
         )
 
-    port = SqlProviderCallsRevocationPort(cast(IdentityUnitOfWorkFactory, uow_factory), clock.now)
-    if reservation_state == "released":
-        with pytest.raises(RuntimeError, match="provider_budget_reservation_settlement_unproven"):
-            await port.reconcile_revoked_subject_once(
-                event_id=UUID("00000000-0000-4000-8000-000000000539"),
-                family="provider_routes",
-                subject_id=subject_id,
-                through_generation=2,
-                idempotency_key=UUID("00000000-0000-4000-8000-00000000053a"),
-            )
-        assert _provider_revocation_rows(engine, call_id, reservation_id) == (
-            ("started", "marked_sent", None),
-            ("released", "finished", None, None),
-        )
-        return
-
-    summary = await port.reconcile_revoked_subject_once(
-        event_id=UUID("00000000-0000-4000-8000-000000000539"),
-        family="provider_routes",
-        subject_id=subject_id,
-        through_generation=2,
-        idempotency_key=UUID("00000000-0000-4000-8000-00000000053a"),
+    port = SqlProviderCallsRevocationPort(
+        cast(IdentityUnitOfWorkFactory, uow_factory),
+        clock.now,
+        budget_guard,
     )
-
-    assert summary.network_started_reservation_ids == (reservation_id,)
+    with pytest.raises(PermissionError):
+        await port.reconcile_revoked_subject_once(
+            event_id=UUID("00000000-0000-4000-8000-000000000539"),
+            family="provider_routes",
+            subject_id=subject_id,
+            through_generation=2,
+            idempotency_key=UUID("00000000-0000-4000-8000-00000000053a"),
+        )
     assert _provider_revocation_rows(engine, call_id, reservation_id) == (
-        ("ambiguous", "finished", utc_storage(now)),
-        ("settled", "finished", 100, utc_storage(now)),
+        ("started", "marked_sent", None),
+        (
+            reservation_state,
+            reservation_phase,
+            reservation.amount_micros_sgd if reservation_state == "settled" else None,
+            utc_storage(now) if reservation_state == "settled" else None,
+        ),
     )
 
 
@@ -1820,21 +2067,24 @@ async def test_sql_provider_revocation_fails_closed_on_hostile_started_call_meta
     expected_error,
 ) -> None:
     engine = migrated_sqlcipher_engine.engine
-    uow_factory = build_task1_sqlcipher_uow_factory(engine, clock, _task1_test_keys())
+    keys = _task1_test_keys()
+    uow_factory, budget_guard = build_test_task1_accounting_factory(engine, clock, keys)
     subject_id = UUID("00000000-0000-4000-8000-000000000521")
     household_id = UUID("00000000-0000-4000-8000-000000000522")
     consent_id = UUID("00000000-0000-4000-8000-000000000523")
     call_id = UUID("00000000-0000-4000-8000-000000000524")
     reservation_id = UUID("00000000-0000-4000-8000-000000000525")
     authorization_id = UUID("00000000-0000-4000-8000-000000000528")
+    request_id = UUID("00000000-0000-4000-8000-000000000526")
+    attempt_id = UUID("00000000-0000-4000-8000-000000000527")
     now = clock.now()
     with engine.begin() as connection:
         _insert_started_provider_call(
             connection,
             call_id=call_id,
             reservation_id=reservation_id,
-            request_id=UUID("00000000-0000-4000-8000-000000000526"),
-            attempt_id=UUID("00000000-0000-4000-8000-000000000527"),
+            request_id=request_id,
+            attempt_id=attempt_id,
             authorization_id=authorization_id,
             transport_phase="marked_sent",
             now=now,
@@ -1868,6 +2118,9 @@ async def test_sql_provider_revocation_fails_closed_on_hostile_started_call_meta
                 subject_id=subject_id,
                 consent_id=consent_id,
                 now=now,
+                request_id=request_id,
+                attempt_id=attempt_id,
+                reservation_id=reservation_id,
             )
             connection.exec_driver_sql("PRAGMA ignore_check_constraints=ON")
             connection.exec_driver_sql(
@@ -1876,7 +2129,11 @@ async def test_sql_provider_revocation_fails_closed_on_hostile_started_call_meta
             )
             connection.exec_driver_sql("PRAGMA ignore_check_constraints=OFF")
 
-    port = SqlProviderCallsRevocationPort(cast(IdentityUnitOfWorkFactory, uow_factory), clock.now)
+    port = SqlProviderCallsRevocationPort(
+        cast(IdentityUnitOfWorkFactory, uow_factory),
+        clock.now,
+        budget_guard,
+    )
     with pytest.raises(RuntimeError, match=expected_error):
         await port.reconcile_revoked_subject_once(
             event_id=UUID("00000000-0000-4000-8000-000000000529"),
@@ -1940,216 +2197,286 @@ async def test_invalid_downstream_disposition_is_not_completed_or_retry_poisoned
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("lockout_case", ["identity_base"], indirect=True)
 async def test_transactional_revocation_handlers_mutate_real_authority_rows_and_rollback(
-    migrated_sqlcipher_engine,
-    clock,
+    lockout_case,
 ) -> None:
-    keys = _task1_test_keys()
-    uow_factory = build_task1_sqlcipher_uow_factory(
-        migrated_sqlcipher_engine.engine,
-        clock,
-        keys,
-    )
-    container = build_task1_identity_container(uow_factory, clock, keys)
-    subject_id = UUID("00000000-0000-4000-8000-000000000111")
-    household_id = UUID("00000000-0000-4000-8000-000000000112")
-    consent_id = UUID("00000000-0000-4000-8000-000000000113")
-    authorization_id = UUID("00000000-0000-4000-8000-000000000117")
-    now = clock.now()
-    expires = now + timedelta(days=90)
-    route_key = f"route.authorization.{authorization_id}"
-    route_json = canonical_bytes(
-        _route_envelope(
-            authorization_id=authorization_id,
-            household_id=household_id,
-            subject_id=subject_id,
-            consent_id=consent_id,
-            expires_at=now + timedelta(seconds=30),
-        )
-    ).decode("utf-8")
+    case = lockout_case
 
-    with migrated_sqlcipher_engine.engine.begin() as connection:
-        connection.exec_driver_sql(
-            "INSERT INTO households(id,display_label_ciphertext,timezone,created_at) "
-            "VALUES (?,?,?,?)",
-            (str(household_id), b"label", "Asia/Singapore", utc_storage(now)),
-        )
-        connection.exec_driver_sql(
-            "INSERT INTO subjects "
-            "(id,household_id,guardian_id,guardian_generation,profile_class,"
-            "encrypted_display_label,encrypted_persona_traits,current_consent_receipt_ids,"
-            "active,authority_generation,version,next_reenrollment_reminder_at,"
-            "created_at,updated_at,revoked_at) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
-            (
-                str(subject_id),
-                str(household_id),
-                None,
-                0,
-                "adult",
-                b"profile-label-ciphertext-has-enough-bytes",
-                None,
-                b"[]",
-                1,
-                1,
-                1,
-                None,
-                utc_storage(now),
-                utc_storage(now),
-                None,
-            ),
-        )
-        connection.exec_driver_sql(
-            "INSERT INTO consent_receipts "
-            "(id,household_id,subject_id,actor_id,guardian_id,guardian_generation,purpose,"
-            "granted,policy_version,disclosure_version,commitment_key_id,receipt_hmac,"
-            "created_at,expires_at) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
-            (
-                str(consent_id),
-                str(household_id),
-                str(subject_id),
-                str(subject_id),
-                None,
-                None,
-                "face",
-                1,
-                "phase1-v1",
-                "phase1-disclosure-v1",
-                "test",
-                b"h" * 32,
-                utc_storage(now),
-                None,
-            ),
-        )
-        connection.exec_driver_sql(
-            "INSERT INTO enrollment_sessions "
-            "(id,subject_id,modality,state,auth_receipt_id,consent_receipt_id,"
-            "reenrollment_days,created_at,expires_at,closed_at) "
-            "VALUES (?,?,?,?,?,?,?,?,?,NULL)",
-            (
-                str(UUID("00000000-0000-4000-8000-000000000114")),
-                str(subject_id),
-                "face",
-                "capturing",
-                str(UUID("00000000-0000-4000-8000-000000000115")),
-                str(consent_id),
-                180,
-                utc_storage(now),
-                utc_storage(expires),
-            ),
-        )
-        connection.exec_driver_sql(
-            "INSERT INTO biometric_templates "
-            "(id,enrollment_session_id,subject_id,modality,model_version,ciphertext,nonce,"
-            "wrapped_dek,root_key_id,consent_receipt_id,created_at,expires_at,revoked_at) "
-            "VALUES (?,?,?,?,?,?,?,?,?,?,?,NULL,NULL)",
-            (
-                str(UUID("00000000-0000-4000-8000-000000000116")),
-                str(UUID("00000000-0000-4000-8000-000000000114")),
-                str(subject_id),
-                "face",
-                "face-v1",
-                b"ciphertext",
-                b"nonce",
-                b"wrapped",
-                "root-v1",
-                str(consent_id),
-                utc_storage(now),
-            ),
-        )
-        connection.exec_driver_sql(
-            "INSERT INTO runtime_settings(key,value_json,version,updated_at) VALUES(?,?,1,?)",
-            (route_key, route_json, utc_storage(now)),
-        )
+    async def exercise():
+        container, services = case.identity, case.services
+        uow_factory, budget_guard = case.factory, case.budget_guard
+        clock = case.clock
+        assert case.phase == "identity_base"
+        assert case.custody["factory"] is uow_factory
+        assert container.identity_services is services
+        assert container.budget_guard is budget_guard
+        subject_id = UUID("00000000-0000-4000-8000-000000000111")
+        household_id = UUID("00000000-0000-4000-8000-000000000112")
+        consent_id = UUID("00000000-0000-4000-8000-000000000113")
+        authorization_id = UUID("00000000-0000-4000-8000-000000000117")
+        now = clock.now()
+        expires = now + timedelta(days=90)
+        route_key = f"route.authorization.{authorization_id}"
+        route_json = canonical_bytes(
+            _route_envelope(
+                authorization_id=authorization_id,
+                household_id=household_id,
+                subject_id=subject_id,
+                consent_id=consent_id,
+                expires_at=now + timedelta(seconds=30),
+            )
+        ).decode("utf-8")
 
-    async with uow_factory() as uow:
-        identity_uow = cast(IdentityUnitOfWork, uow)
-        await container.transactional_subject_revocation_handlers["enrollments"].revoke_in_uow(
-            identity_uow,
-            household_id=household_id,
-            subject_id=subject_id,
-            through_generation=1,
-            reason="test",
-            now=now,
-        )
-        await container.transactional_subject_revocation_handlers[
-            "biometric_templates"
-        ].revoke_in_uow(
-            identity_uow,
-            household_id=household_id,
-            subject_id=subject_id,
-            through_generation=1,
-            reason="test",
-            now=now,
-        )
-        await container.transactional_subject_revocation_handlers["provider_routes"].revoke_in_uow(
-            identity_uow,
-            household_id=household_id,
-            subject_id=subject_id,
-            through_generation=1,
-            reason="test",
-            now=now,
-        )
-
-    with migrated_sqlcipher_engine.engine.connect() as connection:
-        assert connection.exec_driver_sql(
-            "SELECT state,closed_at FROM enrollment_sessions WHERE subject_id=?",
-            (str(subject_id),),
-        ).one() == ("capturing", None)
-        assert connection.exec_driver_sql(
-            "SELECT revoked_at,expires_at FROM biometric_templates WHERE subject_id=?",
-            (str(subject_id),),
-        ).one() == (None, None)
-        assert (
+        def seed(connection):
             connection.exec_driver_sql(
+                "INSERT INTO households(id,display_label_ciphertext,timezone,created_at) "
+                "VALUES (?,?,?,?)",
+                (str(household_id), b"label", "Asia/Singapore", utc_storage(now)),
+            )
+            connection.exec_driver_sql(
+                "INSERT INTO subjects "
+                "(id,household_id,guardian_id,guardian_generation,profile_class,"
+                "encrypted_display_label,encrypted_persona_traits,current_consent_receipt_ids,"
+                "active,authority_generation,version,next_reenrollment_reminder_at,"
+                "created_at,updated_at,revoked_at) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
+                (
+                    str(subject_id),
+                    str(household_id),
+                    None,
+                    0,
+                    "adult",
+                    b"profile-label-ciphertext-has-enough-bytes",
+                    None,
+                    b"[]",
+                    1,
+                    1,
+                    1,
+                    None,
+                    utc_storage(now),
+                    utc_storage(now),
+                    None,
+                ),
+            )
+            connection.exec_driver_sql(
+                "INSERT INTO consent_receipts "
+                "(id,household_id,subject_id,actor_id,guardian_id,guardian_generation,purpose,"
+                "granted,policy_version,disclosure_version,commitment_key_id,receipt_hmac,"
+                "created_at,expires_at) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
+                (
+                    str(consent_id),
+                    str(household_id),
+                    str(subject_id),
+                    str(subject_id),
+                    None,
+                    None,
+                    "face",
+                    1,
+                    "phase1-v1",
+                    "phase1-disclosure-v1",
+                    "test",
+                    b"h" * 32,
+                    utc_storage(now),
+                    None,
+                ),
+            )
+            connection.exec_driver_sql(
+                "INSERT INTO enrollment_sessions "
+                "(id,subject_id,modality,state,auth_receipt_id,consent_receipt_id,"
+                "reenrollment_days,created_at,expires_at,closed_at) "
+                "VALUES (?,?,?,?,?,?,?,?,?,NULL)",
+                (
+                    str(UUID("00000000-0000-4000-8000-000000000114")),
+                    str(subject_id),
+                    "face",
+                    "capturing",
+                    str(UUID("00000000-0000-4000-8000-000000000115")),
+                    str(consent_id),
+                    180,
+                    utc_storage(now),
+                    utc_storage(expires),
+                ),
+            )
+            connection.exec_driver_sql(
+                "INSERT INTO biometric_templates "
+                "(id,enrollment_session_id,subject_id,modality,model_version,ciphertext,nonce,"
+                "wrapped_dek,root_key_id,consent_receipt_id,created_at,expires_at,revoked_at) "
+                "VALUES (?,?,?,?,?,?,?,?,?,?,?,NULL,NULL)",
+                (
+                    str(UUID("00000000-0000-4000-8000-000000000116")),
+                    str(UUID("00000000-0000-4000-8000-000000000114")),
+                    str(subject_id),
+                    "face",
+                    "face-v1",
+                    b"ciphertext",
+                    b"nonce",
+                    b"wrapped",
+                    "root-v1",
+                    str(consent_id),
+                    utc_storage(now),
+                ),
+            )
+            connection.exec_driver_sql(
+                "INSERT INTO runtime_settings(key,value_json,version,updated_at) VALUES(?,?,1,?)",
+                (route_key, route_json, utc_storage(now)),
+            )
+
+        await lockout_support._canonical_sql(uow_factory, seed, commit=True)
+
+        # Install real empty search coverage before testing ordinary provider-route cleanup.
+        status_bridge = _SearchStatusBridge(process_epoch=uuid4(), clock=clock)
+        search_status = SqlSearchStatusRepository(
+            budget_evidence=budget_guard._evidence,
+            clock=clock,
+            status=status_bridge._worker_facet(),
+        )
+
+        def coverage_row(connection):
+            return tuple(
+                connection.exec_driver_sql(
+                    "SELECT singleton,projection_version,writer_protocol_version,state,"
+                    "admission_baseline,installed_route_count,installed_receipt_count "
+                    "FROM search_status_coverage"
+                ).one()
+            )
+
+        assert await lockout_support._canonical_sql(uow_factory, coverage_row) == (
+            1,
+            1,
+            1,
+            "incomplete",
+            0,
+            None,
+            None,
+        )
+        await lockout_support._canonical_sql(
+            uow_factory, search_status.install_legacy_index_in_uow, commit=True
+        )
+        assert await lockout_support._canonical_sql(uow_factory, coverage_row) == (
+            1,
+            1,
+            1,
+            "complete",
+            0,
+            0,
+            0,
+        )
+        assert status_bridge._slot is None and status_bridge._process_binding is None
+
+        async with owner_original(uow_factory) as uow:
+            identity_uow = cast(IdentityUnitOfWork, uow)
+            await container.transactional_subject_revocation_handlers["enrollments"].revoke_in_uow(
+                identity_uow,
+                household_id=household_id,
+                subject_id=subject_id,
+                through_generation=1,
+                reason="test",
+                now=now,
+            )
+            await container.transactional_subject_revocation_handlers[
+                "biometric_templates"
+            ].revoke_in_uow(
+                identity_uow,
+                household_id=household_id,
+                subject_id=subject_id,
+                through_generation=1,
+                reason="test",
+                now=now,
+            )
+            await container.transactional_subject_revocation_handlers[
+                "provider_routes"
+            ].revoke_in_uow(
+                identity_uow,
+                household_id=household_id,
+                subject_id=subject_id,
+                through_generation=1,
+                reason="test",
+                now=now,
+            )
+            # Deliberately no commit or explicit rollback: test the original exit behavior.
+
+        def read_rolled_back(connection):
+            enrollment = tuple(
+                connection.exec_driver_sql(
+                    "SELECT state,closed_at FROM enrollment_sessions WHERE subject_id=?",
+                    (str(subject_id),),
+                ).one()
+            )
+            template = tuple(
+                connection.exec_driver_sql(
+                    "SELECT revoked_at,expires_at FROM biometric_templates WHERE subject_id=?",
+                    (str(subject_id),),
+                ).one()
+            )
+            stored_route = connection.exec_driver_sql(
                 "SELECT value_json FROM runtime_settings WHERE key=?",
                 (route_key,),
             ).scalar_one()
-            == route_json
-        )
+            return enrollment, template, stored_route
 
-    async with uow_factory() as uow:
-        identity_uow = cast(IdentityUnitOfWork, uow)
-        await container.transactional_subject_revocation_handlers["enrollments"].revoke_in_uow(
-            identity_uow,
-            household_id=household_id,
-            subject_id=subject_id,
-            through_generation=1,
-            reason="test",
-            now=now,
+        enrollment, template, stored_route = await lockout_support._canonical_sql(
+            uow_factory, read_rolled_back
         )
-        await container.transactional_subject_revocation_handlers[
-            "biometric_templates"
-        ].revoke_in_uow(
-            identity_uow,
-            household_id=household_id,
-            subject_id=subject_id,
-            through_generation=1,
-            reason="test",
-            now=now,
-        )
-        await container.transactional_subject_revocation_handlers["provider_routes"].revoke_in_uow(
-            identity_uow,
-            household_id=household_id,
-            subject_id=subject_id,
-            through_generation=1,
-            reason="test",
-            now=now,
-        )
-        await uow.commit()
+        assert enrollment == ("capturing", None)
+        assert template == (None, None)
+        assert stored_route == route_json
 
-    with migrated_sqlcipher_engine.engine.connect() as connection:
-        assert connection.exec_driver_sql(
-            "SELECT state,closed_at FROM enrollment_sessions WHERE subject_id=?",
-            (str(subject_id),),
-        ).one() == ("cancelled", utc_storage(now))
-        assert connection.exec_driver_sql(
-            "SELECT revoked_at,expires_at FROM biometric_templates WHERE subject_id=?",
-            (str(subject_id),),
-        ).one() == (utc_storage(now), utc_storage(now))
-        assert (
-            connection.exec_driver_sql(
+        async with owner_original(uow_factory) as uow:
+            identity_uow = cast(IdentityUnitOfWork, uow)
+            await container.transactional_subject_revocation_handlers["enrollments"].revoke_in_uow(
+                identity_uow,
+                household_id=household_id,
+                subject_id=subject_id,
+                through_generation=1,
+                reason="test",
+                now=now,
+            )
+            await container.transactional_subject_revocation_handlers[
+                "biometric_templates"
+            ].revoke_in_uow(
+                identity_uow,
+                household_id=household_id,
+                subject_id=subject_id,
+                through_generation=1,
+                reason="test",
+                now=now,
+            )
+            await container.transactional_subject_revocation_handlers[
+                "provider_routes"
+            ].revoke_in_uow(
+                identity_uow,
+                household_id=household_id,
+                subject_id=subject_id,
+                through_generation=1,
+                reason="test",
+                now=now,
+            )
+            await uow.commit()
+
+        def read_committed(connection):
+            enrollment = tuple(
+                connection.exec_driver_sql(
+                    "SELECT state,closed_at FROM enrollment_sessions WHERE subject_id=?",
+                    (str(subject_id),),
+                ).one()
+            )
+            template = tuple(
+                connection.exec_driver_sql(
+                    "SELECT revoked_at,expires_at FROM biometric_templates WHERE subject_id=?",
+                    (str(subject_id),),
+                ).one()
+            )
+            route_count = connection.exec_driver_sql(
                 "SELECT count(*) FROM runtime_settings WHERE key=?",
                 (route_key,),
             ).scalar_one()
-            == 0
+            return enrollment, template, route_count
+
+        enrollment, template, route_count = await lockout_support._canonical_sql(
+            uow_factory, read_committed
         )
+        assert enrollment == ("cancelled", utc_storage(now))
+        assert template == (utc_storage(now), utc_storage(now))
+        assert route_count == 0
+
+    await lockout_support._canonical_await(case.factory, exercise())

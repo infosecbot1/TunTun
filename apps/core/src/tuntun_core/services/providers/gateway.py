@@ -10,6 +10,8 @@ from uuid import UUID
 
 from tuntun_contracts.budget import ProviderUsageReceiptV1, UsageUnits
 
+from .privacy_admission import RoutePrivacyPermit
+
 
 class ProviderNotSentError(Exception):
     def __init__(
@@ -130,10 +132,12 @@ class ProviderGateway:
         route: Any,
         consumption: Any,
         redaction_receipt_id: UUID | None,
-    ) -> tuple[UUID, Any]:
+    ) -> tuple[UUID, Any, RoutePrivacyPermit | None]:
         stage = "consume"
         try:
-            await self._authorizations.consume(route.authorization_id, consumption)
+            permit = await self._authorizations.consume(route.authorization_id, consumption)
+            if permit is not None and type(permit) is not RoutePrivacyPermit:
+                raise TypeError("route privacy permit must be an exact RoutePrivacyPermit")
             stage = "claim"
             call_id = await self._calls.begin(route, consumption, redaction_receipt_id)
             stage = "mark_sent"
@@ -157,7 +161,7 @@ class ProviderGateway:
         except BaseException:
             await self._finish_durably(_TerminalState(), call_id, "failed", route, None)
             raise
-        return call_id, accounting
+        return call_id, accounting, permit
 
     @staticmethod
     def _resolve_billable(
@@ -254,8 +258,8 @@ class ProviderGateway:
         invoke: Callable[[], Awaitable[T]],
         observe: Callable[[T], Awaitable[ProviderUsageObservation]],
     ) -> GatewayResult[T]:
-        call_id, accounting = await self._claim(route, consumption, redaction_receipt_id)
-        return await self._send_claimed(route, call_id, accounting, invoke, observe)
+        call_id, accounting, permit = await self._claim(route, consumption, redaction_receipt_id)
+        return await self._send_claimed(route, call_id, accounting, invoke, observe, permit)
 
     async def send_preclaimed[T](
         self,
@@ -280,10 +284,15 @@ class ProviderGateway:
         accounting: Any,
         invoke: Callable[[], Awaitable[T]],
         observe: Callable[[T], Awaitable[ProviderUsageObservation]],
+        permit: RoutePrivacyPermit | None = None,
     ) -> GatewayResult[T]:
         terminal = _TerminalState()
         try:
+            if permit is not None:
+                permit.require_current()
             await self._calls.mark_network_invocation_starting(call_id)
+            if permit is not None:
+                permit.require_current()
             value = await invoke()
             try:
                 observation = await observe(value)
@@ -313,10 +322,14 @@ class ProviderGateway:
         open_response: Callable[[], AbstractAsyncContextManager[T]],
         observe: Callable[[T], Awaitable[ProviderUsageObservation]],
     ) -> AsyncIterator[GatewayStreamLease[T]]:
-        call_id, accounting = await self._claim(route, consumption, redaction_receipt_id)
+        call_id, accounting, permit = await self._claim(route, consumption, redaction_receipt_id)
         terminal = _TerminalState()
         try:
+            if permit is not None:
+                permit.require_current()
             await self._calls.mark_network_invocation_starting(call_id)
+            if permit is not None:
+                permit.require_current()
             async with open_response() as response:
 
                 async def finalize() -> UUID:

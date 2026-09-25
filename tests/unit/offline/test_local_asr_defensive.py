@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import importlib
+import importlib.metadata
 import io
 import json
 import zipfile
@@ -273,6 +274,8 @@ def test_vosk_decoder_supports_runtime_without_optional_set_words(
 def test_load_vosk_runtime_fails_closed_when_import_or_api_is_invalid(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
+    monkeypatch.setattr(importlib.metadata, "version", lambda name: "0.3.44")
+
     def fail_import(name: str) -> object:
         raise ImportError(name)
 
@@ -292,6 +295,7 @@ def test_load_vosk_runtime_fails_closed_when_import_or_api_is_invalid(
 def test_load_vosk_runtime_applies_optional_quiet_logging(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
+    monkeypatch.setattr(importlib.metadata, "version", lambda name: "0.3.44")
     levels: list[int] = []
     module = SimpleNamespace(
         Model=lambda path: path,
@@ -307,6 +311,7 @@ def test_load_vosk_runtime_applies_optional_quiet_logging(
 def test_load_vosk_runtime_accepts_runtime_without_optional_logging(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
+    monkeypatch.setattr(importlib.metadata, "version", lambda name: "0.3.44")
     module = SimpleNamespace(
         Model=lambda path: path,
         KaldiRecognizer=lambda model, rate: (model, rate),

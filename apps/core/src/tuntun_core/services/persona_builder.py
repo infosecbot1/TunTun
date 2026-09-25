@@ -28,9 +28,11 @@ _SYSTEM_PROMPT_MAX_BYTES = 32_768
 _SAFE_PROJECTION_MATRIX = frozenset(
     {
         ("owner", "general", "neutral", "brief", "none"),
+        ("owner", "general", "neutral", "standard", "none"),
         ("owner", "technical_security", "precise", "detailed", "none"),
         ("owner", "household_practical", "practical", "standard", "none"),
         ("adult", "general", "neutral", "brief", "none"),
+        ("adult", "general", "neutral", "standard", "none"),
         ("adult", "technical_security", "precise", "detailed", "none"),
         ("adult", "household_practical", "practical", "standard", "none"),
         ("k2", "early_learning", "warm", "brief", "k2"),
@@ -265,8 +267,8 @@ class PersonaBuilder:
             "hinglish": "Follow the speaker's Hindi-English mixing naturally.",
         }[cast(Literal["en", "hi", "hi_romanized", "hinglish"], language)]
         prompt = (
-            f"{self._base}\n"
-            f"Prompt bundle SHA-256: {self.prompt_bundle_sha256}\n"
+            f"{self._base} "
+            f"Prompt bundle SHA-256: {self.prompt_bundle_sha256} "
             f"{' '.join(rules)} {language_rule}"
         )
         if len(prompt.encode("utf-8")) > _SYSTEM_PROMPT_MAX_BYTES:

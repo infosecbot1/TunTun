@@ -8,6 +8,8 @@ from tuntun_contracts.actions import ActionBinding, ActionProposalDraft, Validat
 from tuntun_contracts.memory import ProposalContext
 from tuntun_core.services.policy.action_registry import ActionRegistry
 
+from .approval_evidence import ValidatedApprovalFacts, approval_rule_digest
+from .assurance import proposal_assurance
 from .provider_registry import PHASE1_ACTION_PROVIDER_ACTIONS
 
 
@@ -31,6 +33,11 @@ class ActionValidator:
         self._clock = clock
 
     def validate(self, draft: object, context: object) -> ValidatedActionProposal:
+        return self.validate_with_approval_facts(draft, context).validated
+
+    def validate_with_approval_facts(
+        self, draft: object, context: object
+    ) -> ValidatedApprovalFacts:
         action_name = getattr(draft, "action_name", None)
         if type(action_name) is not str:
             raise PermissionError("unknown_action")
@@ -70,9 +77,10 @@ class ActionValidator:
             session_id=context.session_id,
             subject_id=context.actor_subject_id,
         )
-        return ValidatedActionProposal(
+        validated = ValidatedActionProposal(
             draft=validated_draft,
             binding=binding,
             resource_scope=self._scopes.build(validated_draft),
-            required_assurance=rule.assurance.value,
+            required_assurance=proposal_assurance(rule, validated_draft).value,
         )
+        return ValidatedApprovalFacts(validated, rule, approval_rule_digest(rule))

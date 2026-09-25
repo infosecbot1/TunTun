@@ -1,6 +1,6 @@
 from __future__ import annotations
 
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta
 from typing import Literal, Protocol
 
 from tuntun_core.adapters.sqlcipher.async_unit_of_work import AsyncUnitOfWorkFactory
@@ -19,6 +19,10 @@ _STT_KEY = "provider.openai.cloud_stt.activation.current"
 _TTS_KEY = "provider.openai.cloud_tts.activation.current"
 _ERROR = "cloud_activation_evidence_unavailable"
 _MAX_EVIDENCE_BYTES = 8_192
+
+
+class CloudActivationEvidenceMissing(PermissionError):
+    """The current speech activation pair has not been fully commissioned."""
 
 
 class _Clock(Protocol):
@@ -72,14 +76,36 @@ class SqlCloudActivationEvidenceStore:
         try:
             async with self._uow_factory() as uow:
                 now = _trusted_now(self._clock)
-                values = await uow.run_sync(_select_current_openai_speech_pair)
+                values = await uow.run_sync(
+                    lambda transaction: self.read_current_openai_speech_pair_in_uow(
+                        transaction,
+                        observed_at=now,
+                    )
+                )
                 await uow.rollback()
-            if values is None:
-                raise PermissionError(_ERROR)
-            stt_value, tts_value = values
-            stt = self._verified_canonical_bytes("stt", stt_value, now=now)
-            tts = self._verified_canonical_bytes("tts", tts_value, now=now)
-            return (stt, tts)
+            return values
+        except Exception:
+            raise PermissionError(_ERROR) from None
+
+    def read_current_openai_speech_pair_in_uow(
+        self,
+        transaction: UnitOfWorkProtocol,
+        *,
+        observed_at: datetime,
+    ) -> tuple[bytes, bytes]:
+        """Read one verified pair without acquiring or completing a transaction."""
+
+        try:
+            now = _trusted_observed_at(observed_at)
+            raw_values = _select_bounded_openai_speech_rows(transaction)
+            verified: dict[Literal["stt", "tts"], bytes] = {}
+            for kind, value in raw_values:
+                verified[kind] = self._verified_canonical_bytes(kind, value, now=now)
+            if len(verified) != 2:
+                raise CloudActivationEvidenceMissing("cloud_activation_evidence_missing")
+            return (verified["stt"], verified["tts"])
+        except CloudActivationEvidenceMissing:
+            raise CloudActivationEvidenceMissing("cloud_activation_evidence_missing") from None
         except Exception:
             raise PermissionError(_ERROR) from None
 
@@ -191,29 +217,38 @@ def _select_current(transaction: UnitOfWorkProtocol, key: str) -> str | None:
     return row[0]
 
 
-def _select_current_openai_speech_pair(
+def _select_bounded_openai_speech_rows(
     transaction: UnitOfWorkProtocol,
-) -> tuple[str, str] | None:
+) -> tuple[tuple[Literal["stt", "tts"], bytes], ...]:
     rows = transaction.exec_driver_sql(
-        "SELECT key,value_json FROM runtime_settings "
-        "WHERE key IN (?,?) AND length(CAST(value_json AS BLOB)) BETWEEN 1 AND ?",
-        (_STT_KEY, _TTS_KEY, _MAX_EVIDENCE_BYTES),
+        "SELECT key,typeof(value_json),length(CAST(value_json AS BLOB)),"
+        "substr(CAST(value_json AS BLOB),1,?) FROM runtime_settings WHERE key IN (?,?)",
+        (_MAX_EVIDENCE_BYTES + 1, _STT_KEY, _TTS_KEY),
     ).fetchall()
-    values: dict[str, str] = {}
+    values: dict[str, bytes] = {}
     for row in rows:
         key_value = row[0]
-        value = row[1]
+        storage_type = row[1]
+        byte_length = row[2]
+        value = row[3]
         if (
             type(key_value) is not str
             or key_value not in (_STT_KEY, _TTS_KEY)
             or key_value in values
-            or type(value) is not str
+            or storage_type != "text"
+            or type(byte_length) is not int
+            or not 1 <= byte_length <= _MAX_EVIDENCE_BYTES
+            or type(value) is not bytes
+            or len(value) != byte_length
         ):
             raise PermissionError(_ERROR)
         values[key_value] = value
-    if len(values) != 2:
-        return None
-    return (values[_STT_KEY], values[_TTS_KEY])
+    result: list[tuple[Literal["stt", "tts"], bytes]] = []
+    if _STT_KEY in values:
+        result.append(("stt", values[_STT_KEY]))
+    if _TTS_KEY in values:
+        result.append(("tts", values[_TTS_KEY]))
+    return tuple(result)
 
 
 def _upsert_current(
@@ -253,10 +288,16 @@ def _upsert_openai_speech_pair(
 
 
 def _trusted_now(clock: _Clock) -> datetime:
-    now = clock.now()
-    if type(now) is not datetime or now.tzinfo is None or now.utcoffset() is None:
+    value = clock.now()
+    if type(value) is not datetime or value.tzinfo is None or value.utcoffset() is None:
         raise PermissionError(_ERROR)
-    return now.astimezone(UTC)
+    return value.astimezone(UTC)
 
 
-__all__ = ["SqlCloudActivationEvidenceStore"]
+def _trusted_observed_at(value: datetime) -> datetime:
+    if type(value) is not datetime or value.utcoffset() != timedelta(0):
+        raise PermissionError(_ERROR)
+    return value.astimezone(UTC)
+
+
+__all__ = ["CloudActivationEvidenceMissing", "SqlCloudActivationEvidenceStore"]

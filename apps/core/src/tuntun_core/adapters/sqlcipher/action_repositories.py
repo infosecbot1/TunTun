@@ -3,12 +3,17 @@ from __future__ import annotations
 import base64
 import binascii
 import hmac
+import json
 from collections.abc import Callable, Mapping
+from datetime import datetime
 from typing import Literal, cast
 from uuid import UUID
 
-from tuntun_contracts.actions import ActionReceipt
+from tuntun_contracts.actions import ActionBinding, ActionReceipt
 from tuntun_contracts.base import Commitment, canonical_bytes
+from tuntun_core.adapters.sqlcipher.owner_auth_repositories import (
+    require_current_admin_session_writer_in_tx,
+)
 from tuntun_core.services.actions.proposals import (
     ActionIdempotencyScope,
     EncryptedActionProposal,
@@ -21,6 +26,7 @@ from tuntun_core.services.actions.receipts import (
     ActionReceiptAuthenticator,
     PersistedActionReceipt,
 )
+from tuntun_core.services.auth.persistence import retirement_time_from_row
 from tuntun_core.services.storage_time import parse_utc_storage, utc_storage
 from tuntun_core.services.transactions.protocols import (
     AsyncUnitOfWorkProtocol,
@@ -31,6 +37,7 @@ _HMAC_BYTES = 32
 _NONCE_ENVELOPE_BYTES = 24
 _WRAPPED_DEK_BYTES = 48
 _MAX_CIPHERTEXT_BYTES = 131_088
+_MAX_PACKED_ACTION_ROW_BYTES = 1_000_000
 
 
 class _FacadeFactory:
@@ -45,6 +52,33 @@ def action_repository_facades() -> Mapping[str, _FacadeFactory]:
     return {
         "action_proposals": _FacadeFactory(SqlActionProposalRepository),
     }
+
+
+class SqlEnrollmentActionOwnershipBoundary:
+    async def require_unstaged_in_uow(
+        self,
+        uow: AsyncUnitOfWorkProtocol,
+        binding: ActionBinding,
+    ) -> None:
+        if type(binding) is not ActionBinding or type(binding.proposal_id) is not UUID:
+            raise TypeError("exact enrollment action binding required")
+
+        def action_owned(tx: UnitOfWorkProtocol) -> bool:
+            installed = tx.exec_driver_sql(
+                "SELECT 1 FROM sqlite_master WHERE type='table' AND name='action_proposals'"
+            ).first()
+            if installed is None:
+                raise PermissionError("action_ownership_store_unavailable")
+            return (
+                tx.exec_driver_sql(
+                    "SELECT 1 FROM action_proposals WHERE id=?",
+                    (str(binding.proposal_id),),
+                ).first()
+                is not None
+            )
+
+        if await uow.run_sync(action_owned):
+            raise PermissionError("staged_action_requires_action_coordinator")
 
 
 def action_receipt_repository_facades(
@@ -264,7 +298,91 @@ def _proposal_from_row(row: Mapping[str, object]) -> PersistedActionProposal:
         execution_receipt_id=_optional_uuid(row, "execution_receipt_id"),
         created_at=parse_utc_storage(_row_text(row, "created_at", maximum=27)),
         expires_at=parse_utc_storage(_row_text(row, "expires_at", maximum=27)),
+        authority_retired_at=retirement_time_from_row(row, "authority_retired_at"),
     )
+
+
+def _pack_action_proposal_values(row: Mapping[str, object]) -> bytes:
+    fields: list[list[object]] = []
+    for key, value in sorted(row.items()):
+        if type(key) is not str:
+            raise ValueError("action proposal row key is invalid")
+        if value is None:
+            encoded: list[object] = [key, "n"]
+        elif type(value) is str:
+            encoded = [key, "s", value]
+        elif type(value) is int:
+            encoded = [key, "i", value]
+        elif isinstance(value, (bytes, bytearray, memoryview)):
+            encoded = [key, "b", base64.b64encode(bytes(value)).decode("ascii")]
+        else:
+            raise ValueError("action proposal row scalar is invalid")
+        fields.append(encoded)
+    packed = json.dumps(fields, separators=(",", ":"), ensure_ascii=True).encode("ascii")
+    if len(packed) > _MAX_PACKED_ACTION_ROW_BYTES:
+        raise ValueError("action proposal row is too large")
+    return packed
+
+
+def _unpack_action_proposal_row(packed: bytes) -> dict[str, object]:
+    if type(packed) is not bytes or not 1 <= len(packed) <= _MAX_PACKED_ACTION_ROW_BYTES:
+        raise ValueError("packed action proposal row is invalid")
+    try:
+        fields = json.loads(packed.decode("ascii"))
+    except (UnicodeDecodeError, json.JSONDecodeError) as error:
+        raise ValueError("packed action proposal row is invalid") from error
+    if type(fields) is not list:
+        raise ValueError("packed action proposal row is invalid")
+    result: dict[str, object] = {}
+    for field in fields:
+        if (
+            type(field) is not list
+            or len(field) not in {2, 3}
+            or type(field[0]) is not str
+            or type(field[1]) is not str
+            or field[0] in result
+        ):
+            raise ValueError("packed action proposal row is invalid")
+        key, tag = field[0], field[1]
+        if tag == "n" and len(field) == 2:
+            value: object = None
+        elif len(field) == 3 and (
+            (tag == "s" and type(field[2]) is str) or (tag == "i" and type(field[2]) is int)
+        ):
+            value = field[2]
+        elif tag == "b" and len(field) == 3 and type(field[2]) is str:
+            encoded = field[2]
+            try:
+                value = base64.b64decode(encoded, validate=True)
+            except (ValueError, binascii.Error) as error:
+                raise ValueError("packed action proposal row is invalid") from error
+            if base64.b64encode(value).decode("ascii") != encoded:
+                raise ValueError("packed action proposal row is invalid")
+        else:
+            raise ValueError("packed action proposal row is invalid")
+        result[key] = value
+    return result
+
+
+def _pack_action_proposal_row(
+    tx: UnitOfWorkProtocol,
+    proposal_id: UUID,
+) -> bytes | None:
+    row = (
+        tx.exec_driver_sql(
+            "SELECT * FROM action_proposals WHERE id=?",
+            (str(proposal_id),),
+        )
+        .mappings()
+        .first()
+    )
+    if row is None:
+        return None
+    values = cast(Mapping[str, object], row)
+    for key in ("subject_authority_generation", "uncertainty_micros"):
+        if values.get(key) is not None:
+            _row_int(values, key)
+    return _pack_action_proposal_values(values)
 
 
 class SqlActionProposalRepository:
@@ -298,22 +416,15 @@ class SqlActionProposalRepository:
     async def lock(self, proposal_id: UUID) -> PersistedActionProposal:
         if type(proposal_id) is not UUID:
             raise TypeError("action proposal id must be an exact UUID")
-        row = await self._uow.run_sync(
-            lambda tx: _row_dict(
-                tx.exec_driver_sql(
-                    "SELECT * FROM action_proposals WHERE id=?",
-                    (str(proposal_id),),
-                ).fetchone()
-            )
-        )
-        if row is None:
+        packed = await self._uow.run_sync(lambda tx: _pack_action_proposal_row(tx, proposal_id))
+        if packed is None:
             raise KeyError(proposal_id)
-        return _proposal_from_row(row)
+        return _proposal_from_row(_unpack_action_proposal_row(packed))
 
-    async def insert(self, proposal: PersistedActionProposal) -> None:
+    async def insert(self, proposal: PersistedActionProposal, *, now: datetime) -> None:
         if type(proposal) is not PersistedActionProposal:
             raise TypeError("persisted action proposal must be exact")
-        changed = await self._uow.run_sync(lambda tx: _insert_proposal(tx, proposal))
+        changed = await self._uow.run_sync(lambda tx: _insert_proposal(tx, proposal, now=now))
         if changed != 1:
             raise RuntimeError("action_proposal_insert_lost_ownership")
 
@@ -353,7 +464,18 @@ class SqlActionProposalRepository:
 def _insert_proposal(
     tx: UnitOfWorkProtocol,
     proposal: PersistedActionProposal,
+    *,
+    now: datetime,
 ) -> int:
+    if proposal.origin == "admin":
+        principal, _ = require_current_admin_session_writer_in_tx(
+            tx, admin_session_id=proposal.session_id, now=now
+        )
+        if (principal.household_id, principal.subject_id) != (
+            proposal.household_id,
+            proposal.subject_id,
+        ):
+            raise PermissionError("admin_session_proposal_mismatch")
     envelope = proposal.encrypted_draft
     provenance = proposal.provenance
     return int(
@@ -366,8 +488,10 @@ def _insert_proposal(
             "draft_commitment_key_id,draft_commitment_hmac,provenance_receipt_id,"
             "provenance_commitment_key_id,provenance_commitment_hmac,uncertainty_micros,"
             "idempotency_key,policy_version,required_assurance,status,execution_receipt_id,"
-            "created_at,expires_at) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,"
-            "?,?,?,?,?,?,?)",
+            "created_at,expires_at,admin_session_id) "
+            "VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,"
+            "(SELECT id FROM admin_sessions WHERE ?='admin' "
+            "AND id=? AND household_id=? AND subject_id=?))",
             (
                 str(proposal.proposal_id),
                 str(proposal.household_id),
@@ -402,6 +526,10 @@ def _insert_proposal(
                 else str(proposal.execution_receipt_id),
                 utc_storage(proposal.created_at),
                 utc_storage(proposal.expires_at),
+                proposal.origin,
+                str(proposal.session_id),
+                str(proposal.household_id),
+                None if proposal.subject_id is None else str(proposal.subject_id),
             ),
         ).rowcount
     )

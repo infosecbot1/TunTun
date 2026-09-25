@@ -5,7 +5,7 @@ import math
 from collections.abc import Callable
 from contextlib import suppress
 from dataclasses import dataclass
-from typing import Any
+from typing import TYPE_CHECKING, Any
 from uuid import UUID
 
 from tuntun_contracts.privacy import PrivacyActivation
@@ -17,6 +17,12 @@ from tuntun_core.services.privacy.component_reconciliation import (
     require_component_receipt_matches_request,
 )
 from tuntun_core.services.privacy.finish_registry import PrivacyFinishRegistry
+
+if TYPE_CHECKING:
+    from tuntun_core.services.privacy.observations import (
+        PrivacyObservationOperation,
+        PrivacyObservationStore,
+    )
 
 RECEIPT_TAIL_SECONDS = 0.025
 PRIVACY_RESPONSE_DEADLINE_SECONDS = 0.500
@@ -123,12 +129,14 @@ class PrivacySupervisor:
         post_response: Any,
         components: Any,
         activation_lock: CancellationSafePrivacyActivationLock,
+        observation_store: PrivacyObservationStore | None = None,
     ) -> None:
         self._authority = authority
         self._finish_registry = finish_registry
         self._post_response = post_response
         self._components = components
         self._activation_lock = activation_lock
+        self._observation_store = observation_store
         monotonic = getattr(authority, "monotonic", None)
         if not callable(monotonic):
             raise TypeError("privacy_authority_monotonic_required")
@@ -139,6 +147,18 @@ class PrivacySupervisor:
     async def activate(self, request: PrivacyActivation) -> PrivacyActivationReceipt:
         native_close = self._authority.close_and_capture()
         seed = native_close.seed
+        observation_operation = None
+        if self._observation_store is not None:
+            try:
+                self._observation_store.require_authority(self._authority)
+                observation_operation = self._observation_store.register_operation(
+                    origin="activation",
+                    job_id=seed.job_id,
+                    turn_id=request.turn_id,
+                    observation=self._authority.state_snapshot(),
+                )
+            except BaseException:
+                observation_operation = None
         source = self._source(request)
         closed_at = native_close.closed_monotonic
         if closed_at is None:
@@ -162,10 +182,22 @@ class PrivacySupervisor:
         try:
             barrier = self._finish_registry.start(
                 seed.receipt_id,
-                lambda: self._finish(seed, request, source, deadline),
+                lambda: self._finish(
+                    seed,
+                    request,
+                    source,
+                    deadline,
+                    observation_operation=observation_operation,
+                ),
             )
         except BaseException:
-            return await self._finish_without_registry(seed, request, source, deadline)
+            return await self._finish_without_registry(
+                seed,
+                request,
+                source,
+                deadline,
+                observation_operation=observation_operation,
+            )
         return await self._await_finish(barrier, seed, source)
 
     async def _finish_without_registry(
@@ -174,6 +206,8 @@ class PrivacySupervisor:
         request: PrivacyActivation,
         source: str,
         deadline: float,
+        *,
+        observation_operation: PrivacyObservationOperation | None = None,
     ) -> PrivacyActivationReceipt:
         coroutine = self._finish(
             seed,
@@ -182,6 +216,7 @@ class PrivacySupervisor:
             deadline,
             publish=False,
             force_degraded=True,
+            observation_operation=observation_operation,
         )
         try:
             barrier = asyncio.create_task(
@@ -263,6 +298,7 @@ class PrivacySupervisor:
         *,
         publish: bool = True,
         force_degraded: bool = False,
+        observation_operation: PrivacyObservationOperation | None = None,
     ) -> PrivacyActivationReceipt:
         tail_deadline = deadline - RECEIPT_TAIL_SECONDS
         ticket = None
@@ -285,7 +321,11 @@ class PrivacySupervisor:
                     turn_id=request.turn_id,
                 )
                 requests[name] = ack_request
-                task = self._start_ack_task(name, ack_request)
+                task = self._start_ack_task(
+                    name,
+                    ack_request,
+                    observation_operation=observation_operation,
+                )
                 if task is not None:
                     tasks[name] = task
             if tasks and self._remaining(tail_deadline) > 0:
@@ -381,10 +421,18 @@ class PrivacySupervisor:
         self,
         name: PrivacyAckName,
         request: PrivacyComponentAckRequest,
+        *,
+        observation_operation: PrivacyObservationOperation | None = None,
     ) -> asyncio.Task[PrivacyComponentAckReceipt] | None:
         coroutine = None
         try:
-            coroutine = self._components.reconcile(request)
+            if observation_operation is None:
+                coroutine = self._components.reconcile(request)
+            else:
+                coroutine = self._components.reconcile(
+                    request,
+                    observation_operation=observation_operation,
+                )
             task = asyncio.create_task(coroutine, name=f"privacy-ack:{name}")
         except BaseException:
             if coroutine is not None:

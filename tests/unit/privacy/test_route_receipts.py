@@ -188,6 +188,21 @@ def _budget_state(database: SqlcipherDatabase, route: SearchRouteAuthorization) 
     return tuple(row)
 
 
+def _budget_row(
+    database: SqlcipherDatabase,
+    route: SearchRouteAuthorization,
+) -> dict[str, object]:
+    with database.engine.connect() as connection:
+        return dict(
+            connection.exec_driver_sql(
+                "SELECT * FROM budget_reservations WHERE id=?",
+                (str(route.budget_reservation_id),),
+            )
+            .mappings()
+            .one()
+        )
+
+
 def _search_route_exists(database: SqlcipherDatabase, route: SearchRouteAuthorization) -> bool:
     with database.engine.connect() as connection:
         return (
@@ -373,3 +388,39 @@ async def test_privacy_turn_revocation_removes_matching_search_route_authorizati
     assert _search_route_exists(route_database, other_route) is True
     assert _budget_state(route_database, target_route) == ("released", "finished")
     assert _budget_state(route_database, other_route) == ("reserved", "not_claimed")
+
+
+@pytest.mark.asyncio
+async def test_privacy_turn_revocation_retains_settled_search_route_and_budget(
+    route_database: SqlcipherDatabase,
+) -> None:
+    repository = PrivacyRouteReceiptRepository(
+        route_database.factory,
+        clock=_Clock(),
+        receipt_hmac_root=bytes(range(32)),
+        receipt_hmac_key_id="privacy-route-hmac-v1",
+    )
+    turn_id = UUID(int=44_100)
+    receipt = await repository.record_once(_draft(10, turn_id=turn_id))
+    target_route = _search_route(10, turn_id=turn_id)
+    _insert_search_budget(route_database, target_route)
+    _insert_search_route(route_database, target_route)
+    with route_database.engine.begin() as connection:
+        connection.exec_driver_sql(
+            "UPDATE budget_reservations SET state='settled',transport_phase='finished',"
+            "charged_micros_sgd=100,settled_at=? WHERE id=?",
+            (
+                NOW.strftime("%Y-%m-%dT%H:%M:%S.%fZ"),
+                str(target_route.budget_reservation_id),
+            ),
+        )
+    budget_before = _budget_row(route_database, target_route)
+
+    assert await repository.revoke_turn(turn_id) == (receipt.receipt_id,)
+
+    assert _search_route_exists(route_database, target_route) is True
+    assert _budget_row(route_database, target_route) == budget_before
+    async with route_database.factory() as uow:
+        with pytest.raises(PermissionError, match="privacy_route_receipt_inactive"):
+            await repository.require_active_in_uow(uow, receipt.receipt_id, turn_id)
+        await uow.rollback()

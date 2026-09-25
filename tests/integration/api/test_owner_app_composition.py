@@ -18,17 +18,20 @@ from tuntun_core.api.auth_dtos import (
 )
 from tuntun_core.api.identity_memory_dtos import (
     EnrollmentView,
+    MemoryBodyView,
     MemoryConsentHealthView,
     MemoryCountImpactView,
     MemoryFilter,
     MemoryListView,
     MemoryStorageImpactView,
     OpaqueAdminMemoryView,
+    SemanticMemoryContentView,
 )
 from tuntun_core.api.lifecycle_dtos import (
     AuditEventSummaryView,
     AuditFilter,
     AuditListView,
+    BackupFilter,
     BackupListView,
 )
 from tuntun_core.api.middleware import OwnerApiBoundaryConfig
@@ -39,6 +42,11 @@ from tuntun_core.api.operational_dtos import (
     OfflineCapabilityView,
     PrivacyView,
     ReachyView,
+)
+from tuntun_core.api.operational_read_dtos import (
+    OwnerAccessStatusView,
+    OwnerOfflineStatusView,
+    OwnerReachyStatusView,
 )
 from tuntun_core.api.owner_admin_dtos import (
     ApprovalFilter,
@@ -57,6 +65,8 @@ from tuntun_core.api.owner_auth import (
     OwnerAuthPorts,
     OwnerRequestContext,
 )
+from tuntun_core.api.owner_offline_read import OwnerOfflineReadResult
+from tuntun_core.api.owner_privacy_read import OwnerPrivacyReadResult
 from tuntun_core.api.owner_reads import (
     AccessConfigReader,
     BudgetReader,
@@ -71,6 +81,7 @@ from tuntun_core.api.owner_reads import (
 )
 from tuntun_core.api.profile_consent_dtos import (
     ConsentListView,
+    ConsentView,
     OverviewView,
     ProfileClass,
     ProfileFilter,
@@ -78,7 +89,9 @@ from tuntun_core.api.profile_consent_dtos import (
     ProfileSummaryView,
     ProfileView,
 )
+from tuntun_core.api.provider_budget_read_dtos import OwnerBudgetView, OwnerProviderListView
 from tuntun_core.api.search_dtos import SearchModeSummaryV1, SearchStatusV1
+from tuntun_core.domain.profile import ConsentPurpose
 
 type _ReadOverride = (
     OverviewReader
@@ -132,13 +145,13 @@ _ENTITY_READ_ROUTE_CASES = (
         f"/api/v1/memories/{_MEMORY_HANDLE}",
         "/api/v1/memories/{memory_id}",
     ),
-    ("backups", "/api/v1/backups", "/api/v1/backups"),
 )
 _FILTERED_READ_ROUTE_CASES = (
     ("profiles", "/api/v1/profiles"),
     ("memories", "/api/v1/memories"),
     ("approvals", "/api/v1/approvals"),
     ("audit", "/api/v1/audit"),
+    ("backups", "/api/v1/backups"),
 )
 
 
@@ -238,13 +251,102 @@ class _Reads:
             pending_operation_count=0,
         )
 
-    async def providers(self, context: OwnerRequestContext) -> ProviderListView:
+    async def providers(self, context: OwnerRequestContext) -> OwnerProviderListView:
         self._record("providers", context)
-        return ProviderListView()
+        return OwnerProviderListView.model_validate(
+            {
+                "generated_at": _NOW,
+                "runtime_identity_observed_at": _NOW - timedelta(seconds=1),
+                "fx": {
+                    "state": "current",
+                    "fx_version": "mas-2026-09-05",
+                    "effective_at": _NOW - timedelta(days=1),
+                    "expires_at": _NOW + timedelta(days=1),
+                    "source_sha256": "f" * 64,
+                    "micros_sgd_per_usd": 1_350_000,
+                },
+                "providers": (
+                    {
+                        "provider": "openai",
+                        "configuration_enabled": None,
+                        "toggle_supported": False,
+                        "availability": "ready",
+                        "review": {
+                            "state": "current",
+                            "reviewed_at": _NOW - timedelta(days=1),
+                            "expires_at": _NOW + timedelta(days=30),
+                            "source_sha256": "a" * 64,
+                            "dashboard_sha256": "b" * 64,
+                            "hard_limit_micros_usd": 100_000_000,
+                        },
+                        "routes": (
+                            {
+                                "purpose": "cloud_stt",
+                                "category": "stt",
+                                "model": "gpt-transcribe",
+                                "availability": "ready",
+                                "review_state": "current",
+                                "pricing": {
+                                    "state": "current",
+                                    "pricing_version": "openai-2026-09-05",
+                                    "effective_at": _NOW - timedelta(days=1),
+                                    "expires_at": _NOW + timedelta(days=1),
+                                    "source_sha256": "c" * 64,
+                                },
+                                "activation": {
+                                    "state": "current",
+                                    "issued_at": _NOW - timedelta(hours=1),
+                                    "expires_at": _NOW + timedelta(hours=1),
+                                },
+                            },
+                            {
+                                "purpose": "cloud_reasoning",
+                                "category": "llm",
+                                "model": "gpt-5.6-sol",
+                                "availability": "ready",
+                                "review_state": "current",
+                                "pricing": {
+                                    "state": "current",
+                                    "pricing_version": "openai-2026-09-05",
+                                    "effective_at": _NOW - timedelta(days=1),
+                                    "expires_at": _NOW + timedelta(days=1),
+                                    "source_sha256": "d" * 64,
+                                },
+                                "activation": {
+                                    "state": "not_required",
+                                    "issued_at": None,
+                                    "expires_at": None,
+                                },
+                            },
+                            {
+                                "purpose": "cloud_tts",
+                                "category": "tts",
+                                "model": "tts-1",
+                                "availability": "ready",
+                                "review_state": "current",
+                                "pricing": {
+                                    "state": "current",
+                                    "pricing_version": "openai-2026-09-05",
+                                    "effective_at": _NOW - timedelta(days=1),
+                                    "expires_at": _NOW + timedelta(days=1),
+                                    "source_sha256": "e" * 64,
+                                },
+                                "activation": {
+                                    "state": "current",
+                                    "issued_at": _NOW - timedelta(hours=1),
+                                    "expires_at": _NOW + timedelta(hours=1),
+                                },
+                            },
+                        ),
+                        "updated_at": None,
+                    },
+                ),
+            }
+        )
 
-    async def budget(self, context: OwnerRequestContext) -> BudgetView:
+    async def budget(self, context: OwnerRequestContext) -> OwnerBudgetView:
         self._record("budget", context)
-        return BudgetView(
+        return OwnerBudgetView(
             generated_at=_NOW,
             month_key="2026-09",
             timezone="Asia/Singapore",
@@ -253,45 +355,65 @@ class _Reads:
             spent_micros_sgd=1_000_000,
             reserved_micros_sgd=2_000_000,
             projected_micros_sgd=3_000_000,
+            accounting_state="recorded",
+            freeze={"state": "none", "reason_code": None, "recorded_at": None},
             state="ok",
             provider_review_state="current",
             pricing_state="current",
-            updated_at=_NOW,
+            updated_at=None,
         )
 
-    async def reachy(self, context: OwnerRequestContext) -> ReachyView:
+    async def reachy(self, context: OwnerRequestContext) -> OwnerReachyStatusView:
         self._record("reachy", context)
-        return ReachyView(
+        return OwnerReachyStatusView(
             state="ready",
-            ready=True,
-            privacy_blocked=False,
+            transport_configured=True,
+            transport_ready=True,
+            authenticated_session_available=True,
+            privacy_closed=False,
             gesture_tests=REACHY_GESTURE_TEST_REGISTRY,
-            updated_at=_NOW,
+            observed_at=_NOW,
         )
 
-    async def offline(self, context: OwnerRequestContext) -> OfflineCapabilityView:
+    async def offline(self, context: OwnerRequestContext) -> OwnerOfflineReadResult:
         self._record("offline", context)
-        return OfflineCapabilityView(
-            state="ready",
-            offline_asr_available=True,
-            prompt_catalog_version="guest-1",
-            prompt_tests=OFFLINE_PROMPT_TEST_REGISTRY,
-            updated_at=_NOW,
+        return OwnerOfflineReadResult(
+            finalize=lambda: OwnerOfflineStatusView(
+                state="ready",
+                initialization_state="ready",
+                offline_asr_available=True,
+                privacy_closed=False,
+                prompt_catalog_version="guest-1",
+                prompt_tests=OFFLINE_PROMPT_TEST_REGISTRY,
+                asr_observed_at=_NOW,
+                observed_at=_NOW,
+            )
         )
 
-    async def privacy(self, context: OwnerRequestContext) -> PrivacyView:
+    async def privacy(self, context: OwnerRequestContext) -> OwnerPrivacyReadResult:
         self._record("privacy", context)
-        return PrivacyView(
-            state="inactive",
-            local_authority_closed=False,
-            edge_acknowledged=False,
-            missing_acknowledgements=(),
-            updated_at=_NOW,
+
+        async def revalidate() -> None:
+            return None
+
+        return OwnerPrivacyReadResult(
+            revalidate=revalidate,
+            finalize=lambda: PrivacyView(
+                state="inactive",
+                local_authority_closed=False,
+                edge_acknowledged=False,
+                missing_acknowledgements=(),
+                updated_at=_NOW,
+            ),
         )
 
-    async def access(self, context: OwnerRequestContext) -> AccessConfigView:
+    async def access(self, context: OwnerRequestContext) -> OwnerAccessStatusView:
         self._record("access", context)
-        return AccessConfigView(access_mode="loopback", lan_https=None, updated_at=_NOW)
+        return OwnerAccessStatusView(
+            access_mode="loopback",
+            lan_https=None,
+            observed_at=_NOW,
+        )
 
     async def search_status(self, context: OwnerRequestContext) -> SearchStatusV1:
         self._record("search_status", context)
@@ -394,8 +516,13 @@ class _Reads:
             ),
         )
 
-    async def backups(self, context: OwnerRequestContext) -> BackupListView:
+    async def backups(
+        self,
+        context: OwnerRequestContext,
+        filters: BackupFilter,
+    ) -> BackupListView:
         self._record("backups", context)
+        self.arguments["backups"] = filters
         return BackupListView(items=(), next_cursor=None)
 
     async def profiles(
@@ -520,13 +647,15 @@ def _dependencies(
     login: _Login,
     sessions: _Sessions,
     reads: OwnerReadPorts,
+    boundary: OwnerApiBoundaryConfig | None = None,
 ) -> OwnerAppDependencies:
+    selected_boundary = boundary or OwnerApiBoundaryConfig(
+        access_mode="loopback",
+        allowed_host="127.0.0.1:8787",
+        allowed_origin="http://127.0.0.1:8787",
+    )
     return OwnerAppDependencies(
-        boundary=OwnerApiBoundaryConfig(
-            access_mode="loopback",
-            allowed_host="127.0.0.1:8787",
-            allowed_origin="http://127.0.0.1:8787",
-        ),
+        boundary=selected_boundary,
         auth=OwnerAuthPorts(
             login=login,
             loopback_proofs=_Proofs(),
@@ -754,6 +883,7 @@ async def test_owner_filtered_read_routes_delegate_default_filter(
         "memories": MemoryFilter,
         "approvals": ApprovalFilter,
         "audit": AuditFilter,
+        "backups": BackupFilter,
     }
     assert type(filters) is expected_types[name]
 
@@ -840,6 +970,25 @@ async def test_owner_filtered_reads_delegate_exact_canonical_filter(
 
 
 @pytest.mark.asyncio
+async def test_owner_memory_filter_accepts_all_five_unique_consent_states() -> None:
+    app, _login, _sessions, reads = _app()
+    consent_states = ("blocked", "current", "review_due", "stale", "unavailable")
+    query = "&".join(f"consent_health={state}" for state in consent_states)
+
+    response = await _request(
+        app,
+        "GET",
+        f"/api/v1/memories?{query}",
+        headers=_owner_headers(),
+    )
+
+    assert response.status_code == 200
+    filters = cast(MemoryFilter, reads.arguments["memories"])
+    assert type(filters) is MemoryFilter
+    assert filters.consent_health == consent_states
+
+
+@pytest.mark.asyncio
 async def test_owner_app_exposes_fail_closed_capabilities_and_delegates_server_search() -> None:
     app, _login, _sessions, reads = _app()
 
@@ -884,6 +1033,12 @@ async def test_owner_app_exposes_fail_closed_capabilities_and_delegates_server_s
             "/api/v1/memories?profile_id=AAAAAAAA-0000-4000-8000-000000000001",
         ),
         ("memories", "/api/v1/memories?kinds=semantic&kinds=semantic"),
+        (
+            "memories",
+            "/api/v1/memories?consent_health=blocked&consent_health=current"
+            "&consent_health=review_due&consent_health=stale"
+            "&consent_health=unavailable&consent_health=current",
+        ),
         ("memories", "/api/v1/memories?created_after=2026-09-01"),
         (
             "memories",
@@ -1093,6 +1248,233 @@ async def test_owner_filtered_reads_accept_exact_nonempty_item_models() -> None:
         assert response.status_code == 200
 
 
+def _body_memory_projection(memory_handle: str, private_value: str) -> MemoryBodyView:
+    return MemoryBodyView(
+        projection_kind="authorized_body",
+        memory_handle=memory_handle,
+        kind="semantic",
+        state="active",
+        audience="subject_private",
+        sensitivity="personal",
+        created_at=_NOW,
+        review_at=None,
+        expires_at=None,
+        storage_impact=MemoryStorageImpactView(storage_band="low", pending_erasure=False),
+        count_impact=MemoryCountImpactView(
+            related_count_band="single",
+            pending_lifecycle_actions=0,
+        ),
+        consent_health=MemoryConsentHealthView(
+            state="current",
+            next_review_at=_NOW + timedelta(days=30),
+        ),
+        content=SemanticMemoryContentView(
+            kind="semantic",
+            subject="owner",
+            predicate="remembers",
+            object=private_value,
+        ),
+    )
+
+
+@pytest.mark.asyncio
+async def test_owner_memory_list_rejects_bypass_constructed_body_without_leakage() -> None:
+    reads = _Reads()
+    private_value = "memory-list-private-sentinel"
+
+    async def body_memories(
+        context: OwnerRequestContext,
+        filters: MemoryFilter,
+    ) -> MemoryListView:
+        await reads.memories(context, filters)
+        body = _body_memory_projection(_MEMORY_HANDLE, private_value)
+        return MemoryListView.model_construct(items=(body,), next_cursor=None)
+
+    app = _app_with_read_ports(replace(_read_ports(reads), memory_list_reader=body_memories))
+    response = await _request(app, "GET", "/api/v1/memories", headers=_owner_headers())
+
+    assert response.status_code == 503
+    assert response.json() == {"detail": {"code": "owner_read_unavailable"}}
+    assert response.headers["cache-control"] == "no-store"
+    assert response.headers["dpop-nonce"] == _NEXT_NONCE
+    assert private_value not in response.text
+
+
+@pytest.mark.asyncio
+async def test_owner_memory_detail_still_returns_an_authorized_body_projection() -> None:
+    reads = _Reads()
+    private_value = "memory-detail-private-sentinel"
+
+    async def body_memory(
+        context: OwnerRequestContext,
+        memory_handle: str,
+    ) -> MemoryBodyView:
+        reads._record("memory", context)
+        reads.arguments["memory"] = memory_handle
+        return _body_memory_projection(memory_handle, private_value)
+
+    app = _app_with_read_ports(replace(_read_ports(reads), memory_reader=body_memory))
+    response = await _request(
+        app,
+        "GET",
+        f"/api/v1/memories/{_MEMORY_HANDLE}",
+        headers=_owner_headers(),
+    )
+
+    assert response.status_code == 200
+    assert response.json()["projection_kind"] == "authorized_body"
+    assert response.json()["content"]["object"] == private_value
+
+
+@pytest.mark.asyncio
+async def test_owner_memory_detail_rejects_exact_body_with_mismatched_content_kind() -> None:
+    reads = _Reads()
+    private_value = "memory-kind-mismatch-private-sentinel"
+
+    async def invalid_body_memory(
+        context: OwnerRequestContext,
+        memory_handle: str,
+    ) -> MemoryBodyView:
+        reads._record("memory", context)
+        reads.arguments["memory"] = memory_handle
+        body = _body_memory_projection(memory_handle, private_value)
+        values = body.model_dump(mode="python")
+        values["kind"] = "preference"
+        values["content"] = body.content
+        return MemoryBodyView.model_construct(**values)
+
+    app = _app_with_read_ports(replace(_read_ports(reads), memory_reader=invalid_body_memory))
+    response = await _request(
+        app,
+        "GET",
+        f"/api/v1/memories/{_MEMORY_HANDLE}",
+        headers=_owner_headers(),
+    )
+
+    assert response.status_code == 503
+    assert response.json() == {"detail": {"code": "owner_read_unavailable"}}
+    assert response.headers["cache-control"] == "no-store"
+    assert response.headers["dpop-nonce"] == _NEXT_NONCE
+    assert private_value not in response.text
+
+
+@pytest.mark.asyncio
+async def test_owner_memory_list_rejects_exact_item_with_invalid_nested_impact() -> None:
+    reads = _Reads()
+    private_value = "memory-impact-private-sentinel"
+
+    async def invalid_memories(
+        context: OwnerRequestContext,
+        filters: MemoryFilter,
+    ) -> MemoryListView:
+        await reads.memories(context, filters)
+        item = await reads.memory(context, _MEMORY_HANDLE)
+        values = item.model_dump(mode="python")
+        values["storage_impact"] = MemoryStorageImpactView.model_construct(
+            storage_band=private_value,
+            pending_erasure=False,
+        )
+        invalid_item = OpaqueAdminMemoryView.model_construct(**values)
+        return MemoryListView.model_construct(items=(invalid_item,), next_cursor=None)
+
+    app = _app_with_read_ports(replace(_read_ports(reads), memory_list_reader=invalid_memories))
+    response = await _request(app, "GET", "/api/v1/memories", headers=_owner_headers())
+
+    assert response.status_code == 503
+    assert response.json() == {"detail": {"code": "owner_read_unavailable"}}
+    assert response.headers["cache-control"] == "no-store"
+    assert response.headers["dpop-nonce"] == _NEXT_NONCE
+    assert private_value not in response.text
+
+
+@pytest.mark.asyncio
+async def test_owner_memory_list_rejects_exact_result_when_real_equality_raises() -> None:
+    reads = _Reads()
+    private_value = "memory-equality-private-sentinel"
+
+    async def malformed_memories(
+        context: OwnerRequestContext,
+        filters: MemoryFilter,
+    ) -> MemoryListView:
+        await reads.memories(context, filters)
+        result = MemoryListView(items=(), next_cursor=private_value)
+        object.__delattr__(result, "__pydantic_extra__")
+        return result
+
+    app = _app_with_read_ports(replace(_read_ports(reads), memory_list_reader=malformed_memories))
+    response = await _request(app, "GET", "/api/v1/memories", headers=_owner_headers())
+
+    assert response.status_code == 503
+    assert response.json() == {"detail": {"code": "owner_read_unavailable"}}
+    assert response.headers["cache-control"] == "no-store"
+    assert response.headers["dpop-nonce"] == _NEXT_NONCE
+    assert private_value not in response.text
+
+
+@pytest.mark.asyncio
+async def test_owner_memory_detail_rejects_exact_body_missing_required_field() -> None:
+    reads = _Reads()
+    private_value = "memory-missing-field-private-sentinel"
+
+    async def incomplete_body_memory(
+        context: OwnerRequestContext,
+        memory_handle: str,
+    ) -> MemoryBodyView:
+        reads._record("memory", context)
+        reads.arguments["memory"] = memory_handle
+        body = _body_memory_projection(memory_handle, private_value)
+        values = body.model_dump(mode="python")
+        values["content"] = body.content
+        del values["audience"]
+        return MemoryBodyView.model_construct(**values)
+
+    app = _app_with_read_ports(replace(_read_ports(reads), memory_reader=incomplete_body_memory))
+    response = await _request(
+        app,
+        "GET",
+        f"/api/v1/memories/{_MEMORY_HANDLE}",
+        headers=_owner_headers(),
+    )
+
+    assert response.status_code == 503
+    assert response.json() == {"detail": {"code": "owner_read_unavailable"}}
+    assert response.headers["cache-control"] == "no-store"
+    assert response.headers["dpop-nonce"] == _NEXT_NONCE
+    assert private_value not in response.text
+
+
+@pytest.mark.asyncio
+async def test_owner_memory_detail_rejects_exact_body_missing_handle() -> None:
+    reads = _Reads()
+    private_value = "memory-missing-handle-private-sentinel"
+
+    async def missing_handle_memory(
+        context: OwnerRequestContext,
+        memory_handle: str,
+    ) -> MemoryBodyView:
+        reads._record("memory", context)
+        reads.arguments["memory"] = memory_handle
+        body = _body_memory_projection(memory_handle, private_value)
+        values = body.model_dump(mode="python")
+        values["content"] = body.content
+        del values["memory_handle"]
+        return MemoryBodyView.model_construct(**values)
+
+    app = _app_with_read_ports(replace(_read_ports(reads), memory_reader=missing_handle_memory))
+    response = await _request(
+        app,
+        "GET",
+        f"/api/v1/memories/{_MEMORY_HANDLE}",
+        headers=_owner_headers(),
+    )
+
+    assert response.status_code == 503
+    assert response.json() == {"detail": {"code": "owner_read_unavailable"}}
+    assert response.headers["cache-control"] == "no-store"
+    assert response.headers["dpop-nonce"] == _NEXT_NONCE
+    assert private_value not in response.text
+
+
 @pytest.mark.asyncio
 async def test_owner_filtered_read_rejects_subclassed_list_item() -> None:
     reads = _Reads()
@@ -1159,6 +1541,7 @@ def test_owner_filtered_read_openapi_has_exact_query_authority() -> None:
             "limit",
             "cursor",
         },
+        "/api/v1/backups": {"cursor"},
     }
 
     schema = app.openapi()
@@ -1248,6 +1631,26 @@ async def test_owner_entity_read_revalidates_session_before_result_publication()
     assert response.headers["cache-control"] == "no-store"
     assert response.headers["dpop-nonce"] == _NEXT_NONCE
     assert "Adult profile" not in response.text
+
+
+@pytest.mark.asyncio
+async def test_owner_consent_read_revalidates_session_after_nested_validation() -> None:
+    app, _login, sessions, reads = _app()
+    sessions.reject_current_principal_after = 2
+
+    response = await _request(
+        app,
+        "GET",
+        f"/api/v1/profiles/{_PROFILE_ID}/consents",
+        headers=_owner_headers(),
+    )
+
+    assert "consents" in reads.contexts
+    assert sessions.current_principal_calls == 2
+    assert response.status_code == 401
+    assert response.headers["cache-control"] == "no-store"
+    assert response.headers["dpop-nonce"] == _NEXT_NONCE
+    assert str(_PROFILE_ID) not in response.text
 
 
 @pytest.mark.asyncio
@@ -1374,6 +1777,68 @@ async def test_owner_entity_reads_reject_cross_resource_result_substitution() ->
         assert other_memory not in response.text
 
 
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "malformation",
+    (
+        "nested_dict",
+        "nested_subclass",
+        "list",
+        "missing_time",
+        "bad_state",
+        "duplicate",
+        "extra_field",
+        "equality",
+    ),
+)
+async def test_owner_consent_read_rejects_malformed_nested_projection(malformation: str) -> None:
+    reads = _Reads()
+    sentinel = "consent-private-result-sentinel"
+
+    async def malformed_consents(context: OwnerRequestContext, profile_id: UUID) -> ConsentListView:
+        reads._record("consents", context)
+        row = ConsentView(
+            purpose=ConsentPurpose.FACE,
+            state="granted",
+            display_text=sentinel,
+            granted_at=_NOW,
+            updated_at=_NOW,
+        )
+        items: object = (row,)
+        if malformation == "nested_dict":
+            items = (row.model_dump(mode="python"),)
+        elif malformation == "nested_subclass":
+
+            class Subclass(ConsentView):
+                pass
+
+            items = (Subclass.model_validate(row.model_dump(mode="python")),)
+        elif malformation == "list":
+            items = [row]
+        elif malformation == "missing_time":
+            object.__delattr__(row, "updated_at")
+        elif malformation == "bad_state":
+            items = (row.model_copy(update={"state": "secret-unrecognized-state"}),)
+        elif malformation == "duplicate":
+            items = (row, row)
+        elif malformation == "extra_field":
+            row.__dict__["private_result"] = sentinel
+        result = ConsentListView.model_construct(profile_id=profile_id, consents=items)
+        if malformation == "equality":
+            object.__delattr__(result, "__pydantic_extra__")
+        return result
+
+    app = _app_with_read_ports(replace(_read_ports(reads), consent_list_reader=malformed_consents))
+    response = await _request(
+        app, "GET", f"/api/v1/profiles/{_PROFILE_ID}/consents", headers=_owner_headers()
+    )
+    assert response.status_code == 503
+    assert response.json() == {"detail": {"code": "owner_read_unavailable"}}
+    assert response.headers["cache-control"] == "no-store"
+    assert response.headers["dpop-nonce"] == _NEXT_NONCE
+    assert sentinel not in response.text
+
+
 def test_owner_entity_read_openapi_has_only_exact_path_authority() -> None:
     app, _login, _sessions, _reads = _app()
 
@@ -1418,6 +1883,167 @@ async def test_owner_read_revalidates_session_after_read_before_publication() ->
     assert response.headers["cache-control"] == "no-store"
     assert response.headers["dpop-nonce"] == _NEXT_NONCE
     assert "profile_count" not in response.text
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("revoked", (False, True))
+async def test_offline_finalizes_only_after_terminal_owner_revalidation(revoked: bool) -> None:
+    from tuntun_core.api.operational_read_dtos import OwnerOfflineStatusView
+    from tuntun_core.api.owner_offline_read import OwnerOfflineReadResult
+
+    sessions = _Sessions()
+    if revoked:
+        sessions.reject_current_principal_after = 2
+    finalization_calls: list[int] = []
+
+    def finalize() -> OwnerOfflineStatusView:
+        finalization_calls.append(sessions.current_principal_calls)
+        return OwnerOfflineStatusView(
+            state="ready",
+            initialization_state="ready",
+            offline_asr_available=True,
+            privacy_closed=False,
+            asr_observed_at=_NOW,
+            observed_at=_NOW,
+            prompt_catalog_version="guest-1",
+            prompt_tests=OFFLINE_PROMPT_TEST_REGISTRY,
+        )
+
+    async def offline(context: OwnerRequestContext) -> OwnerOfflineReadResult:
+        assert sessions.current_principal_calls == 1
+        return OwnerOfflineReadResult(finalize=finalize)
+
+    app = create_owner_app(
+        _dependencies(
+            login=_Login(),
+            sessions=sessions,
+            reads=replace(_read_ports(_Reads()), offline_capability_reader=offline),
+        )
+    )
+    response = await _request(app, "GET", "/api/v1/offline", headers=_owner_headers())
+    assert response.status_code == (401 if revoked else 200)
+    assert finalization_calls == ([] if revoked else [2])
+    assert response.headers["cache-control"] == "no-store"
+    if not revoked:
+        assert response.json()["initialization_state"] == "ready"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "kind",
+    (
+        "exception",
+        "dict",
+        "legacy",
+        "constructed",
+        "extra",
+        "envelope",
+        "subclass",
+        "nested_extra",
+        "nested_value",
+    ),
+)
+async def test_offline_finalizer_rejects_malformed_results_without_leakage(kind: str) -> None:
+    from tuntun_core.api.operational_read_dtos import OwnerOfflineStatusView
+    from tuntun_core.api.owner_offline_read import OwnerOfflineReadResult
+
+    def finalize() -> OwnerOfflineStatusView:
+        if kind == "exception":
+            raise RuntimeError("private-offline-detail")
+        if kind == "dict":
+            return cast(OwnerOfflineStatusView, {"private": "private-offline-detail"})
+        if kind == "legacy":
+            return cast(
+                OwnerOfflineStatusView,
+                OfflineCapabilityView(
+                    state="ready",
+                    offline_asr_available=True,
+                    prompt_catalog_version="guest-1",
+                    prompt_tests=OFFLINE_PROMPT_TEST_REGISTRY,
+                    updated_at=_NOW,
+                ),
+            )
+        view = OwnerOfflineStatusView(
+            state="ready",
+            initialization_state="ready",
+            offline_asr_available=True,
+            privacy_closed=False,
+            asr_observed_at=_NOW,
+            observed_at=_NOW,
+            prompt_catalog_version="guest-1",
+            prompt_tests=OFFLINE_PROMPT_TEST_REGISTRY,
+        )
+        if kind == "constructed":
+            return view.model_copy(update={"offline_asr_available": "true"})
+        if kind == "subclass":
+
+            class Subclass(OwnerOfflineStatusView):
+                pass
+
+            return Subclass(**view.model_dump())
+        if kind in {"nested_extra", "nested_value"}:
+            option = OFFLINE_PROMPT_TEST_REGISTRY[0].model_copy()
+            if kind == "nested_extra":
+                option.__dict__["private"] = "private-offline-detail"
+            else:
+
+                class NonString:
+                    def __eq__(self, other: object) -> bool:
+                        return True
+
+                option.__dict__["catalog_version"] = NonString()
+            return view.model_copy(
+                update={"prompt_tests": (option, *OFFLINE_PROMPT_TEST_REGISTRY[1:])}
+            )
+        view.__dict__["private"] = "private-offline-detail"
+        return view
+
+    async def offline(context: OwnerRequestContext) -> OwnerOfflineReadResult:
+        result = OwnerOfflineReadResult(finalize=finalize)
+        if kind == "envelope":
+            object.__setattr__(result, "finalize", "private-offline-detail")
+        return result
+
+    app = _app_with_read_ports(replace(_read_ports(_Reads()), offline_capability_reader=offline))
+    response = await _request(app, "GET", "/api/v1/offline", headers=_owner_headers())
+    assert response.status_code == 503
+    assert response.json() == {"detail": {"code": "owner_read_unavailable"}}
+    assert "private-offline-detail" not in response.text
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("stage", ("reader", "finalizer"))
+async def test_offline_cancellation_is_not_an_unavailable_response(stage: str) -> None:
+    import asyncio
+
+    def finalize() -> OwnerOfflineStatusView:
+        raise asyncio.CancelledError()
+
+    async def offline(context: OwnerRequestContext) -> OwnerOfflineReadResult:
+        if stage == "reader":
+            raise asyncio.CancelledError()
+        return OwnerOfflineReadResult(finalize=finalize)
+
+    app = _app_with_read_ports(replace(_read_ports(_Reads()), offline_capability_reader=offline))
+    with pytest.raises(asyncio.CancelledError):
+        await _request(app, "GET", "/api/v1/offline", headers=_owner_headers())
+
+
+@pytest.mark.asyncio
+async def test_offline_rejects_async_finalizer_without_executing_it() -> None:
+    calls: list[str] = []
+
+    async def finalize() -> OwnerOfflineStatusView:
+        calls.append("unexpected async work")
+        raise AssertionError("must not execute")
+
+    async def offline(context: OwnerRequestContext) -> OwnerOfflineReadResult:
+        return OwnerOfflineReadResult(finalize=cast(object, finalize))  # type: ignore[arg-type]
+
+    app = _app_with_read_ports(replace(_read_ports(_Reads()), offline_capability_reader=offline))
+    response = await _request(app, "GET", "/api/v1/offline", headers=_owner_headers())
+    assert response.status_code == 503
+    assert calls == []
 
 
 @pytest.mark.asyncio
@@ -1493,6 +2119,96 @@ def test_owner_app_requires_exact_read_port_bundle() -> None:
         )
 
 
+def test_owner_read_ports_accept_null_or_exact_boundary_metadata() -> None:
+    reads = _Reads()
+    ordinary = _read_ports(reads)
+    boundary = OwnerApiBoundaryConfig(
+        access_mode="loopback",
+        allowed_host="127.0.0.1:8787",
+        allowed_origin="http://127.0.0.1:8787",
+    )
+    bound = replace(ordinary, bound_boundary=boundary)
+
+    assert ordinary.bound_boundary is None
+    assert bound.bound_boundary is boundary
+
+
+def test_owner_read_ports_reject_wrong_type_boundary_metadata() -> None:
+    with pytest.raises(TypeError, match="boundary metadata"):
+        replace(
+            _read_ports(_Reads()),
+            bound_boundary=cast(OwnerApiBoundaryConfig, object()),
+        )
+
+
+def test_owner_app_accepts_matching_read_boundary_identity_without_source_reads() -> None:
+    reads = _Reads()
+    boundary = OwnerApiBoundaryConfig(
+        access_mode="loopback",
+        allowed_host="127.0.0.1:8787",
+        allowed_origin="http://127.0.0.1:8787",
+    )
+    dependencies = _dependencies(
+        login=_Login(),
+        sessions=_Sessions(),
+        reads=replace(_read_ports(reads), bound_boundary=boundary),
+        boundary=boundary,
+    )
+
+    create_owner_app(dependencies)
+
+    assert reads.contexts == {}
+
+
+def test_owner_app_rejects_equal_but_distinct_read_boundary() -> None:
+    app_boundary = OwnerApiBoundaryConfig(
+        access_mode="loopback",
+        allowed_host="127.0.0.1:8787",
+        allowed_origin="http://127.0.0.1:8787",
+    )
+    reads_boundary = OwnerApiBoundaryConfig(
+        access_mode="loopback",
+        allowed_host="127.0.0.1:8787",
+        allowed_origin="http://127.0.0.1:8787",
+    )
+    assert reads_boundary == app_boundary
+    assert reads_boundary is not app_boundary
+
+    with pytest.raises(ValueError, match="boundary metadata"):
+        _dependencies(
+            login=_Login(),
+            sessions=_Sessions(),
+            reads=replace(
+                _read_ports(_Reads()),
+                bound_boundary=reads_boundary,
+            ),
+            boundary=app_boundary,
+        )
+
+
+@pytest.mark.asyncio
+async def test_matching_read_boundary_metadata_does_not_bypass_owner_authentication() -> None:
+    reads = _Reads()
+    boundary = OwnerApiBoundaryConfig(
+        access_mode="loopback",
+        allowed_host="127.0.0.1:8787",
+        allowed_origin="http://127.0.0.1:8787",
+    )
+    app = create_owner_app(
+        _dependencies(
+            login=_Login(),
+            sessions=_Sessions(),
+            reads=replace(_read_ports(reads), bound_boundary=boundary),
+            boundary=boundary,
+        )
+    )
+
+    response = await _request(app, "GET", "/api/v1/reachy")
+
+    assert response.status_code == 401
+    assert "reachy" not in reads.contexts
+
+
 @pytest.mark.asyncio
 @pytest.mark.parametrize(("name", "path"), _READ_ROUTE_CASES)
 async def test_owner_read_route_wrong_port_bundle_fails_closed_without_detail_leakage(
@@ -1541,23 +2257,23 @@ async def test_owner_read_route_wrong_result_fails_closed_without_detail_leakage
     async def wrong_overview(context: OwnerRequestContext) -> OverviewView:
         return cast(OverviewView, await wrong_result(context))
 
-    async def wrong_providers(context: OwnerRequestContext) -> ProviderListView:
-        return cast(ProviderListView, await wrong_result(context))
+    async def wrong_providers(context: OwnerRequestContext) -> OwnerProviderListView:
+        return cast(OwnerProviderListView, await wrong_result(context))
 
-    async def wrong_budget(context: OwnerRequestContext) -> BudgetView:
-        return cast(BudgetView, await wrong_result(context))
+    async def wrong_budget(context: OwnerRequestContext) -> OwnerBudgetView:
+        return cast(OwnerBudgetView, await wrong_result(context))
 
-    async def wrong_reachy(context: OwnerRequestContext) -> ReachyView:
-        return cast(ReachyView, await wrong_result(context))
+    async def wrong_reachy(context: OwnerRequestContext) -> OwnerReachyStatusView:
+        return cast(OwnerReachyStatusView, await wrong_result(context))
 
-    async def wrong_offline(context: OwnerRequestContext) -> OfflineCapabilityView:
-        return cast(OfflineCapabilityView, await wrong_result(context))
+    async def wrong_offline(context: OwnerRequestContext) -> OwnerOfflineReadResult:
+        return cast(OwnerOfflineReadResult, await wrong_result(context))
 
-    async def wrong_privacy(context: OwnerRequestContext) -> PrivacyView:
-        return cast(PrivacyView, await wrong_result(context))
+    async def wrong_privacy(context: OwnerRequestContext) -> OwnerPrivacyReadResult:
+        return cast(OwnerPrivacyReadResult, await wrong_result(context))
 
-    async def wrong_access(context: OwnerRequestContext) -> AccessConfigView:
-        return cast(AccessConfigView, await wrong_result(context))
+    async def wrong_access(context: OwnerRequestContext) -> OwnerAccessStatusView:
+        return cast(OwnerAccessStatusView, await wrong_result(context))
 
     async def wrong_search_status(context: OwnerRequestContext) -> SearchStatusV1:
         return cast(SearchStatusV1, await wrong_result(context))
@@ -1592,6 +2308,110 @@ async def test_owner_read_route_wrong_result_fails_closed_without_detail_leakage
     assert response.headers["cache-control"] == "no-store"
     assert response.headers["dpop-nonce"] == _NEXT_NONCE
     assert sentinel not in response.text
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("name", "path"),
+    (
+        ("providers", "/api/v1/providers"),
+        ("budget", "/api/v1/budget"),
+    ),
+)
+async def test_owner_provider_budget_reads_reject_legacy_mutation_dtos(
+    name: str,
+    path: str,
+) -> None:
+    reads = _Reads()
+
+    async def legacy_providers(context: OwnerRequestContext) -> OwnerProviderListView:
+        reads._record("providers", context)
+        return cast(OwnerProviderListView, ProviderListView())
+
+    async def legacy_budget(context: OwnerRequestContext) -> OwnerBudgetView:
+        reads._record("budget", context)
+        return cast(
+            OwnerBudgetView,
+            BudgetView(
+                generated_at=_NOW,
+                month_key="2026-09",
+                timezone="Asia/Singapore",
+                soft_limit_micros_sgd=100_000_000,
+                hard_limit_micros_sgd=150_000_000,
+                spent_micros_sgd=1_000_000,
+                reserved_micros_sgd=2_000_000,
+                projected_micros_sgd=3_000_000,
+                state="ok",
+                provider_review_state="current",
+                pricing_state="current",
+                updated_at=_NOW,
+            ),
+        )
+
+    readers: dict[str, _ReadOverride] = {
+        "providers": legacy_providers,
+        "budget": legacy_budget,
+    }
+    app = _app_with_read_ports(_read_ports_with_override(reads, name=name, reader=readers[name]))
+
+    response = await _request(app, "GET", path, headers=_owner_headers())
+
+    assert response.status_code == 503
+    assert response.json() == {"detail": {"code": "owner_read_unavailable"}}
+    assert response.headers["cache-control"] == "no-store"
+    assert response.headers["dpop-nonce"] == _NEXT_NONCE
+    assert name in reads.contexts
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("name", "path"),
+    (
+        ("reachy", "/api/v1/reachy"),
+        ("access", "/api/v1/access"),
+    ),
+)
+async def test_owner_operational_reads_reject_legacy_mutation_dtos(
+    name: str,
+    path: str,
+) -> None:
+    reads = _Reads()
+
+    async def legacy_reachy(context: OwnerRequestContext) -> OwnerReachyStatusView:
+        reads._record("reachy", context)
+        return cast(
+            OwnerReachyStatusView,
+            ReachyView(
+                state="ready",
+                ready=True,
+                privacy_blocked=False,
+                gesture_tests=REACHY_GESTURE_TEST_REGISTRY,
+                updated_at=_NOW,
+            ),
+        )
+
+    async def legacy_access(context: OwnerRequestContext) -> OwnerAccessStatusView:
+        reads._record("access", context)
+        return cast(
+            OwnerAccessStatusView,
+            AccessConfigView(
+                access_mode="loopback",
+                lan_https=None,
+                updated_at=_NOW,
+            ),
+        )
+
+    readers: dict[str, _ReadOverride] = {
+        "reachy": legacy_reachy,
+        "access": legacy_access,
+    }
+    app = _app_with_read_ports(_read_ports_with_override(reads, name=name, reader=readers[name]))
+
+    response = await _request(app, "GET", path, headers=_owner_headers())
+
+    assert response.status_code == 503
+    assert response.json() == {"detail": {"code": "owner_read_unavailable"}}
+    assert name in reads.contexts
 
 
 @pytest.mark.asyncio
@@ -1698,6 +2518,7 @@ def test_owner_app_schema_identity_and_protected_read_inventory_are_exact() -> N
         "/api/v1/privacy",
         "/api/v1/profiles/{profile_id}",
         "/api/v1/profiles/{profile_id}/consents",
+        "/api/v1/profiles/{profile_id}/exports",
         "/api/v1/providers",
         "/api/v1/reachy",
         "/api/v1/search",

@@ -37,6 +37,8 @@ from tuntun_core.services.actions.parameter_binding import (
 )
 from tuntun_core.workflows.ephemeral_turn_context import EphemeralTurnContext
 
+from tests.fixtures.privacy_worker_boundary import WorkerOnlyPrivacyBoundary
+
 if TYPE_CHECKING:
     from tuntun_core.services.data_lifecycle.deletion import ProfileDeletionCommand
 
@@ -709,7 +711,33 @@ class _BoundarySqlcipherRuntime:
         )
 
         class _EffectPort:
+            def __init__(self, effect_name: str) -> None:
+                self.effect_name = effect_name
+
             async def reconcile_open_once(
+                self,
+                job: object,
+                *,
+                idempotency_key: str,
+                scope: object,
+            ) -> object:
+                del scope
+                from tuntun_core.services.privacy.post_response_jobs import (
+                    PrivacyPostResponseEffectReceipt,
+                )
+
+                return PrivacyPostResponseEffectReceipt.for_job(
+                    job.job_id,
+                    self.effect_name,
+                    authority_generation=job.authority_generation,
+                    downstream_receipt_id=uuid5(
+                        job.job_id,
+                        idempotency_key,
+                    ),
+                )
+
+        class _AuditPort:
+            async def append_privacy_once(
                 self,
                 job: object,
                 *,
@@ -721,15 +749,10 @@ class _BoundarySqlcipherRuntime:
 
                 return PrivacyPostResponseEffectReceipt.for_job(
                     job.job_id,
-                    "transport",
+                    "audit",
                     authority_generation=job.authority_generation,
-                    downstream_receipt_id=uuid5(
-                        job.job_id,
-                        idempotency_key,
-                    ),
+                    downstream_receipt_id=uuid5(job.job_id, idempotency_key),
                 )
-
-            append_privacy_once = reconcile_open_once
 
         class _RuntimeClock:
             def now(self) -> datetime:
@@ -749,17 +772,17 @@ class _BoundarySqlcipherRuntime:
             **{name: _ImmediatePrivacyAckPort(name) for name in ACK_NAMES if name != "reachy"},
         }
         reconciler = PrivacyComponentReconciler(ack_ports)
-        effect_port = _EffectPort()
         from tuntun_core.workers.privacy_post_response_worker import PrivacyPostResponseWorker
 
         worker = PrivacyPostResponseWorker(
             repository=repository,
             components=reconciler,
-            transport=effect_port,
-            budget=effect_port,
-            audit=effect_port,
+            transport=_EffectPort("transport"),
+            budget=_EffectPort("budget"),
+            audit=_AuditPort(),
             receipt_factory=PrivacyRecoveryReceiptFactory(),
             clock=_RuntimeClock(),
+            reconciliation_boundary=WorkerOnlyPrivacyBoundary(authority),
             authority=authority,
         )
         supervisor = PrivacySupervisor(
@@ -783,17 +806,21 @@ class _BoundarySqlcipherRuntime:
         from tuntun_core.bootstrap.action_memory import build_sqlcipher_action_memory_runtime
         from tuntun_core.bootstrap.container import (
             build_task1_identity_container,
-            build_task1_sqlcipher_uow_factory,
         )
         from tuntun_core.services.budget.evidence import BudgetEvidenceService
 
+        from tests.identity_support import build_test_task1_accounting_factory
+
         keys = _task1_identity_keys()
-        factory = build_task1_sqlcipher_uow_factory(self.engine, _Clock(), keys)
+        factory, factory_budget_guard = build_test_task1_accounting_factory(
+            self.engine, _Clock(), keys
+        )
         try:
             identity = build_task1_identity_container(
                 factory,
                 _Clock(),
                 keys,
+                budget_guard=factory_budget_guard,
                 action_authorities_installed=True,
             )
             runtime = build_sqlcipher_action_memory_runtime(

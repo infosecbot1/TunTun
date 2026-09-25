@@ -3,15 +3,22 @@
 from __future__ import annotations
 
 import asyncio
-from collections.abc import Awaitable
+from collections.abc import Awaitable, Callable, Coroutine
 from contextlib import suppress
 from dataclasses import dataclass
-from inspect import iscoroutine
+from inspect import CORO_CREATED, getcoroutinestate, iscoroutine
 from math import isfinite
 from sys import exception as active_exception
 from typing import Any, TypeVar, cast
 from weakref import ReferenceType, ref
 
+from ..privacy.operation_lifetime import CompletionTicket, CoverageFaultCode, OperationAttachments
+from .operation_tasks import (
+    _attach_future,
+    _coverage_failed,
+    _create_attached_task,
+    _ensure_attached_future,
+)
 from .ports import MonotonicClock
 
 _T = TypeVar("_T")
@@ -388,6 +395,7 @@ class DeadlineGuard:
         "_completion_times",
         "_fallback_quarantine",
         "_last_now",
+        "_operation_attachments",
         "_passive_quarantine",
         "_quarantine",
         "_retention_generation",
@@ -395,10 +403,13 @@ class DeadlineGuard:
         "_tombstone_sequence",
     )
 
-    def __init__(self, clock: MonotonicClock) -> None:
+    def __init__(
+        self, clock: MonotonicClock, *, operation_attachments: OperationAttachments | None = None
+    ) -> None:
         if not isinstance(clock, MonotonicClock):
             raise ValueError("invalid-deadline-clock")
         self._clock = clock
+        self._operation_attachments = operation_attachments
         self._last_now: float | None = None
         self._quarantine: set[asyncio.Future[Any]] = set()
         self._fallback_quarantine: dict[int, asyncio.Future[Any]] = {}
@@ -418,6 +429,60 @@ class DeadlineGuard:
     @property
     def clock(self) -> MonotonicClock:
         return self._clock
+
+    def _create_attached_task[T](
+        self,
+        coroutine: Coroutine[Any, Any, T],
+        *,
+        name: str | None = None,
+        before_start: Callable[[asyncio.Task[T]], None] | None = None,
+        on_unstarted: Callable[[], None] | None = None,
+    ) -> asyncio.Task[T]:
+        def register(task: asyncio.Task[T]) -> None:
+            self._register_completion_time(task)
+            if before_start is not None:
+                before_start(task)
+
+        return _create_attached_task(
+            coroutine,
+            operation_attachments=self._operation_attachments,
+            name=name,
+            before_start=register if self._operation_attachments is not None else before_start,
+            on_unstarted=on_unstarted,
+        )
+
+    def _dispose_unstarted(self, operation: Awaitable[Any]) -> None:
+        """Release only an input whose coroutine body has never acquired ownership."""
+        if iscoroutine(operation):
+            if getcoroutinestate(operation) == CORO_CREATED:
+                operation.close()
+            if operation.cr_frame is None:
+                return
+        elif isinstance(operation, asyncio.Future) and _trusted_done(operation) is True:
+            return
+        _coverage_failed(self._operation_attachments, CoverageFaultCode.SOURCE_CLOSE_UNPROVEN)
+
+    def _ensure_attached_future[T](
+        self,
+        operation: Awaitable[T],
+        *,
+        before_start: Callable[[asyncio.Future[T]], None] | None = None,
+    ) -> asyncio.Future[T]:
+        def register(future: asyncio.Future[T]) -> None:
+            self._register_completion_time(future)
+            if before_start is not None:
+                before_start(future)
+
+        return _ensure_attached_future(
+            operation,
+            operation_attachments=self._operation_attachments,
+            before_start=register if self._operation_attachments is not None else before_start,
+        )
+
+    def _attach_operation(self, task: asyncio.Future[Any]) -> None:
+        if task is asyncio.current_task():
+            raise ValueError("deadline-operation-self-owner")
+        _attach_future(task, self._operation_attachments)
 
     def _register_completion_time(
         self,
@@ -443,47 +508,73 @@ class DeadlineGuard:
         self._completion_times[identity] = (owner, None, token)
         loop = asyncio.get_running_loop()
 
-        def record_completion(completed: asyncio.Future[Any]) -> None:
+        ticket: CompletionTicket | None = None
+        if self._operation_attachments is not None:
             try:
-                current = self._completion_times.get(identity)
-                if (
-                    completed is not task
-                    or current is None
-                    or self._completion_owner(current) is not task
-                    or _trusted_done(task) is not True
-                ):
-                    return
-                completed_at = loop.time()
-                self._completion_times[identity] = (current[0], completed_at, token)
-                if self._is_retained(task):
-                    passive = identity in self._passive_quarantine
-                    evidence = self._settled_evidence(
+                ticket = self._operation_attachments.retain(task, completion=True)
+            except BaseException:
+                _coverage_failed(self._operation_attachments, CoverageFaultCode.ATTACHMENT_FAILED)
+
+        def process_completion(completed: asyncio.Future[Any]) -> None:
+            current = self._completion_times.get(identity)
+            if (
+                completed is not task
+                or current is None
+                or self._completion_owner(current) is not task
+                or _trusted_done(task) is not True
+            ):
+                return
+            completed_at = loop.time()
+            self._completion_times[identity] = (current[0], completed_at, token)
+            if self._is_retained(task):
+                passive = identity in self._passive_quarantine
+                evidence = self._settled_evidence(
+                    task,
+                    completed_at=completed_at,
+                    passive=passive,
+                )
+                self._discard_retained(task)
+                self._settled_tombstones[token] = evidence
+            else:
+                existing_evidence = self._settled_tombstones.get(token)
+                if existing_evidence is not None and existing_evidence.completed_at is None:
+                    self._settled_tombstones[token] = self._settled_evidence(
                         task,
                         completed_at=completed_at,
-                        passive=passive,
+                        passive=existing_evidence.passive,
                     )
-                    self._discard_retained(task)
-                    self._settled_tombstones[token] = evidence
                 else:
-                    existing_evidence = self._settled_tombstones.get(token)
-                    if existing_evidence is not None and existing_evidence.completed_at is None:
-                        self._settled_tombstones[token] = self._settled_evidence(
-                            task,
-                            completed_at=completed_at,
-                            passive=existing_evidence.passive,
-                        )
-                    else:
-                        self._observe_terminal(task, passive=False)
+                    self._observe_terminal(task, passive=False)
+
+        def record_completion(completed: asyncio.Future[Any]) -> None:
+            processed = False
+
+            def process(_: OperationAttachments | None) -> None:
+                nonlocal processed
+                processed = True
+                process_completion(completed)
+
+            try:
+                if ticket is None:
+                    process(None)
+                else:
+                    ticket.finish(process)
             except BaseException:
-                # Callback failures must never escape through the event loop. A
-                # missing completion timestamp is handled conservatively by the
-                # bounded observer that still owns ``task``.
-                return
+                _coverage_failed(
+                    self._operation_attachments, CoverageFaultCode.COMPLETION_PROCESSING_FAILED
+                )
+                if not processed:
+                    with suppress(BaseException):
+                        process(None)
 
         try:
             if not _trusted_add_done_callback(task, record_completion):
+                _coverage_failed(
+                    self._operation_attachments, CoverageFaultCode.CALLBACK_REGISTRATION
+                )
                 return DeadlineCleanupIncomplete()
         except BaseException as error:
+            _coverage_failed(self._operation_attachments, CoverageFaultCode.CALLBACK_REGISTRATION)
             return error
         return None
 
@@ -749,13 +840,14 @@ class DeadlineGuard:
     ) -> tuple[_CleanupReport, asyncio.CancelledError | None]:
         """Return bounded cancellation evidence without deciding owner precedence."""
 
+        self._attach_operation(task)
         normalized_deadline = _coerce_cleanup_deadline(
             deadline,
             default_seconds=_CANCEL_OBSERVE_SECONDS,
         )
         absolute = normalized_deadline.absolute
         first_cancellation = await _claim_entry_cancellation()
-        cleanup_task = asyncio.create_task(
+        cleanup_task = self._create_attached_task(
             self._cancel_all_until(
                 task,
                 deadline=absolute,
@@ -834,7 +926,7 @@ class DeadlineGuard:
                 cleanup_incomplete=active_report.cleanup_incomplete,
             )
 
-        cleanup_task = asyncio.create_task(
+        cleanup_task = self._create_attached_task(
             cleanup(),
             name="deadline-observe-quarantine-cleanup",
         )
@@ -893,13 +985,15 @@ class DeadlineGuard:
     ) -> bool:
         """Apply one fan-out cancellation behind the scrubbed public boundary."""
 
+        for task in tasks:
+            self._attach_operation(task)
         first_cancellation = await _claim_entry_cancellation()
 
         async def cleanup() -> _CleanupReport:
             deadline = asyncio.get_running_loop().time() + _CANCEL_OBSERVE_SECONDS
             return await self._cancel_all_until(*tasks, deadline=deadline)
 
-        cleanup_task = asyncio.create_task(cleanup(), name="deadline-cancel-many-cleanup")
+        cleanup_task = self._create_attached_task(cleanup(), name="deadline-cancel-many-cleanup")
         report, cleanup_cancellation = await self._finish_cleanup_despite_cancellation(
             cleanup_task,
             first=first_cancellation,
@@ -945,6 +1039,7 @@ class DeadlineGuard:
         *,
         deadline: float,
         owner_cancellation: asyncio.CancelledError | None = None,
+        primary_error: BaseException | None = None,
     ) -> _CleanupReport:
         """Dispose of work that cannot safely be admitted to the event loop."""
 
@@ -976,12 +1071,12 @@ class DeadlineGuard:
                     setup_errors.append(error)
                 if operation.cr_frame is not None:
                     try:
-                        discarded_future = asyncio.ensure_future(operation)
+                        discarded_future = self._ensure_attached_future(operation)
                     except BaseException as error:
                         setup_errors.append(error)
             else:
                 try:
-                    discarded_future = asyncio.ensure_future(operation)
+                    discarded_future = self._ensure_attached_future(operation)
                 except BaseException as error:
                     setup_errors.append(error)
             if discarded_future is not None:
@@ -1016,7 +1111,18 @@ class DeadlineGuard:
                 ),
             )
 
-        cleanup_task = asyncio.create_task(dispose(), name="deadline-discard-cleanup")
+        try:
+            cleanup_task = self._create_attached_task(
+                dispose(),
+                name="deadline-discard-cleanup",
+                on_unstarted=lambda: self._dispose_unstarted(operation),
+            )
+        except BaseException:
+            if first_cancellation is not None:
+                raise first_cancellation from None
+            if primary_error is not None and _is_scalar_fatal(primary_error):
+                raise primary_error from None
+            raise
         report, cleanup_cancellation = await self._finish_cleanup_despite_cancellation(
             cleanup_task,
             first=first_cancellation,
@@ -1133,6 +1239,8 @@ class DeadlineGuard:
     async def _run_owned(self, operation: Awaitable[_T], *, deadline: float) -> _T:
         """Run one operation while retaining ownership through bounded cleanup."""
 
+        if isinstance(operation, asyncio.Future):
+            self._attach_operation(operation)
         loop = asyncio.get_running_loop()
         entry_cancellation = await _claim_entry_cancellation()
         if entry_cancellation is not None:
@@ -1168,6 +1276,7 @@ class DeadlineGuard:
             report = await self._discard(
                 operation,
                 deadline=loop.time() + _CANCEL_OBSERVE_SECONDS,
+                primary_error=admission_error,
             )
             if _is_scalar_fatal(admission_error):
                 raise admission_error
@@ -1204,15 +1313,27 @@ class DeadlineGuard:
         async def capture_timer() -> _Outcome[None]:
             try:
                 sleeper = self._clock.sleep_until(absolute)
+                if isinstance(sleeper, asyncio.Future):
+                    self._attach_operation(sleeper)
             except BaseException as error:
                 return _Outcome(error=error)
             return await _capture(cast(Awaitable[None], sleeper))
 
-        work = asyncio.ensure_future(capture())
+        try:
+            work = self._ensure_attached_future(capture())
+        except BaseException:
+            if not operation_started and iscoroutine(operation):
+                try:
+                    operation.close()
+                except BaseException:
+                    _coverage_failed(
+                        self._operation_attachments, CoverageFaultCode.SOURCE_CLOSE_UNPROVEN
+                    )
+            raise
         timer: asyncio.Future[_Outcome[None]] | None = None
         first_cancellation: asyncio.CancelledError | None = None
         try:
-            timer_task = asyncio.ensure_future(capture_timer())
+            timer_task = self._ensure_attached_future(capture_timer())
             timer = timer_task
             raced: set[asyncio.Future[Any]] = {work, timer_task}
             done, _ = await asyncio.wait(
@@ -1323,7 +1444,23 @@ class DeadlineGuard:
                     )
                 return report
 
-            cleanup_task = asyncio.create_task(cleanup(), name="deadline-owned-cleanup")
+            def cleanup_unstarted() -> None:
+                # No owner ran the cancellation/observation protocol. Disposing
+                # the nested input cannot itself prove that protocol completed.
+                _coverage_failed(
+                    self._operation_attachments, CoverageFaultCode.SOURCE_CLOSE_UNPROVEN
+                )
+                if not operation_started and owned_future is None:
+                    self._dispose_unstarted(operation)
+
+            try:
+                cleanup_task = self._create_attached_task(
+                    cleanup(), name="deadline-owned-cleanup", on_unstarted=cleanup_unstarted
+                )
+            except BaseException:
+                if primary_failure is not None:
+                    raise primary_failure from None
+                raise
             report, cleanup_cancellation = await self._finish_cleanup_despite_cancellation(
                 cleanup_task,
                 first=first_cancellation,

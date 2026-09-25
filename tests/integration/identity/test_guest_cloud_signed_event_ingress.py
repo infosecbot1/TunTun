@@ -5,6 +5,7 @@ import base64
 import json
 from dataclasses import dataclass
 from datetime import datetime, timedelta
+from types import SimpleNamespace
 from typing import Any, cast
 from uuid import UUID, uuid4
 
@@ -32,7 +33,6 @@ from tests.integration.identity.test_profile_consent_migration import (
     _REACHY_HMAC_KEY_ID,
     _REACHY_HMAC_ROOT,
     _REACHY_SIGNING_KEY_ID,
-    _build_sql_identity_container,
     _ChallengeResponder,
     _guest_disclosure_event_type,
     _insert_active_session,
@@ -40,6 +40,9 @@ from tests.integration.identity.test_profile_consent_migration import (
     _make_guest_disclosure_presented_event,
     _PresentationSource,
 )
+from tests.owner_lockout_support import _canonical_await, _canonical_sql
+
+pytest_plugins = ("tests.owner_lockout_support",)
 
 TLS_PEER_SHA256 = "2" * 64
 CONNECTION_NONCE = bytes(range(32, 64))
@@ -583,14 +586,16 @@ def _pending_stop_signal_count(stop_input: Any) -> int:
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("lockout_case", ["guest_identity_base"], indirect=True)
 async def test_core_session_signed_reachy_presentation_persists_and_enables_one_challenge(
-    migrated_sqlcipher_engine,
-    clock,
+    lockout_case: SimpleNamespace,
 ) -> None:
-    _keys, uow_factory, container = _build_sql_identity_container(
-        migrated_sqlcipher_engine,
-        clock,
-    )
+    case = lockout_case
+    assert case.phase == "guest_identity_base"
+    uow_factory = case.factory
+    assert case.custody["factory"] is uow_factory
+    container = case.identity
+    assert container.identity_services is case.services
     signing_key = Ed25519PrivateKey.generate()
     household_id = uuid4()
     device_id = uuid4()
@@ -598,9 +603,10 @@ async def test_core_session_signed_reachy_presentation_persists_and_enables_one_
     presentation_receipt_id = uuid4()
     purpose = "cloud_stt"
     disclosure_version = "phase1-disclosure-v1"
-    now = clock.now()
-    try:
-        with migrated_sqlcipher_engine.engine.begin() as connection:
+    now = case.clock.now()
+
+    async def exercise() -> None:
+        def insert_context(connection):
             _insert_guest_device_context(
                 connection,
                 household_id=household_id,
@@ -615,6 +621,8 @@ async def test_core_session_signed_reachy_presentation_persists_and_enables_one_
                 session_id=session_id,
                 now=now,
             )
+
+        await _canonical_sql(uow_factory, insert_context, commit=True)
 
         handler = await _persist_presentation_via_core_session(
             uow_factory=uow_factory,
@@ -638,7 +646,7 @@ async def test_core_session_signed_reachy_presentation_persists_and_enables_one_
             now,
         )
 
-        with migrated_sqlcipher_engine.engine.connect() as connection:
+        def read_state(connection):
             row = dict(
                 connection.exec_driver_sql(
                     "SELECT event_type,correlation_id,device_sequence,payload_hmac_key_id,"
@@ -653,6 +661,9 @@ async def test_core_session_signed_reachy_presentation_persists_and_enables_one_
                 (str(device_id),),
             ).scalar_one()
             subject_count = connection.exec_driver_sql("SELECT count(*) FROM subjects").scalar_one()
+            return row, device_last_sequence, subject_count
+
+        row, device_last_sequence, subject_count = await _canonical_sql(uow_factory, read_state)
 
         assert row == {
             "event_type": _guest_disclosure_event_type(cast(Any, purpose), disclosure_version),
@@ -665,19 +676,21 @@ async def test_core_session_signed_reachy_presentation_persists_and_enables_one_
         assert device_last_sequence == 1
         assert subject_count == 0
         assert handler.control_calls == 0
-    finally:
-        await uow_factory.aclose()
+
+    await _canonical_await(uow_factory, exercise())
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("lockout_case", ["guest_identity_base"], indirect=True)
 async def test_core_session_rechecks_signed_event_freshness_after_key_resolution_delay(
-    migrated_sqlcipher_engine,
-    clock,
+    lockout_case: SimpleNamespace,
 ) -> None:
-    _keys, uow_factory, _container = _build_sql_identity_container(
-        migrated_sqlcipher_engine,
-        clock,
-    )
+    case = lockout_case
+    assert case.phase == "guest_identity_base"
+    uow_factory = case.factory
+    assert case.custody["factory"] is uow_factory
+    container = case.identity
+    assert container.identity_services is case.services
     signing_key = Ed25519PrivateKey.generate()
     household_id = uuid4()
     device_id = uuid4()
@@ -685,9 +698,10 @@ async def test_core_session_rechecks_signed_event_freshness_after_key_resolution
     presentation_receipt_id = uuid4()
     purpose = "cloud_stt"
     disclosure_version = "phase1-disclosure-v1"
-    now = clock.now()
-    try:
-        with migrated_sqlcipher_engine.engine.begin() as connection:
+    now = case.clock.now()
+
+    async def exercise() -> None:
+        def insert_context(connection):
             _insert_guest_device_context(
                 connection,
                 household_id=household_id,
@@ -702,6 +716,9 @@ async def test_core_session_rechecks_signed_event_freshness_after_key_resolution
                 session_id=session_id,
                 now=now,
             )
+
+        await _canonical_sql(uow_factory, insert_context, commit=True)
+
         event = _make_guest_disclosure_presented_event(
             household_id=household_id,
             device_id=device_id,
@@ -743,7 +760,7 @@ async def test_core_session_rechecks_signed_event_freshness_after_key_resolution
                 expect_closed=False,
             )
 
-        with migrated_sqlcipher_engine.engine.connect() as connection:
+        def assert_state(connection):
             assert _receipt_counts(connection) == (0, 0, 0)
             assert (
                 connection.exec_driver_sql(
@@ -752,19 +769,23 @@ async def test_core_session_rechecks_signed_event_freshness_after_key_resolution
                 ).scalar_one()
                 == 0
             )
-    finally:
-        await uow_factory.aclose()
+
+        await _canonical_sql(uow_factory, assert_state)
+
+    await _canonical_await(uow_factory, exercise())
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("lockout_case", ["guest_identity_base"], indirect=True)
 async def test_core_session_signed_presentation_rejects_forward_sequence_gap(
-    migrated_sqlcipher_engine,
-    clock,
+    lockout_case: SimpleNamespace,
 ) -> None:
-    _keys, uow_factory, _container = _build_sql_identity_container(
-        migrated_sqlcipher_engine,
-        clock,
-    )
+    case = lockout_case
+    assert case.phase == "guest_identity_base"
+    uow_factory = case.factory
+    assert case.custody["factory"] is uow_factory
+    container = case.identity
+    assert container.identity_services is case.services
     signing_key = Ed25519PrivateKey.generate()
     household_id = uuid4()
     device_id = uuid4()
@@ -772,9 +793,10 @@ async def test_core_session_signed_presentation_rejects_forward_sequence_gap(
     presentation_receipt_id = uuid4()
     purpose = "cloud_stt"
     disclosure_version = "phase1-disclosure-v1"
-    now = clock.now()
-    try:
-        with migrated_sqlcipher_engine.engine.begin() as connection:
+    now = case.clock.now()
+
+    async def exercise() -> None:
+        def insert_context(connection):
             _insert_guest_device_context(
                 connection,
                 household_id=household_id,
@@ -789,6 +811,8 @@ async def test_core_session_signed_presentation_rejects_forward_sequence_gap(
                 session_id=session_id,
                 now=now,
             )
+
+        await _canonical_sql(uow_factory, insert_context, commit=True)
 
         with pytest.raises(ValueError, match="replayed device sequence"):
             await _persist_presentation_via_core_session(
@@ -805,7 +829,7 @@ async def test_core_session_signed_presentation_rejects_forward_sequence_gap(
                 expect_closed=False,
             )
 
-        with migrated_sqlcipher_engine.engine.connect() as connection:
+        def assert_state(connection):
             assert _receipt_counts(connection) == (0, 0, 0)
             assert (
                 connection.exec_driver_sql(
@@ -814,26 +838,30 @@ async def test_core_session_signed_presentation_rejects_forward_sequence_gap(
                 ).scalar_one()
                 == 0
             )
-    finally:
-        await uow_factory.aclose()
+
+        await _canonical_sql(uow_factory, assert_state)
+
+    await _canonical_await(uow_factory, exercise())
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("lockout_case", ["guest_identity_base"], indirect=True)
 async def test_core_session_signed_wake_and_stop_events_fail_closed_without_receipt_or_raw_handler(
-    migrated_sqlcipher_engine,
-    clock,
+    lockout_case: SimpleNamespace,
 ) -> None:
-    _keys, uow_factory, _container = _build_sql_identity_container(
-        migrated_sqlcipher_engine,
-        clock,
-    )
+    case = lockout_case
+    assert case.phase == "guest_identity_base"
+    uow_factory = case.factory
+    assert case.custody["factory"] is uow_factory
+    assert case.identity.identity_services is case.services
     signing_key = Ed25519PrivateKey.generate()
     household_id = uuid4()
     device_id = uuid4()
     turn_id = uuid4()
-    now = clock.now()
-    try:
-        with migrated_sqlcipher_engine.engine.begin() as connection:
+    now = case.clock.now()
+
+    async def exercise() -> None:
+        def seed_context(connection):
             _insert_guest_device_context(
                 connection,
                 household_id=household_id,
@@ -841,6 +869,8 @@ async def test_core_session_signed_wake_and_stop_events_fail_closed_without_rece
                 now=now,
                 last_sequence=0,
             )
+
+        await _canonical_sql(uow_factory, seed_context, commit=True)
         wake = _wake_event(
             household_id=household_id,
             device_id=device_id,
@@ -867,40 +897,42 @@ async def test_core_session_signed_wake_and_stop_events_fail_closed_without_rece
                     expect_closed=False,
                 )
 
-        with migrated_sqlcipher_engine.engine.connect() as connection:
+        def read_state(connection):
             receipt_count = connection.exec_driver_sql(
                 "SELECT count(*) FROM event_receipts"
             ).scalar_one()
-            assert receipt_count == 0
-            assert (
-                connection.exec_driver_sql(
-                    "SELECT last_sequence FROM devices WHERE id=?",
-                    (str(device_id),),
-                ).scalar_one()
-                == 0
-            )
+            last_sequence = connection.exec_driver_sql(
+                "SELECT last_sequence FROM devices WHERE id=?",
+                (str(device_id),),
+            ).scalar_one()
+            return receipt_count, last_sequence
 
-    finally:
-        await uow_factory.aclose()
+        receipt_count, last_sequence = await _canonical_sql(uow_factory, read_state)
+        assert receipt_count == 0
+        assert last_sequence == 0
+
+    await _canonical_await(uow_factory, exercise())
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("lockout_case", ["guest_identity_base"], indirect=True)
 async def test_core_session_signed_wake_with_stop_sink_fails_closed_without_signal_or_sequence(
-    migrated_sqlcipher_engine,
-    clock,
+    lockout_case: SimpleNamespace,
 ) -> None:
-    _keys, uow_factory, _container = _build_sql_identity_container(
-        migrated_sqlcipher_engine,
-        clock,
-    )
+    case = lockout_case
+    assert case.phase == "guest_identity_base"
+    uow_factory = case.factory
+    assert case.custody["factory"] is uow_factory
+    assert case.identity.identity_services is case.services
     signing_key = Ed25519PrivateKey.generate()
     household_id = uuid4()
     device_id = uuid4()
     turn_id = uuid4()
-    now = clock.now()
+    now = case.clock.now()
     stop_input = _new_reachy_stop_input()
-    try:
-        with migrated_sqlcipher_engine.engine.begin() as connection:
+
+    async def exercise() -> None:
+        def seed_context(connection):
             _insert_guest_device_context(
                 connection,
                 household_id=household_id,
@@ -908,6 +940,8 @@ async def test_core_session_signed_wake_with_stop_sink_fails_closed_without_sign
                 now=now,
                 last_sequence=0,
             )
+
+        await _canonical_sql(uow_factory, seed_context, commit=True)
         wake = _wake_event(
             household_id=household_id,
             device_id=device_id,
@@ -929,39 +963,43 @@ async def test_core_session_signed_wake_with_stop_sink_fails_closed_without_sign
             )
 
         assert _pending_stop_signal_count(stop_input) == 0
-        with migrated_sqlcipher_engine.engine.connect() as connection:
+
+        def read_state(connection):
             receipt_count = connection.exec_driver_sql(
                 "SELECT count(*) FROM event_receipts"
             ).scalar_one()
-            assert receipt_count == 0
-            assert (
-                connection.exec_driver_sql(
-                    "SELECT last_sequence FROM devices WHERE id=?",
-                    (str(device_id),),
-                ).scalar_one()
-                == 0
-            )
-    finally:
-        await uow_factory.aclose()
+            last_sequence = connection.exec_driver_sql(
+                "SELECT last_sequence FROM devices WHERE id=?",
+                (str(device_id),),
+            ).scalar_one()
+            return receipt_count, last_sequence
+
+        receipt_count, last_sequence = await _canonical_sql(uow_factory, read_state)
+        assert receipt_count == 0
+        assert last_sequence == 0
+
+    await _canonical_await(uow_factory, exercise())
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("lockout_case", ["guest_identity_base"], indirect=True)
 async def test_core_session_signed_stop_event_persists_and_emits_stop_signal(
-    migrated_sqlcipher_engine,
-    clock,
+    lockout_case: SimpleNamespace,
 ) -> None:
-    _keys, uow_factory, _container = _build_sql_identity_container(
-        migrated_sqlcipher_engine,
-        clock,
-    )
+    case = lockout_case
+    assert case.phase == "guest_identity_base"
+    uow_factory = case.factory
+    assert case.custody["factory"] is uow_factory
+    assert case.identity.identity_services is case.services
     signing_key = Ed25519PrivateKey.generate()
     household_id = uuid4()
     device_id = uuid4()
     turn_id = uuid4()
-    now = clock.now()
+    now = case.clock.now()
     stop_input = _new_reachy_stop_input()
-    try:
-        with migrated_sqlcipher_engine.engine.begin() as connection:
+
+    async def exercise() -> None:
+        def seed_context(connection):
             _insert_guest_device_context(
                 connection,
                 household_id=household_id,
@@ -969,6 +1007,8 @@ async def test_core_session_signed_stop_event_persists_and_emits_stop_signal(
                 now=now,
                 last_sequence=0,
             )
+
+        await _canonical_sql(uow_factory, seed_context, commit=True)
         event = _stop_event(
             household_id=household_id,
             device_id=device_id,
@@ -994,42 +1034,44 @@ async def test_core_session_signed_stop_event_persists_and_emits_stop_signal(
             occurred_at=now,
         )
         assert handler.control_calls == 0
-        with migrated_sqlcipher_engine.engine.connect() as connection:
-            assert (
-                connection.exec_driver_sql(
-                    "SELECT last_sequence FROM devices WHERE id=?",
-                    (str(device_id),),
-                ).scalar_one()
-                == 1
-            )
-            assert (
-                connection.exec_driver_sql(
-                    "SELECT event_type FROM event_receipts WHERE id=?",
-                    (str(event.event_id),),
-                ).scalar_one()
-                == EventType.STOP_REQUESTED.value
-            )
-    finally:
-        await uow_factory.aclose()
+
+        def read_state(connection):
+            last_sequence = connection.exec_driver_sql(
+                "SELECT last_sequence FROM devices WHERE id=?",
+                (str(device_id),),
+            ).scalar_one()
+            event_type = connection.exec_driver_sql(
+                "SELECT event_type FROM event_receipts WHERE id=?",
+                (str(event.event_id),),
+            ).scalar_one()
+            return last_sequence, event_type
+
+        last_sequence, event_type = await _canonical_sql(uow_factory, read_state)
+        assert last_sequence == 1
+        assert event_type == EventType.STOP_REQUESTED.value
+
+    await _canonical_await(uow_factory, exercise())
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("lockout_case", ["guest_identity_base"], indirect=True)
 async def test_core_session_signed_stop_replay_does_not_emit_duplicate_signal(
-    migrated_sqlcipher_engine,
-    clock,
+    lockout_case: SimpleNamespace,
 ) -> None:
-    _keys, uow_factory, _container = _build_sql_identity_container(
-        migrated_sqlcipher_engine,
-        clock,
-    )
+    case = lockout_case
+    assert case.phase == "guest_identity_base"
+    uow_factory = case.factory
+    assert case.custody["factory"] is uow_factory
+    assert case.identity.identity_services is case.services
     signing_key = Ed25519PrivateKey.generate()
     household_id = uuid4()
     device_id = uuid4()
     turn_id = uuid4()
-    now = clock.now()
+    now = case.clock.now()
     stop_input = _new_reachy_stop_input()
-    try:
-        with migrated_sqlcipher_engine.engine.begin() as connection:
+
+    async def exercise() -> None:
+        def seed_context(connection):
             _insert_guest_device_context(
                 connection,
                 household_id=household_id,
@@ -1037,6 +1079,8 @@ async def test_core_session_signed_stop_replay_does_not_emit_duplicate_signal(
                 now=now,
                 last_sequence=0,
             )
+
+        await _canonical_sql(uow_factory, seed_context, commit=True)
         event = _stop_event(
             household_id=household_id,
             device_id=device_id,
@@ -1068,41 +1112,45 @@ async def test_core_session_signed_stop_replay_does_not_emit_duplicate_signal(
             )
 
         assert _pending_stop_signal_count(stop_input) == 0
-        with migrated_sqlcipher_engine.engine.connect() as connection:
-            assert (
-                connection.exec_driver_sql(
-                    "SELECT last_sequence FROM devices WHERE id=?",
-                    (str(device_id),),
-                ).scalar_one()
-                == 1
-            )
+
+        def read_state(connection):
+            last_sequence = connection.exec_driver_sql(
+                "SELECT last_sequence FROM devices WHERE id=?",
+                (str(device_id),),
+            ).scalar_one()
             receipt_count = connection.exec_driver_sql(
                 "SELECT count(*) FROM event_receipts"
             ).scalar_one()
-            assert receipt_count == 1
-    finally:
-        await uow_factory.aclose()
+            return last_sequence, receipt_count
+
+        last_sequence, receipt_count = await _canonical_sql(uow_factory, read_state)
+        assert last_sequence == 1
+        assert receipt_count == 1
+
+    await _canonical_await(uow_factory, exercise())
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("lockout_case", ["guest_identity_base"], indirect=True)
 @pytest.mark.parametrize("mutation", ("malformed", "bad_signature", "wrong_inner_device"))
 async def test_core_session_signed_stop_invalid_input_preserves_sequence_before_retry(
-    migrated_sqlcipher_engine,
-    clock,
+    lockout_case: SimpleNamespace,
     mutation: str,
 ) -> None:
-    _keys, uow_factory, _container = _build_sql_identity_container(
-        migrated_sqlcipher_engine,
-        clock,
-    )
+    case = lockout_case
+    assert case.phase == "guest_identity_base"
+    uow_factory = case.factory
+    assert case.custody["factory"] is uow_factory
+    assert case.identity.identity_services is case.services
     signing_key = Ed25519PrivateKey.generate()
     household_id = uuid4()
     device_id = uuid4()
     turn_id = uuid4()
-    now = clock.now()
+    now = case.clock.now()
     stop_input = _new_reachy_stop_input()
-    try:
-        with migrated_sqlcipher_engine.engine.begin() as connection:
+
+    async def exercise() -> None:
+        def seed_context(connection):
             _insert_guest_device_context(
                 connection,
                 household_id=household_id,
@@ -1110,6 +1158,8 @@ async def test_core_session_signed_stop_invalid_input_preserves_sequence_before_
                 now=now,
                 last_sequence=0,
             )
+
+        await _canonical_sql(uow_factory, seed_context, commit=True)
         event = _stop_event(
             household_id=household_id,
             device_id=device_id if mutation != "wrong_inner_device" else uuid4(),
@@ -1150,18 +1200,20 @@ async def test_core_session_signed_stop_invalid_input_preserves_sequence_before_
             )
 
         assert _pending_stop_signal_count(stop_input) == 0
-        with migrated_sqlcipher_engine.engine.connect() as connection:
-            assert (
-                connection.exec_driver_sql(
-                    "SELECT last_sequence FROM devices WHERE id=?",
-                    (str(device_id),),
-                ).scalar_one()
-                == 0
-            )
+
+        def read_state(connection):
+            last_sequence = connection.exec_driver_sql(
+                "SELECT last_sequence FROM devices WHERE id=?",
+                (str(device_id),),
+            ).scalar_one()
             receipt_count = connection.exec_driver_sql(
                 "SELECT count(*) FROM event_receipts"
             ).scalar_one()
-            assert receipt_count == 0
+            return last_sequence, receipt_count
+
+        last_sequence, receipt_count = await _canonical_sql(uow_factory, read_state)
+        assert last_sequence == 0
+        assert receipt_count == 0
 
         retry = _stop_event(
             household_id=household_id,
@@ -1181,19 +1233,21 @@ async def test_core_session_signed_stop_invalid_input_preserves_sequence_before_
         )
         signal = await _receive_stop_signal(stop_input)
         assert signal.signal_id == retry.event_id
-    finally:
-        await uow_factory.aclose()
+
+    await _canonical_await(uow_factory, exercise())
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("lockout_case", ["guest_identity_base"], indirect=True)
 async def test_core_session_signed_presentations_are_decided_per_live_purpose_challenge(
-    migrated_sqlcipher_engine,
-    clock,
+    lockout_case: SimpleNamespace,
 ) -> None:
-    _keys, uow_factory, container = _build_sql_identity_container(
-        migrated_sqlcipher_engine,
-        clock,
-    )
+    case = lockout_case
+    assert case.phase == "guest_identity_base"
+    uow_factory = case.factory
+    assert case.custody["factory"] is uow_factory
+    container = case.identity
+    assert container.identity_services is case.services
     signing_key = Ed25519PrivateKey.generate()
     household_id = uuid4()
     device_id = uuid4()
@@ -1201,9 +1255,10 @@ async def test_core_session_signed_presentations_are_decided_per_live_purpose_ch
     presentation_receipt_ids = (uuid4(), uuid4(), uuid4())
     purposes = ("cloud_stt", "cloud_reasoning", "cloud_tts")
     disclosure_version = "phase1-disclosure-v1"
-    now = clock.now()
-    try:
-        with migrated_sqlcipher_engine.engine.begin() as connection:
+    now = case.clock.now()
+
+    async def exercise() -> None:
+        def insert_context(connection):
             _insert_guest_device_context(
                 connection,
                 household_id=household_id,
@@ -1218,6 +1273,9 @@ async def test_core_session_signed_presentations_are_decided_per_live_purpose_ch
                 session_id=session_id,
                 now=now,
             )
+
+        await _canonical_sql(uow_factory, insert_context, commit=True)
+
         for device_sequence, purpose, presentation_receipt_id in zip(
             (1, 2, 3),
             purposes,
@@ -1265,39 +1323,49 @@ async def test_core_session_signed_presentations_are_decided_per_live_purpose_ch
         assert tuple(item.presentation_receipt_id for item in result.receipts) == (
             presentation_receipt_ids
         )
-        with migrated_sqlcipher_engine.engine.connect() as connection:
+
+        def read_state(connection):
             event_types = tuple(
                 row[0]
                 for row in connection.exec_driver_sql(
                     "SELECT event_type FROM event_receipts ORDER BY device_sequence"
                 ).all()
             )
+            return event_types
+
+        event_types = await _canonical_sql(uow_factory, read_state)
+
         assert event_types == tuple(
             _guest_disclosure_event_type(cast(Any, purpose), disclosure_version)
             for purpose in purposes
         )
-    finally:
-        await uow_factory.aclose()
+
+    await _canonical_await(uow_factory, exercise())
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("lockout_case", ["guest_identity_base"], indirect=True)
 async def test_guest_cloud_ceremony_rechecks_clock_after_delayed_response(
-    migrated_sqlcipher_engine,
-    clock,
+    lockout_case: SimpleNamespace,
 ) -> None:
-    _keys, uow_factory, container = _build_sql_identity_container(
-        migrated_sqlcipher_engine,
-        clock,
-    )
+    case = lockout_case
+    assert case.phase == "guest_identity_base"
+    assert case.custody["factory"] is case.factory
+    assert case.identity.identity_services is case.services
     signing_key = Ed25519PrivateKey.generate()
     household_id = uuid4()
     device_id = uuid4()
     session_id = uuid4()
     presentation_receipt_ids = (uuid4(), uuid4(), uuid4())
     disclosure_version = "phase1-disclosure-v1"
-    now = clock.now()
-    try:
-        with migrated_sqlcipher_engine.engine.begin() as connection:
+    now = case.clock.now()
+    responder_clock = SimpleNamespace(
+        now=case.clock.now,
+        advance=lambda *, seconds: case.clock.advance(seconds),
+    )
+
+    async def exercise():
+        def seed_context(connection):
             _insert_guest_device_context(
                 connection,
                 household_id=household_id,
@@ -1312,8 +1380,10 @@ async def test_guest_cloud_ceremony_rechecks_clock_after_delayed_response(
                 session_id=session_id,
                 now=now,
             )
+
+        await _canonical_sql(case.factory, seed_context, commit=True)
         await _persist_all_presentations_via_core_session(
-            uow_factory=uow_factory,
+            uow_factory=case.factory,
             household_id=household_id,
             device_id=device_id,
             session_id=session_id,
@@ -1323,9 +1393,9 @@ async def test_guest_cloud_ceremony_rechecks_clock_after_delayed_response(
             now=now,
         )
 
-        responder = _AdvancingChallengeResponder(clock, (121,))
+        responder = _AdvancingChallengeResponder(responder_clock, (121,))
         with pytest.raises(ConsentDenied, match="active_guest_disclosure_challenge_required"):
-            await container.identity_services.guest_cloud_consents.accept_session_cloud(
+            await case.services.guest_cloud_consents.accept_session_cloud(
                 household_id,
                 session_id,
                 disclosure_version=disclosure_version,
@@ -1335,7 +1405,8 @@ async def test_guest_cloud_ceremony_rechecks_clock_after_delayed_response(
             )
 
         assert [challenge.purpose for challenge in responder.challenges] == ["cloud_stt"]
-        with migrated_sqlcipher_engine.engine.connect() as connection:
+
+        def read_state(connection):
             challenges = [
                 dict(row._mapping)
                 for row in connection.exec_driver_sql(
@@ -1345,7 +1416,9 @@ async def test_guest_cloud_ceremony_rechecks_clock_after_delayed_response(
             receipts = connection.exec_driver_sql(
                 "SELECT count(*) FROM guest_session_consent_receipts"
             ).scalar_one()
+            return challenges, receipts
 
+        challenges, receipts = await _canonical_sql(case.factory, read_state)
         assert challenges == [
             {
                 "purpose": "cloud_stt",
@@ -1354,28 +1427,33 @@ async def test_guest_cloud_ceremony_rechecks_clock_after_delayed_response(
             }
         ]
         assert receipts == 0
-    finally:
-        await uow_factory.aclose()
+
+    await _canonical_await(case.factory, exercise())
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("lockout_case", ["guest_identity_base"], indirect=True)
 async def test_guest_cloud_ceremony_resamples_clock_before_each_next_challenge(
-    migrated_sqlcipher_engine,
-    clock,
+    lockout_case: SimpleNamespace,
 ) -> None:
-    _keys, uow_factory, container = _build_sql_identity_container(
-        migrated_sqlcipher_engine,
-        clock,
-    )
+    case = lockout_case
+    assert case.phase == "guest_identity_base"
+    assert case.custody["factory"] is case.factory
+    assert case.identity.identity_services is case.services
     signing_key = Ed25519PrivateKey.generate()
     household_id = uuid4()
     device_id = uuid4()
     session_id = uuid4()
     presentation_receipt_ids = (uuid4(), uuid4(), uuid4())
     disclosure_version = "phase1-disclosure-v1"
-    now = clock.now()
-    try:
-        with migrated_sqlcipher_engine.engine.begin() as connection:
+    now = case.clock.now()
+    responder_clock = SimpleNamespace(
+        now=case.clock.now,
+        advance=lambda *, seconds: case.clock.advance(seconds),
+    )
+
+    async def exercise():
+        def seed_context(connection):
             _insert_guest_device_context(
                 connection,
                 household_id=household_id,
@@ -1390,8 +1468,10 @@ async def test_guest_cloud_ceremony_resamples_clock_before_each_next_challenge(
                 session_id=session_id,
                 now=now,
             )
+
+        await _canonical_sql(case.factory, seed_context, commit=True)
         await _persist_all_presentations_via_core_session(
-            uow_factory=uow_factory,
+            uow_factory=case.factory,
             household_id=household_id,
             device_id=device_id,
             session_id=session_id,
@@ -1401,12 +1481,12 @@ async def test_guest_cloud_ceremony_resamples_clock_before_each_next_challenge(
             now=now,
         )
 
-        result = await container.identity_services.guest_cloud_consents.accept_session_cloud(
+        result = await case.services.guest_cloud_consents.accept_session_cloud(
             household_id,
             session_id,
             disclosure_version=disclosure_version,
             presenter=_PresentationSource(presentation_receipt_ids),
-            responder=_AdvancingChallengeResponder(clock, (31, 29, 0)),
+            responder=_AdvancingChallengeResponder(responder_clock, (31, 29, 0)),
             now=now,
         )
 
@@ -1420,11 +1500,12 @@ async def test_guest_cloud_ceremony_resamples_clock_before_each_next_challenge(
             now + timedelta(seconds=60),
             now + timedelta(seconds=60),
         )
-    finally:
-        await uow_factory.aclose()
+
+    await _canonical_await(case.factory, exercise())
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("lockout_case", ["guest_identity_base"], indirect=True)
 @pytest.mark.parametrize(
     "mutation",
     (
@@ -1441,14 +1522,15 @@ async def test_guest_cloud_ceremony_resamples_clock_before_each_next_challenge(
     ),
 )
 async def test_core_session_signed_presentation_rejects_forged_or_unbound_evidence_without_receipts(
-    migrated_sqlcipher_engine,
-    clock,
+    lockout_case: SimpleNamespace,
     mutation: str,
 ) -> None:
-    _keys, uow_factory, container = _build_sql_identity_container(
-        migrated_sqlcipher_engine,
-        clock,
-    )
+    case = lockout_case
+    assert case.phase == "guest_identity_base"
+    uow_factory = case.factory
+    assert case.custody["factory"] is uow_factory
+    container = case.identity
+    assert container.identity_services is case.services
     signing_key = Ed25519PrivateKey.generate()
     household_id = uuid4()
     device_id = uuid4()
@@ -1456,9 +1538,10 @@ async def test_core_session_signed_presentation_rejects_forged_or_unbound_eviden
     presentation_receipt_id = uuid4()
     purpose = "cloud_stt"
     disclosure_version = "phase1-disclosure-v1"
-    now = clock.now()
-    try:
-        with migrated_sqlcipher_engine.engine.begin() as connection:
+    now = case.clock.now()
+
+    async def exercise() -> None:
+        def insert_context(connection):
             _insert_guest_device_context(
                 connection,
                 household_id=household_id,
@@ -1473,6 +1556,9 @@ async def test_core_session_signed_presentation_rejects_forged_or_unbound_eviden
                 session_id=session_id,
                 now=now,
             )
+
+        await _canonical_sql(uow_factory, insert_context, commit=True)
+
         event = _make_guest_disclosure_presented_event(
             household_id=household_id,
             device_id=device_id if mutation != "wrong_inner_device" else uuid4(),
@@ -1516,8 +1602,11 @@ async def test_core_session_signed_presentation_rejects_forged_or_unbound_eviden
                     now=now,
                     raw_frame=raw_frame,
                 )
-            with migrated_sqlcipher_engine.engine.connect() as connection:
+
+            def assert_oversize_state(connection):
                 assert _receipt_counts(connection) == (0, 0, 0)
+
+            await _canonical_sql(uow_factory, assert_oversize_state)
             return
         elif mutation == "outer_sequence_mismatch":
             outer_sequence = 2
@@ -1551,30 +1640,35 @@ async def test_core_session_signed_presentation_rejects_forged_or_unbound_eviden
                 presentation_receipt_id,
                 now,
             )
-        with migrated_sqlcipher_engine.engine.connect() as connection:
+
+        def assert_state(connection):
             assert _receipt_counts(connection) == (0, 0, 0)
-    finally:
-        await uow_factory.aclose()
+
+        await _canonical_sql(uow_factory, assert_state)
+
+    await _canonical_await(uow_factory, exercise())
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("lockout_case", ["guest_identity_base"], indirect=True)
 @pytest.mark.parametrize("device_state", ("revoked", "missing"))
 async def test_core_session_signed_presentation_rejects_missing_or_revoked_db_device(
-    migrated_sqlcipher_engine,
-    clock,
+    lockout_case: SimpleNamespace,
     device_state: str,
 ) -> None:
-    _keys, uow_factory, _container = _build_sql_identity_container(
-        migrated_sqlcipher_engine,
-        clock,
-    )
+    case = lockout_case
+    assert case.phase == "guest_identity_base"
+    uow_factory = case.factory
+    assert case.custody["factory"] is uow_factory
+    assert case.identity.identity_services is case.services
     signing_key = Ed25519PrivateKey.generate()
     household_id = uuid4()
     device_id = uuid4()
     session_id = uuid4()
-    now = clock.now()
-    try:
-        with migrated_sqlcipher_engine.engine.begin() as connection:
+    now = case.clock.now()
+
+    async def exercise() -> None:
+        def insert_context(connection):
             if device_state == "revoked":
                 _insert_guest_device_context(
                     connection,
@@ -1593,13 +1687,34 @@ async def test_core_session_signed_presentation_rejects_missing_or_revoked_db_de
                     "VALUES (?,?,?,?)",
                     (str(household_id), b"label", "Asia/Singapore", utc_storage(now)),
                 )
-            _insert_active_session(
-                connection,
-                household_id=household_id,
-                device_id=device_id,
-                session_id=session_id,
-                now=now,
-            )
+            if device_state == "revoked":
+                _insert_active_session(
+                    connection,
+                    household_id=household_id,
+                    device_id=device_id,
+                    session_id=session_id,
+                    now=now,
+                )
+            # No valid session can reference a missing device. The real sequence
+            # store rejects that device before it can persist the signed event.
+
+        await _canonical_sql(uow_factory, insert_context, commit=True)
+
+        def read_preconditions(connection):
+            foreign_keys = connection.exec_driver_sql("PRAGMA foreign_keys").scalar_one()
+            device_count = connection.exec_driver_sql(
+                "SELECT count(*) FROM devices WHERE id=?", (str(device_id),)
+            ).scalar_one()
+            session_count = connection.exec_driver_sql(
+                "SELECT count(*) FROM sessions WHERE id=?", (str(session_id),)
+            ).scalar_one()
+            return foreign_keys, device_count, session_count
+
+        foreign_keys, device_count, session_count = await _canonical_sql(
+            uow_factory, read_preconditions
+        )
+        assert foreign_keys == 1
+        assert (device_count, session_count) == ((1, 1) if device_state == "revoked" else (0, 0))
 
         with pytest.raises(ValueError, match="replayed device sequence"):
             await _persist_presentation_via_core_session(
@@ -1614,29 +1729,32 @@ async def test_core_session_signed_presentation_rejects_missing_or_revoked_db_de
                 device_sequence=1,
                 now=now,
             )
-        with migrated_sqlcipher_engine.engine.connect() as connection:
-            assert _receipt_counts(connection) == (0, 0, 0)
-    finally:
-        await uow_factory.aclose()
+        counts = await _canonical_sql(uow_factory, _receipt_counts)
+        assert counts == (0, 0, 0)
+
+    await _canonical_await(uow_factory, exercise())
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("lockout_case", ["guest_identity_base"], indirect=True)
 async def test_core_session_signed_presentation_replay_rejects_outer_or_device_sequence_duplicates(
-    migrated_sqlcipher_engine,
-    clock,
+    lockout_case: SimpleNamespace,
 ) -> None:
-    _keys, uow_factory, _container = _build_sql_identity_container(
-        migrated_sqlcipher_engine,
-        clock,
-    )
+    case = lockout_case
+    assert case.phase == "guest_identity_base"
+    uow_factory = case.factory
+    assert case.custody["factory"] is uow_factory
+    container = case.identity
+    assert container.identity_services is case.services
     signing_key = Ed25519PrivateKey.generate()
     household_id = uuid4()
     device_id = uuid4()
     session_id = uuid4()
     presentation_receipt_id = uuid4()
-    now = clock.now()
-    try:
-        with migrated_sqlcipher_engine.engine.begin() as connection:
+    now = case.clock.now()
+
+    async def exercise() -> None:
+        def insert_context(connection):
             _insert_guest_device_context(
                 connection,
                 household_id=household_id,
@@ -1651,6 +1769,9 @@ async def test_core_session_signed_presentation_replay_rejects_outer_or_device_s
                 session_id=session_id,
                 now=now,
             )
+
+        await _canonical_sql(uow_factory, insert_context, commit=True)
+
         await _persist_presentation_via_core_session(
             uow_factory=uow_factory,
             household_id=household_id,
@@ -1690,33 +1811,39 @@ async def test_core_session_signed_presentation_replay_rejects_outer_or_device_s
                 device_sequence=1,
                 now=now,
             )
-        with migrated_sqlcipher_engine.engine.connect() as connection:
+
+        def assert_state(connection):
             receipt_count = connection.exec_driver_sql(
                 "SELECT count(*) FROM event_receipts"
             ).scalar_one()
             assert receipt_count == 1
-    finally:
-        await uow_factory.aclose()
+
+        await _canonical_sql(uow_factory, assert_state)
+
+    await _canonical_await(uow_factory, exercise())
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("lockout_case", ["guest_identity_base"], indirect=True)
 async def test_signed_mid_sequence_failure_preserves_only_earlier_committed_purpose(
-    migrated_sqlcipher_engine,
-    clock,
+    lockout_case: SimpleNamespace,
 ) -> None:
-    _keys, uow_factory, container = _build_sql_identity_container(
-        migrated_sqlcipher_engine,
-        clock,
-    )
+    case = lockout_case
+    assert case.phase == "guest_identity_base"
+    uow_factory = case.factory
+    assert case.custody["factory"] is uow_factory
+    container = case.identity
+    assert container.identity_services is case.services
     signing_key = Ed25519PrivateKey.generate()
     household_id = uuid4()
     device_id = uuid4()
     session_id = uuid4()
     presentation_receipt_ids = (uuid4(), uuid4(), uuid4())
     disclosure_version = "phase1-disclosure-v1"
-    now = clock.now()
-    try:
-        with migrated_sqlcipher_engine.engine.begin() as connection:
+    now = case.clock.now()
+
+    async def exercise() -> None:
+        def insert_context(connection):
             _insert_guest_device_context(
                 connection,
                 household_id=household_id,
@@ -1731,6 +1858,9 @@ async def test_signed_mid_sequence_failure_preserves_only_earlier_committed_purp
                 session_id=session_id,
                 now=now,
             )
+
+        await _canonical_sql(uow_factory, insert_context, commit=True)
+
         await _persist_presentation_via_core_session(
             uow_factory=uow_factory,
             household_id=household_id,
@@ -1754,7 +1884,7 @@ async def test_signed_mid_sequence_failure_preserves_only_earlier_committed_purp
                 now=now,
             )
 
-        with migrated_sqlcipher_engine.engine.connect() as connection:
+        def read_state(connection):
             challenges = [
                 dict(row._mapping)
                 for row in connection.exec_driver_sql(
@@ -1768,6 +1898,9 @@ async def test_signed_mid_sequence_failure_preserves_only_earlier_committed_purp
                     "FROM guest_session_consent_receipts ORDER BY issued_at,id"
                 ).all()
             ]
+            return challenges, receipts
+
+        challenges, receipts = await _canonical_sql(uow_factory, read_state)
 
         assert challenges == [{"purpose": "cloud_stt", "state": "accepted"}]
         assert receipts == [
@@ -1777,5 +1910,5 @@ async def test_signed_mid_sequence_failure_preserves_only_earlier_committed_purp
                 "granted": 1,
             }
         ]
-    finally:
-        await uow_factory.aclose()
+
+    await _canonical_await(uow_factory, exercise())

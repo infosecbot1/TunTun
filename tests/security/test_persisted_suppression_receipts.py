@@ -28,13 +28,13 @@ from tuntun_core.adapters.sqlcipher.engine import create_sqlcipher_engine
 from tuntun_core.bootstrap.action_memory import build_sqlcipher_action_memory_runtime
 from tuntun_core.bootstrap.container import (
     build_task1_identity_container,
-    build_task1_sqlcipher_uow_factory,
 )
 from tuntun_core.services.actions.parameter_binding import ActionParameterBindingVerifier
 from tuntun_core.services.actions.receipts import ActionReceiptValidator
 from tuntun_core.services.auth.local import LocalCredentialBootstrapService
 from tuntun_core.services.budget.evidence import BudgetEvidenceService
 from tuntun_core.services.identity.runtime import Task1IdentityKeyBundle
+from tuntun_core.services.storage_time import utc_storage
 
 from scripts.security_gate import (
     Finding,
@@ -43,16 +43,20 @@ from scripts.security_gate import (
     ReleaseCandidateBinding,
     main,
 )
-from tests.identity_support import task1_test_identity_keys
+from tests.fixtures.owner_lockout_custody import owner_original
+from tests.identity_support import (
+    build_test_task1_accounting_factory,
+    task1_test_identity_keys,
+)
 from tests.integration.actions.test_external_execution import (
     _NOW,
-    _build_environment,
     _Clock,
     _seed_owner_authority,
 )
+from tests.owner_lockout_support import _canonical_await, _canonical_sql
 
-_PARAMETER_ROOT = bytes(range(32))
-_PARAMETER_KEY_ID = "action-parameters-root-test-v1"
+pytest_plugins = ("tests.owner_lockout_support",)
+
 _PASSKEY_SECRET = "suppression-passkey-secret-0123456789-ABCDEFG"
 _CANDIDATE_COMMIT = "a" * 40
 _DATABASE_KEY = bytes(range(32))
@@ -140,11 +144,12 @@ async def _executed_production_suppression_database(tmp_path: Path) -> SimpleNam
     issued_at = datetime.now(UTC) - timedelta(minutes=1)
     expires_at = issued_at + timedelta(days=1)
     clock = _Clock(issued_at)
-    factory = build_task1_sqlcipher_uow_factory(engine, clock, keys)
+    factory, budget_guard = build_test_task1_accounting_factory(engine, clock, keys)
     identity = build_task1_identity_container(
         factory,
         clock,
         keys,
+        budget_guard=budget_guard,
         action_authorities_installed=True,
     )
     action_memory = build_sqlcipher_action_memory_runtime(
@@ -295,12 +300,17 @@ async def _executed_production_suppression_database(tmp_path: Path) -> SimpleNam
         engine.dispose()
 
 
-async def _executed_suppression(engine: object) -> SimpleNamespace:
-    household_id, subject_id, session_id = _seed_owner_authority(engine)
-    environment = _build_environment(engine)
+async def _executed_suppression(case: SimpleNamespace) -> SimpleNamespace:
+    assert case.phase == "action_evidence"
+    assert case.custody["factory"] is case.factory
+    assert case.evidence.authentication is case.authentication
+    case.authentication.require_uow_factory(case.factory)
+    household_id, subject_id = case.household_id, case.owner_subject_id
+    device_id, session_id = uuid4(), uuid4()
+    evidence = case.evidence
     finding = Finding("S-17", "f" * 64, "high", "failed_authentication")
-    issued_at = _NOW
-    expires_at = _NOW + timedelta(days=1)
+    issued_at = case.clock.now()
+    expires_at = issued_at + timedelta(days=1)
     parameters = {
         "candidate_commit": _CANDIDATE_COMMIT,
         "candidate_version": "p1-r0",
@@ -313,8 +323,8 @@ async def _executed_suppression(engine: object) -> SimpleNamespace:
         "suppression_issued_at": issued_at.isoformat().replace("+00:00", "Z"),
     }
     parameter_commitment = commit_private(
-        _PARAMETER_ROOT,
-        _PARAMETER_KEY_ID,
+        case.keys.action_parameters.root_key,
+        case.keys.action_parameters.key_id,
         "action.parameters",
         rfc8785.dumps(parameters),
     )
@@ -333,7 +343,7 @@ async def _executed_suppression(engine: object) -> SimpleNamespace:
         resource_id=security_finding_resource_id(finding.finding_id),
         parameters_commitment=parameter_commitment,
         uncertainty_micros=0,
-        expires_at=_NOW + timedelta(minutes=5),
+        expires_at=issued_at + timedelta(minutes=5),
         idempotency_key=uuid4(),
         finding_id=finding.finding_id,
         finding_fingerprint=finding.fingerprint,
@@ -345,22 +355,57 @@ async def _executed_suppression(engine: object) -> SimpleNamespace:
         suppression_issued_at=issued_at,
         suppression_expires_at=expires_at,
     )
-    async with environment.factory() as uow:
-        source_receipt_id = await environment.source_receipts.issue_in_uow(
+
+    def seed_session(tx):
+        now = utc_storage(issued_at)
+        tx.exec_driver_sql(
+            "INSERT INTO devices "
+            "(id,household_id,kind,certificate_fingerprint,signing_public_key,"
+            "signing_key_id,last_sequence,paired_at,revoked_at) "
+            "VALUES (?,?,?,?,?,?,0,?,NULL)",
+            (
+                str(device_id),
+                str(household_id),
+                "reachy-mini",
+                f"fixture-{device_id}",
+                b"p" * 32,
+                "reachy-signing-test-v1",
+                now,
+            ),
+        )
+        tx.exec_driver_sql(
+            "INSERT INTO sessions "
+            "(id,household_id,device_id,state,speaker_subject_id,opened_at,"
+            "last_activity_at,closed_at) VALUES (?,?,?,?,?,?,?,NULL)",
+            (
+                str(session_id),
+                str(household_id),
+                str(device_id),
+                "active",
+                str(subject_id),
+                now,
+                now,
+            ),
+        )
+
+    async with owner_original(case.factory) as uow:
+        await uow.run_sync(seed_session)
+        source_receipt_id = await evidence.local_action_sources.issue_in_uow(
             uow,
             context,
             origin="local",
         )
         await uow.commit()
-    environment.provenance.attach_local(
+    evidence.action_provenance.attach_local(
         draft,
         context,
         source_receipt_id=source_receipt_id,
         origin="local",
     )
-    proposal = await environment.proposals.stage(draft, context)
+    proposal = await evidence.action_proposals.stage(draft, context)
 
-    bootstrap = LocalCredentialBootstrapService(environment.authentication)
+    # Existing offline/test local credential flow, not a WebAuthn ceremony.
+    bootstrap = LocalCredentialBootstrapService(case.authentication)
     await bootstrap.provision_credential(
         household_id=household_id,
         subject_id=subject_id,
@@ -368,18 +413,18 @@ async def _executed_suppression(engine: object) -> SimpleNamespace:
         capability="owner_admin",
         secret=_PASSKEY_SECRET,
     )
-    challenge = await environment.authentication.start(
+    challenge = await case.authentication.start(
         AuthenticationRequest(
             subject_id=subject_id,
             binding=proposal.validated.binding,
             requested_assurance=AssuranceLevel.PASSKEY_VERIFIED,
         )
     )
-    grant = await environment.authentication.verify(
+    grant = await case.authentication.verify(
         AuthenticationResponse(
             challenge_id=challenge.challenge_id,
             response=_PASSKEY_SECRET,
-            occurred_at=_NOW,
+            occurred_at=issued_at,
         )
     )
     receipt = ActionReceipt(
@@ -392,10 +437,10 @@ async def _executed_suppression(engine: object) -> SimpleNamespace:
         idempotency_key=proposal.validated.binding.idempotency_key,
         outcome="executed",
         reason_code="security.finding.suppress.executed",
-        occurred_at=_NOW,
+        occurred_at=issued_at,
     )
-    async with environment.factory() as uow:
-        auth = await environment.authentication.consume_in_uow(
+    async with owner_original(case.factory) as uow:
+        auth = await case.authentication.consume_in_uow(
             uow,
             grant.grant_id,
             proposal.validated.binding,
@@ -405,16 +450,16 @@ async def _executed_suppression(engine: object) -> SimpleNamespace:
             proposal_id=proposal.proposal_id,
             grant_id=grant.grant_id,
             provider_name="phase1_external_services",
-            now=_NOW,
+            now=issued_at,
         )
         assert created is True
-        claim = await uow.action_execution_claims.mark_sent(claim.claim_id, _NOW)
+        claim = await uow.action_execution_claims.mark_sent(claim.claim_id, issued_at)
         stored_receipt, inserted = await uow.action_receipts.add_or_get_exact(receipt)
         assert inserted is True
         await uow.action_execution_claims.mark_succeeded(
             claim.claim_id,
             stored_receipt.receipt_id,
-            _NOW,
+            issued_at,
         )
         await uow.action_proposals.mark_executed(
             proposal.proposal_id,
@@ -440,42 +485,53 @@ async def _executed_suppression(engine: object) -> SimpleNamespace:
         suppression,
     )
     verifier = PersistedSuppressionReceiptVerifier(
-        uow_factory=environment.factory,
-        proposals=environment.proposals,
-        authentication=environment.authentication,
+        uow_factory=case.factory,
+        proposals=evidence.action_proposals,
+        authentication=case.authentication,
         parameter_verifier=ActionParameterBindingVerifier(
-            _PARAMETER_ROOT,
-            key_id=_PARAMETER_KEY_ID,
+            case.keys.action_parameters.root_key,
+            key_id=case.keys.action_parameters.key_id,
         ),
         receipt_validator=ActionReceiptValidator(),
         action_policy_version="phase1-v1",
     )
     return SimpleNamespace(
-        environment=environment,
         finding=finding,
         suppression=suppression,
         verifier=verifier,
         receipt=receipt,
+        grant_id=grant.grant_id,
     )
 
 
+async def _positive_suppression_read_only(case: SimpleNamespace, state: SimpleNamespace):
+    before = await _canonical_await(case.factory, case.snapshot())
+    auth = await _canonical_await(
+        case.factory,
+        state.verifier.verify(state.suppression, state.finding, "1.0", case.clock.now()),
+    )
+    assert auth.grant_id == state.grant_id
+    assert await _canonical_await(case.factory, case.snapshot()) == before
+    return auth
+
+
 @pytest.mark.asyncio
+@pytest.mark.parametrize("lockout_case", ["action_evidence"], indirect=True)
 async def test_persisted_suppression_reopens_exact_owner_passkey_execution_chain(
-    migrated_sqlcipher_engine: object,
+    lockout_case: SimpleNamespace,
 ) -> None:
-    state = await _executed_suppression(migrated_sqlcipher_engine.engine)
-    try:
-        auth = await state.verifier.verify(state.suppression, state.finding, "1.0", _NOW)
+    case = lockout_case
+    state = await _canonical_await(case.factory, _executed_suppression(case))
+    auth = await _positive_suppression_read_only(case, state)
 
-        assert auth.assurance is AssuranceLevel.PASSKEY_VERIFIED
-        assert auth.assurance_source == "passkey"
-        assert auth.binding.action_name == "security.finding.suppress"
-        assert auth.binding.policy_version == "phase1-v1"
-    finally:
-        await state.environment.factory.aclose()
+    assert auth.assurance is AssuranceLevel.PASSKEY_VERIFIED
+    assert auth.assurance_source == "passkey"
+    assert auth.binding.action_name == "security.finding.suppress"
+    assert auth.binding.policy_version == "phase1-v1"
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("lockout_case", ["action_evidence"], indirect=True)
 @pytest.mark.parametrize(
     ("field", "replacement"),
     [
@@ -488,38 +544,45 @@ async def test_persisted_suppression_reopens_exact_owner_passkey_execution_chain
     ],
 )
 async def test_persisted_suppression_rejects_every_caller_binding_change(
-    migrated_sqlcipher_engine: object,
+    lockout_case: SimpleNamespace,
     field: str,
     replacement: object,
 ) -> None:
-    state = await _executed_suppression(migrated_sqlcipher_engine.engine)
-    try:
-        suppression = state.suppression.__class__(
-            **(
-                {
-                    name: getattr(state.suppression, name)
-                    for name in state.suppression.__dataclass_fields__
-                }
-                | {field: replacement}
-            )
+    case = lockout_case
+    state = await _canonical_await(case.factory, _executed_suppression(case))
+    await _positive_suppression_read_only(case, state)
+    if isinstance(replacement, datetime):
+        replacement = case.clock.now() + (replacement - _NOW)
+    suppression = state.suppression.__class__(
+        **(
+            {
+                name: getattr(state.suppression, name)
+                for name in state.suppression.__dataclass_fields__
+            }
+            | {field: replacement}
         )
-        finding = state.finding
-        if field in {"finding_id", "finding_fingerprint"}:
-            finding = Finding(
-                suppression.finding_id,
-                suppression.finding_fingerprint,
-                state.finding.severity,
-                state.finding.code,
-                suppression,
-            )
+    )
+    finding = state.finding
+    if field in {"finding_id", "finding_fingerprint"}:
+        finding = Finding(
+            suppression.finding_id,
+            suppression.finding_fingerprint,
+            state.finding.severity,
+            state.finding.code,
+            suppression,
+        )
 
-        with pytest.raises(PermissionError, match="suppression receipt"):
-            await state.verifier.verify(suppression, finding, "1.0", _NOW)
-    finally:
-        await state.environment.factory.aclose()
+    before = await _canonical_await(case.factory, case.snapshot())
+    with pytest.raises(PermissionError, match="suppression receipt"):
+        await _canonical_await(
+            case.factory,
+            state.verifier.verify(suppression, finding, "1.0", case.clock.now()),
+        )
+    assert await _canonical_await(case.factory, case.snapshot()) == before
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("lockout_case", ["action_evidence"], indirect=True)
 @pytest.mark.parametrize(
     "mutation",
     [
@@ -531,90 +594,111 @@ async def test_persisted_suppression_rejects_every_caller_binding_change(
     ],
 )
 async def test_persisted_suppression_rejects_tampered_or_revoked_authority(
-    migrated_sqlcipher_engine: object,
+    lockout_case: SimpleNamespace,
     mutation: str,
 ) -> None:
-    state = await _executed_suppression(migrated_sqlcipher_engine.engine)
-    engine = migrated_sqlcipher_engine.engine
-    try:
-        with engine.begin() as connection:
-            if mutation == "receipt_hmac":
-                connection.exec_driver_sql(
-                    "UPDATE action_receipts SET receipt_hmac=? WHERE id=?",
-                    (b"x" * 32, str(state.receipt.receipt_id)),
-                )
-            elif mutation == "claim_hmac":
-                connection.exec_driver_sql(
-                    "UPDATE action_execution_claims SET claim_hmac=? WHERE receipt_id=?",
-                    (b"x" * 32, str(state.receipt.receipt_id)),
-                )
-            elif mutation == "grant_binding_hmac":
-                connection.exec_driver_sql(
-                    "UPDATE authentication_grants SET binding_hmac=?",
-                    (b"x" * 32,),
-                )
-            elif mutation == "proposal_ciphertext":
-                connection.exec_driver_sql(
-                    "UPDATE action_proposals SET draft_ciphertext=? WHERE execution_receipt_id=?",
-                    (b"x" * 32, str(state.receipt.receipt_id)),
-                )
-            else:
-                connection.exec_driver_sql("DELETE FROM current_owner_authority")
+    case = lockout_case
+    state = await _canonical_await(case.factory, _executed_suppression(case))
+    await _positive_suppression_read_only(case, state)
 
-        with pytest.raises(PermissionError, match="suppression receipt"):
-            await state.verifier.verify(state.suppression, state.finding, "1.0", _NOW)
-    finally:
-        await state.environment.factory.aclose()
-
-
-@pytest.mark.asyncio
-async def test_persisted_suppression_rejects_policy_substitution(
-    migrated_sqlcipher_engine: object,
-) -> None:
-    state = await _executed_suppression(migrated_sqlcipher_engine.engine)
-    try:
-        with pytest.raises(PermissionError, match="suppression receipt"):
-            await state.verifier.verify(state.suppression, state.finding, "2.0", _NOW)
-
-        with pytest.raises(TypeError, match="suppression receipt verifier"):
-            PersistedSuppressionReceiptVerifier(
-                uow_factory=state.environment.factory,
-                proposals=state.environment.proposals,
-                authentication=state.environment.authentication,
-                parameter_verifier=ActionParameterBindingVerifier(
-                    _PARAMETER_ROOT,
-                    key_id=_PARAMETER_KEY_ID,
-                ),
-                receipt_validator=ActionReceiptValidator(),
-                action_policy_version="phase1-v2",
+    def mutate(tx):
+        if mutation == "receipt_hmac":
+            result = tx.exec_driver_sql(
+                "UPDATE action_receipts SET receipt_hmac=? WHERE id=?",
+                (b"x" * 32, str(state.receipt.receipt_id)),
             )
-    finally:
-        await state.environment.factory.aclose()
+        elif mutation == "claim_hmac":
+            result = tx.exec_driver_sql(
+                "UPDATE action_execution_claims SET claim_hmac=? WHERE receipt_id=?",
+                (b"x" * 32, str(state.receipt.receipt_id)),
+            )
+        elif mutation == "grant_binding_hmac":
+            result = tx.exec_driver_sql(
+                "UPDATE authentication_grants SET binding_hmac=? WHERE id=?",
+                (b"x" * 32, str(state.grant_id)),
+            )
+        elif mutation == "proposal_ciphertext":
+            result = tx.exec_driver_sql(
+                "UPDATE action_proposals SET draft_ciphertext=? WHERE execution_receipt_id=?",
+                (b"x" * 32, str(state.receipt.receipt_id)),
+            )
+        else:
+            result = tx.exec_driver_sql(
+                "DELETE FROM current_owner_authority WHERE household_id=? AND subject_id=?",
+                (str(case.household_id), str(case.owner_subject_id)),
+            )
+        return result.rowcount
+
+    assert (
+        await _canonical_await(case.factory, _canonical_sql(case.factory, mutate, commit=True)) == 1
+    )
+    before = await _canonical_await(case.factory, case.snapshot())
+    with pytest.raises(PermissionError, match="suppression receipt"):
+        await _canonical_await(
+            case.factory,
+            state.verifier.verify(state.suppression, state.finding, "1.0", case.clock.now()),
+        )
+    assert await _canonical_await(case.factory, case.snapshot()) == before
 
 
 @pytest.mark.asyncio
-async def test_persisted_suppression_rejects_old_candidate_replay(
-    migrated_sqlcipher_engine: object,
+@pytest.mark.parametrize("lockout_case", ["action_evidence"], indirect=True)
+async def test_persisted_suppression_rejects_policy_substitution(
+    lockout_case: SimpleNamespace,
 ) -> None:
-    state = await _executed_suppression(migrated_sqlcipher_engine.engine)
-    try:
-        verifier = PersistedSuppressionReceiptVerifier(
-            uow_factory=state.environment.factory,
-            proposals=state.environment.proposals,
-            authentication=state.environment.authentication,
-            parameter_verifier=ActionParameterBindingVerifier(
-                _PARAMETER_ROOT,
-                key_id=_PARAMETER_KEY_ID,
-            ),
-            receipt_validator=ActionReceiptValidator(),
-            action_policy_version="phase1-v1",
-            current_candidate=ReleaseCandidateBinding("p1-r1", "b" * 40),
+    case = lockout_case
+    state = await _canonical_await(case.factory, _executed_suppression(case))
+    await _positive_suppression_read_only(case, state)
+    before = await _canonical_await(case.factory, case.snapshot())
+    with pytest.raises(PermissionError, match="suppression receipt"):
+        await _canonical_await(
+            case.factory,
+            state.verifier.verify(state.suppression, state.finding, "2.0", case.clock.now()),
         )
 
-        with pytest.raises(PermissionError, match="suppression receipt"):
-            await verifier.verify(state.suppression, state.finding, "1.0", _NOW)
-    finally:
-        await state.environment.factory.aclose()
+    with pytest.raises(TypeError, match="suppression receipt verifier"):
+        PersistedSuppressionReceiptVerifier(
+            uow_factory=case.factory,
+            proposals=case.evidence.action_proposals,
+            authentication=case.authentication,
+            parameter_verifier=ActionParameterBindingVerifier(
+                case.keys.action_parameters.root_key,
+                key_id=case.keys.action_parameters.key_id,
+            ),
+            receipt_validator=ActionReceiptValidator(),
+            action_policy_version="phase1-v2",
+        )
+    assert await _canonical_await(case.factory, case.snapshot()) == before
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("lockout_case", ["action_evidence"], indirect=True)
+async def test_persisted_suppression_rejects_old_candidate_replay(
+    lockout_case: SimpleNamespace,
+) -> None:
+    case = lockout_case
+    state = await _canonical_await(case.factory, _executed_suppression(case))
+    await _positive_suppression_read_only(case, state)
+    verifier = PersistedSuppressionReceiptVerifier(
+        uow_factory=case.factory,
+        proposals=case.evidence.action_proposals,
+        authentication=case.authentication,
+        parameter_verifier=ActionParameterBindingVerifier(
+            case.keys.action_parameters.root_key,
+            key_id=case.keys.action_parameters.key_id,
+        ),
+        receipt_validator=ActionReceiptValidator(),
+        action_policy_version="phase1-v1",
+        current_candidate=ReleaseCandidateBinding("p1-r1", "b" * 40),
+    )
+
+    before = await _canonical_await(case.factory, case.snapshot())
+    with pytest.raises(PermissionError, match="suppression receipt"):
+        await _canonical_await(
+            case.factory,
+            verifier.verify(state.suppression, state.finding, "1.0", case.clock.now()),
+        )
+    assert await _canonical_await(case.factory, case.snapshot()) == before
 
 
 def test_security_gate_cli_reopens_production_suppression_authority(

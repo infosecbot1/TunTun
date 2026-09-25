@@ -31,6 +31,9 @@ from tuntun_contracts.policy import AssuranceLevel, AuthContext, CurrentOwnerAut
 from tuntun_contracts.provider import RouteAuthorizationRequest, Sensitivity
 from tuntun_core.adapters.sqlcipher.async_unit_of_work import AsyncUnitOfWorkFactory
 from tuntun_core.adapters.sqlcipher.foundation_0001 import FOUNDATION_0001_METADATA
+from tuntun_core.adapters.sqlcipher.identity_repositories import (
+    task1_revocation_accounting_repository_facades,
+)
 from tuntun_core.adapters.sqlcipher.profile_crypto import ProfileCrypto
 from tuntun_core.adapters.sqlcipher.subject_revocation_effect_repository import (
     DownstreamEffectReceipt,
@@ -76,6 +79,12 @@ from tuntun_core.services.actions.parameter_binding import (
     profile_persona_parameters,
     profile_revoke_parameters,
 )
+from tuntun_core.services.auth.local import ClockPort as LocalAuthenticationClockPort
+from tuntun_core.services.auth.local import LocalAuthenticationService
+from tuntun_core.services.auth.owner_lockout_records import OwnerLockoutQualificationV1
+from tuntun_core.services.budget.catalog import FxRecord, PriceCatalog, PriceRecord
+from tuntun_core.services.budget.evidence import BudgetEvidenceService
+from tuntun_core.services.budget.guard import BudgetGuard
 from tuntun_core.services.identity.consent import (
     AuthenticationPort,
     ConsentDenied,
@@ -161,6 +170,112 @@ def task1_test_identity_keys() -> Task1IdentityKeyBundle:
             _task1_test_root(129),
             "task1-audit-payload-test-v1",
         ),
+    )
+
+
+class _SyntheticCurrentProviderReviews:
+    def require_current(self, uow, provider, model, purpose, now) -> None:
+        del uow, provider, model, purpose, now
+
+
+def build_test_local_authentication(
+    factory: AsyncUnitOfWorkFactory,
+    clock: LocalAuthenticationClockPort,
+    keys: Task1IdentityKeyBundle,
+) -> LocalAuthenticationService:
+    """Compose real local auth without identity writers or factory allocation."""
+    authentication = LocalAuthenticationService(
+        cast(IdentityUnitOfWorkFactory, factory),
+        clock,
+        ActionBindingVerifier(),
+        ActionParameterBindingVerifier(
+            keys.action_parameters.root_key,
+            key_id=keys.action_parameters.key_id,
+        ),
+        secret_root=keys.receipt.root_key,
+        secret_key_id=keys.receipt.key_id,
+        binding_root=keys.action_parameters.root_key,
+        binding_key_id=keys.action_parameters.key_id,
+    )
+    authentication.require_uow_factory(factory)
+    return authentication
+
+
+def build_test_task1_accounting_factory(
+    engine: sa.Engine,
+    clock,
+    keys: Task1IdentityKeyBundle,
+) -> tuple[AsyncUnitOfWorkFactory, BudgetGuard]:
+    """Build an authentic BudgetGuard before immutable accounting-facade registration."""
+    factory = build_task1_sqlcipher_uow_factory(engine, clock, keys)
+    guard = build_test_budget_guard(factory, clock, keys)
+    factory.register_repository_facades(
+        task1_revocation_accounting_repository_facades(clock.now, guard)
+    )
+    return factory, guard
+
+
+def build_test_budget_guard(
+    factory: AsyncUnitOfWorkFactory,
+    clock,
+    keys: Task1IdentityKeyBundle,
+) -> BudgetGuard:
+    """Build the authentic synthetic guard without registering accounting facades."""
+    now = clock.now()
+    catalog = PriceCatalog(
+        prices=(
+            PriceRecord(
+                provider="openai",
+                model="gpt-5.6-sol",
+                category="web_search",
+                native_currency="USD",
+                input_micro_usd_per_million=4_000_000,
+                output_micro_usd_per_million=20_000_000,
+                audio_micro_usd_per_minute=0,
+                web_search_micro_usd_per_call=10_000,
+                primary_accounting_basis="provider_reported_exact",
+                missing_evidence_policy="conservative_full_reservation",
+                pricing_version="openai-web-search-test-v1",
+                effective_at=now - timedelta(days=1),
+                expires_at=now + timedelta(days=3650),
+                source_url="https://example.invalid/test-pricing",
+                source_sha256="d" * 64,
+            ),
+            PriceRecord(
+                provider="openai",
+                model="gpt-5.6-sol",
+                category="llm",
+                native_currency="USD",
+                input_micro_usd_per_million=4_000_000,
+                output_micro_usd_per_million=20_000_000,
+                audio_micro_usd_per_minute=0,
+                web_search_micro_usd_per_call=0,
+                primary_accounting_basis="provider_reported_exact",
+                missing_evidence_policy="freeze_unknown_overage",
+                pricing_version="openai-llm-test-v1",
+                effective_at=now - timedelta(days=1),
+                expires_at=now + timedelta(days=3650),
+                source_url="https://example.invalid/test-pricing",
+                source_sha256="d" * 64,
+            ),
+        ),
+        fx=FxRecord(
+            micros_sgd_per_usd=1_500_000,
+            fx_version="test-fx-v1",
+            effective_at=now - timedelta(days=1),
+            expires_at=now + timedelta(days=3650),
+            source="test",
+            source_sha256="e" * 64,
+        ),
+    )
+    return BudgetGuard(
+        factory,
+        clock,
+        catalog,
+        _SyntheticCurrentProviderReviews(),
+        BudgetEvidenceService(keys.receipt.root_key, keys.receipt.key_id, clock),
+        hard_limit=150_000_000,
+        soft_limit=100_000_000,
     )
 
 
@@ -385,6 +500,36 @@ class IdentityStoreSnapshot(TypedDict):
     current_owner_generation: int
 
 
+class UnqualifiedIdentityFamilyGuard:
+    """Protocol-only fixture: no genuine recovery producer, therefore no allows."""
+
+    def __init__(
+        self,
+        factory: IdentityUnitOfWorkFactory,
+        mutation_scope: ProfileMutationScopePort,
+    ) -> None:
+        self._factory = factory
+        self._scope = mutation_scope
+        self.calls: list[tuple[IdentityUnitOfWork, UUID, UUID, datetime]] = []
+
+    def require_uow_factory(self, factory: object) -> None:
+        if factory is not self._factory:
+            raise TypeError("owner_lockout_family_fixture_factory_mismatch")
+
+    async def require_lockout_recovery_qualified_in_uow(
+        self,
+        uow: IdentityUnitOfWork,
+        *,
+        household_id: UUID,
+        owner_subject_id: UUID,
+        now: datetime,
+    ) -> OwnerLockoutQualificationV1:
+        if self._scope.require_active_uow() is not uow:
+            raise RuntimeError("owner_lockout_family_fixture_original_mismatch")
+        self.calls.append((uow, household_id, owner_subject_id, now))
+        raise PermissionError("owner_lockout_family_fixture_qualification_required")
+
+
 class InMemoryIdentityStore:
     def __init__(self) -> None:
         self.clock = FakeClock()
@@ -444,6 +589,7 @@ class InMemoryIdentityStore:
         identity_uow_factory = cast(IdentityUnitOfWorkFactory, self.uow_factory)
         consent_scope = cast(ConsentMutationScopePort, self.scope)
         profile_scope = cast(ProfileMutationScopePort, self.scope)
+        self.lockout_family = UnqualifiedIdentityFamilyGuard(identity_uow_factory, profile_scope)
         self.consent_service = ConsentService(
             identity_uow_factory,
             consent_scope,
@@ -462,6 +608,8 @@ class InMemoryIdentityStore:
             self.binding_verifier,
             self.audit,
             self.clock,
+            FakeEnrollmentActionOwnership(),
+            lockout_family=self.lockout_family,
         )
         self.subject_revocation_cascade = SubjectAuthorityRevocationCascade(
             {
@@ -480,6 +628,7 @@ class InMemoryIdentityStore:
             self.parameter_verifier,
             self.binding_verifier,
             self.clock,
+            lockout_family=self.lockout_family,
         )
         self.identity_mutations = IdentityMutationCoordinator(
             consent_scope,
@@ -757,6 +906,15 @@ class FakeAuthentication:
         return auth
 
 
+class FakeEnrollmentActionOwnership:
+    async def require_unstaged_in_uow(
+        self,
+        uow: IdentityUnitOfWork,
+        binding: ActionBinding,
+    ) -> None:
+        del uow, binding
+
+
 class FakeAuditLedger:
     def __init__(self, store: InMemoryIdentityStore) -> None:
         self.store = store
@@ -917,6 +1075,8 @@ class FakeProfileRepository:
         expected_version: int,
         encrypted_persona_traits: bytes | None,
         now: datetime,
+        *,
+        encrypted_display_label: bytes,
     ) -> Profile:
         self.write_count += 1
         current = self.store.profiles[subject_id]
@@ -924,12 +1084,14 @@ class FakeProfileRepository:
             raise RuntimeError("stale_profile_version")
         updated = current.model_copy(
             update={
+                "encrypted_display_label": encrypted_display_label,
                 "encrypted_persona_traits": encrypted_persona_traits,
                 "version": current.version + 1,
                 "updated_at": now,
             }
         )
         self.store.profiles[subject_id] = updated
+        self.store.raw_blobs.append(encrypted_display_label)
         if encrypted_persona_traits is not None:
             self.store.raw_blobs.append(encrypted_persona_traits)
         return updated
@@ -3636,6 +3798,15 @@ def _apply_identity_migration(engine: sa.Engine) -> None:
     migration_0014 = importlib.import_module(
         "apps.core.migrations.versions.0014_argon2id_human_credentials"
     )
+    migration_0015 = importlib.import_module(
+        "apps.core.migrations.versions.0015_owner_action_sessions"
+    )
+    migration_0016 = importlib.import_module(
+        "apps.core.migrations.versions.0016_private_beta_child_trial_consent"
+    )
+    migration_0026 = importlib.import_module(
+        "apps.core.migrations.versions.0026_owner_lockout_transaction"
+    )
 
     with engine.begin() as connection:
         FOUNDATION_0001_METADATA.create_all(bind=connection)
@@ -3648,6 +3819,12 @@ def _apply_identity_migration(engine: sa.Engine) -> None:
         migration_0004.upgrade()
         migration_0014.op = Operations(context)  # type: ignore[attr-defined]
         migration_0014.upgrade()
+        migration_0015.op = Operations(context)  # type: ignore[attr-defined]
+        migration_0015.upgrade()
+        migration_0016.op = Operations(context)  # type: ignore[attr-defined]
+        migration_0016.upgrade()
+        migration_0026.op = Operations(context)  # type: ignore[attr-defined]
+        migration_0026.upgrade_identity_retirement_columns()
 
 
 def _drop_identity_migration(engine: sa.Engine) -> None:
@@ -3661,9 +3838,24 @@ def _drop_identity_migration(engine: sa.Engine) -> None:
     migration_0014 = importlib.import_module(
         "apps.core.migrations.versions.0014_argon2id_human_credentials"
     )
+    migration_0015 = importlib.import_module(
+        "apps.core.migrations.versions.0015_owner_action_sessions"
+    )
+    migration_0016 = importlib.import_module(
+        "apps.core.migrations.versions.0016_private_beta_child_trial_consent"
+    )
+    migration_0026 = importlib.import_module(
+        "apps.core.migrations.versions.0026_owner_lockout_transaction"
+    )
 
     with engine.begin() as connection:
         context = MigrationContext.configure(connection)
+        migration_0026.op = Operations(context)  # type: ignore[attr-defined]
+        migration_0026.downgrade_identity_retirement_columns()
+        migration_0016.op = Operations(context)  # type: ignore[attr-defined]
+        migration_0016.downgrade()
+        migration_0015.op = Operations(context)  # type: ignore[attr-defined]
+        migration_0015.downgrade()
         migration_0014.op = Operations(context)  # type: ignore[attr-defined]
         migration_0014.downgrade()
         migration_0004.op = Operations(context)  # type: ignore[attr-defined]
@@ -4073,7 +4265,11 @@ class FakeProviderCalls:
             through_generation=through_generation,
             idempotency_key=idempotency_key,
         )
-        return NetworkSummary((uuid5(idempotency_key, "reservation"),), receipt)
+        return NetworkSummary(
+            (uuid5(idempotency_key, "reservation"),),
+            receipt,
+            reservations_settled_atomically=True,
+        )
 
 
 class FakeBudgetReservations:
@@ -4432,7 +4628,10 @@ def _runtime_from_engine(
     stage = Task1CapabilityStage()
     handlers: dict[str, _OnceHandler] = {
         "provider_routes": ProviderRouteRevocationHandler(
-            effects, heartbeats, identity_uow_factory
+            effects,
+            heartbeats,
+            identity_uow_factory,
+            provider_calls=provider_calls,
         ),
         "search_capabilities": SearchAuthorityRevocationHandler(
             effects,
@@ -4710,10 +4909,12 @@ def task1_identity_container(
     engine = _sqlite_engine(tmp_path / "container.sqlite3")
     _apply_identity_migration(engine)
     keys = task1_test_identity_keys()
+    factory, budget_guard = build_test_task1_accounting_factory(engine, clock, keys)
     return build_task1_identity_container(
-        build_task1_sqlcipher_uow_factory(engine, clock, keys),
+        factory,
         clock,
         keys,
+        budget_guard=budget_guard,
     )
 
 
@@ -4725,10 +4926,12 @@ def absent_search_identity_container(
     engine = _sqlite_engine(tmp_path / "absent-search.sqlite3")
     _apply_identity_migration(engine)
     keys = task1_test_identity_keys()
+    factory, budget_guard = build_test_task1_accounting_factory(engine, clock, keys)
     return build_task1_identity_container(
-        build_task1_sqlcipher_uow_factory(engine, clock, keys),
+        factory,
         clock,
         keys,
+        budget_guard=budget_guard,
         search_feature_state="absent",
     )
 

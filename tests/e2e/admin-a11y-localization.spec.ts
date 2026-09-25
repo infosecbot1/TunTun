@@ -2,6 +2,7 @@ import AxeBuilder from "@axe-core/playwright";
 import {expect, test, type Page} from "@playwright/test";
 
 import type {ManagementViews} from "../../apps/admin/src/app";
+import {staleBudgetView, staleProviderListView} from "../unit/admin/provider-budget-fixtures";
 import type {OwnerSearchView} from "../../apps/admin/src/api/owner-console-client";
 import {
   completePrivacyEffects,
@@ -190,11 +191,18 @@ test("mixed English and Hindi owner search stays reachable at 320px with 200% zo
         query,
         results: [
           {
-            description: "Shared display projection",
-            kind: "device",
-            label: "Reachy कैमरा",
-            result_id: "device:shared-display",
+            description: null,
+            kind: "route",
+            label: "Privacy & access",
+            result_id: "route:privacy-access",
             target_route: "privacy-access",
+          },
+          {
+            description: null,
+            kind: "owner_record",
+            label: "शालिनी e\u0301 🌻",
+            result_id: "owner_record:profile:00000000-0000-4000-8000-000000000001",
+            target_route: "people-identity",
           },
         ],
         truncated: false,
@@ -207,17 +215,25 @@ test("mixed English and Hindi owner search stays reachable at 320px with 200% zo
   const searchBox = page.getByRole("searchbox", {
     name: /Search owner console|मालिक कंसोल खोजें/u,
   });
-  await searchBox.fill("Reachy कैमरा");
+  await searchBox.fill("गोपनीयता");
   const resultButton = page.getByRole("button", {
-    name: /Reachy कैमरा\s*Shared display projection/u,
+    exact: true,
+    name: labels.hi.routeHeadings["privacy-access"],
+  });
+  const profileLabel = "शालिनी e\u0301 🌻";
+  const profileResultButton = page.getByRole("button", {
+    exact: true,
+    name: profileLabel,
   });
 
   await expect(resultButton).toBeVisible();
+  await expect(profileResultButton).toBeVisible();
+  await expect(profileResultButton).toHaveText(profileLabel);
+  expect(await profileResultButton.textContent()).toBe(profileLabel);
+  expect(await profileResultButton.textContent()).not.toBe(profileLabel.normalize("NFC"));
+  await expect(page.getByText("Privacy & access", {exact: true})).toHaveCount(0);
   await expectNoHorizontalPageOverflow(page);
-  await expect(page.locator(".owner-workspace")).toContainText("Reachy कैमरा");
-  await expect(page.locator(".owner-workspace")).toContainText(
-    "Shared display projection",
-  );
+  await expectNoAxeViolations(page);
   await page.keyboard.press("Tab");
   await expect(resultButton).toBeFocused();
   await page.keyboard.press("Enter");
@@ -280,7 +296,7 @@ test("captures reference route states without private data", async ({page}) => {
   referenceStates.push(await captureReferenceState(page, "error"));
 
   await page.goto("/#/ai-budget");
-  await expect(page.getByText("stale").first()).toBeVisible();
+  await expect(page.getByText("Evidence expired").first()).toBeVisible();
   referenceStates.push(await captureReferenceState(page, "stale"));
 
   await page.goto("/#/privacy-access");
@@ -321,62 +337,6 @@ type ReferenceState = {
   workspaceText: string;
 };
 
-function staleBudgetView(): ManagementViews["budget"] {
-  return {
-    generated_at: "2026-08-27T09:00:00Z",
-    hard_limit_micros_sgd: 100_000_000,
-    month_key: "2026-08",
-    pricing_state: "stale",
-    projected_micros_sgd: 89_000_000,
-    provider_review_state: "stale",
-    reserved_micros_sgd: 5_000_000,
-    soft_limit_micros_sgd: 100_000_000,
-    spent_micros_sgd: 80_000_000,
-    state: "soft_warning",
-    timezone: "Asia/Singapore",
-    updated_at: "2026-08-27T09:01:00Z",
-  };
-}
-
-function staleProviderListView(): ManagementViews["providers"] {
-  return {
-    providers: [
-      {
-        availability: "review_required",
-        enabled: false,
-        hard_limit: {
-          currency: "USD",
-          enforcement_status: "enforcing",
-          interval: "provider_month",
-          project_identity_state: "bound",
-          runtime_admin_key_present: false,
-          runtime_credential_kind: "project_service_account",
-          threshold_micros_usd: 20_000_000,
-        },
-        pricing: {
-          effective_at: "2026-08-27T00:00:00Z",
-          expires_at: "2026-09-26T00:00:00Z",
-          fx_source_sha256: null,
-          fx_version: "sgd-usd-2026-08-27",
-          price_source_sha256: null,
-          pricing_version: "qwen-plus-2026-08-27",
-          state: "stale",
-        },
-        provider: "qwen",
-        review: {
-          accepted: false,
-          dashboard_sha256: null,
-          expires_at: "2026-09-26T00:00:00Z",
-          reviewed_at: "2026-08-27T00:00:00Z",
-          source_sha256: null,
-          state: "stale",
-        },
-        routes: [],
-        updated_at: "2026-08-27T09:00:00Z",
-      },
-    ],
-  };
-}
 
 function degradedPrivacyView(): ManagementViews["privacy"] {
   return {
@@ -401,7 +361,7 @@ function loopbackAccessView(): ManagementViews["access"] {
   return {
     access_mode: "loopback",
     lan_https: null,
-    updated_at: "2026-08-27T09:00:00Z",
+    observed_at: "2026-08-27T09:00:00Z",
   };
 }
 

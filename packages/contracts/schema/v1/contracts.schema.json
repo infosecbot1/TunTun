@@ -560,6 +560,115 @@
       "title": "BackupActionDraft",
       "type": "object"
     },
+    "tuntun_contracts.actions.ChildMemoryDecisionEvidence": {
+      "$defs": {
+        "Commitment": {
+          "additionalProperties": false,
+          "properties": {
+            "algorithm": {
+              "const": "HMAC-SHA-256",
+              "title": "Algorithm",
+              "type": "string"
+            },
+            "key_id": {
+              "maxLength": 128,
+              "minLength": 8,
+              "pattern": "^[A-Za-z0-9_.:-]+$",
+              "title": "Key Id",
+              "type": "string"
+            },
+            "value_b64": {
+              "maxLength": 44,
+              "minLength": 44,
+              "pattern": "^[A-Za-z0-9+/]{43}=$",
+              "title": "Value B64",
+              "type": "string"
+            }
+          },
+          "required": [
+            "algorithm",
+            "key_id",
+            "value_b64"
+          ],
+          "title": "Commitment",
+          "type": "object"
+        }
+      },
+      "additionalProperties": false,
+      "properties": {
+        "original_kind": {
+          "enum": [
+            "episodic",
+            "semantic",
+            "preference",
+            "procedural",
+            "relational",
+            "policy"
+          ],
+          "title": "Original Kind",
+          "type": "string"
+        },
+        "subject_authority_generation": {
+          "minimum": 1,
+          "title": "Subject Authority Generation",
+          "type": "integer"
+        },
+        "guardian_id": {
+          "format": "uuid",
+          "title": "Guardian Id",
+          "type": "string"
+        },
+        "guardian_generation": {
+          "minimum": 1,
+          "title": "Guardian Generation",
+          "type": "integer"
+        },
+        "child_consent_receipt_id": {
+          "format": "uuid",
+          "title": "Child Consent Receipt Id",
+          "type": "string"
+        },
+        "proposal_authority_commitment": {
+          "$ref": "#/models/tuntun_contracts.actions.ChildMemoryDecisionEvidence/$defs/Commitment"
+        },
+        "result_memory_id": {
+          "anyOf": [
+            {
+              "format": "uuid",
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "title": "Result Memory Id"
+        },
+        "target_valid_until": {
+          "anyOf": [
+            {
+              "format": "date-time",
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "title": "Target Valid Until"
+        }
+      },
+      "required": [
+        "original_kind",
+        "subject_authority_generation",
+        "guardian_id",
+        "guardian_generation",
+        "child_consent_receipt_id",
+        "proposal_authority_commitment",
+        "result_memory_id",
+        "target_valid_until"
+      ],
+      "title": "ChildMemoryDecisionEvidence",
+      "type": "object"
+    },
     "tuntun_contracts.actions.ComponentStatusActionDraft": {
       "$defs": {
         "Commitment": {
@@ -1582,6 +1691,82 @@
     },
     "tuntun_contracts.actions.MemoryActionDraft": {
       "$defs": {
+        "ChildMemoryDecisionEvidence": {
+          "additionalProperties": false,
+          "properties": {
+            "original_kind": {
+              "enum": [
+                "episodic",
+                "semantic",
+                "preference",
+                "procedural",
+                "relational",
+                "policy"
+              ],
+              "title": "Original Kind",
+              "type": "string"
+            },
+            "subject_authority_generation": {
+              "minimum": 1,
+              "title": "Subject Authority Generation",
+              "type": "integer"
+            },
+            "guardian_id": {
+              "format": "uuid",
+              "title": "Guardian Id",
+              "type": "string"
+            },
+            "guardian_generation": {
+              "minimum": 1,
+              "title": "Guardian Generation",
+              "type": "integer"
+            },
+            "child_consent_receipt_id": {
+              "format": "uuid",
+              "title": "Child Consent Receipt Id",
+              "type": "string"
+            },
+            "proposal_authority_commitment": {
+              "$ref": "#/models/tuntun_contracts.actions.MemoryActionDraft/$defs/Commitment"
+            },
+            "result_memory_id": {
+              "anyOf": [
+                {
+                  "format": "uuid",
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "title": "Result Memory Id"
+            },
+            "target_valid_until": {
+              "anyOf": [
+                {
+                  "format": "date-time",
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "title": "Target Valid Until"
+            }
+          },
+          "required": [
+            "original_kind",
+            "subject_authority_generation",
+            "guardian_id",
+            "guardian_generation",
+            "child_consent_receipt_id",
+            "proposal_authority_commitment",
+            "result_memory_id",
+            "target_valid_until"
+          ],
+          "title": "ChildMemoryDecisionEvidence",
+          "type": "object"
+        },
         "Commitment": {
           "additionalProperties": false,
           "properties": {
@@ -2280,6 +2465,17 @@
           ],
           "default": null,
           "title": "Export Format"
+        },
+        "child_decision_evidence": {
+          "anyOf": [
+            {
+              "$ref": "#/models/tuntun_contracts.actions.MemoryActionDraft/$defs/ChildMemoryDecisionEvidence"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null
         }
       },
       "required": [
@@ -4117,6 +4313,82 @@
           "title": "BackupActionDraft",
           "type": "object"
         },
+        "ChildMemoryDecisionEvidence": {
+          "additionalProperties": false,
+          "properties": {
+            "original_kind": {
+              "enum": [
+                "episodic",
+                "semantic",
+                "preference",
+                "procedural",
+                "relational",
+                "policy"
+              ],
+              "title": "Original Kind",
+              "type": "string"
+            },
+            "subject_authority_generation": {
+              "minimum": 1,
+              "title": "Subject Authority Generation",
+              "type": "integer"
+            },
+            "guardian_id": {
+              "format": "uuid",
+              "title": "Guardian Id",
+              "type": "string"
+            },
+            "guardian_generation": {
+              "minimum": 1,
+              "title": "Guardian Generation",
+              "type": "integer"
+            },
+            "child_consent_receipt_id": {
+              "format": "uuid",
+              "title": "Child Consent Receipt Id",
+              "type": "string"
+            },
+            "proposal_authority_commitment": {
+              "$ref": "#/models/tuntun_contracts.actions.ValidatedActionProposal/$defs/Commitment"
+            },
+            "result_memory_id": {
+              "anyOf": [
+                {
+                  "format": "uuid",
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "title": "Result Memory Id"
+            },
+            "target_valid_until": {
+              "anyOf": [
+                {
+                  "format": "date-time",
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "title": "Target Valid Until"
+            }
+          },
+          "required": [
+            "original_kind",
+            "subject_authority_generation",
+            "guardian_id",
+            "guardian_generation",
+            "child_consent_receipt_id",
+            "proposal_authority_commitment",
+            "result_memory_id",
+            "target_valid_until"
+          ],
+          "title": "ChildMemoryDecisionEvidence",
+          "type": "object"
+        },
         "Commitment": {
           "additionalProperties": false,
           "properties": {
@@ -5166,6 +5438,17 @@
               ],
               "default": null,
               "title": "Export Format"
+            },
+            "child_decision_evidence": {
+              "anyOf": [
+                {
+                  "$ref": "#/models/tuntun_contracts.actions.ValidatedActionProposal/$defs/ChildMemoryDecisionEvidence"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "default": null
             }
           },
           "required": [
@@ -14414,6 +14697,82 @@
           "title": "BackupActionDraft",
           "type": "object"
         },
+        "ChildMemoryDecisionEvidence": {
+          "additionalProperties": false,
+          "properties": {
+            "original_kind": {
+              "enum": [
+                "episodic",
+                "semantic",
+                "preference",
+                "procedural",
+                "relational",
+                "policy"
+              ],
+              "title": "Original Kind",
+              "type": "string"
+            },
+            "subject_authority_generation": {
+              "minimum": 1,
+              "title": "Subject Authority Generation",
+              "type": "integer"
+            },
+            "guardian_id": {
+              "format": "uuid",
+              "title": "Guardian Id",
+              "type": "string"
+            },
+            "guardian_generation": {
+              "minimum": 1,
+              "title": "Guardian Generation",
+              "type": "integer"
+            },
+            "child_consent_receipt_id": {
+              "format": "uuid",
+              "title": "Child Consent Receipt Id",
+              "type": "string"
+            },
+            "proposal_authority_commitment": {
+              "$ref": "#/models/tuntun_contracts.policy.PolicyRequest/$defs/Commitment"
+            },
+            "result_memory_id": {
+              "anyOf": [
+                {
+                  "format": "uuid",
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "title": "Result Memory Id"
+            },
+            "target_valid_until": {
+              "anyOf": [
+                {
+                  "format": "date-time",
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "title": "Target Valid Until"
+            }
+          },
+          "required": [
+            "original_kind",
+            "subject_authority_generation",
+            "guardian_id",
+            "guardian_generation",
+            "child_consent_receipt_id",
+            "proposal_authority_commitment",
+            "result_memory_id",
+            "target_valid_until"
+          ],
+          "title": "ChildMemoryDecisionEvidence",
+          "type": "object"
+        },
         "Commitment": {
           "additionalProperties": false,
           "properties": {
@@ -15463,6 +15822,17 @@
               ],
               "default": null,
               "title": "Export Format"
+            },
+            "child_decision_evidence": {
+              "anyOf": [
+                {
+                  "$ref": "#/models/tuntun_contracts.policy.PolicyRequest/$defs/ChildMemoryDecisionEvidence"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "default": null
             }
           },
           "required": [
@@ -17306,6 +17676,17 @@
         },
         "assurance": {
           "$ref": "#/models/tuntun_contracts.policy.PolicyRequest/$defs/AssuranceLevel"
+        },
+        "proposal_required_assurance": {
+          "anyOf": [
+            {
+              "$ref": "#/models/tuntun_contracts.policy.PolicyRequest/$defs/AssuranceLevel"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null
         }
       },
       "required": [

@@ -1,0 +1,1462 @@
+{
+  "cases": {
+    "experimental_evidence_only": {
+      "context": {
+        "$model": "ProposalContext",
+        "fields": {
+          "actor_subject_id": {
+            "$uuid": "00000000-0000-0000-0000-000000000002"
+          },
+          "household_id": {
+            "$uuid": "00000000-0000-0000-0000-000000000001"
+          },
+          "session_id": {
+            "$uuid": "00000000-0000-0000-0000-000000000003"
+          },
+          "subject_id": {
+            "$uuid": "00000000-0000-0000-0000-000000000002"
+          },
+          "turn_id": {
+            "$uuid": "00000000-0000-0000-0000-000000000301"
+          }
+        }
+      },
+      "draft_canonical_b64": "eyJhY3Rpb25fbmFtZSI6InNlYXJjaC5leHBlcmltZW50YWwuYWN0aXZhdGUiLCJhY3RpdmF0aW9uX2V4cGlyZXNfYXQiOiIyMDI2LTA5LTIyVDEyOjIwOjAwLjAwMDAwMFoiLCJhY3RpdmF0aW9uX2lzc3VlZF9hdCI6IjIwMjYtMDktMjJUMTI6MDA6MDAuMDAwMDAwWiIsImV4cGVjdGVkX3Byb2ZpbGVfdmVyc2lvbiI6MTMsImV4cGVjdGVkX3dlYl9jb25zZW50X3JlY2VpcHRfaWQiOiIwMDAwMDAwMC0wMDAwLTAwMDAtMDAwMC0wMDAwMDAwMDAzOTAiLCJleHBpcmVzX2F0IjoiMjAyNi0wOS0yMlQxMjowNDowMC4wMDAwMDBaIiwiZmVhdHVyZV9nZW5lcmF0aW9uIjoyMywiaWRlbXBvdGVuY3lfa2V5IjoiMDAwMDAwMDAtMDAwMC0wMDAwLTAwMDAtMDAwMDAwMDAwMzAyIiwibWF4X2R1cmF0aW9uX3NlY29uZHMiOjE4MDAsIm1heF9wYXNzZXMiOjQsIm1heF9zb3VyY2VzIjoyMCwibW9kZSI6bnVsbCwibm9fYXV0aGVudGljYXRlZF9zaXRlcyI6dHJ1ZSwibm9fZmlsZXMiOnRydWUsIm5vX21lbW9yeSI6dHJ1ZSwibm9fdG9vbHMiOnRydWUsInBhcmFtZXRlcnNfY29tbWl0bWVudCI6eyJhbGdvcml0aG0iOiJITUFDLVNIQS0yNTYiLCJrZXlfaWQiOiJzeW50aGV0aWMtc2VhcmNoLXBhcmFtZXRlcnMtdjEiLCJ2YWx1ZV9iNjQiOiJlaEdGU241U2owVDYvZGQzYXptNG11Ui9sZmpQTnFxWXhEaFk0UU5GN0JZPSJ9LCJwcmljaW5nX3ZlcnNpb24iOjE3LCJwcml2YWN5X2dlbmVyYXRpb24iOjE5LCJwcm9wb3NhbF9pZCI6IjAwMDAwMDAwLTAwMDAtMDAwMC0wMDAwLTAwMDAwMDAwMDMwMCIsInByb3ZpZGVyX3Jldmlld192ZXJzaW9uIjoxNSwicmVzb3VyY2VfaWQiOiIwMDAwMDAwMC0wMDAwLTAwMDAtMDAwMC0wMDAwMDAwMDAwMDIiLCJyZXNvdXJjZV90eXBlIjoic2VhcmNoIiwic2NoZW1hX3ZlcnNpb24iOiIxLjAiLCJzdWJqZWN0X2lkIjoiMDAwMDAwMDAtMDAwMC0wMDAwLTAwMDAtMDAwMDAwMDAwMDAyIiwidW5jZXJ0YWludHlfbWljcm9zIjowfQ==",
+      "ids": {
+        "grant_id": {
+          "$uuid": "00000000-0000-0000-0000-000000000305"
+        },
+        "idempotency_key": {
+          "$uuid": "00000000-0000-0000-0000-000000000302"
+        },
+        "prepared_id": {
+          "$uuid": "00000000-0000-0000-0000-000000000304"
+        },
+        "proposal_id": {
+          "$uuid": "00000000-0000-0000-0000-000000000300"
+        },
+        "receipt_id": {
+          "$uuid": "00000000-0000-0000-0000-000000000306"
+        },
+        "source_receipt_id": {
+          "$uuid": "00000000-0000-0000-0000-000000000303"
+        },
+        "turn_id": {
+          "$uuid": "00000000-0000-0000-0000-000000000301"
+        }
+      },
+      "kind": "evidence_only",
+      "name": "experimental_evidence_only",
+      "profile_active": true,
+      "proposal_canonical_b64": "eyJiaW5kaW5nIjp7ImFjdGlvbl9uYW1lIjoic2VhcmNoLmV4cGVyaW1lbnRhbC5hY3RpdmF0ZSIsImhvdXNlaG9sZF9pZCI6IjAwMDAwMDAwLTAwMDAtMDAwMC0wMDAwLTAwMDAwMDAwMDAwMSIsImlkZW1wb3RlbmN5X2tleSI6IjAwMDAwMDAwLTAwMDAtMDAwMC0wMDAwLTAwMDAwMDAwMDMwMiIsInBhcmFtZXRlcl9jb21taXRtZW50Ijp7ImFsZ29yaXRobSI6IkhNQUMtU0hBLTI1NiIsImtleV9pZCI6InN5bnRoZXRpYy1zZWFyY2gtcGFyYW1ldGVycy12MSIsInZhbHVlX2I2NCI6ImVoR0ZTbjVTajBUNi9kZDNhem00bXVSL2xmalBOcXFZeERoWTRRTkY3Qlk9In0sInBvbGljeV92ZXJzaW9uIjoicGhhc2UxLXYxIiwicHJvcG9zYWxfaWQiOiIwMDAwMDAwMC0wMDAwLTAwMDAtMDAwMC0wMDAwMDAwMDAzMDAiLCJyZXNvdXJjZV9pZCI6IjAwMDAwMDAwLTAwMDAtMDAwMC0wMDAwLTAwMDAwMDAwMDAwMiIsInJlc291cmNlX3R5cGUiOiJzZWFyY2giLCJzZXNzaW9uX2lkIjoiMDAwMDAwMDAtMDAwMC0wMDAwLTAwMDAtMDAwMDAwMDAwMDAzIiwic3ViamVjdF9pZCI6IjAwMDAwMDAwLTAwMDAtMDAwMC0wMDAwLTAwMDAwMDAwMDAwMiIsInR1cm5faWQiOiIwMDAwMDAwMC0wMDAwLTAwMDAtMDAwMC0wMDAwMDAwMDAzMDEifSwiZHJhZnQiOnsiYWN0aW9uX25hbWUiOiJzZWFyY2guZXhwZXJpbWVudGFsLmFjdGl2YXRlIiwiYWN0aXZhdGlvbl9leHBpcmVzX2F0IjoiMjAyNi0wOS0yMlQxMjoyMDowMC4wMDAwMDBaIiwiYWN0aXZhdGlvbl9pc3N1ZWRfYXQiOiIyMDI2LTA5LTIyVDEyOjAwOjAwLjAwMDAwMFoiLCJleHBlY3RlZF9wcm9maWxlX3ZlcnNpb24iOjEzLCJleHBlY3RlZF93ZWJfY29uc2VudF9yZWNlaXB0X2lkIjoiMDAwMDAwMDAtMDAwMC0wMDAwLTAwMDAtMDAwMDAwMDAwMzkwIiwiZXhwaXJlc19hdCI6IjIwMjYtMDktMjJUMTI6MDQ6MDAuMDAwMDAwWiIsImZlYXR1cmVfZ2VuZXJhdGlvbiI6MjMsImlkZW1wb3RlbmN5X2tleSI6IjAwMDAwMDAwLTAwMDAtMDAwMC0wMDAwLTAwMDAwMDAwMDMwMiIsIm1heF9kdXJhdGlvbl9zZWNvbmRzIjoxODAwLCJtYXhfcGFzc2VzIjo0LCJtYXhfc291cmNlcyI6MjAsIm1vZGUiOm51bGwsIm5vX2F1dGhlbnRpY2F0ZWRfc2l0ZXMiOnRydWUsIm5vX2ZpbGVzIjp0cnVlLCJub19tZW1vcnkiOnRydWUsIm5vX3Rvb2xzIjp0cnVlLCJwYXJhbWV0ZXJzX2NvbW1pdG1lbnQiOnsiYWxnb3JpdGhtIjoiSE1BQy1TSEEtMjU2Iiwia2V5X2lkIjoic3ludGhldGljLXNlYXJjaC1wYXJhbWV0ZXJzLXYxIiwidmFsdWVfYjY0IjoiZWhHRlNuNVNqMFQ2L2RkM2F6bTRtdVIvbGZqUE5xcVl4RGhZNFFORjdCWT0ifSwicHJpY2luZ192ZXJzaW9uIjoxNywicHJpdmFjeV9nZW5lcmF0aW9uIjoxOSwicHJvcG9zYWxfaWQiOiIwMDAwMDAwMC0wMDAwLTAwMDAtMDAwMC0wMDAwMDAwMDAzMDAiLCJwcm92aWRlcl9yZXZpZXdfdmVyc2lvbiI6MTUsInJlc291cmNlX2lkIjoiMDAwMDAwMDAtMDAwMC0wMDAwLTAwMDAtMDAwMDAwMDAwMDAyIiwicmVzb3VyY2VfdHlwZSI6InNlYXJjaCIsInNjaGVtYV92ZXJzaW9uIjoiMS4wIiwic3ViamVjdF9pZCI6IjAwMDAwMDAwLTAwMDAtMDAwMC0wMDAwLTAwMDAwMDAwMDAwMiIsInVuY2VydGFpbnR5X21pY3JvcyI6MH0sInJlcXVpcmVkX2Fzc3VyYW5jZSI6InBhc3NrZXlfdmVyaWZpZWQiLCJyZXNvdXJjZV9zY29wZSI6InNlYXJjaDowMDAwMDAwMC0wMDAwLTAwMDAtMDAwMC0wMDAwMDAwMDAwMDIifQ==",
+      "staged_row": {
+        "$dataclass": "PersistedActionProposal",
+        "fields": {
+          "action_name": "search.experimental.activate",
+          "created_at": {
+            "$datetime": "2026-09-22T12:00:00Z"
+          },
+          "encrypted_draft": {
+            "$dataclass": "EncryptedActionProposal",
+            "fields": {
+              "ciphertext": {
+                "$bytes": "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"
+              },
+              "draft_commitment": {
+                "$model": "Commitment",
+                "fields": {
+                  "algorithm": "HMAC-SHA-256",
+                  "key_id": "action-proposal-draft-v1:ca2c66b8eca1f937a0b5aa2cb5e02119b382a86fef1b8c1e99ca9304ba09a8f6",
+                  "value_b64": "cVwK17dcmWI/tA3HtnMLZ0jXfB/FegKPflHXmp7qcsw="
+                }
+              },
+              "nonce": {
+                "$bytes": "QU+ZcQyWWzyQTTPQBRxp/3Y1/RF18Bo6"
+              },
+              "root_key_id": "action-proposal-aead-v1:ca2c66b8eca1f937a0b5aa2cb5e02119b382a86fef1b8c1e99ca9304ba09a8f6",
+              "wrapped_dek": {
+                "$bytes": "EiPFiCDoegsws7d+tCeFv/+EFBHcYG9LoLGhLmXgZWDr/Sk3i4hoZ48euhwwy59l"
+              }
+            }
+          },
+          "execution_receipt_id": null,
+          "expires_at": {
+            "$datetime": "2026-09-22T12:04:00Z"
+          },
+          "household_id": {
+            "$uuid": "00000000-0000-0000-0000-000000000001"
+          },
+          "idempotency_key": {
+            "$uuid": "00000000-0000-0000-0000-000000000302"
+          },
+          "origin": "admin",
+          "parameter_commitment": {
+            "$model": "Commitment",
+            "fields": {
+              "algorithm": "HMAC-SHA-256",
+              "key_id": "synthetic-search-parameters-v1",
+              "value_b64": "ehGFSn5Sj0T6/dd3azm4muR/lfjPNqqYxDhY4QNF7BY="
+            }
+          },
+          "policy_version": "phase1-v1",
+          "proposal_id": {
+            "$uuid": "00000000-0000-0000-0000-000000000300"
+          },
+          "provenance": {
+            "$model": "ActionProvenanceAttestation",
+            "fields": {
+              "actor_subject_id": {
+                "$uuid": "00000000-0000-0000-0000-000000000002"
+              },
+              "commitment": {
+                "$model": "Commitment",
+                "fields": {
+                  "algorithm": "HMAC-SHA-256",
+                  "key_id": "synthetic-search-provenance-v1",
+                  "value_b64": "qBl3Cjo/9B5S60WpXg8Y03pMzn6GQvkdPw9K0MYIgUE="
+                }
+              },
+              "household_id": {
+                "$uuid": "00000000-0000-0000-0000-000000000001"
+              },
+              "origin": "admin",
+              "session_id": {
+                "$uuid": "00000000-0000-0000-0000-000000000003"
+              },
+              "source_receipt_id": {
+                "$uuid": "00000000-0000-0000-0000-000000000303"
+              },
+              "subject_id": {
+                "$uuid": "00000000-0000-0000-0000-000000000002"
+              },
+              "turn_id": {
+                "$uuid": "00000000-0000-0000-0000-000000000301"
+              }
+            }
+          },
+          "required_assurance": "passkey_verified",
+          "resource_id": {
+            "$uuid": "00000000-0000-0000-0000-000000000002"
+          },
+          "resource_scope": "search:00000000-0000-0000-0000-000000000002",
+          "resource_type": "search",
+          "schema_version": "1.0",
+          "session_id": {
+            "$uuid": "00000000-0000-0000-0000-000000000003"
+          },
+          "status": "pending",
+          "subject_authority_generation": 7,
+          "subject_id": {
+            "$uuid": "00000000-0000-0000-0000-000000000002"
+          },
+          "turn_id": {
+            "$uuid": "00000000-0000-0000-0000-000000000301"
+          },
+          "uncertainty_micros": 0
+        }
+      },
+      "write_count": 2
+    },
+    "profile_controlled": {
+      "action_state": "executed",
+      "approval_decision": {
+        "$dataclass": "SealedApprovalEvidence",
+        "fields": {
+          "commitment": {
+            "$dataclass": "CommitmentValue",
+            "fields": {
+              "algorithm": "HMAC-SHA-256",
+              "key_id": "synthetic-search-approval-v1",
+              "value_b64": "ZBi1QUzLH0YYF5glACi9juBku264TzCmhTR3KEuY67E="
+            }
+          },
+          "payload": {
+            "$bytes": "eyJmb3JtYXQiOjEsImtleV9pZCI6InN5bnRoZXRpYy1zZWFyY2gtYXBwcm92YWwtdjEiLCJwYXlsb2FkIjp7ImFjdG9yX3N1YmplY3RfaWQiOiIwMDAwMDAwMC0wMDAwLTAwMDAtMDAwMC0wMDAwMDAwMDAwMDIiLCJjYXVzZSI6ImFjY2VwdGVkX2FjdGlvbiIsImNsYWltX2lkIjpudWxsLCJkZWNpc2lvbiI6ImFwcHJvdmVkIiwiZGVjaXNpb25fYWN0aW9uX2lkIjoiMDAwMDAwMDAtMDAwMC0wMDAwLTAwMDAtMDAwMDAwMDAwMjAwIiwiZW5yb2xsbWVudF9pZCI6bnVsbCwiZ3JhbnRfY29uc3VtZWRfYXQiOiIyMDI2LTA5LTIyVDEyOjAwOjAwLjAwMDAwMFoiLCJncmFudF9pZCI6IjAwMDAwMDAwLTAwMDAtMDAwMC0wMDAwLTAwMDAwMDAwMDIwNSIsImhvdXNlaG9sZF9pZCI6IjAwMDAwMDAwLTAwMDAtMDAwMC0wMDAwLTAwMDAwMDAwMDAwMSIsImtleSI6eyJuYW1lc3BhY2UiOiJhY3Rpb24iLCJyZXF1ZXN0X2lkIjoiMDAwMDAwMDAtMDAwMC0wMDAwLTAwMDAtMDAwMDAwMDAwMjAwIiwidmVyc2lvbiI6MX0sInJlY2VpcHRfaWQiOiIwMDAwMDAwMC0wMDAwLTAwMDAtMDAwMC0wMDAwMDAwMDAyMDYiLCJyZXF1ZXN0X2NvbW1pdG1lbnQiOnsiYWxnb3JpdGhtIjoiSE1BQy1TSEEtMjU2Iiwia2V5X2lkIjoic3ludGhldGljLXNlYXJjaC1hcHByb3ZhbC12MSIsInZhbHVlX2I2NCI6InJzWXl5cmJFMUswbjlRZ015aGNQdDJvRzRvd0VLcVkzb2ZseEdpSTBFWFE9In0sInJldmlld2VkX2F0IjoiMjAyNi0wOS0yMlQxMjowMDowMC4wMDAwMDBaIn0sInJlY29yZF9raW5kIjoiZGVjaXNpb24ifQ=="
+          }
+        }
+      },
+      "approval_request": {
+        "$dataclass": "SealedApprovalEvidence",
+        "fields": {
+          "commitment": {
+            "$dataclass": "CommitmentValue",
+            "fields": {
+              "algorithm": "HMAC-SHA-256",
+              "key_id": "synthetic-search-approval-v1",
+              "value_b64": "rsYyyrbE1K0n9QgMyhcPt2oG4owEKqY3oflxGiI0EXQ="
+            }
+          },
+          "payload": {
+            "$bytes": "eyJmb3JtYXQiOjEsImtleV9pZCI6InN5bnRoZXRpYy1zZWFyY2gtYXBwcm92YWwtdjEiLCJwYXlsb2FkIjp7ImFjdGlvbiI6InNlYXJjaC5wcm9maWxlX21vZGUuY2hhbmdlIiwiYWN0b3JfYXV0aG9yaXR5X2dlbmVyYXRpb24iOjcsImFjdG9yX3N1YmplY3RfaWQiOiIwMDAwMDAwMC0wMDAwLTAwMDAtMDAwMC0wMDAwMDAwMDAwMDIiLCJjcmVhdGVkX2F0IjoiMjAyNi0wOS0yMlQxMjowMDowMC4wMDAwMDBaIiwiZGlyZWN0X3RhcmdldF9jb3VudCI6MSwiZXhwaXJlc19hdCI6IjIwMjYtMDktMjJUMTI6MDQ6MDAuMDAwMDAwWiIsImhvdXNlaG9sZF9pZCI6IjAwMDAwMDAwLTAwMDAtMDAwMC0wMDAwLTAwMDAwMDAwMDAwMSIsImlkZW1wb3RlbmN5X2tleSI6IjAwMDAwMDAwLTAwMDAtMDAwMC0wMDAwLTAwMDAwMDAwMDIwMiIsImtleSI6eyJuYW1lc3BhY2UiOiJhY3Rpb24iLCJyZXF1ZXN0X2lkIjoiMDAwMDAwMDAtMDAwMC0wMDAwLTAwMDAtMDAwMDAwMDAwMjAwIiwidmVyc2lvbiI6MX0sImtpbmQiOiJzZW5zaXRpdmVfY2hhbmdlIiwibWVtb3J5X2RyYWZ0X2NvbW1pdG1lbnQiOm51bGwsIm1lbW9yeV9saW5rX2tpbmQiOm51bGwsIm1lbW9yeV9yZXF1ZXN0IjpudWxsLCJtZW1vcnlfc291cmNlX3NlbnNpdGl2aXR5IjpudWxsLCJtZW1vcnlfdGFyZ2V0X3ZlcnNpb24iOm51bGwsIm9yaWdpbiI6ImFkbWluIiwicGFyYW1ldGVyX2NvbW1pdG1lbnQiOnsiYWxnb3JpdGhtIjoiSE1BQy1TSEEtMjU2Iiwia2V5X2lkIjoic3ludGhldGljLXNlYXJjaC1wYXJhbWV0ZXJzLXYxIiwidmFsdWVfYjY0IjoiRGhSWWRyS3BvVzNSZVJIb2NJNmdPUEZXNEdXc2o4RjdYSDJMcSsxN1R4cz0ifSwicG9saWN5X2RpZ2VzdCI6ImQ0NTAyOWZlM2MzMzQ1YjM2ZjM1ZTVjMzBjODI3MDg3NmU4ZGI4YzFlMTdhZjIxNzhjZjk2YzE3OGViMjVjZWUiLCJwb2xpY3lfdmVyc2lvbiI6InBoYXNlMS12MSIsInJlcXVpcmVkX2Fzc3VyYW5jZSI6InBhc3NrZXlfdmVyaWZpZWQiLCJyZXNvdXJjZV9pZCI6IjAwMDAwMDAwLTAwMDAtMDAwMC0wMDAwLTAwMDAwMDAwMDAwMiIsInJlc291cmNlX3Njb3BlIjoic2VhcmNoOjAwMDAwMDAwLTAwMDAtMDAwMC0wMDAwLTAwMDAwMDAwMDAwMiIsInJlc291cmNlX3R5cGUiOiJzZWFyY2giLCJyaXNrIjoiaGlnaCIsInNlbnNpdGl2aXR5IjoidW5hdmFpbGFibGUiLCJzZXNzaW9uX2lkIjoiMDAwMDAwMDAtMDAwMC0wMDAwLTAwMDAtMDAwMDAwMDAwMDAzIiwic3RvcmFnZV9pbXBhY3QiOiJ1bmF2YWlsYWJsZSIsInRhcmdldF9zdWJqZWN0X2lkIjoiMDAwMDAwMDAtMDAwMC0wMDAwLTAwMDAtMDAwMDAwMDAwMDAyIiwidHVybl9pZCI6IjAwMDAwMDAwLTAwMDAtMDAwMC0wMDAwLTAwMDAwMDAwMDIwMSJ9LCJyZWNvcmRfa2luZCI6InJlcXVlc3QifQ=="
+          }
+        }
+      },
+      "context": {
+        "$dataclass": "OwnerRequestContext",
+        "fields": {
+          "lan_origin_generation": null,
+          "principal": {
+            "$model": "AdminSessionPrincipal",
+            "fields": {
+              "absolute_expires_at": {
+                "$datetime": "2026-09-22T13:00:00Z"
+              },
+              "access_mode": "loopback",
+              "admin_session_id": {
+                "$uuid": "00000000-0000-0000-0000-000000000003"
+              },
+              "authenticated_at": {
+                "$datetime": "2026-09-22T11:59:00Z"
+              },
+              "household_id": {
+                "$uuid": "00000000-0000-0000-0000-000000000001"
+              },
+              "idle_expires_at": {
+                "$datetime": "2026-09-22T12:10:00Z"
+              },
+              "owner_generation": 11,
+              "profile_version": 13,
+              "session_version": 17,
+              "subject_id": {
+                "$uuid": "00000000-0000-0000-0000-000000000002"
+              }
+            }
+          }
+        }
+      },
+      "draft_canonical_b64": "eyJhY3Rpb25fbmFtZSI6InNlYXJjaC5wcm9maWxlX21vZGUuY2hhbmdlIiwiYWN0aXZhdGlvbl9leHBpcmVzX2F0IjpudWxsLCJhY3RpdmF0aW9uX2lzc3VlZF9hdCI6bnVsbCwiZXhwZWN0ZWRfcHJvZmlsZV92ZXJzaW9uIjoxMywiZXhwZWN0ZWRfd2ViX2NvbnNlbnRfcmVjZWlwdF9pZCI6IjAwMDAwMDAwLTAwMDAtMDAwMC0wMDAwLTAwMDAwMDAwMDI5MCIsImV4cGlyZXNfYXQiOiIyMDI2LTA5LTIyVDEyOjA0OjAwLjAwMDAwMFoiLCJmZWF0dXJlX2dlbmVyYXRpb24iOm51bGwsImlkZW1wb3RlbmN5X2tleSI6IjAwMDAwMDAwLTAwMDAtMDAwMC0wMDAwLTAwMDAwMDAwMDIwMiIsIm1heF9kdXJhdGlvbl9zZWNvbmRzIjpudWxsLCJtYXhfcGFzc2VzIjpudWxsLCJtYXhfc291cmNlcyI6bnVsbCwibW9kZSI6ImNvbnRyb2xsZWQiLCJub19hdXRoZW50aWNhdGVkX3NpdGVzIjpudWxsLCJub19maWxlcyI6bnVsbCwibm9fbWVtb3J5IjpudWxsLCJub190b29scyI6bnVsbCwicGFyYW1ldGVyc19jb21taXRtZW50Ijp7ImFsZ29yaXRobSI6IkhNQUMtU0hBLTI1NiIsImtleV9pZCI6InN5bnRoZXRpYy1zZWFyY2gtcGFyYW1ldGVycy12MSIsInZhbHVlX2I2NCI6IkRoUllkcktwb1czUmVSSG9jSTZnT1BGVzRHV3NqOEY3WEgyTHErMTdUeHM9In0sInByaWNpbmdfdmVyc2lvbiI6bnVsbCwicHJpdmFjeV9nZW5lcmF0aW9uIjpudWxsLCJwcm9wb3NhbF9pZCI6IjAwMDAwMDAwLTAwMDAtMDAwMC0wMDAwLTAwMDAwMDAwMDIwMCIsInByb3ZpZGVyX3Jldmlld192ZXJzaW9uIjpudWxsLCJyZXNvdXJjZV9pZCI6IjAwMDAwMDAwLTAwMDAtMDAwMC0wMDAwLTAwMDAwMDAwMDAwMiIsInJlc291cmNlX3R5cGUiOiJzZWFyY2giLCJzY2hlbWFfdmVyc2lvbiI6IjEuMCIsInN1YmplY3RfaWQiOiIwMDAwMDAwMC0wMDAwLTAwMDAtMDAwMC0wMDAwMDAwMDAwMDIiLCJ1bmNlcnRhaW50eV9taWNyb3MiOjB9",
+      "executed_row": {
+        "$dataclass": "PersistedActionProposal",
+        "fields": {
+          "action_name": "search.profile_mode.change",
+          "created_at": {
+            "$datetime": "2026-09-22T12:00:00Z"
+          },
+          "encrypted_draft": {
+            "$dataclass": "EncryptedActionProposal",
+            "fields": {
+              "ciphertext": {
+                "$bytes": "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"
+              },
+              "draft_commitment": {
+                "$model": "Commitment",
+                "fields": {
+                  "algorithm": "HMAC-SHA-256",
+                  "key_id": "action-proposal-draft-v1:ca2c66b8eca1f937a0b5aa2cb5e02119b382a86fef1b8c1e99ca9304ba09a8f6",
+                  "value_b64": "m+yA3KSiLRzeYmGzKaLASfUjX2fzqKkcEYZ9vr4tuqQ="
+                }
+              },
+              "nonce": {
+                "$bytes": "v9/yrn8NF+Lp8DQzyEjmNE8id5mc7fGb"
+              },
+              "root_key_id": "action-proposal-aead-v1:ca2c66b8eca1f937a0b5aa2cb5e02119b382a86fef1b8c1e99ca9304ba09a8f6",
+              "wrapped_dek": {
+                "$bytes": "h9rMvFf+UfQCR1zwWLB5YdoaQgDcCvnHP7mPDENDFoVSIYJRAisgocVAS0Ry3h+L"
+              }
+            }
+          },
+          "execution_receipt_id": {
+            "$uuid": "00000000-0000-0000-0000-000000000206"
+          },
+          "expires_at": {
+            "$datetime": "2026-09-22T12:04:00Z"
+          },
+          "household_id": {
+            "$uuid": "00000000-0000-0000-0000-000000000001"
+          },
+          "idempotency_key": {
+            "$uuid": "00000000-0000-0000-0000-000000000202"
+          },
+          "origin": "admin",
+          "parameter_commitment": {
+            "$model": "Commitment",
+            "fields": {
+              "algorithm": "HMAC-SHA-256",
+              "key_id": "synthetic-search-parameters-v1",
+              "value_b64": "DhRYdrKpoW3ReRHocI6gOPFW4GWsj8F7XH2Lq+17Txs="
+            }
+          },
+          "policy_version": "phase1-v1",
+          "proposal_id": {
+            "$uuid": "00000000-0000-0000-0000-000000000200"
+          },
+          "provenance": {
+            "$model": "ActionProvenanceAttestation",
+            "fields": {
+              "actor_subject_id": {
+                "$uuid": "00000000-0000-0000-0000-000000000002"
+              },
+              "commitment": {
+                "$model": "Commitment",
+                "fields": {
+                  "algorithm": "HMAC-SHA-256",
+                  "key_id": "synthetic-search-provenance-v1",
+                  "value_b64": "HNtJHEws+oBmDPkwtXbCc28uc0dx2CuwU5mP+QxlNlg="
+                }
+              },
+              "household_id": {
+                "$uuid": "00000000-0000-0000-0000-000000000001"
+              },
+              "origin": "admin",
+              "session_id": {
+                "$uuid": "00000000-0000-0000-0000-000000000003"
+              },
+              "source_receipt_id": {
+                "$uuid": "00000000-0000-0000-0000-000000000203"
+              },
+              "subject_id": {
+                "$uuid": "00000000-0000-0000-0000-000000000002"
+              },
+              "turn_id": {
+                "$uuid": "00000000-0000-0000-0000-000000000201"
+              }
+            }
+          },
+          "required_assurance": "passkey_verified",
+          "resource_id": {
+            "$uuid": "00000000-0000-0000-0000-000000000002"
+          },
+          "resource_scope": "search:00000000-0000-0000-0000-000000000002",
+          "resource_type": "search",
+          "schema_version": "1.0",
+          "session_id": {
+            "$uuid": "00000000-0000-0000-0000-000000000003"
+          },
+          "status": "executed",
+          "subject_authority_generation": 7,
+          "subject_id": {
+            "$uuid": "00000000-0000-0000-0000-000000000002"
+          },
+          "turn_id": {
+            "$uuid": "00000000-0000-0000-0000-000000000201"
+          },
+          "uncertainty_micros": 0
+        }
+      },
+      "grant_row": {
+        "assurance": "passkey_verified",
+        "assurance_source": "passkey",
+        "binding_hmac": {
+          "$bytes": "Xtr1aAOzqLuhgB4D+Yfb1mysP9WitjglGFGaX3d9Ay0="
+        },
+        "binding_hmac_key_id": "synthetic-search-auth-binding-v1",
+        "binding_json": {
+          "$bytes": "eyJhY3Rpb25fbmFtZSI6InNlYXJjaC5wcm9maWxlX21vZGUuY2hhbmdlIiwiaG91c2Vob2xkX2lkIjoiMDAwMDAwMDAtMDAwMC0wMDAwLTAwMDAtMDAwMDAwMDAwMDAxIiwiaWRlbXBvdGVuY3lfa2V5IjoiMDAwMDAwMDAtMDAwMC0wMDAwLTAwMDAtMDAwMDAwMDAwMjAyIiwicGFyYW1ldGVyX2NvbW1pdG1lbnQiOnsiYWxnb3JpdGhtIjoiSE1BQy1TSEEtMjU2Iiwia2V5X2lkIjoic3ludGhldGljLXNlYXJjaC1wYXJhbWV0ZXJzLXYxIiwidmFsdWVfYjY0IjoiRGhSWWRyS3BvVzNSZVJIb2NJNmdPUEZXNEdXc2o4RjdYSDJMcSsxN1R4cz0ifSwicG9saWN5X3ZlcnNpb24iOiJwaGFzZTEtdjEiLCJwcm9wb3NhbF9pZCI6IjAwMDAwMDAwLTAwMDAtMDAwMC0wMDAwLTAwMDAwMDAwMDIwMCIsInJlc291cmNlX2lkIjoiMDAwMDAwMDAtMDAwMC0wMDAwLTAwMDAtMDAwMDAwMDAwMDAyIiwicmVzb3VyY2VfdHlwZSI6InNlYXJjaCIsInNlc3Npb25faWQiOiIwMDAwMDAwMC0wMDAwLTAwMDAtMDAwMC0wMDAwMDAwMDAwMDMiLCJzdWJqZWN0X2lkIjoiMDAwMDAwMDAtMDAwMC0wMDAwLTAwMDAtMDAwMDAwMDAwMDAyIiwidHVybl9pZCI6IjAwMDAwMDAwLTAwMDAtMDAwMC0wMDAwLTAwMDAwMDAwMDIwMSJ9"
+        },
+        "consumed_at": "2026-09-22T12:00:00.000000Z",
+        "expires_at": "2026-09-22T12:01:59.000000Z",
+        "household_id": "00000000-0000-0000-0000-000000000001",
+        "id": "00000000-0000-0000-0000-000000000205",
+        "issued_at": "2026-09-22T11:59:59.000000Z",
+        "subject_authority_generation": 7,
+        "subject_id": "00000000-0000-0000-0000-000000000002"
+      },
+      "ids": {
+        "grant_id": {
+          "$uuid": "00000000-0000-0000-0000-000000000205"
+        },
+        "idempotency_key": {
+          "$uuid": "00000000-0000-0000-0000-000000000202"
+        },
+        "prepared_id": {
+          "$uuid": "00000000-0000-0000-0000-000000000204"
+        },
+        "proposal_id": {
+          "$uuid": "00000000-0000-0000-0000-000000000200"
+        },
+        "receipt_id": {
+          "$uuid": "00000000-0000-0000-0000-000000000206"
+        },
+        "source_receipt_id": {
+          "$uuid": "00000000-0000-0000-0000-000000000203"
+        },
+        "turn_id": {
+          "$uuid": "00000000-0000-0000-0000-000000000201"
+        }
+      },
+      "kind": "profile",
+      "name": "profile_controlled",
+      "prepared_executed": {
+        "$dataclass": "PreparedMutationRecord",
+        "fields": {
+          "access_mode": "loopback",
+          "admin_session_id": {
+            "$uuid": "00000000-0000-0000-0000-000000000003"
+          },
+          "claim_id": null,
+          "created_at": {
+            "$datetime": "2026-09-22T12:00:00Z"
+          },
+          "encrypted_display": {
+            "$dataclass": "EncryptedPreparedMutationDisplay",
+            "fields": {
+              "ciphertext": {
+                "$bytes": "uK3HA4ISpmVISUCg7fzMYzvObv0NlEWa1b00o4wshBhczgb4PpQlpECtVHj1JzTP36efZkU="
+              },
+              "nonce": {
+                "$bytes": "xQuy1BUvyVGkeA3BIjq9XFI7TlQ8m3II"
+              },
+              "root_key_id": "prepared-mutation-display-aead-v1:58bbbaee1f9e9183a896ba00a0647e9b574094b0b30f38b1689fe2b70c53e1e1",
+              "wrapped_dek": {
+                "$bytes": "cZA7xZh67/ywR4jwt/N2bvompJO11n4jcBOhPkCODEyBLRQFjYq+NfV/3l+wpbS3"
+              }
+            }
+          },
+          "executed_at": {
+            "$datetime": "2026-09-22T12:00:00Z"
+          },
+          "expires_at": {
+            "$datetime": "2026-09-22T12:04:00Z"
+          },
+          "grant_id": {
+            "$uuid": "00000000-0000-0000-0000-000000000205"
+          },
+          "id": {
+            "$uuid": "00000000-0000-0000-0000-000000000204"
+          },
+          "idempotency_key": {
+            "$uuid": "00000000-0000-0000-0000-000000000202"
+          },
+          "intent_commitment": {
+            "$model": "Commitment",
+            "fields": {
+              "algorithm": "HMAC-SHA-256",
+              "key_id": "synthetic-search-intent-v1",
+              "value_b64": "HZRJCw4pKlIFSGqz8lilxLqlIxcEb2G87IhYSMJ1S+A="
+            }
+          },
+          "lan_origin_generation": null,
+          "owner_generation": 11,
+          "profile_version": 13,
+          "proposal_id": {
+            "$uuid": "00000000-0000-0000-0000-000000000200"
+          },
+          "provider_name": null,
+          "receipt_id": {
+            "$uuid": "00000000-0000-0000-0000-000000000206"
+          },
+          "session_version": 17,
+          "state": "executed"
+        }
+      },
+      "prepared_open": {
+        "$dataclass": "PreparedMutationRecord",
+        "fields": {
+          "access_mode": "loopback",
+          "admin_session_id": {
+            "$uuid": "00000000-0000-0000-0000-000000000003"
+          },
+          "claim_id": null,
+          "created_at": {
+            "$datetime": "2026-09-22T12:00:00Z"
+          },
+          "encrypted_display": {
+            "$dataclass": "EncryptedPreparedMutationDisplay",
+            "fields": {
+              "ciphertext": {
+                "$bytes": "uK3HA4ISpmVISUCg7fzMYzvObv0NlEWa1b00o4wshBhczgb4PpQlpECtVHj1JzTP36efZkU="
+              },
+              "nonce": {
+                "$bytes": "xQuy1BUvyVGkeA3BIjq9XFI7TlQ8m3II"
+              },
+              "root_key_id": "prepared-mutation-display-aead-v1:58bbbaee1f9e9183a896ba00a0647e9b574094b0b30f38b1689fe2b70c53e1e1",
+              "wrapped_dek": {
+                "$bytes": "cZA7xZh67/ywR4jwt/N2bvompJO11n4jcBOhPkCODEyBLRQFjYq+NfV/3l+wpbS3"
+              }
+            }
+          },
+          "executed_at": null,
+          "expires_at": {
+            "$datetime": "2026-09-22T12:04:00Z"
+          },
+          "grant_id": null,
+          "id": {
+            "$uuid": "00000000-0000-0000-0000-000000000204"
+          },
+          "idempotency_key": {
+            "$uuid": "00000000-0000-0000-0000-000000000202"
+          },
+          "intent_commitment": {
+            "$model": "Commitment",
+            "fields": {
+              "algorithm": "HMAC-SHA-256",
+              "key_id": "synthetic-search-intent-v1",
+              "value_b64": "HZRJCw4pKlIFSGqz8lilxLqlIxcEb2G87IhYSMJ1S+A="
+            }
+          },
+          "lan_origin_generation": null,
+          "owner_generation": 11,
+          "profile_version": 13,
+          "proposal_id": {
+            "$uuid": "00000000-0000-0000-0000-000000000200"
+          },
+          "provider_name": null,
+          "receipt_id": null,
+          "session_version": 17,
+          "state": "open"
+        }
+      },
+      "profile_active": true,
+      "proposal_canonical_b64": "eyJiaW5kaW5nIjp7ImFjdGlvbl9uYW1lIjoic2VhcmNoLnByb2ZpbGVfbW9kZS5jaGFuZ2UiLCJob3VzZWhvbGRfaWQiOiIwMDAwMDAwMC0wMDAwLTAwMDAtMDAwMC0wMDAwMDAwMDAwMDEiLCJpZGVtcG90ZW5jeV9rZXkiOiIwMDAwMDAwMC0wMDAwLTAwMDAtMDAwMC0wMDAwMDAwMDAyMDIiLCJwYXJhbWV0ZXJfY29tbWl0bWVudCI6eyJhbGdvcml0aG0iOiJITUFDLVNIQS0yNTYiLCJrZXlfaWQiOiJzeW50aGV0aWMtc2VhcmNoLXBhcmFtZXRlcnMtdjEiLCJ2YWx1ZV9iNjQiOiJEaFJZZHJLcG9XM1JlUkhvY0k2Z09QRlc0R1dzajhGN1hIMkxxKzE3VHhzPSJ9LCJwb2xpY3lfdmVyc2lvbiI6InBoYXNlMS12MSIsInByb3Bvc2FsX2lkIjoiMDAwMDAwMDAtMDAwMC0wMDAwLTAwMDAtMDAwMDAwMDAwMjAwIiwicmVzb3VyY2VfaWQiOiIwMDAwMDAwMC0wMDAwLTAwMDAtMDAwMC0wMDAwMDAwMDAwMDIiLCJyZXNvdXJjZV90eXBlIjoic2VhcmNoIiwic2Vzc2lvbl9pZCI6IjAwMDAwMDAwLTAwMDAtMDAwMC0wMDAwLTAwMDAwMDAwMDAwMyIsInN1YmplY3RfaWQiOiIwMDAwMDAwMC0wMDAwLTAwMDAtMDAwMC0wMDAwMDAwMDAwMDIiLCJ0dXJuX2lkIjoiMDAwMDAwMDAtMDAwMC0wMDAwLTAwMDAtMDAwMDAwMDAwMjAxIn0sImRyYWZ0Ijp7ImFjdGlvbl9uYW1lIjoic2VhcmNoLnByb2ZpbGVfbW9kZS5jaGFuZ2UiLCJhY3RpdmF0aW9uX2V4cGlyZXNfYXQiOm51bGwsImFjdGl2YXRpb25faXNzdWVkX2F0IjpudWxsLCJleHBlY3RlZF9wcm9maWxlX3ZlcnNpb24iOjEzLCJleHBlY3RlZF93ZWJfY29uc2VudF9yZWNlaXB0X2lkIjoiMDAwMDAwMDAtMDAwMC0wMDAwLTAwMDAtMDAwMDAwMDAwMjkwIiwiZXhwaXJlc19hdCI6IjIwMjYtMDktMjJUMTI6MDQ6MDAuMDAwMDAwWiIsImZlYXR1cmVfZ2VuZXJhdGlvbiI6bnVsbCwiaWRlbXBvdGVuY3lfa2V5IjoiMDAwMDAwMDAtMDAwMC0wMDAwLTAwMDAtMDAwMDAwMDAwMjAyIiwibWF4X2R1cmF0aW9uX3NlY29uZHMiOm51bGwsIm1heF9wYXNzZXMiOm51bGwsIm1heF9zb3VyY2VzIjpudWxsLCJtb2RlIjoiY29udHJvbGxlZCIsIm5vX2F1dGhlbnRpY2F0ZWRfc2l0ZXMiOm51bGwsIm5vX2ZpbGVzIjpudWxsLCJub19tZW1vcnkiOm51bGwsIm5vX3Rvb2xzIjpudWxsLCJwYXJhbWV0ZXJzX2NvbW1pdG1lbnQiOnsiYWxnb3JpdGhtIjoiSE1BQy1TSEEtMjU2Iiwia2V5X2lkIjoic3ludGhldGljLXNlYXJjaC1wYXJhbWV0ZXJzLXYxIiwidmFsdWVfYjY0IjoiRGhSWWRyS3BvVzNSZVJIb2NJNmdPUEZXNEdXc2o4RjdYSDJMcSsxN1R4cz0ifSwicHJpY2luZ192ZXJzaW9uIjpudWxsLCJwcml2YWN5X2dlbmVyYXRpb24iOm51bGwsInByb3Bvc2FsX2lkIjoiMDAwMDAwMDAtMDAwMC0wMDAwLTAwMDAtMDAwMDAwMDAwMjAwIiwicHJvdmlkZXJfcmV2aWV3X3ZlcnNpb24iOm51bGwsInJlc291cmNlX2lkIjoiMDAwMDAwMDAtMDAwMC0wMDAwLTAwMDAtMDAwMDAwMDAwMDAyIiwicmVzb3VyY2VfdHlwZSI6InNlYXJjaCIsInNjaGVtYV92ZXJzaW9uIjoiMS4wIiwic3ViamVjdF9pZCI6IjAwMDAwMDAwLTAwMDAtMDAwMC0wMDAwLTAwMDAwMDAwMDAwMiIsInVuY2VydGFpbnR5X21pY3JvcyI6MH0sInJlcXVpcmVkX2Fzc3VyYW5jZSI6InBhc3NrZXlfdmVyaWZpZWQiLCJyZXNvdXJjZV9zY29wZSI6InNlYXJjaDowMDAwMDAwMC0wMDAwLTAwMDAtMDAwMC0wMDAwMDAwMDAwMDIifQ==",
+      "provider_dispatches": 1,
+      "replay_intent": {
+        "expected_profile_version": 13,
+        "expected_web_consent_receipt_id": "00000000-0000-0000-0000-000000000290",
+        "mode": "controlled",
+        "subject_id": "00000000-0000-0000-0000-000000000002"
+      },
+      "sealed_receipt": {
+        "$dataclass": "PersistedActionReceipt",
+        "fields": {
+          "commitment": {
+            "$model": "Commitment",
+            "fields": {
+              "algorithm": "HMAC-SHA-256",
+              "key_id": "synthetic-search-receipt-v1",
+              "value_b64": "e3pb7jHiB67niiuZXkokQ08L2z7xL0t0Y+yikYMd6G4="
+            }
+          },
+          "receipt": {
+            "$model": "ActionReceipt",
+            "fields": {
+              "action_name": "search.profile_mode.change",
+              "household_id": {
+                "$uuid": "00000000-0000-0000-0000-000000000001"
+              },
+              "idempotency_key": {
+                "$uuid": "00000000-0000-0000-0000-000000000202"
+              },
+              "occurred_at": {
+                "$datetime": "2026-09-22T12:00:00Z"
+              },
+              "outcome": "executed",
+              "proposal_id": {
+                "$uuid": "00000000-0000-0000-0000-000000000200"
+              },
+              "reason_code": "synthetic_search_updated",
+              "receipt_id": {
+                "$uuid": "00000000-0000-0000-0000-000000000206"
+              },
+              "resource_id": {
+                "$uuid": "00000000-0000-0000-0000-000000000002"
+              },
+              "resource_scope": "search:00000000-0000-0000-0000-000000000002"
+            }
+          }
+        }
+      },
+      "staged_row": {
+        "$dataclass": "PersistedActionProposal",
+        "fields": {
+          "action_name": "search.profile_mode.change",
+          "created_at": {
+            "$datetime": "2026-09-22T12:00:00Z"
+          },
+          "encrypted_draft": {
+            "$dataclass": "EncryptedActionProposal",
+            "fields": {
+              "ciphertext": {
+                "$bytes": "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"
+              },
+              "draft_commitment": {
+                "$model": "Commitment",
+                "fields": {
+                  "algorithm": "HMAC-SHA-256",
+                  "key_id": "action-proposal-draft-v1:ca2c66b8eca1f937a0b5aa2cb5e02119b382a86fef1b8c1e99ca9304ba09a8f6",
+                  "value_b64": "m+yA3KSiLRzeYmGzKaLASfUjX2fzqKkcEYZ9vr4tuqQ="
+                }
+              },
+              "nonce": {
+                "$bytes": "v9/yrn8NF+Lp8DQzyEjmNE8id5mc7fGb"
+              },
+              "root_key_id": "action-proposal-aead-v1:ca2c66b8eca1f937a0b5aa2cb5e02119b382a86fef1b8c1e99ca9304ba09a8f6",
+              "wrapped_dek": {
+                "$bytes": "h9rMvFf+UfQCR1zwWLB5YdoaQgDcCvnHP7mPDENDFoVSIYJRAisgocVAS0Ry3h+L"
+              }
+            }
+          },
+          "execution_receipt_id": null,
+          "expires_at": {
+            "$datetime": "2026-09-22T12:04:00Z"
+          },
+          "household_id": {
+            "$uuid": "00000000-0000-0000-0000-000000000001"
+          },
+          "idempotency_key": {
+            "$uuid": "00000000-0000-0000-0000-000000000202"
+          },
+          "origin": "admin",
+          "parameter_commitment": {
+            "$model": "Commitment",
+            "fields": {
+              "algorithm": "HMAC-SHA-256",
+              "key_id": "synthetic-search-parameters-v1",
+              "value_b64": "DhRYdrKpoW3ReRHocI6gOPFW4GWsj8F7XH2Lq+17Txs="
+            }
+          },
+          "policy_version": "phase1-v1",
+          "proposal_id": {
+            "$uuid": "00000000-0000-0000-0000-000000000200"
+          },
+          "provenance": {
+            "$model": "ActionProvenanceAttestation",
+            "fields": {
+              "actor_subject_id": {
+                "$uuid": "00000000-0000-0000-0000-000000000002"
+              },
+              "commitment": {
+                "$model": "Commitment",
+                "fields": {
+                  "algorithm": "HMAC-SHA-256",
+                  "key_id": "synthetic-search-provenance-v1",
+                  "value_b64": "HNtJHEws+oBmDPkwtXbCc28uc0dx2CuwU5mP+QxlNlg="
+                }
+              },
+              "household_id": {
+                "$uuid": "00000000-0000-0000-0000-000000000001"
+              },
+              "origin": "admin",
+              "session_id": {
+                "$uuid": "00000000-0000-0000-0000-000000000003"
+              },
+              "source_receipt_id": {
+                "$uuid": "00000000-0000-0000-0000-000000000203"
+              },
+              "subject_id": {
+                "$uuid": "00000000-0000-0000-0000-000000000002"
+              },
+              "turn_id": {
+                "$uuid": "00000000-0000-0000-0000-000000000201"
+              }
+            }
+          },
+          "required_assurance": "passkey_verified",
+          "resource_id": {
+            "$uuid": "00000000-0000-0000-0000-000000000002"
+          },
+          "resource_scope": "search:00000000-0000-0000-0000-000000000002",
+          "resource_type": "search",
+          "schema_version": "1.0",
+          "session_id": {
+            "$uuid": "00000000-0000-0000-0000-000000000003"
+          },
+          "status": "pending",
+          "subject_authority_generation": 7,
+          "subject_id": {
+            "$uuid": "00000000-0000-0000-0000-000000000002"
+          },
+          "turn_id": {
+            "$uuid": "00000000-0000-0000-0000-000000000201"
+          },
+          "uncertainty_micros": 0
+        }
+      },
+      "write_count": 8
+    },
+    "profile_no_web": {
+      "action_state": "executed",
+      "approval_decision": {
+        "$dataclass": "SealedApprovalEvidence",
+        "fields": {
+          "commitment": {
+            "$dataclass": "CommitmentValue",
+            "fields": {
+              "algorithm": "HMAC-SHA-256",
+              "key_id": "synthetic-search-approval-v1",
+              "value_b64": "bYy2GWIMHxJu1ApotBAYUB+1hRgmNsb5eZF7PpO/lBE="
+            }
+          },
+          "payload": {
+            "$bytes": "eyJmb3JtYXQiOjEsImtleV9pZCI6InN5bnRoZXRpYy1zZWFyY2gtYXBwcm92YWwtdjEiLCJwYXlsb2FkIjp7ImFjdG9yX3N1YmplY3RfaWQiOiIwMDAwMDAwMC0wMDAwLTAwMDAtMDAwMC0wMDAwMDAwMDAwMDIiLCJjYXVzZSI6ImFjY2VwdGVkX2FjdGlvbiIsImNsYWltX2lkIjpudWxsLCJkZWNpc2lvbiI6ImFwcHJvdmVkIiwiZGVjaXNpb25fYWN0aW9uX2lkIjoiMDAwMDAwMDAtMDAwMC0wMDAwLTAwMDAtMDAwMDAwMDAwMTAwIiwiZW5yb2xsbWVudF9pZCI6bnVsbCwiZ3JhbnRfY29uc3VtZWRfYXQiOiIyMDI2LTA5LTIyVDEyOjAwOjAwLjAwMDAwMFoiLCJncmFudF9pZCI6IjAwMDAwMDAwLTAwMDAtMDAwMC0wMDAwLTAwMDAwMDAwMDEwNSIsImhvdXNlaG9sZF9pZCI6IjAwMDAwMDAwLTAwMDAtMDAwMC0wMDAwLTAwMDAwMDAwMDAwMSIsImtleSI6eyJuYW1lc3BhY2UiOiJhY3Rpb24iLCJyZXF1ZXN0X2lkIjoiMDAwMDAwMDAtMDAwMC0wMDAwLTAwMDAtMDAwMDAwMDAwMTAwIiwidmVyc2lvbiI6MX0sInJlY2VpcHRfaWQiOiIwMDAwMDAwMC0wMDAwLTAwMDAtMDAwMC0wMDAwMDAwMDAxMDYiLCJyZXF1ZXN0X2NvbW1pdG1lbnQiOnsiYWxnb3JpdGhtIjoiSE1BQy1TSEEtMjU2Iiwia2V5X2lkIjoic3ludGhldGljLXNlYXJjaC1hcHByb3ZhbC12MSIsInZhbHVlX2I2NCI6IitUSURxeWdkZU5CamN5cHpYUm4rbXE0WWVnZVFjT3N5N0p3UW5GaER2Nmc9In0sInJldmlld2VkX2F0IjoiMjAyNi0wOS0yMlQxMjowMDowMC4wMDAwMDBaIn0sInJlY29yZF9raW5kIjoiZGVjaXNpb24ifQ=="
+          }
+        }
+      },
+      "approval_request": {
+        "$dataclass": "SealedApprovalEvidence",
+        "fields": {
+          "commitment": {
+            "$dataclass": "CommitmentValue",
+            "fields": {
+              "algorithm": "HMAC-SHA-256",
+              "key_id": "synthetic-search-approval-v1",
+              "value_b64": "+TIDqygdeNBjcypzXRn+mq4YegeQcOsy7JwQnFhDv6g="
+            }
+          },
+          "payload": {
+            "$bytes": "eyJmb3JtYXQiOjEsImtleV9pZCI6InN5bnRoZXRpYy1zZWFyY2gtYXBwcm92YWwtdjEiLCJwYXlsb2FkIjp7ImFjdGlvbiI6InNlYXJjaC5wcm9maWxlX21vZGUuY2hhbmdlIiwiYWN0b3JfYXV0aG9yaXR5X2dlbmVyYXRpb24iOjcsImFjdG9yX3N1YmplY3RfaWQiOiIwMDAwMDAwMC0wMDAwLTAwMDAtMDAwMC0wMDAwMDAwMDAwMDIiLCJjcmVhdGVkX2F0IjoiMjAyNi0wOS0yMlQxMjowMDowMC4wMDAwMDBaIiwiZGlyZWN0X3RhcmdldF9jb3VudCI6MSwiZXhwaXJlc19hdCI6IjIwMjYtMDktMjJUMTI6MDQ6MDAuMDAwMDAwWiIsImhvdXNlaG9sZF9pZCI6IjAwMDAwMDAwLTAwMDAtMDAwMC0wMDAwLTAwMDAwMDAwMDAwMSIsImlkZW1wb3RlbmN5X2tleSI6IjAwMDAwMDAwLTAwMDAtMDAwMC0wMDAwLTAwMDAwMDAwMDEwMiIsImtleSI6eyJuYW1lc3BhY2UiOiJhY3Rpb24iLCJyZXF1ZXN0X2lkIjoiMDAwMDAwMDAtMDAwMC0wMDAwLTAwMDAtMDAwMDAwMDAwMTAwIiwidmVyc2lvbiI6MX0sImtpbmQiOiJzZW5zaXRpdmVfY2hhbmdlIiwibWVtb3J5X2RyYWZ0X2NvbW1pdG1lbnQiOm51bGwsIm1lbW9yeV9saW5rX2tpbmQiOm51bGwsIm1lbW9yeV9yZXF1ZXN0IjpudWxsLCJtZW1vcnlfc291cmNlX3NlbnNpdGl2aXR5IjpudWxsLCJtZW1vcnlfdGFyZ2V0X3ZlcnNpb24iOm51bGwsIm9yaWdpbiI6ImFkbWluIiwicGFyYW1ldGVyX2NvbW1pdG1lbnQiOnsiYWxnb3JpdGhtIjoiSE1BQy1TSEEtMjU2Iiwia2V5X2lkIjoic3ludGhldGljLXNlYXJjaC1wYXJhbWV0ZXJzLXYxIiwidmFsdWVfYjY0IjoieHVmUklYRHkxSlBlZG5DRjRxQ0pIaEJFWi9zdmNKT2hpbG85eWpXSVdXdz0ifSwicG9saWN5X2RpZ2VzdCI6ImQ0NTAyOWZlM2MzMzQ1YjM2ZjM1ZTVjMzBjODI3MDg3NmU4ZGI4YzFlMTdhZjIxNzhjZjk2YzE3OGViMjVjZWUiLCJwb2xpY3lfdmVyc2lvbiI6InBoYXNlMS12MSIsInJlcXVpcmVkX2Fzc3VyYW5jZSI6InBhc3NrZXlfdmVyaWZpZWQiLCJyZXNvdXJjZV9pZCI6IjAwMDAwMDAwLTAwMDAtMDAwMC0wMDAwLTAwMDAwMDAwMDAwMiIsInJlc291cmNlX3Njb3BlIjoic2VhcmNoOjAwMDAwMDAwLTAwMDAtMDAwMC0wMDAwLTAwMDAwMDAwMDAwMiIsInJlc291cmNlX3R5cGUiOiJzZWFyY2giLCJyaXNrIjoiaGlnaCIsInNlbnNpdGl2aXR5IjoidW5hdmFpbGFibGUiLCJzZXNzaW9uX2lkIjoiMDAwMDAwMDAtMDAwMC0wMDAwLTAwMDAtMDAwMDAwMDAwMDAzIiwic3RvcmFnZV9pbXBhY3QiOiJ1bmF2YWlsYWJsZSIsInRhcmdldF9zdWJqZWN0X2lkIjoiMDAwMDAwMDAtMDAwMC0wMDAwLTAwMDAtMDAwMDAwMDAwMDAyIiwidHVybl9pZCI6IjAwMDAwMDAwLTAwMDAtMDAwMC0wMDAwLTAwMDAwMDAwMDEwMSJ9LCJyZWNvcmRfa2luZCI6InJlcXVlc3QifQ=="
+          }
+        }
+      },
+      "context": {
+        "$dataclass": "OwnerRequestContext",
+        "fields": {
+          "lan_origin_generation": null,
+          "principal": {
+            "$model": "AdminSessionPrincipal",
+            "fields": {
+              "absolute_expires_at": {
+                "$datetime": "2026-09-22T13:00:00Z"
+              },
+              "access_mode": "loopback",
+              "admin_session_id": {
+                "$uuid": "00000000-0000-0000-0000-000000000003"
+              },
+              "authenticated_at": {
+                "$datetime": "2026-09-22T11:59:00Z"
+              },
+              "household_id": {
+                "$uuid": "00000000-0000-0000-0000-000000000001"
+              },
+              "idle_expires_at": {
+                "$datetime": "2026-09-22T12:10:00Z"
+              },
+              "owner_generation": 11,
+              "profile_version": 13,
+              "session_version": 17,
+              "subject_id": {
+                "$uuid": "00000000-0000-0000-0000-000000000002"
+              }
+            }
+          }
+        }
+      },
+      "draft_canonical_b64": "eyJhY3Rpb25fbmFtZSI6InNlYXJjaC5wcm9maWxlX21vZGUuY2hhbmdlIiwiYWN0aXZhdGlvbl9leHBpcmVzX2F0IjpudWxsLCJhY3RpdmF0aW9uX2lzc3VlZF9hdCI6bnVsbCwiZXhwZWN0ZWRfcHJvZmlsZV92ZXJzaW9uIjoxMywiZXhwZWN0ZWRfd2ViX2NvbnNlbnRfcmVjZWlwdF9pZCI6bnVsbCwiZXhwaXJlc19hdCI6IjIwMjYtMDktMjJUMTI6MDQ6MDAuMDAwMDAwWiIsImZlYXR1cmVfZ2VuZXJhdGlvbiI6bnVsbCwiaWRlbXBvdGVuY3lfa2V5IjoiMDAwMDAwMDAtMDAwMC0wMDAwLTAwMDAtMDAwMDAwMDAwMTAyIiwibWF4X2R1cmF0aW9uX3NlY29uZHMiOm51bGwsIm1heF9wYXNzZXMiOm51bGwsIm1heF9zb3VyY2VzIjpudWxsLCJtb2RlIjoibm9fd2ViIiwibm9fYXV0aGVudGljYXRlZF9zaXRlcyI6bnVsbCwibm9fZmlsZXMiOm51bGwsIm5vX21lbW9yeSI6bnVsbCwibm9fdG9vbHMiOm51bGwsInBhcmFtZXRlcnNfY29tbWl0bWVudCI6eyJhbGdvcml0aG0iOiJITUFDLVNIQS0yNTYiLCJrZXlfaWQiOiJzeW50aGV0aWMtc2VhcmNoLXBhcmFtZXRlcnMtdjEiLCJ2YWx1ZV9iNjQiOiJ4dWZSSVhEeTFKUGVkbkNGNHFDSkhoQkVaL3N2Y0pPaGlsbzl5aldJV1d3PSJ9LCJwcmljaW5nX3ZlcnNpb24iOm51bGwsInByaXZhY3lfZ2VuZXJhdGlvbiI6bnVsbCwicHJvcG9zYWxfaWQiOiIwMDAwMDAwMC0wMDAwLTAwMDAtMDAwMC0wMDAwMDAwMDAxMDAiLCJwcm92aWRlcl9yZXZpZXdfdmVyc2lvbiI6bnVsbCwicmVzb3VyY2VfaWQiOiIwMDAwMDAwMC0wMDAwLTAwMDAtMDAwMC0wMDAwMDAwMDAwMDIiLCJyZXNvdXJjZV90eXBlIjoic2VhcmNoIiwic2NoZW1hX3ZlcnNpb24iOiIxLjAiLCJzdWJqZWN0X2lkIjoiMDAwMDAwMDAtMDAwMC0wMDAwLTAwMDAtMDAwMDAwMDAwMDAyIiwidW5jZXJ0YWludHlfbWljcm9zIjowfQ==",
+      "executed_row": {
+        "$dataclass": "PersistedActionProposal",
+        "fields": {
+          "action_name": "search.profile_mode.change",
+          "created_at": {
+            "$datetime": "2026-09-22T12:00:00Z"
+          },
+          "encrypted_draft": {
+            "$dataclass": "EncryptedActionProposal",
+            "fields": {
+              "ciphertext": {
+                "$bytes": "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"
+              },
+              "draft_commitment": {
+                "$model": "Commitment",
+                "fields": {
+                  "algorithm": "HMAC-SHA-256",
+                  "key_id": "action-proposal-draft-v1:ca2c66b8eca1f937a0b5aa2cb5e02119b382a86fef1b8c1e99ca9304ba09a8f6",
+                  "value_b64": "zNzsgGT8q1amTDm+X+H1UZ14Xp5VgpIoFFq3dQ2k5Jk="
+                }
+              },
+              "nonce": {
+                "$bytes": "MMPWflErBjDcv0d9wFs8caHjekwfB+7Q"
+              },
+              "root_key_id": "action-proposal-aead-v1:ca2c66b8eca1f937a0b5aa2cb5e02119b382a86fef1b8c1e99ca9304ba09a8f6",
+              "wrapped_dek": {
+                "$bytes": "QemH+3exO/9zsUvJ4XH7QF4q/v6+MDAmTnfKo2oQNh1xfWK6KJVKPywl+w9I1MR4"
+              }
+            }
+          },
+          "execution_receipt_id": {
+            "$uuid": "00000000-0000-0000-0000-000000000106"
+          },
+          "expires_at": {
+            "$datetime": "2026-09-22T12:04:00Z"
+          },
+          "household_id": {
+            "$uuid": "00000000-0000-0000-0000-000000000001"
+          },
+          "idempotency_key": {
+            "$uuid": "00000000-0000-0000-0000-000000000102"
+          },
+          "origin": "admin",
+          "parameter_commitment": {
+            "$model": "Commitment",
+            "fields": {
+              "algorithm": "HMAC-SHA-256",
+              "key_id": "synthetic-search-parameters-v1",
+              "value_b64": "xufRIXDy1JPednCF4qCJHhBEZ/svcJOhilo9yjWIWWw="
+            }
+          },
+          "policy_version": "phase1-v1",
+          "proposal_id": {
+            "$uuid": "00000000-0000-0000-0000-000000000100"
+          },
+          "provenance": {
+            "$model": "ActionProvenanceAttestation",
+            "fields": {
+              "actor_subject_id": {
+                "$uuid": "00000000-0000-0000-0000-000000000002"
+              },
+              "commitment": {
+                "$model": "Commitment",
+                "fields": {
+                  "algorithm": "HMAC-SHA-256",
+                  "key_id": "synthetic-search-provenance-v1",
+                  "value_b64": "dGJdG5GpZ97fVriGvFCS7ut7acmS15ifH1Xhj0UzTNQ="
+                }
+              },
+              "household_id": {
+                "$uuid": "00000000-0000-0000-0000-000000000001"
+              },
+              "origin": "admin",
+              "session_id": {
+                "$uuid": "00000000-0000-0000-0000-000000000003"
+              },
+              "source_receipt_id": {
+                "$uuid": "00000000-0000-0000-0000-000000000103"
+              },
+              "subject_id": {
+                "$uuid": "00000000-0000-0000-0000-000000000002"
+              },
+              "turn_id": {
+                "$uuid": "00000000-0000-0000-0000-000000000101"
+              }
+            }
+          },
+          "required_assurance": "passkey_verified",
+          "resource_id": {
+            "$uuid": "00000000-0000-0000-0000-000000000002"
+          },
+          "resource_scope": "search:00000000-0000-0000-0000-000000000002",
+          "resource_type": "search",
+          "schema_version": "1.0",
+          "session_id": {
+            "$uuid": "00000000-0000-0000-0000-000000000003"
+          },
+          "status": "executed",
+          "subject_authority_generation": 7,
+          "subject_id": {
+            "$uuid": "00000000-0000-0000-0000-000000000002"
+          },
+          "turn_id": {
+            "$uuid": "00000000-0000-0000-0000-000000000101"
+          },
+          "uncertainty_micros": 0
+        }
+      },
+      "grant_row": {
+        "assurance": "passkey_verified",
+        "assurance_source": "passkey",
+        "binding_hmac": {
+          "$bytes": "xdqnDLCQviJteG3OocomLOejlU1HUJCAiZoidC6unYs="
+        },
+        "binding_hmac_key_id": "synthetic-search-auth-binding-v1",
+        "binding_json": {
+          "$bytes": "eyJhY3Rpb25fbmFtZSI6InNlYXJjaC5wcm9maWxlX21vZGUuY2hhbmdlIiwiaG91c2Vob2xkX2lkIjoiMDAwMDAwMDAtMDAwMC0wMDAwLTAwMDAtMDAwMDAwMDAwMDAxIiwiaWRlbXBvdGVuY3lfa2V5IjoiMDAwMDAwMDAtMDAwMC0wMDAwLTAwMDAtMDAwMDAwMDAwMTAyIiwicGFyYW1ldGVyX2NvbW1pdG1lbnQiOnsiYWxnb3JpdGhtIjoiSE1BQy1TSEEtMjU2Iiwia2V5X2lkIjoic3ludGhldGljLXNlYXJjaC1wYXJhbWV0ZXJzLXYxIiwidmFsdWVfYjY0IjoieHVmUklYRHkxSlBlZG5DRjRxQ0pIaEJFWi9zdmNKT2hpbG85eWpXSVdXdz0ifSwicG9saWN5X3ZlcnNpb24iOiJwaGFzZTEtdjEiLCJwcm9wb3NhbF9pZCI6IjAwMDAwMDAwLTAwMDAtMDAwMC0wMDAwLTAwMDAwMDAwMDEwMCIsInJlc291cmNlX2lkIjoiMDAwMDAwMDAtMDAwMC0wMDAwLTAwMDAtMDAwMDAwMDAwMDAyIiwicmVzb3VyY2VfdHlwZSI6InNlYXJjaCIsInNlc3Npb25faWQiOiIwMDAwMDAwMC0wMDAwLTAwMDAtMDAwMC0wMDAwMDAwMDAwMDMiLCJzdWJqZWN0X2lkIjoiMDAwMDAwMDAtMDAwMC0wMDAwLTAwMDAtMDAwMDAwMDAwMDAyIiwidHVybl9pZCI6IjAwMDAwMDAwLTAwMDAtMDAwMC0wMDAwLTAwMDAwMDAwMDEwMSJ9"
+        },
+        "consumed_at": "2026-09-22T12:00:00.000000Z",
+        "expires_at": "2026-09-22T12:01:59.000000Z",
+        "household_id": "00000000-0000-0000-0000-000000000001",
+        "id": "00000000-0000-0000-0000-000000000105",
+        "issued_at": "2026-09-22T11:59:59.000000Z",
+        "subject_authority_generation": 7,
+        "subject_id": "00000000-0000-0000-0000-000000000002"
+      },
+      "ids": {
+        "grant_id": {
+          "$uuid": "00000000-0000-0000-0000-000000000105"
+        },
+        "idempotency_key": {
+          "$uuid": "00000000-0000-0000-0000-000000000102"
+        },
+        "prepared_id": {
+          "$uuid": "00000000-0000-0000-0000-000000000104"
+        },
+        "proposal_id": {
+          "$uuid": "00000000-0000-0000-0000-000000000100"
+        },
+        "receipt_id": {
+          "$uuid": "00000000-0000-0000-0000-000000000106"
+        },
+        "source_receipt_id": {
+          "$uuid": "00000000-0000-0000-0000-000000000103"
+        },
+        "turn_id": {
+          "$uuid": "00000000-0000-0000-0000-000000000101"
+        }
+      },
+      "kind": "profile",
+      "name": "profile_no_web",
+      "prepared_executed": {
+        "$dataclass": "PreparedMutationRecord",
+        "fields": {
+          "access_mode": "loopback",
+          "admin_session_id": {
+            "$uuid": "00000000-0000-0000-0000-000000000003"
+          },
+          "claim_id": null,
+          "created_at": {
+            "$datetime": "2026-09-22T12:00:00Z"
+          },
+          "encrypted_display": {
+            "$dataclass": "EncryptedPreparedMutationDisplay",
+            "fields": {
+              "ciphertext": {
+                "$bytes": "KV83m8mCfAkKptee1jsWhCHwgIg5CU81p/gom4h5+FnS1tMuNaJuG3cnMA8+EcKpjw=="
+              },
+              "nonce": {
+                "$bytes": "zUSyC3ku+QXZU5FUnvMW2vtlwgS6cIsH"
+              },
+              "root_key_id": "prepared-mutation-display-aead-v1:58bbbaee1f9e9183a896ba00a0647e9b574094b0b30f38b1689fe2b70c53e1e1",
+              "wrapped_dek": {
+                "$bytes": "PHdF6qXkjrj+qa2aGRDlelq+JKKDoW8hCwvIJWxBJkbo0Rkh912VcMI/jya542jX"
+              }
+            }
+          },
+          "executed_at": {
+            "$datetime": "2026-09-22T12:00:00Z"
+          },
+          "expires_at": {
+            "$datetime": "2026-09-22T12:04:00Z"
+          },
+          "grant_id": {
+            "$uuid": "00000000-0000-0000-0000-000000000105"
+          },
+          "id": {
+            "$uuid": "00000000-0000-0000-0000-000000000104"
+          },
+          "idempotency_key": {
+            "$uuid": "00000000-0000-0000-0000-000000000102"
+          },
+          "intent_commitment": {
+            "$model": "Commitment",
+            "fields": {
+              "algorithm": "HMAC-SHA-256",
+              "key_id": "synthetic-search-intent-v1",
+              "value_b64": "q4Ioc2QY3XhHYmR9MPxAOEDbYwWYUtH1TyZxd1LcNL0="
+            }
+          },
+          "lan_origin_generation": null,
+          "owner_generation": 11,
+          "profile_version": 13,
+          "proposal_id": {
+            "$uuid": "00000000-0000-0000-0000-000000000100"
+          },
+          "provider_name": null,
+          "receipt_id": {
+            "$uuid": "00000000-0000-0000-0000-000000000106"
+          },
+          "session_version": 17,
+          "state": "executed"
+        }
+      },
+      "prepared_open": {
+        "$dataclass": "PreparedMutationRecord",
+        "fields": {
+          "access_mode": "loopback",
+          "admin_session_id": {
+            "$uuid": "00000000-0000-0000-0000-000000000003"
+          },
+          "claim_id": null,
+          "created_at": {
+            "$datetime": "2026-09-22T12:00:00Z"
+          },
+          "encrypted_display": {
+            "$dataclass": "EncryptedPreparedMutationDisplay",
+            "fields": {
+              "ciphertext": {
+                "$bytes": "KV83m8mCfAkKptee1jsWhCHwgIg5CU81p/gom4h5+FnS1tMuNaJuG3cnMA8+EcKpjw=="
+              },
+              "nonce": {
+                "$bytes": "zUSyC3ku+QXZU5FUnvMW2vtlwgS6cIsH"
+              },
+              "root_key_id": "prepared-mutation-display-aead-v1:58bbbaee1f9e9183a896ba00a0647e9b574094b0b30f38b1689fe2b70c53e1e1",
+              "wrapped_dek": {
+                "$bytes": "PHdF6qXkjrj+qa2aGRDlelq+JKKDoW8hCwvIJWxBJkbo0Rkh912VcMI/jya542jX"
+              }
+            }
+          },
+          "executed_at": null,
+          "expires_at": {
+            "$datetime": "2026-09-22T12:04:00Z"
+          },
+          "grant_id": null,
+          "id": {
+            "$uuid": "00000000-0000-0000-0000-000000000104"
+          },
+          "idempotency_key": {
+            "$uuid": "00000000-0000-0000-0000-000000000102"
+          },
+          "intent_commitment": {
+            "$model": "Commitment",
+            "fields": {
+              "algorithm": "HMAC-SHA-256",
+              "key_id": "synthetic-search-intent-v1",
+              "value_b64": "q4Ioc2QY3XhHYmR9MPxAOEDbYwWYUtH1TyZxd1LcNL0="
+            }
+          },
+          "lan_origin_generation": null,
+          "owner_generation": 11,
+          "profile_version": 13,
+          "proposal_id": {
+            "$uuid": "00000000-0000-0000-0000-000000000100"
+          },
+          "provider_name": null,
+          "receipt_id": null,
+          "session_version": 17,
+          "state": "open"
+        }
+      },
+      "profile_active": true,
+      "proposal_canonical_b64": "eyJiaW5kaW5nIjp7ImFjdGlvbl9uYW1lIjoic2VhcmNoLnByb2ZpbGVfbW9kZS5jaGFuZ2UiLCJob3VzZWhvbGRfaWQiOiIwMDAwMDAwMC0wMDAwLTAwMDAtMDAwMC0wMDAwMDAwMDAwMDEiLCJpZGVtcG90ZW5jeV9rZXkiOiIwMDAwMDAwMC0wMDAwLTAwMDAtMDAwMC0wMDAwMDAwMDAxMDIiLCJwYXJhbWV0ZXJfY29tbWl0bWVudCI6eyJhbGdvcml0aG0iOiJITUFDLVNIQS0yNTYiLCJrZXlfaWQiOiJzeW50aGV0aWMtc2VhcmNoLXBhcmFtZXRlcnMtdjEiLCJ2YWx1ZV9iNjQiOiJ4dWZSSVhEeTFKUGVkbkNGNHFDSkhoQkVaL3N2Y0pPaGlsbzl5aldJV1d3PSJ9LCJwb2xpY3lfdmVyc2lvbiI6InBoYXNlMS12MSIsInByb3Bvc2FsX2lkIjoiMDAwMDAwMDAtMDAwMC0wMDAwLTAwMDAtMDAwMDAwMDAwMTAwIiwicmVzb3VyY2VfaWQiOiIwMDAwMDAwMC0wMDAwLTAwMDAtMDAwMC0wMDAwMDAwMDAwMDIiLCJyZXNvdXJjZV90eXBlIjoic2VhcmNoIiwic2Vzc2lvbl9pZCI6IjAwMDAwMDAwLTAwMDAtMDAwMC0wMDAwLTAwMDAwMDAwMDAwMyIsInN1YmplY3RfaWQiOiIwMDAwMDAwMC0wMDAwLTAwMDAtMDAwMC0wMDAwMDAwMDAwMDIiLCJ0dXJuX2lkIjoiMDAwMDAwMDAtMDAwMC0wMDAwLTAwMDAtMDAwMDAwMDAwMTAxIn0sImRyYWZ0Ijp7ImFjdGlvbl9uYW1lIjoic2VhcmNoLnByb2ZpbGVfbW9kZS5jaGFuZ2UiLCJhY3RpdmF0aW9uX2V4cGlyZXNfYXQiOm51bGwsImFjdGl2YXRpb25faXNzdWVkX2F0IjpudWxsLCJleHBlY3RlZF9wcm9maWxlX3ZlcnNpb24iOjEzLCJleHBlY3RlZF93ZWJfY29uc2VudF9yZWNlaXB0X2lkIjpudWxsLCJleHBpcmVzX2F0IjoiMjAyNi0wOS0yMlQxMjowNDowMC4wMDAwMDBaIiwiZmVhdHVyZV9nZW5lcmF0aW9uIjpudWxsLCJpZGVtcG90ZW5jeV9rZXkiOiIwMDAwMDAwMC0wMDAwLTAwMDAtMDAwMC0wMDAwMDAwMDAxMDIiLCJtYXhfZHVyYXRpb25fc2Vjb25kcyI6bnVsbCwibWF4X3Bhc3NlcyI6bnVsbCwibWF4X3NvdXJjZXMiOm51bGwsIm1vZGUiOiJub193ZWIiLCJub19hdXRoZW50aWNhdGVkX3NpdGVzIjpudWxsLCJub19maWxlcyI6bnVsbCwibm9fbWVtb3J5IjpudWxsLCJub190b29scyI6bnVsbCwicGFyYW1ldGVyc19jb21taXRtZW50Ijp7ImFsZ29yaXRobSI6IkhNQUMtU0hBLTI1NiIsImtleV9pZCI6InN5bnRoZXRpYy1zZWFyY2gtcGFyYW1ldGVycy12MSIsInZhbHVlX2I2NCI6Inh1ZlJJWER5MUpQZWRuQ0Y0cUNKSGhCRVovc3ZjSk9oaWxvOXlqV0lXV3c9In0sInByaWNpbmdfdmVyc2lvbiI6bnVsbCwicHJpdmFjeV9nZW5lcmF0aW9uIjpudWxsLCJwcm9wb3NhbF9pZCI6IjAwMDAwMDAwLTAwMDAtMDAwMC0wMDAwLTAwMDAwMDAwMDEwMCIsInByb3ZpZGVyX3Jldmlld192ZXJzaW9uIjpudWxsLCJyZXNvdXJjZV9pZCI6IjAwMDAwMDAwLTAwMDAtMDAwMC0wMDAwLTAwMDAwMDAwMDAwMiIsInJlc291cmNlX3R5cGUiOiJzZWFyY2giLCJzY2hlbWFfdmVyc2lvbiI6IjEuMCIsInN1YmplY3RfaWQiOiIwMDAwMDAwMC0wMDAwLTAwMDAtMDAwMC0wMDAwMDAwMDAwMDIiLCJ1bmNlcnRhaW50eV9taWNyb3MiOjB9LCJyZXF1aXJlZF9hc3N1cmFuY2UiOiJwYXNza2V5X3ZlcmlmaWVkIiwicmVzb3VyY2Vfc2NvcGUiOiJzZWFyY2g6MDAwMDAwMDAtMDAwMC0wMDAwLTAwMDAtMDAwMDAwMDAwMDAyIn0=",
+      "provider_dispatches": 1,
+      "replay_intent": {
+        "expected_profile_version": 13,
+        "expected_web_consent_receipt_id": null,
+        "mode": "no_web",
+        "subject_id": "00000000-0000-0000-0000-000000000002"
+      },
+      "sealed_receipt": {
+        "$dataclass": "PersistedActionReceipt",
+        "fields": {
+          "commitment": {
+            "$model": "Commitment",
+            "fields": {
+              "algorithm": "HMAC-SHA-256",
+              "key_id": "synthetic-search-receipt-v1",
+              "value_b64": "rVBmmLOq/wU9ulXO/WnjyOwyYe+fZi3yrZLafpc61N4="
+            }
+          },
+          "receipt": {
+            "$model": "ActionReceipt",
+            "fields": {
+              "action_name": "search.profile_mode.change",
+              "household_id": {
+                "$uuid": "00000000-0000-0000-0000-000000000001"
+              },
+              "idempotency_key": {
+                "$uuid": "00000000-0000-0000-0000-000000000102"
+              },
+              "occurred_at": {
+                "$datetime": "2026-09-22T12:00:00Z"
+              },
+              "outcome": "executed",
+              "proposal_id": {
+                "$uuid": "00000000-0000-0000-0000-000000000100"
+              },
+              "reason_code": "synthetic_search_updated",
+              "receipt_id": {
+                "$uuid": "00000000-0000-0000-0000-000000000106"
+              },
+              "resource_id": {
+                "$uuid": "00000000-0000-0000-0000-000000000002"
+              },
+              "resource_scope": "search:00000000-0000-0000-0000-000000000002"
+            }
+          }
+        }
+      },
+      "staged_row": {
+        "$dataclass": "PersistedActionProposal",
+        "fields": {
+          "action_name": "search.profile_mode.change",
+          "created_at": {
+            "$datetime": "2026-09-22T12:00:00Z"
+          },
+          "encrypted_draft": {
+            "$dataclass": "EncryptedActionProposal",
+            "fields": {
+              "ciphertext": {
+                "$bytes": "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"
+              },
+              "draft_commitment": {
+                "$model": "Commitment",
+                "fields": {
+                  "algorithm": "HMAC-SHA-256",
+                  "key_id": "action-proposal-draft-v1:ca2c66b8eca1f937a0b5aa2cb5e02119b382a86fef1b8c1e99ca9304ba09a8f6",
+                  "value_b64": "zNzsgGT8q1amTDm+X+H1UZ14Xp5VgpIoFFq3dQ2k5Jk="
+                }
+              },
+              "nonce": {
+                "$bytes": "MMPWflErBjDcv0d9wFs8caHjekwfB+7Q"
+              },
+              "root_key_id": "action-proposal-aead-v1:ca2c66b8eca1f937a0b5aa2cb5e02119b382a86fef1b8c1e99ca9304ba09a8f6",
+              "wrapped_dek": {
+                "$bytes": "QemH+3exO/9zsUvJ4XH7QF4q/v6+MDAmTnfKo2oQNh1xfWK6KJVKPywl+w9I1MR4"
+              }
+            }
+          },
+          "execution_receipt_id": null,
+          "expires_at": {
+            "$datetime": "2026-09-22T12:04:00Z"
+          },
+          "household_id": {
+            "$uuid": "00000000-0000-0000-0000-000000000001"
+          },
+          "idempotency_key": {
+            "$uuid": "00000000-0000-0000-0000-000000000102"
+          },
+          "origin": "admin",
+          "parameter_commitment": {
+            "$model": "Commitment",
+            "fields": {
+              "algorithm": "HMAC-SHA-256",
+              "key_id": "synthetic-search-parameters-v1",
+              "value_b64": "xufRIXDy1JPednCF4qCJHhBEZ/svcJOhilo9yjWIWWw="
+            }
+          },
+          "policy_version": "phase1-v1",
+          "proposal_id": {
+            "$uuid": "00000000-0000-0000-0000-000000000100"
+          },
+          "provenance": {
+            "$model": "ActionProvenanceAttestation",
+            "fields": {
+              "actor_subject_id": {
+                "$uuid": "00000000-0000-0000-0000-000000000002"
+              },
+              "commitment": {
+                "$model": "Commitment",
+                "fields": {
+                  "algorithm": "HMAC-SHA-256",
+                  "key_id": "synthetic-search-provenance-v1",
+                  "value_b64": "dGJdG5GpZ97fVriGvFCS7ut7acmS15ifH1Xhj0UzTNQ="
+                }
+              },
+              "household_id": {
+                "$uuid": "00000000-0000-0000-0000-000000000001"
+              },
+              "origin": "admin",
+              "session_id": {
+                "$uuid": "00000000-0000-0000-0000-000000000003"
+              },
+              "source_receipt_id": {
+                "$uuid": "00000000-0000-0000-0000-000000000103"
+              },
+              "subject_id": {
+                "$uuid": "00000000-0000-0000-0000-000000000002"
+              },
+              "turn_id": {
+                "$uuid": "00000000-0000-0000-0000-000000000101"
+              }
+            }
+          },
+          "required_assurance": "passkey_verified",
+          "resource_id": {
+            "$uuid": "00000000-0000-0000-0000-000000000002"
+          },
+          "resource_scope": "search:00000000-0000-0000-0000-000000000002",
+          "resource_type": "search",
+          "schema_version": "1.0",
+          "session_id": {
+            "$uuid": "00000000-0000-0000-0000-000000000003"
+          },
+          "status": "pending",
+          "subject_authority_generation": 7,
+          "subject_id": {
+            "$uuid": "00000000-0000-0000-0000-000000000002"
+          },
+          "turn_id": {
+            "$uuid": "00000000-0000-0000-0000-000000000101"
+          },
+          "uncertainty_micros": 0
+        }
+      },
+      "write_count": 8
+    },
+    "timer_control": {
+      "context": {
+        "$model": "ProposalContext",
+        "fields": {
+          "actor_subject_id": {
+            "$uuid": "00000000-0000-0000-0000-000000000002"
+          },
+          "household_id": {
+            "$uuid": "00000000-0000-0000-0000-000000000001"
+          },
+          "session_id": {
+            "$uuid": "00000000-0000-0000-0000-000000000003"
+          },
+          "subject_id": {
+            "$uuid": "00000000-0000-0000-0000-000000000002"
+          },
+          "turn_id": {
+            "$uuid": "00000000-0000-0000-0000-000000000401"
+          }
+        }
+      },
+      "draft_canonical_b64": "eyJhY3Rpb25fbmFtZSI6InRpbWVyLmNyZWF0ZSIsImR1cmF0aW9uX3NlY29uZHMiOjkwLCJleHBpcmVzX2F0IjoiMjAyNi0wOS0yMlQxMjowNDowMC4wMDAwMDBaIiwiaWRlbXBvdGVuY3lfa2V5IjoiMDAwMDAwMDAtMDAwMC0wMDAwLTAwMDAtMDAwMDAwMDAwNDAyIiwibGFiZWwiOiJsZWdhY3ktY29udHJvbCIsInBhcmFtZXRlcnNfY29tbWl0bWVudCI6eyJhbGdvcml0aG0iOiJITUFDLVNIQS0yNTYiLCJrZXlfaWQiOiJzeW50aGV0aWMtc2VhcmNoLXBhcmFtZXRlcnMtdjEiLCJ2YWx1ZV9iNjQiOiJzT1pzUEpuRS8xZHJKZm9ZTjlDWVpEQ2JSTXV4emkwQjNwWXA3ZW5uQ21vPSJ9LCJwcm9wb3NhbF9pZCI6IjAwMDAwMDAwLTAwMDAtMDAwMC0wMDAwLTAwMDAwMDAwMDQwMCIsInJlc291cmNlX2lkIjoiMDAwMDAwMDAtMDAwMC0wMDAwLTAwMDAtMDAwMDAwMDAwNDkwIiwicmVzb3VyY2VfdHlwZSI6InRpbWVyIiwic2NoZW1hX3ZlcnNpb24iOiIxLjAiLCJ1bmNlcnRhaW50eV9taWNyb3MiOjB9",
+      "ids": {
+        "grant_id": {
+          "$uuid": "00000000-0000-0000-0000-000000000405"
+        },
+        "idempotency_key": {
+          "$uuid": "00000000-0000-0000-0000-000000000402"
+        },
+        "prepared_id": {
+          "$uuid": "00000000-0000-0000-0000-000000000404"
+        },
+        "proposal_id": {
+          "$uuid": "00000000-0000-0000-0000-000000000400"
+        },
+        "receipt_id": {
+          "$uuid": "00000000-0000-0000-0000-000000000406"
+        },
+        "source_receipt_id": {
+          "$uuid": "00000000-0000-0000-0000-000000000403"
+        },
+        "turn_id": {
+          "$uuid": "00000000-0000-0000-0000-000000000401"
+        }
+      },
+      "kind": "evidence_only",
+      "name": "timer_control",
+      "profile_active": true,
+      "proposal_canonical_b64": "eyJiaW5kaW5nIjp7ImFjdGlvbl9uYW1lIjoidGltZXIuY3JlYXRlIiwiaG91c2Vob2xkX2lkIjoiMDAwMDAwMDAtMDAwMC0wMDAwLTAwMDAtMDAwMDAwMDAwMDAxIiwiaWRlbXBvdGVuY3lfa2V5IjoiMDAwMDAwMDAtMDAwMC0wMDAwLTAwMDAtMDAwMDAwMDAwNDAyIiwicGFyYW1ldGVyX2NvbW1pdG1lbnQiOnsiYWxnb3JpdGhtIjoiSE1BQy1TSEEtMjU2Iiwia2V5X2lkIjoic3ludGhldGljLXNlYXJjaC1wYXJhbWV0ZXJzLXYxIiwidmFsdWVfYjY0Ijoic09ac1BKbkUvMWRySmZvWU45Q1laRENiUk11eHppMEIzcFlwN2VubkNtbz0ifSwicG9saWN5X3ZlcnNpb24iOiJwaGFzZTEtdjEiLCJwcm9wb3NhbF9pZCI6IjAwMDAwMDAwLTAwMDAtMDAwMC0wMDAwLTAwMDAwMDAwMDQwMCIsInJlc291cmNlX2lkIjoiMDAwMDAwMDAtMDAwMC0wMDAwLTAwMDAtMDAwMDAwMDAwNDkwIiwicmVzb3VyY2VfdHlwZSI6InRpbWVyIiwic2Vzc2lvbl9pZCI6IjAwMDAwMDAwLTAwMDAtMDAwMC0wMDAwLTAwMDAwMDAwMDAwMyIsInN1YmplY3RfaWQiOiIwMDAwMDAwMC0wMDAwLTAwMDAtMDAwMC0wMDAwMDAwMDAwMDIiLCJ0dXJuX2lkIjoiMDAwMDAwMDAtMDAwMC0wMDAwLTAwMDAtMDAwMDAwMDAwNDAxIn0sImRyYWZ0Ijp7ImFjdGlvbl9uYW1lIjoidGltZXIuY3JlYXRlIiwiZHVyYXRpb25fc2Vjb25kcyI6OTAsImV4cGlyZXNfYXQiOiIyMDI2LTA5LTIyVDEyOjA0OjAwLjAwMDAwMFoiLCJpZGVtcG90ZW5jeV9rZXkiOiIwMDAwMDAwMC0wMDAwLTAwMDAtMDAwMC0wMDAwMDAwMDA0MDIiLCJsYWJlbCI6ImxlZ2FjeS1jb250cm9sIiwicGFyYW1ldGVyc19jb21taXRtZW50Ijp7ImFsZ29yaXRobSI6IkhNQUMtU0hBLTI1NiIsImtleV9pZCI6InN5bnRoZXRpYy1zZWFyY2gtcGFyYW1ldGVycy12MSIsInZhbHVlX2I2NCI6InNPWnNQSm5FLzFkckpmb1lOOUNZWkRDYlJNdXh6aTBCM3BZcDdlbm5DbW89In0sInByb3Bvc2FsX2lkIjoiMDAwMDAwMDAtMDAwMC0wMDAwLTAwMDAtMDAwMDAwMDAwNDAwIiwicmVzb3VyY2VfaWQiOiIwMDAwMDAwMC0wMDAwLTAwMDAtMDAwMC0wMDAwMDAwMDA0OTAiLCJyZXNvdXJjZV90eXBlIjoidGltZXIiLCJzY2hlbWFfdmVyc2lvbiI6IjEuMCIsInVuY2VydGFpbnR5X21pY3JvcyI6MH0sInJlcXVpcmVkX2Fzc3VyYW5jZSI6ImNvbmZpcm1lZCIsInJlc291cmNlX3Njb3BlIjoidGltZXI6MDAwMDAwMDAtMDAwMC0wMDAwLTAwMDAtMDAwMDAwMDAwNDkwIn0=",
+      "staged_row": {
+        "$dataclass": "PersistedActionProposal",
+        "fields": {
+          "action_name": "timer.create",
+          "created_at": {
+            "$datetime": "2026-09-22T12:00:00Z"
+          },
+          "encrypted_draft": {
+            "$dataclass": "EncryptedActionProposal",
+            "fields": {
+              "ciphertext": {
+                "$bytes": "synejUvyPVg20vAFhyztaYERKPd+xGzuk3aAOlYmuLVcWpRZEPM7xCuGQoXQ9RP1yDdm8DsU2MaESE1pMZsHNI9uJpXDUGb7ay7VZQNllsU8lnsjC175GhLs5ltiW7R8zG1Gv2L9+8br2Rurq7fFiufp4lo+/ElfQOjFyk7dWaXHH3k7Ep2qEY3PdQF0EYqfgaRR9OMiSXT1htfCq2zqKfEtIzqyp1Dqehb+k7WPVOj1C8INmPszNhhSpMTk3mrDATKDQAoCQposCWtqQG+/Hq7kiRJ4Wkgu6xlUr/hbUqHrwUAWSq5WF1gMb3YTzxGcFz1WoMowZLQkKK1VjK/UzHA8WbfG7YULpqed21Y9N5k8uev+R8glYC6J1smJQ1MnA0WbqZRHCjyYyLfj03NP660el9xJM4bRbf5SCrC39U+SkaSmrsuv+cYWgWZwHHIVtoDOgHSt/xCxG1P2pu3/gIj84GqEGDukE3AzFLe6Xmvpwr+/6KNx7OlQ5gTHE+Zj+GR2zVEMTMLA/RnRLZsfMByYybwjdqsTkGM34FyZ6hfDrfiPNEi+iLeYUihCnobKlOaYYzd4w80dNKo4A2MIGwA1icquuLlWFsC5zxLaofImX9aNgfL5Xc2X59YQL1d8vOWyqJ3LJO6wIdNHeqwi4Fs9KwL89G1bd2xWPZM2fl9hzNRphy4/+hUOWh6l5WFUzET8kKp3L5lY9mUhTj8q68H8fVkim1mGx2ES0EHdS3r5Sdr4712J1nk3S4nFh8eKMZ2KdjVMK9Z7TK25uoarZ9JVA/Kki2LmNlAhc/W9pxmE6jrh5xBjuv+K6K9b+5/t8fQzZ7piw0fR6HfIhkFvORWkK61/tx6ke8nEhVHt6RkU8cNyLuwmyJQDyMk1JOw5VrnGAO1siPZ+EvAjiodWYvQoqBlMw5jAEbCXe/GqjG8Fzbs7l/Z3q6ZtbxV3xm8qrAoohNw4X2OiXW2LkP2DJF5ohd+rGmejYQPw14Q/kzsBXK7Odl0AcbEUdfuf6a/5Q+uhJq7TXSPAMgC3ur4TXoZq6hHvhGCg9F9HfBRauQhGFuphW+0m7K62O9CoYww16p2OmL284+fDy+9GdMhriEXgLU6AR0eVSKxNG3NDB/C4xTRor8AAemKuNYzoCOoIgY9ncz67XpOFzyCSFBtmSut7HtcX8lhshYEGzWyE2EBLjKbOPPKpF6b4ETERTotJb+CIY5hpsIivO8wh2tCKJtfWLeSbg6YRxYOi/UylG3YCr/lQ4lhTZ5eCNR9IvkkdNo5SXeLYju/BFEr9Kv8DiEBhFckZ++E1nDTCdLHA6P9ar5cUH9H1TXC6x3rDxYlDe5R3o4tczObkb7iTg5VR15d7aX6XP1iHGyq+otEqoStVVzImKro//Hr0XN+mjAN+zgmoBB5kM2SMMljDdfgBmBSS55bJBGUXc74e3Aa0Q9Ms6CpAGYMESmzM3upRSQzK9M9hTOvbQQYpn3DP/nnsMUfBmKp4c/H/IWufRQxZZvBe/J81ukecqYtME2eaUXa6OlofRRp5JW8XbJHo6xwzlEAtRMmKT94ySkn4ZkFNcMiNQMf6j62pQavcANjbaXcv3JXxHQsDIPaxcDhdSfiEf8bnjOgqpPKnWrkT0F22NzYjq7d8ymFJtUCrlymU"
+              },
+              "draft_commitment": {
+                "$model": "Commitment",
+                "fields": {
+                  "algorithm": "HMAC-SHA-256",
+                  "key_id": "action-proposal-draft-v1:ca2c66b8eca1f937a0b5aa2cb5e02119b382a86fef1b8c1e99ca9304ba09a8f6",
+                  "value_b64": "hCdexk2kcWgKKn7ERc7SJBpSj152y6rxE7clbEY04Vg="
+                }
+              },
+              "nonce": {
+                "$bytes": "LbVTPzE52SvLr+AmpsFR8IvFqQi6pisJ"
+              },
+              "root_key_id": "action-proposal-aead-v1:ca2c66b8eca1f937a0b5aa2cb5e02119b382a86fef1b8c1e99ca9304ba09a8f6",
+              "wrapped_dek": {
+                "$bytes": "sxXf5aEYPJiLUoO0D7W/22y77tNSEfniHE6tg9A6Fwm6/WLkKs+XmVJ/IOWrL0qc"
+              }
+            }
+          },
+          "execution_receipt_id": null,
+          "expires_at": {
+            "$datetime": "2026-09-22T12:04:00Z"
+          },
+          "household_id": {
+            "$uuid": "00000000-0000-0000-0000-000000000001"
+          },
+          "idempotency_key": {
+            "$uuid": "00000000-0000-0000-0000-000000000402"
+          },
+          "origin": "admin",
+          "parameter_commitment": {
+            "$model": "Commitment",
+            "fields": {
+              "algorithm": "HMAC-SHA-256",
+              "key_id": "synthetic-search-parameters-v1",
+              "value_b64": "sOZsPJnE/1drJfoYN9CYZDCbRMuxzi0B3pYp7ennCmo="
+            }
+          },
+          "policy_version": "phase1-v1",
+          "proposal_id": {
+            "$uuid": "00000000-0000-0000-0000-000000000400"
+          },
+          "provenance": {
+            "$model": "ActionProvenanceAttestation",
+            "fields": {
+              "actor_subject_id": {
+                "$uuid": "00000000-0000-0000-0000-000000000002"
+              },
+              "commitment": {
+                "$model": "Commitment",
+                "fields": {
+                  "algorithm": "HMAC-SHA-256",
+                  "key_id": "synthetic-search-provenance-v1",
+                  "value_b64": "A7RpuRKb7yWgKsdYkOoo/HhnVw5nGxTivlNKxI58keo="
+                }
+              },
+              "household_id": {
+                "$uuid": "00000000-0000-0000-0000-000000000001"
+              },
+              "origin": "admin",
+              "session_id": {
+                "$uuid": "00000000-0000-0000-0000-000000000003"
+              },
+              "source_receipt_id": {
+                "$uuid": "00000000-0000-0000-0000-000000000403"
+              },
+              "subject_id": {
+                "$uuid": "00000000-0000-0000-0000-000000000002"
+              },
+              "turn_id": {
+                "$uuid": "00000000-0000-0000-0000-000000000401"
+              }
+            }
+          },
+          "required_assurance": "confirmed",
+          "resource_id": {
+            "$uuid": "00000000-0000-0000-0000-000000000490"
+          },
+          "resource_scope": "timer:00000000-0000-0000-0000-000000000490",
+          "resource_type": "timer",
+          "schema_version": "1.0",
+          "session_id": {
+            "$uuid": "00000000-0000-0000-0000-000000000003"
+          },
+          "status": "pending",
+          "subject_authority_generation": 7,
+          "subject_id": {
+            "$uuid": "00000000-0000-0000-0000-000000000002"
+          },
+          "turn_id": {
+            "$uuid": "00000000-0000-0000-0000-000000000401"
+          },
+          "uncertainty_micros": 0
+        }
+      },
+      "write_count": 2
+    }
+  },
+  "format": "tuntun.synthetic.search-action-v1-legacy-evidence",
+  "format_version": 1,
+  "producer": {
+    "classification": "synthetic_test_fixture_producer",
+    "fixture_clock_at": "2026-09-22T12:00:00Z",
+    "historical_installed_mapper_claim": false,
+    "source_manifest": {
+      ".python-version": "7b55f8e67b5623c4bef3fa691288da9437d79d3aba156de48d481db32ac7d16d",
+      "apps/core/src/tuntun_core/__init__.py": "0dbee68ed7a25d397736ca12934ecb9183037055720582509fd589a73ae83dde",
+      "apps/core/src/tuntun_core/_policy_assets/default.yaml": "34936a4c00f0a67624dcfdf8f0c496f60b052b9596f548d6b65c844b19103207",
+      "apps/core/src/tuntun_core/adapters/sqlcipher/action_proposal_crypto.py": "fd239956b267c2a3160adf550e66c9da51e2bd3a5053c72cb45a61ae397095b1",
+      "apps/core/src/tuntun_core/adapters/sqlcipher/crypto.py": "ff43da965efaa27d53979d0c738b8d56ddca974062f339938e90dbecfceaf048",
+      "apps/core/src/tuntun_core/adapters/sqlcipher/prepared_display_crypto.py": "90d62b04952e617937f93960cbc31ffd9c59958fd6b95bfd93ddd6dfe6dcd564",
+      "apps/core/src/tuntun_core/api/auth_dtos.py": "a8705cf255d6720307c7e2da91aedfcd05eb35dc11a4ce3e4dad850d6e684f81",
+      "apps/core/src/tuntun_core/api/dtos.py": "1c238b8914fa3bdccb75df0345d9b0b5ed582a9d4f712a1e1417b7dee5f48566",
+      "apps/core/src/tuntun_core/api/memory_review.py": "46e767f491da6d06c31bd73ab9654389be7e914b1db75611b03c4b9901da269e",
+      "apps/core/src/tuntun_core/api/mutations.py": "d9d9d4dbb9aefd7a2232d372b3a783c9e2f4c35dc1acdfba406fd8044f596144",
+      "apps/core/src/tuntun_core/api/owner_admin_dtos.py": "4a3c758b0c3529b12dc5ac1d7664ec9c0f36642124b5b4f2b64a43a45c512cd6",
+      "apps/core/src/tuntun_core/api/owner_auth.py": "b8d68c7bc8a5956fa21355d6a9170713d0602d51d98f075505beaf557eade726",
+      "apps/core/src/tuntun_core/api/profile_consent_dtos.py": "1d61ab6490bd8be5fd900a5191bf8a36bac4a24998096ecad8cb328885320cb6",
+      "apps/core/src/tuntun_core/config/loader.py": "292be08b5b3e792031abae05eb9eb8dd0e1b222fca33948117af397b49501753",
+      "apps/core/src/tuntun_core/config/secure_paths.py": "8f2c8c1e8b36566a32b960871c68860dd3b6f7d18a5525005eda8ac75ce8f7d1",
+      "apps/core/src/tuntun_core/config/settings.py": "3fdd66302785954215bd6c194b64ed75e525f5108e228a5f3a9c257df22441be",
+      "apps/core/src/tuntun_core/domain/profile.py": "bdb31f330737d98e1c783c30ac15e335eee35a792a05d26e5838683d0820b18d",
+      "apps/core/src/tuntun_core/domain/timer.py": "b19dee0acf92abf9e6388f47f3687fa086e0cd6636dfdb4dcc6b7cc7e11c9193",
+      "apps/core/src/tuntun_core/release_identity.py": "364e3ff004fb9896063c177df41845482cda706a3a9d3e5590040d5ac38242ea",
+      "apps/core/src/tuntun_core/services/actions/approval_closure_port.py": "813b4ed9528719bd4b4fd67a5007ff8f88337582ede8f1a1a87d6458b14af4ab",
+      "apps/core/src/tuntun_core/services/actions/approval_evidence.py": "7e37c810a9c2cea80465055087a5e10942af82e59dfd86cc58ff8462c902d6fa",
+      "apps/core/src/tuntun_core/services/actions/approval_evidence_port.py": "559b43055c89ca490847981d5d23da25688f36e5519f766f8aa3127b61f6e911",
+      "apps/core/src/tuntun_core/services/actions/approval_history.py": "1e131023159abe6c30dd9287b161418b24b1b41632ad88b9f14ecfddaf9c1475",
+      "apps/core/src/tuntun_core/services/actions/assurance.py": "47a68e944a59ad45a35023f41099ba66c11cb9552b4135ef07546540ed225ad4",
+      "apps/core/src/tuntun_core/services/actions/claims.py": "79ff6f24278e809dd1f00f4b5f825176b764dbaecdcd2cd20bb4c8e0877af634",
+      "apps/core/src/tuntun_core/services/actions/completion.py": "2d6458309a1d6995691315abe2af10c165fd243402209242f082c52abc32c1d0",
+      "apps/core/src/tuntun_core/services/actions/executor.py": "5bab7a72fe5b39bde9bc06e5b630cfad8757780fe7fe89ebfe81f75a5cd7c36b",
+      "apps/core/src/tuntun_core/services/actions/local_execution.py": "ae4f4c3c264f020a689a152e73f704ac7f19a3b99ee79416d43dc2fe47765bdc",
+      "apps/core/src/tuntun_core/services/actions/parameter_binding.py": "f7bb4249bbed7732cb32bd5ba9e95e5a8ceef4ef63ad08cbb1dac343fdb4439b",
+      "apps/core/src/tuntun_core/services/actions/policy_requests.py": "7456a511d1238ae75c30a40163d45781ef5e3c92335210877cd2c99d7b370c67",
+      "apps/core/src/tuntun_core/services/actions/proposals.py": "8dcc5079e2b53fa053ca3bf905bce77e8aa885aa16e9c6ffff682118a77a9f8c",
+      "apps/core/src/tuntun_core/services/actions/provenance.py": "386558abfdaa4368e0c882370289265fd17b1ab3630878ce271f83624131dd62",
+      "apps/core/src/tuntun_core/services/actions/provider_registry.py": "c2eb4e45c07370e2784ef6a13b0e6738a70bb3f122ff6f1f2ea3a8d81e348521",
+      "apps/core/src/tuntun_core/services/actions/providers/timer.py": "6c46d7fc5cc0e4135f9a52ea89e4555eda8e6a61d20363074b98dcdcbf7ca063",
+      "apps/core/src/tuntun_core/services/actions/receipts.py": "b0da25afb1f997cd10f4222371934a4c8670d0c6f5942fd72be46d1c402b9c01",
+      "apps/core/src/tuntun_core/services/actions/validator.py": "d22941b17b80649ddc0d73ec5c627e4daca76e66c7e602f516ce20b464c1969c",
+      "apps/core/src/tuntun_core/services/audit/ledger.py": "93bafaeae4052d9948db6d09d8d51c2e84f94bf3fb953ec34ac693af13687dbc",
+      "apps/core/src/tuntun_core/services/audit/verifier.py": "c08cfd9bfdb023be2ed6953e72b09efe4b89ab1962a90fee0fe394fdefb3b892",
+      "apps/core/src/tuntun_core/services/auth/__init__.py": "1af64051bebc62498f6972cd612939adb54660477fa1a28e7e9daf03db2e046a",
+      "apps/core/src/tuntun_core/services/auth/dpop.py": "63b8f5e735a044677f24910193ccd93b21f2eb11ad1a6816012d42a330262398",
+      "apps/core/src/tuntun_core/services/auth/local.py": "3824d724b6e515b90769018d41d580faf015903f54c5d9f88adb9f7bf10bac04",
+      "apps/core/src/tuntun_core/services/auth/local_presence.py": "52c4c93d6802d0588ee97a547d9018495b63a71598e8b986f847770337076b0d",
+      "apps/core/src/tuntun_core/services/auth/owner_passkeys.py": "d0daa6a195113263e0821f3d091086d9f769c3eedc7646d32be42ea52cd18563",
+      "apps/core/src/tuntun_core/services/auth/persistence.py": "c01ab3baf180e4b809c019d748216240a8f7a545a7181aa7457e0914e0569442",
+      "apps/core/src/tuntun_core/services/auth/recovery.py": "1e6da9fa2934e015695898d8661003fb64e58f59e508182aae57f357439c9ce3",
+      "apps/core/src/tuntun_core/services/auth/webauthn.py": "58fe4c8afafbeb61ab9f6170bd1be0a53e18622a2bc608f04e933a6e568f7fdd",
+      "apps/core/src/tuntun_core/services/budget/catalog.py": "7b3c743bdb9936c9ee8ffade73e9019d84bbfd73fe798320541a4f5aa045e724",
+      "apps/core/src/tuntun_core/services/budget/evidence.py": "cc0883df876d446298c5aaab8494e47b455575be4af236d2a5145324a320dcae",
+      "apps/core/src/tuntun_core/services/budget/pricing.py": "74cb38199d44ff9c377b7d0ee8a0be8a071df615e013c914845283fb8b1f1b1b",
+      "apps/core/src/tuntun_core/services/data_lifecycle/__init__.py": "0c0b6bf356b6510f0273d1e4359890bc37905e36e7bb8112ba6f6e25a39bd2e3",
+      "apps/core/src/tuntun_core/services/data_lifecycle/backup.py": "cdc4d07d1e1865113142615923427ebc4c8db061f4c4fa5665b933bee8c41fd3",
+      "apps/core/src/tuntun_core/services/data_lifecycle/backup_format.py": "e11457a9ee30b9c04c8da60e8e90dacada8a0eb225c62c469cbdbcf5eb193c7a",
+      "apps/core/src/tuntun_core/services/data_lifecycle/deletion.py": "6c663a358785a753fb0f320b039579520a81b8f158044c872b9eadd1257f4b48",
+      "apps/core/src/tuntun_core/services/data_lifecycle/export.py": "486f544b632e3b39a683bef7459d605be86fe08e4fdb6606956495a6f63a7396",
+      "apps/core/src/tuntun_core/services/data_lifecycle/recovery.py": "0a8c7a6a04c67c609a08d75da635a046868604ef1d5c8f217ea192e9020c40e8",
+      "apps/core/src/tuntun_core/services/data_lifecycle/retention.py": "c71f90778da8079434eff6d35cfb0b5fd7a6ee9956a3fcf4fc1f98aa36ced554",
+      "apps/core/src/tuntun_core/services/identity/consent.py": "253910309db7b3caf22471219865b04dc5bf3efc671671d3d6eedab121dcfc17",
+      "apps/core/src/tuntun_core/services/identity/enrollment.py": "36921f277f26dee51d03474c43e4022bbbc8b97418ac4a7c14ee0ac327fc241c",
+      "apps/core/src/tuntun_core/services/identity/face_enrollment.py": "227030a671f2e0f9e13a25c09c1fd9b54966ef1445447a4598e53163b98b16f1",
+      "apps/core/src/tuntun_core/services/identity/guest_cloud_consent.py": "50123b4d667e5d620a272e75aa66c8a074c0049c6aaa10a2eaf636e42a291243",
+      "apps/core/src/tuntun_core/services/identity/profiles.py": "0b26af23b20827b869e14854e1dde78e16735a640bd3e19d6df8ae1042923ff9",
+      "apps/core/src/tuntun_core/services/identity/revocation_handlers.py": "9d661750f81d99b3d3dd50f409c4cc8f0e27dc555ab5a639ff7d77b6ab000659",
+      "apps/core/src/tuntun_core/services/identity/runtime.py": "6f25300bcbc40aa83e9fab84151aa5287c967d2a37437524880a2e83c75cc296",
+      "apps/core/src/tuntun_core/services/identity/subject_revocation.py": "0808f2e0cae35c3ae6284fc32729b2f9f9e3a81e904032bd35cafbffd92dcc01",
+      "apps/core/src/tuntun_core/services/policy/__init__.py": "a5e6f271e9b2f3e19f6667587df78ff317412911182afc327ce4cb01e900e7c9",
+      "apps/core/src/tuntun_core/services/policy/action_registry.py": "fedb0d7b63e070df80f7c54c54459949f0a62f5a854acad93c69f5bf6e804d14",
+      "apps/core/src/tuntun_core/services/policy/assurance.py": "3250d63c44be386910c0228215879651f22a2d9c53287f18160e2cf00addf7b7",
+      "apps/core/src/tuntun_core/services/policy/engine.py": "b99085ab328f72aa642ed4c7ed542907bdbe6ce03aa4e4612be7ff2213e1359a",
+      "apps/core/src/tuntun_core/services/policy/risk_classifier.py": "5a8f937c80fef8005acaf64e83f75b4da1b1a7d61145445e915a6b1982555e75",
+      "apps/core/src/tuntun_core/services/privacy/__init__.py": "26f12684b4a9dd6f21e06c48a8aad99db6249bc5789d20a32930135fb96f00db",
+      "apps/core/src/tuntun_core/services/privacy/authority_store.py": "d0ee84b9dec8bd23b6b808eb9d99f9af619733a9b6f83c2622e02cd2f48ec935",
+      "apps/core/src/tuntun_core/services/privacy/component_reconciliation.py": "1d9f709e3694a8908353c0a3246a2bbafb85030a5a7869bc37f794683a3fce19",
+      "apps/core/src/tuntun_core/services/privacy/observations.py": "3afb40c067608445a9062475252e2eab78086a33ec00a6941fbbe1ab6b6cba83",
+      "apps/core/src/tuntun_core/services/privacy/route_receipts.py": "5ed57b0f24dcba0ae2c96317b74ce0056c8c43b959f102f782a5140c9dfa4d5e",
+      "apps/core/src/tuntun_core/services/providers/consent_guard.py": "e70704651c1e45cddcdaecef7937cbc1dff5f055fea66d8b65206b686670538a",
+      "apps/core/src/tuntun_core/services/providers/output_validator.py": "f04c531d5d51d3cec049dc0a4e0144484a9bb844aef850fd464c87782705f1ec",
+      "apps/core/src/tuntun_core/services/providers/privacy_admission.py": "ff66603ff4214a26ce3a0ab320361b249f6dcab29bf6757f59548d020c6ebd9f",
+      "apps/core/src/tuntun_core/services/providers/redaction_repository.py": "9eb4238a2adba93a7784592a80ba3225cd83190b1e629219fa09ee88d16a8f19",
+      "apps/core/src/tuntun_core/services/providers/response_receipts.py": "72b81f4c02080f29080d71ecd5af003f6b9e8325d02fb0657042e3ccf4853f1e",
+      "apps/core/src/tuntun_core/services/providers/review.py": "ffb65ab7b38beb7ddcfa2fe06cb06532bea770d7332841dc372df18e023385e6",
+      "apps/core/src/tuntun_core/services/providers/route_authorization.py": "e335d940c1ccec9ac23f176ea080b742743deb621aa5265824bcbf13ee0bb7f3",
+      "apps/core/src/tuntun_core/services/providers/route_verifier.py": "5bf36259fa4f41b46a75af3083dc99e58579a390c6114c59ea4fea1834c29ebe",
+      "apps/core/src/tuntun_core/services/search/__init__.py": "328271c1e914764412a96e58b6c3f83327e0d3008c6d8baed3766c08b2b39cc5",
+      "apps/core/src/tuntun_core/services/search/route_authorization.py": "6ae3a65c514e43729bcff82c063f9a15b789e0c6c7e63660c4b05822aa9f5254",
+      "apps/core/src/tuntun_core/services/secrets.py": "6e610f5a700a2d49d315d21b471f7c5ee1a2b0c0a4866bc0e6ae304b02cf0b9b",
+      "apps/core/src/tuntun_core/services/storage_time.py": "9f3e6f26048358281fd56dcbf646acd9d47f83b3174f0479aaadaf69cf1c19cd",
+      "apps/core/src/tuntun_core/services/transactions/identity_uow.py": "38ab3030edc3da2159b3ec37dbddc48d023c23c4f5c374ab1eb2231d6d6bf088",
+      "apps/core/src/tuntun_core/services/transactions/mutation_scope.py": "48384cb2ceda21f626edd479bb97353b1a66eef024c5eecd37f82acc04a3b838",
+      "apps/core/src/tuntun_core/services/transactions/protocols.py": "4dd0c2102ae7330f5f3be5b109c554f4e24a7f400f294eda05b808b00e665db3",
+      "packages/contracts/src/tuntun_contracts/__init__.py": "b7a6884dc1f680df68269fef589e3496fc17d412c8810f215c8d7fb540e7fe38",
+      "packages/contracts/src/tuntun_contracts/actions.py": "192ef0e8cb1a60eda69aab00903c8ba38eee62bf16ad25b706a54f88f39f1e1f",
+      "packages/contracts/src/tuntun_contracts/audit.py": "acbd4f430b1e033755fb974efffddbea93b2640c7d312a5a8c1e244eeb53d65a",
+      "packages/contracts/src/tuntun_contracts/base.py": "312f687974cf11f13fd0cd2e7a225a300fb37b2207141961f5a4e21f8efeba1b",
+      "packages/contracts/src/tuntun_contracts/bootstrap_authorization.py": "8acaee03b7b64a031433703a31cca5fe590daf58c5002a3fc7c88d4a22455961",
+      "packages/contracts/src/tuntun_contracts/budget.py": "0b5fb1e8a702e3f4f39f477912b164a8a8f5765582be39389477cacd77aa1937",
+      "packages/contracts/src/tuntun_contracts/commitments.py": "812bc39bffbad7a0a18cad04fb5b3de29ccc9c93f2025ac05af9fff2ee7f19e6",
+      "packages/contracts/src/tuntun_contracts/events.py": "a9bae0d67199d4d2ea9c32d873b74b19d8d893914f29656470d4bfe7f1f2e7db",
+      "packages/contracts/src/tuntun_contracts/host_approval.py": "bcb08bd535d60c0f661ae6a907cff25df1f484cddac0058e0784d20c81082bff",
+      "packages/contracts/src/tuntun_contracts/identity.py": "c64533613a97f1ff511aaf24f18259893d3e0de7a8dfcb570b94b9e30cfe748f",
+      "packages/contracts/src/tuntun_contracts/memory.py": "8b544e568c20fd2b343f2b86deb0778226f92222ab16682081d0e623945024af",
+      "packages/contracts/src/tuntun_contracts/policy.py": "a622eb30050ba5e049cba23225268e4264b5c096e602e0e897794b550f98be91",
+      "packages/contracts/src/tuntun_contracts/ports.py": "029cc385ef7b3c79d21ae139f0173291f0492ba9b74383c3b513a1d34237a8cf",
+      "packages/contracts/src/tuntun_contracts/preflight_runtime.py": "345fdff32122c824d6dd2ff531d000c1081efa0fbc4302c601d16d9f51d0f8a9",
+      "packages/contracts/src/tuntun_contracts/privacy.py": "f7ba4c03d3c04ec446c63840d5e0201f55a190705ee56e4d19a05ea24f2e1d6d",
+      "packages/contracts/src/tuntun_contracts/provider.py": "73c2e3c8a6fcf1e4ca7443baad05f34a9c50928a8358b71c295e744c69391296",
+      "packages/contracts/src/tuntun_contracts/qwen.py": "b488cbd2d8716c7d65f085429b6988d5b880a7f1c75f0355ac2fa9385a2a69b8",
+      "packages/contracts/src/tuntun_contracts/reachy.py": "8592e01f3e27ba24001b3590efc3c69ed56d51fe9086f74b699973d77a24ee31",
+      "packages/contracts/src/tuntun_contracts/reachy_assistant_qualification.py": "ed389ded120a9e1bfcc73209e31b06a8e520253067566eb951605ec5be78ee51",
+      "packages/contracts/src/tuntun_contracts/reachy_operator.py": "f60b57f19b96902871a9134dc36fadb97625b11dbf7a68f7cfb96cb5bcf51544",
+      "packages/contracts/src/tuntun_contracts/reachy_time.py": "be8b5bfc11faa0ecccab6530644e18ea563d134d3dc0c4780e44eba689d2b27c",
+      "packages/contracts/src/tuntun_contracts/search.py": "c66b38267b75db9e6cd5a40f55337022e80db5269c1db786f401c3d2f95f1883",
+      "packages/contracts/src/tuntun_contracts/speech.py": "633c8e434057455693ff9be6e898c627ddf7c3318316d2584eccbecc653380a6",
+      "pyproject.toml": "f6253c82f2f893e6542b7e14d8bf832fe2b859bd466c4e9aac6e2b2c29f4cb24",
+      "uv.lock": "76477052e42d251b97a4f06db8099a3b35ac40fc48f85c80242a81d441584d10"
+    },
+    "synthetic_keys": {
+      "action_parameters": {
+        "$bytes": "AQIDBAUGBwgJCgsMDQ4PEBESExQVFhcYGRobHB0eHyA="
+      },
+      "approval": {
+        "$bytes": "wcLDxMXGx8jJysvMzc7P0NHS09TV1tfY2drb3N3e3+A="
+      },
+      "auth_binding": {
+        "$bytes": "MTIzNDU2Nzg5Ojs8PT4/QEFCQ0RFRkdISUpLTE1OT1A="
+      },
+      "auth_secret": {
+        "$bytes": "ERITFBUWFxgZGhscHR4fICEiIyQlJicoKSorLC0uLzA="
+      },
+      "display": {
+        "$bytes": "gYKDhIWGh4iJiouMjY6PkJGSk5SVlpeYmZqbnJ2en6A="
+      },
+      "intent": {
+        "$bytes": "ISIjJCUmJygpKissLS4vMDEyMzQ1Njc4OTo7PD0+P0A="
+      },
+      "proposal": {
+        "$bytes": "QUJDREVGR0hJSktMTU5PUFFSU1RVVldYWVpbXF1eX2A="
+      },
+      "provenance": {
+        "$bytes": "YWJjZGVmZ2hpamtsbW5vcHFyc3R1dnd4eXp7fH1+f4A="
+      },
+      "receipt": {
+        "$bytes": "oaKjpKWmp6ipqqusra6vsLGys7S1tre4ubq7vL2+v8A="
+      }
+    }
+  }
+}

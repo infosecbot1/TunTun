@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import json
+from datetime import UTC, datetime
 
 import yaml
 from tuntun_core.api.route_contract import OWNER_API_V1_ROUTES
@@ -48,6 +49,48 @@ def test_search_status_owner_dtos_are_content_minimal_and_closed() -> None:
         "source_url",
     ):
         assert forbidden not in schema
+
+
+def test_search_status_owner_dto_inherits_truthful_unavailable_citation_state() -> None:
+    status = SearchStatusV1(
+        schema_version="1.0",
+        cloud_state="OFFLINE_ONLY",
+        mode={
+            "schema_version": "1.0",
+            "web_mode": "no_web",
+            "reason_code": "offline_only",
+            "controlled_available": False,
+            "experimental_available": False,
+            "source_cap": 0,
+            "pass_cap": 0,
+            "experimental_expires_at": None,
+        },
+        health="unavailable",
+        provider_review_version=None,
+        provider_review_age_seconds=None,
+        pricing_version=None,
+        search_tool_version=None,
+        reserved_cost_micro_sgd=0,
+        actual_cost_micro_sgd=0,
+        citation_status="unavailable",
+        latest_receipt_id=None,
+        observed_at=datetime(2026, 9, 22, 12, tzinfo=UTC),
+        valid_until=datetime(2026, 9, 22, 12, 0, 30, tzinfo=UTC),
+    )
+    assert status.citation_status == "unavailable"
+    citation_schema = SearchStatusV1.model_json_schema()["properties"]["citation_status"]
+    assert citation_schema["enum"] == [
+        "not_started",
+        "validated",
+        "rejected",
+        "partial",
+        "unavailable",
+    ]
+    document = yaml.safe_load(generate_openapi.render())
+    rendered_citation = document["components"]["schemas"][
+        "tuntun_core.api.search_dtos.SearchStatusV1"
+    ]["properties"]["citation_status"]
+    assert rendered_citation["enum"] == citation_schema["enum"]
 
 
 def test_search_status_is_an_authenticated_owner_read_contract() -> None:

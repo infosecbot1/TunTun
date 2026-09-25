@@ -346,7 +346,8 @@ def _consumed_grant_temporal_boundary_matches(
     consumed_at: datetime,
 ) -> bool:
     row = tx.exec_driver_sql(
-        "SELECT expires_at,consumed_at FROM authentication_grants WHERE id=?",
+        "SELECT expires_at,consumed_at FROM authentication_grants "
+        "WHERE id=? AND revoked_at IS NULL",
         (str(grant_id),),
     ).fetchone()
     mapping = getattr(row, "_mapping", None)

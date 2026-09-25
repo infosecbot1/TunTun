@@ -8,7 +8,17 @@ from types import MappingProxyType
 from typing import Annotated, Any, Literal, Self, TypeAlias, cast
 from uuid import UUID, uuid5
 
-from pydantic import AwareDatetime, Field, model_validator
+from pydantic import (
+    AwareDatetime,
+    Field,
+    GetJsonSchemaHandler,
+    SerializerFunctionWrapHandler,
+    field_validator,
+    model_serializer,
+    model_validator,
+)
+from pydantic.json_schema import JsonSchemaValue
+from pydantic_core import CoreSchema
 
 from .base import Commitment, ContractModel
 from .identity import PersonaTraits
@@ -162,6 +172,26 @@ class DiagnosticActionDraft(ActionDraftBase):
     registered_asset_id: Annotated[str, Field(min_length=1, max_length=128)]
 
 
+class ChildMemoryDecisionEvidence(ContractModel):
+    original_kind: Literal[
+        "episodic", "semantic", "preference", "procedural", "relational", "policy"
+    ]
+    subject_authority_generation: Annotated[int, Field(ge=1)]
+    guardian_id: UUID
+    guardian_generation: Annotated[int, Field(ge=1)]
+    child_consent_receipt_id: UUID
+    proposal_authority_commitment: Commitment
+    result_memory_id: UUID | None
+    target_valid_until: AwareDatetime | None
+
+    @field_validator("target_valid_until")
+    @classmethod
+    def utc_target_validity(cls, value: datetime | None) -> datetime | None:
+        if value is not None and value.utcoffset() != UTC.utcoffset(value):
+            raise ValueError("child memory target validity must be UTC")
+        return value
+
+
 class MemoryActionDraft(ActionDraftBase):
     action_name: Literal[
         "memory.propose",
@@ -180,9 +210,17 @@ class MemoryActionDraft(ActionDraftBase):
     edited_content: MemoryContent | None = None
     memory_proposal: MemoryProposalDraft | None = None
     export_format: Literal["json"] | None = None
+    child_decision_evidence: ChildMemoryDecisionEvidence | None = None
 
     @model_validator(mode="after")
     def exact_memory_operation_shape(self) -> MemoryActionDraft:
+        if self.child_decision_evidence is not None:
+            if self.action_name not in {"memory.approve", "memory.edit_approve", "memory.reject"}:
+                raise ValueError("child evidence requires a memory decision")
+            if (self.action_name == "memory.reject") != (
+                self.child_decision_evidence.result_memory_id is None
+            ):
+                raise ValueError("child decision result identity mismatch")
         if self.action_name == "memory.propose":
             if self.memory_proposal is None or self.memory_proposal.subject_id != self.subject_id:
                 raise ValueError("memory.propose requires the exact server-mapped proposal")
@@ -557,6 +595,9 @@ class SearchActionDraft(ActionDraftBase):
     action_name: Literal["search.profile_mode.change", "search.experimental.activate"]
     subject_id: UUID
     expected_profile_version: Annotated[int, Field(ge=1)]
+    scope: Literal["profile", "conversation_session"] = "profile"
+    target_context_session_id: UUID | None = None
+    expected_context_revision: Annotated[int, Field(ge=1)] | None = None
     mode: Literal["controlled", "no_web"] | None = None
     expected_web_consent_receipt_id: UUID | None = None
     provider_review_version: Annotated[int, Field(ge=1)] | None = None
@@ -575,6 +616,7 @@ class SearchActionDraft(ActionDraftBase):
 
     @model_validator(mode="after")
     def exact_search_operation_shape(self) -> SearchActionDraft:
+        self._require_scope_shape()
         experimental = (
             self.provider_review_version,
             self.pricing_version,
@@ -616,6 +658,90 @@ class SearchActionDraft(ActionDraftBase):
         if self.resource_id != self.subject_id:
             raise ValueError("search action resource must equal subject")
         return self
+
+    def _require_scope_shape(self) -> None:
+        action: object = self.action_name
+        scope: object = self.scope
+        target: object = self.target_context_session_id
+        revision: object = self.expected_context_revision
+        if type(action) is not str or action not in (
+            "search.profile_mode.change",
+            "search.experimental.activate",
+        ):
+            raise ValueError("search scope requires an exact search action")
+        if type(scope) is not str or scope not in ("profile", "conversation_session"):
+            raise ValueError("search scope is invalid")
+        if scope == "profile":
+            if target is not None or revision is not None:
+                raise ValueError("profile search scope cannot carry a session target")
+            return
+        if (
+            action != "search.profile_mode.change"
+            or type(target) is not UUID
+            or type(revision) is not int
+            or revision < 1
+        ):
+            raise ValueError("conversation search scope requires an exact target and revision")
+
+    @model_serializer(mode="wrap", when_used="always")
+    def serialize_scope_compatibly(
+        self,
+        handler: SerializerFunctionWrapHandler,
+    ) -> dict[str, Any]:
+        self._require_scope_shape()
+        serialized = cast(dict[str, Any], handler(self))
+        if self.scope == "profile":
+            serialized.pop("scope", None)
+            serialized.pop("target_context_session_id", None)
+            serialized.pop("expected_context_revision", None)
+        return serialized
+
+    @classmethod
+    def _scope_json_schema_source(cls, schema: CoreSchema) -> CoreSchema:
+        if schema["type"] == "function-after":
+            wrapper = dict(schema)
+            wrapper["schema"] = cls._scope_json_schema_source(cast(CoreSchema, schema["schema"]))
+            return cast(CoreSchema, wrapper)
+        if schema["type"] == "model" and schema["cls"] is cls:
+            model_schema = dict(schema)
+            model_schema.pop("serialization", None)
+            return cast(CoreSchema, model_schema)
+        raise TypeError("unexpected SearchActionDraft JSON-schema source")
+
+    @classmethod
+    def __get_pydantic_json_schema__(
+        cls,
+        core_schema: CoreSchema,
+        handler: GetJsonSchemaHandler,
+        /,
+    ) -> JsonSchemaValue:
+        schema = handler.resolve_ref_schema(handler(cls._scope_json_schema_source(core_schema)))
+        profile: JsonSchemaValue = {
+            "properties": {
+                "scope": {"const": "profile"},
+                "target_context_session_id": {"type": "null"},
+                "expected_context_revision": {"type": "null"},
+            },
+        }
+        if handler.mode == "serialization":
+            profile = {
+                "properties": {
+                    "scope": False,
+                    "target_context_session_id": False,
+                    "expected_context_revision": False,
+                },
+            }
+        session: JsonSchemaValue = {
+            "required": ["scope", "target_context_session_id", "expected_context_revision"],
+            "properties": {
+                "action_name": {"const": "search.profile_mode.change"},
+                "scope": {"const": "conversation_session"},
+                "target_context_session_id": {"type": "string", "format": "uuid"},
+                "expected_context_revision": {"type": "integer", "minimum": 1},
+            },
+        }
+        schema.setdefault("allOf", []).append({"oneOf": [profile, session]})
+        return schema
 
 
 class SecurityFindingActionDraft(ActionDraftBase):

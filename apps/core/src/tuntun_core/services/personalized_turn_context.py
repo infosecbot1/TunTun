@@ -23,6 +23,7 @@ from tuntun_core.services.language_tracker import (
     require_stt_language,
     require_transcript_text,
 )
+from tuntun_core.services.search.subject_binding import SearchSubjectCapture
 
 _REPLY_MODES = frozenset({"en", "hi", "hi_romanized", "hinglish"})
 _STT_LANGUAGES = frozenset({"en", "hi", "hinglish", "unknown"})
@@ -105,6 +106,34 @@ class ClockPort(Protocol):
     def now(self) -> datetime: ...
 
 
+class SearchSubjectContextPort(Protocol):
+    def bind_producer(self, producer: PersonalizedTurnContextProvider) -> None: ...
+
+    async def prepare_subject(
+        self,
+        producer: PersonalizedTurnContextProvider,
+        session: ActiveSessionContext,
+        turn_id: UUID,
+    ) -> tuple[PersonaProjection, SearchSubjectCapture]: ...
+
+    def bind_context(
+        self,
+        producer: PersonalizedTurnContextProvider,
+        capture: SearchSubjectCapture,
+        context: ProviderTurnContext,
+    ) -> None: ...
+
+    def release_turn(self, producer: PersonalizedTurnContextProvider, turn_id: UUID) -> None: ...
+
+    def release_capture(
+        self, producer: PersonalizedTurnContextProvider, capture: SearchSubjectCapture
+    ) -> None: ...
+
+    def release_session(
+        self, producer: PersonalizedTurnContextProvider, session_id: UUID
+    ) -> None: ...
+
+
 class SessionLanguageRegistry:
     """Ephemeral same-session language prior; never persisted or shared."""
 
@@ -153,6 +182,8 @@ class PersonalizedTurnContextProvider:
         languages: SessionLanguageRegistry,
         contexts: ContextBuilder,
         clock: ClockPort,
+        *,
+        search_subjects: SearchSubjectContextPort | None = None,
     ) -> None:
         self._sessions = sessions
         self._identity = identity
@@ -160,36 +191,57 @@ class PersonalizedTurnContextProvider:
         self._languages = languages
         self._contexts = contexts
         self._clock = clock
+        self._search_subjects = search_subjects
+        if search_subjects is not None:
+            search_subjects.bind_producer(self)
 
     async def prepare(self, turn_id: UUID, transcript: TranscribedTurn) -> ProviderTurnContext:
         if type(turn_id) is not UUID:
             raise TypeError("turn_id must be an exact UUID")
         if type(transcript) is not TranscribedTurn:
             raise TypeError("transcript must be an exact TranscribedTurn")
-        async with self._sessions.active_context_lease(turn_id) as session:
-            decision = await self._identity.require_current_for_turn(turn_id)
-            observed_at = self._clock.now()
-            subject_id = _safe_current_subject_id(decision, observed_at)
-            if subject_id is None:
-                projection = _GUEST_PROJECTION
-            else:
-                projection = await self._profiles.get_persona_projection(
-                    session.household_id,
-                    subject_id,
-                    observed_at,
+        source = self._search_subjects
+        capture = None
+        try:
+            async with self._sessions.active_context_lease(turn_id) as session:
+                if source is not None:
+                    projection, capture = await source.prepare_subject(self, session, turn_id)
+                else:
+                    decision = await self._identity.require_current_for_turn(turn_id)
+                    observed_at = self._clock.now()
+                    subject_id = _safe_current_subject_id(decision, observed_at)
+                    projection = (
+                        _GUEST_PROJECTION
+                        if subject_id is None
+                        else await self._profiles.get_persona_projection(
+                            session.household_id, subject_id, observed_at
+                        )
+                    )
+                if type(projection) is not PersonaProjection:
+                    raise TypeError("profile projection must be an exact PersonaProjection")
+                mode = self._languages.detect(session.id, transcript)
+                messages = self._contexts.messages(projection, mode, transcript.text)
+                context = ProviderTurnContext(
+                    messages=messages,
+                    reply_mode=mode,
+                    prompt_bundle_sha256=self._contexts.prompt_bundle_sha256,
+                    provider_messages_sha256=provider_messages_sha256(messages),
                 )
-            if type(projection) is not PersonaProjection:
-                raise TypeError("profile projection must be an exact PersonaProjection")
-            mode = self._languages.detect(session.id, transcript)
-            messages = self._contexts.messages(projection, mode, transcript.text)
-            return ProviderTurnContext(
-                messages=messages,
-                reply_mode=mode,
-                prompt_bundle_sha256=self._contexts.prompt_bundle_sha256,
-                provider_messages_sha256=provider_messages_sha256(messages),
-            )
+                if source is not None and capture is not None:
+                    source.bind_context(self, capture, context)
+                return context
+        except BaseException:
+            if source is not None and capture is not None:
+                source.release_capture(self, capture)
+            raise
+
+    def on_turn_ended(self, turn_id: UUID) -> None:
+        if self._search_subjects is not None:
+            self._search_subjects.release_turn(self, turn_id)
 
     async def on_session_ended(self, session_id: UUID) -> None:
+        if self._search_subjects is not None:
+            self._search_subjects.release_session(self, session_id)
         self._languages.clear(session_id)
 
 

@@ -1,12 +1,14 @@
 from __future__ import annotations
 
+import asyncio
 import contextlib
 import importlib
+import importlib.metadata
 import json
 import os
 import tempfile
 import zipfile
-from collections.abc import AsyncIterator, Callable
+from collections.abc import AsyncIterator, Callable, Iterator
 from dataclasses import dataclass, field
 from math import isfinite
 from pathlib import Path, PurePosixPath
@@ -104,6 +106,40 @@ class LocalAsrRecognizer:
         self._minimum_confidence_micros = minimum_confidence_micros
         self._max_audio_bytes = max_audio_bytes
 
+    def inspect_readiness(self) -> bool:
+        try:
+            asyncio.get_running_loop()
+        except RuntimeError:
+            pass
+        else:
+            raise RuntimeError("offline_asr_inspection_requires_worker")
+        if type(self._decode) is not VoskZipLocalAsrDecoder:
+            return False
+        activated: list[ActivatedModelPort] = []
+        primary_error: BaseException | None = None
+        try:
+            for model_id in OFFLINE_ASR_MODEL_IDS:
+                activated.append(self._registry.require_activated(model_id, OFFLINE_ASR_PURPOSE))
+            for model in activated:
+                self._decode.verify_initialization(model)
+        except BaseException as error:
+            primary_error = error
+            raise
+        finally:
+            cleanup_error: BaseException | None = None
+            for model in reversed(activated):
+                try:
+                    model.close()
+                except BaseException as error:
+                    if cleanup_error is None:
+                        cleanup_error = error
+            if cleanup_error is not None:
+                if primary_error is not None:
+                    primary_error.add_note("offline_asr_cleanup_failed")
+                else:
+                    raise RuntimeError("offline_asr_cleanup_failed") from cleanup_error
+        return True
+
     async def recognize(
         self,
         turn_id: UUID,
@@ -186,26 +222,59 @@ class VoskZipLocalAsrDecoder:
     def __call__(self, model: ActivatedModelPort, audio: memoryview) -> LocalAsrHypothesis:
         if type(audio) is not memoryview or audio.readonly is not True:
             raise TypeError("offline_asr_decoder_audio_invalid")
+        with self._initialized_recognizer(model) as recognizer:
+            set_words = None
+            try:
+                set_words = getattr(recognizer, "SetWords", None)
+                if callable(set_words):
+                    set_words(True)
+                recognizer.AcceptWaveform(audio.tobytes())
+                raw_result = recognizer.FinalResult()
+            finally:
+                # A bound SetWords method also owns a reference to the native recognizer.
+                del set_words
+                del recognizer
+        return _hypothesis_from_vosk_result(raw_result)
+
+    def verify_initialization(self, model: ActivatedModelPort) -> None:
+        with self._initialized_recognizer(model):
+            pass
+
+    @contextlib.contextmanager
+    def _initialized_recognizer(self, model: ActivatedModelPort) -> Iterator[_VoskRecognizer]:
         archive = _single_archive_file(model)
         vosk = _load_vosk_runtime()
-        with tempfile.TemporaryDirectory(
+        directory = tempfile.TemporaryDirectory(
             prefix="tuntun-vosk-",
             ignore_cleanup_errors=False,
-        ) as root:
+        )
+        vosk_model: object | None = None
+        recognizer: _VoskRecognizer | None = None
+        primary_error: BaseException | None = None
+        try:
             model_path = _extract_vosk_archive(
                 archive,
-                Path(root),
+                Path(directory.name),
                 max_members=self._max_archive_members,
                 max_extracted_bytes=self._max_extracted_bytes,
             )
             vosk_model = vosk.Model(str(model_path))
             recognizer = vosk.KaldiRecognizer(vosk_model, float(self._sample_rate_hz))
-            set_words = getattr(recognizer, "SetWords", None)
-            if callable(set_words):
-                set_words(True)
-            recognizer.AcceptWaveform(audio.tobytes())
-            raw_result = recognizer.FinalResult()
-        return _hypothesis_from_vosk_result(raw_result)
+            yield recognizer
+        except BaseException as error:
+            primary_error = error
+            raise
+        finally:
+            # Release adapter-owned native references before removing extracted files.
+            recognizer = None
+            vosk_model = None
+            try:
+                directory.cleanup()
+            except BaseException as error:
+                if primary_error is not None:
+                    primary_error.add_note("offline_asr_cleanup_failed")
+                else:
+                    raise RuntimeError("offline_asr_cleanup_failed") from error
 
 
 def _select_match(matches: tuple[OfflineMatch, ...]) -> OfflineMatch:
@@ -224,6 +293,8 @@ def _no_match() -> OfflineMatch:
 
 def _load_vosk_runtime() -> _VoskRuntime:
     try:
+        if importlib.metadata.version("vosk") != "0.3.44":
+            raise RuntimeError("offline_asr_runtime_unavailable")
         vosk = importlib.import_module("vosk")
     except Exception as error:
         raise RuntimeError("offline_asr_runtime_unavailable") from error

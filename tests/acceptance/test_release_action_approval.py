@@ -48,6 +48,9 @@ from tests.integration.actions.test_external_execution import (
     _build_environment,
     _seed_owner_authority,
 )
+from tests.integration.actions.test_external_execution import (
+    head_sqlcipher_engine as head_sqlcipher_engine,
+)
 
 VERSION = "0.1.0-beta.1"
 COMMIT = "a" * 40
@@ -58,11 +61,75 @@ APPROVED_AT = ACTION_NOW
 EXPIRES_AT = ACTION_NOW + timedelta(minutes=5)
 
 
+@pytest.mark.parametrize(
+    ("dependency", "required_method"),
+    (
+        ("action_flow", "execute_family_review"),
+        ("receipt_verifier", "commitment"),
+        ("receipt_verifier", "verify_owner"),
+    ),
+)
+@pytest.mark.parametrize("fault", ("missing", "noncallable"))
+def test_family_review_approval_service_rejects_malformed_dependency_roles(
+    dependency: str,
+    required_method: str,
+    fault: str,
+) -> None:
+    action_flow = SimpleNamespace(execute_family_review=lambda *_args: None)
+    receipt_verifier = SimpleNamespace(
+        commitment=lambda *_args: None,
+        verify_owner=lambda *_args: None,
+    )
+    target = action_flow if dependency == "action_flow" else receipt_verifier
+    if fault == "missing":
+        delattr(target, required_method)
+    else:
+        setattr(target, required_method, object())
+
+    with pytest.raises(
+        TypeError,
+        match="^production family review approval dependencies required$",
+    ):
+        PersistedFamilyReviewApprovalService(action_flow, receipt_verifier)
+
+
+@pytest.mark.parametrize(
+    ("dependency", "required_method"),
+    (
+        ("action_flow", "execute_p1r0"),
+        ("receipt_verifier", "commitment"),
+        ("receipt_verifier", "verify"),
+    ),
+)
+@pytest.mark.parametrize("fault", ("missing", "noncallable"))
+def test_p1r0_approval_service_rejects_malformed_dependency_roles(
+    dependency: str,
+    required_method: str,
+    fault: str,
+) -> None:
+    action_flow = SimpleNamespace(execute_p1r0=lambda *_args: None)
+    receipt_verifier = SimpleNamespace(
+        commitment=lambda *_args: None,
+        verify=lambda *_args: None,
+    )
+    target = action_flow if dependency == "action_flow" else receipt_verifier
+    if fault == "missing":
+        delattr(target, required_method)
+    else:
+        setattr(target, required_method, object())
+
+    with pytest.raises(
+        TypeError,
+        match="^production P1R0 approval dependencies required$",
+    ):
+        PersistedP1R0ApprovalService(action_flow, receipt_verifier)
+
+
 def test_family_review_verifier_reopens_persisted_owner_passkey_receipt(
-    migrated_sqlcipher_engine: Any,
+    head_sqlcipher_engine: Engine,
 ) -> None:
     draft = _family_review_draft()
-    state = asyncio.run(_executed_release_authority(migrated_sqlcipher_engine.engine, draft))
+    state = asyncio.run(_executed_release_authority(head_sqlcipher_engine, draft))
     try:
         assert (
             state.verifier.commitment(
@@ -88,10 +155,10 @@ def test_family_review_verifier_reopens_persisted_owner_passkey_receipt(
 
 
 def test_family_review_verifier_fails_closed_on_substituted_state(
-    migrated_sqlcipher_engine: Any,
+    head_sqlcipher_engine: Engine,
 ) -> None:
     draft = _family_review_draft()
-    state = asyncio.run(_executed_release_authority(migrated_sqlcipher_engine.engine, draft))
+    state = asyncio.run(_executed_release_authority(head_sqlcipher_engine, draft))
     wrong_binding = state.proposal.validated.binding.model_copy(update={"idempotency_key": uuid4()})
     try:
         with pytest.raises(PermissionError, match="release action receipt"):
@@ -110,12 +177,12 @@ def test_family_review_verifier_fails_closed_on_substituted_state(
 
 
 def test_family_review_verifier_requires_current_candidate_and_owner_chain(
-    migrated_sqlcipher_engine: Any,
+    head_sqlcipher_engine: Engine,
 ) -> None:
     draft = _family_review_draft()
     wrong_candidate_state = asyncio.run(
         _executed_release_authority(
-            migrated_sqlcipher_engine.engine,
+            head_sqlcipher_engine,
             draft,
             current_candidate=("0.1.0-other", COMMIT),
         )
@@ -132,13 +199,13 @@ def test_family_review_verifier_requires_current_candidate_and_owner_chain(
 
     current_owner_state = asyncio.run(
         _executed_release_authority(
-            migrated_sqlcipher_engine.engine,
+            head_sqlcipher_engine,
             _family_review_draft(reviewed_stage_sha256="c" * 64),
             seed_owner=False,
         )
     )
     try:
-        with migrated_sqlcipher_engine.engine.begin() as connection:
+        with head_sqlcipher_engine.begin() as connection:
             connection.exec_driver_sql("DELETE FROM current_owner_authority")
         with pytest.raises(PermissionError, match="release action receipt"):
             current_owner_state.verifier.verify_owner(
@@ -153,7 +220,7 @@ def test_family_review_verifier_requires_current_candidate_and_owner_chain(
 @pytest.mark.parametrize("draft", ("family", "p1r0"))
 @pytest.mark.parametrize("fault", ("provider", "reason"))
 def test_verifier_requires_exact_execution_provider_and_action_reason(
-    migrated_sqlcipher_engine: Any,
+    head_sqlcipher_engine: Engine,
     draft: str,
     fault: str,
 ) -> None:
@@ -165,12 +232,10 @@ def test_verifier_requires_exact_execution_provider_and_action_reason(
     )
     state = asyncio.run(
         _executed_release_authority(
-            migrated_sqlcipher_engine.engine,
+            head_sqlcipher_engine,
             release_draft,
             provider_name=(
-                "other_external_services"
-                if fault == "provider"
-                else "phase1_external_services"
+                "other_external_services" if fault == "provider" else "phase1_external_services"
             ),
             reason_code=wrong_reason if fault == "reason" else None,
         )
@@ -187,11 +252,9 @@ def test_verifier_requires_exact_execution_provider_and_action_reason(
 
 
 def test_family_review_verifier_close_is_idempotent_and_fail_closed_after_close(
-    migrated_sqlcipher_engine: Any,
+    head_sqlcipher_engine: Engine,
 ) -> None:
-    state = asyncio.run(
-        _executed_release_authority(migrated_sqlcipher_engine.engine, _family_review_draft())
-    )
+    state = asyncio.run(_executed_release_authority(head_sqlcipher_engine, _family_review_draft()))
 
     state.verifier.close()
     state.verifier.close()
@@ -205,10 +268,10 @@ def test_family_review_verifier_close_is_idempotent_and_fail_closed_after_close(
 
 
 def test_family_review_approval_service_uses_execution_consumed_at_not_wall_clock(
-    migrated_sqlcipher_engine: Any,
+    head_sqlcipher_engine: Engine,
 ) -> None:
     draft = _family_review_draft()
-    state = asyncio.run(_executed_release_authority(migrated_sqlcipher_engine.engine, draft))
+    state = asyncio.run(_executed_release_authority(head_sqlcipher_engine, draft))
     service = PersistedFamilyReviewApprovalService(
         _FamilyReviewActionFlow(
             ReleaseActionExecution(
@@ -231,10 +294,10 @@ def test_family_review_approval_service_uses_execution_consumed_at_not_wall_cloc
 
 
 def test_p1r0_verifier_reopens_persisted_owner_passkey_receipt_async(
-    migrated_sqlcipher_engine: Any,
+    head_sqlcipher_engine: Engine,
 ) -> None:
     draft = _p1r0_draft()
-    state = asyncio.run(_executed_release_authority(migrated_sqlcipher_engine.engine, draft))
+    state = asyncio.run(_executed_release_authority(head_sqlcipher_engine, draft))
     auth = asyncio.run(_verify_p1r0_and_close(state))
 
     assert auth.subject_id == state.proposal.validated.binding.subject_id
@@ -243,10 +306,10 @@ def test_p1r0_verifier_reopens_persisted_owner_passkey_receipt_async(
 
 
 def test_p1r0_approval_service_uses_execution_consumed_at_not_wall_clock(
-    migrated_sqlcipher_engine: Any,
+    head_sqlcipher_engine: Engine,
 ) -> None:
     draft = _p1r0_draft()
-    state = asyncio.run(_executed_release_authority(migrated_sqlcipher_engine.engine, draft))
+    state = asyncio.run(_executed_release_authority(head_sqlcipher_engine, draft))
     service = PersistedP1R0ApprovalService(
         _P1R0ActionFlow(
             ReleaseActionExecution(
@@ -267,10 +330,10 @@ def test_p1r0_approval_service_uses_execution_consumed_at_not_wall_clock(
 
 
 def test_verifier_aclose_after_sync_verify_does_not_reenter_runner(
-    migrated_sqlcipher_engine: Any,
+    head_sqlcipher_engine: Engine,
 ) -> None:
     draft = _family_review_draft()
-    state = asyncio.run(_executed_release_authority(migrated_sqlcipher_engine.engine, draft))
+    state = asyncio.run(_executed_release_authority(head_sqlcipher_engine, draft))
 
     state.verifier.verify_owner(
         state.receipt.receipt_id,

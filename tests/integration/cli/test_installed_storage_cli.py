@@ -5,10 +5,13 @@ import os
 import subprocess
 import sys
 import textwrap
+from collections.abc import Callable
 from pathlib import Path
 from types import SimpleNamespace
+from uuid import UUID
 
 import pytest
+from tuntun_core.adapters.sqlcipher import restore_ownership
 from tuntun_core.adapters.sqlcipher.migrations import upgrade_encrypted
 from tuntun_core.cli.commands import storage_probe as storage_commands
 from tuntun_core.cli.main import app
@@ -115,6 +118,23 @@ def test_storage_installed_preflight_cli_reports_roots_database_and_free_space(
     }
 
 
+@pytest.fixture
+def file_only_restore_scope(monkeypatch: pytest.MonkeyPatch) -> None:
+    def publish_only(
+        *,
+        database: Path,
+        key: bytes,
+        operation_id: UUID,
+        publish: Callable[[], None],
+    ) -> None:
+        assert database.is_absolute()
+        assert key == KEY
+        assert type(operation_id) is UUID and operation_id.int != 0
+        publish()
+
+    monkeypatch.setattr(restore_ownership, "restore_with_sql_closure", publish_only)
+
+
 def _patch_storage_restore_key_and_verifier(
     monkeypatch: pytest.MonkeyPatch,
     *,
@@ -133,6 +153,7 @@ def _patch_storage_restore_key_and_verifier(
 def test_storage_restore_ignores_precreated_predictable_symlink_without_clobbering_external_file(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
+    file_only_restore_scope: None,
 ) -> None:
     layout = _storage_layout(monkeypatch, tmp_path)
     restored = b"restored database bytes\n"
@@ -162,6 +183,7 @@ def test_storage_restore_ignores_precreated_predictable_symlink_without_clobberi
 def test_storage_restore_rejects_backup_symlink_and_preserves_prior_database(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
+    file_only_restore_scope: None,
 ) -> None:
     layout = _storage_layout(monkeypatch, tmp_path)
     restored = b"restored database bytes\n"
@@ -186,6 +208,7 @@ def test_storage_restore_rejects_backup_symlink_and_preserves_prior_database(
 def test_storage_restore_rejects_backup_hardlink_and_preserves_prior_database(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
+    file_only_restore_scope: None,
 ) -> None:
     layout = _storage_layout(monkeypatch, tmp_path)
     restored = b"restored database bytes\n"
@@ -208,6 +231,7 @@ def test_storage_restore_rejects_backup_hardlink_and_preserves_prior_database(
 def test_storage_restore_rejects_backup_path_swap_after_secure_open_and_cleans_staging(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
+    file_only_restore_scope: None,
 ) -> None:
     layout = _storage_layout(monkeypatch, tmp_path)
     original = b"original verified database bytes\n"
@@ -250,6 +274,7 @@ def test_storage_restore_rejects_backup_path_swap_after_secure_open_and_cleans_s
 def test_storage_restore_rejects_existing_database_symlink_without_touching_external_target(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
+    file_only_restore_scope: None,
 ) -> None:
     layout = _storage_layout(monkeypatch, tmp_path)
     restored = b"restored database bytes\n"
@@ -275,6 +300,7 @@ def test_storage_restore_rejects_existing_database_symlink_without_touching_exte
 def test_storage_restore_rejects_existing_database_nonregular_without_publish(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
+    file_only_restore_scope: None,
 ) -> None:
     layout = _storage_layout(monkeypatch, tmp_path)
     restored = b"restored database bytes\n"
@@ -295,6 +321,7 @@ def test_storage_restore_rejects_existing_database_nonregular_without_publish(
 def test_storage_restore_rejects_existing_database_hardlink_before_publish(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
+    file_only_restore_scope: None,
 ) -> None:
     layout = _storage_layout(monkeypatch, tmp_path)
     restored = b"restored database bytes\n"
@@ -319,6 +346,7 @@ def test_storage_restore_rejects_existing_database_hardlink_before_publish(
 def test_storage_restore_fsyncs_staged_regular_file_before_rename_and_parent_after_rename(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
+    file_only_restore_scope: None,
 ) -> None:
     layout = _storage_layout(monkeypatch, tmp_path)
     restored = b"restored database bytes\n"
@@ -391,6 +419,7 @@ def test_storage_restore_fsyncs_staged_regular_file_before_rename_and_parent_aft
 def test_storage_restore_replace_failure_preserves_prior_database_and_removes_staging(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
+    file_only_restore_scope: None,
 ) -> None:
     layout = _storage_layout(monkeypatch, tmp_path)
     restored = b"restored database bytes\n"
@@ -430,6 +459,7 @@ def test_storage_restore_replace_failure_preserves_prior_database_and_removes_st
 def test_storage_restore_publish_fsync_failure_rolls_back_prior_database(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
+    file_only_restore_scope: None,
 ) -> None:
     layout = _storage_layout(monkeypatch, tmp_path)
     restored = b"restored database bytes\n"
@@ -486,6 +516,7 @@ def test_storage_restore_publish_fsync_failure_rolls_back_prior_database(
 def test_storage_restore_cleans_staging_and_preserves_prior_database_when_verification_fails(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
+    file_only_restore_scope: None,
 ) -> None:
     layout = _storage_layout(monkeypatch, tmp_path)
     restored = b"restored database bytes\n"

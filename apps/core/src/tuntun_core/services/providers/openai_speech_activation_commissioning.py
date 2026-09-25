@@ -18,7 +18,11 @@ from tuntun_contracts.base import (
     parse_bounded_json_value,
     validate_canonical_base64,
 )
-from tuntun_core.services.providers.review import ProviderReviewStore, RuntimeProviderIdentityReader
+from tuntun_core.services.providers.review import (
+    ProviderReviewStore,
+    RuntimeProviderIdentity,
+    RuntimeProviderIdentityReader,
+)
 from tuntun_core.services.providers.tts_activation import (
     CloudRequestBoundSttEvidence,
     CloudRequestBoundTtsEvidence,
@@ -299,6 +303,29 @@ class OpenAISpeechActivationPolicySnapshot:
         ).hexdigest()
 
 
+@dataclass(frozen=True, repr=False, slots=True)
+class CurrentOpenAISpeechActivation:
+    policy: OpenAISpeechActivationPolicySnapshot
+    stt: CloudRequestBoundSttEvidence
+    tts: CloudRequestBoundTtsEvidence
+    authority_id: str
+    generation: int
+    observed_at: datetime
+
+    def __repr__(self) -> str:
+        return "CurrentOpenAISpeechActivation()"
+
+
+@dataclass(frozen=True, repr=False, slots=True)
+class _ObservedRuntimeIdentityReader:
+    identity: RuntimeProviderIdentity
+
+    def require_current(self, provider: str) -> RuntimeProviderIdentity:
+        if provider != _PROVIDER:
+            raise PermissionError(_ERROR)
+        return self.identity
+
+
 @dataclass(frozen=True, slots=True)
 class OpenAISpeechActivationCommissioningResult:
     status: Literal["commissioned"]
@@ -347,6 +374,28 @@ class OpenAISpeechActivationCommissioningResult:
         }
 
 
+type _PolicySnapshotFields = tuple[
+    Literal["openai"],
+    Literal["https://api.openai.com/v1"],
+    Literal["global"],
+    int,
+    str,
+    str,
+    str,
+    datetime,
+    str,
+    str,
+    int,
+    Literal["USD"],
+    Literal["provider_month"],
+    Literal["enforcing"],
+    Literal["project_service_account"],
+    Literal[False],
+    Literal["gpt-transcribe"],
+    Literal["tts-1"],
+]
+
+
 class SqlOpenAISpeechActivationPolicyGuard:
     def __init__(
         self,
@@ -367,61 +416,197 @@ class SqlOpenAISpeechActivationPolicyGuard:
     async def require_current(self) -> OpenAISpeechActivationPolicySnapshot:
         now = _trusted_now(self._clock.now())
 
-        def require(transaction: UnitOfWorkProtocol) -> OpenAISpeechActivationPolicySnapshot:
-            store = ProviderReviewStore(transaction, self._runtime_identities)
-            stt = store.require_current(_PROVIDER, _STT_MODEL, _STT_PURPOSE, now)
-            tts = store.require_current(_PROVIDER, _TTS_MODEL, _TTS_PURPOSE, now)
-            stt_review_canonical_sha256 = hashlib.sha256(canonical_bytes(stt)).hexdigest()
-            tts_review_canonical_sha256 = hashlib.sha256(canonical_bytes(tts)).hexdigest()
-            if not hmac.compare_digest(
-                stt.provider_hard_limit.project_id_commitment_sha256,
-                tts.provider_hard_limit.project_id_commitment_sha256,
-            ):
-                raise PermissionError(_ERROR)
-            if (
-                stt.review_version != tts.review_version
-                or stt.endpoint != tts.endpoint
-                or stt.region != tts.region
-                or stt.source_sha256 != tts.source_sha256
-                or stt.expires_at.astimezone(UTC) != tts.expires_at.astimezone(UTC)
-                or not hmac.compare_digest(
-                    stt_review_canonical_sha256,
-                    tts_review_canonical_sha256,
-                )
-                or stt.provider_hard_limit != tts.provider_hard_limit
-            ):
-                raise PermissionError(_ERROR)
-            hard_limit = stt.provider_hard_limit
-            return OpenAISpeechActivationPolicySnapshot(
-                provider=_PROVIDER,
-                endpoint=_ENDPOINT,
-                region=_REGION,
-                review_version=stt.review_version,
-                project_id_commitment_sha256=hard_limit.project_id_commitment_sha256,
-                provider_review_canonical_sha256=stt_review_canonical_sha256,
-                provider_review_source_sha256=stt.source_sha256,
-                provider_review_expires_at=stt.expires_at.astimezone(UTC),
-                hard_limit_settings_commitment_sha256=hard_limit.settings_commitment_sha256,
-                hard_limit_dashboard_evidence_sha256=hard_limit.dashboard_evidence_sha256,
-                hard_limit_threshold_micros_usd=hard_limit.threshold_micros_usd,
-                hard_limit_currency=hard_limit.currency,
-                hard_limit_interval=hard_limit.interval,
-                hard_limit_enforcement_status=hard_limit.enforcement_status,
-                runtime_credential_kind=hard_limit.runtime_credential_kind,
-                runtime_admin_key_present=hard_limit.runtime_admin_key_present,
-                stt_model=_STT_MODEL,
-                tts_model=_TTS_MODEL,
+        def require(transaction: UnitOfWorkProtocol) -> _PolicySnapshotFields:
+            policy = _require_current_openai_speech_policy(
+                transaction,
+                runtime_identities=self._runtime_identities,
+                observed_at=now,
+            )
+            # Validate on the worker, but only transfer immutable data: the public
+            # snapshot has methods and cannot cross the strict result boundary.
+            return (
+                policy.provider,
+                policy.endpoint,
+                policy.region,
+                policy.review_version,
+                policy.project_id_commitment_sha256,
+                policy.provider_review_canonical_sha256,
+                policy.provider_review_source_sha256,
+                policy.provider_review_expires_at,
+                policy.hard_limit_settings_commitment_sha256,
+                policy.hard_limit_dashboard_evidence_sha256,
+                policy.hard_limit_threshold_micros_usd,
+                policy.hard_limit_currency,
+                policy.hard_limit_interval,
+                policy.hard_limit_enforcement_status,
+                policy.runtime_credential_kind,
+                policy.runtime_admin_key_present,
+                policy.stt_model,
+                policy.tts_model,
             )
 
         try:
             async with self._uow_factory() as uow:
                 result = await uow.run_sync(require)
                 await uow.rollback()
+            return OpenAISpeechActivationPolicySnapshot(*result)
         except asyncio.CancelledError:
             raise
         except Exception:
             raise PermissionError(_ERROR) from None
-        return result
+
+
+def require_current_openai_speech_policy_in_transaction(
+    transaction: UnitOfWorkProtocol,
+    *,
+    runtime_identity: RuntimeProviderIdentity,
+    observed_at: datetime,
+) -> OpenAISpeechActivationPolicySnapshot:
+    """Validate speech policy in a caller-owned UoW using an observed identity."""
+
+    try:
+        if type(runtime_identity) is not RuntimeProviderIdentity:
+            raise PermissionError(_ERROR)
+        return _require_current_openai_speech_policy(
+            transaction,
+            runtime_identities=_ObservedRuntimeIdentityReader(runtime_identity),
+            observed_at=_trusted_utc_observation(observed_at),
+        )
+    except Exception:
+        raise PermissionError(_ERROR) from None
+
+
+def _require_current_openai_speech_policy(
+    transaction: UnitOfWorkProtocol,
+    *,
+    runtime_identities: RuntimeProviderIdentityReader,
+    observed_at: datetime,
+) -> OpenAISpeechActivationPolicySnapshot:
+    store = ProviderReviewStore(transaction, runtime_identities)
+    stt = store.require_current(_PROVIDER, _STT_MODEL, _STT_PURPOSE, observed_at)
+    tts = store.require_current(_PROVIDER, _TTS_MODEL, _TTS_PURPOSE, observed_at)
+    stt_review_canonical_sha256 = hashlib.sha256(canonical_bytes(stt)).hexdigest()
+    tts_review_canonical_sha256 = hashlib.sha256(canonical_bytes(tts)).hexdigest()
+    if not hmac.compare_digest(
+        stt.provider_hard_limit.project_id_commitment_sha256,
+        tts.provider_hard_limit.project_id_commitment_sha256,
+    ):
+        raise PermissionError(_ERROR)
+    if (
+        stt.review_version != tts.review_version
+        or stt.endpoint != tts.endpoint
+        or stt.region != tts.region
+        or stt.source_sha256 != tts.source_sha256
+        or stt.expires_at.astimezone(UTC) != tts.expires_at.astimezone(UTC)
+        or not hmac.compare_digest(
+            stt_review_canonical_sha256,
+            tts_review_canonical_sha256,
+        )
+        or stt.provider_hard_limit != tts.provider_hard_limit
+    ):
+        raise PermissionError(_ERROR)
+    hard_limit = stt.provider_hard_limit
+    return OpenAISpeechActivationPolicySnapshot(
+        provider=_PROVIDER,
+        endpoint=_ENDPOINT,
+        region=_REGION,
+        review_version=stt.review_version,
+        project_id_commitment_sha256=hard_limit.project_id_commitment_sha256,
+        provider_review_canonical_sha256=stt_review_canonical_sha256,
+        provider_review_source_sha256=stt.source_sha256,
+        provider_review_expires_at=stt.expires_at.astimezone(UTC),
+        hard_limit_settings_commitment_sha256=hard_limit.settings_commitment_sha256,
+        hard_limit_dashboard_evidence_sha256=hard_limit.dashboard_evidence_sha256,
+        hard_limit_threshold_micros_usd=hard_limit.threshold_micros_usd,
+        hard_limit_currency=hard_limit.currency,
+        hard_limit_interval=hard_limit.interval,
+        hard_limit_enforcement_status=hard_limit.enforcement_status,
+        runtime_credential_kind=hard_limit.runtime_credential_kind,
+        runtime_admin_key_present=hard_limit.runtime_admin_key_present,
+        stt_model=_STT_MODEL,
+        tts_model=_TTS_MODEL,
+    )
+
+
+def require_current_openai_speech_activation(
+    policy: OpenAISpeechActivationPolicySnapshot,
+    stt: CloudRequestBoundSttEvidence,
+    tts: CloudRequestBoundTtsEvidence,
+    *,
+    observed_at: datetime,
+) -> CurrentOpenAISpeechActivation:
+    """Bind an atomically read STT/TTS pair to one exact provider policy."""
+
+    try:
+        if (
+            type(policy) is not OpenAISpeechActivationPolicySnapshot
+            or type(stt) is not CloudRequestBoundSttEvidence
+            or type(tts) is not CloudRequestBoundTtsEvidence
+        ):
+            raise PermissionError(_ERROR)
+        observed = _trusted_utc_observation(observed_at)
+        measured_at = _required_matching_time(stt.measured_at, tts.measured_at)
+        issued_at = _required_matching_time(stt.issued_at, tts.issued_at)
+        expires_at = _required_matching_time(stt.expires_at, tts.expires_at)
+        review_id = openai_speech_activation_snapshot_uuid("review", policy)
+        expected_stt_provenance = openai_speech_activation_snapshot_uuid("stt-provenance", policy)
+        expected_tts_provenance = openai_speech_activation_snapshot_uuid("tts-provenance", policy)
+        stt_receipt_id = _required_uuid(stt.receipt_id)
+        tts_receipt_id = _required_uuid(tts.receipt_id)
+        if (
+            observed >= _trusted_now(policy.provider_review_expires_at)
+            or stt.review_receipt_id != review_id
+            or tts.review_receipt_id != review_id
+            or stt.provenance_receipt_id != expected_stt_provenance
+            or tts.provenance_receipt_id != expected_tts_provenance
+            or stt_receipt_id == tts_receipt_id
+            or stt.provider != policy.provider
+            or tts.provider != policy.provider
+            or stt.model != policy.stt_model
+            or tts.model != policy.tts_model
+            or stt.receipt_hmac_key_id != tts.receipt_hmac_key_id
+            or type(stt.receipt_hmac_key_id) is not str
+            or not stt.receipt_hmac_key_id
+            or not measured_at <= issued_at <= observed < expires_at
+        ):
+            raise PermissionError(_ERROR)
+        authority_body = canonical_mapping_bytes(
+            {
+                "expires_at": expires_at,
+                "policy_commitment_sha256": policy.commitment_sha256(),
+                "provider": policy.provider,
+                "review_receipt_id": str(review_id),
+                "review_version": policy.review_version,
+                "stt_receipt_id": str(stt_receipt_id),
+                "tts_receipt_id": str(tts_receipt_id),
+            }
+        )
+        return CurrentOpenAISpeechActivation(
+            policy=policy,
+            stt=stt,
+            tts=tts,
+            authority_id=f"openai-speech:{hashlib.sha256(authority_body).hexdigest()}",
+            generation=policy.review_version,
+            observed_at=observed,
+        )
+    except PermissionError:
+        raise PermissionError(_ERROR) from None
+    except (AttributeError, TypeError, ValueError):
+        raise PermissionError(_ERROR) from None
+
+
+def _required_matching_time(left: object, right: object) -> datetime:
+    left_time = _trusted_now(left)  # type: ignore[arg-type]
+    right_time = _trusted_now(right)  # type: ignore[arg-type]
+    if left_time != right_time:
+        raise PermissionError(_ERROR)
+    return left_time
+
+
+def _trusted_utc_observation(value: datetime) -> datetime:
+    if type(value) is not datetime or value.utcoffset() != timedelta(0):
+        raise PermissionError(_ERROR)
+    return value.astimezone(UTC)
 
 
 class SqlOpenAISpeechActivationCommissioningGateway:
@@ -1241,6 +1426,7 @@ def _utc_storage(value: datetime) -> str:
 
 
 __all__ = [
+    "CurrentOpenAISpeechActivation",
     "OpenAISpeechActivationCommissioningGateway",
     "OpenAISpeechActivationGovernanceReceipt",
     "OpenAISpeechActivationProviderResponse",
@@ -1252,6 +1438,8 @@ __all__ = [
     "SqlOpenAISpeechActivationPolicyGuard",
     "SqlOpenAISpeechActivationCommissioningGateway",
     "openai_speech_activation_snapshot_uuid",
+    "require_current_openai_speech_activation",
+    "require_current_openai_speech_policy_in_transaction",
     "require_openai_activation_stt_response",
     "require_openai_activation_tts_pcm",
 ]

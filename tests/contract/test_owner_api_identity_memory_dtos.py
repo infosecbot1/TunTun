@@ -337,7 +337,7 @@ def _valid_payloads() -> Mapping[str, dict[str, object]]:
         "OpaqueAdminMemoryView": _opaque_memory_view_payload(),
         "MemoryBodyView": _body_memory_view_payload(),
         "MemoryListView": {
-            "items": (_opaque_memory_view_payload(), _body_memory_view_payload()),
+            "items": (_opaque_memory_view_payload(),),
             "next_cursor": None,
         },
     }
@@ -530,13 +530,90 @@ def test_memory_view_is_a_closed_discriminated_safe_projection_union() -> None:
         )
 
     list_view = dtos.MemoryListView.model_validate(
-        {
-            "items": (_opaque_memory_view_payload(), _body_memory_view_payload()),
-            "next_cursor": "cursor_0123456789abcdef",
-        }
+        {"items": (_opaque_memory_view_payload(),), "next_cursor": "cursor_0123456789abcdef"}
     )
     assert isinstance(list_view.items[0], dtos.OpaqueAdminMemoryView)
-    assert isinstance(list_view.items[1], dtos.MemoryBodyView)
+    with pytest.raises(ValidationError):
+        dtos.MemoryListView.model_validate(
+            {"items": (_body_memory_view_payload(),), "next_cursor": None}
+        )
+
+
+@pytest.mark.parametrize("projection", ("opaque", "body"))
+@pytest.mark.parametrize(
+    ("consent_state", "next_review_at", "accepted"),
+    (
+        ("current", None, True),
+        ("current", _aware(86_400), True),
+        ("current", _aware(-1), False),
+        ("review_due", None, False),
+        ("review_due", _aware(86_400), True),
+        ("review_due", _aware(-1), False),
+        ("stale", None, False),
+        ("stale", _aware(86_400), True),
+        ("stale", _aware(-1), False),
+        ("blocked", None, True),
+        ("blocked", _aware(86_400), False),
+        ("unavailable", None, True),
+        ("unavailable", _aware(86_400), False),
+    ),
+)
+def test_memory_projection_consent_schedule_matches_truthful_state(
+    projection: str,
+    consent_state: str,
+    next_review_at: datetime | None,
+    accepted: bool,
+) -> None:
+    dtos = _identity_memory_dtos()
+    model = dtos.OpaqueAdminMemoryView if projection == "opaque" else dtos.MemoryBodyView
+    payload = (
+        _opaque_memory_view_payload() if projection == "opaque" else _body_memory_view_payload()
+    )
+    payload["consent_health"] = {
+        "state": consent_state,
+        "next_review_at": next_review_at,
+    }
+
+    if accepted:
+        assert model.model_validate(payload).consent_health.next_review_at == next_review_at
+    else:
+        with pytest.raises(ValidationError):
+            model.model_validate(payload)
+
+
+def test_memory_list_is_opaque_only_and_memory_unavailable_metadata_is_honest() -> None:
+    dtos = _identity_memory_dtos()
+    payload = _opaque_memory_view_payload()
+    payload["consent_health"] = {"state": "current", "next_review_at": None}
+    assert dtos.OpaqueAdminMemoryView.model_validate(payload).consent_health.next_review_at is None
+
+    payload["consent_health"] = {"state": "unavailable", "next_review_at": None}
+    payload["storage_impact"] = {"storage_band": "unavailable", "pending_erasure": False}
+    payload["count_impact"] = {
+        "related_count_band": "unavailable",
+        "pending_lifecycle_actions": 0,
+    }
+    unavailable = dtos.OpaqueAdminMemoryView.model_validate(payload)
+    assert unavailable.consent_health.state == "unavailable"
+    assert unavailable.storage_impact.storage_band == "unavailable"
+    assert unavailable.count_impact.related_count_band == "unavailable"
+
+    for size in (0, 100):
+        assert (
+            len(
+                dtos.MemoryListView.model_validate(
+                    {
+                        "items": tuple(_opaque_memory_view_payload() for _ in range(size)),
+                        "next_cursor": None,
+                    }
+                ).items
+            )
+            == size
+        )
+    with pytest.raises(ValidationError):
+        dtos.MemoryListView.model_validate(
+            {"items": tuple(_opaque_memory_view_payload() for _ in range(101)), "next_cursor": None}
+        )
 
 
 def test_identity_memory_read_views_reject_inconsistent_lifecycle_state() -> None:
@@ -692,10 +769,6 @@ def test_identity_memory_read_views_reject_inconsistent_lifecycle_state() -> Non
         },
         {
             **_opaque_memory_view_payload(),
-            "consent_health": {"state": "current", "next_review_at": None},
-        },
-        {
-            **_opaque_memory_view_payload(),
             "consent_health": {"state": "current", "next_review_at": _aware(-1)},
         },
     ):
@@ -733,6 +806,23 @@ def test_identity_memory_dtos_bound_enums_strings_collections_and_aware_times() 
         "policy",
     ):
         assert dtos.MemoryFilter.model_validate({**payloads["MemoryFilter"], "kinds": (kind,)})
+
+    all_consent_states = ("blocked", "current", "review_due", "stale", "unavailable")
+    assert (
+        dtos.MemoryFilter.model_validate(
+            {**payloads["MemoryFilter"], "consent_health": all_consent_states}
+        ).consent_health
+        == all_consent_states
+    )
+    for invalid_consent_health in (
+        ("current", "current"),
+        ("unknown",),
+        (*all_consent_states, "current"),
+    ):
+        _assert_rejects_payload(
+            dtos.MemoryFilter,
+            {**payloads["MemoryFilter"], "consent_health": invalid_consent_health},
+        )
     _assert_rejects_payload(dtos.MemoryFilter, {**payloads["MemoryFilter"], "kinds": ("face",)})
     _assert_rejects_payload(
         dtos.MemoryFilter,

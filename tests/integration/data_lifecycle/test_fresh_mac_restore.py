@@ -21,9 +21,13 @@ import pytest
 from cryptography.hazmat.primitives import hashes, serialization
 from cryptography.hazmat.primitives.asymmetric import ec, ed25519, x25519
 from tuntun_core.adapters.keychain.provider import SECRET_IDS, InMemorySecretProvider
+from tuntun_core.adapters.sqlcipher import restore_ownership
 from tuntun_core.adapters.sqlcipher.connection import open_sqlcipher
 from tuntun_core.adapters.sqlcipher.engine import create_sqlcipher_engine
+from tuntun_core.adapters.sqlcipher.fresh_mac_restore import SqlCipherFreshMacRestoreBoundary
+from tuntun_core.adapters.sqlcipher.migrations import upgrade_encrypted
 from tuntun_core.api.auth_dtos import PasskeyAssertionApi
+from tuntun_core.deploy.ownership_store import OwnershipStore
 from tuntun_core.services.data_lifecycle import recovery as recovery_module
 from tuntun_core.services.data_lifecycle.backup import age_secret_key_from_private_bytes
 from tuntun_core.services.data_lifecycle.backup_format import (
@@ -797,6 +801,7 @@ async def _crashed_restore_with_signed_journal(
     target_db = tmp_path / "fresh" / "database.sqlcipher"
     journal = tmp_path / "fresh" / "restore-journal.json"
     switcher = KeychainRestoreSwitcher(
+        restore_boundary=SqlCipherFreshMacRestoreBoundary(),
         secret_provider=provider,
         database_path=target_db,
         journal_path=journal,
@@ -1200,6 +1205,7 @@ async def test_keychain_restore_switcher_replays_crash_journal_and_wipes_partial
     target_db = tmp_path / "fresh" / "database.sqlcipher"
     journal = tmp_path / "fresh" / "restore-journal.json"
     switcher = KeychainRestoreSwitcher(
+        restore_boundary=SqlCipherFreshMacRestoreBoundary(),
         secret_provider=provider,
         database_path=target_db,
         journal_path=journal,
@@ -1215,6 +1221,7 @@ async def test_keychain_restore_switcher_replays_crash_journal_and_wipes_partial
     assert provider.exists(*SECRET_IDS["database"])
 
     restarted = KeychainRestoreSwitcher(
+        restore_boundary=SqlCipherFreshMacRestoreBoundary(),
         secret_provider=provider,
         database_path=target_db,
         journal_path=journal,
@@ -1243,6 +1250,7 @@ async def test_keychain_restore_switcher_recovers_crash_after_staging_unlink_bef
     target_db = tmp_path / "fresh" / "database.sqlcipher"
     journal = tmp_path / "fresh" / "restore-journal.json"
     switcher = KeychainRestoreSwitcher(
+        restore_boundary=SqlCipherFreshMacRestoreBoundary(),
         secret_provider=provider,
         database_path=target_db,
         journal_path=journal,
@@ -1274,6 +1282,7 @@ async def test_keychain_restore_switcher_recovers_crash_after_staging_unlink_bef
     assert provider.exists(*SECRET_IDS["database"])
 
     restarted = KeychainRestoreSwitcher(
+        restore_boundary=SqlCipherFreshMacRestoreBoundary(),
         secret_provider=provider,
         database_path=target_db,
         journal_path=journal,
@@ -1305,6 +1314,7 @@ async def test_rollback_temp_restore_preserves_foreign_target_without_verified_j
     target_db.write_bytes(b"foreign database")
     target_db.chmod(0o600)
     switcher = KeychainRestoreSwitcher(
+        restore_boundary=SqlCipherFreshMacRestoreBoundary(),
         secret_provider=provider,
         database_path=target_db,
         journal_path=tmp_path / "fresh" / "restore-journal.json",
@@ -1345,6 +1355,7 @@ async def test_rollback_rejects_forged_open_journal_without_deleting_foreign_sta
     )
     journal.chmod(0o600)
     switcher = KeychainRestoreSwitcher(
+        restore_boundary=SqlCipherFreshMacRestoreBoundary(),
         secret_provider=provider,
         database_path=target_db,
         journal_path=journal,
@@ -1378,6 +1389,7 @@ async def test_rollback_incomplete_restore_rejects_signed_journal_tampering_with
     journal.chmod(0o600)
 
     switcher = KeychainRestoreSwitcher(
+        restore_boundary=SqlCipherFreshMacRestoreBoundary(),
         secret_provider=provider,
         database_path=target_db,
         journal_path=journal,
@@ -1396,6 +1408,7 @@ async def test_rollback_incomplete_restore_rejects_secret_substitution_before_db
     provider, target_db, journal = await _crashed_restore_with_signed_journal(tmp_path)
     provider.set(*SECRET_IDS["database"], b"F" * 32)
     switcher = KeychainRestoreSwitcher(
+        restore_boundary=SqlCipherFreshMacRestoreBoundary(),
         secret_provider=provider,
         database_path=target_db,
         journal_path=journal,
@@ -1415,6 +1428,7 @@ async def test_rollback_incomplete_restore_replay_is_noop_after_owned_cleanup(
 ) -> None:
     provider, target_db, journal = await _crashed_restore_with_signed_journal(tmp_path)
     switcher = KeychainRestoreSwitcher(
+        restore_boundary=SqlCipherFreshMacRestoreBoundary(),
         secret_provider=provider,
         database_path=target_db,
         journal_path=journal,
@@ -1442,6 +1456,7 @@ async def test_keychain_restore_switcher_journal_survives_partial_writes(
     target_db = tmp_path / "fresh" / "database.sqlcipher"
     journal = tmp_path / "fresh" / "restore-journal.json"
     switcher = KeychainRestoreSwitcher(
+        restore_boundary=SqlCipherFreshMacRestoreBoundary(),
         secret_provider=provider,
         database_path=target_db,
         journal_path=journal,
@@ -1479,6 +1494,7 @@ async def test_rollback_rejects_symlinked_restore_journal_without_cleanup(
     journal.symlink_to(linked_payload)
     original_database_secret = provider.get(*SECRET_IDS["database"])
     switcher = KeychainRestoreSwitcher(
+        restore_boundary=SqlCipherFreshMacRestoreBoundary(),
         secret_provider=provider,
         database_path=target_db,
         journal_path=journal,
@@ -1501,6 +1517,7 @@ async def test_rollback_rejects_oversized_restore_journal_without_cleanup(
     original_database_secret = provider.get(*SECRET_IDS["database"])
     monkeypatch.setattr(recovery_module, "_MAX_RECOVERY_JOURNAL_BYTES", 8, raising=False)
     switcher = KeychainRestoreSwitcher(
+        restore_boundary=SqlCipherFreshMacRestoreBoundary(),
         secret_provider=provider,
         database_path=target_db,
         journal_path=journal,
@@ -1525,6 +1542,7 @@ async def test_rollback_rejects_signed_journal_with_open_schema_without_cleanup(
     journal.write_text(json.dumps(_resign_recovery_journal(payload)), encoding="utf-8")
     journal.chmod(0o600)
     switcher = KeychainRestoreSwitcher(
+        restore_boundary=SqlCipherFreshMacRestoreBoundary(),
         secret_provider=provider,
         database_path=target_db,
         journal_path=journal,
@@ -1549,6 +1567,7 @@ async def test_rollback_rejects_signed_journal_with_unbounded_identifiers_withou
     journal.write_text(json.dumps(_resign_recovery_journal(payload)), encoding="utf-8")
     journal.chmod(0o600)
     switcher = KeychainRestoreSwitcher(
+        restore_boundary=SqlCipherFreshMacRestoreBoundary(),
         secret_provider=provider,
         database_path=target_db,
         journal_path=journal,
@@ -1683,6 +1702,7 @@ def _crash_during_restore_journal_phase(
             staging_inventory_path=inventory_path,
         ).decrypt_private(_verified_restore(source_db, _bundle()))
         await KeychainRestoreSwitcher(
+            restore_boundary=SqlCipherFreshMacRestoreBoundary(),
             secret_provider=provider,
             database_path=target_db,
             journal_path=journal_path,
@@ -1772,11 +1792,18 @@ async def test_keychain_restore_switcher_reopens_after_process_crash_at_journal_
 
     assert process.exitcode not in {None, 0}
     assert journal_path.exists()
+    marker = OwnershipStore(target_db).root / "closed.json"
+    marker_bytes = marker.read_bytes()
+    with OwnershipStore(target_db).locked() as ownership:
+        ownership.require_fenced()
+        with pytest.raises(PermissionError, match="ownership_closed"):
+            ownership.require_open()
     assert inventory_path.exists()
     assert any(secret_root.iterdir())
 
     provider = _DirectorySecretProvider(secret_root)
     restarted = KeychainRestoreSwitcher(
+        restore_boundary=SqlCipherFreshMacRestoreBoundary(),
         secret_provider=provider,
         database_path=target_db,
         journal_path=journal_path,
@@ -1790,6 +1817,7 @@ async def test_keychain_restore_switcher_reopens_after_process_crash_at_journal_
     await restarted.rollback_incomplete_restore()
     await stager.rollback_incomplete_stage()
 
+    assert marker.read_bytes() == marker_bytes
     assert not journal_path.exists()
     assert not inventory_path.exists()
     assert not target_db.exists()
@@ -1810,6 +1838,7 @@ async def test_restore_rollback_cleans_database_published_before_confirm_journal
     target_db = tmp_path / "fresh" / "database.sqlcipher"
     journal = tmp_path / "fresh" / "restore-journal.json"
     switcher = KeychainRestoreSwitcher(
+        restore_boundary=SqlCipherFreshMacRestoreBoundary(),
         secret_provider=provider,
         database_path=target_db,
         journal_path=journal,
@@ -1818,6 +1847,12 @@ async def test_restore_rollback_cleans_database_published_before_confirm_journal
     real_publish = switcher._publish_database_noreplace
 
     def crash_after_publish(source: Path) -> None:
+        holder = next(
+            holder
+            for holder in restore_ownership._PUBLISHER_LEASES
+            if str(holder.reconciliation.operation_id) == temp.restore_id
+        )
+        holder.ownership.require_fenced()
         real_publish(source)
         raise RuntimeError("database published before confirm journal")
 
@@ -1849,6 +1884,7 @@ async def test_keychain_restore_switcher_rejects_verified_source_replacement_bef
     target_db = tmp_path / "fresh" / "database.sqlcipher"
     journal = tmp_path / "fresh" / "restore-journal.json"
     switcher = KeychainRestoreSwitcher(
+        restore_boundary=SqlCipherFreshMacRestoreBoundary(),
         secret_provider=provider,
         database_path=target_db,
         journal_path=journal,
@@ -1880,6 +1916,7 @@ async def test_keychain_restore_switcher_rejects_verified_source_symlink_before_
     target_db = tmp_path / "fresh" / "database.sqlcipher"
     journal = tmp_path / "fresh" / "restore-journal.json"
     switcher = KeychainRestoreSwitcher(
+        restore_boundary=SqlCipherFreshMacRestoreBoundary(),
         secret_provider=provider,
         database_path=target_db,
         journal_path=journal,
@@ -1912,6 +1949,7 @@ async def test_keychain_restore_switcher_rejects_verified_source_change_during_c
     target_db = tmp_path / "fresh" / "database.sqlcipher"
     journal = tmp_path / "fresh" / "restore-journal.json"
     switcher = KeychainRestoreSwitcher(
+        restore_boundary=SqlCipherFreshMacRestoreBoundary(),
         secret_provider=provider,
         database_path=target_db,
         journal_path=journal,
@@ -1958,6 +1996,7 @@ async def test_keychain_restore_switcher_rejects_staging_swap_before_publish(
     target_db = tmp_path / "fresh" / "database.sqlcipher"
     journal = tmp_path / "fresh" / "restore-journal.json"
     switcher = KeychainRestoreSwitcher(
+        restore_boundary=SqlCipherFreshMacRestoreBoundary(),
         secret_provider=provider,
         database_path=target_db,
         journal_path=journal,
@@ -2016,6 +2055,7 @@ async def test_rollback_incomplete_restore_preserves_staging_identity_mismatch(
     target_db = tmp_path / "fresh" / "database.sqlcipher"
     journal = tmp_path / "fresh" / "restore-journal.json"
     switcher = KeychainRestoreSwitcher(
+        restore_boundary=SqlCipherFreshMacRestoreBoundary(),
         secret_provider=provider,
         database_path=target_db,
         journal_path=journal,
@@ -2030,6 +2070,7 @@ async def test_rollback_incomplete_restore_preserves_staging_identity_mismatch(
     staging_database = Path(str(payload["staging_database"]))
     os.replace(foreign_db, staging_database)
     restarted = KeychainRestoreSwitcher(
+        restore_boundary=SqlCipherFreshMacRestoreBoundary(),
         secret_provider=provider,
         database_path=target_db,
         journal_path=journal,
@@ -2048,6 +2089,7 @@ async def test_production_adapters_restore_fresh_mac_and_reopen_db_audit_records
     tmp_path: Path,
 ) -> None:
     source_db = tmp_path / "source.sqlcipher"
+    upgrade_encrypted(source_db, DB_KEY, backup=None)
     _write_sqlcipher_fixture(source_db)
     recipient_private = x25519.X25519PrivateKey.from_private_bytes(bytes(range(32)))
     recipient_public = recipient_private.public_key().public_bytes(
@@ -2085,9 +2127,14 @@ async def test_production_adapters_restore_fresh_mac_and_reopen_db_audit_records
         integrity=RecoveryIntegrityVerifier(
             database_opener=open_sqlcipher,
             engine_factory=create_sqlcipher_engine,
+            clock=lambda: datetime(2026, 1, 1, tzinfo=UTC),
         ),
-        factor_verifier=RestoredOwnerFactorVerifier(database_opener=open_sqlcipher),
+        factor_verifier=RestoredOwnerFactorVerifier(
+            database_opener=open_sqlcipher,
+            clock=lambda: datetime(2026, 1, 1, tzinfo=UTC),
+        ),
         switcher=KeychainRestoreSwitcher(
+            restore_boundary=SqlCipherFreshMacRestoreBoundary(),
             secret_provider=provider,
             database_path=target_db,
             local_backup_slot_key_source=lambda: b"L" * 32,

@@ -3,15 +3,19 @@ from __future__ import annotations
 
 import asyncio
 from collections.abc import Coroutine, Iterator, Mapping
-from dataclasses import replace
+from dataclasses import dataclass, replace
 from datetime import UTC, datetime, timedelta
 from typing import Any, cast
-from uuid import UUID, uuid4
+from uuid import UUID, uuid4, uuid5
 
 import pytest
 from tuntun_contracts.privacy import PrivacyActivation
 from tuntun_contracts.reachy import SafetyReceipt
 from tuntun_core.bootstrap.lifecycle import PrivacyPostResponseLifecycle
+from tuntun_core.services.privacy.authority_store import (
+    PrivacyAuthorityObservation,
+    PrivacyAuthorityStore,
+)
 from tuntun_core.services.privacy.component_reconciliation import (
     ACK_NAMES,
     PrivacyAckName,
@@ -36,6 +40,7 @@ from tuntun_core.services.privacy.post_response_jobs import (
     PrivacyPostResponseJobDraft,
     PrivacyPostResponseJobRow,
     PrivacyPostResponseOutstandingJob,
+    privacy_effect_idempotency_key,
 )
 from tuntun_core.services.privacy.supervisor import (
     CancellationSafePrivacyActivationLock,
@@ -446,6 +451,41 @@ class StartGate:
         await self.all_started.wait()
 
 
+class BlockingStartGate(StartGate):
+    def __init__(self, expected: int) -> None:
+        super().__init__(expected)
+        self.release = asyncio.Event()
+
+    async def arrive(self, name: str) -> None:
+        self.started.append(name)
+        if len(self.started) >= self.expected:
+            self.all_started.set()
+        await self.release.wait()
+
+
+async def _join_exact_worker_tasks(
+    worker: PrivacyPostResponseWorker,
+    *owners: asyncio.Task[object] | None,
+) -> None:
+    selected = [task for task in owners if task is not None]
+    selected.extend(tuple(worker._owned_tasks))
+    exact = tuple({id(task): task for task in selected}.values())
+    if exact:
+        await asyncio.gather(*exact, return_exceptions=True)
+    remaining = tuple(worker._owned_tasks)
+    if remaining:
+        await asyncio.gather(*remaining, return_exceptions=True)
+
+
+async def _release_and_join_global_gate(
+    worker: PrivacyPostResponseWorker,
+    gate: BlockingStartGate,
+    *owners: asyncio.Task[object] | None,
+) -> None:
+    gate.release.set()
+    await _join_exact_worker_tasks(worker, *owners)
+
+
 class ScriptedComponents:
     def __init__(
         self,
@@ -536,6 +576,8 @@ class EffectPort:
         self.fail = fail
         self.hang = hang
         self.started: list[str] = []
+        self.idempotency_keys: list[str] = []
+        self.scopes: list[object] = []
         self.release_hang = asyncio.Event()
 
     async def reconcile_open_once(
@@ -543,7 +585,10 @@ class EffectPort:
         job: PrivacyPostResponseJobRow,
         *,
         idempotency_key: str,
+        scope: object,
     ) -> PrivacyPostResponseEffectReceipt:
+        self.idempotency_keys.append(idempotency_key)
+        self.scopes.append(scope)
         self.started.append(self.effect_name)
         if self.gate is not None:
             await self.gate.arrive(self.effect_name)
@@ -562,6 +607,27 @@ class EffectPort:
         )
 
     async def reconcile_all_open_once(
+        self,
+        *,
+        authority_generation: int,
+        idempotency_key: str,
+        scope: object,
+    ) -> PrivacyPostResponseEffectReceipt:
+        self.idempotency_keys.append(idempotency_key)
+        self.scopes.append(scope)
+        self.started.append(self.effect_name)
+        if self.gate is not None:
+            await self.gate.arrive(self.effect_name)
+        if self.fail:
+            raise RuntimeError(f"{self.effect_name}_failed")
+        if self.hang:
+            await self.release_hang.wait()
+        return self._global_receipt(
+            authority_generation=authority_generation,
+            idempotency_key=idempotency_key,
+        )
+
+    def _global_receipt(
         self,
         *,
         authority_generation: int,
@@ -585,8 +651,9 @@ class MismatchingEffectPort(EffectPort):
         job: PrivacyPostResponseJobRow,
         *,
         idempotency_key: str,
+        scope: object,
     ) -> PrivacyPostResponseEffectReceipt:
-        del idempotency_key
+        del idempotency_key, scope
         self.started.append(self.effect_name)
         return PrivacyPostResponseEffectReceipt(
             job_id=job.job_id,
@@ -601,8 +668,9 @@ class MismatchingEffectPort(EffectPort):
         *,
         authority_generation: int,
         idempotency_key: str,
+        scope: object,
     ) -> PrivacyPostResponseEffectReceipt:
-        del idempotency_key
+        del idempotency_key, scope
         self.started.append(self.effect_name)
         return PrivacyPostResponseEffectReceipt(
             job_id=UUID(int=91_000 + authority_generation),
@@ -624,7 +692,18 @@ class AuditPort(EffectPort):
         *,
         idempotency_key: str,
     ) -> PrivacyPostResponseEffectReceipt:
-        return await self.reconcile_open_once(job, idempotency_key=idempotency_key)
+        self.started.append(self.effect_name)
+        if self.gate is not None:
+            await self.gate.arrive(self.effect_name)
+        if self.fail:
+            raise RuntimeError(f"{self.effect_name}_failed")
+        return PrivacyPostResponseEffectReceipt(
+            job_id=job.job_id,
+            effect_name="audit",
+            authority_generation=job.authority_generation,
+            idempotency_key=idempotency_key,
+            downstream_receipt_id=UUID(int=40_002),
+        )
 
     async def append_global_privacy_recovery_once(
         self,
@@ -633,10 +712,64 @@ class AuditPort(EffectPort):
         idempotency_key: str,
     ) -> PrivacyPostResponseEffectReceipt:
         self.global_receipts.append(receipt)
-        return await self.reconcile_all_open_once(
+        self.started.append(self.effect_name)
+        if self.gate is not None:
+            await self.gate.arrive(self.effect_name)
+        if self.fail:
+            raise RuntimeError(f"{self.effect_name}_failed")
+        return self._global_receipt(
             authority_generation=receipt.authority_generation,
             idempotency_key=idempotency_key,
         )
+
+
+@dataclass(frozen=True, slots=True)
+class WorkerScope:
+    owner: object
+    target: object
+    observation: PrivacyAuthorityObservation | None
+    deadline: float
+
+
+class WorkerReconciliationBoundary:
+    """Worker-only scope double; it makes no production database coverage claim."""
+
+    def __init__(self, authority: object | None) -> None:
+        self.authority = authority
+        self.healthy = True
+        self.producing_callers: set[asyncio.Task[object]] = set()
+        self.issued: list[WorkerScope] = []
+
+    def require_caller_not_producing(self, requester: asyncio.Task[object] | None) -> None:
+        if requester in self.producing_callers:
+            raise RuntimeError("operation_self_join")
+
+    def issue_scope(
+        self,
+        *,
+        target: object,
+        observation: PrivacyAuthorityObservation | None,
+        deadline: float,
+    ) -> WorkerScope:
+        scope = WorkerScope(self, target, observation, deadline)
+        self.issued.append(scope)
+        return scope
+
+    def require_current(self, scope: WorkerScope) -> None:
+        if type(scope) is not WorkerScope or scope.owner is not self:
+            raise RuntimeError("privacy_effect_scope_invalid")
+        if asyncio.get_running_loop().time() >= scope.deadline:
+            raise TimeoutError("privacy_effect_scope_expired")
+        if not self.healthy:
+            raise RuntimeError("privacy_operation_tracker_unhealthy")
+        observation = scope.observation
+        if type(observation) is not PrivacyAuthorityObservation or observation.closed is not True:
+            raise PermissionError("privacy_effect_observation_closed_required")
+        if self.authority is None or self.authority.state_snapshot() != observation:
+            raise PermissionError("privacy_generation_stale")
+
+
+_DEFAULT_AUTHORITY = object()
 
 
 def worker_with(
@@ -647,10 +780,13 @@ def worker_with(
     transport: EffectPort | None = None,
     budget: EffectPort | None = None,
     audit: AuditPort | None = None,
-    authority: StaticAuthority | None = None,
+    authority: object = _DEFAULT_AUTHORITY,
+    reconciliation_boundary: WorkerReconciliationBoundary | None = None,
     job_timeout: float = 0.2,
     completed_cache_capacity: int = 1_024,
 ) -> PrivacyPostResponseWorker:
+    selected_authority = StaticAuthority(clock) if authority is _DEFAULT_AUTHORITY else authority
+    boundary = reconciliation_boundary or WorkerReconciliationBoundary(selected_authority)
     return PrivacyPostResponseWorker(
         repository=repository,
         components=components or ScriptedComponents(),
@@ -659,7 +795,8 @@ def worker_with(
         audit=audit or AuditPort(),
         receipt_factory=PrivacyRecoveryReceiptFactory(),
         clock=clock,
-        authority=authority,
+        reconciliation_boundary=boundary,
+        authority=selected_authority,
         job_effect_timeout_seconds=job_timeout,
         global_effect_timeout_seconds=0.05,
         heartbeat_interval_seconds=0.01,
@@ -764,7 +901,7 @@ async def test_start_and_collect_reports_creation_failure_timeout_and_task_error
     monkeypatch.setattr(asyncio, "create_task", fail_create_task)
     results, errors, pending = await worker._start_and_collect(
         {"bad": never_started},
-        0.01,
+        deadline=asyncio.get_running_loop().time() + 0.01,
     )
     assert results == {}
     assert pending == {}
@@ -790,7 +927,7 @@ async def test_start_and_collect_reports_creation_failure_timeout_and_task_error
 
     results, errors, pending = await worker._start_and_collect(
         {"ok": ok, "failing": failing, "slow": slow},
-        0.01,
+        deadline=asyncio.get_running_loop().time() + 0.01,
         drain_cancelled=frozenset({"slow"}),
     )
 
@@ -830,7 +967,7 @@ async def test_start_and_collect_cancellation_preserves_noncancelable_and_cancel
                 "reachy": lambda: wait_forever("reachy"),
                 "graph": lambda: wait_forever("graph"),
             },
-            10,
+            deadline=asyncio.get_running_loop().time() + 10,
             noncancelable=frozenset({"reachy"}),
             preserve_noncancelable=preserved.update,
         ),
@@ -1085,6 +1222,479 @@ async def test_worker_global_recovery_guards_and_mismatched_receipts_fail_closed
 
 
 @pytest.mark.asyncio
+async def test_worker_global_stale_native_reopen_reclose_denies_final_credit() -> None:
+    repository = MemoryPrivacyJobRepository()
+    clock = ManualClock()
+    authority = PrivacyAuthorityStore(PROCESS_EPOCH, initial_generation=8)
+    authority.close_and_capture()
+    original_observation = authority.state_snapshot()
+    gate = BlockingStartGate(expected=len(ACK_NAMES) + 3)
+    worker = worker_with(
+        repository,
+        clock,
+        authority=cast(Any, authority),
+        components=ScriptedComponents(gate),
+        transport=EffectPort("transport", gate),
+        budget=EffectPort("budget", gate),
+        audit=AuditPort(gate),
+    )
+
+    reconciliation: asyncio.Task[PrivacyRecoveryReceipt] | None = None
+    try:
+        reconciliation = asyncio.create_task(
+            worker.global_reconcile_once(authority, "periodic_recovery")
+        )
+        await asyncio.wait_for(gate.all_started.wait(), ASYNC_TEST_WAIT_TIMEOUT_SECONDS)
+        authority.reopen_after_verified_owner(original_observation)
+        authority.close_and_capture()
+        gate.release.set()
+
+        with pytest.raises(PrivacyEffectBatchError, match="privacy_global_sweep_partial:scope"):
+            await reconciliation
+
+        assert worker.global_sweep_count == 0
+        assert len(worker._global_attempts) == 1
+    finally:
+        await _release_and_join_global_gate(worker, gate, reconciliation)
+
+
+@pytest.mark.asyncio
+async def test_worker_global_concurrent_duplicate_invocations_credit_only_once() -> None:
+    repository = MemoryPrivacyJobRepository()
+    clock = ManualClock()
+    authority = PrivacyAuthorityStore(PROCESS_EPOCH, initial_generation=8)
+    authority.close_and_capture()
+    gate = BlockingStartGate(expected=2 * (len(ACK_NAMES) + 3))
+    worker = worker_with(
+        repository,
+        clock,
+        authority=cast(Any, authority),
+        components=ScriptedComponents(gate),
+        transport=EffectPort("transport", gate),
+        budget=EffectPort("budget", gate),
+        audit=AuditPort(gate),
+    )
+
+    first: asyncio.Task[PrivacyRecoveryReceipt] | None = None
+    second: asyncio.Task[PrivacyRecoveryReceipt] | None = None
+    try:
+        first = asyncio.create_task(worker.global_reconcile_once(authority, "periodic_recovery"))
+        second = asyncio.create_task(worker.global_reconcile_once(authority, "periodic_recovery"))
+        await asyncio.wait_for(gate.all_started.wait(), ASYNC_TEST_WAIT_TIMEOUT_SECONDS)
+        gate.release.set()
+        outcomes = await asyncio.gather(first, second, return_exceptions=True)
+
+        assert sum(type(outcome) is PrivacyRecoveryReceipt for outcome in outcomes) == 1
+        assert sum(type(outcome) is PrivacyEffectBatchError for outcome in outcomes) == 1
+        assert worker.global_sweep_count == 1
+    finally:
+        await _release_and_join_global_gate(worker, gate, first, second)
+
+
+@pytest.mark.asyncio
+async def test_worker_preflight_rejects_producing_original_caller_before_open_shortcuts() -> None:
+    repository = MemoryPrivacyJobRepository()
+    clock = ManualClock()
+    first = draft(901, missing=())
+    await repository.insert_once(first)
+    claim = await repository.claim_next(clock.now())
+    assert claim is not None
+    authority = StaticAuthority(clock)
+    authority.closed = False
+    boundary = WorkerReconciliationBoundary(authority)
+    current = asyncio.current_task()
+    assert current is not None
+    boundary.producing_callers.add(current)
+    worker = worker_with(
+        repository,
+        clock,
+        authority=authority,
+        reconciliation_boundary=boundary,
+    )
+    worker._remember_completed_claim(first.job_id)
+
+    with pytest.raises(RuntimeError, match="operation_self_join"):
+        await worker.process(claim)
+    with pytest.raises(RuntimeError, match="operation_self_join"):
+        await worker.global_reconcile_once(authority, "periodic_recovery")
+
+    assert worker._active_claims == set()
+    assert worker._global_attempts == {}
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("failure_mode", ["snapshot", "open", "unhealthy"])
+async def test_worker_job_scope_failure_keeps_audit_and_components_independent(
+    failure_mode: str,
+) -> None:
+    class SnapshotFailureAuthority(StaticAuthority):
+        def state_snapshot(self) -> PrivacyAuthorityObservation:
+            raise RuntimeError("snapshot unavailable")
+
+    repository = MemoryPrivacyJobRepository()
+    clock = ManualClock()
+    first = draft(902, missing=("graph",))
+    await repository.insert_once(first)
+    claim = await repository.claim_next(clock.now())
+    assert claim is not None
+    authority: StaticAuthority = (
+        SnapshotFailureAuthority(clock) if failure_mode == "snapshot" else StaticAuthority(clock)
+    )
+    if failure_mode == "open":
+        authority.closed = False
+    boundary = WorkerReconciliationBoundary(authority)
+    if failure_mode == "unhealthy":
+        boundary.healthy = False
+    components = ScriptedComponents()
+    transport = EffectPort("transport")
+    budget = EffectPort("budget")
+    audit = AuditPort()
+    worker = worker_with(
+        repository,
+        clock,
+        authority=authority,
+        reconciliation_boundary=boundary,
+        components=components,
+        transport=transport,
+        budget=budget,
+        audit=audit,
+    )
+
+    with pytest.raises(PrivacyEffectBatchError, match="privacy_effect_batch_failed"):
+        await worker.process(claim)
+
+    row = repository.jobs[first.job_id]
+    assert repository.component_mark_count[(first.job_id, "graph")] == 1
+    assert row.audit_appended is True
+    assert row.transport_reconciled is False
+    assert row.budget_reconciled is False
+    assert components.started == ["component:graph"]
+    assert transport.started == ["transport"]
+    assert budget.started == ["budget"]
+    assert audit.started == ["audit"]
+
+
+@pytest.mark.asyncio
+async def test_worker_failed_snapshot_is_not_recaptured_during_effect_attempt() -> None:
+    class FailsThenClosesAuthority(StaticAuthority):
+        def __init__(self, clock: ManualClock) -> None:
+            super().__init__(clock)
+            self.snapshot_calls = 0
+
+        def state_snapshot(self) -> PrivacyAuthorityObservation:
+            self.snapshot_calls += 1
+            if self.snapshot_calls == 1:
+                raise RuntimeError("snapshot unavailable")
+            return super().state_snapshot()
+
+    repository = MemoryPrivacyJobRepository()
+    clock = ManualClock()
+    first = draft(907, missing=("graph",))
+    await repository.insert_once(first)
+    claim = await repository.claim_next(clock.now())
+    assert claim is not None
+    authority = FailsThenClosesAuthority(clock)
+    boundary = WorkerReconciliationBoundary(authority)
+    worker = worker_with(
+        repository,
+        clock,
+        authority=authority,
+        reconciliation_boundary=boundary,
+    )
+
+    with pytest.raises(PrivacyEffectBatchError, match="budget,transport"):
+        await worker._run_effects_once(claim, asyncio.Event())
+
+    assert authority.snapshot_calls == 1
+    assert boundary.issued[0].observation is None
+    row = repository.jobs[first.job_id]
+    assert repository.component_mark_count[(first.job_id, "graph")] == 1
+    assert row.audit_appended is True
+
+
+@pytest.mark.asyncio
+async def test_worker_uses_loop_deadline_current_observation_and_original_job_identity() -> None:
+    repository = MemoryPrivacyJobRepository()
+    clock = ManualClock()
+    old_process_epoch = UUID("aaaaaaaa-1111-2222-3333-444444444444")
+    current_process_epoch = UUID("bbbbbbbb-1111-2222-3333-444444444444")
+    first = replace(
+        draft(903, missing=()),
+        job_id=uuid5(old_process_epoch, "old-privacy-job"),
+        activation_receipt_id=uuid5(old_process_epoch, "old-privacy-receipt"),
+    )
+    await repository.insert_once(first)
+    claim = await repository.claim_next(clock.now())
+    assert claim is not None
+    authority = StaticAuthority(clock, process_epoch=current_process_epoch)
+    authority.seed = Seed(91)
+    boundary = WorkerReconciliationBoundary(authority)
+    transport = EffectPort("transport")
+    budget = EffectPort("budget")
+    worker = worker_with(
+        repository,
+        clock,
+        authority=authority,
+        reconciliation_boundary=boundary,
+        transport=transport,
+        budget=budget,
+        job_timeout=1.0,
+    )
+    loop = asyncio.get_running_loop()
+    started = loop.time()
+
+    await worker.process(claim)
+
+    finished = loop.time()
+    scope = boundary.issued[0]
+    assert started + 0.9 < scope.deadline <= finished + 1.1
+    assert scope.deadline != clock.monotonic() + 1.0
+    assert scope.observation == authority.state_snapshot()
+    assert old_process_epoch != current_process_epoch
+    assert scope.observation is not None
+    assert scope.observation.process_epoch == current_process_epoch
+    assert scope.target is claim.job
+    assert transport.scopes == [scope]
+    assert budget.scopes == [scope]
+    assert transport.idempotency_keys == [privacy_effect_idempotency_key(first.job_id, "transport")]
+    assert budget.idempotency_keys == [privacy_effect_idempotency_key(first.job_id, "budget")]
+    row = repository.jobs[first.job_id]
+    assert row.job_id == uuid5(old_process_epoch, "old-privacy-job")
+    assert row.activation_receipt_id == uuid5(old_process_epoch, "old-privacy-receipt")
+    assert row.authority_generation == first.authority_generation
+    assert row.transport_reconciled and row.budget_reconciled
+
+
+@pytest.mark.asyncio
+async def test_worker_global_rejects_malformed_observation_and_foreign_authority() -> None:
+    class MalformedAuthority:
+        def state_snapshot(self) -> PrivacyAuthorityObservation:
+            return PrivacyAuthorityObservation(PROCESS_EPOCH, True, 8, 1)
+
+    repository = MemoryPrivacyJobRepository()
+    clock = ManualClock()
+    malformed = MalformedAuthority()
+    malformed_boundary = WorkerReconciliationBoundary(malformed)
+    malformed_worker = worker_with(
+        repository,
+        clock,
+        authority=malformed,
+        reconciliation_boundary=malformed_boundary,
+    )
+    with pytest.raises(ValueError, match="privacy_global_sweep_observation_invalid"):
+        await malformed_worker.global_reconcile_once(malformed, "periodic_recovery")
+    assert malformed_worker._global_attempts == {}
+
+    authority = StaticAuthority(clock)
+    worker = worker_with(repository, clock, authority=authority)
+    with pytest.raises(RuntimeError, match="privacy_reconciliation_authority_mismatch"):
+        await worker.global_reconcile_once(StaticAuthority(clock), "periodic_recovery")
+    assert worker._global_attempts == {}
+
+
+@pytest.mark.asyncio
+async def test_worker_global_attempt_retains_exact_observation_and_four_part_key() -> None:
+    class FixedObservationAuthority:
+        def __init__(self) -> None:
+            self.observation = PrivacyAuthorityObservation(
+                PROCESS_EPOCH,
+                True,
+                93,
+                (93 << 2) | 1,
+            )
+
+        def state_snapshot(self) -> PrivacyAuthorityObservation:
+            return self.observation
+
+    repository = MemoryPrivacyJobRepository()
+    clock = ManualClock()
+    authority = FixedObservationAuthority()
+    boundary = WorkerReconciliationBoundary(authority)
+    worker = worker_with(
+        repository,
+        clock,
+        authority=authority,
+        reconciliation_boundary=boundary,
+        components=ScriptedComponents(fail={"graph"}),
+    )
+
+    with pytest.raises(PrivacyEffectBatchError, match="component:graph"):
+        await worker.global_reconcile_once(authority, "periodic_recovery")
+
+    expected_key = (
+        "periodic_recovery",
+        PROCESS_EPOCH,
+        authority.observation.generation,
+        authority.observation.raw_word,
+    )
+    attempt = worker._global_attempts[expected_key]
+    assert attempt.observation is authority.observation
+    assert boundary.issued[0].target is attempt.receipt
+
+
+@pytest.mark.asyncio
+async def test_worker_retry_uses_fresh_scope_and_same_effect_identity() -> None:
+    class FailOnceEffect(EffectPort):
+        async def reconcile_open_once(
+            self,
+            job: PrivacyPostResponseJobRow,
+            *,
+            idempotency_key: str,
+            scope: object,
+        ) -> PrivacyPostResponseEffectReceipt:
+            if not self.scopes:
+                self.scopes.append(scope)
+                self.idempotency_keys.append(idempotency_key)
+                raise RuntimeError("transport_failed_once")
+            return await super().reconcile_open_once(
+                job,
+                idempotency_key=idempotency_key,
+                scope=scope,
+            )
+
+    repository = MemoryPrivacyJobRepository()
+    clock = ManualClock()
+    first = draft(904, missing=())
+    await repository.insert_once(first)
+    first_claim = await repository.claim_next(clock.now())
+    assert first_claim is not None
+    authority = StaticAuthority(clock)
+    boundary = WorkerReconciliationBoundary(authority)
+    transport = FailOnceEffect("transport")
+    worker = worker_with(
+        repository,
+        clock,
+        authority=authority,
+        reconciliation_boundary=boundary,
+        transport=transport,
+    )
+
+    with pytest.raises(PrivacyEffectBatchError, match="transport"):
+        await worker.process(first_claim)
+    retry_claim = await repository.claim_next(clock.now())
+    assert retry_claim is not None
+    await worker.process(retry_claim)
+
+    assert len(transport.scopes) == 2
+    assert transport.scopes[0] is not transport.scopes[1]
+    assert transport.idempotency_keys[0] == transport.idempotency_keys[1]
+
+
+@pytest.mark.asyncio
+async def test_worker_timed_out_child_keeps_original_scope_while_retry_gets_fresh_scope() -> None:
+    class RetainedOnceEffect(EffectPort):
+        def __init__(self) -> None:
+            super().__init__("transport")
+            self.release_old = asyncio.Event()
+
+        async def reconcile_open_once(
+            self,
+            job: PrivacyPostResponseJobRow,
+            *,
+            idempotency_key: str,
+            scope: object,
+        ) -> PrivacyPostResponseEffectReceipt:
+            self.scopes.append(scope)
+            self.idempotency_keys.append(idempotency_key)
+            if len(self.scopes) == 1:
+                try:
+                    await asyncio.Event().wait()
+                except asyncio.CancelledError:
+                    await self.release_old.wait()
+            return PrivacyPostResponseEffectReceipt.for_job(
+                job.job_id,
+                "transport",
+                authority_generation=job.authority_generation,
+                downstream_receipt_id=UUID(int=95_001),
+            )
+
+    repository = MemoryPrivacyJobRepository()
+    clock = ManualClock()
+    first = draft(905, missing=())
+    await repository.insert_once(first)
+    first_claim = await repository.claim_next(clock.now())
+    assert first_claim is not None
+    authority = StaticAuthority(clock)
+    boundary = WorkerReconciliationBoundary(authority)
+    transport = RetainedOnceEffect()
+    worker = worker_with(
+        repository,
+        clock,
+        authority=authority,
+        reconciliation_boundary=boundary,
+        transport=transport,
+        job_timeout=0.01,
+    )
+
+    old_task: asyncio.Task[object] | None = None
+    try:
+        with pytest.raises(PrivacyEffectBatchError, match="transport"):
+            await worker.process(first_claim)
+        old_task = next(
+            task
+            for task in worker._owned_tasks
+            if task.get_name() == "privacy-effect:transport" and not task.done()
+        )
+        retry_claim = await repository.claim_next(clock.now())
+        assert retry_claim is not None
+        await worker.process(retry_claim)
+
+        assert len(transport.scopes) == 2
+        assert transport.scopes[0] is not transport.scopes[1]
+        assert transport.idempotency_keys[0] == transport.idempotency_keys[1]
+        assert old_task.done() is False
+    finally:
+        transport.release_old.set()
+        await _join_exact_worker_tasks(worker, old_task)
+
+
+@pytest.mark.asyncio
+async def test_worker_marker_commit_is_historical_when_native_recloses_mid_transaction() -> None:
+    class TransitioningRepository(MemoryPrivacyJobRepository):
+        def __init__(self, authority: PrivacyAuthorityStore) -> None:
+            super().__init__()
+            self.authority = authority
+            self.transitioned = False
+
+        async def mark_effect_once(
+            self,
+            claim: PrivacyPostResponseJobClaim,
+            receipt: PrivacyPostResponseEffectReceipt,
+            now: datetime,
+        ) -> PrivacyPostResponseJobRow:
+            row = await super().mark_effect_once(claim, receipt, now)
+            if receipt.effect_name == "transport" and not self.transitioned:
+                self.transitioned = True
+                observed = self.authority.state_snapshot()
+                self.authority.reopen_after_verified_owner(observed)
+                self.authority.close_and_capture()
+            return row
+
+    clock = ManualClock()
+    authority = PrivacyAuthorityStore(PROCESS_EPOCH, initial_generation=96)
+    repository = TransitioningRepository(authority)
+    first = draft(906, missing=())
+    await repository.insert_once(first)
+    claim = await repository.claim_next(clock.now())
+    assert claim is not None
+    boundary = WorkerReconciliationBoundary(authority)
+    worker = worker_with(
+        repository,
+        clock,
+        authority=authority,
+        reconciliation_boundary=boundary,
+    )
+
+    with pytest.raises(PrivacyEffectBatchError, match="budget"):
+        await worker.process(claim)
+
+    row = repository.jobs[first.job_id]
+    assert row.transport_reconciled is True
+    assert row.budget_reconciled is False
+    assert row.audit_appended is True
+
+
+@pytest.mark.asyncio
 async def test_worker_global_reconcile_forgets_adopted_corrupt_component_receipt() -> None:
     repository = MemoryPrivacyJobRepository()
     clock = ManualClock()
@@ -1097,7 +1707,7 @@ async def test_worker_global_reconcile_forgets_adopted_corrupt_component_receipt
     )
     with pytest.raises(PrivacyEffectBatchError, match="component:graph"):
         await worker.global_reconcile_once(authority, "periodic_recovery")
-    receipt = next(iter(worker._global_attempts.values()))
+    receipt = next(iter(worker._global_attempts.values())).receipt
 
     async def corrupt_graph_ack() -> PrivacyComponentAckReceipt:
         return PrivacyComponentAckReceipt(
@@ -1136,7 +1746,7 @@ async def test_periodic_cycle_suppresses_or_clears_sweeps_by_authority_state() -
     assert worker.global_sweep_requested is False
     assert worker.global_sweep_count == 0
 
-    failed_worker = worker_with(FailingRecoverRepository(), clock)
+    failed_worker = worker_with(FailingRecoverRepository(), clock, authority=None)
     await failed_worker.run_one_periodic_cycle()
     assert failed_worker.global_sweep_requested is True
 
@@ -1334,7 +1944,9 @@ async def test_worker_persists_sibling_successes_when_one_effect_fails_and_one_h
         "budget",
         "audit",
     }
-    assert row.transport_reconciled and row.budget_reconciled and row.audit_appended
+    assert row.transport_reconciled is False
+    assert row.budget_reconciled is False
+    assert row.audit_appended is True
     assert repository.components[(first.job_id, "admin_cache")].state == "pending"
     assert repository.components[(first.job_id, "graph")].state == "pending"
     assert repository.jobs[first.job_id].state == "pending"
@@ -1500,8 +2112,9 @@ async def test_worker_mailbox_retry_draft_survives_failed_insert_while_queue_ref
 
 
 class StaticAuthority:
-    def __init__(self, clock: ManualClock) -> None:
+    def __init__(self, clock: ManualClock, *, process_epoch: UUID = PROCESS_EPOCH) -> None:
         self.clock = clock
+        self.process_epoch = process_epoch
         self.seed = Seed(generation=8)
         self.close_count = 0
         self.closed = True
@@ -1516,16 +2129,13 @@ class StaticAuthority:
     def monotonic(self) -> float:
         return self.clock.monotonic()
 
-    def state_snapshot(self) -> object:
-        return type(
-            "Observation",
-            (),
-            {
-                "process_epoch": PROCESS_EPOCH,
-                "generation": self.seed.generation,
-                "closed": self.closed,
-            },
-        )()
+    def state_snapshot(self) -> PrivacyAuthorityObservation:
+        return PrivacyAuthorityObservation(
+            process_epoch=self.process_epoch,
+            generation=self.seed.generation,
+            closed=self.closed,
+            raw_word=(self.seed.generation << 2) | (1 if self.closed else 0),
+        )
 
     @property
     def is_closed(self) -> bool:
@@ -1555,7 +2165,7 @@ async def test_worker_startup_requires_authority_and_always_runs_closed_global_s
     repository = MemoryPrivacyJobRepository()
     clock = ManualClock()
 
-    missing_authority = worker_with(repository, clock)
+    missing_authority = worker_with(repository, clock, authority=None)
     with pytest.raises(RuntimeError, match="privacy_recovery_authority_required"):
         await missing_authority.recover_before_ready()
 
@@ -1603,7 +2213,7 @@ async def test_global_retry_reuses_unfinished_non_cancelable_reachy_ack() -> Non
     with pytest.raises(PrivacyEffectBatchError, match="privacy_global_sweep_partial"):
         await worker.global_reconcile_once(authority, "periodic_recovery")
 
-    receipt = next(iter(worker._global_attempts.values()))
+    receipt = next(iter(worker._global_attempts.values())).receipt
     assert components.started.count("component:reachy") == 1
     assert components.cancelled == []
     assert worker.owns_live_ack(receipt.receipt_id, "reachy") is True
@@ -1634,7 +2244,7 @@ async def test_repeated_global_retry_does_not_retain_adopted_reachy_waiters() ->
     with pytest.raises(PrivacyEffectBatchError, match="privacy_global_sweep_partial"):
         await worker.global_reconcile_once(authority, "periodic_recovery")
 
-    receipt = next(iter(worker._global_attempts.values()))
+    receipt = next(iter(worker._global_attempts.values())).receipt
     initial_backlog = worker.unsafe_backlog_size()
     assert components.started.count("component:reachy") == 1
     assert len(worker._owned_tasks) == 1

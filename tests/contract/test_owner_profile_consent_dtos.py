@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import copy
 import importlib
+import json
 from datetime import UTC, datetime, timedelta
 from types import ModuleType
 from typing import Any
@@ -182,13 +183,14 @@ def _base_profile_summary(profile_dtos: ModuleType) -> object:
 
 
 def _base_consent(profile_dtos: ModuleType) -> object:
+    decision_at = datetime(2026, 8, 27, 12, 1, tzinfo=UTC)
     return profile_dtos.ConsentView(
         purpose=profile_dtos.ConsentPurpose.CLOUD_STT,
         state="granted",
         display_text="Cloud speech-to-text allowed.",
-        granted_at=datetime(2026, 8, 27, 12, 1, tzinfo=UTC),
+        granted_at=decision_at,
         expires_at=None,
-        updated_at=datetime(2026, 8, 27, 12, 2, tzinfo=UTC),
+        updated_at=decision_at,
     )
 
 
@@ -225,14 +227,16 @@ def _valid_mutation_payloads(profile_dtos: ModuleType) -> dict[Any, dict[str, ob
         profile_dtos.ProfileExportRequest: {
             "idempotency_key": idempotency_key,
             "step_up_grant_id": None,
+            "exact_label": "Adult profile",
             "desired_export": {
-                "format": "json",
-                "scope": "profile_and_consent_status",
+                "format": "ttbk",
+                "scope": "whole_profile",
             },
         },
         profile_dtos.ProfileDeleteRequest: {
             "idempotency_key": idempotency_key,
             "step_up_grant_id": step_up_grant_id,
+            "exact_label": "Adult profile",
         },
     }
 
@@ -326,6 +330,7 @@ def test_profile_consent_public_dtos_are_strict_frozen_extra_forbid() -> None:
     assert (
         profile_dtos.OwnerApiModel,
         profile_dtos.BoundMutationRequest,
+        profile_dtos.ExactLabelMutationRequest,
     ) == profile_dtos.PROFILE_CONSENT_SHARED_BASE_MODELS
     assert (
         profile_dtos.ProfileCreateFields,
@@ -447,8 +452,119 @@ def test_profile_consent_mutations_require_idempotency_and_nullable_step_up_gran
     assert tuple(profile_dtos.ProfileExportRequest.model_fields) == (
         "idempotency_key",
         "step_up_grant_id",
+        "exact_label",
         "desired_export",
     )
+
+
+def test_profile_delete_and_export_preserve_exact_unicode_labels_from_json() -> None:
+    profile_dtos = _profile_dtos()
+    idempotency_key = _uuid(71)
+    grant_id = _uuid(72)
+    decomposed = "Cafe\u0301"
+    composed = "Caf\u00e9"
+    assert decomposed != composed
+    model_suffixes = (
+        (profile_dtos.ProfileDeleteRequest, ""),
+        (
+            profile_dtos.ProfileExportRequest,
+            ',"desired_export":{"format":"ttbk","scope":"whole_profile"}',
+        ),
+    )
+
+    for model, suffix in model_suffixes:
+        prefix = f'{{"idempotency_key":"{idempotency_key}","step_up_grant_id":"{grant_id}",'
+        decomposed_request = model.model_validate_json(
+            prefix + '"exact_label":"Cafe\\u0301"' + suffix + "}"
+        )
+        composed_request = model.model_validate_json(
+            prefix + '"exact_label":"Caf\\u00e9"' + suffix + "}"
+        )
+
+        assert decomposed_request.exact_label == decomposed
+        assert composed_request.exact_label == composed
+        assert decomposed_request.exact_label.encode(
+            "utf-8"
+        ) != composed_request.exact_label.encode("utf-8")
+        assert decomposed_request.model_dump(mode="json")["exact_label"] == decomposed
+        assert composed_request.model_dump(mode="json")["exact_label"] == composed
+
+
+@pytest.mark.parametrize("model_name", ["ProfileDeleteRequest", "ProfileExportRequest"])
+def test_exact_label_mutations_require_all_envelope_fields(model_name: str) -> None:
+    profile_dtos = _profile_dtos()
+    model = getattr(profile_dtos, model_name)
+    payload = _valid_mutation_payloads(profile_dtos)[model]
+
+    for required in ("idempotency_key", "step_up_grant_id", "exact_label"):
+        missing = copy.deepcopy(payload)
+        missing.pop(required)
+        with pytest.raises(ValidationError, match=required):
+            model.model_validate(missing)
+
+
+@pytest.mark.parametrize(
+    "unsafe_label",
+    ["", "x" * 129, "line\nfeed", "delete\x7f", "delete\x85", "bad\ud800"],
+)
+def test_exact_label_mutations_reject_invalid_unicode(unsafe_label: str) -> None:
+    profile_dtos = _profile_dtos()
+    for model in (profile_dtos.ProfileDeleteRequest, profile_dtos.ProfileExportRequest):
+        payload = _valid_mutation_payloads(profile_dtos)[model]
+        payload["exact_label"] = unsafe_label
+        with pytest.raises(ValidationError, match="exact_label"):
+            model.model_validate(payload)
+
+
+@pytest.mark.parametrize(
+    "escaped_label",
+    [r"line\u000afeed", r"delete\u007f", r"delete\u0085", r"bad\ud800"],
+)
+def test_exact_label_mutations_reject_controls_and_surrogates_from_json(
+    escaped_label: str,
+) -> None:
+    profile_dtos = _profile_dtos()
+    idempotency_key = _uuid(74)
+    model_suffixes = (
+        (profile_dtos.ProfileDeleteRequest, ""),
+        (
+            profile_dtos.ProfileExportRequest,
+            ',"desired_export":{"format":"ttbk","scope":"whole_profile"}',
+        ),
+    )
+
+    for model, suffix in model_suffixes:
+        document = (
+            "{"
+            f'"idempotency_key":"{idempotency_key}",'
+            '"step_up_grant_id":null,'
+            f'"exact_label":"{escaped_label}"'
+            f"{suffix}"
+            "}"
+        )
+        with pytest.raises(ValidationError, match="Invalid JSON|exact_label|unicode"):
+            model.model_validate_json(document)
+
+
+def test_profile_export_fields_are_closed_to_whole_profile_ttbk() -> None:
+    profile_dtos = _profile_dtos()
+    payload = _valid_mutation_payloads(profile_dtos)[profile_dtos.ProfileExportRequest]
+    assert profile_dtos.ProfileExportRequest.model_validate(
+        payload
+    ).desired_export.model_dump() == {
+        "format": "ttbk",
+        "scope": "whole_profile",
+    }
+
+    for desired_export in (
+        {"format": "json", "scope": "whole_profile"},
+        {"format": "ttbk", "scope": "profile_metadata"},
+        {"format": "ttbk", "scope": "whole_profile", "profile_id": str(_uuid(73))},
+    ):
+        invalid = copy.deepcopy(payload)
+        invalid["desired_export"] = desired_export
+        with pytest.raises(ValidationError, match="desired_export|format|scope|profile_id"):
+            profile_dtos.ProfileExportRequest.model_validate(invalid)
 
 
 def test_profile_consent_mutations_recursively_reject_server_authority_fields() -> None:
@@ -524,6 +640,203 @@ def test_profile_consent_strings_collections_and_enums_are_bounded() -> None:
         profile_dtos.ConsentListView(
             profile_id=_uuid(20),
             consents=tuple(consent for _ in range(9)),
+        )
+
+
+@pytest.mark.parametrize(
+    ("state", "granted_at", "expires_at", "updated_at"),
+    [
+        ("missing", None, None, None),
+        ("revoked", None, None, datetime(2026, 8, 27, 12, 1, tzinfo=UTC)),
+        (
+            "granted",
+            datetime(2026, 8, 27, 12, 1, tzinfo=UTC),
+            None,
+            datetime(2026, 8, 27, 12, 1, tzinfo=UTC),
+        ),
+        (
+            "expired",
+            datetime(2026, 8, 27, 12, 1, tzinfo=UTC),
+            datetime(2026, 8, 27, 13, 1, tzinfo=UTC),
+            datetime(2026, 8, 27, 12, 1, tzinfo=UTC),
+        ),
+        (
+            "not_yet_valid",
+            datetime(2026, 8, 28, 12, 1, tzinfo=UTC),
+            None,
+            datetime(2026, 8, 28, 12, 1, tzinfo=UTC),
+        ),
+        (
+            "authority_changed",
+            None,
+            None,
+            datetime(2026, 8, 27, 12, 1, tzinfo=UTC),
+        ),
+        (
+            "authority_changed",
+            datetime(2026, 8, 27, 12, 1, tzinfo=UTC),
+            datetime(2026, 8, 27, 13, 1, tzinfo=UTC),
+            datetime(2026, 8, 27, 12, 1, tzinfo=UTC),
+        ),
+    ],
+)
+def test_consent_view_accepts_exact_closed_state_date_matrix(
+    state: str,
+    granted_at: datetime | None,
+    expires_at: datetime | None,
+    updated_at: datetime | None,
+) -> None:
+    profile_dtos = _profile_dtos()
+
+    view = profile_dtos.ConsentView(
+        purpose=profile_dtos.ConsentPurpose.FACE,
+        state=state,
+        display_text="Face recognition: Consent status.",
+        granted_at=granted_at,
+        expires_at=expires_at,
+        updated_at=updated_at,
+    )
+
+    assert view.state == state
+    assert view.updated_at == updated_at
+
+
+def test_consent_view_missing_requires_explicit_null_updated_at() -> None:
+    profile_dtos = _profile_dtos()
+    payload = {
+        "purpose": "face",
+        "state": "missing",
+        "display_text": "Face recognition: No consent decision is recorded.",
+        "granted_at": None,
+        "expires_at": None,
+        "updated_at": None,
+    }
+
+    view = profile_dtos.ConsentView.model_validate_json(json.dumps(payload))
+    assert view.updated_at is None
+
+    del payload["updated_at"]
+    with pytest.raises(ValidationError, match="updated_at"):
+        profile_dtos.ConsentView.model_validate_json(json.dumps(payload))
+
+
+@pytest.mark.parametrize(
+    ("state", "granted_at", "expires_at", "updated_at"),
+    [
+        ("missing", None, None, datetime(2026, 8, 27, 12, 1, tzinfo=UTC)),
+        ("missing", datetime(2026, 8, 27, 12, 1, tzinfo=UTC), None, None),
+        ("revoked", None, None, None),
+        (
+            "revoked",
+            datetime(2026, 8, 27, 12, 1, tzinfo=UTC),
+            None,
+            datetime(2026, 8, 27, 12, 1, tzinfo=UTC),
+        ),
+        ("granted", None, None, datetime(2026, 8, 27, 12, 1, tzinfo=UTC)),
+        ("granted", datetime(2026, 8, 27, 12, 1, tzinfo=UTC), None, None),
+        (
+            "granted",
+            datetime(2026, 8, 27, 12, 1, tzinfo=UTC),
+            None,
+            datetime(2026, 8, 27, 12, 2, tzinfo=UTC),
+        ),
+        (
+            "expired",
+            datetime(2026, 8, 27, 12, 1, tzinfo=UTC),
+            None,
+            datetime(2026, 8, 27, 12, 1, tzinfo=UTC),
+        ),
+        (
+            "not_yet_valid",
+            datetime(2026, 8, 27, 12, 1, tzinfo=UTC),
+            None,
+            datetime(2026, 8, 27, 12, 2, tzinfo=UTC),
+        ),
+        ("authority_changed", None, None, None),
+        (
+            "authority_changed",
+            None,
+            datetime(2026, 8, 27, 13, 1, tzinfo=UTC),
+            datetime(2026, 8, 27, 12, 1, tzinfo=UTC),
+        ),
+        (
+            "authority_changed",
+            datetime(2026, 8, 27, 12, 1, tzinfo=UTC),
+            None,
+            datetime(2026, 8, 27, 12, 2, tzinfo=UTC),
+        ),
+        (
+            "granted",
+            datetime(2026, 8, 27, 12, 1, tzinfo=UTC),
+            datetime(2026, 8, 27, 12, 1, tzinfo=UTC),
+            datetime(2026, 8, 27, 12, 1, tzinfo=UTC),
+        ),
+    ],
+)
+def test_consent_view_rejects_impossible_state_date_combinations(
+    state: str,
+    granted_at: datetime | None,
+    expires_at: datetime | None,
+    updated_at: datetime | None,
+) -> None:
+    profile_dtos = _profile_dtos()
+
+    with pytest.raises(ValidationError):
+        profile_dtos.ConsentView(
+            purpose=profile_dtos.ConsentPurpose.FACE,
+            state=state,
+            display_text="Face recognition: Consent status.",
+            granted_at=granted_at,
+            expires_at=expires_at,
+            updated_at=updated_at,
+        )
+
+
+def test_consent_list_rejects_duplicate_purposes() -> None:
+    profile_dtos = _profile_dtos()
+    consent = _base_consent(profile_dtos)
+
+    with pytest.raises(ValidationError, match="duplicate consent purpose"):
+        profile_dtos.ConsentListView(profile_id=_uuid(20), consents=(consent, consent))
+
+
+def test_consent_projection_rejects_unsafe_fields_and_private_content() -> None:
+    profile_dtos = _profile_dtos()
+    decision_at = datetime(2026, 8, 27, 12, 1, tzinfo=UTC)
+    valid = {
+        "purpose": profile_dtos.ConsentPurpose.FACE,
+        "state": "granted",
+        "display_text": "Face recognition: Consent is current.",
+        "granted_at": decision_at,
+        "expires_at": None,
+        "updated_at": decision_at,
+    }
+
+    for display_text in ("", "x" * 257, "line\nfeed", "delete\x7f", "bad\ud800"):
+        with pytest.raises(ValidationError):
+            profile_dtos.ConsentView(**{**valid, "display_text": display_text})
+    for field_name in ("granted_at", "updated_at"):
+        with pytest.raises(ValidationError):
+            profile_dtos.ConsentView(**{**valid, field_name: datetime(2026, 8, 27, 12, 1)})
+    for field_name, value in (("purpose", "unknown"), ("state", "unknown")):
+        with pytest.raises(ValidationError):
+            profile_dtos.ConsentView(**{**valid, field_name: value})
+    with pytest.raises(ValidationError, match="receipt_hmac"):
+        profile_dtos.ConsentView(**{**valid, "receipt_hmac": "private"})
+
+
+@pytest.mark.parametrize("projection_only_state", ["not_yet_valid", "authority_changed"])
+def test_mutation_receipt_rejects_projection_only_states(projection_only_state: str) -> None:
+    profile_dtos = _profile_dtos()
+
+    with pytest.raises(ValidationError, match="state"):
+        profile_dtos.ConsentReceiptView(
+            purpose=profile_dtos.ConsentPurpose.FACE,
+            decision="granted",
+            state=projection_only_state,
+            display_text="Face recognition: Consent is current.",
+            issued_at=datetime(2026, 8, 27, 12, 1, tzinfo=UTC),
+            expires_at=None,
         )
 
 

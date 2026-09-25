@@ -8,10 +8,11 @@ from uuid import UUID
 
 import rfc8785
 from rfc8785._impl import _Value as Rfc8785Value
-from tuntun_contracts.actions import ACTION_RESOURCE_TYPE_BY_NAME, ActionBinding
+from tuntun_contracts.actions import ACTION_RESOURCE_TYPE_BY_NAME, ActionBinding, MemoryActionDraft
 from tuntun_contracts.base import Commitment
 from tuntun_contracts.commitments import commit_private
 from tuntun_contracts.identity import PersonaTraits
+from tuntun_contracts.memory import MemoryContent, MemoryProposalDraft
 from tuntun_core.domain.profile import (
     ConsentPurpose,
     GrantConsent,
@@ -19,6 +20,48 @@ from tuntun_core.domain.profile import (
     ProfileClass,
     RevokeConsent,
 )
+
+
+def child_memory_decision_parameters(
+    *,
+    draft: MemoryActionDraft,
+    memory_proposal: MemoryProposalDraft,
+    final_content: MemoryContent | None,
+) -> dict[str, object]:
+    """One exact, purpose-bound guardian decision payload, including explicit nulls."""
+    if type(draft) is not MemoryActionDraft or type(memory_proposal) is not MemoryProposalDraft:
+        raise TypeError("exact child memory decision contracts required")
+    closed = MemoryActionDraft.model_validate(draft.model_dump(mode="python"), strict=True)
+    proposal = MemoryProposalDraft.model_validate(
+        memory_proposal.model_dump(mode="python"), strict=True
+    )
+    if closed.child_decision_evidence is None:
+        raise PermissionError("child memory decision evidence required")
+    if (
+        proposal.content is None
+        or closed.child_decision_evidence.original_kind != proposal.content.kind
+    ):
+        raise PermissionError("child memory original kind mismatch")
+    return {
+        "action_name": closed.action_name,
+        "decision": closed.decision,
+        "subject_id": str(closed.subject_id),
+        "proposal_id": str(closed.proposal_id_ref),
+        "proposal_version": closed.expected_version,
+        "child_decision_evidence": closed.child_decision_evidence.model_dump(mode="json"),
+        "edited_content": None
+        if closed.edited_content is None
+        else closed.edited_content.model_dump(mode="json"),
+        "final_content": None if final_content is None else final_content.model_dump(mode="json"),
+        "memory_proposal": proposal.model_dump(mode="json"),
+        "audience": None if proposal.audience is None else proposal.audience.value,
+        "sensitivity": proposal.sensitivity.value,
+        "operation": proposal.operation,
+        "target_memory_id": None
+        if proposal.target_memory_id is None
+        else str(proposal.target_memory_id),
+        "target_memory_version": proposal.expected_version,
+    }
 
 
 class _ProfileCreateCommand(Protocol):

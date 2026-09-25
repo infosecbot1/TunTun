@@ -1,13 +1,16 @@
 from __future__ import annotations
 
 import asyncio
+import base64
 import json
 from datetime import UTC, datetime, timedelta
 from hashlib import sha256
 from pathlib import Path
+from threading import Lock
 from uuid import UUID
 
 import pytest
+from sqlalchemy.engine import Engine
 from tuntun_contracts.policy import AssuranceLevel
 from tuntun_core.domain.profile import ConsentPurpose, ConsentReceipt
 
@@ -16,12 +19,14 @@ from scripts.approve_family_review import (
     FamilyReviewApprovalRequest,
     build_family_review_binding,
 )
+from scripts.approve_latency_deviation import PersistedLatencyDeviationReceiptVerifier
 from scripts.approve_p1r0 import P1R0ApprovalRequest
 from scripts.evidence import canonical
 from scripts.evidence_schema_paths import load_evidence_schema_paths
 from scripts.record_family_stage import VerifiedFamilyStage
 from scripts.release_ceremony_composition import (
     _PersistedFamilyConsentReceiptVerifier,
+    _ReleaseRuntime,
     load_release_ceremony_composition,
 )
 from scripts.verify_p1r0 import build_p1r0_binding
@@ -33,8 +38,12 @@ from tests.acceptance.test_soak_thresholds import (
 )
 from tests.integration.actions.test_external_execution import (
     _OWNER_PASSKEY_SECRET,
+    _SQLCIPHER_KEY,
     _build_environment,
     _seed_owner_authority,
+)
+from tests.integration.actions.test_external_execution import (
+    head_sqlcipher_engine as head_sqlcipher_engine,
 )
 
 VERSION = "0.1.0-beta.1"
@@ -64,6 +73,25 @@ class _CurrentConsentService:
         return self.receipt
 
 
+class _CurrentConsentRuntime:
+    def __init__(self, receipt: ConsentReceipt) -> None:
+        self.consents = _CurrentConsentService(receipt)
+        self.close_calls = 0
+
+    async def aclose(self) -> None:
+        self.close_calls += 1
+
+
+class _FailingCloseConsentRuntime(_CurrentConsentRuntime):
+    def __init__(self, receipt: ConsentReceipt) -> None:
+        super().__init__(receipt)
+        self.error = RuntimeError("synthetic family runtime shutdown failed")
+
+    async def aclose(self) -> None:
+        self.close_calls += 1
+        raise self.error
+
+
 def test_family_consent_verifier_rechecks_exact_receipt_at_stage_start_and_now() -> None:
     stage_start = datetime.now(UTC) - timedelta(minutes=1)
     now = stage_start + timedelta(minutes=2)
@@ -84,21 +112,24 @@ def test_family_consent_verifier_rechecks_exact_receipt_at_stage_start_and_now()
         receipt_hmac=b"h" * 32,
         created_at=stage_start - timedelta(minutes=1),
     )
-    service = _CurrentConsentService(receipt)
-    verifier = _PersistedFamilyConsentReceiptVerifier(service, _Clock(now))
+    runtime = _CurrentConsentRuntime(receipt)
+    verifier = _PersistedFamilyConsentReceiptVerifier(runtime, _Clock(now))
+    try:
+        verifier.verify(
+            receipt.id,
+            child_id,
+            guardian_id,
+            "private_beta_child_trial",
+            stage_start,
+        )
+    finally:
+        verifier.close()
 
-    verifier.verify(
-        receipt.id,
-        child_id,
-        guardian_id,
-        "private_beta_child_trial",
-        stage_start,
-    )
-
-    assert service.calls == [
+    assert runtime.consents.calls == [
         (child_id, ConsentPurpose.PRIVATE_BETA_CHILD_TRIAL, stage_start),
         (child_id, ConsentPurpose.PRIVATE_BETA_CHILD_TRIAL, now),
     ]
+    assert runtime.close_calls == 1
 
 
 def test_family_consent_verifier_rejects_replacement_or_wrong_guardian() -> None:
@@ -120,34 +151,135 @@ def test_family_consent_verifier_rejects_replacement_or_wrong_guardian() -> None
         receipt_hmac=b"h" * 32,
         created_at=stage_start - timedelta(minutes=1),
     )
+    runtime = _CurrentConsentRuntime(replacement)
     verifier = _PersistedFamilyConsentReceiptVerifier(
-        _CurrentConsentService(replacement),
+        runtime,
         _Clock(stage_start + timedelta(minutes=1)),
     )
+    try:
+        for receipt_id, expected_guardian in (
+            (UUID("30000000-0000-4000-8000-000000000001"), guardian_id),
+            (replacement.id, UUID("20000000-0000-4000-8000-000000000002")),
+        ):
+            try:
+                verifier.verify(
+                    receipt_id,
+                    child_id,
+                    expected_guardian,
+                    "private_beta_child_trial",
+                    stage_start,
+                )
+            except PermissionError:
+                pass
+            else:
+                raise AssertionError("invalid guardian consent was accepted")
+    finally:
+        verifier.close()
+    assert runtime.close_calls == 1
 
-    for receipt_id, expected_guardian in (
-        (UUID("30000000-0000-4000-8000-000000000001"), guardian_id),
-        (replacement.id, UUID("20000000-0000-4000-8000-000000000002")),
-    ):
-        try:
-            verifier.verify(
-                receipt_id,
-                child_id,
-                expected_guardian,
-                "private_beta_child_trial",
-                stage_start,
-            )
-        except PermissionError:
-            pass
-        else:
-            raise AssertionError("invalid guardian consent was accepted")
+
+def test_family_consent_verifier_closes_runner_when_runtime_shutdown_fails() -> None:
+    stage_start = datetime.now(UTC) - timedelta(minutes=1)
+    child_id = UUID("10000000-0000-4000-8000-000000000001")
+    guardian_id = UUID("20000000-0000-4000-8000-000000000001")
+    receipt = ConsentReceipt(
+        id=UUID("30000000-0000-4000-8000-000000000001"),
+        household_id=UUID("40000000-0000-4000-8000-000000000001"),
+        subject_id=child_id,
+        actor_id=guardian_id,
+        guardian_id=guardian_id,
+        guardian_generation=1,
+        purpose=ConsentPurpose.PRIVATE_BETA_CHILD_TRIAL,
+        granted=True,
+        policy_version="phase1-v1",
+        disclosure_version="phase1-disclosure-v1",
+        commitment_key_id="receipt-key-v1",
+        receipt_hmac=b"h" * 32,
+        created_at=stage_start - timedelta(minutes=1),
+    )
+    runtime = _FailingCloseConsentRuntime(receipt)
+    verifier = _PersistedFamilyConsentReceiptVerifier(runtime, _Clock(stage_start))
+    verifier.verify(
+        receipt.id,
+        child_id,
+        guardian_id,
+        ConsentPurpose.PRIVATE_BETA_CHILD_TRIAL.value,
+        receipt.created_at,
+    )
+    runner = verifier._runner
+    assert runner is not None
+    owner_loop = runner.get_loop()
+
+    with pytest.raises(RuntimeError, match="runtime shutdown failed") as raised:
+        verifier.close()
+
+    assert raised.value is runtime.error
+    assert runtime.close_calls == 1
+    assert verifier._closed
+    assert verifier._runner is None
+    assert owner_loop.is_closed()
+    verifier.close()
+
+
+def test_family_consent_verifier_preserves_shutdown_error_when_runner_cleanup_fails(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    stage_start = datetime.now(UTC) - timedelta(minutes=1)
+    child_id = UUID("10000000-0000-4000-8000-000000000001")
+    guardian_id = UUID("20000000-0000-4000-8000-000000000001")
+    receipt = ConsentReceipt(
+        id=UUID("30000000-0000-4000-8000-000000000001"),
+        household_id=UUID("40000000-0000-4000-8000-000000000001"),
+        subject_id=child_id,
+        actor_id=guardian_id,
+        guardian_id=guardian_id,
+        guardian_generation=1,
+        purpose=ConsentPurpose.PRIVATE_BETA_CHILD_TRIAL,
+        granted=True,
+        policy_version="phase1-v1",
+        disclosure_version="phase1-disclosure-v1",
+        commitment_key_id="receipt-key-v1",
+        receipt_hmac=b"h" * 32,
+        created_at=stage_start - timedelta(minutes=1),
+    )
+    runtime = _FailingCloseConsentRuntime(receipt)
+    verifier = _PersistedFamilyConsentReceiptVerifier(runtime, _Clock(stage_start))
+    verifier.verify(
+        receipt.id,
+        child_id,
+        guardian_id,
+        ConsentPurpose.PRIVATE_BETA_CHILD_TRIAL.value,
+        receipt.created_at,
+    )
+    runner = verifier._runner
+    assert runner is not None
+    original_close = asyncio.Runner.close
+
+    def fail_runner_close(_runner: asyncio.Runner) -> None:
+        raise RuntimeError("synthetic runner cleanup failed")
+
+    with monkeypatch.context() as patch:
+        patch.setattr(asyncio.Runner, "close", fail_runner_close)
+        with pytest.raises(RuntimeError, match="runtime shutdown failed") as raised:
+            verifier.close()
+
+    assert raised.value is runtime.error
+    assert verifier._closed
+    assert verifier._runner is None
+    original_close(runner)
 
 
 def test_production_composition_executes_and_reopens_family_and_p1r0_actions(
     tmp_path: Path,
-    migrated_sqlcipher_engine: object,
+    head_sqlcipher_engine: Engine,
 ) -> None:
-    engine = migrated_sqlcipher_engine.engine
+    engine = head_sqlcipher_engine
+    with engine.connect() as connection:
+        database_rows = connection.exec_driver_sql("PRAGMA database_list").mappings().all()
+    main_database_paths = [Path(str(row["file"])) for row in database_rows if row["name"] == "main"]
+    if len(main_database_paths) != 1:
+        raise AssertionError("expected exactly one main SQLCipher database")
+    database_path = main_database_paths[0]
     household_id, subject_id, session_id = _seed_owner_authority(engine)
     environment = _build_environment(engine, action_authorities_installed=True)
     asyncio.run(_provision_owner_passkey(environment, household_id, subject_id))
@@ -169,21 +301,37 @@ def test_production_composition_executes_and_reopens_family_and_p1r0_actions(
         tmp_path,
         keys,
         registry_path=registry_path,
-        database_path=Path(str(engine.url.database)),
+        database_path=database_path,
         passkey_response_path=passkey_path,
         household_id=household_id,
         subject_id=subject_id,
         session_id=session_id,
     )
     raw = json.loads(config_path.read_bytes())
+    secret_path = Path(raw["secret_provider"]["path"])
+    secrets = json.loads(secret_path.read_bytes())
+    secrets["secrets"].append(
+        {
+            "service": "tuntun.database",
+            "account": "root-v1",
+            "value_b64": base64.b64encode(_SQLCIPHER_KEY).decode("ascii"),
+        }
+    )
+    secret_path.write_bytes(canonical(secrets))
     common = {
         "kind": "local_passkey_sqlite",
-        "database": {"kind": "sqlite", "path": str(engine.url.database)},
+        "database": {
+            "kind": "sqlcipher",
+            "path": str(database_path),
+            "key_service": "tuntun.database",
+            "key_account": "root-v1",
+        },
         "household_id": str(household_id),
         "subject_id": str(subject_id),
         "session_id": str(session_id),
         "passkey_response_file": str(passkey_path),
     }
+    raw["latency_approval"]["database"] = common["database"]
     raw["family_review_approval"] = {**common, "expires_seconds": 604_800}
     raw["p1r0_approval"] = {**common, "expires_seconds": 300}
     schema_paths = load_evidence_schema_paths(
@@ -276,6 +424,15 @@ def test_production_composition_executes_and_reopens_family_and_p1r0_actions(
         family_service = composition.family_review_approval_service(
             current_candidate=(VERSION, COMMIT)
         )
+        family_flow_runtime = family_service._action_flow._runtime
+        family_dispose_after_factory_close: list[bool] = []
+        family_dispose = family_flow_runtime.engine.dispose
+
+        def observe_family_dispose() -> None:
+            family_dispose_after_factory_close.append(family_flow_runtime.factory._closed)
+            family_dispose()
+
+        family_flow_runtime.engine.dispose = observe_family_dispose
         family_context = composition.family_review_binding_context()
         family_request = FamilyReviewApprovalRequest(
             candidate_version=VERSION,
@@ -303,6 +460,9 @@ def test_production_composition_executes_and_reopens_family_and_p1r0_actions(
         family_approval = family_service.approve(family_request, family_binding)
 
         assert family_approval.binding == family_binding
+        assert family_flow_runtime.closed
+        assert family_flow_runtime.factory._closed
+        assert family_dispose_after_factory_close == [True]
         assert family_approval.auth.subject_id == subject_id
         assert family_approval.auth.assurance is AssuranceLevel.PASSKEY_VERIFIED
         assert (
@@ -315,6 +475,15 @@ def test_production_composition_executes_and_reopens_family_and_p1r0_actions(
         )
 
         p1r0_service = composition.p1r0_approval_service(current_candidate=(VERSION, COMMIT))
+        p1r0_flow_runtime = p1r0_service._action_flow._runtime
+        p1r0_dispose_after_factory_close: list[bool] = []
+        p1r0_dispose = p1r0_flow_runtime.engine.dispose
+
+        def observe_p1r0_dispose() -> None:
+            p1r0_dispose_after_factory_close.append(p1r0_flow_runtime.factory._closed)
+            p1r0_dispose()
+
+        p1r0_flow_runtime.engine.dispose = observe_p1r0_dispose
         p1r0_context = composition.p1r0_binding_context()
         evidence_hashes = {
             "acceptance_report_sha256": "1" * 64,
@@ -340,11 +509,27 @@ def test_production_composition_executes_and_reopens_family_and_p1r0_actions(
         p1r0_approval = asyncio.run(p1r0_service.approve(p1r0_request, p1r0_binding))
 
         assert p1r0_approval.binding == p1r0_binding
+        assert p1r0_flow_runtime.closed
+        assert p1r0_flow_runtime.factory._closed
+        assert p1r0_dispose_after_factory_close == [True]
         assert p1r0_approval.auth.subject_id == subject_id
         assert p1r0_approval.auth.assurance is AssuranceLevel.PASSKEY_VERIFIED
         assert (
             asyncio.run(
                 p1r0_service.verify(
+                    p1r0_approval.receipt_id,
+                    p1r0_binding,
+                    p1r0_approval.auth.consumed_at,
+                )
+            )
+            == p1r0_approval.auth
+        )
+
+        passkey_path.unlink()
+        read_only_verifier = composition.p1r0_receipt_verifier(current_candidate=(VERSION, COMMIT))
+        assert (
+            asyncio.run(
+                read_only_verifier.verify(
                     p1r0_approval.receipt_id,
                     p1r0_binding,
                     p1r0_approval.auth.consumed_at,
@@ -409,6 +594,159 @@ def test_production_composition_executes_and_reopens_family_and_p1r0_actions(
         assert inputs.signer.purpose == run_acceptance.PRODUCTION_SIGNER_PURPOSE
     finally:
         composition.close()
+
+
+def test_release_runtime_does_not_dispose_or_claim_closed_after_wrong_loop_failure() -> None:
+    class _Engine:
+        def __init__(self) -> None:
+            self.dispose_calls = 0
+
+        def dispose(self) -> None:
+            self.dispose_calls += 1
+
+    class _Factory:
+        _closed = False
+
+        async def aclose(self) -> None:
+            raise RuntimeError("async unit-of-work factory belongs to another event loop")
+
+    engine = _Engine()
+    runtime = _ReleaseRuntime(
+        engine=engine,
+        factory=_Factory(),
+        authentication=object(),
+        action_memory=object(),
+        consents=object(),
+        keys=object(),
+        clock=_Clock(datetime.now(UTC)),
+    )
+
+    with pytest.raises(RuntimeError, match="belongs to another event loop"):
+        asyncio.run(runtime.aclose())
+
+    assert not runtime.closed
+    assert engine.dispose_calls == 0
+
+
+def test_latency_verifier_closes_runner_when_dependency_shutdown_fails() -> None:
+    dependency_error = RuntimeError("synthetic latency dependency shutdown failed")
+
+    class _Factory:
+        async def aclose(self) -> None:
+            raise dependency_error
+
+    verifier = object.__new__(PersistedLatencyDeviationReceiptVerifier)
+    verifier._uow_factory = _Factory()
+    verifier._runner = asyncio.Runner()
+    verifier._closed = False
+    runner = verifier._runner
+    owner_loop = runner.get_loop()
+
+    with pytest.raises(RuntimeError, match="dependency shutdown failed") as raised:
+        verifier.close()
+
+    assert raised.value is dependency_error
+    assert verifier._closed
+    assert verifier._runner is None
+    assert owner_loop.is_closed()
+
+
+def test_composition_close_attempts_every_owned_resource_after_cleanup_failure() -> None:
+    events: list[str] = []
+
+    class _Closer:
+        def __init__(self, name: str, *, fails: bool = False) -> None:
+            self.name = name
+            self.fails = fails
+
+        def close(self) -> None:
+            events.append(self.name)
+            if self.fails:
+                raise RuntimeError(f"{self.name} failed")
+
+    class _Runtime:
+        async def aclose(self) -> None:
+            events.append("runtime")
+
+    composition = object.__new__(
+        __import__(
+            "scripts.release_ceremony_composition",
+            fromlist=["ReleaseCeremonyComposition"],
+        ).ReleaseCeremonyComposition
+    )
+    failing = _Closer("failing", fails=True)
+    composition._verifiers = [
+        _Closer("first"),
+        failing,
+        _Closer("last"),
+    ]
+    composition._runtimes = [_Runtime()]
+    composition._async_evidence_verifications = []
+    composition._close_lock = Lock()
+    composition._async_close_task = None
+    composition._sync_close_started = False
+    composition._sync_close_complete = False
+    composition._sync_close_error = None
+
+    with pytest.raises(RuntimeError, match="failing failed"):
+        composition.close()
+
+    assert events == ["last", "failing", "first", "runtime"]
+    assert composition._verifiers == [failing]
+    assert composition._runtimes == []
+
+    with pytest.raises(RuntimeError, match="failing failed"):
+        composition.close()
+    assert events == ["last", "failing", "first", "runtime"]
+
+
+def test_concurrent_composition_aclose_shares_verifier_before_runtime_cleanup() -> None:
+    events: list[str] = []
+    verifier_entered = asyncio.Event()
+    release_verifier = asyncio.Event()
+
+    class _Verifier:
+        async def aclose(self) -> None:
+            events.append("verifier-entered")
+            verifier_entered.set()
+            await release_verifier.wait()
+            events.append("verifier-closed")
+
+    class _Runtime:
+        async def aclose(self) -> None:
+            events.append("runtime-closed")
+
+    composition = object.__new__(
+        __import__(
+            "scripts.release_ceremony_composition",
+            fromlist=["ReleaseCeremonyComposition"],
+        ).ReleaseCeremonyComposition
+    )
+    composition._verifiers = [_Verifier()]
+    composition._runtimes = [_Runtime()]
+    composition._async_evidence_verifications = []
+    composition._close_lock = Lock()
+    composition._async_close_task = None
+    composition._sync_close_started = False
+    composition._sync_close_complete = False
+    composition._sync_close_error = None
+
+    async def exercise() -> None:
+        first = asyncio.create_task(composition.aclose())
+        await verifier_entered.wait()
+        second = asyncio.create_task(composition.aclose())
+        await asyncio.sleep(0)
+        assert not first.done()
+        assert not second.done()
+        assert events == ["verifier-entered"]
+        release_verifier.set()
+        await asyncio.gather(first, second)
+
+    asyncio.run(exercise())
+
+    assert events == ["verifier-entered", "verifier-closed", "runtime-closed"]
+    assert composition._verifiers == []
+    assert composition._runtimes == []
 
 
 @pytest.mark.parametrize(

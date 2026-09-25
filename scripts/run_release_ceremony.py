@@ -34,7 +34,10 @@ if str(ROOT) not in sys.path:
     sys.path.insert(0, str(ROOT))
 
 from scripts.collect_release_evidence import collect  # noqa: E402
-from scripts.collect_target_runtime import PACKET_FACT_COMMAND  # noqa: E402
+from scripts.collect_target_runtime import (  # noqa: E402
+    INSTALLED_RELEASE_RECORD_SUFFIX,
+    PACKET_FACT_COMMAND,
+)
 from scripts.commission_release_target import (  # noqa: E402
     TARGET_EVIDENCE_NAMESPACE,
     commission_target,
@@ -268,13 +271,13 @@ def _current_release_dir(runtime_root: Path) -> Path:
     if not current_link.is_symlink():
         raise RuntimeError("installed release link invalid")
     current = current_link.resolve(strict=True)
-    if not current.is_relative_to(releases):
+    if current == releases or not current.is_relative_to(releases) or not current.is_dir():
         raise RuntimeError("installed release link invalid")
     return current
 
 
 def _read_installed_manifest(release_dir: Path) -> Mapping[str, Any]:
-    manifest_path = release_dir / "release-manifest.json"
+    manifest_path = release_dir.with_name(release_dir.name + INSTALLED_RELEASE_RECORD_SUFFIX)
     if manifest_path.is_symlink() or not manifest_path.is_file():
         raise RuntimeError("installed release manifest invalid")
     manifest = parse_control_json(manifest_path, max_bytes=65_536, require_canonical=True)
@@ -1085,7 +1088,7 @@ class ProductionReleaseRunner:
             "installed_artifact_sha256": expected_tree.root_sha256,
         }:
             raise RuntimeError("installed release manifest invalid")
-        installed_tree = _tree_manifest_excluding(release_dir, frozenset({"release-manifest.json"}))
+        installed_tree = _tree_manifest(release_dir)
         if installed_tree != expected_tree:
             raise RuntimeError("qualified artifact mismatch")
         marker = self._read_evidence_pending_marker()
@@ -1139,7 +1142,10 @@ class ProductionReleaseRunner:
             "commit": qualified.payload["commit"],
             "installed_artifact_sha256": tree.root_sha256,
         }
-        (runtime_release / "release-manifest.json").write_bytes(canonical(installed_manifest))
+        installed_record = runtime_release.with_name(
+            runtime_release.name + INSTALLED_RELEASE_RECORD_SUFFIX
+        )
+        installed_record.write_bytes(canonical(installed_manifest))
         (runtime_tmp / "current").symlink_to(Path("releases") / release_name)
         config_tmp.mkdir(parents=True)
         self._write_core_tls_material(config_tmp, commissioning_payload, qualification_sha)

@@ -1,13 +1,16 @@
 from __future__ import annotations
 
+import base64
 import json
 from collections.abc import Mapping
+from dataclasses import dataclass
 from datetime import datetime
-from typing import Protocol, cast
+from typing import Literal, Protocol, cast
 from uuid import UUID
 
 from pydantic import TypeAdapter
-from tuntun_contracts.base import Commitment, Sensitivity
+from tuntun_contracts.actions import MemoryActionDraft, ValidatedActionProposal
+from tuntun_contracts.base import Commitment, Sensitivity, canonical_bytes
 from tuntun_contracts.memory import (
     ApprovedMemory,
     MemoryAudience,
@@ -19,10 +22,157 @@ from tuntun_contracts.memory import (
 from tuntun_contracts.policy import AssuranceLevel, AuthContext
 from tuntun_contracts.ports import ClockPort
 from tuntun_core.adapters.sqlcipher.async_unit_of_work import AsyncUnitOfWorkFactory
+from tuntun_core.services.actions.parameter_binding import (
+    ActionParameterBindingVerifier,
+    child_memory_decision_parameters,
+)
+from tuntun_core.services.data_lifecycle.retention import default_memory_lifecycle
 from tuntun_core.services.storage_time import parse_utc_storage, utc_storage
 from tuntun_core.services.transactions.protocols import UnitOfWorkProtocol
 
 _CONTENT_ADAPTER: TypeAdapter[MemoryContent] = TypeAdapter(MemoryContent)
+
+
+@dataclass(frozen=True, slots=True)
+class _ChildMemoryWriteProof:
+    """Internal checked decision bound to the exact live transaction and content."""
+
+    transaction: UnitOfWorkProtocol
+    memory: ApprovedMemory
+    action: ValidatedActionProposal
+    auth: AuthContext
+    parameters: ActionParameterBindingVerifier
+
+
+def _require_child_write_proof(
+    tx: UnitOfWorkProtocol,
+    memory: ApprovedMemory,
+    proof: _ChildMemoryWriteProof | None,
+    now_text: str,
+    *,
+    operation: Literal["create", "replace"],
+    target_memory_id: UUID | None,
+    expected_version: int | None,
+) -> None:
+    child = tx.exec_driver_sql(
+        "SELECT profile_class FROM subjects WHERE household_id=? AND id=?",
+        (str(memory.household_id), str(memory.subject_id)),
+    ).fetchone()
+    historical = tx.exec_driver_sql(
+        "SELECT 1 FROM memory_record_child_authorities WHERE memory_id=? "
+        "UNION ALL SELECT 1 FROM memory_proposal_child_authorities WHERE proposal_id=? LIMIT 1",
+        (str(memory.memory_id), str(memory.approved_proposal_id)),
+    ).fetchone()
+    if child is not None and str(child[0]) not in {"k2", "n1"} and historical is None:
+        return
+    if (
+        type(proof) is not _ChildMemoryWriteProof
+        or child is None
+        or str(child[0]) not in {"k2", "n1"}
+        or proof.transaction is not tx
+        or proof.memory != memory
+        or proof.auth.binding != proof.action.binding
+        or proof.auth.assurance is not AssuranceLevel.PASSKEY_VERIFIED
+        or proof.auth.grant_id is None
+        or type(proof.parameters) is not ActionParameterBindingVerifier
+    ):
+        raise PermissionError("child memory mutation requires action-backed approval")
+    row = tx.exec_driver_sql(
+        "SELECT grants.consumed_at,grants.binding_json,actions.parameter_commitment_key_id,"
+        "actions.parameter_commitment_hmac FROM authentication_grants AS grants "
+        "JOIN action_proposals AS actions ON actions.id=? "
+        "JOIN memory_proposals AS proposals ON proposals.proposal_id=? "
+        "WHERE grants.id=? AND grants.subject_id=? AND grants.household_id=? "
+        "AND grants.assurance='passkey_verified' AND grants.assurance_source='passkey' "
+        "AND grants.revoked_at IS NULL "
+        "AND actions.status='pending' AND actions.subject_id=grants.subject_id "
+        "AND actions.authority_retired_at IS NULL "
+        "AND actions.resource_id=proposals.proposal_id "
+        "AND actions.household_id=grants.household_id "
+        "AND actions.required_assurance='passkey_verified' "
+        "AND proposals.status='pending' AND proposals.subject_id=?",
+        (
+            str(proof.action.binding.proposal_id),
+            str(memory.approved_proposal_id),
+            str(proof.auth.grant_id),
+            str(proof.auth.subject_id),
+            str(memory.household_id),
+            str(memory.subject_id),
+        ),
+    ).fetchone()
+    if row is None or row[0] != utc_storage(proof.auth.consumed_at):
+        raise PermissionError("child memory mutation requires action-backed approval")
+    binding = proof.action.binding
+    if (
+        row[1] != canonical_bytes(binding)
+        or row[2] != binding.parameter_commitment.key_id
+        or row[3] != base64.b64decode(binding.parameter_commitment.value_b64, validate=True)
+    ):
+        raise PermissionError("child memory write proof binding mismatch")
+    action = ValidatedActionProposal.model_validate(
+        proof.action.model_dump(mode="python"), strict=True
+    )
+    draft = action.draft
+    if type(draft) is not MemoryActionDraft or draft.child_decision_evidence is None:
+        raise PermissionError("child memory write proof decision required")
+    from .local_memory import _proposal_draft_from_row, _proposal_row
+
+    proposal_row = _proposal_row(tx, memory.approved_proposal_id)
+    if proposal_row is None:
+        raise PermissionError("child memory write proof proposal required")
+    proposal = _proposal_draft_from_row(proposal_row)
+    if (
+        proposal.operation != operation
+        or proposal.target_memory_id != target_memory_id
+        or proposal.expected_version != expected_version
+    ):
+        raise PermissionError("child memory write proof operation or target mismatch")
+    evidence = draft.child_decision_evidence
+    valid_until = None
+    if proposal.operation == "replace":
+        target = tx.exec_driver_sql(
+            "SELECT version,valid_until FROM memory_records "
+            "WHERE memory_id=? AND deleted_at IS NULL",
+            (str(memory.memory_id),),
+        ).fetchone()
+        if target is None or target[0] != proposal.expected_version:
+            raise PermissionError("child memory write proof target mismatch")
+        valid_until = None if target[1] is None else parse_utc_storage(str(target[1]))
+        if (
+            evidence.target_valid_until != valid_until
+            or proposal.target_memory_id != memory.memory_id
+        ):
+            raise PermissionError("child memory write proof target mismatch")
+    elif proposal.operation == "create" and memory.content.kind == "episodic":
+        valid_until = default_memory_lifecycle(
+            "episodic", created_at=parse_utc_storage(now_text)
+        ).expires_at
+    if (
+        draft.decision != "approve"
+        or draft.subject_id != memory.subject_id
+        or draft.proposal_id_ref != memory.approved_proposal_id
+        or evidence.result_memory_id != memory.memory_id
+        or memory.household_id != proposal.household_id
+        or memory.subject_id != proposal.subject_id
+        or memory.content != (draft.edited_content or proposal.content)
+        or memory.audience != proposal.audience
+        or memory.sensitivity != proposal.sensitivity
+        or memory.source_receipt_ids != proposal.source_receipt_ids
+        or memory.valid_until != valid_until
+    ):
+        raise PermissionError("child memory write proof content mismatch")
+    proof.parameters.require(
+        binding,
+        action_name=draft.action_name,
+        resource_type="memory",
+        resource_id=proposal.proposal_id,
+        actor_id=proof.auth.subject_id,
+        parameters=child_memory_decision_parameters(
+            draft=draft, memory_proposal=proposal, final_content=memory.content
+        ),
+    )
+
+
 _SENSITIVITY_ORDER = {
     Sensitivity.PUBLIC: 0,
     Sensitivity.HOUSEHOLD: 1,
@@ -145,6 +295,42 @@ def _ensure_active_subject(tx: UnitOfWorkProtocol, household_id: UUID, subject_i
         raise PermissionError("memory subject authorization denied")
 
 
+def _require_non_child_subject(
+    tx: UnitOfWorkProtocol,
+    household_id: UUID,
+    subject_id: UUID,
+) -> None:
+    row = tx.exec_driver_sql(
+        "SELECT profile_class FROM subjects WHERE household_id=? AND id=? "
+        "AND active=1 AND revoked_at IS NULL",
+        (str(household_id), str(subject_id)),
+    ).fetchone()
+    if row is None or str(row[0]) in {"k2", "n1"}:
+        raise PermissionError("child memory mutation requires action-backed approval")
+
+
+def _require_non_child_memory_target(tx: UnitOfWorkProtocol, memory_id: UUID) -> None:
+    if (
+        tx.exec_driver_sql(
+            "SELECT 1 FROM memory_record_child_authorities WHERE memory_id=? LIMIT 1",
+            (str(memory_id),),
+        ).fetchone()
+        is not None
+    ):
+        raise PermissionError("child memory mutation requires action-backed approval")
+    row = tx.exec_driver_sql(
+        "SELECT records.household_id,records.subject_id,subjects.profile_class "
+        "FROM memory_records AS records JOIN subjects ON subjects.id=records.subject_id "
+        "AND subjects.household_id=records.household_id "
+        "WHERE records.memory_id=? AND records.deleted_at IS NULL",
+        (str(memory_id),),
+    ).fetchone()
+    if row is None:
+        return
+    if str(row[2]) in {"k2", "n1"}:
+        raise PermissionError("child memory mutation requires action-backed approval")
+
+
 def _memory_row_to_record(row: Mapping[str, object]) -> MemoryRecord:
     content = _memory_content_from_json(row["content_json"])
     if MemoryKind(str(row["kind"])) != _memory_kind(content):
@@ -200,7 +386,17 @@ def _insert_memory_record(
     memory: ApprovedMemory,
     *,
     now_text: str,
+    child_write_proof: _ChildMemoryWriteProof | None = None,
 ) -> MemoryRecord:
+    _require_child_write_proof(
+        tx,
+        memory,
+        child_write_proof,
+        now_text,
+        operation="create",
+        target_memory_id=None,
+        expected_version=None,
+    )
     kind = _memory_kind(memory.content)
     tx.exec_driver_sql(
         "INSERT INTO memory_records "
@@ -246,10 +442,28 @@ def _replace_memory_record(
     memory: ApprovedMemory,
     *,
     now_text: str,
+    preserve_valid_until: bool = False,
+    child_write_proof: _ChildMemoryWriteProof | None = None,
 ) -> MemoryRecord:
+    if (
+        type(memory_id) is not UUID
+        or memory_id != memory.memory_id
+        or type(expected_version) is not int
+        or expected_version < 1
+    ):
+        raise PermissionError("memory replacement target or version mismatch")
+    _require_child_write_proof(
+        tx,
+        memory,
+        child_write_proof,
+        now_text,
+        operation="replace",
+        target_memory_id=memory_id,
+        expected_version=expected_version,
+    )
     row = _row_to_dict(
         tx.exec_driver_sql(
-            "SELECT memory_id,household_id,subject_id,version FROM memory_records "
+            "SELECT memory_id,household_id,subject_id,version,valid_until FROM memory_records "
             "WHERE memory_id=? AND deleted_at IS NULL",
             (str(memory_id),),
         ).fetchone()
@@ -262,6 +476,7 @@ def _replace_memory_record(
         or int(str(row["version"])) != expected_version
     ):
         raise PermissionError("memory record authorization denied")
+    valid_until = _optional_time(row["valid_until"]) if preserve_valid_until else memory.valid_until
     kind = _memory_kind(memory.content)
     next_version = expected_version + 1
     updated = tx.exec_driver_sql(
@@ -276,7 +491,7 @@ def _replace_memory_record(
             _memory_content_json(memory.content),
             str(memory.approved_proposal_id),
             _receipt_ids_json(memory.source_receipt_ids),
-            _stored_optional_time(memory.valid_until),
+            _stored_optional_time(valid_until),
             now_text,
             str(memory_id),
             expected_version,
@@ -292,7 +507,7 @@ def _replace_memory_record(
         content=memory.content,
         audience=memory.audience,
         sensitivity=memory.sensitivity,
-        valid_until=memory.valid_until,
+        valid_until=valid_until,
     )
 
 
@@ -305,6 +520,7 @@ def _soft_delete_memory_record(
     approved_proposal_id: UUID,
     now_text: str,
 ) -> None:
+    _require_non_child_memory_target(tx, memory_id)
     row = _row_to_dict(
         tx.exec_driver_sql(
             "SELECT household_id,subject_id,version FROM memory_records "
@@ -316,6 +532,7 @@ def _soft_delete_memory_record(
         raise PermissionError("memory record authorization denied")
     household_id = _uuid_field(row["household_id"], "memory household id corrupt")
     subject_id = _uuid_field(row["subject_id"], "memory subject id corrupt")
+    _require_non_child_subject(tx, household_id, subject_id)
     _require_elevated_memory_auth(
         auth=auth,
         household_id=household_id,
@@ -357,6 +574,7 @@ class SqlMemoryRepository:
 
         def create_in_tx(tx: UnitOfWorkProtocol) -> MemoryRecord:
             _ensure_active_subject(tx, memory.household_id, memory.subject_id)
+            _require_non_child_subject(tx, memory.household_id, memory.subject_id)
             if expected_absent:
                 existing = tx.exec_driver_sql(
                     "SELECT 1 FROM memory_records WHERE memory_id=?",
@@ -387,7 +605,9 @@ class SqlMemoryRepository:
             raise TypeError("memory replace requires exact contract values")
 
         def replace_in_tx(tx: UnitOfWorkProtocol) -> MemoryRecord:
+            _require_non_child_memory_target(tx, memory_id)
             _ensure_active_subject(tx, memory.household_id, memory.subject_id)
+            _require_non_child_subject(tx, memory.household_id, memory.subject_id)
             return _replace_memory_record(
                 tx,
                 memory_id,

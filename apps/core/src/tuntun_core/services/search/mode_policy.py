@@ -5,10 +5,11 @@ from dataclasses import dataclass
 from datetime import datetime, timedelta
 from inspect import isawaitable
 from types import SimpleNamespace
-from typing import Literal, Protocol
+from typing import TYPE_CHECKING, Literal, Protocol
 from uuid import UUID, uuid4
 
-from tuntun_contracts.base import Commitment
+from tuntun_contracts.base import Commitment, canonical_bytes
+from tuntun_contracts.budget import BudgetReservation
 from tuntun_contracts.search import CloudEgressState, SearchRouteAuthorization, WebModeDecision
 from tuntun_core.domain.profile import ProfileClass
 from tuntun_core.services.budget.month import singapore_month_key
@@ -16,6 +17,10 @@ from tuntun_core.services.budget.month import singapore_month_key
 from .citation_compliance import CitationPresentationComplianceRequired
 from .consent_budget import SearchBudgetContext
 from .route_authorization import SearchConsentAuthorizer, SearchConsentRepositoryPort
+from .status_writes import SearchStatusMutationPermit
+
+if TYPE_CHECKING:
+    from .operation_handoff import _OperationHandoff, _Record
 
 
 class SearchDenied(PermissionError):
@@ -54,7 +59,9 @@ class SearchBudgetPort(Protocol):
         context: SearchBudgetContext,
         input_token_ceiling: int,
         output_token_ceiling: int,
-    ) -> object: ...
+        handoff: _OperationHandoff,
+        record: _Record,
+    ) -> BudgetReservation: ...
 
     async def release_unsent_one_call(
         self,
@@ -66,7 +73,14 @@ class SearchBudgetPort(Protocol):
 
 
 class RoutePersistencePort(Protocol):
-    async def persist_issued(self, route: SearchRouteAuthorization) -> None: ...
+    async def persist_issued(
+        self,
+        route: SearchRouteAuthorization,
+        *,
+        handoff: _OperationHandoff,
+        record: _Record,
+        ownership: SearchStatusMutationPermit,
+    ) -> None: ...
 
 
 class ProviderReviewRecordPort(Protocol):
@@ -126,6 +140,9 @@ class WebModePolicy:
         self,
         preflight: CloudPreflight,
         context: SearchModeContext,
+        *,
+        handoff: _OperationHandoff,
+        record: _Record,
     ) -> WebModeDecision:
         if preflight.cloud_state == "OFFLINE_ONLY" or not preflight.reasoning_route_allowed:
             return WebModeDecision(
@@ -199,25 +216,27 @@ class WebModePolicy:
             ),
             input_token_ceiling=context.input_token_ceiling,
             output_token_ceiling=context.output_token_ceiling,
+            handoff=handoff,
+            record=record,
         )
-        budget_reservation_id = getattr(budget_reservation, "reservation_id", budget_reservation)
-        if type(budget_reservation_id) is not UUID:
-            raise TypeError("search budget reservation id must be an exact UUID")
-        budget_attempt_id = getattr(budget_reservation, "attempt_id", None)
-        budget_request_id = getattr(budget_reservation, "request_id", None)
-        pricing_version = getattr(budget_reservation, "pricing_version", None)
+        if type(budget_reservation) is not BudgetReservation:
+            raise TypeError("exact search budget reservation required")
         if (
-            budget_attempt_id != attempt_id
-            or budget_request_id != request_id
-            or type(pricing_version) is not str
-            or not 1 <= len(pricing_version) <= 128
+            budget_reservation.attempt_id != attempt_id
+            or budget_reservation.request_id != request_id
         ):
-            await self._budget.release_unsent_one_call(
-                budget_reservation_id,
-                attempt_id,
-                now=now,
-            )
             raise PermissionError("search_budget_reservation_binding_mismatch")
+        if budget_reservation.outcome not in {"allow", "allow_soft_warning"}:
+            raise SearchDenied("search_budget_denied")
+        budget_reservation_id = budget_reservation.reservation_id
+        pricing_version = budget_reservation.pricing_version
+        if (
+            type(pricing_version) is not str
+            or not 1 <= len(pricing_version) <= 128
+            or budget_reservation.pricing_commitment is None
+        ):
+            raise PermissionError("search_budget_reservation_binding_mismatch")
+        route_issued_at = self._decision_time()
         route = SearchRouteAuthorization(
             schema_version="1.0",
             route_authorization_id=self._id_factory(),
@@ -245,18 +264,10 @@ class WebModePolicy:
             budget_reservation_id=budget_reservation_id,
             idempotency_key=self._id_factory(),
             request_commitment=context.request_commitment,
-            issued_at=now,
-            expires_at=now + timedelta(seconds=30),
+            issued_at=route_issued_at,
+            expires_at=route_issued_at + timedelta(seconds=30),
         )
-        try:
-            await self._persist_route(route)
-        except Exception:
-            await self._budget.release_unsent_one_call(
-                route.budget_reservation_id,
-                route.attempt_id,
-                now=now,
-            )
-            raise
+        await self._persist_route(route, handoff=handoff, record=record)
         return WebModeDecision(
             schema_version="1.0",
             cloud_state="ONLINE_ALLOWED",
@@ -288,5 +299,41 @@ class WebModePolicy:
             raise PermissionError("search_clock_invalid")
         return now
 
-    async def _persist_route(self, route: SearchRouteAuthorization) -> None:
-        await self._routes.persist_issued(route)
+    async def _persist_route(
+        self,
+        route: SearchRouteAuthorization,
+        *,
+        handoff: _OperationHandoff,
+        record: _Record,
+    ) -> None:
+        ownership = handoff.status_route(
+            record,
+            route_authorization_id=route.route_authorization_id,
+            budget_reservation_id=route.budget_reservation_id,
+            route_input=canonical_bytes(route),
+        )
+        try:
+            await self._routes.persist_issued(
+                route,
+                handoff=handoff,
+                record=record,
+                ownership=ownership,
+            )
+        except Exception as primary:
+            abandon = False
+            try:
+                retained, outcome = handoff._status_route_attempt(record)
+                abandon = retained is ownership and outcome == "rolled_back"
+            except BaseException:
+                # No lookup result authorizes finance; preserve the first route error.
+                pass
+            if abandon:
+                try:
+                    await self._budget.release_unsent_one_call(
+                        route.budget_reservation_id,
+                        route.attempt_id,
+                        now=self._decision_time(),
+                    )
+                except BaseException:
+                    BaseException.add_note(primary, "search route abandonment also failed")
+            raise

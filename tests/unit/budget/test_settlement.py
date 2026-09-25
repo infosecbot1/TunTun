@@ -370,6 +370,39 @@ async def test_successful_exact_settlement_uses_verified_actual_below_reserve(
 
 
 @pytest.mark.asyncio
+async def test_settle_in_transaction_uses_authentic_writer_without_committing(
+    production_provider_gateway_case,
+) -> None:
+    case = await production_provider_gateway_case(valid_usage=True)
+    await case.mark_network_invocation_starting()
+    before = await case.proof_rows()
+    request = BudgetSettlementRequest(
+        reservation_id=case.route.budget_reservation_id,
+        attempt_id=case.route.attempt_id,
+    )
+
+    async with case.factory() as uow:
+        settlement = await uow.run_sync(
+            lambda transaction: case.budget_guard.settle_in_transaction(
+                transaction,
+                request,
+                case.clock.now(),
+            )
+        )
+        ledger_count = await uow.run_sync(
+            lambda transaction: transaction.exec_driver_sql(
+                "SELECT count(*) FROM cost_ledger WHERE reservation_id=?",
+                (str(case.route.budget_reservation_id),),
+            ).scalar_one()
+        )
+        assert settlement.reservation_id == case.route.budget_reservation_id
+        assert ledger_count == 1
+        await uow.rollback()
+
+    assert await case.proof_rows() == before
+
+
+@pytest.mark.asyncio
 async def test_silent_ignored_ledger_insert_rolls_back_terminalization(
     production_provider_gateway_case,
 ) -> None:

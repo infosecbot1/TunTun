@@ -1,8 +1,10 @@
 from __future__ import annotations
 
 import copy
+import hashlib
 import importlib
 import inspect
+import json
 from datetime import UTC, datetime, timedelta
 from types import ModuleType
 from typing import Any
@@ -129,7 +131,7 @@ TARGET_OWNER_ADMIN_ROWS = (
         "ApprovalDecisionRequest",
         "ApprovalView",
     ),
-    ("GET", "/api/v1/providers", "Empty", "ProviderListView"),
+    ("GET", "/api/v1/providers", "Empty", "OwnerProviderListView"),
     ("PATCH", "/api/v1/providers/{provider}", "ProviderPatchRequest", "ProviderView"),
     (
         "POST",
@@ -137,7 +139,7 @@ TARGET_OWNER_ADMIN_ROWS = (
         "ProviderReviewRequest",
         "ProviderReviewView",
     ),
-    ("GET", "/api/v1/budget", "Empty", "BudgetView"),
+    ("GET", "/api/v1/budget", "Empty", "OwnerBudgetView"),
     ("PATCH", "/api/v1/budget", "BudgetPatchRequest", "BudgetView"),
 )
 
@@ -147,6 +149,23 @@ def _module(name: str) -> ModuleType:
         return importlib.import_module(name)
     except ModuleNotFoundError as error:
         raise AssertionError(f"missing public owner API contract module {name}") from error
+
+
+def test_legacy_provider_and_budget_mutation_response_schemas_are_frozen() -> None:
+    admin_dtos = _admin_dtos()
+    expected_hashes = {
+        "ProviderView": "705640ac9aa2f3c11a512ff9c388ccf6f175a2d676318941de04f5caa433410a",
+        "ProviderReviewView": "95c3a5549d7c93e546bc0c19d14809160d2bd01027b5a7d67949ee883f9aedc5",
+        "BudgetView": "b7926b049ff7360a43b672d64d5e41313bcb4f2a9ddaa9e71b9b2c917426b6fa",
+    }
+
+    actual_hashes = {}
+    for name in expected_hashes:
+        schema = getattr(admin_dtos, name).model_json_schema()
+        canonical = json.dumps(schema, sort_keys=True, separators=(",", ":")).encode()
+        actual_hashes[name] = hashlib.sha256(canonical).hexdigest()
+
+    assert actual_hashes == expected_hashes
 
 
 def _admin_dtos() -> ModuleType:
@@ -298,7 +317,10 @@ def test_owner_admin_dtos_cover_exact_route_contract_names_without_duplicates() 
         if row[3] not in {"204", "Empty"}
     }
 
-    assert route_names == set(expected_names)
+    assert route_names == (set(expected_names) - {"ProviderListView"}) | {
+        "OwnerProviderListView",
+        "OwnerBudgetView",
+    }
     assert set(expected_names) <= set(admin_dtos.__all__)
     for name in expected_names:
         assert hasattr(admin_dtos, name)
@@ -527,14 +549,14 @@ def test_approval_views_are_opaque_bounded_and_non_oracular() -> None:
         admin_dtos.ApprovalView.model_validate(
             approval.model_dump() | {"summary": "unsafe\nsummary"}
         )
-    with pytest.raises(ValidationError, match="pending"):
+    with pytest.raises(ValidationError, match="undecided approvals"):
         admin_dtos.ApprovalView.model_validate(
             approval.model_dump() | {"reviewed_at": now + timedelta(seconds=1)}
         )
-    with pytest.raises(ValidationError, match="reviewed_at"):
-        admin_dtos.ApprovalView.model_validate(
-            approval.model_dump() | {"state": "approved", "reviewed_at": None}
-        )
+    historical = admin_dtos.ApprovalView.model_validate(
+        approval.model_dump() | {"state": "approved", "reviewed_at": None}
+    )
+    assert historical.reviewed_at is None
     with pytest.raises(ValidationError, match="created_at"):
         admin_dtos.ApprovalView.model_validate(
             approval.model_dump()

@@ -1,8 +1,11 @@
 import {
+  useCallback,
   useEffect,
+  useLayoutEffect,
   useMemo,
   useRef,
   useState,
+  useSyncExternalStore,
   type KeyboardEvent as ReactKeyboardEvent,
   type MouseEvent as ReactMouseEvent,
   type MutableRefObject,
@@ -24,12 +27,20 @@ import {isPrivateLanHost} from "./api/client";
 import {
   formatMessage,
   formatSgdMicrosExactForLocale,
-  formatSgdMicrosForLocale,
   formatTimestampForLocale,
   type Locale,
   type MessageKey,
 } from "./i18n";
 import {LanguageControl} from "./language-control";
+import {BudgetStatusCard, ProviderStatusCards} from "./provider-budget-cards";
+import {AccessStatusCard, OfflineStatusCard, ReachyStatusCard} from "./operational-status-cards";
+import {
+  BackupPagingController,
+  type BackupPagingView,
+} from "./backup-paging";
+import {ProfileLifecyclePanel, type ProfileLifecycleClient} from "./profile-lifecycle";
+import {ProfileConsentPanel, type ProfileConsentClient} from "./profile-consents";
+import {privacyEffectMessageKey} from "./privacy-effect-messages";
 import "./styles/global.css";
 
 export type {ManagementViews} from "./api/owner-console-client";
@@ -125,11 +136,17 @@ export type AdminClient = Pick<AdminApiClient, "read"> &
       AdminApiClient,
       | "activatePrivacyShield"
       | "authorityFreshMs"
+      | "backupPage"
       | "capabilities"
       | "completeStepUp"
+      | "downloadOneTime"
       | "isAuthenticated"
       | "mutate"
+      | "profilePage"
+      | "profileConsents"
       | "searchOwnerConsole"
+      | "sessionRevision"
+      | "subscribeSessionChanges"
       | "subscribeStatusEvents"
     >
   >;
@@ -145,6 +162,9 @@ type AppProps = {
   onLogout?: () => void;
 };
 
+type BackupSummary = ManagementViews["backups"]["items"][number];
+type RestorableBackupSummary = BackupSummary & {confirmation_label: string};
+
 const routes: Array<{id: RouteId; labelKey: MessageKey}> = [
   {id: "home", labelKey: "route.home"},
   {id: "family", labelKey: "route.family"},
@@ -159,6 +179,14 @@ const routes: Array<{id: RouteId; labelKey: MessageKey}> = [
   {id: "audit", labelKey: "route.audit"},
   {id: "system", labelKey: "route.system"},
 ];
+
+function routeForSearchTarget(targetRoute: RouteId) {
+  const route = routes.find(({id}) => id === targetRoute);
+  if (route === undefined) {
+    throw new Error(`Missing closed route: ${targetRoute}`);
+  }
+  return route;
+}
 
 const ownerConsoleSnapshotKeys = [
   "observedAt",
@@ -185,7 +213,7 @@ const routeManagementResourceKeys = {
   "ai-budget": ["budget", "providers", "searchStatus"],
   approvals: ["approvals"],
   audit: ["audit"],
-  backups: ["backups"],
+  backups: [],
   family: [],
   home: [],
   memory: ["memories"],
@@ -228,7 +256,29 @@ function createInitialManagementState(
   return state as ManagementState;
 }
 
-export function App({
+export function App(props: AppProps = {}) {
+  const client = props.adminClient ?? defaultAdminClient;
+  const subscribe = useCallback(
+    (changed: () => void) => client.subscribeSessionChanges?.(changed) ?? (() => {}),
+    [client],
+  );
+  const getRevision = useCallback(() => client.sessionRevision?.() ?? 0, [client]);
+  const revision = useSyncExternalStore(subscribe, getRevision, getRevision);
+  const authenticated = client.isAuthenticated?.() ?? false;
+  const [scope, setScope] = useState({client, revision, authenticated, generation: 0});
+  if (scope.client !== client || scope.revision !== revision || scope.authenticated !== authenticated) {
+    setScope({client, revision, authenticated, generation: scope.generation + 1});
+  }
+  return <AppSession
+    {...props}
+    key={scope.generation}
+    initialCapabilities={scope.generation === 0 ? props.initialCapabilities : undefined}
+    initialManagementViews={scope.generation === 0 ? props.initialManagementViews : undefined}
+    initialSnapshot={scope.generation === 0 ? props.initialSnapshot : undefined}
+  />;
+}
+
+function AppSession({
   initialSnapshot,
   activatePrivacyShield,
   initialCapabilities,
@@ -249,6 +299,9 @@ export function App({
   const [management, setManagement] = useState<ManagementState>(() =>
     createInitialManagementState(initialManagementViews),
   );
+  const invalidatedInitialViewsRef = useRef(new Set<ManagementKey>());
+  const readGenerationRef = useRef(0);
+  const [readGeneration, setReadGeneration] = useState(0);
   const [capabilities, setCapabilities] = useState<CapabilitiesResource>(() =>
     initialCapabilities === undefined
       ? {data: null, status: "loading"}
@@ -262,10 +315,20 @@ export function App({
   );
   const [budgetDraft, setBudgetDraft] = useState("");
   const [restoreTarget, setRestoreTarget] = useState<
-    ManagementViews["backups"]["items"][number] | null
+    RestorableBackupSummary | null
   >(null);
   const [restoreConfirmation, setRestoreConfirmation] = useState("");
   const [pendingStepUp, setPendingStepUp] = useState<PendingStepUp | null>(null);
+  const [genericMutationPending, setGenericMutationPending] = useState(false);
+  const genericMutationRef = useRef<AbortController | null>(null);
+  const [profileBusy, setProfileBusy] = useState(false);
+  const profileBusyRef = useRef(false);
+  const [stepUpVerifying, setStepUpVerifying] = useState(false);
+  const stepUpVerifyingRef = useRef(false);
+  const [lifecycleController, setLifecycleController] = useState(() => new AbortController());
+  const lifecycleControllerRef = useRef(lifecycleController);
+  const routeRef = useRef(route);
+  routeRef.current = route;
   const [searchQuery, setSearchQuery] = useState("");
   const [searchResource, setSearchResource] = useState<SearchResource>({
     data: null,
@@ -294,6 +357,12 @@ export function App({
     capabilityData.owner_search_available &&
     hasCapabilityPath(capabilityData.read_paths, "/api/v1/search") &&
     adminClient.searchOwnerConsole !== undefined;
+  const profileConsentReadAvailable =
+    capabilityData !== null &&
+    hasCapabilityPath(
+      capabilityData.read_paths,
+      "/api/v1/profiles/{profile_id}/consents",
+    );
   const apiPrivacy = management.privacy.data;
   const privacyShieldActive =
     (apiPrivacy !== null && privacyAuthorityRevoked(apiPrivacy)) ||
@@ -308,11 +377,87 @@ export function App({
   const planeFacts = useMemo(() => buildPlaneFacts(snapshot, t), [snapshot, t]);
   const actionAuthorityFresh =
     authenticated &&
+    !genericMutationPending &&
+    !profileBusy &&
     pendingStepUp === null &&
     authorityValidUntilMs !== null &&
     authorityValidUntilMs > Date.now();
   const attentionCount = countAttentionItems(management);
   const routeOrigin = classifyRouteOrigin();
+  const lifecycleClient = useMemo(() => (
+    [adminClient.profilePage, adminClient.mutate, adminClient.completeStepUp,
+      adminClient.downloadOneTime, adminClient.isAuthenticated,
+      adminClient.sessionRevision, adminClient.subscribeSessionChanges]
+      .every((method) => typeof method === "function")
+      ? adminClient as ProfileLifecycleClient
+      : null
+  ), [adminClient]);
+  const profileConsentClient = useMemo(() => (
+    [adminClient.profileConsents, adminClient.isAuthenticated,
+      adminClient.sessionRevision, adminClient.subscribeSessionChanges]
+      .every((method) => typeof method === "function")
+      ? adminClient as ProfileConsentClient
+      : null
+  ), [adminClient]);
+  const currentLifecycleFreshness = useRef<() => boolean>(() => false);
+  currentLifecycleFreshness.current = () =>
+    (adminClient.isAuthenticated?.() ?? false) &&
+    genericMutationRef.current === null &&
+    pendingStepUpRef.current === null &&
+    !activationPending &&
+    authorityValidUntilMs !== null && authorityValidUntilMs > Date.now();
+  const lifecycleAuthorityFresh = useCallback(() => currentLifecycleFreshness.current(), []);
+  const handleProfileBusy = useCallback((busy: boolean) => {
+    profileBusyRef.current = busy;
+    setProfileBusy(busy);
+  }, []);
+  const handleProfileMutationComplete = useCallback((operation: "export" | "delete") => {
+    const affected: ManagementKey[] = operation === "delete"
+      ? ["profiles", "memories", "backups", "approvals", "audit"]
+      : ["approvals", "audit"];
+    for (const key of affected) invalidatedInitialViewsRef.current.add(key);
+    readGenerationRef.current += 1;
+    setReadGeneration(readGenerationRef.current);
+    setManagement((current) => {
+      const next = {...current};
+      for (const key of affected) next[key] = {data: null, status: "loading"};
+      return next;
+    });
+    setSearchQuery("");
+    setSearchResource({data: null, query: "", status: "idle"});
+  }, []);
+
+  const invalidateLocalOperations = useCallback(() => {
+    lifecycleControllerRef.current.abort();
+    const nextController = new AbortController();
+    lifecycleControllerRef.current = nextController;
+    setLifecycleController(nextController);
+    genericMutationRef.current?.abort();
+    genericMutationRef.current = null;
+    setGenericMutationPending(false);
+    pendingStepUpRef.current?.reject(new Error("owner context changed"));
+    pendingStepUpRef.current = null;
+    setPendingStepUp(null);
+    setStepUpPinDraft("");
+    stepUpVerifyingRef.current = false;
+    setStepUpVerifying(false);
+  }, []);
+
+  useLayoutEffect(() => {
+    if (lifecycleControllerRef.current.signal.aborted) {
+      const nextController = new AbortController();
+      lifecycleControllerRef.current = nextController;
+      setLifecycleController(nextController);
+    }
+    return () => {
+      readGenerationRef.current += 1;
+      lifecycleControllerRef.current.abort();
+      genericMutationRef.current?.abort();
+      genericMutationRef.current = null;
+      pendingStepUpRef.current?.reject(new Error("owner context changed"));
+      pendingStepUpRef.current = null;
+    };
+  }, []);
 
   useEffect(() => {
     const abortController = new AbortController();
@@ -346,36 +491,42 @@ export function App({
 
   useEffect(() => {
     const abortController = new AbortController();
+    const generation = readGenerationRef.current;
+    const current = () => !abortController.signal.aborted && generation === readGenerationRef.current;
     if (!authenticated) {
       return () => abortController.abort();
     }
     void adminClient
       .read("overview")
       .then(() => {
-        if (!abortController.signal.aborted) {
+        if (current()) {
           setStatusNotice({kind: "message", key: "status.coreEvidenceLoaded"});
         }
       })
       .catch(() => {
-        if (!abortController.signal.aborted) {
+        if (current()) {
           setStatusNotice({kind: "message", key: "status.overviewUnavailable"});
         }
       });
-    for (const key of routeManagementResourceKeys[route]) {
-      if (initialManagementViews[key] !== undefined) {
+    const requestedKeys = new Set<ManagementKey>([
+      "privacy",
+      ...routeManagementResourceKeys[route],
+    ]);
+    for (const key of requestedKeys) {
+      if (initialManagementViews[key] !== undefined && !invalidatedInitialViewsRef.current.has(key)) {
         continue;
       }
       void adminClient
         .read(key)
         .then((data) => {
-          if (abortController.signal.aborted) return;
+          if (!current()) return;
           setManagement((current) => ({
             ...current,
             [key]: {data, status: "ready"},
           }));
         })
         .catch(() => {
-          if (abortController.signal.aborted) return;
+          if (!current()) return;
           setManagement((current) => ({
             ...current,
             [key]: {data: null, status: "unavailable"},
@@ -383,7 +534,12 @@ export function App({
         });
     }
     return () => abortController.abort();
-  }, [adminClient, authenticated, initialManagementViews, route]);
+  }, [adminClient, authenticated, initialManagementViews, readGeneration, route]);
+
+  useEffect(() => {
+    setRestoreTarget(null);
+    setRestoreConfirmation("");
+  }, [adminClient, authenticated, route]);
 
   useEffect(() => {
     if (
@@ -419,11 +575,12 @@ export function App({
       return undefined;
     }
     let cancelled = false;
+    const generation = readGenerationRef.current;
     setSearchResource({data: null, query, status: "loading"});
     void adminClient
       .searchOwnerConsole(query, 8)
       .then((data) => {
-        if (cancelled) return;
+        if (cancelled || generation !== readGenerationRef.current) return;
         setSearchResource(
           data.query === query
             ? {data, query, status: "ready"}
@@ -431,7 +588,7 @@ export function App({
         );
       })
       .catch(() => {
-        if (!cancelled) {
+        if (!cancelled && generation === readGenerationRef.current) {
           setSearchResource({data: null, query, status: "unavailable"});
         }
       });
@@ -453,21 +610,22 @@ export function App({
 
   useEffect(() => {
     const followHash = () => {
-      const nextRoute = routeFromHash();
-      if (nextRoute !== null) {
+      const nextRoute = routeFromHash() ?? (window.location.hash === "" ? "home" : null);
+      if (nextRoute !== null && nextRoute !== routeRef.current) {
+        invalidateLocalOperations();
         setRoute(nextRoute);
-      } else if (window.location.hash === "") {
-        setRoute("home");
       }
     };
     window.addEventListener("hashchange", followHash);
     return () => window.removeEventListener("hashchange", followHash);
-  }, []);
+  }, [invalidateLocalOperations]);
 
   async function handlePrivacyActivation() {
     if (!canActivate) {
       return;
     }
+    invalidateLocalOperations();
+    setAuthorityValidUntilMs(null);
     setActivationPending(true);
     setStatusNotice({kind: "message", key: "status.waitingPrivacyAuthority"});
     try {
@@ -512,7 +670,7 @@ export function App({
     action: string;
     onSuccess?: (result: Result) => void;
   } & AdminMutationRequest) {
-    if (!actionAuthorityFresh || adminClient.mutate === undefined) {
+    if (!actionAuthorityFresh || profileBusyRef.current || genericMutationRef.current !== null || adminClient.mutate === undefined) {
       setStatusNotice({kind: "message", key: "status.authorityUnavailable"});
       return;
     }
@@ -520,16 +678,30 @@ export function App({
       setStatusNotice({kind: "message", key: "status.writeControlsUnavailable"});
       return;
     }
+    const operation = new AbortController();
+    genericMutationRef.current = operation;
+    setGenericMutationPending(true);
     try {
       const result = await adminClient.mutate<Result>(
         request,
-        (required) => requestStepUpGrant(required, action),
+        (required) => {
+          if (operation.signal.aborted || genericMutationRef.current !== operation) {
+            return Promise.reject(new Error("owner context changed"));
+          }
+          return requestStepUpGrant(required, action);
+        },
       );
+      if (operation.signal.aborted || genericMutationRef.current !== operation) return;
       onSuccess?.(result);
       setStatusNotice({kind: "message", key: "status.preparedAccepted"});
     } catch {
-      if (pendingStepUpRef.current === null) {
+      if (!operation.signal.aborted && genericMutationRef.current === operation && pendingStepUpRef.current === null) {
         setStatusNotice({kind: "message", key: "status.preparedFailed"});
+      }
+    } finally {
+      if (genericMutationRef.current === operation) {
+        genericMutationRef.current = null;
+        setGenericMutationPending(false);
       }
     }
   }
@@ -549,19 +721,24 @@ export function App({
 
   function closeStepUpDialog(reason: string) {
     pendingStepUpRef.current?.reject(new Error(reason));
-    pendingStepUpRef.current = null;
-    setPendingStepUp(null);
+    invalidateLocalOperations();
     setStatusNotice({kind: "message", key: "status.preparedCancelled"});
     restoreFocusLater(stepUpOpenerRef);
   }
 
   function completeStepUpDialog() {
     const current = pendingStepUpRef.current;
-    if (current === null || adminClient.completeStepUp === undefined) return;
+    const operation = genericMutationRef.current;
+    if (current === null || operation === null || stepUpVerifyingRef.current || adminClient.completeStepUp === undefined) return;
+    stepUpVerifyingRef.current = true;
+    setStepUpVerifying(true);
     setStatusNotice({kind: "message", key: "status.stepUpChecking"});
     void adminClient
       .completeStepUp(current.required, {pin: stepUpPinDraft})
       .then((grantId) => {
+        if (pendingStepUpRef.current !== current || genericMutationRef.current !== operation || operation.signal.aborted) return;
+        stepUpVerifyingRef.current = false;
+        setStepUpVerifying(false);
         current.resolve(grantId);
         pendingStepUpRef.current = null;
         setPendingStepUp(null);
@@ -569,6 +746,9 @@ export function App({
         restoreFocusLater(stepUpOpenerRef);
       })
       .catch(() => {
+        if (pendingStepUpRef.current !== current || genericMutationRef.current !== operation || operation.signal.aborted) return;
+        stepUpVerifyingRef.current = false;
+        setStepUpVerifying(false);
         current.reject(new Error("step-up failed"));
         pendingStepUpRef.current = null;
         setPendingStepUp(null);
@@ -592,10 +772,18 @@ export function App({
   }
 
   function selectRouteById(nextRoute: RouteId) {
+    if (nextRoute !== routeRef.current) invalidateLocalOperations();
     window.history.pushState(null, "", `#/${nextRoute}`);
     setRoute(nextRoute);
     setSearchQuery("");
     setSearchResource({data: null, query: "", status: "idle"});
+  }
+
+  function handleLogout() {
+    if (onLogout === undefined) return;
+    invalidateLocalOperations();
+    setAuthorityValidUntilMs(null);
+    onLogout();
   }
 
   return (
@@ -617,7 +805,7 @@ export function App({
           <LanguageControl locale={locale} onLocaleChange={onLocaleChange} />
         )}
         {onLogout !== undefined && (
-          <button className="logout-button" type="button" onClick={onLogout}>
+          <button className="logout-button" type="button" onClick={handleLogout}>
             {t("action.logout")}
           </button>
         )}
@@ -696,6 +884,8 @@ export function App({
         {route === "people-identity" && (
           <PeopleIdentityView
             actionAuthorityFresh={actionAuthorityFresh}
+            consentClient={profileConsentClient}
+            consentReadAvailable={profileConsentReadAvailable}
             locale={locale}
             mutationAvailable={mutationAvailable}
             onRunMutation={runPreparedMutation}
@@ -730,6 +920,7 @@ export function App({
         {route === "reachy-offline" && (
           <ReachyOfflineView
             actionAuthorityFresh={actionAuthorityFresh}
+            locale={locale}
             mutationAvailable={mutationAvailable}
             onRunMutation={runPreparedMutation}
             reachy={management.reachy}
@@ -744,6 +935,7 @@ export function App({
           />
         )}
         {route === "privacy-access" && (
+          <>
           <PrivacyAccessView
             actionAuthorityFresh={actionAuthorityFresh}
             lanHttpsAvailable={capabilityData?.lan_https_available ?? false}
@@ -755,25 +947,67 @@ export function App({
             access={management.access}
             t={t}
           />
+          <ProfileLifecyclePanel
+            client={lifecycleClient}
+            actionAuthorityFresh={lifecycleAuthorityFresh}
+            exportAvailable={mutationAvailable("/api/v1/profiles/{profile_id}/exports")}
+            deleteAvailable={mutationAvailable("/api/v1/profiles/{profile_id}")}
+            privacyBlocked={privacyShieldActive || activationPending}
+            invalidationSignal={lifecycleController.signal}
+            initialProfiles={invalidatedInitialViewsRef.current.has("profiles") ? undefined : initialManagementViews.profiles}
+            locale={locale}
+            onBusyChange={handleProfileBusy}
+            onMutationComplete={handleProfileMutationComplete}
+            preemptiveControls={(
+              <>
+                <PrivacyShieldControl
+                  active={privacyShieldActive}
+                  connected={connected}
+                  available={mutationAvailable("/api/v1/privacy/activate")}
+                  pending={activationPending}
+                  onActivate={handlePrivacyActivation}
+                  t={t}
+                />
+                {onLogout !== undefined ? (
+                  <button className="logout-button" type="button" onClick={handleLogout}>
+                    {t("action.logout")}
+                  </button>
+                ) : null}
+              </>
+            )}
+          />
+          </>
         )}
         {route === "backups" && (
-          <BackupsView
-            actionAuthorityFresh={actionAuthorityFresh}
-            locale={locale}
-            mutationAvailable={mutationAvailable}
-            onRunMutation={runPreparedMutation}
-            resource={management.backups}
-            restoreConfirmation={restoreConfirmation}
-            restoreTarget={restoreTarget}
-            onConfirmationChange={setRestoreConfirmation}
-            onOpenRestore={(backup) => {
-              restoreOpenerRef.current = activeElementOrNull();
-              setRestoreTarget(backup);
+          <BackupPagingController
+            authenticated={authenticated}
+            client={adminClient}
+            initialPage={invalidatedInitialViewsRef.current.has("backups") ? undefined : initialManagementViews.backups}
+            onPageChange={() => {
+              setRestoreTarget(null);
               setRestoreConfirmation("");
             }}
-            onCloseRestore={closeRestoreDialog}
-            t={t}
-          />
+          >
+            {(paging) => (
+              <BackupsView
+                actionAuthorityFresh={actionAuthorityFresh}
+                locale={locale}
+                mutationAvailable={mutationAvailable}
+                onRunMutation={runPreparedMutation}
+                paging={paging}
+                restoreConfirmation={restoreConfirmation}
+                restoreTarget={restoreTarget}
+                onConfirmationChange={setRestoreConfirmation}
+                onOpenRestore={(backup) => {
+                  restoreOpenerRef.current = activeElementOrNull();
+                  setRestoreTarget(backup);
+                  setRestoreConfirmation("");
+                }}
+                onCloseRestore={closeRestoreDialog}
+                t={t}
+              />
+            )}
+          </BackupPagingController>
         )}
         {route === "audit" && (
           <AuditView
@@ -790,7 +1024,7 @@ export function App({
           <StepUpDialog
             pending={pendingStepUp}
             pinValue={stepUpPinDraft}
-            canComplete={adminClient.completeStepUp !== undefined}
+            canComplete={!stepUpVerifying && adminClient.completeStepUp !== undefined}
             onCancel={() => closeStepUpDialog("step-up cancelled")}
             onComplete={completeStepUpDialog}
             onPinChange={setStepUpPinDraft}
@@ -960,17 +1194,22 @@ function SearchResults({
       id="owner-console-search-results"
       role="listbox"
     >
-      {searchResource.data.results.map((result) => (
-        <li key={`${result.kind}-${result.target_route}-${result.label}`} role="option">
-          <button
-            type="button"
-            onClick={() => onSelect(result.target_route)}
-          >
-            <span>{result.label}</span>
-            {result.description !== null && <span>{result.description}</span>}
-          </button>
-        </li>
-      ))}
+      {searchResource.data.results.map((result) => {
+        const displayLabel = result.kind === "route"
+          ? t(routeForSearchTarget(result.target_route).labelKey)
+          : result.label;
+        return (
+          <li key={result.result_id} role="option">
+            <button
+              type="button"
+              onClick={() => onSelect(result.target_route)}
+            >
+              <span>{displayLabel}</span>
+              {result.description !== null && <span>{result.description}</span>}
+            </button>
+          </li>
+        );
+      })}
     </ul>
   );
 }
@@ -1332,6 +1571,112 @@ function FamilyMemoryView({t}: {t: Translate}) {
   );
 }
 
+type ApprovalItem = ManagementViews["approvals"]["items"][number];
+
+const approvalKindKeys = {
+  memory: "approval.kind.memory",
+  identity_enrollment: "approval.kind.identity_enrollment",
+  sensitive_change: "approval.kind.sensitive_change",
+  budget: "approval.kind.budget",
+  provider: "approval.kind.provider",
+} as const satisfies Record<ApprovalItem["kind"], MessageKey>;
+
+const approvalStateKeys = {
+  pending: "approval.state.pending",
+  approved: "approval.state.approved",
+  rejected: "approval.state.rejected",
+  expired: "approval.state.expired",
+  closed: "approval.state.closed",
+} as const satisfies Record<ApprovalItem["state"], MessageKey>;
+
+const approvalRiskKeys = {
+  low: "approval.value.low",
+  medium: "approval.value.medium",
+  high: "approval.value.high",
+  critical: "approval.value.critical",
+  unavailable: "approval.value.unavailable",
+} as const satisfies Record<ApprovalItem["risk"], MessageKey>;
+
+const approvalSensitivityKeys = {
+  low: "approval.value.low",
+  moderate: "approval.value.moderate",
+  high: "approval.value.high",
+  restricted: "approval.value.restricted",
+  unavailable: "approval.value.unavailable",
+} as const satisfies Record<ApprovalItem["sensitivity"], MessageKey>;
+
+const approvalStorageKeys = {
+  none: "approval.value.none",
+  low: "approval.value.low",
+  moderate: "approval.value.moderate",
+  high: "approval.value.high",
+  unavailable: "approval.value.unavailable",
+} as const satisfies Record<ApprovalItem["storage_impact"], MessageKey>;
+
+const approvalCountKeys = {
+  none: "approval.count.none",
+  single: "approval.count.single",
+  few: "approval.count.few",
+  many: "approval.count.many",
+  unavailable: "approval.count.unavailable",
+} as const satisfies Record<ApprovalItem["count_impact"], MessageKey>;
+
+const approvalConsentKeys = {
+  ok: "approval.consent.ok",
+  needs_attention: "approval.consent.needs_attention",
+  unavailable: "approval.consent.unavailable",
+} as const satisfies Record<ApprovalItem["consent_health"], MessageKey>;
+
+const approvalSummaryKeys = {
+  "approval.memory.create": "approval.summary.memoryCreate",
+  "approval.memory.replace": "approval.summary.memoryReplace",
+  "approval.memory.delete": "approval.summary.memoryDelete",
+  "approval.memory.action": "approval.summary.memoryAction",
+  "approval.memory.guardian_review": "approval.summary.memoryGuardianReview",
+  "approval.identity.enroll": "approval.summary.identityEnroll",
+  "approval.identity.cancel": "approval.summary.identityCancel",
+  "approval.budget.change": "approval.summary.budgetChange",
+  "approval.provider.review": "approval.summary.providerReview",
+  "approval.provider.configure": "approval.summary.providerConfigure",
+  "approval.sensitive.change": "approval.summary.sensitiveChange",
+  "approval.closed.invalidated": "approval.summary.closedInvalidated",
+  "approval.closed.unknown": "approval.summary.closedUnknown",
+} as const satisfies Record<string, MessageKey>;
+
+const approvalSummaryKinds = {
+  "approval.memory.create": "memory",
+  "approval.memory.replace": "memory",
+  "approval.memory.delete": "memory",
+  "approval.memory.action": "memory",
+  "approval.identity.enroll": "identity_enrollment",
+  "approval.identity.cancel": "identity_enrollment",
+  "approval.budget.change": "budget",
+  "approval.provider.review": "provider",
+  "approval.provider.configure": "provider",
+  "approval.sensitive.change": "sensitive_change",
+} as const satisfies Record<string, ApprovalItem["kind"]>;
+
+function approvalSummaryMessageKey(approval: ApprovalItem): MessageKey {
+  const summary = approval.summary;
+  if (summary === "approval.closed.invalidated" || summary === "approval.closed.unknown") {
+    return approval.state === "closed"
+      ? approvalSummaryKeys[summary]
+      : "approval.summary.fallback";
+  }
+  if (summary === "approval.memory.guardian_review") {
+    return approval.kind === "memory" && approval.state === "pending"
+      ? approvalSummaryKeys[summary]
+      : "approval.summary.fallback";
+  }
+  if (summary in approvalSummaryKinds) {
+    const knownSummary = summary as keyof typeof approvalSummaryKinds;
+    return approvalSummaryKinds[knownSummary] === approval.kind
+      ? approvalSummaryKeys[knownSummary]
+      : "approval.summary.fallback";
+  }
+  return "approval.summary.fallback";
+}
+
 function ApprovalsView({
   actionAuthorityFresh,
   mutationAvailable,
@@ -1365,39 +1710,64 @@ function ApprovalsView({
           {resource.data.items.length === 0 ? (
             <p className="muted-copy">{t("approvals.empty")}</p>
           ) : (
-            resource.data.items.map((approval) => (
+            resource.data.items.map((approval) => {
+              const guardianReview =
+                approval.kind === "memory" &&
+                approval.state === "pending" &&
+                approval.summary === "approval.memory.guardian_review";
+              const canApprove = guardianReview && actionAuthorityFresh && approveAvailable;
+              const canReject = guardianReview && actionAuthorityFresh && rejectAvailable;
+              return (
               <article className="management-card" key={approval.approval_id}>
                 <div className="card-head">
                   <div>
-                    <p className="eyebrow">{approval.kind}</p>
-                    <h3>{approval.summary}</h3>
+                    <p className="eyebrow">{t(approvalKindKeys[approval.kind])}</p>
+                    <h3>{t(approvalSummaryMessageKey(approval))}</h3>
                   </div>
-                  <span className={`state-pill ${approval.risk}`}>{approval.risk}</span>
+                  <span className={`state-pill ${approval.risk}`}>
+                    {t(approvalRiskKeys[approval.risk])}
+                  </span>
                 </div>
                 <dl className="detail-grid">
                   <div>
                     <dt>{t("common.state")}</dt>
-                    <dd>{approval.state}</dd>
+                    <dd>{t(approvalStateKeys[approval.state])}</dd>
                   </div>
                   <div>
                     <dt>{t("common.sensitivity")}</dt>
-                    <dd>{approval.sensitivity}</dd>
+                    <dd>{t(approvalSensitivityKeys[approval.sensitivity])}</dd>
                   </div>
                   <div>
                     <dt>{t("common.storage")}</dt>
-                    <dd>{approval.storage_impact}</dd>
+                    <dd>{t(approvalStorageKeys[approval.storage_impact])}</dd>
+                  </div>
+                  <div>
+                    <dt>{t("approvals.directTargets")}</dt>
+                    <dd>{t(approvalCountKeys[approval.count_impact])}</dd>
                   </div>
                   <div>
                     <dt>{t("common.consent")}</dt>
-                    <dd>{approval.consent_health}</dd>
+                    <dd>{t(approvalConsentKeys[approval.consent_health])}</dd>
+                  </div>
+                  <div>
+                    <dt>{t("approvals.reviewTime")}</dt>
+                    <dd>
+                      {approval.reviewed_at !== null ? (
+                        <time dateTime={approval.reviewed_at}>{approval.reviewed_at}</time>
+                      ) : approval.state === "approved" || approval.state === "rejected" ? (
+                        t("approvals.reviewTimeMissing")
+                      ) : (
+                        t("approvals.notReviewed")
+                      )}
+                    </dd>
                   </div>
                 </dl>
-                {writeControlsAvailable && (
+                {guardianReview ? (
                   <div className="action-row">
                     {approveAvailable && (
                       <button
                         type="button"
-                        disabled={!actionAuthorityFresh || approval.state !== "pending"}
+                        disabled={!canApprove}
                         onClick={() => {
                           void onRunMutation({
                             action: t("action.approveRequest"),
@@ -1414,7 +1784,7 @@ function ApprovalsView({
                     {rejectAvailable && (
                       <button
                         type="button"
-                        disabled={!actionAuthorityFresh || approval.state !== "pending"}
+                        disabled={!canReject}
                         onClick={() => {
                           void onRunMutation({
                             action: t("action.rejectRequest"),
@@ -1434,9 +1804,12 @@ function ApprovalsView({
                         : t("approvals.disabled")}
                     </span>
                   </div>
+                ) : (
+                  <p className="muted-copy">{t("approvals.readOnly")}</p>
                 )}
               </article>
-            ))
+              );
+            })
           )}
         </div>
       )}
@@ -1446,6 +1819,8 @@ function ApprovalsView({
 
 function PeopleIdentityView({
   actionAuthorityFresh,
+  consentClient,
+  consentReadAvailable,
   locale,
   mutationAvailable,
   onRunMutation,
@@ -1453,6 +1828,8 @@ function PeopleIdentityView({
   t,
 }: {
   actionAuthorityFresh: boolean;
+  consentClient: ProfileConsentClient | null;
+  consentReadAvailable: boolean;
   locale: Locale;
   mutationAvailable: (path: AdminMutationRequest["path"]) => boolean;
   onRunMutation: RunPreparedMutation;
@@ -1526,6 +1903,12 @@ function PeopleIdentityView({
                     <dd>{formatTimestamp(locale, profile.updated_at)}</dd>
                   </div>
                 </dl>
+                <ProfileConsentPanel
+                  client={consentClient}
+                  locale={locale}
+                  profileId={profile.profile_id}
+                  readAvailable={consentReadAvailable}
+                />
               </article>
             ))
           )}
@@ -1580,27 +1963,47 @@ function MemoryView({
                 <dl className="detail-grid">
                   <div>
                     <dt>{t("common.sensitivity")}</dt>
-                    <dd>{memorySensitivity(memory)}</dd>
+                    <dd>{memory.sensitivity_band}</dd>
                   </div>
                   <div>
                     <dt>{t("common.storage")}</dt>
-                    <dd>{memory.storage_impact.storage_band}</dd>
+                    <dd>
+                      {memory.storage_impact.storage_band === "unavailable"
+                        ? t("common.unavailable")
+                        : memory.storage_impact.storage_band}
+                    </dd>
                   </div>
                   <div>
                     <dt>{t("common.relatedCount")}</dt>
-                    <dd>{memory.count_impact.related_count_band}</dd>
+                    <dd>
+                      {memory.count_impact.related_count_band === "unavailable"
+                        ? t("common.unavailable")
+                        : memory.count_impact.related_count_band}
+                    </dd>
                   </div>
                   <div>
                     <dt>{t("common.consent")}</dt>
-                    <dd>{memory.consent_health.state}</dd>
+                    <dd>
+                      {memory.consent_health.state === "unavailable"
+                        ? t("common.unavailable")
+                        : memory.consent_health.state}
+                    </dd>
                   </div>
                   <div>
                     <dt>{t("common.review")}</dt>
-                    <dd>{formatOptionalTimestamp(locale, memory.review_at, t)}</dd>
+                    <dd>
+                      {memory.review_at === null
+                        ? t("common.unavailable")
+                        : formatTimestamp(locale, memory.review_at)}
+                    </dd>
                   </div>
                   <div>
                     <dt>{t("common.expires")}</dt>
-                    <dd>{formatOptionalTimestamp(locale, memory.expires_at, t)}</dd>
+                    <dd>
+                      {memory.expires_at === null
+                        ? t("common.doesNotExpire")
+                        : formatTimestamp(locale, memory.expires_at)}
+                    </dd>
                   </div>
                 </dl>
                 {writeControlsAvailable && (
@@ -1654,16 +2057,8 @@ function MemoryView({
 }
 
 function AiBudgetView({
-  actionAuthorityFresh,
-  budget,
-  providers,
-  searchStatus,
-  draft,
-  locale,
-  mutationAvailable,
-  onDraftChange,
-  onRunMutation,
-  t,
+  actionAuthorityFresh, budget, providers, searchStatus, draft, locale,
+  mutationAvailable, onDraftChange, onRunMutation, t,
 }: {
   actionAuthorityFresh: boolean;
   budget: ManagementResource<"budget">;
@@ -1676,162 +2071,86 @@ function AiBudgetView({
   onRunMutation: RunPreparedMutation;
   t: Translate;
 }) {
-  const ready = budget.status === "ready" && providers.status === "ready";
+  const budgetReady = budget.status === "ready" && budget.data !== null;
   const budgetWriteAvailable = mutationAvailable("/api/v1/budget");
-  const providerReviewAvailable = mutationAvailable(
-    "/api/v1/providers/{provider}/review",
-  );
+  const providerReviewAvailable = mutationAvailable("/api/v1/providers/{provider}/review");
   const providerToggleAvailable = mutationAvailable("/api/v1/providers/{provider}");
-  const writeControlsAvailable =
-    budgetWriteAvailable || providerReviewAvailable || providerToggleAvailable;
   const hardLimit = budget.data?.hard_limit_micros_sgd ?? 0;
   const hardLimitDisplay = draft || microsToSgdDollars(hardLimit);
   const parsedDraft = Number(draft || microsToSgdDollars(hardLimit));
-  const canStage =
-    budgetWriteAvailable &&
-    actionAuthorityFresh &&
-    ready &&
-    Number.isFinite(parsedDraft) &&
-    parsedDraft > 0;
+  const canStage = budgetWriteAvailable && actionAuthorityFresh && budgetReady &&
+    Number.isFinite(parsedDraft) && parsedDraft > 0;
 
   return (
     <section className="owner-page">
       <div className="page-kicker">{t("common.pricing")}</div>
       <h2>{t("route.aiBudget")}</h2>
       <SearchBoundaryCard locale={locale} resource={searchStatus} t={t} />
-      <ResourceMessage resources={[budget, providers, searchStatus]} t={t} />
-      {ready && budget.data !== null && providers.data !== null && (
-        <div className="management-stack">
-          {!writeControlsAvailable && (
-            <p className="unavailable-state">{t("shell.writeUnavailable")}</p>
-          )}
-          {budgetWriteAvailable && (
-            <div className="form-strip">
-              <label htmlFor="hard-limit">{t("form.hardLimit")}</label>
-              <input
-                id="hard-limit"
-                inputMode="decimal"
-                min="0"
-                step="1"
-                type="number"
-                value={hardLimitDisplay}
-                onChange={(event) => onDraftChange(event.currentTarget.value)}
-              />
-              <button
-                type="button"
-                disabled={!canStage}
-                onClick={() => {
-                  void onRunMutation({
-                    action: t("action.saveBudget"),
-                    method: "PATCH",
-                    path: "/api/v1/budget",
-                    payload: {
-                      hard_limit_micros_sgd: Math.round(parsedDraft * 1_000_000),
-                    },
-                  });
-                }}
-              >
-                {t("action.save")}
-              </button>
-            </div>
-          )}
-          <dl className="detail-grid">
-            <div>
-              <dt>{t("common.month")}</dt>
-              <dd>{budget.data.month_key}</dd>
-            </div>
-            <div>
-              <dt>{t("common.spent")}</dt>
-              <dd>{formatSgdMicros(locale, budget.data.spent_micros_sgd)}</dd>
-            </div>
-            <div>
-              <dt>{t("common.projected")}</dt>
-              <dd>{formatSgdMicros(locale, budget.data.projected_micros_sgd)}</dd>
-            </div>
-            <div>
-              <dt>{t("common.pricing")}</dt>
-              <dd>{budget.data.pricing_state}</dd>
-            </div>
-          </dl>
-          <div className="management-grid">
-            {providers.data.providers.map((provider) => (
-              <article className="management-card" key={provider.provider}>
-                <div className="card-head">
-                  <div>
-                    <p className="eyebrow">{provider.availability}</p>
-                    <h3>{provider.provider}</h3>
-                  </div>
-                  <span className={`state-pill ${provider.review.state}`}>
-                    {provider.review.state}
-                  </span>
+      <ResourceMessage resources={[searchStatus]} t={t} />
+      <div className="management-stack">
+        <section aria-labelledby="monthly-budget-heading">
+          <h3 id="monthly-budget-heading">{t("budget.heading")}</h3>
+          <ResourceMessage resources={[budget]} t={t} />
+          {budgetReady && budget.data !== null && (
+            <BudgetStatusCard budget={budget.data} locale={locale} t={t}>
+              {!budgetWriteAvailable && <p className="unavailable-state">{t("shell.writeUnavailable")}</p>}
+              {budgetWriteAvailable && (
+                <div className="form-strip">
+                  <label htmlFor="hard-limit">{t("form.hardLimit")}</label>
+                  <input id="hard-limit" inputMode="decimal" min="0" step="1" type="number"
+                    value={hardLimitDisplay}
+                    onChange={(event) => onDraftChange(event.currentTarget.value)} />
+                  <button type="button" disabled={!canStage} onClick={() => {
+                    void onRunMutation({
+                      action: t("action.saveBudget"), method: "PATCH", path: "/api/v1/budget",
+                      payload: {hard_limit_micros_sgd: Math.round(parsedDraft * 1_000_000)},
+                    });
+                  }}>{t("action.save")}</button>
                 </div>
-                <dl className="detail-grid">
-                  <div>
-                    <dt>{t("common.enabled")}</dt>
-                    <dd>{provider.enabled ? t("common.yes") : t("common.no")}</dd>
-                  </div>
-                  <div>
-                    <dt>{t("common.pricing")}</dt>
-                    <dd>{provider.pricing.state}</dd>
-                  </div>
-                  <div>
-                    <dt>{t("common.routes")}</dt>
-                    <dd>{provider.routes.length}</dd>
-                  </div>
-                </dl>
-                {(providerReviewAvailable || providerToggleAvailable) && (
-                  <div className="action-row">
-                    {providerReviewAvailable && (
-                      <button
-                        type="button"
-                        disabled={!actionAuthorityFresh}
-                        onClick={() => {
-                          void onRunMutation({
-                            action: t("action.reviewProvider"),
-                            method: "POST",
-                            path: "/api/v1/providers/{provider}/review",
-                            pathParams: {provider: provider.provider},
-                            payload: {
-                              desired_review: {
-                                accept_current_evidence: true,
-                                acknowledge_non_zdr_processing: true,
-                                acknowledge_provider_limit_is_defense_in_depth: true,
-                              },
-                            },
-                          });
-                        }}
-                      >
-                        {t("action.reviewProvider")}
-                      </button>
-                    )}
-                    {providerToggleAvailable && (
-                      <button
-                        type="button"
-                        disabled={!actionAuthorityFresh}
-                        onClick={() => {
-                          void onRunMutation({
-                            action: provider.enabled
-                              ? t("action.disableProvider")
-                              : t("action.enableProvider"),
-                            method: "PATCH",
-                            path: "/api/v1/providers/{provider}",
-                            pathParams: {provider: provider.provider},
-                            payload: {desired_provider: {enabled: !provider.enabled}},
-                          });
-                        }}
-                      >
-                        {provider.enabled
-                          ? t("action.disableProvider")
-                          : t("action.enableProvider")}
-                      </button>
-                    )}
-                  </div>
-                )}
-              </article>
-            ))}
-          </div>
-        </div>
-      )}
+              )}
+            </BudgetStatusCard>
+          )}
+        </section>
+        <section aria-labelledby="provider-status-heading">
+          <h3 id="provider-status-heading">{t("providers.heading")}</h3>
+          <ResourceMessage resources={[providers]} t={t} />
+          {providers.status === "ready" && providers.data !== null && (
+            <ProviderStatusCards providers={providers.data} locale={locale} t={t}
+              renderActions={(provider) => (
+                <div className="action-row">
+                  {providerReviewAvailable && (
+                    <button type="button" disabled={!actionAuthorityFresh} onClick={() => {
+                      void onRunMutation({
+                        action: t("action.reviewProvider"), method: "POST",
+                        path: "/api/v1/providers/{provider}/review",
+                        pathParams: {provider: provider.provider},
+                        payload: {desired_review: {
+                          accept_current_evidence: true,
+                          acknowledge_non_zdr_processing: true,
+                          acknowledge_provider_limit_is_defense_in_depth: true,
+                        }},
+                      });
+                    }}>{t("action.reviewProvider")}</button>
+                  )}
+                  {providerToggleAvailable && provider.toggle_supported && (
+                    <button type="button" disabled={!actionAuthorityFresh} onClick={() => {
+                      void onRunMutation({
+                        action: provider.configuration_enabled
+                          ? t("action.disableProvider") : t("action.enableProvider"),
+                        method: "PATCH", path: "/api/v1/providers/{provider}",
+                        pathParams: {provider: provider.provider},
+                        payload: {desired_provider: {enabled: !provider.configuration_enabled}},
+                      });
+                    }}>{provider.configuration_enabled ? t("action.disableProvider") : t("action.enableProvider")}</button>
+                  )}
+                  {!providerReviewAvailable && !(providerToggleAvailable && provider.toggle_supported) && (
+                    <p className="unavailable-state">{t("shell.writeUnavailable")}</p>
+                  )}
+                </div>
+              )} />
+          )}
+        </section>
+      </div>
     </section>
   );
 }
@@ -1998,6 +2317,7 @@ function searchCitationMessageKey(
 
 function ReachyOfflineView({
   actionAuthorityFresh,
+  locale,
   mutationAvailable,
   onRunMutation,
   reachy,
@@ -2005,6 +2325,7 @@ function ReachyOfflineView({
   t,
 }: {
   actionAuthorityFresh: boolean;
+  locale: Locale;
   mutationAvailable: (path: AdminMutationRequest["path"]) => boolean;
   onRunMutation: RunPreparedMutation;
   reachy: ManagementResource<"reachy">;
@@ -2021,7 +2342,12 @@ function ReachyOfflineView({
     <section className="owner-page">
       <div className="page-kicker">{t("reachy.kicker")}</div>
       <h2>{t("route.reachyOffline")}</h2>
-      <ResourceMessage resources={[reachy, offline]} t={t} />
+      <ResourceMessage resources={[reachy]} t={t} />
+      {reachy.status === "ready" && reachy.data !== null && (
+        <ReachyStatusCard reachy={reachy.data} locale={locale} t={t} />
+      )}
+      <h3>{t("reachy.offlineAsr")}</h3>
+      <ResourceMessage resources={[offline]} t={t} />
       {ready && reachy.data !== null && offline.data !== null && (
         <div className="management-stack">
           <p className="private-row">{t("reachy.noVoiceAdmin")}</p>
@@ -2065,28 +2391,11 @@ function ReachyOfflineView({
               )}
             </div>
           )}
-          <dl className="detail-grid">
-            <div>
-              <dt>{t("ledger.reachy.label")}</dt>
-              <dd>{reachy.data.state}</dd>
-            </div>
-            <div>
-              <dt>{t("common.ready")}</dt>
-              <dd>{reachy.data.ready ? t("common.yes") : t("common.no")}</dd>
-            </div>
-            <div>
-              <dt>{t("reachy.offlineAsr")}</dt>
-              <dd>
-                {offline.data.offline_asr_available
-                  ? t("common.available")
-                  : t("common.unavailable")}
-              </dd>
-            </div>
-            <div>
-              <dt>{t("common.catalog")}</dt>
-              <dd>{offline.data.prompt_catalog_version}</dd>
-            </div>
-          </dl>
+        </div>
+      )}
+      {offline.status === "ready" && offline.data !== null && (
+        <div className="management-stack">
+          <OfflineStatusCard view={offline.data} locale={locale} t={t} />
           <div className="management-grid">
             {offline.data.prompt_tests.map((test) => (
               <article className="management-card" key={`${test.prompt_id}-${test.language}`}>
@@ -2128,24 +2437,32 @@ function PrivacyAccessView({
     lanHttpsAvailable && mutationAvailable("/api/v1/access");
   const writeControlsAvailable = deactivateAvailable || accessMutationAvailable;
   const planes =
-    ready && privacy.data !== null && access.data !== null
-      ? privacyPlaneRows(privacy.data, access.data, locale, t)
+    privacy.status === "ready" && privacy.data !== null
+      ? privacyPlaneRows(privacy.data, locale, t)
       : [];
   return (
     <section className="owner-page">
       <div className="page-kicker">{t("privacyAccess.kicker")}</div>
       <h2>{t("route.privacyAccess")}</h2>
-      <ResourceMessage resources={[privacy, access]} t={t} />
-      {ready && privacy.data !== null && access.data !== null && (
+      <ResourceMessage resources={[access]} t={t} />
+      {access.status === "ready" && access.data !== null && (
+        <AccessStatusCard access={access.data} locale={locale} t={t} />
+      )}
+      <ResourceMessage resources={[privacy]} t={t} />
+      {privacy.status === "ready" && privacy.data !== null && (
         <div className="management-stack">
           <div className="system-list">
             {planes.map((plane) => (
               <div key={plane.label}>
                 <span>{plane.label}</span>
                 <strong>{plane.value}</strong>
+                {plane.detail !== undefined && <p>{plane.detail}</p>}
               </div>
             ))}
           </div>
+          {planes.some((plane) => plane.detail !== undefined) && (
+            <p className="muted-copy">{t("privacyEffect.currentProcessDisclosure")}</p>
+          )}
           <p className="muted-copy">
             {t("privacyAccess.missing", {
               items:
@@ -2157,12 +2474,12 @@ function PrivacyAccessView({
           {!writeControlsAvailable && (
             <p className="unavailable-state">{t("shell.writeUnavailable")}</p>
           )}
-          {writeControlsAvailable && (
+          {ready && writeControlsAvailable && (
             <div className="action-row">
               {deactivateAvailable && (
                 <button
                   type="button"
-                  disabled={!actionAuthorityFresh || privacy.data.state === "inactive"}
+                  disabled={!actionAuthorityFresh || !privacyAuthorityRevoked(privacy.data)}
                   onClick={() => {
                     void onRunMutation({
                       action: t("action.deactivateShield"),
@@ -2178,7 +2495,7 @@ function PrivacyAccessView({
               {accessMutationAvailable && (
                 <button
                   type="button"
-                  disabled={!actionAuthorityFresh || access.data.access_mode === "lan_https"}
+                  disabled={!actionAuthorityFresh}
                   onClick={() => {
                     void onRunMutation({
                       action: t("action.enableLanHttps"),
@@ -2238,12 +2555,19 @@ function PrivacyAccessView({
   );
 }
 
+function asRestorableBackup(backup: BackupSummary): RestorableBackupSummary {
+  if (backup.confirmation_label === null) {
+    throw new Error("backup confirmation label is unavailable");
+  }
+  return backup as RestorableBackupSummary;
+}
+
 function BackupsView({
   actionAuthorityFresh,
   locale,
   mutationAvailable,
   onRunMutation,
-  resource,
+  paging,
   restoreTarget,
   restoreConfirmation,
   onOpenRestore,
@@ -2255,10 +2579,10 @@ function BackupsView({
   locale: Locale;
   mutationAvailable: (path: AdminMutationRequest["path"]) => boolean;
   onRunMutation: RunPreparedMutation;
-  resource: ManagementResource<"backups">;
-  restoreTarget: ManagementViews["backups"]["items"][number] | null;
+  paging: BackupPagingView;
+  restoreTarget: RestorableBackupSummary | null;
   restoreConfirmation: string;
-  onOpenRestore: (backup: ManagementViews["backups"]["items"][number]) => void;
+  onOpenRestore: (backup: RestorableBackupSummary) => void;
   onCloseRestore: () => void;
   onConfirmationChange: (value: string) => void;
   t: Translate;
@@ -2312,18 +2636,37 @@ function BackupsView({
           </button>
         </div>
       )}
-      <ResourceMessage resources={[resource]} t={t} />
-      {resource.status === "ready" && resource.data !== null && (
+      {paging.pending && paging.page === null && (
+        <p className="muted-copy" role="status">{t("common.loadingOwnerApi")}</p>
+      )}
+      {paging.failed && paging.page === null && (
+        <p className="unavailable-state" role="alert">
+          {t("common.ownerApiUnavailable")}
+        </p>
+      )}
+      {paging.failed && paging.page !== null && (
+        <p className="unavailable-state" role="alert">
+          {t("backups.pageLoadFailed")}
+        </p>
+      )}
+      {paging.failed && (
+        <div className="toolbar-row">
+          <button type="button" disabled={paging.pending} onClick={paging.retry}>
+            {t("backups.retry")}
+          </button>
+        </div>
+      )}
+      {paging.page !== null && (
         <div className="management-stack">
-          {resource.data.items.length === 0 ? (
+          {paging.page.items.length === 0 ? (
             <p className="muted-copy">{t("backups.empty")}</p>
           ) : (
-            resource.data.items.map((backup) => (
+            paging.page.items.map((backup) => (
               <article className="management-card" key={backup.backup_handle}>
                 <div className="card-head">
                   <div>
                     <p className="eyebrow">{backup.state}</p>
-                    <h3>{backup.confirmation_label}</h3>
+                    <h3>{backup.confirmation_label ?? t("common.unavailable")}</h3>
                   </div>
                   <span className={`state-pill ${backup.integrity_state}`}>
                     {backup.integrity_state}
@@ -2331,12 +2674,12 @@ function BackupsView({
                 </div>
                 <dl className="detail-grid">
                   <div>
-                    <dt>{t("common.size")}</dt>
-                    <dd>{backup.size_band}</dd>
+                    <dt>{t("backups.contentSize")}</dt>
+                    <dd>{backup.size_band ?? t("common.unavailable")}</dd>
                   </div>
                   <div>
                     <dt>{t("common.chunks")}</dt>
-                    <dd>{backup.chunk_count_band}</dd>
+                    <dd>{backup.chunk_count_band ?? t("common.unavailable")}</dd>
                   </div>
                   <div>
                     <dt>{t("common.created")}</dt>
@@ -2359,11 +2702,16 @@ function BackupsView({
                           });
                         }}
                       >
-                        {t("action.verifyBackup", {label: backup.confirmation_label})}
+                        {backup.confirmation_label === null
+                          ? t("action.verifyBackupRequest")
+                          : t("action.verifyBackup", {label: backup.confirmation_label})}
                       </button>
                     )}
-                    {restoreAvailable && (
-                      <button type="button" onClick={() => onOpenRestore(backup)}>
+                    {restoreAvailable && backup.confirmation_label !== null && (
+                      <button
+                        type="button"
+                        onClick={() => onOpenRestore(asRestorableBackup(backup))}
+                      >
                         {t("action.restore", {label: backup.confirmation_label})}
                       </button>
                     )}
@@ -2374,6 +2722,17 @@ function BackupsView({
           )}
         </div>
       )}
+      <div className="toolbar-row" aria-label={t("backups.pagination")}>
+        <button type="button" disabled={!paging.canFirst} onClick={paging.first}>
+          {t("backups.first")}
+        </button>
+        <button type="button" disabled={!paging.canBack} onClick={paging.back}>
+          {t("backups.back")}
+        </button>
+        <button type="button" disabled={!paging.canNext} onClick={paging.next}>
+          {t("backups.next")}
+        </button>
+      </div>
       {restoreTarget !== null && (
         <div
           aria-labelledby="restore-dialog-title"
@@ -2402,6 +2761,12 @@ function BackupsView({
                 restoreConfirmation !== restoreTarget.confirmation_label
               }
               onClick={() => {
+                if (
+                  restoreTarget.confirmation_label === null ||
+                  restoreConfirmation !== restoreTarget.confirmation_label
+                ) {
+                  return;
+                }
                 void onRunMutation({
                   action: t("action.restore", {
                     label: restoreTarget.confirmation_label,
@@ -2663,10 +3028,9 @@ function privacyActivationStatusKey(privacy: ApiPrivacyView): MessageKey {
 
 function privacyPlaneRows(
   privacy: ApiPrivacyView,
-  access: ManagementViews["access"],
   locale: Locale,
   t: Translate,
-): Array<{label: string; value: string}> {
+): Array<{detail?: string; label: string; value: string}> {
   const privacyWithOptionalEffects = privacy as ApiPrivacyView & {
     privacy_effects?: unknown;
   };
@@ -2675,6 +3039,22 @@ function privacyPlaneRows(
   )
     ? privacy.privacy_effects
     : [];
+  if (
+    privacy.state === "inactive" &&
+    Array.isArray(privacyWithOptionalEffects.privacy_effects) &&
+    privacyWithOptionalEffects.privacy_effects.length === 0
+  ) {
+    return [
+      {
+        label: t("privacyAccess.planeShieldMode"),
+        value: privacyStateLabel(privacy.state, t),
+      },
+      {
+        label: t("privacyAccess.planeTimer"),
+        value: formatTimestamp(locale, privacy.updated_at),
+      },
+    ];
+  }
   if (effects.length === 0) {
     return [
       {
@@ -2685,22 +3065,32 @@ function privacyPlaneRows(
   }
   return [
     ...effects.map((effect) => ({
+      detail: t(privacyEffectMessageKey(effect)),
       label: privacyEffectLabel(effect.effect_id, t),
       value: privacyEffectStateLabel(effect.state, t),
     })),
     {
-      label: t("privacyAccess.planeRemote"),
-      value: access.access_mode,
-    },
-    {
       label: t("privacyAccess.planeShieldMode"),
-      value: privacy.state,
+      value: privacyStateLabel(privacy.state, t),
     },
     {
       label: t("privacyAccess.planeTimer"),
       value: formatTimestamp(locale, privacy.updated_at),
     },
   ];
+}
+
+function privacyStateLabel(state: ApiPrivacyView["state"], t: Translate): string {
+  switch (state) {
+    case "active":
+      return t("privacyAccess.stateActive");
+    case "degraded_local_blocked":
+      return t("privacyAccess.stateDegradedLocalBlocked");
+    case "failed_local_authority":
+      return t("privacyAccess.stateFailedLocalAuthority");
+    case "inactive":
+      return t("privacyAccess.stateInactive");
+  }
 }
 
 function privacyEffectLabel(effectId: ApiPrivacyView["privacy_effects"][number]["effect_id"], t: Translate): string {
@@ -2811,32 +3201,12 @@ function ResourceMessage({
   return null;
 }
 
-function memorySensitivity(
-  memory: ManagementViews["memories"]["items"][number],
-): string {
-  return "sensitivity_band" in memory ? memory.sensitivity_band : memory.sensitivity;
-}
-
-function formatOptionalTimestamp(
-  locale: Locale,
-  value: string | null,
-  t: Translate,
-): string {
-  return value === null
-    ? t("common.notScheduled")
-    : formatTimestamp(locale, value);
-}
-
 function formatTimestamp(locale: Locale, value: string): string {
   return formatTimestampForLocale(locale, value);
 }
 
 function microsToSgdDollars(value: number): string {
   return Number.isFinite(value) ? String(value / 1_000_000) : "";
-}
-
-function formatSgdMicros(locale: Locale, value: number): string {
-  return formatSgdMicrosForLocale(locale, value);
 }
 
 function privacyEffectsConfirmed(snapshot: OwnerConsoleSnapshot): boolean {

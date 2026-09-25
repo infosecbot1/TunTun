@@ -1,9 +1,13 @@
 # mypy: disable-error-code="no-untyped-def"
 from __future__ import annotations
 
+import asyncio
 import importlib
 import inspect
 import shutil
+import sys
+import threading
+from dataclasses import replace
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from types import SimpleNamespace
@@ -23,6 +27,7 @@ from tuntun_contracts.commitments import commit_private
 from tuntun_contracts.policy import AssuranceLevel, AuthContext
 from tuntun_contracts.provider import RouteAuthorization
 from tuntun_contracts.reachy import SafetyReceipt
+from tuntun_core.adapters.reachy.production_ptt import ReachyLivePttSafetyAuthority
 from tuntun_core.adapters.sqlcipher.action_proposal_crypto import ActionProposalCrypto
 from tuntun_core.adapters.sqlcipher.async_unit_of_work import AsyncUnitOfWorkFactory
 from tuntun_core.adapters.sqlcipher.data_lifecycle import (
@@ -31,6 +36,9 @@ from tuntun_core.adapters.sqlcipher.data_lifecycle import (
     SqlOneTimeActionResultStore,
 )
 from tuntun_core.adapters.sqlcipher.engine import create_sqlcipher_engine
+from tuntun_core.adapters.sqlcipher.ownership_reconciliation import (
+    InstallationOwnershipReconciler,
+)
 from tuntun_core.adapters.sqlcipher.timer_repository import SqlTimerRepository
 from tuntun_core.bootstrap.action_memory import ActionMemoryRuntime, ProductionActionReceiptFactory
 from tuntun_core.bootstrap.container import (
@@ -49,13 +57,20 @@ from tuntun_core.offline.actions import (
     SqlLiveConsentChallengeSource,
 )
 from tuntun_core.offline.local_asr import LocalAsrRecognizer
+from tuntun_core.offline.readiness import OfflineAsrStatusLifecycle
 from tuntun_core.services.actions.evidence import ActionSourceEvidenceService
 from tuntun_core.services.actions.provider_registry import ActionProviderRegistry
+from tuntun_core.services.actions.providers.identity import IdentityLocalActionProvider
+from tuntun_core.services.actions.providers.memory import MemoryLocalActionProvider
 from tuntun_core.services.actions.providers.timer import TimerLocalActionProvider
 from tuntun_core.services.auth.local import ActionAuthoritySubjectRevocationHandler
 from tuntun_core.services.auth.local_presence import LocalPresenceService
 from tuntun_core.services.budget.catalog import FxRecord, PriceCatalog, PriceRecord
 from tuntun_core.services.budget.evidence import BudgetEvidenceService
+from tuntun_core.services.budget.privacy_reconciliation import (
+    PrivacyBudgetReconciliationAdapter,
+)
+from tuntun_core.services.budget.reconciler import ExpiredBudgetReconciler
 from tuntun_core.services.data_lifecycle.backup import BackupExternalActionProvider, BackupService
 from tuntun_core.services.data_lifecycle.export import (
     ActionResult,
@@ -80,6 +95,11 @@ from tuntun_core.services.privacy.component_reconciliation import (
     PrivacyComponentAckRequest,
 )
 from tuntun_core.services.privacy.post_response_jobs import PrivacyPostResponseEffectReceipt
+from tuntun_core.services.privacy.reconciliation_boundary import PrivacyReconciliationBoundary
+from tuntun_core.services.privacy.transport_reconciliation import (
+    PrivacyTransportReconciliationAdapter,
+)
+from tuntun_core.services.providers.attempts import RetryPolicy
 from tuntun_core.services.providers.output_pipeline import (
     OutputContext,
     ValidatedAssistantOutput,
@@ -99,6 +119,7 @@ from tuntun_core.services.search.route_authorization import (
     SearchRouteRevocationOutbox,
     SearchRouteRevocationWorker,
 )
+from tuntun_core.services.sessions.manager import SessionRejected
 from tuntun_core.services.storage_time import utc_storage
 from tuntun_core.services.timers.service import TimerService
 from tuntun_core.workflows.conversation import ProviderEgressAuthorizer
@@ -107,6 +128,14 @@ from tuntun_testing.openai_runtime_identity import (
 )
 
 from tests.identity_support import StaticTask1IdentityKeyProvider, task1_test_identity_keys
+from tests.integration.api.test_guest_bootstrap import _HeadTransport, _Identity, _Profiles
+from tests.integration.providers.test_attempt_runner import _reasoning_template
+from tests.integration.storage.test_migrations import (
+    PROVIDER_CALL_SQL,
+    RESERVATION_SQL,
+    _valid_call,
+    _valid_reservation,
+)
 
 PROJECT_ROOT = Path(__file__).parents[3]
 PRODUCTION_ACTION_PROVIDER_NAMES = frozenset(
@@ -115,13 +144,19 @@ PRODUCTION_ACTION_PROVIDER_NAMES = frozenset(
         "backup.recovery_key.create",
         "backup.restore",
         "backup.verify",
+        "identity.enroll",
+        "identity.enrollment.cancel",
+        "memory.approve",
+        "memory.edit_approve",
         "memory.export",
+        "memory.reject",
         "profile.delete",
         "profile.export",
         "timer.cancel",
         "timer.create",
     }
 )
+MEMORY_ACTION_NAMES = frozenset({"memory.approve", "memory.edit_approve", "memory.reject"})
 BACKUP_ACTION_NAMES = frozenset(
     {
         "backup.create",
@@ -141,6 +176,17 @@ class _ReachyStartupSafety:
         self.stopped.append(turn_id)
         return SafetyReceipt(
             turn_id=None,
+            playback_stopped=True,
+            motion_stopped=True,
+            buffers_cleared=True,
+        )
+
+
+class _ReachyTurnSafety(_ReachyStartupSafety):
+    async def stop_all(self, turn_id):
+        self.stopped.append(turn_id)
+        return SafetyReceipt(
+            turn_id=turn_id,
             playback_stopped=True,
             motion_stopped=True,
             buffers_cleared=True,
@@ -181,11 +227,8 @@ class _PrivacyAckPort:
         )
 
 
-class _PrivacyEffectReconciler:
-    def __init__(self, effect_name: str) -> None:
-        self._effect_name = effect_name
-
-    async def reconcile_open_once(
+class _PrivacyAuditAppender:
+    async def append_privacy_once(
         self,
         job,
         *,
@@ -193,37 +236,10 @@ class _PrivacyEffectReconciler:
     ) -> PrivacyPostResponseEffectReceipt:
         return PrivacyPostResponseEffectReceipt.for_job(
             job.job_id,
-            self._effect_name,
+            "audit",
             authority_generation=job.authority_generation,
             downstream_receipt_id=uuid4(),
         )
-
-    async def reconcile_all_open_once(
-        self,
-        *,
-        authority_generation: int,
-        idempotency_key: str,
-    ) -> PrivacyPostResponseEffectReceipt:
-        return PrivacyPostResponseEffectReceipt(
-            job_id=uuid4(),
-            effect_name=self._effect_name,
-            authority_generation=authority_generation,
-            idempotency_key=idempotency_key,
-            downstream_receipt_id=uuid4(),
-        )
-
-
-class _PrivacyAuditAppender(_PrivacyEffectReconciler):
-    def __init__(self) -> None:
-        super().__init__("audit")
-
-    async def append_privacy_once(
-        self,
-        job,
-        *,
-        idempotency_key: str,
-    ) -> PrivacyPostResponseEffectReceipt:
-        return await self.reconcile_open_once(job, idempotency_key=idempotency_key)
 
     async def append_global_privacy_recovery_once(
         self,
@@ -232,7 +248,7 @@ class _PrivacyAuditAppender(_PrivacyEffectReconciler):
         idempotency_key: str,
     ) -> PrivacyPostResponseEffectReceipt:
         return PrivacyPostResponseEffectReceipt(
-            job_id=uuid4(),
+            job_id=receipt.receipt_id,
             effect_name="audit",
             authority_generation=receipt.authority_generation,
             idempotency_key=idempotency_key,
@@ -347,6 +363,24 @@ def _application_paths(tmp_path: Path) -> ApplicationPaths:
     return ApplicationPaths.create(tmp_path / f"production-app-{uuid4()}")
 
 
+@pytest.fixture
+def migrated_sqlcipher_engine(tmp_path: Path):
+    database_root = tmp_path / "production-wiring-database"
+    database_root.mkdir(mode=0o700)
+    database_root.chmod(0o700)
+    database_path = database_root / "core.db"
+    synthetic_key = bytes(range(32))
+    config = Config("apps/core/alembic.ini")
+    config.attributes["sqlcipher_path"] = database_path
+    config.attributes["sqlcipher_key"] = synthetic_key
+    command.upgrade(config, "head")
+    engine = create_sqlcipher_engine(database_path, synthetic_key)
+    try:
+        yield SimpleNamespace(engine=engine)
+    finally:
+        engine.dispose()
+
+
 def _ensure_timer_schema(async_uow_factory: AsyncUnitOfWorkFactory) -> None:
     engine = async_uow_factory._engine
     with engine.begin() as connection:
@@ -396,8 +430,6 @@ def _build_production_container(
     timer_prompt_player: _UnusedTimerPromptPlayer | None = None,
     privacy_post_response_enabled: bool = False,
     privacy_component_ports: dict[str, object] | None = None,
-    privacy_transport_reconciler: object | None = None,
-    privacy_budget_reconciler: object | None = None,
     privacy_audit_appender: object | None = None,
 ) -> ProductionContainer:
     _ensure_timer_schema(async_uow_factory)
@@ -420,8 +452,6 @@ def _build_production_container(
             provider_defaults_path=_provider_defaults_path(tmp_path),
             privacy_post_response_enabled=privacy_post_response_enabled,
             privacy_component_ports=privacy_component_ports,
-            privacy_transport_reconciler=privacy_transport_reconciler,
-            privacy_budget_reconciler=privacy_budget_reconciler,
             privacy_audit_appender=privacy_audit_appender,
         )
 
@@ -431,17 +461,105 @@ def _build_privacy_enabled_production_container(
     tmp_path: Path,
     async_uow_factory: AsyncUnitOfWorkFactory,
     clock,
+    reachy: _ReachyStartupSafety | None = None,
 ) -> ProductionContainer:
     return _build_production_container(
         tmp_path=tmp_path,
         async_uow_factory=async_uow_factory,
         clock=clock,
+        reachy=reachy,
         privacy_post_response_enabled=True,
         privacy_component_ports=_privacy_component_ports(),
-        privacy_transport_reconciler=_PrivacyEffectReconciler("transport"),
-        privacy_budget_reconciler=_PrivacyEffectReconciler("budget"),
         privacy_audit_appender=_PrivacyAuditAppender(),
     )
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("native_privacy", (False, True))
+async def test_production_provider_operation_tracker_is_shared_before_reservation(
+    tmp_path, migrated_sqlcipher_engine, clock, native_privacy: bool, monkeypatch
+) -> None:
+    factory = AsyncUnitOfWorkFactory(migrated_sqlcipher_engine.engine)
+    builder = (
+        _build_privacy_enabled_production_container
+        if native_privacy
+        else _build_production_container
+    )
+    production = None
+    try:
+        production = builder(
+            tmp_path=tmp_path,
+            async_uow_factory=factory,
+            clock=clock,
+            reachy=_ReachyTurnSafety(),
+        )
+        tracker = getattr(production.core, "operations", None)
+        assert tracker is not None, "ordinary and native production both require operation coverage"
+        coordinator = production.turn_coordinator
+        assert coordinator is not None
+        assert coordinator.operations is tracker
+        assert tracker.authority is coordinator.privacy_authority
+        assert (tracker.authority is not None) is native_privacy
+        qwen_runner = production.core.qwen_fallback.router._attempt_runner
+        assert qwen_runner._operations is tracker
+        if tracker.authority is not None:
+            authority = tracker.authority
+            assert authority.is_closed
+            authority.reopen_after_verified_owner(authority.observe_closed_for_verified_owner())
+            search = production.compose_controlled_search(
+                identity=_Identity(uuid4()),
+                profiles=_Profiles(),
+                citation_head_transport=_HeadTransport(),
+                commitment_root=b"s" * 32,
+                commitment_key_id="search-wire-v1",
+            )
+            assert search.workflow._orchestrator_factory._attempt_runner._operations is tracker
+        sessions = production.session_manager
+        assert sessions is not None
+        household, turn = uuid4(), uuid4()
+        template = replace(_reasoning_template(), household_id=household, turn_id=turn)
+        preauthorization: list[object] = []
+
+        class BoundaryReached(Exception):
+            pass
+
+        async def before_reserve(actual_template):
+            preauthorization.append(actual_template)
+            with pytest.raises(RuntimeError, match="operation_self_join"):
+                coordinator.require_operation_join_allowed(turn)
+            raise BoundaryReached
+
+        async def invoke(*_args):
+            raise AssertionError("composition test must not invoke a provider")
+
+        monkeypatch.setattr(qwen_runner, "_pre_reservation_authorizer", before_reserve)
+        with pytest.raises(RuntimeError, match="operation_unknown_turn"):
+            await qwen_runner.run(template, RetryPolicy(1, 0), invoke)
+        assert not preauthorization
+        await sessions.open(household, turn)
+        with pytest.raises(RuntimeError, match="operation_unknown_turn"):
+            await qwen_runner.run(
+                replace(template, household_id=uuid4()), RetryPolicy(1, 0), invoke
+            )
+        assert not preauthorization
+        with pytest.raises(BoundaryReached):
+            await qwen_runner.run(template, RetryPolicy(1, 0), invoke)
+        assert preauthorization == [template]
+        binding = tracker.require_active_turn(household_id=household, turn_id=turn)
+        lease = tracker.enter(binding)
+        lease.finish_body()
+        assert await sessions.finish(turn)
+        with pytest.raises(RuntimeError, match="operation_unknown_turn"):
+            await qwen_runner.run(template, RetryPolicy(1, 0), invoke)
+        assert preauthorization == [template]
+    finally:
+        if production is not None:
+            if production.turn_coordinator is not None:
+                active = production.turn_coordinator.active_turn_id()
+                if active is not None:
+                    await production.turn_coordinator.cancel(active, "privacy")
+            production.core_process_lease.release_after_shutdown()
+        await factory.aclose()
 
 
 def _closed_authority_action_result(now: datetime) -> ActionResult:
@@ -526,10 +644,16 @@ async def test_production_container_privacy_enabled_fails_closed_without_require
     clock,
     tmp_path: Path,
 ) -> None:
+    parameters = inspect.signature(ProductionContainer.build).parameters
+    assert "privacy_transport_reconciler" not in parameters
+    assert "privacy_budget_reconciler" not in parameters
     async_uow_factory = AsyncUnitOfWorkFactory(migrated_sqlcipher_engine.engine)
     with pytest.raises(
         RuntimeError,
-        match="privacy_post_response_production_adapters_missing",
+        match=(
+            "privacy_post_response_production_adapters_missing:"
+            "privacy_component_ports,privacy_audit_appender"
+        ),
     ):
         _build_production_container(
             tmp_path=tmp_path,
@@ -538,6 +662,114 @@ async def test_production_container_privacy_enabled_fails_closed_without_require
             privacy_post_response_enabled=True,
         )
     await async_uow_factory.aclose()
+
+
+@pytest.mark.asyncio
+async def test_production_container_native_privacy_disabled_cannot_issue_proof(
+    migrated_sqlcipher_engine,
+    clock,
+    tmp_path: Path,
+) -> None:
+    async_uow_factory = AsyncUnitOfWorkFactory(migrated_sqlcipher_engine.engine)
+    production = _build_production_container(
+        tmp_path=tmp_path,
+        async_uow_factory=async_uow_factory,
+        clock=clock,
+    )
+    try:
+        assert production.privacy_post_response is None
+        assert production.core.operations.authority is None
+        assert production.session_manager is not None
+        assert production.turn_coordinator is not None
+        with pytest.raises(
+            TypeError,
+            match="privacy_reconciliation_native_authority_required",
+        ):
+            PrivacyReconciliationBoundary.from_production_core(
+                core=production.core,
+                sessions=production.session_manager,
+                coordinator=production.turn_coordinator,
+                reconciler=production.budget_reconciler,
+            )
+    finally:
+        production.core_process_lease.release_after_shutdown()
+        await async_uow_factory.aclose()
+
+
+@pytest.mark.asyncio
+async def test_production_container_builds_one_native_privacy_reconciliation_graph(
+    migrated_sqlcipher_engine,
+    clock,
+    tmp_path: Path,
+) -> None:
+    async_uow_factory = AsyncUnitOfWorkFactory(migrated_sqlcipher_engine.engine)
+    statements: list[str] = []
+
+    def record_statement(_connection, _cursor, statement, _parameters, _context, _many) -> None:
+        statements.append(statement)
+
+    sa.event.listen(
+        migrated_sqlcipher_engine.engine,
+        "before_cursor_execute",
+        record_statement,
+    )
+    production: ProductionContainer | None = None
+    try:
+        production = _build_privacy_enabled_production_container(
+            tmp_path=tmp_path,
+            async_uow_factory=async_uow_factory,
+            clock=clock,
+        )
+        container = production
+        assert container.privacy_post_response is not None
+        worker = container.privacy_post_response.worker
+        boundary = worker._reconciliation_boundary
+        assert type(boundary) is PrivacyReconciliationBoundary
+        assert type(worker._transport) is PrivacyTransportReconciliationAdapter
+        assert type(worker._budget) is PrivacyBudgetReconciliationAdapter
+        assert worker._transport._boundary is boundary
+        assert worker._budget._reconciliation_boundary is boundary
+        assert boundary._tracker is container.core.operations
+        assert boundary._guard is container.core.budget_guard
+        assert boundary._uow_factory is container.core.sqlcipher_uow_factory
+        assert boundary._reconciler is worker._budget._reconciler
+        assert boundary._sessions._coordinator is boundary._coordinator
+
+        authority = container.privacy_post_response.authority
+        authority.close_and_capture()
+        receipt = await worker.global_reconcile_once(authority, "periodic_recovery")
+        assert receipt.authority_generation == authority.current_generation
+        assert any(
+            "SELECT COUNT(*),MAX(id) FROM budget_reservations" in statement
+            for statement in statements
+        )
+        assert any(
+            "SELECT COUNT(*) FROM budget_reservations" in statement for statement in statements
+        )
+
+        foreign_reconciler = ExpiredBudgetReconciler(
+            async_uow_factory,
+            clock,
+            container.core.budget_guard,
+        )
+        with pytest.raises(
+            RuntimeError,
+            match="privacy_budget_global_configuration_invalid",
+        ):
+            PrivacyBudgetReconciliationAdapter(
+                container.core.budget_guard,
+                reconciliation_boundary=boundary,
+                reconciler=foreign_reconciler,
+            )
+    finally:
+        sa.event.remove(
+            migrated_sqlcipher_engine.engine,
+            "before_cursor_execute",
+            record_statement,
+        )
+        if production is not None:
+            production.core_process_lease.release_after_shutdown()
+        await async_uow_factory.aclose()
 
 
 @pytest.mark.asyncio
@@ -610,6 +842,87 @@ async def test_production_container_wires_privacy_authority_into_enrollment_serv
 
 
 @pytest.mark.asyncio
+async def test_production_native_privacy_denies_actual_session_admission(
+    migrated_sqlcipher_engine,
+    clock,
+    tmp_path: Path,
+) -> None:
+    async_uow_factory = AsyncUnitOfWorkFactory(migrated_sqlcipher_engine.engine)
+    production = _build_privacy_enabled_production_container(
+        tmp_path=tmp_path,
+        async_uow_factory=async_uow_factory,
+        clock=clock,
+        reachy=_ReachyTurnSafety(),
+    )
+    turn_id = uuid4()
+    try:
+        assert production.privacy_post_response is not None
+        assert production.session_manager is not None
+        assert production.turn_coordinator is not None
+        authority = production.privacy_post_response.authority
+        authority.close_and_capture()
+
+        with pytest.raises(SessionRejected, match="session_rejected:privacy_blocked") as denied:
+            await production.session_manager.open(uuid4(), turn_id)
+
+        assert denied.value.retry_after_ms is None
+        assert production.turn_coordinator.privacy_authority is authority
+        assert production.session_manager.active is None
+        assert production.turn_coordinator.active_turn_id() is None
+    finally:
+        if production.turn_coordinator is not None and production.turn_coordinator.is_current(
+            turn_id
+        ):
+            await production.turn_coordinator.cancel(turn_id, "privacy")
+        production.core_process_lease.release_after_shutdown()
+        await async_uow_factory.aclose()
+
+
+@pytest.mark.asyncio
+async def test_production_session_admits_fresh_requests_after_native_reopen(
+    migrated_sqlcipher_engine,
+    clock,
+    tmp_path: Path,
+) -> None:
+    async_uow_factory = AsyncUnitOfWorkFactory(migrated_sqlcipher_engine.engine)
+    reachy = _ReachyTurnSafety()
+    production = _build_privacy_enabled_production_container(
+        tmp_path=tmp_path,
+        async_uow_factory=async_uow_factory,
+        clock=clock,
+        reachy=reachy,
+    )
+    household_id = uuid4()
+    try:
+        assert production.privacy_post_response is not None
+        assert production.turn_coordinator is not None
+        assert production.session_manager is not None
+        authority = production.privacy_post_response.authority
+        assert production.turn_coordinator.privacy_authority is authority
+        for _ in range(2):
+            authority.close_and_capture()
+            with pytest.raises(SessionRejected, match="session_rejected:privacy_blocked"):
+                await production.session_manager.open(household_id, uuid4())
+            authority.reopen_after_verified_owner(authority.observe_closed_for_verified_owner())
+            turn_id = uuid4()
+            admission = await production.session_manager.open(household_id, turn_id)
+            assert admission.household_id == household_id
+            assert admission.turn_id == turn_id
+            assert production.turn_coordinator.active_turn_id() == turn_id
+            assert await production.session_manager.finish(turn_id) is True
+            assert production.session_manager.active is None
+            assert production.turn_coordinator.active_turn_id() is None
+            assert turn_id in reachy.stopped
+    finally:
+        if production.turn_coordinator is not None:
+            active = production.turn_coordinator.active_turn_id()
+            if active is not None:
+                await production.turn_coordinator.cancel(active, "privacy")
+        production.core_process_lease.release_after_shutdown()
+        await async_uow_factory.aclose()
+
+
+@pytest.mark.asyncio
 async def test_production_container_builds_against_head_migrated_sqlcipher_database(
     clock,
     tmp_path: Path,
@@ -638,6 +951,322 @@ async def test_production_container_builds_against_head_migrated_sqlcipher_datab
             production.core_process_lease.release_after_shutdown()
         await async_uow_factory.aclose()
         engine.dispose()
+
+
+@pytest.mark.asyncio
+async def test_production_expiry_start_failure_releases_lease_and_remains_unready(
+    migrated_sqlcipher_engine,
+    clock,
+    tmp_path: Path,
+) -> None:
+    factory = AsyncUnitOfWorkFactory(migrated_sqlcipher_engine.engine)
+    production = _build_production_container(
+        tmp_path=tmp_path, async_uow_factory=factory, clock=clock
+    )
+
+    class FailedExpiry:
+        async def drain_before_ready(self) -> None:
+            raise RuntimeError("prepared_mutation_expiry_conflict")
+
+        async def run_periodically(self, stop) -> None:
+            pytest.fail("failed startup must not run expiry worker")
+
+    try:
+        assert production.identity_lifecycle is not None
+        production.identity_lifecycle.prepared_mutations = FailedExpiry()
+        with pytest.raises(RuntimeError, match="prepared_mutation_expiry_conflict"):
+            await production.start()
+        with pytest.raises(RuntimeError, match="core_process_lease_not_held"):
+            production.core_process_lease.require_held()
+        with pytest.raises(RuntimeError, match="identity_revocation_runtime_unhealthy"):
+            production.identity_lifecycle.require_ready()
+    finally:
+        production.core_process_lease.release_after_shutdown()
+        await factory.aclose()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("during_start", [False, True])
+async def test_rejected_production_start_preserves_existing_lease(
+    migrated_sqlcipher_engine, clock, tmp_path: Path, during_start: bool
+) -> None:
+    factory = AsyncUnitOfWorkFactory(migrated_sqlcipher_engine.engine)
+    production = _build_production_container(
+        tmp_path=tmp_path, async_uow_factory=factory, clock=clock
+    )
+    assert production.identity_lifecycle is not None
+    expiry = production.identity_lifecycle.prepared_mutations
+    entered = asyncio.Event()
+    release = asyncio.Event()
+
+    class PausedExpiry:
+        async def drain_before_ready(self) -> None:
+            entered.set()
+            await release.wait()
+            await expiry.drain_before_ready()
+
+        async def run_periodically(self, stop) -> None:
+            await expiry.run_periodically(stop)
+
+    production.identity_lifecycle.prepared_mutations = PausedExpiry()
+    if not during_start:
+        release.set()
+    starting = asyncio.create_task(production.start())
+    try:
+        await entered.wait()
+        if not during_start:
+            await starting
+        with pytest.raises(RuntimeError, match="already_started|start_in_progress"):
+            await production.start()
+        production.core_process_lease.require_held()
+        release.set()
+        await starting
+        for dependency in production.readiness_dependencies:
+            dependency.require_ready()
+    finally:
+        release.set()
+        await asyncio.gather(starting, return_exceptions=True)
+        await production.stop()
+        await factory.aclose()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("fail_foundation_start", [False, True])
+async def test_production_expiry_worker_stops_before_foundation_releases_lease(
+    migrated_sqlcipher_engine, clock, tmp_path: Path, monkeypatch, fail_foundation_start: bool
+) -> None:
+    factory = AsyncUnitOfWorkFactory(migrated_sqlcipher_engine.engine)
+    production = _build_production_container(
+        tmp_path=tmp_path, async_uow_factory=factory, clock=clock
+    )
+    assert production.identity_lifecycle is not None
+    expiry = production.identity_lifecycle.prepared_mutations
+    events: list[str] = []
+    finished = asyncio.Event()
+
+    class ObservedExpiry:
+        async def drain_before_ready(self) -> None:
+            await expiry.drain_before_ready()
+
+        async def run_periodically(self, stop) -> None:
+            try:
+                await expiry.run_periodically(stop)
+            finally:
+                events.append("expiry:stop")
+                finished.set()
+
+    lease_type = type(production.core_process_lease)
+    original_release = lease_type.release_after_shutdown
+
+    def release_lease(lease) -> None:
+        if lease is production.core_process_lease:
+            assert finished.is_set(), "expiry still active at lease release"
+            assert not factory._closed, "foundation must retain shared storage"
+            events.append("lease:release")
+        original_release(lease)
+
+    production.identity_lifecycle.prepared_mutations = ObservedExpiry()
+    monkeypatch.setattr(lease_type, "release_after_shutdown", release_lease)
+    if fail_foundation_start:
+
+        async def fail_recovery() -> None:
+            raise RuntimeError("synthetic foundation startup failure")
+
+        monkeypatch.setattr(production.startup_turn_recovery, "recover_before_ready", fail_recovery)
+    try:
+        if fail_foundation_start:
+            with pytest.raises(RuntimeError, match="synthetic foundation startup failure"):
+                await production.start()
+        else:
+            await production.start()
+            await production.stop()
+        assert events == ["expiry:stop", "lease:release"]
+        if not fail_foundation_start:
+            assert factory._closed
+    finally:
+        original_release(production.core_process_lease)
+        await factory.aclose()
+
+
+@pytest.mark.asyncio
+async def test_production_stop_joins_inflight_expiry_drain_before_lease_release(
+    migrated_sqlcipher_engine, clock, tmp_path: Path, monkeypatch
+) -> None:
+    import sys
+    import traceback
+
+    factory = AsyncUnitOfWorkFactory(migrated_sqlcipher_engine.engine)
+    production = _build_production_container(
+        tmp_path=tmp_path, async_uow_factory=factory, clock=clock
+    )
+    assert production.identity_lifecycle is not None
+    expiry = production.identity_lifecycle.prepared_mutations
+    entered = asyncio.Event()
+    cancelled = asyncio.Event()
+    allow_finish = asyncio.Event()
+    finished = asyncio.Event()
+    releases: list[tuple[bool, bool, bool]] = []
+    loop = asyncio.get_running_loop()
+    began = loop.time()
+    stages: list[tuple[str, float]] = []
+    primary: BaseException | None = None
+
+    def stage(name: str) -> None:
+        stages.append((name, round(loop.time() - began, 6)))
+
+    def describe_task(task) -> str:
+        if task.cancelled():
+            return "cancelled"
+        if task.done():
+            error = task.exception()
+            return "completed" if error is None else "".join(traceback.format_exception(error))
+        frames: list[str] = []
+        awaited = task.get_coro()
+        while awaited is not None:
+            frame = getattr(awaited, "cr_frame", None) or getattr(awaited, "gi_frame", None)
+            if frame is not None:
+                frames.append(f"{frame.f_code.co_filename}:{frame.f_lineno}:{frame.f_code.co_name}")
+            awaited = getattr(awaited, "cr_await", None) or getattr(awaited, "gi_yieldfrom", None)
+        return "pending: " + " -> ".join(frames)
+
+    def diagnostic() -> str:
+        worker_frames = sys._current_frames()
+        workers = [
+            "".join(traceback.format_stack(worker_frames[thread.ident]))
+            for thread in factory._executor._threads
+            if thread.ident in worker_frames
+        ]
+        return (
+            f"lifecycle stages={stages}; elapsed={loop.time() - began:.6f}; "
+            f"entered={entered.is_set()}; cancelled={cancelled.is_set()}; "
+            f"finished={finished.is_set()}; factory_closed={factory._closed}; "
+            f"transaction_locked={factory._transaction_lock.locked()}; "
+            f"stop_requested={production._stop_requested}; releases={releases}; "
+            f"starting={describe_task(starting)}; "
+            f"stopping={None if stopping is None else describe_task(stopping)}; "
+            f"owned SQL worker stacks={workers}"
+        )
+
+    class BlockedExpiry:
+        async def drain_before_ready(self) -> None:
+            stage("initial_drain_enter")
+            await expiry.drain_before_ready()
+            stage("initial_drain_returned")
+            try:
+                stage("second_factory_enter_requested")
+                async with factory():
+                    stage("second_factory_entered")
+                    entered.set()
+                    try:
+                        await asyncio.Event().wait()
+                    finally:
+                        stage("blocked_drain_cancelled")
+                        cancelled.set()
+                        await allow_finish.wait()
+            finally:
+                stage("blocked_drain_finished")
+                finished.set()
+
+        async def run_periodically(self, stop) -> None:
+            pytest.fail("stopped startup must not run expiry worker")
+
+    production.identity_lifecycle.prepared_mutations = BlockedExpiry()
+    lease_type = type(production.core_process_lease)
+    original_release = lease_type.release_after_shutdown
+    starting = asyncio.create_task(production.start())
+    stage("starting_created")
+
+    def release_lease(lease) -> None:
+        if lease is production.core_process_lease:
+            stage("lease_release")
+            releases.append((starting.done(), finished.is_set(), factory._closed))
+        original_release(lease)
+
+    monkeypatch.setattr(lease_type, "release_after_shutdown", release_lease)
+    stopping = None
+    try:
+        async with asyncio.timeout(2):
+            await entered.wait()
+            stage("stop_requested")
+            stopping = asyncio.create_task(production.stop())
+            await cancelled.wait()
+            production.core_process_lease.require_held()
+            assert not factory._closed
+            assert not stopping.done()
+            allow_finish.set()
+            await stopping
+            with pytest.raises(asyncio.CancelledError):
+                await starting
+        assert releases == [(True, True, False)]
+        assert factory._closed
+    except BaseException as error:
+        primary = error
+        error.add_note(diagnostic())
+        raise
+    finally:
+        allow_finish.set()
+        outcomes = []
+        if stopping is not None:
+            outcomes.extend(await asyncio.gather(stopping, return_exceptions=True))
+        starting.cancel()
+        outcomes.extend(await asyncio.gather(starting, return_exceptions=True))
+        original_release(production.core_process_lease)
+        await factory.aclose()
+        stage("cleanup_complete")
+        print(f"lifecycle diagnostic stages={stages}; releases={releases}")
+        failures = [
+            result
+            for result in outcomes
+            if isinstance(result, BaseException) and not isinstance(result, asyncio.CancelledError)
+        ]
+        if failures:
+            if primary is not None:
+                for error in failures:
+                    primary.add_note(
+                        "observed task failure: " + "".join(traceback.format_exception(error))
+                    )
+            else:
+                raise BaseExceptionGroup("lifecycle task failures during cleanup", failures)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("fail_foundation_start", [False, True])
+async def test_production_retains_lease_when_expiry_shutdown_gate_fails(
+    migrated_sqlcipher_engine, clock, tmp_path: Path, monkeypatch, fail_foundation_start: bool
+) -> None:
+    factory = AsyncUnitOfWorkFactory(migrated_sqlcipher_engine.engine)
+    production = _build_production_container(
+        tmp_path=tmp_path, async_uow_factory=factory, clock=clock
+    )
+    assert production.identity_lifecycle is not None
+
+    async def fail_expiry_stop(supervisor) -> None:
+        assert not factory._closed
+        raise RuntimeError("synthetic expiry shutdown failure")
+
+    async def fail_recovery() -> None:
+        raise RuntimeError("synthetic foundation startup failure")
+
+    monkeypatch.setattr(
+        type(production.identity_lifecycle), "_stop_prepared_mutations_owned", fail_expiry_stop
+    )
+    if fail_foundation_start:
+        monkeypatch.setattr(production.startup_turn_recovery, "recover_before_ready", fail_recovery)
+    try:
+        if not fail_foundation_start:
+            await production.start()
+        with pytest.raises(RuntimeError, match="synthetic expiry shutdown failure"):
+            if fail_foundation_start:
+                await production.start()
+            else:
+                await production.stop()
+        production.core_process_lease.require_held()
+        with pytest.raises(RuntimeError, match="runtime_unhealthy"):
+            production.identity_lifecycle.require_ready()
+    finally:
+        await production.identity_lifecycle.stop()
+        production.core_process_lease.release_after_shutdown()
+        await factory.aclose()
 
 
 @pytest.mark.asyncio
@@ -752,6 +1381,9 @@ async def test_production_container_installs_task1_facades_on_foundation_uow_fac
         assert production.task1_identity is not None
         assert production.task1_identity.uow_factory is async_uow_factory
         assert production.core.sqlcipher_uow_factory is async_uow_factory
+        assert production.task1_identity.budget_guard is production.core.budget_guard
+        accounting_facade = async_uow_factory._repository_facades["provider_calls"]
+        assert accounting_facade.requires_settlement_authority(production.core.budget_guard) is True
         identity_services = production.task1_identity.identity_services
         assert identity_services.enrollments is not None
         assert identity_services.enrollment_mutations is not None
@@ -769,7 +1401,6 @@ async def test_production_container_installs_task1_facades_on_foundation_uow_fac
                 "subject_revocation_outbox",
                 "subject_revocation_effects",
                 "provider_calls",
-                "budget_reservations",
                 "enrollments",
                 "biometric_templates",
                 "admin_sessions",
@@ -817,6 +1448,14 @@ async def test_production_container_exposes_timer_runtime_and_startup_readiness(
         assert type(production.timer_runtime.service) is TimerService
         assert type(production.timer_runtime.repository) is SqlTimerRepository
         assert type(production.timer_lifecycle) is TimerRuntimeSupervisor
+        assert production.timer_lifecycle.runtime is production.timer_runtime
+        scheduler_probes = [
+            probe
+            for probe in production.require_operational_views().health._probes
+            if getattr(probe, "component", None) == "scheduler"
+        ]
+        assert len(scheduler_probes) == 1
+        assert scheduler_probes[0].dependencies == (production.timer_lifecycle,)
         assert not hasattr(production.timer_runtime, "action_provider")
 
         assert production.readiness_dependencies == (
@@ -831,6 +1470,7 @@ async def test_production_container_exposes_timer_runtime_and_startup_readiness(
         started = True
 
         production.timer_lifecycle.require_ready()
+        assert (await scheduler_probes[0].snapshot()).status == "healthy"
         for dependency in production.readiness_dependencies:
             dependency.require_ready()
     finally:
@@ -889,6 +1529,78 @@ async def test_production_container_wires_c22_resilience_boundaries_without_clai
 
 
 @pytest.mark.asyncio
+async def test_production_container_wires_fresh_restore_boundary(
+    migrated_sqlcipher_engine,
+    clock,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from tuntun_core.adapters.sqlcipher import fresh_mac_restore
+    from tuntun_core.adapters.sqlcipher.fresh_mac_restore import SqlCipherFreshMacRestoreBoundary
+
+    def forbidden(*args, **kwargs):
+        raise AssertionError("construction must not open a restore SQL scope")
+
+    monkeypatch.setattr(fresh_mac_restore, "create_sqlcipher_engine", forbidden)
+    factory = AsyncUnitOfWorkFactory(migrated_sqlcipher_engine.engine)
+    production = None
+    try:
+        production = _build_production_container(
+            tmp_path=tmp_path,
+            async_uow_factory=factory,
+            clock=clock,
+        )
+        reconciler = production.startup_turn_recovery._data_lifecycle_reconciler
+        assert type(reconciler) is DataLifecycleStartupReconciler
+        switcher = reconciler._restore_switcher
+        assert type(switcher) is KeychainRestoreSwitcher
+        boundary = switcher._restore_boundary
+        assert type(boundary) is SqlCipherFreshMacRestoreBoundary
+        assert vars(boundary) == {}
+        inventory = reconciler._restore_stager._staging_inventory_path
+        assert switcher._database_path == inventory.parent / "tuntun.db"
+        assert switcher._database_path.is_relative_to(tmp_path)
+        assert production.core.sqlcipher_uow_factory is factory
+        assert not factory._closed
+    finally:
+        if production is not None:
+            production.core_process_lease.release_after_shutdown()
+        await factory.aclose()
+
+
+@pytest.mark.asyncio
+async def test_production_container_wires_startup_ownership_reconciler(
+    migrated_sqlcipher_engine,
+    clock,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    paths = _application_paths(tmp_path)
+    monkeypatch.setattr(sys.modules[__name__], "_application_paths", lambda ignored: paths)
+    async_uow_factory = AsyncUnitOfWorkFactory(migrated_sqlcipher_engine.engine)
+    production = None
+    try:
+        production = _build_production_container(
+            tmp_path=tmp_path,
+            async_uow_factory=async_uow_factory,
+            clock=clock,
+        )
+        lifecycle = production.startup_turn_recovery._data_lifecycle_reconciler
+        callback = lifecycle._ownership_reconcile
+        reconciler = callback.__self__
+        assert type(reconciler) is InstallationOwnershipReconciler
+        assert reconciler._factory is async_uow_factory
+        assert reconciler._database == paths.data / "tuntun.db"
+        assert reconciler._database == lifecycle._restore_switcher._database_path
+        assert not async_uow_factory._registration_closed
+        assert not async_uow_factory._closed
+    finally:
+        if production is not None:
+            production.core_process_lease.release_after_shutdown()
+        await async_uow_factory.aclose()
+
+
+@pytest.mark.asyncio
 async def test_production_container_exposes_action_memory_runtime_and_facades(
     migrated_sqlcipher_engine,
     clock,
@@ -932,12 +1644,40 @@ async def test_production_container_exposes_action_memory_runtime_and_facades(
             production.action_memory.memory_queries._child_memory_consents
             is production.task1_identity.identity_services.consents
         )
+        assert (
+            production.action_memory.memory_proposals._child_memory_consents
+            is production.task1_identity.identity_services.consents
+        )
+        assert (
+            production.action_memory.memory_proposals._child_authority_commitments._commitments.key_id
+            == keys.action_parameters.key_id
+        )
+        for action_name in MEMORY_ACTION_NAMES:
+            provider = production.action_memory.action_provider_registry.get(action_name).provider
+            assert type(provider) is MemoryLocalActionProvider
+            assert provider._decisions is production.action_memory.memory_proposals
+            assert provider._receipts is production.action_memory.action_receipts
+        for action_name in ("identity.enroll", "identity.enrollment.cancel"):
+            registration = production.action_memory.action_provider_registry.get(action_name)
+            assert registration.effect_kind == "database_local"
+            assert registration.replay_policy == "not_applicable"
+            assert type(registration.provider) is IdentityLocalActionProvider
+            assert (
+                registration.provider._enrollments
+                is production.task1_identity.identity_services.enrollments
+            )
+            assert registration.provider._receipts is production.action_memory.action_receipts
         for action_name in LIFECYCLE_ACTION_NAMES:
             provider = production.action_memory.action_provider_registry.get(action_name).provider
             assert type(provider) is LifecycleExternalActionProvider
             assert not hasattr(provider._memory_exports, "_action_results")
             assert not hasattr(provider._profile_exports, "_action_results")
             assert startup_lifecycle._profile_deletions is provider.profile_deletions
+            destroyer = provider.profile_deletions._profile_data
+            assert destroyer._budget_guard is production.core.budget_guard
+            assert destroyer._uow_factory is async_uow_factory
+            assert destroyer._clock is clock
+            assert provider.profile_deletions._source_integrity._uow_factory is async_uow_factory
         for action_name in BACKUP_ACTION_NAMES:
             provider = production.action_memory.action_provider_registry.get(action_name).provider
             assert type(provider) is BackupExternalActionProvider
@@ -1030,6 +1770,9 @@ async def test_production_container_build_registers_timer_provider_once_on_actio
             assert type(backup_provider._backups) is BackupService
             assert type(backup_provider._backups._catalog) is SqlManagedBackupCatalog
             assert type(backup_provider._backups._recipients) is SqlBackupRecipientRepository
+            assert backup_provider._backups._switcher._database_path == (
+                application_paths.data / container_module._PRODUCTION_DATABASE_NAME
+            )
             binding = ActionBinding(
                 household_id=uuid4(),
                 proposal_id=uuid4(),
@@ -1130,6 +1873,8 @@ async def test_default_simulated_guest_app_installs_concrete_offline_stack(
         engine = installed.composition.linear_engine
         assert engine is not None
         assert type(engine._offline_recognizer) is LocalAsrRecognizer
+        assert production.offline_asr_lifecycle._recognizer is engine._offline_recognizer
+        assert installed.composition.workflow._engine is engine
         assert type(engine._offline_actions) is OfflineActionRouter
         context_factory = installed.composition.workflow._turn_context_factory
         assert type(context_factory) is OfflineTurnRequestContextFactory
@@ -1288,6 +2033,21 @@ async def test_production_model_timer_proposal_executes_with_shared_parameter_ke
         )
         receipt_service = production.action_memory.provider_response_receipts
         receipt = receipt_service._build_receipt(route, response_commitment, now)
+        reservation = _valid_reservation(str(route.budget_reservation_id), str(route.attempt_id))
+        reservation["request_id"] = str(route.request_id)
+        provider_call = _valid_call(
+            reservation, identifier=str(uuid4()), authorization_id=str(route.authorization_id)
+        )
+        provider_call.update(
+            response_key=response_commitment.key_id,
+            response_hmac=response_commitment.value_b64,
+            outcome="succeeded",
+            phase="finished",
+            finished_at=utc_storage(now),
+        )
+        with migrated_sqlcipher_engine.engine.begin() as connection:
+            connection.exec_driver_sql(RESERVATION_SQL, reservation)
+            connection.exec_driver_sql(PROVIDER_CALL_SQL, provider_call)
         async with async_uow_factory() as uow:
             inserted = await uow.run_sync(
                 lambda transaction: receipt_service._repository.insert_in_transaction(
@@ -1347,24 +2107,103 @@ async def test_production_model_timer_proposal_executes_with_shared_parameter_ke
         await async_uow_factory.aclose()
 
 
+def test_guest_ptt_builder_has_closed_signature() -> None:
+    parameters = inspect.signature(ProductionContainer.build_guest_ptt).parameters
+    assert set(parameters) == {
+        "reachy",
+        "sqlcipher_uow_factory",
+        "task1_identity_key_provider",
+        "clock",
+        "price_catalog",
+        "budget_evidence",
+        "provider_defaults_path",
+    }
+    assert all(
+        parameter.kind is inspect.Parameter.KEYWORD_ONLY for parameter in parameters.values()
+    )
+    assert all(parameter.default is inspect.Parameter.empty for parameter in parameters.values())
+    ordinary = inspect.signature(ProductionContainer.build).parameters
+    assert ordinary["timer_prompt_player"].default is inspect.Parameter.empty
+
+
 @pytest.mark.asyncio
+@pytest.mark.parametrize("authority_kind", ("exact", "duck", "subclass"))
+async def test_guest_ptt_builder_requires_exact_authority(
+    migrated_sqlcipher_engine,
+    clock,
+    tmp_path: Path,
+    authority_kind: str,
+) -> None:
+    class DerivedAuthority(ReachyLivePttSafetyAuthority):
+        pass
+
+    authority = {
+        "exact": ReachyLivePttSafetyAuthority,
+        "duck": _ReachyStartupSafety,
+        "subclass": DerivedAuthority,
+    }[authority_kind]()
+    factory = AsyncUnitOfWorkFactory(migrated_sqlcipher_engine.engine)
+    application_paths = _application_paths(tmp_path)
+    production = None
+    try:
+        with installed_test_production_openai_runtime_identity(container_module, application_paths):
+            kwargs = dict(
+                reachy=authority,
+                sqlcipher_uow_factory=factory,
+                task1_identity_key_provider=StaticTask1IdentityKeyProvider(),
+                clock=clock,
+                price_catalog=_price_catalog(),
+                budget_evidence=_budget_evidence(clock),
+                provider_defaults_path=_provider_defaults_path(tmp_path),
+            )
+            if authority_kind != "exact":
+                with pytest.raises(TypeError):
+                    ProductionContainer.build_guest_ptt(**kwargs)
+                return
+            production = ProductionContainer.build_guest_ptt(**kwargs)
+        assert production.timer_runtime is None and production.timer_lifecycle is None
+        assert production.task1_identity.uow_factory is factory
+        assert production.startup_turn_recovery.process_lease is production.core_process_lease
+        assert production.readiness_dependencies == (
+            production.identity_lifecycle,
+            production.budget_lifecycle,
+        )
+        assert production.action_memory.action_provider_registry.action_names() == (
+            PRODUCTION_ACTION_PROVIDER_NAMES - {"timer.create", "timer.cancel"}
+        )
+        assert not any(
+            getattr(probe, "component", None) == "scheduler"
+            for probe in production.require_operational_views().health._probes
+        )
+    finally:
+        if production is not None:
+            await production.stop()
+        await factory.aclose()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("player", (None, object()), ids=("null", "wrong-object"))
 async def test_production_build_fails_closed_before_timer_provider_without_prompt_player(
     migrated_sqlcipher_engine,
     clock,
     tmp_path: Path,
+    player,
 ) -> None:
     async_uow_factory = AsyncUnitOfWorkFactory(migrated_sqlcipher_engine.engine)
     _ensure_timer_schema(async_uow_factory)
     try:
         application_paths = _application_paths(tmp_path)
-        with installed_test_production_openai_runtime_identity(
-            container_module,
-            application_paths,
-        ), pytest.raises(TypeError, match="timer_prompt_player_required"):
+        with (
+            installed_test_production_openai_runtime_identity(
+                container_module,
+                application_paths,
+            ),
+            pytest.raises(TypeError, match="timer_prompt_player_required"),
+        ):
             ProductionContainer.build(
                 reachy=_ReachyStartupSafety(),
                 sqlcipher_uow_factory=async_uow_factory,
-                timer_prompt_player=object(),
+                timer_prompt_player=player,
                 task1_identity_key_provider=StaticTask1IdentityKeyProvider(),
                 clock=clock,
                 price_catalog=_price_catalog(),
@@ -1385,10 +2224,13 @@ async def test_production_build_fails_closed_before_registration_when_timer_prom
     _ensure_timer_schema(async_uow_factory)
     try:
         application_paths = _application_paths(tmp_path)
-        with installed_test_production_openai_runtime_identity(
-            container_module,
-            application_paths,
-        ), pytest.raises(ValueError, match="offline prompt asset unknown"):
+        with (
+            installed_test_production_openai_runtime_identity(
+                container_module,
+                application_paths,
+            ),
+            pytest.raises(ValueError, match="offline prompt asset unknown"),
+        ):
             ProductionContainer.build(
                 reachy=_ReachyStartupSafety(),
                 sqlcipher_uow_factory=async_uow_factory,
@@ -1404,7 +2246,10 @@ async def test_production_build_fails_closed_before_registration_when_timer_prom
 
 
 @pytest.mark.asyncio
-async def test_production_container_starts_foundation_before_timer_and_stops_in_reverse() -> None:
+async def test_production_container_starts_foundation_before_timer_and_stops_in_reverse(
+    monkeypatch: pytest.MonkeyPatch,
+    clock,
+) -> None:
     events: list[str] = []
     lease = object()
     reconciler = object()
@@ -1456,8 +2301,17 @@ async def test_production_container_starts_foundation_before_timer_and_stops_in_
     budget_lifecycle = _BudgetLifecycle(reconciler, startup_turn_recovery)
     identity_lifecycle = _IdentityLifecycle()
     timer_lifecycle = _TimerLifecycle()
+
+    async def offline_start(self) -> None:
+        events.append("offline.start")
+
+    async def offline_stop(self) -> None:
+        events.append("offline.stop")
+
+    monkeypatch.setattr(OfflineAsrStatusLifecycle, "start", offline_start)
+    monkeypatch.setattr(OfflineAsrStatusLifecycle, "stop", offline_stop)
     production = ProductionContainer(
-        core=object(),
+        core=SimpleNamespace(clock=clock),
         turn_coordinator=None,
         session_manager=None,
         core_process_lease=lease,
@@ -1483,6 +2337,8 @@ async def test_production_container_starts_foundation_before_timer_and_stops_in_
         "identity.start",
         "budget.start",
         "timer.start",
+        "offline.start",
+        "offline.stop",
         "timer.stop",
         "budget.stop",
         "identity.stop:True",
@@ -1490,7 +2346,196 @@ async def test_production_container_starts_foundation_before_timer_and_stops_in_
 
 
 @pytest.mark.asyncio
-async def test_production_container_orders_privacy_after_foundation_and_before_timer() -> None:
+async def test_production_container_cleans_up_when_offline_asr_start_fails(
+    monkeypatch: pytest.MonkeyPatch,
+    clock,
+) -> None:
+    events: list[str] = []
+    lease = object()
+    reconciler = object()
+
+    class _StartupRecovery:
+        def __init__(self, process_lease) -> None:
+            self.process_lease = process_lease
+
+    startup_turn_recovery = _StartupRecovery(lease)
+
+    class _BudgetLifecycle:
+        def __init__(self, reconciler_, startup_turn_recovery_) -> None:
+            self.reconciler = reconciler_
+            self.startup_recovery = startup_turn_recovery_
+
+        async def start(self) -> None:
+            events.append("budget.start")
+
+        async def stop(self) -> None:
+            events.append("budget.stop")
+
+        def require_ready(self) -> None:
+            events.append("budget.ready")
+
+    async def offline_start(self) -> None:
+        events.append("offline.start")
+        raise RuntimeError("offline_start_failed")
+
+    async def offline_stop(self) -> None:
+        events.append("offline.stop")
+
+    monkeypatch.setattr(OfflineAsrStatusLifecycle, "start", offline_start)
+    monkeypatch.setattr(OfflineAsrStatusLifecycle, "stop", offline_stop)
+    budget_lifecycle = _BudgetLifecycle(reconciler, startup_turn_recovery)
+    production = ProductionContainer(
+        core=SimpleNamespace(clock=clock),
+        turn_coordinator=None,
+        session_manager=None,
+        core_process_lease=lease,
+        budget_reconciler=reconciler,
+        startup_turn_recovery=startup_turn_recovery,
+        budget_lifecycle=budget_lifecycle,
+    )
+
+    with pytest.raises(RuntimeError, match="offline_start_failed"):
+        await production.start()
+
+    assert events == [
+        "budget.start",
+        "offline.start",
+        "offline.stop",
+        "budget.stop",
+    ]
+
+
+@pytest.mark.asyncio
+async def test_concurrent_container_stops_drain_offline_probe_before_foundation(
+    monkeypatch: pytest.MonkeyPatch,
+    clock,
+) -> None:
+    entered = threading.Event()
+    release = threading.Event()
+    returned = threading.Event()
+    lease = object()
+    reconciler = object()
+
+    class _StartupRecovery:
+        def __init__(self, process_lease) -> None:
+            self.process_lease = process_lease
+
+    startup_turn_recovery = _StartupRecovery(lease)
+
+    class _BudgetLifecycle:
+        def __init__(self, reconciler_, startup_turn_recovery_) -> None:
+            self.reconciler = reconciler_
+            self.startup_recovery = startup_turn_recovery_
+            self.stop_calls = 0
+
+        async def start(self) -> None:
+            return None
+
+        async def stop(self) -> None:
+            assert returned.is_set(), "foundation stopped before offline probe drained"
+            self.stop_calls += 1
+
+        def require_ready(self) -> None:
+            return None
+
+    def inspect_readiness(self) -> bool:
+        entered.set()
+        assert release.wait(1.0), "synthetic offline probe was not released"
+        returned.set()
+        return True
+
+    monkeypatch.setattr(LocalAsrRecognizer, "inspect_readiness", inspect_readiness)
+    budget_lifecycle = _BudgetLifecycle(reconciler, startup_turn_recovery)
+    production = ProductionContainer(
+        core=SimpleNamespace(clock=clock),
+        turn_coordinator=None,
+        session_manager=None,
+        core_process_lease=lease,
+        budget_reconciler=reconciler,
+        startup_turn_recovery=startup_turn_recovery,
+        budget_lifecycle=budget_lifecycle,
+    )
+    production.offline_asr_lifecycle.bind(object.__new__(LocalAsrRecognizer))
+    await production.start()
+    async with asyncio.timeout(1.0):
+        while not entered.is_set():
+            await asyncio.sleep(0)
+
+    first_stop = asyncio.create_task(production.stop())
+    second_stop = asyncio.create_task(production.stop())
+    await asyncio.sleep(0)
+    assert not first_stop.done()
+    assert not second_stop.done()
+    assert budget_lifecycle.stop_calls == 0
+    release.set()
+    await asyncio.wait_for(asyncio.gather(first_stop, second_stop), timeout=1.0)
+    assert returned.is_set()
+    assert budget_lifecycle.stop_calls == 2
+    with pytest.raises(RuntimeError, match="offline_asr_status_stopped"):
+        production.offline_asr_lifecycle.bind(None)
+
+
+@pytest.mark.asyncio
+async def test_container_stop_preserves_offline_cancellation_over_later_timer_failure(
+    monkeypatch: pytest.MonkeyPatch,
+    clock,
+) -> None:
+    lease = object()
+    reconciler = object()
+
+    class _StartupRecovery:
+        def __init__(self, process_lease) -> None:
+            self.process_lease = process_lease
+
+    startup_turn_recovery = _StartupRecovery(lease)
+
+    class _BudgetLifecycle:
+        def __init__(self, reconciler_, startup_turn_recovery_) -> None:
+            self.reconciler = reconciler_
+            self.startup_recovery = startup_turn_recovery_
+
+        async def stop(self) -> None:
+            return None
+
+        def require_ready(self) -> None:
+            return None
+
+    class _TimerLifecycle:
+        runtime = object()
+
+        async def stop(self) -> None:
+            raise RuntimeError("timer_stop_failed")
+
+        def require_ready(self) -> None:
+            return None
+
+    async def offline_stop(self) -> None:
+        raise asyncio.CancelledError
+
+    monkeypatch.setattr(OfflineAsrStatusLifecycle, "stop", offline_stop)
+    budget_lifecycle = _BudgetLifecycle(reconciler, startup_turn_recovery)
+    timer_lifecycle = _TimerLifecycle()
+    production = ProductionContainer(
+        core=SimpleNamespace(clock=clock),
+        turn_coordinator=None,
+        session_manager=None,
+        core_process_lease=lease,
+        budget_reconciler=reconciler,
+        startup_turn_recovery=startup_turn_recovery,
+        budget_lifecycle=budget_lifecycle,
+        timer_runtime=timer_lifecycle.runtime,
+        timer_lifecycle=timer_lifecycle,
+    )
+
+    with pytest.raises(asyncio.CancelledError):
+        await production.stop()
+
+
+@pytest.mark.asyncio
+async def test_production_container_orders_privacy_after_foundation_and_before_timer(
+    monkeypatch: pytest.MonkeyPatch,
+    clock,
+) -> None:
     events: list[str] = []
     lease = object()
     reconciler = object()
@@ -1562,8 +2607,17 @@ async def test_production_container_orders_privacy_after_foundation_and_before_t
         supervisor=object(),
         lifecycle=privacy_lifecycle,
     )
+
+    async def offline_start(self) -> None:
+        events.append("offline.start")
+
+    async def offline_stop(self) -> None:
+        events.append("offline.stop")
+
+    monkeypatch.setattr(OfflineAsrStatusLifecycle, "start", offline_start)
+    monkeypatch.setattr(OfflineAsrStatusLifecycle, "stop", offline_stop)
     production = ProductionContainer(
-        core=object(),
+        core=SimpleNamespace(clock=clock),
         turn_coordinator=None,
         session_manager=None,
         core_process_lease=lease,
@@ -1592,6 +2646,8 @@ async def test_production_container_orders_privacy_after_foundation_and_before_t
         "budget.start",
         "privacy.start",
         "timer.start",
+        "offline.start",
+        "offline.stop",
         "timer.stop",
         "privacy.stop",
         "budget.stop",
@@ -1600,7 +2656,7 @@ async def test_production_container_orders_privacy_after_foundation_and_before_t
 
 
 @pytest.mark.asyncio
-async def test_production_container_cleans_up_privacy_if_timer_start_fails() -> None:
+async def test_production_container_cleans_up_privacy_if_timer_start_fails(clock) -> None:
     events: list[str] = []
     lease = object()
     reconciler = object()
@@ -1674,7 +2730,7 @@ async def test_production_container_cleans_up_privacy_if_timer_start_fails() -> 
         lifecycle=privacy_lifecycle,
     )
     production = ProductionContainer(
-        core=object(),
+        core=SimpleNamespace(clock=clock),
         turn_coordinator=None,
         session_manager=None,
         core_process_lease=lease,
@@ -1703,7 +2759,7 @@ async def test_production_container_cleans_up_privacy_if_timer_start_fails() -> 
 
 
 @pytest.mark.asyncio
-async def test_production_container_cleans_up_foundation_if_timer_start_fails() -> None:
+async def test_production_container_cleans_up_foundation_if_timer_start_fails(clock) -> None:
     events: list[str] = []
     lease = object()
     reconciler = object()
@@ -1757,7 +2813,7 @@ async def test_production_container_cleans_up_foundation_if_timer_start_fails() 
     identity_lifecycle = _IdentityLifecycle()
     timer_lifecycle = _TimerLifecycle()
     production = ProductionContainer(
-        core=object(),
+        core=SimpleNamespace(clock=clock),
         turn_coordinator=None,
         session_manager=None,
         core_process_lease=lease,

@@ -4,14 +4,15 @@ from __future__ import annotations
 
 import asyncio
 from collections import deque
-from collections.abc import AsyncIterator, Awaitable, Coroutine
+from collections.abc import AsyncIterator, Awaitable, Callable, Coroutine
 from contextlib import suppress
 from copy import deepcopy
 from dataclasses import dataclass
 from enum import StrEnum
+from inspect import CORO_CREATED, getcoroutinestate, iscoroutine
 from math import isfinite
 from sys import exception as active_exception
-from typing import Any, cast
+from typing import TYPE_CHECKING, Any, cast
 from uuid import UUID
 from weakref import WeakKeyDictionary
 
@@ -41,6 +42,7 @@ from tuntun_contracts.poc.framing import (
 )
 from tuntun_contracts.speech import SpeechChunk
 
+from ..privacy.operation_lifetime import CompletionTicket, CoverageFaultCode, OperationAttachments
 from .deadlines import (
     DeadlineCleanupIncomplete,
     DeadlineClockError,
@@ -61,6 +63,9 @@ from .ports import (
     PttSendCommit,
     VoiceTurnPort,
 )
+
+if TYPE_CHECKING:
+    from .ptt_execution import PttExecutionPhase
 
 _HANDSHAKE_SECONDS = 5.0
 _CAPTURE_TRANSITION_SECONDS = 2.0
@@ -283,6 +288,11 @@ async def _close_iterator(iterator: object) -> None:
         await closer()
 
 
+def _close_unstarted(operation: Awaitable[Any]) -> None:
+    if iscoroutine(operation) and getcoroutinestate(operation) == CORO_CREATED:
+        operation.close()
+
+
 class CorePttSessionSupervisor:
     """Own every task and mutable buffer for exactly one Core PTT session."""
 
@@ -295,6 +305,7 @@ class CorePttSessionSupervisor:
         pipeline: VoiceTurnPort,
         provider_cancellation: ProviderCancellationPort,
         clock: MonotonicClock,
+        execution: PttExecutionPhase | None = None,
     ) -> None:
         terminal_input = input_mode is PttInputMode.CORE_TERMINAL_TOGGLE
         if (
@@ -313,7 +324,11 @@ class CorePttSessionSupervisor:
         self._bridge = bridge
         self._pipeline = pipeline
         self._provider_cancellation = provider_cancellation
-        self._deadlines = DeadlineGuard(clock)
+        self._execution = execution
+        self._operation_attachments: OperationAttachments | None = (
+            execution.attachments if execution is not None else None
+        )
+        self._deadlines = DeadlineGuard(clock, operation_attachments=self._operation_attachments)
         self._started = False
         self._bridge_closed = False
         self._bridge_close_complete = True
@@ -328,6 +343,7 @@ class CorePttSessionSupervisor:
             WeakKeyDictionary()
         )
         self._provider_task: asyncio.Task[_Outcome[bytearray]] | None = None
+        self._provider_disposal_ticket: CompletionTicket | None = None
         self._provider_result_wiped = False
         self._late_provider_cleanup_registered = False
         self._child_fatal: BaseException | None = None
@@ -370,10 +386,14 @@ class CorePttSessionSupervisor:
         teardown_fatal: BaseException | None = None
         outcome = PttSessionOutcome.CLEANUP_INCOMPLETE
         try:
+            if self._execution is not None:
+                self._execution.bind_supervisor(turn_id=turn_id, supervisor=self)
             total_deadline = self._deadlines.deadline_after(_TURN_SECONDS)
             self._spawn(self._writer(), "core-ptt-writer")
             self._spawn(self._reader(), "core-ptt-reader")
             self._spawn(self._heartbeat(), "core-ptt-heartbeat")
+            if self._interrupt.is_set():
+                self._raise_interrupt()
             outcome = await self._run_turn(total_deadline)
         except asyncio.CancelledError as error:
             if _cancellation_requested():
@@ -440,19 +460,42 @@ class CorePttSessionSupervisor:
                 _detach_exception(cleanup_error)
                 outcome = PttSessionOutcome.CLEANUP_INCOMPLETE
         finally:
-            teardown_task = asyncio.create_task(
-                _capture(self._teardown()),
-                name="core-ptt-final-teardown",
-            )
-            teardown_outcome, cancelled = await self._finish_despite_cancellation(
-                teardown_task,
-                first=cancelled,
-            )
+            try:
+                teardown_task = self._create_captured_task(
+                    self._teardown(), name="core-ptt-final-teardown"
+                )
+            except BaseException as error:
+                if isinstance(error, asyncio.CancelledError) and cancelled is None:
+                    cancelled = error
+                elif _is_scalar_fatal(error):
+                    teardown_fatal = error
+                else:
+                    _detach_exception(error)
+                outcome = PttSessionOutcome.CLEANUP_INCOMPLETE
+                teardown_outcome = await _capture(self._teardown())
+            else:
+                try:
+                    teardown_outcome, cancelled = await self._finish_despite_cancellation(
+                        teardown_task, first=cancelled
+                    )
+                except BaseException as error:
+                    self._coverage_failed(CoverageFaultCode.SOURCE_CLOSE_UNPROVEN)
+                    if isinstance(error, asyncio.CancelledError) and cancelled is None:
+                        cancelled = error
+                    elif _is_scalar_fatal(error):
+                        teardown_fatal = error
+                    else:
+                        _detach_exception(error)
+                    teardown_outcome = await _capture(self._teardown())
             teardown_complete = teardown_outcome.value is True
             if teardown_outcome.error is not None:
+                if isinstance(teardown_outcome.error, asyncio.CancelledError) and cancelled is None:
+                    cancelled = teardown_outcome.error
                 if _is_scalar_fatal(teardown_outcome.error):
                     teardown_fatal = teardown_outcome.error
                 teardown_complete = False
+            if teardown_outcome.error is not None:
+                self._coverage_failed(CoverageFaultCode.SOURCE_CLOSE_UNPROVEN)
             if not teardown_complete and cancelled is None:
                 outcome = PttSessionOutcome.CLEANUP_INCOMPLETE
         self._accept_child_failures = False
@@ -492,11 +535,8 @@ class CorePttSessionSupervisor:
         *,
         first: asyncio.CancelledError | None,
     ) -> tuple[PttSessionOutcome, asyncio.CancelledError | None]:
-        cleanup_task = self._track(
-            asyncio.create_task(
-                self._cleanup(failure),
-                name="core-ptt-session-cleanup",
-            )
+        cleanup_task = self._create_task(
+            self._cleanup(failure), name="core-ptt-session-cleanup", track=True
         )
         while not cleanup_task.done():
             try:
@@ -536,11 +576,146 @@ class CorePttSessionSupervisor:
         coroutine: Coroutine[Any, Any, object],
         name: str,
     ) -> asyncio.Task[_Outcome[object]]:
-        task: asyncio.Task[_Outcome[object]] = asyncio.create_task(
-            _capture(coroutine),
-            name=name,
-        )
-        return self._track(task, report_child=True)
+        return self._create_captured_task(coroutine, name=name, track=True, report_child=True)
+
+    def _coverage_failed(self, code: CoverageFaultCode) -> None:
+        if self._operation_attachments is not None:
+            with suppress(BaseException):
+                self._operation_attachments.coverage_failed(code=code)
+
+    def _retain_completion(self, task: asyncio.Future[Any]) -> CompletionTicket | None:
+        if self._operation_attachments is None:
+            return None
+        try:
+            return self._operation_attachments.retain(task, completion=True)
+        except BaseException:
+            self._coverage_failed(CoverageFaultCode.ATTACHMENT_FAILED)
+            return None
+
+    def _retain_candidate(self, operation: Awaitable[Any], *, source_close: bool = False) -> None:
+        if isinstance(operation, asyncio.Future):
+            self._deadlines._ensure_attached_future(
+                operation, before_start=self._register_source_close if source_close else None
+            )
+
+    def _register_source_close(self, task: asyncio.Future[Any]) -> None:
+        def settled(done: asyncio.Future[Any]) -> None:
+            try:
+                result = done.result()
+            except BaseException:
+                self._coverage_failed(CoverageFaultCode.SOURCE_CLOSE_UNPROVEN)
+                return
+            if isinstance(result, _Outcome) and result.error is not None:
+                self._coverage_failed(CoverageFaultCode.SOURCE_CLOSE_UNPROVEN)
+
+        self._completion_callback(task, settled)
+
+    def _process_completion(
+        self, ticket: CompletionTicket | None, process: Callable[[], None]
+    ) -> None:
+        started = False
+
+        def finish(scoped: OperationAttachments) -> None:
+            nonlocal started
+            started = True
+            process()
+
+        try:
+            if ticket is None:
+                started = True
+                process()
+            else:
+                ticket.finish(finish)
+        except BaseException as error:
+            self._coverage_failed(CoverageFaultCode.COMPLETION_PROCESSING_FAILED)
+            if not started:
+                process()
+            _detach_exception(error)
+
+    def _completion_callback[T](
+        self, task: asyncio.Future[T], process: Callable[[asyncio.Future[T]], None]
+    ) -> None:
+        ticket = self._retain_completion(task)
+
+        def completed(done: asyncio.Future[T]) -> None:
+            self._process_completion(ticket, lambda: process(done))
+
+        self._install_callback(task, completed)
+
+    def _install_callback[T](
+        self, task: asyncio.Future[T], callback: Callable[[asyncio.Future[T]], None]
+    ) -> None:
+        try:
+            task.add_done_callback(callback)
+        except BaseException:
+            self._coverage_failed(CoverageFaultCode.CALLBACK_REGISTRATION)
+            asyncio.Future.add_done_callback(task, callback)
+
+    def _create_task[T](
+        self,
+        coroutine: Coroutine[Any, Any, T],
+        *,
+        name: str | None = None,
+        track: bool = False,
+        report_child: bool = False,
+        before_start: Callable[[asyncio.Task[T]], None] | None = None,
+        on_unstarted: Callable[[], None] | None = None,
+    ) -> asyncio.Task[T]:
+        def register(task: asyncio.Task[T]) -> None:
+            if on_unstarted is not None:
+                self._completion_callback(task, lambda done: on_unstarted())
+            if track:
+                self._track(task, report_child=report_child)
+            if before_start is not None:
+                before_start(task)
+
+        try:
+            return self._deadlines._create_attached_task(
+                coroutine, name=name, before_start=register
+            )
+        except BaseException:
+            coroutine.close()
+            if on_unstarted is not None:
+                on_unstarted()
+            raise
+
+    def _create_captured_task[T](
+        self,
+        coroutine: Coroutine[Any, Any, T],
+        *,
+        name: str,
+        track: bool = False,
+        report_child: bool = False,
+        before_start: Callable[[asyncio.Task[_Outcome[T]]], None] | None = None,
+        on_unstarted: Callable[[], None] | None = None,
+    ) -> asyncio.Task[_Outcome[T]]:
+        started = False
+
+        async def capture() -> _Outcome[T]:
+            nonlocal started
+            started = True
+            return await _capture(coroutine)
+
+        def close_unstarted(done: asyncio.Future[_Outcome[T]]) -> None:
+            if not started:
+                coroutine.close()
+                if on_unstarted is not None:
+                    on_unstarted()
+
+        def register(task: asyncio.Task[_Outcome[T]]) -> None:
+            self._completion_callback(task, close_unstarted)
+            if before_start is not None:
+                before_start(task)
+
+        try:
+            return self._create_task(
+                capture(), name=name, track=track, report_child=report_child, before_start=register
+            )
+        except BaseException:
+            coroutine.close()
+            if on_unstarted is not None:
+                on_unstarted()
+            raise
 
     def _track[T](
         self,
@@ -551,7 +726,8 @@ class CorePttSessionSupervisor:
         self._register_completion_time(task)
         self._tasks.add(task)
 
-        def settled(completed: asyncio.Task[T]) -> None:
+        def settled(completed: asyncio.Future[T]) -> None:
+            assert isinstance(completed, asyncio.Task)
             self._tasks.discard(completed)
             if completed.cancelled():
                 return
@@ -573,7 +749,7 @@ class CorePttSessionSupervisor:
             ):
                 self._record_child_failure(result.error)
 
-        task.add_done_callback(settled)
+        self._completion_callback(task, settled)
         return task
 
     def _record_child_failure(self, error: BaseException) -> None:
@@ -598,7 +774,7 @@ class CorePttSessionSupervisor:
         def record_completion(completed: asyncio.Future[Any]) -> None:
             self._completion_times[completed] = loop.time()
 
-        task.add_done_callback(record_completion)
+        self._completion_callback(task, record_completion)
 
     async def _run_turn(self, total_deadline: float) -> PttSessionOutcome:
         handshake_deadline = min(
@@ -638,15 +814,24 @@ class CorePttSessionSupervisor:
                 PttErrorReason.CAPTURE_FAILED,
             ) from None
 
-        provider_deadline = min(
-            self._deadlines.deadline_after(_PROVIDER_SECONDS),
-            total_deadline,
-        )
-        self._provider_task = asyncio.create_task(
-            _capture(self._collect_playback(captured)),
-            name="core-ptt-provider",
-        )
-        self._register_completion_time(self._provider_task)
+        def retain_provider(task: asyncio.Task[_Outcome[bytearray]]) -> None:
+            self._provider_disposal_ticket = self._retain_completion(task)
+            self._register_completion_time(task)
+
+        try:
+            provider_deadline = min(
+                self._deadlines.deadline_after(_PROVIDER_SECONDS),
+                total_deadline,
+            )
+            self._provider_task = self._create_captured_task(
+                self._collect_playback(captured),
+                name="core-ptt-provider",
+                before_start=retain_provider,
+                on_unstarted=captured.clear,
+            )
+        except BaseException:
+            captured.clear()
+            raise
         playback_claimed = False
         try:
             provider_outcome = await self._wait_task(
@@ -658,6 +843,7 @@ class CorePttSessionSupervisor:
             if type(provider_outcome.value) is not bytearray:
                 raise CorePttSessionError("provider-playback-rejected")
             playback = provider_outcome.value
+            self._playback = playback
             playback_claimed = True
         except DeadlineCleanupIncomplete:
             raise _SessionFailure(
@@ -695,10 +881,7 @@ class CorePttSessionSupervisor:
             ) from None
         finally:
             if self._provider_task is not None and self._provider_task.done():
-                if not playback_claimed:
-                    self._wipe_completed_provider_result(self._provider_task)
-                self._provider_task = None
-        self._playback = playback
+                self._finish_provider_result(self._provider_task, claimed=playback_claimed)
         await self._play(playback, total_deadline)
 
         cleanup_deadline = min(
@@ -852,7 +1035,7 @@ class CorePttSessionSupervisor:
                 PttSessionOutcome.CAPTURE_FAILED,
                 PttErrorReason.CAPTURE_FAILED,
             )
-        receive = asyncio.create_task(self._input.receive())
+        receive = self._create_task(self._input.receive())
         try:
             result = await self._wait_task(receive, deadline=deadline)
         except DeadlineExceeded:
@@ -918,8 +1101,8 @@ class CorePttSessionSupervisor:
         capture: asyncio.Task[bool] | None = None
         user_input: asyncio.Task[CorePttEvent] | None = None
         try:
-            capture = asyncio.create_task(self._capture_started.wait())
-            user_input = asyncio.create_task(self._input.receive())
+            capture = self._create_task(self._capture_started.wait())
+            user_input = self._create_task(self._input.receive())
 
             async def race() -> CorePttEvent | None:
                 if capture is None or user_input is None:
@@ -1036,6 +1219,7 @@ class CorePttSessionSupervisor:
                 try:
                     await _close_iterator(close_target)
                 except BaseException as error:
+                    self._coverage_failed(CoverageFaultCode.SOURCE_CLOSE_UNPROVEN)
                     close_failures.append(error)
             captured.clear()
 
@@ -1161,11 +1345,12 @@ class CorePttSessionSupervisor:
             await self._wait_operation(asyncio.shield(sent), deadline=deadline)
 
     async def _wait_operation[T](self, operation: Awaitable[T], *, deadline: float) -> T:
-        interrupt = asyncio.create_task(self._interrupt.wait())
-        work = asyncio.ensure_future(operation)
+        interrupt = self._create_task(self._interrupt.wait())
+        work = self._deadlines._ensure_attached_future(operation)
 
         async def race() -> T:
-            done, _ = await asyncio.wait({work, interrupt}, return_when=asyncio.FIRST_COMPLETED)
+            participants: set[asyncio.Future[Any]] = {work, interrupt}
+            done, _ = await asyncio.wait(participants, return_when=asyncio.FIRST_COMPLETED)
             if interrupt in done:
                 self._raise_interrupt()
             return work.result()
@@ -1184,12 +1369,27 @@ class CorePttSessionSupervisor:
         await self._wait_operation(event.wait(), deadline=deadline)
 
     async def _wait_task[T](self, task: asyncio.Task[T], *, deadline: float) -> T:
+        self._deadlines._ensure_attached_future(task)
         try:
             return await self._wait_operation(asyncio.shield(task), deadline=deadline)
         except BaseException:
             if task is self._provider_task:
-                self._wipe_completed_provider_result(task)
+                self._finish_provider_result(task)
             raise
+
+    def _finish_provider_result[T](self, task: asyncio.Future[T], *, claimed: bool = False) -> None:
+        if not task.done():
+            return
+        ticket = self._provider_disposal_ticket
+        self._provider_disposal_ticket = None
+
+        def dispose() -> None:
+            if not claimed:
+                self._wipe_completed_provider_result(task)
+            if self._provider_task is task:
+                self._provider_task = None
+
+        self._process_completion(ticket, dispose)
 
     def _wipe_completed_provider_result[T](self, task: asyncio.Future[T]) -> None:
         if self._provider_result_wiped or not task.done() or task.cancelled():
@@ -1217,11 +1417,9 @@ class CorePttSessionSupervisor:
         self._late_provider_cleanup_registered = True
 
         def settled(done: asyncio.Future[_Outcome[bytearray]]) -> None:
-            self._wipe_completed_provider_result(done)
-            if self._provider_task is done:
-                self._provider_task = None
+            self._finish_provider_result(done)
 
-        task.add_done_callback(settled)
+        self._install_callback(task, settled)
 
     def _raise_interrupt(self) -> None:
         if self._child_fatal is not None:
@@ -1326,6 +1524,7 @@ class CorePttSessionSupervisor:
                     active = None
                     continue
                 operation = self._bridge.send(encoded, priority=draft.priority)
+                self._retain_candidate(operation)
 
                 async def admit(
                     candidate: Awaitable[PttSendCommit] = operation,
@@ -1340,14 +1539,19 @@ class CorePttSessionSupervisor:
                         self._final_ack_committed.set()
                     return resolution
 
-                send_task = self._track(
-                    asyncio.create_task(
-                        admit(),
-                        name="core-ptt-wire-send",
-                    )
+                def close_unstarted_send(
+                    candidate: Awaitable[PttSendCommit] = operation,
+                ) -> None:
+                    _close_unstarted(candidate)
+
+                send_task = self._create_task(
+                    admit(),
+                    name="core-ptt-wire-send",
+                    track=True,
+                    on_unstarted=close_unstarted_send,
                 )
                 active_send = send_task
-                output_latched = asyncio.create_task(
+                output_latched = self._create_task(
                     (
                         self._all_output_closed.wait()
                         if draft.priority
@@ -1637,6 +1841,22 @@ class CorePttSessionSupervisor:
             self._set_signal(_Signal.CLOCK_FAILED)
 
     def _set_signal(self, signal: _Signal, *, triggered_at: float | None = None) -> None:
+        hard_stop = self._latch_signal(signal, triggered_at=triggered_at)
+        self._spawn(
+            self._lane.latch_cleanup(poisoned=hard_stop),
+            "core-ptt-output-latch-cleanup",
+        )
+        if hard_stop:
+            self._begin_bridge_close_once()
+
+    def request_operation_cleanup(self, *, turn_id: UUID, triggered_at: float) -> None:
+        if type(turn_id) is not UUID or turn_id != self._turn_id:
+            raise CorePttSessionError("core-ptt-cleanup-turn")
+        if type(triggered_at) is not float or not isfinite(triggered_at):
+            raise CorePttSessionError("core-ptt-cleanup-timestamp")
+        self._latch_signal(_Signal.CLEANUP, triggered_at=triggered_at)
+
+    def _latch_signal(self, signal: _Signal, *, triggered_at: float | None = None) -> bool:
         self._latch_cleanup_trigger_t0(triggered_at)
         self._normal_output_closed.set()
         hard_stop = signal in {
@@ -1654,13 +1874,8 @@ class CorePttSessionSupervisor:
             or (self._signal is _Signal.CLEANUP and hard_stop)
         ):
             self._signal = signal
-        self._spawn(
-            self._lane.latch_cleanup(poisoned=hard_stop),
-            "core-ptt-output-latch-cleanup",
-        )
         self._interrupt.set()
-        if hard_stop:
-            self._begin_bridge_close_once()
+        return hard_stop
 
     async def _cleanup(self, failure: _SessionFailure) -> PttSessionOutcome:
         if self._cleanup_started:
@@ -1690,33 +1905,35 @@ class CorePttSessionSupervisor:
         provider_close_fatal: BaseException | None = None
         abort_sent: asyncio.Task[None] | None = None
         if not poisoned and not transport_unusable:
-            abort_sent = self._track(
-                asyncio.create_task(
-                    self._send_control(
-                        PttControl.abort(self._turn_id, failure.reason),
-                        priority=True,
-                    ),
-                    name="core-ptt-abort-send",
-                )
+            abort_sent = self._create_task(
+                self._send_control(
+                    PttControl.abort(self._turn_id, failure.reason),
+                    priority=True,
+                ),
+                name="core-ptt-abort-send",
+                track=True,
             )
         provider_close: asyncio.Task[None] | None = None
         try:
             provider_close_operation = self._provider_cancellation.close_active_transport(
                 turn_id=self._turn_id
             )
+            self._retain_candidate(provider_close_operation, source_close=True)
 
             async def finish_provider_close(
                 candidate: Awaitable[None] = provider_close_operation,
             ) -> None:
                 await candidate
 
-            provider_close = self._track(
-                asyncio.create_task(
-                    finish_provider_close(),
-                    name="core-ptt-provider-close",
-                )
+            provider_close = self._create_task(
+                finish_provider_close(),
+                name="core-ptt-provider-close",
+                track=True,
+                before_start=self._register_source_close,
+                on_unstarted=lambda: _close_unstarted(provider_close_operation),
             )
         except BaseException as error:
+            self._coverage_failed(CoverageFaultCode.SOURCE_CLOSE_UNPROVEN)
             cleanup_complete = False
             if _is_scalar_fatal(error):
                 provider_close_fatal = error
@@ -1774,14 +1991,13 @@ class CorePttSessionSupervisor:
             await asyncio.wait_for(self._receipt.wait(), timeout=remaining)
             accepted = self._receipt_complete is True
             await self._prepare_final_ack()
-            ack_sent = self._track(
-                asyncio.create_task(
-                    self._send_control(
-                        PttControl.safety_ack(self._turn_id, accepted=accepted),
-                        priority=True,
-                    ),
-                    name="core-ptt-ack-send",
-                )
+            ack_sent = self._create_task(
+                self._send_control(
+                    PttControl.safety_ack(self._turn_id, accepted=accepted),
+                    priority=True,
+                ),
+                name="core-ptt-ack-send",
+                track=True,
             )
             if not await self._observe_task_until(
                 ack_sent,
@@ -1900,30 +2116,8 @@ class CorePttSessionSupervisor:
         loop = asyncio.get_running_loop()
         self._bridge_close_started_at = loop.time()
         self._bridge_close_deadline = self._bridge_close_started_at + _BRIDGE_CLOSE_SECONDS
-        try:
-            close_operation = self._bridge.close()
 
-            async def finish_close(
-                candidate: Awaitable[None] = close_operation,
-            ) -> None:
-                await candidate
-
-            close_task: asyncio.Task[_Outcome[None]] = self._track(
-                asyncio.create_task(
-                    _capture(finish_close()),
-                    name="core-ptt-bridge-close",
-                )
-            )
-        except BaseException as error:
-            self._bridge_close_complete = False
-            if _is_scalar_fatal(error):
-                self._bridge_close_fatal = error
-            else:
-                _detach_exception(error)
-            return None
-        self._bridge_close_task = close_task
-
-        def release_late_close(completed: asyncio.Task[_Outcome[None]]) -> None:
+        def release_late_close(completed: asyncio.Future[_Outcome[None]]) -> None:
             if self._accept_child_failures or self._bridge_close_task is not completed:
                 return
             self._bridge_close_task = None
@@ -1937,7 +2131,36 @@ class CorePttSessionSupervisor:
             if outcome.error is not None:
                 _detach_exception(outcome.error)
 
-        close_task.add_done_callback(release_late_close)
+        def register_close(task: asyncio.Task[_Outcome[None]]) -> None:
+            self._register_source_close(task)
+            self._completion_callback(task, release_late_close)
+
+        try:
+            close_operation = self._bridge.close()
+            self._retain_candidate(close_operation, source_close=True)
+
+            async def finish_close(
+                candidate: Awaitable[None] = close_operation,
+            ) -> None:
+                await candidate
+
+            close_task = self._create_captured_task(
+                finish_close(),
+                name="core-ptt-bridge-close",
+                track=True,
+                before_start=register_close,
+                on_unstarted=lambda: _close_unstarted(close_operation),
+            )
+        except BaseException as error:
+            self._coverage_failed(CoverageFaultCode.SOURCE_CLOSE_UNPROVEN)
+            self._bridge_close_complete = False
+            if _is_scalar_fatal(error):
+                self._bridge_close_fatal = error
+            else:
+                _detach_exception(error)
+            return None
+        self._bridge_close_task = close_task
+
         return close_task
 
     async def _teardown(self) -> bool:
@@ -1945,8 +2168,8 @@ class CorePttSessionSupervisor:
         _wipe(self._playback)
         self._begin_bridge_close_once()
         await self._discard_guard_transaction()
-        bridge_close = asyncio.create_task(
-            _capture(self._close_bridge_once(deadline=None)),
+        bridge_close = self._create_captured_task(
+            self._close_bridge_once(deadline=None),
             name="core-ptt-bridge-close-once",
         )
         await self._lane.stop()
@@ -1979,6 +2202,7 @@ class CorePttSessionSupervisor:
 
         def record_teardown_error(error: BaseException) -> None:
             nonlocal close_complete, fatal_error
+            self._coverage_failed(CoverageFaultCode.SOURCE_CLOSE_UNPROVEN)
             close_complete = False
             if fatal_error is None and _is_scalar_fatal(error):
                 fatal_error = error
@@ -1998,46 +2222,55 @@ class CorePttSessionSupervisor:
         if self._input is not None:
             try:
                 input_close_operation = self._input.close()
+                self._retain_candidate(input_close_operation, source_close=True)
 
                 async def finish_input_close(
                     candidate: Awaitable[None] = input_close_operation,
                 ) -> None:
                     await candidate
 
-                input_close = self._track(
-                    asyncio.create_task(
-                        _capture(finish_input_close()),
-                        name="core-ptt-input-close",
-                    )
+                input_close = self._create_captured_task(
+                    finish_input_close(),
+                    name="core-ptt-input-close",
+                    track=True,
+                    before_start=self._register_source_close,
+                    on_unstarted=lambda: _close_unstarted(input_close_operation),
                 )
             except BaseException as error:
+                self._coverage_failed(CoverageFaultCode.SOURCE_CLOSE_UNPROVEN)
                 record_teardown_error(error)
 
         pipeline_cleanup_complete = False
         pipeline_cleanup: asyncio.Task[_Outcome[bool]] | None = None
         try:
             pipeline_cleanup_operation = self._pipeline.observe_quarantine(deadline=deadline)
+            self._retain_candidate(pipeline_cleanup_operation, source_close=True)
 
             async def finish_pipeline_cleanup(
                 candidate: Awaitable[bool] = pipeline_cleanup_operation,
             ) -> bool:
                 return await candidate
 
-            pipeline_cleanup = self._track(
-                asyncio.create_task(
-                    _capture(finish_pipeline_cleanup()),
-                    name="core-ptt-pipeline-quarantine",
-                )
+            pipeline_cleanup = self._create_captured_task(
+                finish_pipeline_cleanup(),
+                name="core-ptt-pipeline-quarantine",
+                track=True,
+                before_start=self._register_source_close,
+                on_unstarted=lambda: _close_unstarted(pipeline_cleanup_operation),
             )
         except BaseException as error:
             record_teardown_error(error)
 
-        deadline_cleanup = self._track(
-            asyncio.create_task(
-                _capture(self._deadlines.observe_quarantine(deadline=deadline)),
+        deadline_cleanup: asyncio.Task[_Outcome[bool]] | None = None
+        try:
+            deadline_cleanup = self._create_captured_task(
+                self._deadlines.observe_quarantine(deadline=deadline),
                 name="core-ptt-deadline-quarantine",
+                track=True,
+                before_start=self._register_source_close,
             )
-        )
+        except BaseException as error:
+            record_teardown_error(error)
 
         if owned:
             remaining = max(0.0, deadline - loop.time())
@@ -2054,7 +2287,7 @@ class CorePttSessionSupervisor:
                 record_teardown_error(error)
 
         deadline_cleanup_complete = False
-        if await observe(deadline_cleanup):
+        if deadline_cleanup is not None and await observe(deadline_cleanup):
             try:
                 deadline_cleanup_complete = self._task_value(deadline_cleanup) is True
             except BaseException as error:
@@ -2070,15 +2303,14 @@ class CorePttSessionSupervisor:
         live = {task for task in self._tasks if not task.done()}
         self._tasks.intersection_update(live)
         if self._provider_task is not None and self._provider_task.done():
-            self._wipe_completed_provider_result(self._provider_task)
-            self._provider_task = None
+            self._finish_provider_result(self._provider_task)
         elif self._provider_task is not None:
             self._register_late_provider_cleanup(self._provider_task)
         self._decoder.abort()
         if fatal_error is not None:
             _detach_exception(fatal_error)
             raise fatal_error from None
-        return (
+        complete = (
             close_complete
             and pipeline_cleanup_complete
             and deadline_cleanup_complete
@@ -2086,3 +2318,13 @@ class CorePttSessionSupervisor:
             and not live
             and self._provider_task is None
         )
+        remaining_cleanup = (input_close, pipeline_cleanup, deadline_cleanup, bridge_close)
+        if (
+            not complete
+            and not runtime_live
+            and not live
+            and self._provider_task is None
+            and all(task is None or task.done() for task in remaining_cleanup)
+        ):
+            self._coverage_failed(CoverageFaultCode.SOURCE_CLOSE_UNPROVEN)
+        return complete

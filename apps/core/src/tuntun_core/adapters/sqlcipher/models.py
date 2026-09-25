@@ -128,6 +128,51 @@ PRIVACY_POST_RESPONSE_TABLE_NAMES = frozenset(
     {"privacy_post_response_jobs", "privacy_post_response_component_jobs"}
 )
 
+installation_ownership = Table(
+    "installation_ownership",
+    metadata,
+    sa.Column("singleton", sa.Integer(), primary_key=True),
+    sa.Column("revision", sa.Integer(), nullable=False),
+    sa.Column("state", sa.String(32), nullable=False),
+    sa.Column("scope_json", sa.String(8192)),
+    sa.Column("scope_sha256", sa.String(64)),
+    sa.Column("closure_id", sa.String(36)),
+    sa.Column("household_id", sa.String(36)),
+    sa.Column("subject_id", sa.String(36)),
+    sa.CheckConstraint("singleton=1"),
+    sa.CheckConstraint("typeof(revision)='integer' AND revision>=0"),
+    sa.CheckConstraint(
+        "state IN ('unavailable','eligible','closed_enrolled','closed_restore','closed_failed')"
+    ),
+    sa.CheckConstraint(
+        "(scope_json IS NULL AND scope_sha256 IS NULL) OR "
+        "(typeof(scope_json)='text' AND length(CAST(scope_json AS BLOB)) BETWEEN 2 AND 8192 "
+        "AND typeof(scope_sha256)='text' AND length(scope_sha256)=64 "
+        "AND scope_sha256 NOT GLOB '*[^0-9a-f]*')"
+    ),
+    *(
+        sa.CheckConstraint(
+            f"{name} IS NULL OR (typeof({name})='text' AND length({name})=36 "
+            f"AND substr({name},9,1)='-' AND substr({name},14,1)='-' "
+            f"AND substr({name},19,1)='-' AND substr({name},24,1)='-' "
+            f"AND length(replace({name},'-',''))=32 "
+            f"AND replace({name},'-','') NOT GLOB '*[^0-9a-f]*' "
+            f"AND replace({name},'-','')<>'00000000000000000000000000000000')"
+        )
+        for name in ("closure_id", "household_id", "subject_id")
+    ),
+    sa.CheckConstraint(
+        "(state='unavailable' AND revision=0 AND scope_json IS NULL AND closure_id IS NULL "
+        "AND household_id IS NULL AND subject_id IS NULL) OR "
+        "(state='eligible' AND revision=1 AND scope_json IS NOT NULL AND closure_id IS NULL "
+        "AND household_id IS NULL AND subject_id IS NULL) OR "
+        "(state='closed_enrolled' AND revision>=1 AND closure_id IS NOT NULL "
+        "AND household_id IS NOT NULL AND subject_id IS NOT NULL) OR "
+        "(state IN ('closed_restore','closed_failed') AND revision>=1 AND closure_id IS NOT NULL "
+        "AND household_id IS NULL AND subject_id IS NULL)"
+    ),
+)
+
 __all__ = [
     "metadata",
     *sorted(FOUNDATION_TABLE_NAMES),

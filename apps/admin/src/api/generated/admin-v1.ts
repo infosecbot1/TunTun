@@ -1093,6 +1093,47 @@ export interface components {
                 };
             };
         };
+        /** ChildMemoryDecisionEvidence */
+        "tuntun_contracts.actions.ChildMemoryDecisionEvidence": {
+            /**
+             * Original Kind
+             * @enum {string}
+             */
+            original_kind: "episodic" | "semantic" | "preference" | "procedural" | "relational" | "policy";
+            /** Subject Authority Generation */
+            subject_authority_generation: number;
+            /**
+             * Guardian Id
+             * Format: uuid
+             */
+            guardian_id: string;
+            /** Guardian Generation */
+            guardian_generation: number;
+            /**
+             * Child Consent Receipt Id
+             * Format: uuid
+             */
+            child_consent_receipt_id: string;
+            proposal_authority_commitment: components["schemas"]["tuntun_contracts.actions.ChildMemoryDecisionEvidence"]["$defs"]["Commitment"];
+            /** Result Memory Id */
+            result_memory_id: string | null;
+            /** Target Valid Until */
+            target_valid_until: string | null;
+            $defs: {
+                /** Commitment */
+                Commitment: {
+                    /**
+                     * Algorithm
+                     * @constant
+                     */
+                    algorithm: "HMAC-SHA-256";
+                    /** Key Id */
+                    key_id: string;
+                    /** Value B64 */
+                    value_b64: string;
+                };
+            };
+        };
         /** ComponentStatusActionDraft */
         "tuntun_contracts.actions.ComponentStatusActionDraft": {
             /**
@@ -1190,7 +1231,7 @@ export interface components {
              * Purpose
              * @enum {string}
              */
-            purpose: "face" | "voice" | "personalization" | "cloud_stt" | "cloud_reasoning" | "cloud_tts" | "web_search" | "child_durable_memory_v1";
+            purpose: "face" | "voice" | "personalization" | "cloud_stt" | "cloud_reasoning" | "cloud_tts" | "web_search" | "child_durable_memory_v1" | "private_beta_child_trial";
             /** Expected Latest Receipt Id */
             expected_latest_receipt_id: string | null;
             /**
@@ -1610,7 +1651,36 @@ export interface components {
              * @default null
              */
             export_format: "json" | null;
+            /** @default null */
+            child_decision_evidence: components["schemas"]["tuntun_contracts.actions.MemoryActionDraft"]["$defs"]["ChildMemoryDecisionEvidence"] | null;
             $defs: {
+                /** ChildMemoryDecisionEvidence */
+                ChildMemoryDecisionEvidence: {
+                    /**
+                     * Original Kind
+                     * @enum {string}
+                     */
+                    original_kind: "episodic" | "semantic" | "preference" | "procedural" | "relational" | "policy";
+                    /** Subject Authority Generation */
+                    subject_authority_generation: number;
+                    /**
+                     * Guardian Id
+                     * Format: uuid
+                     */
+                    guardian_id: string;
+                    /** Guardian Generation */
+                    guardian_generation: number;
+                    /**
+                     * Child Consent Receipt Id
+                     * Format: uuid
+                     */
+                    child_consent_receipt_id: string;
+                    proposal_authority_commitment: components["schemas"]["tuntun_contracts.actions.MemoryActionDraft"]["$defs"]["Commitment"];
+                    /** Result Memory Id */
+                    result_memory_id: string | null;
+                    /** Target Valid Until */
+                    target_valid_until: string | null;
+                };
                 /** Commitment */
                 Commitment: {
                     /**
@@ -2626,6 +2696,33 @@ export interface components {
                      */
                     manifest_sha256: string | null;
                 };
+                /** ChildMemoryDecisionEvidence */
+                ChildMemoryDecisionEvidence: {
+                    /**
+                     * Original Kind
+                     * @enum {string}
+                     */
+                    original_kind: "episodic" | "semantic" | "preference" | "procedural" | "relational" | "policy";
+                    /** Subject Authority Generation */
+                    subject_authority_generation: number;
+                    /**
+                     * Guardian Id
+                     * Format: uuid
+                     */
+                    guardian_id: string;
+                    /** Guardian Generation */
+                    guardian_generation: number;
+                    /**
+                     * Child Consent Receipt Id
+                     * Format: uuid
+                     */
+                    child_consent_receipt_id: string;
+                    proposal_authority_commitment: components["schemas"]["tuntun_contracts.actions.ValidatedActionProposal"]["$defs"]["Commitment"];
+                    /** Result Memory Id */
+                    result_memory_id: string | null;
+                    /** Target Valid Until */
+                    target_valid_until: string | null;
+                };
                 /** Commitment */
                 Commitment: {
                     /**
@@ -2721,7 +2818,7 @@ export interface components {
                      * Purpose
                      * @enum {string}
                      */
-                    purpose: "face" | "voice" | "personalization" | "cloud_stt" | "cloud_reasoning" | "cloud_tts" | "web_search" | "child_durable_memory_v1";
+                    purpose: "face" | "voice" | "personalization" | "cloud_stt" | "cloud_reasoning" | "cloud_tts" | "web_search" | "child_durable_memory_v1" | "private_beta_child_trial";
                     /** Expected Latest Receipt Id */
                     expected_latest_receipt_id: string | null;
                     /**
@@ -3074,6 +3171,8 @@ export interface components {
                      * @default null
                      */
                     export_format: "json" | null;
+                    /** @default null */
+                    child_decision_evidence: components["schemas"]["tuntun_contracts.actions.ValidatedActionProposal"]["$defs"]["ChildMemoryDecisionEvidence"] | null;
                 };
                 /**
                  * MemoryAudience
@@ -6797,6 +6896,8 @@ export interface components {
             action: components["schemas"]["tuntun_contracts.policy.PolicyRequest"]["$defs"]["TimerCreateActionDraft"] | components["schemas"]["tuntun_contracts.policy.PolicyRequest"]["$defs"]["TimerTargetActionDraft"] | components["schemas"]["tuntun_contracts.policy.PolicyRequest"]["$defs"]["SafetyActionDraft"] | components["schemas"]["tuntun_contracts.policy.PolicyRequest"]["$defs"]["PrivacyReductionActionDraft"] | components["schemas"]["tuntun_contracts.policy.PolicyRequest"]["$defs"]["ComponentStatusActionDraft"] | components["schemas"]["tuntun_contracts.policy.PolicyRequest"]["$defs"]["DiagnosticActionDraft"] | components["schemas"]["tuntun_contracts.policy.PolicyRequest"]["$defs"]["MemoryActionDraft"] | components["schemas"]["tuntun_contracts.policy.PolicyRequest"]["$defs"]["ProfileActionDraft"] | components["schemas"]["tuntun_contracts.policy.PolicyRequest"]["$defs"]["ConsentActionDraft"] | components["schemas"]["tuntun_contracts.policy.PolicyRequest"]["$defs"]["IdentityActionDraft"] | components["schemas"]["tuntun_contracts.policy.PolicyRequest"]["$defs"]["ProviderActionDraft"] | components["schemas"]["tuntun_contracts.policy.PolicyRequest"]["$defs"]["CredentialActionDraft"] | components["schemas"]["tuntun_contracts.policy.PolicyRequest"]["$defs"]["AuditActionDraft"] | components["schemas"]["tuntun_contracts.policy.PolicyRequest"]["$defs"]["BackupActionDraft"] | components["schemas"]["tuntun_contracts.policy.PolicyRequest"]["$defs"]["SearchActionDraft"] | components["schemas"]["tuntun_contracts.policy.PolicyRequest"]["$defs"]["SecurityFindingActionDraft"] | components["schemas"]["tuntun_contracts.policy.PolicyRequest"]["$defs"]["LatencyDeviationActionDraft"] | components["schemas"]["tuntun_contracts.policy.PolicyRequest"]["$defs"]["FamilyStageReviewActionDraft"] | components["schemas"]["tuntun_contracts.policy.PolicyRequest"]["$defs"]["ReleaseP1R0ActionDraft"];
             requested_risk: components["schemas"]["tuntun_contracts.policy.PolicyRequest"]["$defs"]["RiskTier"];
             assurance: components["schemas"]["tuntun_contracts.policy.PolicyRequest"]["$defs"]["AssuranceLevel"];
+            /** @default null */
+            proposal_required_assurance: components["schemas"]["tuntun_contracts.policy.PolicyRequest"]["$defs"]["AssuranceLevel"] | null;
             $defs: {
                 /**
                  * AssuranceLevel
@@ -6889,6 +6990,33 @@ export interface components {
                      * @default null
                      */
                     manifest_sha256: string | null;
+                };
+                /** ChildMemoryDecisionEvidence */
+                ChildMemoryDecisionEvidence: {
+                    /**
+                     * Original Kind
+                     * @enum {string}
+                     */
+                    original_kind: "episodic" | "semantic" | "preference" | "procedural" | "relational" | "policy";
+                    /** Subject Authority Generation */
+                    subject_authority_generation: number;
+                    /**
+                     * Guardian Id
+                     * Format: uuid
+                     */
+                    guardian_id: string;
+                    /** Guardian Generation */
+                    guardian_generation: number;
+                    /**
+                     * Child Consent Receipt Id
+                     * Format: uuid
+                     */
+                    child_consent_receipt_id: string;
+                    proposal_authority_commitment: components["schemas"]["tuntun_contracts.policy.PolicyRequest"]["$defs"]["Commitment"];
+                    /** Result Memory Id */
+                    result_memory_id: string | null;
+                    /** Target Valid Until */
+                    target_valid_until: string | null;
                 };
                 /** Commitment */
                 Commitment: {
@@ -6985,7 +7113,7 @@ export interface components {
                      * Purpose
                      * @enum {string}
                      */
-                    purpose: "face" | "voice" | "personalization" | "cloud_stt" | "cloud_reasoning" | "cloud_tts" | "web_search" | "child_durable_memory_v1";
+                    purpose: "face" | "voice" | "personalization" | "cloud_stt" | "cloud_reasoning" | "cloud_tts" | "web_search" | "child_durable_memory_v1" | "private_beta_child_trial";
                     /** Expected Latest Receipt Id */
                     expected_latest_receipt_id: string | null;
                     /**
@@ -7338,6 +7466,8 @@ export interface components {
                      * @default null
                      */
                     export_format: "json" | null;
+                    /** @default null */
+                    child_decision_evidence: components["schemas"]["tuntun_contracts.policy.PolicyRequest"]["$defs"]["ChildMemoryDecisionEvidence"] | null;
                 };
                 /**
                  * MemoryAudience
@@ -11053,15 +11183,24 @@ export interface components {
             /** Hard Limit Micros Sgd */
             hard_limit_micros_sgd: number;
         };
+        /** ExactLabelMutationRequest */
+        "tuntun_core.api.dtos.ExactLabelMutationRequest": {
+            /**
+             * Idempotency Key
+             * Format: uuid
+             */
+            idempotency_key: string;
+            /** Step Up Grant Id */
+            step_up_grant_id: string | null;
+            /** Exact Label */
+            exact_label: string;
+        };
         /** OneTimeDownloadView */
         "tuntun_core.api.dtos.OneTimeDownloadView": {
             /** One Time Token */
             one_time_token: string;
-            /**
-             * Expires In Seconds
-             * @constant
-             */
-            expires_in_seconds: 60;
+            /** Expires In Seconds */
+            expires_in_seconds: number;
         };
         /** PrivacyActivateRequest */
         "tuntun_core.api.dtos.PrivacyActivateRequest": {
@@ -11097,6 +11236,8 @@ export interface components {
             idempotency_key: string;
             /** Step Up Grant Id */
             step_up_grant_id: string | null;
+            /** Exact Label */
+            exact_label: string;
         };
         /** StepUpGrantView */
         "tuntun_core.api.dtos.StepUpGrantView": {
@@ -11275,7 +11416,7 @@ export interface components {
                 /** @enum {string} */
                 MemoryAudienceValue: "subject_private" | "guardian_child" | "household_adults" | "household_all";
                 /** @enum {string} */
-                MemoryConsentHealthState: "current" | "review_due" | "stale" | "blocked";
+                MemoryConsentHealthState: "current" | "review_due" | "stale" | "blocked" | "unavailable";
                 /** MemoryConsentHealthView */
                 MemoryConsentHealthView: {
                     state: components["schemas"]["tuntun_core.api.identity_memory_dtos.MemoryBodyView"]["$defs"]["MemoryConsentHealthState"];
@@ -11284,7 +11425,7 @@ export interface components {
                 };
                 MemoryContentView: components["schemas"]["tuntun_core.api.identity_memory_dtos.MemoryBodyView"]["$defs"]["WorkingMemoryContentView"] | components["schemas"]["tuntun_core.api.identity_memory_dtos.MemoryBodyView"]["$defs"]["EpisodicMemoryContentView"] | components["schemas"]["tuntun_core.api.identity_memory_dtos.MemoryBodyView"]["$defs"]["SemanticMemoryContentView"] | components["schemas"]["tuntun_core.api.identity_memory_dtos.MemoryBodyView"]["$defs"]["PreferenceMemoryContentView"] | components["schemas"]["tuntun_core.api.identity_memory_dtos.MemoryBodyView"]["$defs"]["ProceduralMemoryContentView"] | components["schemas"]["tuntun_core.api.identity_memory_dtos.MemoryBodyView"]["$defs"]["RelationalMemoryContentView"] | components["schemas"]["tuntun_core.api.identity_memory_dtos.MemoryBodyView"]["$defs"]["PolicyMemoryContentView"];
                 /** @enum {string} */
-                MemoryCountBand: "none" | "single" | "few" | "many";
+                MemoryCountBand: "none" | "single" | "few" | "many" | "unavailable";
                 /** MemoryCountImpactView */
                 MemoryCountImpactView: {
                     related_count_band: components["schemas"]["tuntun_core.api.identity_memory_dtos.MemoryBodyView"]["$defs"]["MemoryCountBand"];
@@ -11298,7 +11439,7 @@ export interface components {
                 /** @enum {string} */
                 MemorySensitivityValue: "public" | "household" | "personal" | "sensitive" | "restricted";
                 /** @enum {string} */
-                MemoryStorageBand: "none" | "low" | "moderate" | "high";
+                MemoryStorageBand: "none" | "low" | "moderate" | "high" | "unavailable";
                 /** MemoryStorageImpactView */
                 MemoryStorageImpactView: {
                     storage_band: components["schemas"]["tuntun_core.api.identity_memory_dtos.MemoryBodyView"]["$defs"]["MemoryStorageBand"];
@@ -11393,7 +11534,7 @@ export interface components {
             next_review_at: string | null;
             $defs: {
                 /** @enum {string} */
-                MemoryConsentHealthState: "current" | "review_due" | "stale" | "blocked";
+                MemoryConsentHealthState: "current" | "review_due" | "stale" | "blocked" | "unavailable";
             };
         };
         /** MemoryCountImpactView */
@@ -11403,7 +11544,7 @@ export interface components {
             pending_lifecycle_actions: number;
             $defs: {
                 /** @enum {string} */
-                MemoryCountBand: "none" | "single" | "few" | "many";
+                MemoryCountBand: "none" | "single" | "few" | "many" | "unavailable";
             };
         };
         /** MemoryDeleteRequest */
@@ -11522,7 +11663,7 @@ export interface components {
             cursor: components["schemas"]["tuntun_core.api.identity_memory_dtos.MemoryFilter"]["$defs"]["OwnerApiCursor"] | null;
             $defs: {
                 /** @enum {string} */
-                MemoryConsentHealthState: "current" | "review_due" | "stale" | "blocked";
+                MemoryConsentHealthState: "current" | "review_due" | "stale" | "blocked" | "unavailable";
                 /** @enum {string} */
                 MemoryKindValue: "working" | "episodic" | "semantic" | "preference" | "procedural" | "relational" | "policy";
                 /** @enum {string} */
@@ -11535,64 +11676,19 @@ export interface components {
         /** MemoryListView */
         "tuntun_core.api.identity_memory_dtos.MemoryListView": {
             /** Items */
-            items: components["schemas"]["tuntun_core.api.identity_memory_dtos.MemoryListView"]["$defs"]["MemoryView"][];
+            items: components["schemas"]["tuntun_core.api.identity_memory_dtos.MemoryListView"]["$defs"]["OpaqueAdminMemoryView"][];
             next_cursor: components["schemas"]["tuntun_core.api.identity_memory_dtos.MemoryListView"]["$defs"]["OwnerApiCursor"] | null;
             $defs: {
-                /** EpisodicMemoryContentView */
-                EpisodicMemoryContentView: {
-                    /**
-                     * @description discriminator enum property added by openapi-typescript (enum property replaced by openapi-typescript)
-                     * @enum {string}
-                     */
-                    kind: "episodic";
-                    event_summary: components["schemas"]["tuntun_core.api.identity_memory_dtos.MemoryListView"]["$defs"]["SafeMemoryText2000"];
-                    /**
-                     * Occurred At
-                     * Format: date-time
-                     */
-                    occurred_at: string;
-                    /** Participant Handles */
-                    participant_handles: components["schemas"]["tuntun_core.api.identity_memory_dtos.MemoryListView"]["$defs"]["OpaqueParticipantHandle"][];
-                };
                 /** @enum {string} */
-                MemoryAudienceValue: "subject_private" | "guardian_child" | "household_adults" | "household_all";
-                /** MemoryBodyView */
-                MemoryBodyView: {
-                    /**
-                     * @description discriminator enum property added by openapi-typescript (enum property replaced by openapi-typescript)
-                     * @enum {string}
-                     */
-                    projection_kind: "authorized_body";
-                    memory_handle: components["schemas"]["tuntun_core.api.identity_memory_dtos.MemoryListView"]["$defs"]["OpaqueMemoryHandle"];
-                    kind: components["schemas"]["tuntun_core.api.identity_memory_dtos.MemoryListView"]["$defs"]["MemoryKindValue"];
-                    state: components["schemas"]["tuntun_core.api.identity_memory_dtos.MemoryListView"]["$defs"]["MemoryLifecycleState"];
-                    audience: components["schemas"]["tuntun_core.api.identity_memory_dtos.MemoryListView"]["$defs"]["MemoryAudienceValue"];
-                    sensitivity: components["schemas"]["tuntun_core.api.identity_memory_dtos.MemoryListView"]["$defs"]["MemorySensitivityValue"];
-                    /**
-                     * Created At
-                     * Format: date-time
-                     */
-                    created_at: string;
-                    /** Review At */
-                    review_at: string | null;
-                    /** Expires At */
-                    expires_at: string | null;
-                    storage_impact: components["schemas"]["tuntun_core.api.identity_memory_dtos.MemoryListView"]["$defs"]["MemoryStorageImpactView"];
-                    count_impact: components["schemas"]["tuntun_core.api.identity_memory_dtos.MemoryListView"]["$defs"]["MemoryCountImpactView"];
-                    consent_health: components["schemas"]["tuntun_core.api.identity_memory_dtos.MemoryListView"]["$defs"]["MemoryConsentHealthView"];
-                    content: components["schemas"]["tuntun_core.api.identity_memory_dtos.MemoryListView"]["$defs"]["MemoryContentView"];
-                };
-                /** @enum {string} */
-                MemoryConsentHealthState: "current" | "review_due" | "stale" | "blocked";
+                MemoryConsentHealthState: "current" | "review_due" | "stale" | "blocked" | "unavailable";
                 /** MemoryConsentHealthView */
                 MemoryConsentHealthView: {
                     state: components["schemas"]["tuntun_core.api.identity_memory_dtos.MemoryListView"]["$defs"]["MemoryConsentHealthState"];
                     /** Next Review At */
                     next_review_at: string | null;
                 };
-                MemoryContentView: components["schemas"]["tuntun_core.api.identity_memory_dtos.MemoryListView"]["$defs"]["WorkingMemoryContentView"] | components["schemas"]["tuntun_core.api.identity_memory_dtos.MemoryListView"]["$defs"]["EpisodicMemoryContentView"] | components["schemas"]["tuntun_core.api.identity_memory_dtos.MemoryListView"]["$defs"]["SemanticMemoryContentView"] | components["schemas"]["tuntun_core.api.identity_memory_dtos.MemoryListView"]["$defs"]["PreferenceMemoryContentView"] | components["schemas"]["tuntun_core.api.identity_memory_dtos.MemoryListView"]["$defs"]["ProceduralMemoryContentView"] | components["schemas"]["tuntun_core.api.identity_memory_dtos.MemoryListView"]["$defs"]["RelationalMemoryContentView"] | components["schemas"]["tuntun_core.api.identity_memory_dtos.MemoryListView"]["$defs"]["PolicyMemoryContentView"];
                 /** @enum {string} */
-                MemoryCountBand: "none" | "single" | "few" | "many";
+                MemoryCountBand: "none" | "single" | "few" | "many" | "unavailable";
                 /** MemoryCountImpactView */
                 MemoryCountImpactView: {
                     related_count_band: components["schemas"]["tuntun_core.api.identity_memory_dtos.MemoryListView"]["$defs"]["MemoryCountBand"];
@@ -11606,21 +11702,18 @@ export interface components {
                 /** @enum {string} */
                 MemorySensitivityBand: "low" | "personal" | "high";
                 /** @enum {string} */
-                MemorySensitivityValue: "public" | "household" | "personal" | "sensitive" | "restricted";
-                /** @enum {string} */
-                MemoryStorageBand: "none" | "low" | "moderate" | "high";
+                MemoryStorageBand: "none" | "low" | "moderate" | "high" | "unavailable";
                 /** MemoryStorageImpactView */
                 MemoryStorageImpactView: {
                     storage_band: components["schemas"]["tuntun_core.api.identity_memory_dtos.MemoryListView"]["$defs"]["MemoryStorageBand"];
                     /** Pending Erasure */
                     pending_erasure: boolean;
                 };
-                MemoryView: components["schemas"]["tuntun_core.api.identity_memory_dtos.MemoryListView"]["$defs"]["OpaqueAdminMemoryView"] | components["schemas"]["tuntun_core.api.identity_memory_dtos.MemoryListView"]["$defs"]["MemoryBodyView"];
                 /** OpaqueAdminMemoryView */
                 OpaqueAdminMemoryView: {
                     /**
-                     * @description discriminator enum property added by openapi-typescript (enum property replaced by openapi-typescript)
-                     * @enum {string}
+                     * Projection Kind
+                     * @constant
                      */
                     projection_kind: "opaque_admin";
                     memory_handle: components["schemas"]["tuntun_core.api.identity_memory_dtos.MemoryListView"]["$defs"]["OpaqueMemoryHandle"];
@@ -11641,85 +11734,7 @@ export interface components {
                     consent_health: components["schemas"]["tuntun_core.api.identity_memory_dtos.MemoryListView"]["$defs"]["MemoryConsentHealthView"];
                 };
                 OpaqueMemoryHandle: string;
-                OpaqueParticipantHandle: string;
-                OpaqueProfileHandle: string;
                 OwnerApiCursor: string;
-                /** PolicyMemoryContentView */
-                PolicyMemoryContentView: {
-                    /**
-                     * @description discriminator enum property added by openapi-typescript (enum property replaced by openapi-typescript)
-                     * @enum {string}
-                     */
-                    kind: "policy";
-                    key: components["schemas"]["tuntun_core.api.identity_memory_dtos.MemoryListView"]["$defs"]["SafeMemoryText128"];
-                    /** Value */
-                    value: components["schemas"]["tuntun_core.api.identity_memory_dtos.MemoryListView"]["$defs"]["SafeMemoryText2000"] | boolean | number;
-                };
-                /** PreferenceMemoryContentView */
-                PreferenceMemoryContentView: {
-                    /**
-                     * @description discriminator enum property added by openapi-typescript (enum property replaced by openapi-typescript)
-                     * @enum {string}
-                     */
-                    kind: "preference";
-                    category: components["schemas"]["tuntun_core.api.identity_memory_dtos.MemoryListView"]["$defs"]["SafeMemoryText128"];
-                    key: components["schemas"]["tuntun_core.api.identity_memory_dtos.MemoryListView"]["$defs"]["SafeMemoryText128"];
-                    value: components["schemas"]["tuntun_core.api.identity_memory_dtos.MemoryListView"]["$defs"]["SafeMemoryText2000"];
-                    /** Strength Micros */
-                    strength_micros: number;
-                };
-                /** ProceduralMemoryContentView */
-                ProceduralMemoryContentView: {
-                    /**
-                     * @description discriminator enum property added by openapi-typescript (enum property replaced by openapi-typescript)
-                     * @enum {string}
-                     */
-                    kind: "procedural";
-                    name: components["schemas"]["tuntun_core.api.identity_memory_dtos.MemoryListView"]["$defs"]["SafeMemoryText256"];
-                    /** Steps */
-                    steps: string[];
-                    /** @default null */
-                    tool_label: components["schemas"]["tuntun_core.api.identity_memory_dtos.MemoryListView"]["$defs"]["SafeMemoryText128"] | null;
-                };
-                /** RelationalMemoryContentView */
-                RelationalMemoryContentView: {
-                    /**
-                     * @description discriminator enum property added by openapi-typescript (enum property replaced by openapi-typescript)
-                     * @enum {string}
-                     */
-                    kind: "relational";
-                    subject_profile_handle: components["schemas"]["tuntun_core.api.identity_memory_dtos.MemoryListView"]["$defs"]["OpaqueProfileHandle"];
-                    relation: components["schemas"]["tuntun_core.api.identity_memory_dtos.MemoryListView"]["$defs"]["SafeMemoryText128"];
-                    object_profile_handle: components["schemas"]["tuntun_core.api.identity_memory_dtos.MemoryListView"]["$defs"]["OpaqueProfileHandle"];
-                    /** @default null */
-                    note: components["schemas"]["tuntun_core.api.identity_memory_dtos.MemoryListView"]["$defs"]["SafeMemoryText1000"] | null;
-                };
-                SafeMemoryText1000: string;
-                SafeMemoryText128: string;
-                SafeMemoryText2000: string;
-                SafeMemoryText256: string;
-                /** SemanticMemoryContentView */
-                SemanticMemoryContentView: {
-                    /**
-                     * @description discriminator enum property added by openapi-typescript (enum property replaced by openapi-typescript)
-                     * @enum {string}
-                     */
-                    kind: "semantic";
-                    subject: components["schemas"]["tuntun_core.api.identity_memory_dtos.MemoryListView"]["$defs"]["SafeMemoryText256"];
-                    predicate: components["schemas"]["tuntun_core.api.identity_memory_dtos.MemoryListView"]["$defs"]["SafeMemoryText128"];
-                    object: components["schemas"]["tuntun_core.api.identity_memory_dtos.MemoryListView"]["$defs"]["SafeMemoryText2000"];
-                };
-                /** WorkingMemoryContentView */
-                WorkingMemoryContentView: {
-                    /**
-                     * @description discriminator enum property added by openapi-typescript (enum property replaced by openapi-typescript)
-                     * @enum {string}
-                     */
-                    kind: "working";
-                    state_summary: components["schemas"]["tuntun_core.api.identity_memory_dtos.MemoryListView"]["$defs"]["SafeMemoryText2000"];
-                    /** Unresolved Intents */
-                    unresolved_intents: string[];
-                };
             };
         };
         /** MemoryStorageImpactView */
@@ -11729,7 +11744,7 @@ export interface components {
             pending_erasure: boolean;
             $defs: {
                 /** @enum {string} */
-                MemoryStorageBand: "none" | "low" | "moderate" | "high";
+                MemoryStorageBand: "none" | "low" | "moderate" | "high" | "unavailable";
             };
         };
         "tuntun_core.api.identity_memory_dtos.MemoryView": components["schemas"]["tuntun_core.api.identity_memory_dtos.OpaqueAdminMemoryView"] | components["schemas"]["tuntun_core.api.identity_memory_dtos.MemoryBodyView"];
@@ -11758,7 +11773,7 @@ export interface components {
             consent_health: components["schemas"]["tuntun_core.api.identity_memory_dtos.OpaqueAdminMemoryView"]["$defs"]["MemoryConsentHealthView"];
             $defs: {
                 /** @enum {string} */
-                MemoryConsentHealthState: "current" | "review_due" | "stale" | "blocked";
+                MemoryConsentHealthState: "current" | "review_due" | "stale" | "blocked" | "unavailable";
                 /** MemoryConsentHealthView */
                 MemoryConsentHealthView: {
                     state: components["schemas"]["tuntun_core.api.identity_memory_dtos.OpaqueAdminMemoryView"]["$defs"]["MemoryConsentHealthState"];
@@ -11766,7 +11781,7 @@ export interface components {
                     next_review_at: string | null;
                 };
                 /** @enum {string} */
-                MemoryCountBand: "none" | "single" | "few" | "many";
+                MemoryCountBand: "none" | "single" | "few" | "many" | "unavailable";
                 /** MemoryCountImpactView */
                 MemoryCountImpactView: {
                     related_count_band: components["schemas"]["tuntun_core.api.identity_memory_dtos.OpaqueAdminMemoryView"]["$defs"]["MemoryCountBand"];
@@ -11780,7 +11795,7 @@ export interface components {
                 /** @enum {string} */
                 MemorySensitivityBand: "low" | "personal" | "high";
                 /** @enum {string} */
-                MemoryStorageBand: "none" | "low" | "moderate" | "high";
+                MemoryStorageBand: "none" | "low" | "moderate" | "high" | "unavailable";
                 /** MemoryStorageImpactView */
                 MemoryStorageImpactView: {
                     storage_band: components["schemas"]["tuntun_core.api.identity_memory_dtos.OpaqueAdminMemoryView"]["$defs"]["MemoryStorageBand"];
@@ -12054,6 +12069,14 @@ export interface components {
                 BackupCreateScope: "owner_private_data";
             };
         };
+        /** BackupFilter */
+        "tuntun_core.api.lifecycle_dtos.BackupFilter": {
+            /** @default null */
+            cursor: components["schemas"]["tuntun_core.api.lifecycle_dtos.BackupFilter"]["$defs"]["OpaqueLifecycleCursor"] | null;
+            $defs: {
+                OpaqueLifecycleCursor: string;
+            };
+        };
         /** BackupListView */
         "tuntun_core.api.lifecycle_dtos.BackupListView": {
             /** Items */
@@ -12068,7 +12091,7 @@ export interface components {
                 /** BackupSummaryView */
                 BackupSummaryView: {
                     backup_handle: components["schemas"]["tuntun_core.api.lifecycle_dtos.BackupListView"]["$defs"]["OpaqueBackupHandle"];
-                    confirmation_label: components["schemas"]["tuntun_core.api.lifecycle_dtos.BackupListView"]["$defs"]["BackupConfirmationLabel"];
+                    confirmation_label: components["schemas"]["tuntun_core.api.lifecycle_dtos.BackupListView"]["$defs"]["BackupConfirmationLabel"] | null;
                     state: components["schemas"]["tuntun_core.api.lifecycle_dtos.BackupListView"]["$defs"]["BackupLifecycleState"];
                     /**
                      * Created At
@@ -12079,8 +12102,8 @@ export interface components {
                     completed_at: string | null;
                     /** Expires At */
                     expires_at: string | null;
-                    size_band: components["schemas"]["tuntun_core.api.lifecycle_dtos.BackupListView"]["$defs"]["LifecycleSizeBand"];
-                    chunk_count_band: components["schemas"]["tuntun_core.api.lifecycle_dtos.BackupListView"]["$defs"]["LifecycleCountBand"];
+                    size_band: components["schemas"]["tuntun_core.api.lifecycle_dtos.BackupListView"]["$defs"]["LifecycleSizeBand"] | null;
+                    chunk_count_band: components["schemas"]["tuntun_core.api.lifecycle_dtos.BackupListView"]["$defs"]["LifecycleCountBand"] | null;
                     integrity_state: components["schemas"]["tuntun_core.api.lifecycle_dtos.BackupListView"]["$defs"]["BackupIntegrityState"];
                     manifest_hash_hex: components["schemas"]["tuntun_core.api.lifecycle_dtos.BackupListView"]["$defs"]["IntegrityHashHex"] | null;
                 };
@@ -12110,7 +12133,7 @@ export interface components {
         /** BackupSummaryView */
         "tuntun_core.api.lifecycle_dtos.BackupSummaryView": {
             backup_handle: components["schemas"]["tuntun_core.api.lifecycle_dtos.BackupSummaryView"]["$defs"]["OpaqueBackupHandle"];
-            confirmation_label: components["schemas"]["tuntun_core.api.lifecycle_dtos.BackupSummaryView"]["$defs"]["BackupConfirmationLabel"];
+            confirmation_label: components["schemas"]["tuntun_core.api.lifecycle_dtos.BackupSummaryView"]["$defs"]["BackupConfirmationLabel"] | null;
             state: components["schemas"]["tuntun_core.api.lifecycle_dtos.BackupSummaryView"]["$defs"]["BackupLifecycleState"];
             /**
              * Created At
@@ -12121,8 +12144,8 @@ export interface components {
             completed_at: string | null;
             /** Expires At */
             expires_at: string | null;
-            size_band: components["schemas"]["tuntun_core.api.lifecycle_dtos.BackupSummaryView"]["$defs"]["LifecycleSizeBand"];
-            chunk_count_band: components["schemas"]["tuntun_core.api.lifecycle_dtos.BackupSummaryView"]["$defs"]["LifecycleCountBand"];
+            size_band: components["schemas"]["tuntun_core.api.lifecycle_dtos.BackupSummaryView"]["$defs"]["LifecycleSizeBand"] | null;
+            chunk_count_band: components["schemas"]["tuntun_core.api.lifecycle_dtos.BackupSummaryView"]["$defs"]["LifecycleCountBand"] | null;
             integrity_state: components["schemas"]["tuntun_core.api.lifecycle_dtos.BackupSummaryView"]["$defs"]["BackupIntegrityState"];
             manifest_hash_hex: components["schemas"]["tuntun_core.api.lifecycle_dtos.BackupSummaryView"]["$defs"]["IntegrityHashHex"] | null;
             $defs: {
@@ -12532,6 +12555,98 @@ export interface components {
                 ReachyState: "not_configured" | "ready" | "privacy_blocked" | "unavailable" | "degraded";
             };
         };
+        /** OwnerAccessStatusView */
+        "tuntun_core.api.operational_read_dtos.OwnerAccessStatusView": {
+            /**
+             * Access Mode
+             * @constant
+             */
+            access_mode: "loopback";
+            /** Lan Https */
+            lan_https: null;
+            observed_at: components["schemas"]["tuntun_core.api.operational_read_dtos.OwnerAccessStatusView"]["$defs"]["UtcDatetime"];
+            $defs: {
+                /** Format: date-time */
+                UtcDatetime: string;
+            };
+        };
+        /** OwnerOfflineStatusView */
+        "tuntun_core.api.operational_read_dtos.OwnerOfflineStatusView": {
+            /**
+             * State
+             * @enum {string}
+             */
+            state: "ready" | "privacy_blocked" | "unavailable";
+            initialization_state: components["schemas"]["tuntun_core.api.operational_read_dtos.OwnerOfflineStatusView"]["$defs"]["OfflineAsrInitializationState"];
+            /** Offline Asr Available */
+            offline_asr_available: boolean;
+            /** Privacy Closed */
+            privacy_closed: boolean | null;
+            asr_observed_at: components["schemas"]["tuntun_core.api.operational_read_dtos.OwnerOfflineStatusView"]["$defs"]["UtcDatetime"];
+            observed_at: components["schemas"]["tuntun_core.api.operational_read_dtos.OwnerOfflineStatusView"]["$defs"]["UtcDatetime"];
+            /**
+             * Prompt Catalog Version
+             * @constant
+             */
+            prompt_catalog_version: "guest-1";
+            /** Prompt Tests */
+            prompt_tests: components["schemas"]["tuntun_core.api.operational_read_dtos.OwnerOfflineStatusView"]["$defs"]["OfflinePromptOptionView"][];
+            $defs: {
+                DisplayText: string;
+                /** @enum {string} */
+                OfflineAsrInitializationState: "not_configured" | "unverified" | "checking" | "ready" | "unavailable" | "stale" | "stopped";
+                /** OfflinePromptOptionView */
+                OfflinePromptOptionView: {
+                    /**
+                     * Prompt Id
+                     * @enum {string}
+                     */
+                    prompt_id: "guest_cloud_stt" | "guest_cloud_reasoning" | "guest_cloud_tts";
+                    /**
+                     * Language
+                     * @enum {string}
+                     */
+                    language: "en" | "hi" | "hinglish";
+                    /**
+                     * Catalog Version
+                     * @constant
+                     */
+                    catalog_version: "guest-1";
+                    display_text: components["schemas"]["tuntun_core.api.operational_read_dtos.OwnerOfflineStatusView"]["$defs"]["DisplayText"];
+                };
+                /** Format: date-time */
+                UtcDatetime: string;
+            };
+        };
+        /** OwnerReachyStatusView */
+        "tuntun_core.api.operational_read_dtos.OwnerReachyStatusView": {
+            state: components["schemas"]["tuntun_core.api.operational_read_dtos.OwnerReachyStatusView"]["$defs"]["ReachyState"];
+            /** Transport Configured */
+            transport_configured: boolean;
+            /** Transport Ready */
+            transport_ready: boolean | null;
+            /** Authenticated Session Available */
+            authenticated_session_available: boolean | null;
+            /** Privacy Closed */
+            privacy_closed: boolean | null;
+            /** Gesture Tests */
+            gesture_tests: components["schemas"]["tuntun_core.api.operational_read_dtos.OwnerReachyStatusView"]["$defs"]["ReachyGestureOptionView"][];
+            observed_at: components["schemas"]["tuntun_core.api.operational_read_dtos.OwnerReachyStatusView"]["$defs"]["UtcDatetime"];
+            $defs: {
+                DisplayText: string;
+                /** @constant */
+                ReachyGestureId: "nod";
+                /** ReachyGestureOptionView */
+                ReachyGestureOptionView: {
+                    gesture: components["schemas"]["tuntun_core.api.operational_read_dtos.OwnerReachyStatusView"]["$defs"]["ReachyGestureId"];
+                    display_text: components["schemas"]["tuntun_core.api.operational_read_dtos.OwnerReachyStatusView"]["$defs"]["DisplayText"];
+                };
+                /** @enum {string} */
+                ReachyState: "not_configured" | "ready" | "privacy_blocked" | "unavailable" | "degraded";
+                /** Format: date-time */
+                UtcDatetime: string;
+            };
+        };
         /** ApprovalDecisionFields */
         "tuntun_core.api.owner_admin_dtos.ApprovalDecisionFields": {
             /**
@@ -12615,9 +12730,9 @@ export interface components {
                 /** @enum {string} */
                 ApprovalKind: "memory" | "identity_enrollment" | "sensitive_change" | "budget" | "provider";
                 /** @enum {string} */
-                ApprovalRisk: "low" | "medium" | "high" | "critical";
+                ApprovalRisk: "low" | "medium" | "high" | "critical" | "unavailable";
                 /** @enum {string} */
-                ApprovalState: "pending" | "approved" | "rejected" | "expired";
+                ApprovalState: "pending" | "approved" | "rejected" | "expired" | "closed";
                 OpaquePageCursor: string;
             };
         };
@@ -12633,18 +12748,18 @@ export interface components {
             $defs: {
                 AdminDisplayText: string;
                 /** @enum {string} */
-                ApprovalCountImpact: "none" | "single" | "few" | "many";
+                ApprovalCountImpact: "none" | "single" | "few" | "many" | "unavailable";
                 ApprovalHandle: string;
                 /** @enum {string} */
                 ApprovalKind: "memory" | "identity_enrollment" | "sensitive_change" | "budget" | "provider";
                 /** @enum {string} */
-                ApprovalRisk: "low" | "medium" | "high" | "critical";
+                ApprovalRisk: "low" | "medium" | "high" | "critical" | "unavailable";
                 /** @enum {string} */
-                ApprovalSensitivityBand: "low" | "moderate" | "high" | "restricted";
+                ApprovalSensitivityBand: "low" | "moderate" | "high" | "restricted" | "unavailable";
                 /** @enum {string} */
-                ApprovalState: "pending" | "approved" | "rejected" | "expired";
+                ApprovalState: "pending" | "approved" | "rejected" | "expired" | "closed";
                 /** @enum {string} */
-                ApprovalStorageImpact: "none" | "low" | "moderate" | "high";
+                ApprovalStorageImpact: "none" | "low" | "moderate" | "high" | "unavailable";
                 /** ApprovalSummaryView */
                 ApprovalSummaryView: {
                     approval_id: components["schemas"]["tuntun_core.api.owner_admin_dtos.ApprovalListView"]["$defs"]["ApprovalHandle"];
@@ -12710,18 +12825,18 @@ export interface components {
             $defs: {
                 AdminDisplayText: string;
                 /** @enum {string} */
-                ApprovalCountImpact: "none" | "single" | "few" | "many";
+                ApprovalCountImpact: "none" | "single" | "few" | "many" | "unavailable";
                 ApprovalHandle: string;
                 /** @enum {string} */
                 ApprovalKind: "memory" | "identity_enrollment" | "sensitive_change" | "budget" | "provider";
                 /** @enum {string} */
-                ApprovalRisk: "low" | "medium" | "high" | "critical";
+                ApprovalRisk: "low" | "medium" | "high" | "critical" | "unavailable";
                 /** @enum {string} */
-                ApprovalSensitivityBand: "low" | "moderate" | "high" | "restricted";
+                ApprovalSensitivityBand: "low" | "moderate" | "high" | "restricted" | "unavailable";
                 /** @enum {string} */
-                ApprovalState: "pending" | "approved" | "rejected" | "expired";
+                ApprovalState: "pending" | "approved" | "rejected" | "expired" | "closed";
                 /** @enum {string} */
-                ApprovalStorageImpact: "none" | "low" | "moderate" | "high";
+                ApprovalStorageImpact: "none" | "low" | "moderate" | "high" | "unavailable";
                 /** @enum {string} */
                 ConsentHealth: "ok" | "needs_attention" | "unavailable";
             };
@@ -12762,18 +12877,18 @@ export interface components {
             $defs: {
                 AdminDisplayText: string;
                 /** @enum {string} */
-                ApprovalCountImpact: "none" | "single" | "few" | "many";
+                ApprovalCountImpact: "none" | "single" | "few" | "many" | "unavailable";
                 ApprovalHandle: string;
                 /** @enum {string} */
                 ApprovalKind: "memory" | "identity_enrollment" | "sensitive_change" | "budget" | "provider";
                 /** @enum {string} */
-                ApprovalRisk: "low" | "medium" | "high" | "critical";
+                ApprovalRisk: "low" | "medium" | "high" | "critical" | "unavailable";
                 /** @enum {string} */
-                ApprovalSensitivityBand: "low" | "moderate" | "high" | "restricted";
+                ApprovalSensitivityBand: "low" | "moderate" | "high" | "restricted" | "unavailable";
                 /** @enum {string} */
-                ApprovalState: "pending" | "approved" | "rejected" | "expired";
+                ApprovalState: "pending" | "approved" | "rejected" | "expired" | "closed";
                 /** @enum {string} */
-                ApprovalStorageImpact: "none" | "low" | "moderate" | "high";
+                ApprovalStorageImpact: "none" | "low" | "moderate" | "high" | "unavailable";
                 /** @enum {string} */
                 ConsentHealth: "ok" | "needs_attention" | "unavailable";
             };
@@ -13449,7 +13564,7 @@ export interface components {
                  * ConsentPurpose
                  * @enum {string}
                  */
-                ConsentPurpose: "face" | "voice" | "personalization" | "cloud_stt" | "cloud_reasoning" | "cloud_tts" | "web_search" | "child_durable_memory_v1";
+                ConsentPurpose: "face" | "voice" | "personalization" | "cloud_stt" | "cloud_reasoning" | "cloud_tts" | "web_search" | "child_durable_memory_v1" | "private_beta_child_trial";
             };
         };
         /** ConsentGrantRequest */
@@ -13476,7 +13591,7 @@ export interface components {
                  * ConsentPurpose
                  * @enum {string}
                  */
-                ConsentPurpose: "face" | "voice" | "personalization" | "cloud_stt" | "cloud_reasoning" | "cloud_tts" | "web_search" | "child_durable_memory_v1";
+                ConsentPurpose: "face" | "voice" | "personalization" | "cloud_stt" | "cloud_reasoning" | "cloud_tts" | "web_search" | "child_durable_memory_v1" | "private_beta_child_trial";
             };
         };
         /** ConsentListView */
@@ -13492,17 +13607,17 @@ export interface components {
              */
             consents: components["schemas"]["tuntun_core.api.profile_consent_dtos.ConsentListView"]["$defs"]["ConsentView"][];
             $defs: {
+                /** @enum {string} */
+                ConsentListState: "granted" | "revoked" | "expired" | "missing" | "not_yet_valid" | "authority_changed";
                 /**
                  * ConsentPurpose
                  * @enum {string}
                  */
-                ConsentPurpose: "face" | "voice" | "personalization" | "cloud_stt" | "cloud_reasoning" | "cloud_tts" | "web_search" | "child_durable_memory_v1";
-                /** @enum {string} */
-                ConsentState: "granted" | "revoked" | "expired" | "missing";
+                ConsentPurpose: "face" | "voice" | "personalization" | "cloud_stt" | "cloud_reasoning" | "cloud_tts" | "web_search" | "child_durable_memory_v1" | "private_beta_child_trial";
                 /** ConsentView */
                 ConsentView: {
                     purpose: components["schemas"]["tuntun_core.api.profile_consent_dtos.ConsentListView"]["$defs"]["ConsentPurpose"];
-                    state: components["schemas"]["tuntun_core.api.profile_consent_dtos.ConsentListView"]["$defs"]["ConsentState"];
+                    state: components["schemas"]["tuntun_core.api.profile_consent_dtos.ConsentListView"]["$defs"]["ConsentListState"];
                     display_text: components["schemas"]["tuntun_core.api.profile_consent_dtos.ConsentListView"]["$defs"]["DisplayText"];
                     /**
                      * Granted At
@@ -13514,11 +13629,8 @@ export interface components {
                      * @default null
                      */
                     expires_at: string | null;
-                    /**
-                     * Updated At
-                     * Format: date-time
-                     */
-                    updated_at: string;
+                    /** Updated At */
+                    updated_at: string | null;
                 };
                 DisplayText: string;
             };
@@ -13546,7 +13658,7 @@ export interface components {
                  * ConsentPurpose
                  * @enum {string}
                  */
-                ConsentPurpose: "face" | "voice" | "personalization" | "cloud_stt" | "cloud_reasoning" | "cloud_tts" | "web_search" | "child_durable_memory_v1";
+                ConsentPurpose: "face" | "voice" | "personalization" | "cloud_stt" | "cloud_reasoning" | "cloud_tts" | "web_search" | "child_durable_memory_v1" | "private_beta_child_trial";
                 /** @enum {string} */
                 ConsentState: "granted" | "revoked" | "expired" | "missing";
                 DisplayText: string;
@@ -13584,7 +13696,7 @@ export interface components {
         /** ConsentView */
         "tuntun_core.api.profile_consent_dtos.ConsentView": {
             purpose: components["schemas"]["tuntun_core.api.profile_consent_dtos.ConsentView"]["$defs"]["ConsentPurpose"];
-            state: components["schemas"]["tuntun_core.api.profile_consent_dtos.ConsentView"]["$defs"]["ConsentState"];
+            state: components["schemas"]["tuntun_core.api.profile_consent_dtos.ConsentView"]["$defs"]["ConsentListState"];
             display_text: components["schemas"]["tuntun_core.api.profile_consent_dtos.ConsentView"]["$defs"]["DisplayText"];
             /**
              * Granted At
@@ -13596,19 +13708,16 @@ export interface components {
              * @default null
              */
             expires_at: string | null;
-            /**
-             * Updated At
-             * Format: date-time
-             */
-            updated_at: string;
+            /** Updated At */
+            updated_at: string | null;
             $defs: {
+                /** @enum {string} */
+                ConsentListState: "granted" | "revoked" | "expired" | "missing" | "not_yet_valid" | "authority_changed";
                 /**
                  * ConsentPurpose
                  * @enum {string}
                  */
-                ConsentPurpose: "face" | "voice" | "personalization" | "cloud_stt" | "cloud_reasoning" | "cloud_tts" | "web_search" | "child_durable_memory_v1";
-                /** @enum {string} */
-                ConsentState: "granted" | "revoked" | "expired" | "missing";
+                ConsentPurpose: "face" | "voice" | "personalization" | "cloud_stt" | "cloud_reasoning" | "cloud_tts" | "web_search" | "child_durable_memory_v1" | "private_beta_child_trial";
                 DisplayText: string;
             };
         };
@@ -13668,9 +13777,9 @@ export interface components {
             scope: components["schemas"]["tuntun_core.api.profile_consent_dtos.ProfileExportFields"]["$defs"]["ProfileExportScope"];
             $defs: {
                 /** @constant */
-                ProfileExportFormat: "json";
-                /** @enum {string} */
-                ProfileExportScope: "profile_metadata" | "profile_and_consent_status";
+                ProfileExportFormat: "ttbk";
+                /** @constant */
+                ProfileExportScope: "whole_profile";
             };
         };
         /** ProfileExportRequest */
@@ -13682,6 +13791,8 @@ export interface components {
             idempotency_key: string;
             /** Step Up Grant Id */
             step_up_grant_id: string | null;
+            /** Exact Label */
+            exact_label: string;
             desired_export: components["schemas"]["tuntun_core.api.profile_consent_dtos.ProfileExportRequest"]["$defs"]["ProfileExportFields"];
             $defs: {
                 /** ProfileExportFields */
@@ -13690,9 +13801,9 @@ export interface components {
                     scope: components["schemas"]["tuntun_core.api.profile_consent_dtos.ProfileExportRequest"]["$defs"]["ProfileExportScope"];
                 };
                 /** @constant */
-                ProfileExportFormat: "json";
-                /** @enum {string} */
-                ProfileExportScope: "profile_metadata" | "profile_and_consent_status";
+                ProfileExportFormat: "ttbk";
+                /** @constant */
+                ProfileExportScope: "whole_profile";
             };
         };
         /** ProfileFilter */
@@ -13884,6 +13995,340 @@ export interface components {
                 StatusEventKind: "overview_changed" | "operation_state_changed" | "profile_created" | "profile_deleted" | "profile_export_ready" | "profile_updated" | "consent_granted" | "consent_revoked" | "approval_state_changed" | "budget_changed" | "provider_review_changed" | "provider_state_changed";
             };
         };
+        /** OwnerActivationEvidenceView */
+        "tuntun_core.api.provider_budget_read_dtos.OwnerActivationEvidenceView": {
+            state: components["schemas"]["tuntun_core.api.provider_budget_read_dtos.OwnerActivationEvidenceView"]["$defs"]["ActivationState"];
+            issued_at: components["schemas"]["tuntun_core.api.provider_budget_read_dtos.OwnerActivationEvidenceView"]["$defs"]["UtcDatetime"] | null;
+            expires_at: components["schemas"]["tuntun_core.api.provider_budget_read_dtos.OwnerActivationEvidenceView"]["$defs"]["UtcDatetime"] | null;
+            $defs: {
+                /** @enum {string} */
+                ActivationState: "current" | "missing" | "unavailable" | "not_required";
+                /** Format: date-time */
+                UtcDatetime: string;
+            };
+        };
+        /** OwnerBudgetFreezeView */
+        "tuntun_core.api.provider_budget_read_dtos.OwnerBudgetFreezeView": {
+            state: components["schemas"]["tuntun_core.api.provider_budget_read_dtos.OwnerBudgetFreezeView"]["$defs"]["FreezeState"];
+            reason_code: components["schemas"]["tuntun_core.api.provider_budget_read_dtos.OwnerBudgetFreezeView"]["$defs"]["FreezeReasonCode"] | null;
+            recorded_at: components["schemas"]["tuntun_core.api.provider_budget_read_dtos.OwnerBudgetFreezeView"]["$defs"]["UtcDatetime"] | null;
+            $defs: {
+                /** @enum {string} */
+                FreezeReasonCode: "provider_usage_partial_unknown_overage" | "provider_usage_missing_unknown_overage" | "provider_usage_out_of_range_unknown_overage" | "budget_total_missing_unknown_overage" | "budget_total_invalid_unknown_overage" | "hard_cap_actual_exceeded" | "estimate_overrun" | "privacy_shield" | "deployment_lifecycle";
+                /** @enum {string} */
+                FreezeState: "none" | "present" | "invalid" | "unavailable";
+                /** Format: date-time */
+                UtcDatetime: string;
+            };
+        };
+        /** OwnerBudgetView */
+        "tuntun_core.api.provider_budget_read_dtos.OwnerBudgetView": {
+            generated_at: components["schemas"]["tuntun_core.api.provider_budget_read_dtos.OwnerBudgetView"]["$defs"]["UtcDatetime"];
+            /** Month Key */
+            month_key: string;
+            /**
+             * Timezone
+             * @constant
+             */
+            timezone: "Asia/Singapore";
+            /** Soft Limit Micros Sgd */
+            soft_limit_micros_sgd: number;
+            /** Hard Limit Micros Sgd */
+            hard_limit_micros_sgd: number;
+            spent_micros_sgd: components["schemas"]["tuntun_core.api.provider_budget_read_dtos.OwnerBudgetView"]["$defs"]["AggregateMicrosSgd"] | null;
+            reserved_micros_sgd: components["schemas"]["tuntun_core.api.provider_budget_read_dtos.OwnerBudgetView"]["$defs"]["AggregateMicrosSgd"] | null;
+            projected_micros_sgd: components["schemas"]["tuntun_core.api.provider_budget_read_dtos.OwnerBudgetView"]["$defs"]["AggregateMicrosSgd"] | null;
+            accounting_state: components["schemas"]["tuntun_core.api.provider_budget_read_dtos.OwnerBudgetView"]["$defs"]["AccountingState"];
+            freeze: components["schemas"]["tuntun_core.api.provider_budget_read_dtos.OwnerBudgetView"]["$defs"]["OwnerBudgetFreezeView"];
+            state: components["schemas"]["tuntun_core.api.provider_budget_read_dtos.OwnerBudgetView"]["$defs"]["BudgetState"];
+            provider_review_state: components["schemas"]["tuntun_core.api.provider_budget_read_dtos.OwnerBudgetView"]["$defs"]["ReviewState"];
+            pricing_state: components["schemas"]["tuntun_core.api.provider_budget_read_dtos.OwnerBudgetView"]["$defs"]["PriceState"];
+            /** Updated At */
+            updated_at: null;
+            $defs: {
+                /** @enum {string} */
+                AccountingState: "recorded" | "unknown" | "unavailable";
+                AggregateMicrosSgd: number;
+                /** @enum {string} */
+                BudgetState: "ok" | "soft_warning" | "hard_stopped" | "unavailable";
+                /** @enum {string} */
+                FreezeReasonCode: "provider_usage_partial_unknown_overage" | "provider_usage_missing_unknown_overage" | "provider_usage_out_of_range_unknown_overage" | "budget_total_missing_unknown_overage" | "budget_total_invalid_unknown_overage" | "hard_cap_actual_exceeded" | "estimate_overrun" | "privacy_shield" | "deployment_lifecycle";
+                /** @enum {string} */
+                FreezeState: "none" | "present" | "invalid" | "unavailable";
+                /** OwnerBudgetFreezeView */
+                OwnerBudgetFreezeView: {
+                    state: components["schemas"]["tuntun_core.api.provider_budget_read_dtos.OwnerBudgetView"]["$defs"]["FreezeState"];
+                    reason_code: components["schemas"]["tuntun_core.api.provider_budget_read_dtos.OwnerBudgetView"]["$defs"]["FreezeReasonCode"] | null;
+                    recorded_at: components["schemas"]["tuntun_core.api.provider_budget_read_dtos.OwnerBudgetView"]["$defs"]["UtcDatetime"] | null;
+                };
+                /** @enum {string} */
+                PriceState: "current" | "missing" | "stale" | "not_yet_valid" | "ambiguous" | "invalid";
+                /** @enum {string} */
+                ReviewState: "missing" | "invalid" | "not_yet_valid" | "stale" | "not_covered" | "unavailable" | "drifted" | "current";
+                /** Format: date-time */
+                UtcDatetime: string;
+            };
+        };
+        /** OwnerFxEvidenceView */
+        "tuntun_core.api.provider_budget_read_dtos.OwnerFxEvidenceView": {
+            state: components["schemas"]["tuntun_core.api.provider_budget_read_dtos.OwnerFxEvidenceView"]["$defs"]["FxState"];
+            fx_version: components["schemas"]["tuntun_core.api.provider_budget_read_dtos.OwnerFxEvidenceView"]["$defs"]["Version"] | null;
+            effective_at: components["schemas"]["tuntun_core.api.provider_budget_read_dtos.OwnerFxEvidenceView"]["$defs"]["UtcDatetime"] | null;
+            expires_at: components["schemas"]["tuntun_core.api.provider_budget_read_dtos.OwnerFxEvidenceView"]["$defs"]["UtcDatetime"] | null;
+            source_sha256: components["schemas"]["tuntun_core.api.provider_budget_read_dtos.OwnerFxEvidenceView"]["$defs"]["HexSha256"] | null;
+            /** Micros Sgd Per Usd */
+            micros_sgd_per_usd: number | null;
+            $defs: {
+                /** @enum {string} */
+                FxState: "current" | "missing" | "stale" | "not_yet_valid" | "invalid";
+                HexSha256: string;
+                /** Format: date-time */
+                UtcDatetime: string;
+                Version: string;
+            };
+        };
+        /** OwnerPriceEvidenceView */
+        "tuntun_core.api.provider_budget_read_dtos.OwnerPriceEvidenceView": {
+            state: components["schemas"]["tuntun_core.api.provider_budget_read_dtos.OwnerPriceEvidenceView"]["$defs"]["PriceState"];
+            pricing_version: components["schemas"]["tuntun_core.api.provider_budget_read_dtos.OwnerPriceEvidenceView"]["$defs"]["Version"] | null;
+            effective_at: components["schemas"]["tuntun_core.api.provider_budget_read_dtos.OwnerPriceEvidenceView"]["$defs"]["UtcDatetime"] | null;
+            expires_at: components["schemas"]["tuntun_core.api.provider_budget_read_dtos.OwnerPriceEvidenceView"]["$defs"]["UtcDatetime"] | null;
+            source_sha256: components["schemas"]["tuntun_core.api.provider_budget_read_dtos.OwnerPriceEvidenceView"]["$defs"]["HexSha256"] | null;
+            $defs: {
+                HexSha256: string;
+                /** @enum {string} */
+                PriceState: "current" | "missing" | "stale" | "not_yet_valid" | "ambiguous" | "invalid";
+                /** Format: date-time */
+                UtcDatetime: string;
+                Version: string;
+            };
+        };
+        /** OwnerProviderListView */
+        "tuntun_core.api.provider_budget_read_dtos.OwnerProviderListView": {
+            generated_at: components["schemas"]["tuntun_core.api.provider_budget_read_dtos.OwnerProviderListView"]["$defs"]["UtcDatetime"];
+            runtime_identity_observed_at: components["schemas"]["tuntun_core.api.provider_budget_read_dtos.OwnerProviderListView"]["$defs"]["UtcDatetime"] | null;
+            fx: components["schemas"]["tuntun_core.api.provider_budget_read_dtos.OwnerProviderListView"]["$defs"]["OwnerFxEvidenceView"];
+            /** Providers */
+            providers: components["schemas"]["tuntun_core.api.provider_budget_read_dtos.OwnerProviderListView"]["$defs"]["OwnerProviderView"][];
+            $defs: {
+                /** @enum {string} */
+                ActivationState: "current" | "missing" | "unavailable" | "not_required";
+                /** @enum {string} */
+                FxState: "current" | "missing" | "stale" | "not_yet_valid" | "invalid";
+                HexSha256: string;
+                ModelSlug: string;
+                /** OwnerActivationEvidenceView */
+                OwnerActivationEvidenceView: {
+                    state: components["schemas"]["tuntun_core.api.provider_budget_read_dtos.OwnerProviderListView"]["$defs"]["ActivationState"];
+                    issued_at: components["schemas"]["tuntun_core.api.provider_budget_read_dtos.OwnerProviderListView"]["$defs"]["UtcDatetime"] | null;
+                    expires_at: components["schemas"]["tuntun_core.api.provider_budget_read_dtos.OwnerProviderListView"]["$defs"]["UtcDatetime"] | null;
+                };
+                /** OwnerFxEvidenceView */
+                OwnerFxEvidenceView: {
+                    state: components["schemas"]["tuntun_core.api.provider_budget_read_dtos.OwnerProviderListView"]["$defs"]["FxState"];
+                    fx_version: components["schemas"]["tuntun_core.api.provider_budget_read_dtos.OwnerProviderListView"]["$defs"]["Version"] | null;
+                    effective_at: components["schemas"]["tuntun_core.api.provider_budget_read_dtos.OwnerProviderListView"]["$defs"]["UtcDatetime"] | null;
+                    expires_at: components["schemas"]["tuntun_core.api.provider_budget_read_dtos.OwnerProviderListView"]["$defs"]["UtcDatetime"] | null;
+                    source_sha256: components["schemas"]["tuntun_core.api.provider_budget_read_dtos.OwnerProviderListView"]["$defs"]["HexSha256"] | null;
+                    /** Micros Sgd Per Usd */
+                    micros_sgd_per_usd: number | null;
+                };
+                /** OwnerPriceEvidenceView */
+                OwnerPriceEvidenceView: {
+                    state: components["schemas"]["tuntun_core.api.provider_budget_read_dtos.OwnerProviderListView"]["$defs"]["PriceState"];
+                    pricing_version: components["schemas"]["tuntun_core.api.provider_budget_read_dtos.OwnerProviderListView"]["$defs"]["Version"] | null;
+                    effective_at: components["schemas"]["tuntun_core.api.provider_budget_read_dtos.OwnerProviderListView"]["$defs"]["UtcDatetime"] | null;
+                    expires_at: components["schemas"]["tuntun_core.api.provider_budget_read_dtos.OwnerProviderListView"]["$defs"]["UtcDatetime"] | null;
+                    source_sha256: components["schemas"]["tuntun_core.api.provider_budget_read_dtos.OwnerProviderListView"]["$defs"]["HexSha256"] | null;
+                };
+                /** OwnerProviderRouteView */
+                OwnerProviderRouteView: {
+                    purpose: components["schemas"]["tuntun_core.api.provider_budget_read_dtos.OwnerProviderListView"]["$defs"]["ProviderPurpose"];
+                    category: components["schemas"]["tuntun_core.api.provider_budget_read_dtos.OwnerProviderListView"]["$defs"]["ProviderCategory"];
+                    model: components["schemas"]["tuntun_core.api.provider_budget_read_dtos.OwnerProviderListView"]["$defs"]["ModelSlug"];
+                    availability: components["schemas"]["tuntun_core.api.provider_budget_read_dtos.OwnerProviderListView"]["$defs"]["ProviderRouteAvailability"];
+                    review_state: components["schemas"]["tuntun_core.api.provider_budget_read_dtos.OwnerProviderListView"]["$defs"]["ReviewState"];
+                    pricing: components["schemas"]["tuntun_core.api.provider_budget_read_dtos.OwnerProviderListView"]["$defs"]["OwnerPriceEvidenceView"];
+                    activation: components["schemas"]["tuntun_core.api.provider_budget_read_dtos.OwnerProviderListView"]["$defs"]["OwnerActivationEvidenceView"];
+                };
+                /** OwnerProviderView */
+                OwnerProviderView: {
+                    /**
+                     * Provider
+                     * @enum {string}
+                     */
+                    provider: "openai" | "qwen";
+                    /** Configuration Enabled */
+                    configuration_enabled: boolean | null;
+                    /** Toggle Supported */
+                    toggle_supported: boolean;
+                    availability: components["schemas"]["tuntun_core.api.provider_budget_read_dtos.OwnerProviderListView"]["$defs"]["ProviderAvailability"];
+                    review: components["schemas"]["tuntun_core.api.provider_budget_read_dtos.OwnerProviderListView"]["$defs"]["OwnerReviewEvidenceView"] | null;
+                    /** Routes */
+                    routes: components["schemas"]["tuntun_core.api.provider_budget_read_dtos.OwnerProviderListView"]["$defs"]["OwnerProviderRouteView"][];
+                    /** Updated At */
+                    updated_at: null;
+                };
+                /** OwnerReviewEvidenceView */
+                OwnerReviewEvidenceView: {
+                    state: components["schemas"]["tuntun_core.api.provider_budget_read_dtos.OwnerProviderListView"]["$defs"]["ReviewState"];
+                    reviewed_at: components["schemas"]["tuntun_core.api.provider_budget_read_dtos.OwnerProviderListView"]["$defs"]["UtcDatetime"] | null;
+                    expires_at: components["schemas"]["tuntun_core.api.provider_budget_read_dtos.OwnerProviderListView"]["$defs"]["UtcDatetime"] | null;
+                    source_sha256: components["schemas"]["tuntun_core.api.provider_budget_read_dtos.OwnerProviderListView"]["$defs"]["HexSha256"] | null;
+                    dashboard_sha256: components["schemas"]["tuntun_core.api.provider_budget_read_dtos.OwnerProviderListView"]["$defs"]["HexSha256"] | null;
+                    /** Hard Limit Micros Usd */
+                    hard_limit_micros_usd: number | null;
+                };
+                /** @enum {string} */
+                PriceState: "current" | "missing" | "stale" | "not_yet_valid" | "ambiguous" | "invalid";
+                /** @enum {string} */
+                ProviderAvailability: "ready" | "blocked" | "disabled" | "unavailable";
+                /** @enum {string} */
+                ProviderCategory: "stt" | "llm" | "tts";
+                /** @enum {string} */
+                ProviderPurpose: "cloud_stt" | "cloud_reasoning" | "cloud_tts";
+                /** @enum {string} */
+                ProviderRouteAvailability: "ready" | "blocked" | "unavailable";
+                /** @enum {string} */
+                ReviewState: "missing" | "invalid" | "not_yet_valid" | "stale" | "not_covered" | "unavailable" | "drifted" | "current";
+                /** Format: date-time */
+                UtcDatetime: string;
+                Version: string;
+            };
+        };
+        /** OwnerProviderRouteView */
+        "tuntun_core.api.provider_budget_read_dtos.OwnerProviderRouteView": {
+            purpose: components["schemas"]["tuntun_core.api.provider_budget_read_dtos.OwnerProviderRouteView"]["$defs"]["ProviderPurpose"];
+            category: components["schemas"]["tuntun_core.api.provider_budget_read_dtos.OwnerProviderRouteView"]["$defs"]["ProviderCategory"];
+            model: components["schemas"]["tuntun_core.api.provider_budget_read_dtos.OwnerProviderRouteView"]["$defs"]["ModelSlug"];
+            availability: components["schemas"]["tuntun_core.api.provider_budget_read_dtos.OwnerProviderRouteView"]["$defs"]["ProviderRouteAvailability"];
+            review_state: components["schemas"]["tuntun_core.api.provider_budget_read_dtos.OwnerProviderRouteView"]["$defs"]["ReviewState"];
+            pricing: components["schemas"]["tuntun_core.api.provider_budget_read_dtos.OwnerProviderRouteView"]["$defs"]["OwnerPriceEvidenceView"];
+            activation: components["schemas"]["tuntun_core.api.provider_budget_read_dtos.OwnerProviderRouteView"]["$defs"]["OwnerActivationEvidenceView"];
+            $defs: {
+                /** @enum {string} */
+                ActivationState: "current" | "missing" | "unavailable" | "not_required";
+                HexSha256: string;
+                ModelSlug: string;
+                /** OwnerActivationEvidenceView */
+                OwnerActivationEvidenceView: {
+                    state: components["schemas"]["tuntun_core.api.provider_budget_read_dtos.OwnerProviderRouteView"]["$defs"]["ActivationState"];
+                    issued_at: components["schemas"]["tuntun_core.api.provider_budget_read_dtos.OwnerProviderRouteView"]["$defs"]["UtcDatetime"] | null;
+                    expires_at: components["schemas"]["tuntun_core.api.provider_budget_read_dtos.OwnerProviderRouteView"]["$defs"]["UtcDatetime"] | null;
+                };
+                /** OwnerPriceEvidenceView */
+                OwnerPriceEvidenceView: {
+                    state: components["schemas"]["tuntun_core.api.provider_budget_read_dtos.OwnerProviderRouteView"]["$defs"]["PriceState"];
+                    pricing_version: components["schemas"]["tuntun_core.api.provider_budget_read_dtos.OwnerProviderRouteView"]["$defs"]["Version"] | null;
+                    effective_at: components["schemas"]["tuntun_core.api.provider_budget_read_dtos.OwnerProviderRouteView"]["$defs"]["UtcDatetime"] | null;
+                    expires_at: components["schemas"]["tuntun_core.api.provider_budget_read_dtos.OwnerProviderRouteView"]["$defs"]["UtcDatetime"] | null;
+                    source_sha256: components["schemas"]["tuntun_core.api.provider_budget_read_dtos.OwnerProviderRouteView"]["$defs"]["HexSha256"] | null;
+                };
+                /** @enum {string} */
+                PriceState: "current" | "missing" | "stale" | "not_yet_valid" | "ambiguous" | "invalid";
+                /** @enum {string} */
+                ProviderCategory: "stt" | "llm" | "tts";
+                /** @enum {string} */
+                ProviderPurpose: "cloud_stt" | "cloud_reasoning" | "cloud_tts";
+                /** @enum {string} */
+                ProviderRouteAvailability: "ready" | "blocked" | "unavailable";
+                /** @enum {string} */
+                ReviewState: "missing" | "invalid" | "not_yet_valid" | "stale" | "not_covered" | "unavailable" | "drifted" | "current";
+                /** Format: date-time */
+                UtcDatetime: string;
+                Version: string;
+            };
+        };
+        /** OwnerProviderView */
+        "tuntun_core.api.provider_budget_read_dtos.OwnerProviderView": {
+            /**
+             * Provider
+             * @enum {string}
+             */
+            provider: "openai" | "qwen";
+            /** Configuration Enabled */
+            configuration_enabled: boolean | null;
+            /** Toggle Supported */
+            toggle_supported: boolean;
+            availability: components["schemas"]["tuntun_core.api.provider_budget_read_dtos.OwnerProviderView"]["$defs"]["ProviderAvailability"];
+            review: components["schemas"]["tuntun_core.api.provider_budget_read_dtos.OwnerProviderView"]["$defs"]["OwnerReviewEvidenceView"] | null;
+            /** Routes */
+            routes: components["schemas"]["tuntun_core.api.provider_budget_read_dtos.OwnerProviderView"]["$defs"]["OwnerProviderRouteView"][];
+            /** Updated At */
+            updated_at: null;
+            $defs: {
+                /** @enum {string} */
+                ActivationState: "current" | "missing" | "unavailable" | "not_required";
+                HexSha256: string;
+                ModelSlug: string;
+                /** OwnerActivationEvidenceView */
+                OwnerActivationEvidenceView: {
+                    state: components["schemas"]["tuntun_core.api.provider_budget_read_dtos.OwnerProviderView"]["$defs"]["ActivationState"];
+                    issued_at: components["schemas"]["tuntun_core.api.provider_budget_read_dtos.OwnerProviderView"]["$defs"]["UtcDatetime"] | null;
+                    expires_at: components["schemas"]["tuntun_core.api.provider_budget_read_dtos.OwnerProviderView"]["$defs"]["UtcDatetime"] | null;
+                };
+                /** OwnerPriceEvidenceView */
+                OwnerPriceEvidenceView: {
+                    state: components["schemas"]["tuntun_core.api.provider_budget_read_dtos.OwnerProviderView"]["$defs"]["PriceState"];
+                    pricing_version: components["schemas"]["tuntun_core.api.provider_budget_read_dtos.OwnerProviderView"]["$defs"]["Version"] | null;
+                    effective_at: components["schemas"]["tuntun_core.api.provider_budget_read_dtos.OwnerProviderView"]["$defs"]["UtcDatetime"] | null;
+                    expires_at: components["schemas"]["tuntun_core.api.provider_budget_read_dtos.OwnerProviderView"]["$defs"]["UtcDatetime"] | null;
+                    source_sha256: components["schemas"]["tuntun_core.api.provider_budget_read_dtos.OwnerProviderView"]["$defs"]["HexSha256"] | null;
+                };
+                /** OwnerProviderRouteView */
+                OwnerProviderRouteView: {
+                    purpose: components["schemas"]["tuntun_core.api.provider_budget_read_dtos.OwnerProviderView"]["$defs"]["ProviderPurpose"];
+                    category: components["schemas"]["tuntun_core.api.provider_budget_read_dtos.OwnerProviderView"]["$defs"]["ProviderCategory"];
+                    model: components["schemas"]["tuntun_core.api.provider_budget_read_dtos.OwnerProviderView"]["$defs"]["ModelSlug"];
+                    availability: components["schemas"]["tuntun_core.api.provider_budget_read_dtos.OwnerProviderView"]["$defs"]["ProviderRouteAvailability"];
+                    review_state: components["schemas"]["tuntun_core.api.provider_budget_read_dtos.OwnerProviderView"]["$defs"]["ReviewState"];
+                    pricing: components["schemas"]["tuntun_core.api.provider_budget_read_dtos.OwnerProviderView"]["$defs"]["OwnerPriceEvidenceView"];
+                    activation: components["schemas"]["tuntun_core.api.provider_budget_read_dtos.OwnerProviderView"]["$defs"]["OwnerActivationEvidenceView"];
+                };
+                /** OwnerReviewEvidenceView */
+                OwnerReviewEvidenceView: {
+                    state: components["schemas"]["tuntun_core.api.provider_budget_read_dtos.OwnerProviderView"]["$defs"]["ReviewState"];
+                    reviewed_at: components["schemas"]["tuntun_core.api.provider_budget_read_dtos.OwnerProviderView"]["$defs"]["UtcDatetime"] | null;
+                    expires_at: components["schemas"]["tuntun_core.api.provider_budget_read_dtos.OwnerProviderView"]["$defs"]["UtcDatetime"] | null;
+                    source_sha256: components["schemas"]["tuntun_core.api.provider_budget_read_dtos.OwnerProviderView"]["$defs"]["HexSha256"] | null;
+                    dashboard_sha256: components["schemas"]["tuntun_core.api.provider_budget_read_dtos.OwnerProviderView"]["$defs"]["HexSha256"] | null;
+                    /** Hard Limit Micros Usd */
+                    hard_limit_micros_usd: number | null;
+                };
+                /** @enum {string} */
+                PriceState: "current" | "missing" | "stale" | "not_yet_valid" | "ambiguous" | "invalid";
+                /** @enum {string} */
+                ProviderAvailability: "ready" | "blocked" | "disabled" | "unavailable";
+                /** @enum {string} */
+                ProviderCategory: "stt" | "llm" | "tts";
+                /** @enum {string} */
+                ProviderPurpose: "cloud_stt" | "cloud_reasoning" | "cloud_tts";
+                /** @enum {string} */
+                ProviderRouteAvailability: "ready" | "blocked" | "unavailable";
+                /** @enum {string} */
+                ReviewState: "missing" | "invalid" | "not_yet_valid" | "stale" | "not_covered" | "unavailable" | "drifted" | "current";
+                /** Format: date-time */
+                UtcDatetime: string;
+                Version: string;
+            };
+        };
+        /** OwnerReviewEvidenceView */
+        "tuntun_core.api.provider_budget_read_dtos.OwnerReviewEvidenceView": {
+            state: components["schemas"]["tuntun_core.api.provider_budget_read_dtos.OwnerReviewEvidenceView"]["$defs"]["ReviewState"];
+            reviewed_at: components["schemas"]["tuntun_core.api.provider_budget_read_dtos.OwnerReviewEvidenceView"]["$defs"]["UtcDatetime"] | null;
+            expires_at: components["schemas"]["tuntun_core.api.provider_budget_read_dtos.OwnerReviewEvidenceView"]["$defs"]["UtcDatetime"] | null;
+            source_sha256: components["schemas"]["tuntun_core.api.provider_budget_read_dtos.OwnerReviewEvidenceView"]["$defs"]["HexSha256"] | null;
+            dashboard_sha256: components["schemas"]["tuntun_core.api.provider_budget_read_dtos.OwnerReviewEvidenceView"]["$defs"]["HexSha256"] | null;
+            /** Hard Limit Micros Usd */
+            hard_limit_micros_usd: number | null;
+            $defs: {
+                HexSha256: string;
+                /** @enum {string} */
+                ReviewState: "missing" | "invalid" | "not_yet_valid" | "stale" | "not_covered" | "unavailable" | "drifted" | "current";
+                /** Format: date-time */
+                UtcDatetime: string;
+            };
+        };
         /**
          * SearchModeSummaryV1
          * @description Content-minimal web-mode projection safe for the owner console.
@@ -14000,144 +14445,6 @@ export interface components {
              * @enum {string}
              */
             kind: "episodic";
-            event_summary: components["schemas"]["tuntun_core.api.identity_memory_dtos.MemoryListView"]["$defs"]["SafeMemoryText2000"];
-            /**
-             * Occurred At
-             * Format: date-time
-             */
-            occurred_at: string;
-            /** Participant Handles */
-            participant_handles: components["schemas"]["tuntun_core.api.identity_memory_dtos.MemoryListView"]["$defs"]["OpaqueParticipantHandle"][];
-        };
-        /** PolicyMemoryContentView */
-        PolicyMemoryContentView: {
-            /**
-             * @description discriminator enum property added by openapi-typescript (enum property replaced by openapi-typescript)
-             * @enum {string}
-             */
-            kind: "policy";
-            key: components["schemas"]["tuntun_core.api.identity_memory_dtos.MemoryListView"]["$defs"]["SafeMemoryText128"];
-            /** Value */
-            value: components["schemas"]["tuntun_core.api.identity_memory_dtos.MemoryListView"]["$defs"]["SafeMemoryText2000"] | boolean | number;
-        };
-        /** PreferenceMemoryContentView */
-        PreferenceMemoryContentView: {
-            /**
-             * @description discriminator enum property added by openapi-typescript (enum property replaced by openapi-typescript)
-             * @enum {string}
-             */
-            kind: "preference";
-            category: components["schemas"]["tuntun_core.api.identity_memory_dtos.MemoryListView"]["$defs"]["SafeMemoryText128"];
-            key: components["schemas"]["tuntun_core.api.identity_memory_dtos.MemoryListView"]["$defs"]["SafeMemoryText128"];
-            value: components["schemas"]["tuntun_core.api.identity_memory_dtos.MemoryListView"]["$defs"]["SafeMemoryText2000"];
-            /** Strength Micros */
-            strength_micros: number;
-        };
-        /** ProceduralMemoryContentView */
-        ProceduralMemoryContentView: {
-            /**
-             * @description discriminator enum property added by openapi-typescript (enum property replaced by openapi-typescript)
-             * @enum {string}
-             */
-            kind: "procedural";
-            name: components["schemas"]["tuntun_core.api.identity_memory_dtos.MemoryListView"]["$defs"]["SafeMemoryText256"];
-            /** Steps */
-            steps: string[];
-            /** @default null */
-            tool_label: components["schemas"]["tuntun_core.api.identity_memory_dtos.MemoryListView"]["$defs"]["SafeMemoryText128"] | null;
-        };
-        /** RelationalMemoryContentView */
-        RelationalMemoryContentView: {
-            /**
-             * @description discriminator enum property added by openapi-typescript (enum property replaced by openapi-typescript)
-             * @enum {string}
-             */
-            kind: "relational";
-            subject_profile_handle: components["schemas"]["tuntun_core.api.identity_memory_dtos.MemoryListView"]["$defs"]["OpaqueProfileHandle"];
-            relation: components["schemas"]["tuntun_core.api.identity_memory_dtos.MemoryListView"]["$defs"]["SafeMemoryText128"];
-            object_profile_handle: components["schemas"]["tuntun_core.api.identity_memory_dtos.MemoryListView"]["$defs"]["OpaqueProfileHandle"];
-            /** @default null */
-            note: components["schemas"]["tuntun_core.api.identity_memory_dtos.MemoryListView"]["$defs"]["SafeMemoryText1000"] | null;
-        };
-        /** SemanticMemoryContentView */
-        SemanticMemoryContentView: {
-            /**
-             * @description discriminator enum property added by openapi-typescript (enum property replaced by openapi-typescript)
-             * @enum {string}
-             */
-            kind: "semantic";
-            subject: components["schemas"]["tuntun_core.api.identity_memory_dtos.MemoryListView"]["$defs"]["SafeMemoryText256"];
-            predicate: components["schemas"]["tuntun_core.api.identity_memory_dtos.MemoryListView"]["$defs"]["SafeMemoryText128"];
-            object: components["schemas"]["tuntun_core.api.identity_memory_dtos.MemoryListView"]["$defs"]["SafeMemoryText2000"];
-        };
-        /** WorkingMemoryContentView */
-        WorkingMemoryContentView: {
-            /**
-             * @description discriminator enum property added by openapi-typescript (enum property replaced by openapi-typescript)
-             * @enum {string}
-             */
-            kind: "working";
-            state_summary: components["schemas"]["tuntun_core.api.identity_memory_dtos.MemoryListView"]["$defs"]["SafeMemoryText2000"];
-            /** Unresolved Intents */
-            unresolved_intents: string[];
-        };
-        /** MemoryBodyView */
-        MemoryBodyView: {
-            /**
-             * @description discriminator enum property added by openapi-typescript (enum property replaced by openapi-typescript)
-             * @enum {string}
-             */
-            projection_kind: "authorized_body";
-            memory_handle: components["schemas"]["tuntun_core.api.identity_memory_dtos.MemoryListView"]["$defs"]["OpaqueMemoryHandle"];
-            kind: components["schemas"]["tuntun_core.api.identity_memory_dtos.MemoryListView"]["$defs"]["MemoryKindValue"];
-            state: components["schemas"]["tuntun_core.api.identity_memory_dtos.MemoryListView"]["$defs"]["MemoryLifecycleState"];
-            audience: components["schemas"]["tuntun_core.api.identity_memory_dtos.MemoryListView"]["$defs"]["MemoryAudienceValue"];
-            sensitivity: components["schemas"]["tuntun_core.api.identity_memory_dtos.MemoryListView"]["$defs"]["MemorySensitivityValue"];
-            /**
-             * Created At
-             * Format: date-time
-             */
-            created_at: string;
-            /** Review At */
-            review_at: string | null;
-            /** Expires At */
-            expires_at: string | null;
-            storage_impact: components["schemas"]["tuntun_core.api.identity_memory_dtos.MemoryListView"]["$defs"]["MemoryStorageImpactView"];
-            count_impact: components["schemas"]["tuntun_core.api.identity_memory_dtos.MemoryListView"]["$defs"]["MemoryCountImpactView"];
-            consent_health: components["schemas"]["tuntun_core.api.identity_memory_dtos.MemoryListView"]["$defs"]["MemoryConsentHealthView"];
-            content: components["schemas"]["tuntun_core.api.identity_memory_dtos.MemoryListView"]["$defs"]["MemoryContentView"];
-        };
-        /** OpaqueAdminMemoryView */
-        OpaqueAdminMemoryView: {
-            /**
-             * @description discriminator enum property added by openapi-typescript (enum property replaced by openapi-typescript)
-             * @enum {string}
-             */
-            projection_kind: "opaque_admin";
-            memory_handle: components["schemas"]["tuntun_core.api.identity_memory_dtos.MemoryListView"]["$defs"]["OpaqueMemoryHandle"];
-            kind: components["schemas"]["tuntun_core.api.identity_memory_dtos.MemoryListView"]["$defs"]["MemoryKindValue"];
-            state: components["schemas"]["tuntun_core.api.identity_memory_dtos.MemoryListView"]["$defs"]["MemoryLifecycleState"];
-            sensitivity_band: components["schemas"]["tuntun_core.api.identity_memory_dtos.MemoryListView"]["$defs"]["MemorySensitivityBand"];
-            /**
-             * Created At
-             * Format: date-time
-             */
-            created_at: string;
-            /** Review At */
-            review_at: string | null;
-            /** Expires At */
-            expires_at: string | null;
-            storage_impact: components["schemas"]["tuntun_core.api.identity_memory_dtos.MemoryListView"]["$defs"]["MemoryStorageImpactView"];
-            count_impact: components["schemas"]["tuntun_core.api.identity_memory_dtos.MemoryListView"]["$defs"]["MemoryCountImpactView"];
-            consent_health: components["schemas"]["tuntun_core.api.identity_memory_dtos.MemoryListView"]["$defs"]["MemoryConsentHealthView"];
-        };
-        /** EpisodicMemoryContentView */
-        "$defs-EpisodicMemoryContentView": {
-            /**
-             * @description discriminator enum property added by openapi-typescript (enum property replaced by openapi-typescript)
-             * @enum {string}
-             */
-            kind: "episodic";
             event_summary: components["schemas"]["tuntun_core.api.identity_memory_dtos.MemoryBodyView"]["$defs"]["SafeMemoryText2000"];
             /**
              * Occurred At
@@ -14148,7 +14455,7 @@ export interface components {
             participant_handles: components["schemas"]["tuntun_core.api.identity_memory_dtos.MemoryBodyView"]["$defs"]["OpaqueParticipantHandle"][];
         };
         /** PolicyMemoryContentView */
-        "$defs-PolicyMemoryContentView": {
+        PolicyMemoryContentView: {
             /**
              * @description discriminator enum property added by openapi-typescript (enum property replaced by openapi-typescript)
              * @enum {string}
@@ -14159,7 +14466,7 @@ export interface components {
             value: components["schemas"]["tuntun_core.api.identity_memory_dtos.MemoryBodyView"]["$defs"]["SafeMemoryText2000"] | boolean | number;
         };
         /** PreferenceMemoryContentView */
-        "$defs-PreferenceMemoryContentView": {
+        PreferenceMemoryContentView: {
             /**
              * @description discriminator enum property added by openapi-typescript (enum property replaced by openapi-typescript)
              * @enum {string}
@@ -14172,7 +14479,7 @@ export interface components {
             strength_micros: number;
         };
         /** ProceduralMemoryContentView */
-        "$defs-ProceduralMemoryContentView": {
+        ProceduralMemoryContentView: {
             /**
              * @description discriminator enum property added by openapi-typescript (enum property replaced by openapi-typescript)
              * @enum {string}
@@ -14185,7 +14492,7 @@ export interface components {
             tool_label: components["schemas"]["tuntun_core.api.identity_memory_dtos.MemoryBodyView"]["$defs"]["SafeMemoryText128"] | null;
         };
         /** RelationalMemoryContentView */
-        "$defs-RelationalMemoryContentView": {
+        RelationalMemoryContentView: {
             /**
              * @description discriminator enum property added by openapi-typescript (enum property replaced by openapi-typescript)
              * @enum {string}
@@ -14198,7 +14505,7 @@ export interface components {
             note: components["schemas"]["tuntun_core.api.identity_memory_dtos.MemoryBodyView"]["$defs"]["SafeMemoryText1000"] | null;
         };
         /** SemanticMemoryContentView */
-        "$defs-SemanticMemoryContentView": {
+        SemanticMemoryContentView: {
             /**
              * @description discriminator enum property added by openapi-typescript (enum property replaced by openapi-typescript)
              * @enum {string}
@@ -14209,7 +14516,7 @@ export interface components {
             object: components["schemas"]["tuntun_core.api.identity_memory_dtos.MemoryBodyView"]["$defs"]["SafeMemoryText2000"];
         };
         /** WorkingMemoryContentView */
-        "$defs-WorkingMemoryContentView": {
+        WorkingMemoryContentView: {
             /**
              * @description discriminator enum property added by openapi-typescript (enum property replaced by openapi-typescript)
              * @enum {string}
@@ -14537,7 +14844,7 @@ export interface components {
              * Purpose
              * @enum {string}
              */
-            purpose: "face" | "voice" | "personalization" | "cloud_stt" | "cloud_reasoning" | "cloud_tts" | "web_search" | "child_durable_memory_v1";
+            purpose: "face" | "voice" | "personalization" | "cloud_stt" | "cloud_reasoning" | "cloud_tts" | "web_search" | "child_durable_memory_v1" | "private_beta_child_trial";
             /** Expected Latest Receipt Id */
             expected_latest_receipt_id: string | null;
             /**
@@ -14735,6 +15042,8 @@ export interface components {
              * @default null
              */
             export_format: "json" | null;
+            /** @default null */
+            child_decision_evidence: components["schemas"]["tuntun_contracts.actions.ValidatedActionProposal"]["$defs"]["ChildMemoryDecisionEvidence"] | null;
         };
         /** SafetyActionDraft */
         SafetyActionDraft: {
@@ -15798,7 +16107,7 @@ export interface components {
              * Purpose
              * @enum {string}
              */
-            purpose: "face" | "voice" | "personalization" | "cloud_stt" | "cloud_reasoning" | "cloud_tts" | "web_search" | "child_durable_memory_v1";
+            purpose: "face" | "voice" | "personalization" | "cloud_stt" | "cloud_reasoning" | "cloud_tts" | "web_search" | "child_durable_memory_v1" | "private_beta_child_trial";
             /** Expected Latest Receipt Id */
             expected_latest_receipt_id: string | null;
             /**
@@ -15996,6 +16305,8 @@ export interface components {
              * @default null
              */
             export_format: "json" | null;
+            /** @default null */
+            child_decision_evidence: components["schemas"]["tuntun_contracts.policy.PolicyRequest"]["$defs"]["ChildMemoryDecisionEvidence"] | null;
         };
         /** SafetyActionDraft */
         "$defs-SafetyActionDraft": {
@@ -17822,13 +18133,13 @@ export interface operations {
         };
         requestBody?: never;
         responses: {
-            /** @description ProviderListView */
+            /** @description OwnerProviderListView */
             200: {
                 headers: {
                     [name: string]: unknown;
                 };
                 content: {
-                    "application/json": components["schemas"]["tuntun_core.api.owner_admin_dtos.ProviderListView"];
+                    "application/json": components["schemas"]["tuntun_core.api.provider_budget_read_dtos.OwnerProviderListView"];
                 };
             };
         };
@@ -17916,13 +18227,13 @@ export interface operations {
         };
         requestBody?: never;
         responses: {
-            /** @description BudgetView */
+            /** @description OwnerBudgetView */
             200: {
                 headers: {
                     [name: string]: unknown;
                 };
                 content: {
-                    "application/json": components["schemas"]["tuntun_core.api.owner_admin_dtos.BudgetView"];
+                    "application/json": components["schemas"]["tuntun_core.api.provider_budget_read_dtos.OwnerBudgetView"];
                 };
             };
         };
@@ -17971,13 +18282,13 @@ export interface operations {
         };
         requestBody?: never;
         responses: {
-            /** @description ReachyView */
+            /** @description OwnerReachyStatusView */
             200: {
                 headers: {
                     [name: string]: unknown;
                 };
                 content: {
-                    "application/json": components["schemas"]["tuntun_core.api.operational_dtos.ReachyView"];
+                    "application/json": components["schemas"]["tuntun_core.api.operational_read_dtos.OwnerReachyStatusView"];
                 };
             };
         };
@@ -18028,13 +18339,13 @@ export interface operations {
         };
         requestBody?: never;
         responses: {
-            /** @description OfflineCapabilityView */
+            /** @description OwnerOfflineStatusView */
             200: {
                 headers: {
                     [name: string]: unknown;
                 };
                 content: {
-                    "application/json": components["schemas"]["tuntun_core.api.operational_dtos.OfflineCapabilityView"];
+                    "application/json": components["schemas"]["tuntun_core.api.operational_read_dtos.OwnerOfflineStatusView"];
                 };
             };
         };
@@ -18164,13 +18475,13 @@ export interface operations {
         };
         requestBody?: never;
         responses: {
-            /** @description AccessConfigView */
+            /** @description OwnerAccessStatusView */
             200: {
                 headers: {
                     [name: string]: unknown;
                 };
                 content: {
-                    "application/json": components["schemas"]["tuntun_core.api.operational_dtos.AccessConfigView"];
+                    "application/json": components["schemas"]["tuntun_core.api.operational_read_dtos.OwnerAccessStatusView"];
                 };
             };
         };
@@ -18309,7 +18620,9 @@ export interface operations {
     };
     owner_get_backups: {
         parameters: {
-            query?: never;
+            query?: {
+                cursor?: components["schemas"]["tuntun_core.api.lifecycle_dtos.BackupFilter"]["$defs"]["OpaqueLifecycleCursor"] | null;
+            };
             header?: never;
             path?: never;
             cookie?: never;

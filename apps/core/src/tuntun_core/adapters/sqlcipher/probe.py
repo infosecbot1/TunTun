@@ -3,16 +3,11 @@ from __future__ import annotations
 import platform
 from dataclasses import asdict, dataclass
 from pathlib import Path
-from typing import cast
 
 from sqlcipher3 import dbapi2 as sqlcipher3  # type: ignore[import-untyped]
 
-from .connection import (
-    SQLCIPHER_OPEN_FLAGS,
-    QualifiedSQLCipherConnection,
-    open_sqlcipher,
-    qualified_database_identity,
-)
+from .connection import SQLCIPHER_OPEN_FLAGS, qualified_database_identity
+from .native_terminal import owned_connection
 
 
 @dataclass(frozen=True, slots=True)
@@ -32,8 +27,7 @@ class StorageProbe:
 
 
 def probe_storage(path: Path, key: bytes) -> StorageProbe:
-    db = cast(QualifiedSQLCipherConnection, open_sqlcipher(path, key))
-    try:
+    with owned_connection(path=path, key=key) as db:
         db.revalidate_storage_path()
         qualified_database_identity(path)
         cipher = str(db.execute("PRAGMA cipher_version").fetchone()[0])
@@ -49,5 +43,3 @@ def probe_storage(path: Path, key: bytes) -> StorageProbe:
             integrity,
             "0o600",
         )
-    finally:
-        db.close()

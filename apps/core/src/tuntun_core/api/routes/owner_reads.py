@@ -7,7 +7,6 @@ from pydantic import ConfigDict
 from tuntun_core.api.auth_dtos import PasskeyListView
 from tuntun_core.api.identity_memory_dtos import (
     EnrollmentView,
-    MemoryBodyView,
     MemoryFilter,
     MemoryListView,
     MemoryView,
@@ -17,24 +16,24 @@ from tuntun_core.api.lifecycle_dtos import (
     AuditEventSummaryView,
     AuditFilter,
     AuditListView,
+    BackupFilter,
     BackupListView,
+    BackupSummaryView,
 )
-from tuntun_core.api.operational_dtos import (
-    AccessConfigView,
-    OfflineCapabilityView,
-    PrivacyView,
-    ReachyView,
+from tuntun_core.api.operational_dtos import PrivacyView
+from tuntun_core.api.operational_read_dtos import (
+    OwnerAccessStatusView,
+    OwnerOfflineStatusView,
+    OwnerReachyStatusView,
 )
 from tuntun_core.api.owner_admin_dtos import (
     ApprovalFilter,
     ApprovalListView,
     ApprovalSummaryView,
-    BudgetView,
     OwnerConsoleCapabilitiesView,
     OwnerSearchFilter,
     OwnerSearchResultView,
     OwnerSearchView,
-    ProviderListView,
 )
 from tuntun_core.api.owner_auth import (
     OwnerRequestContext,
@@ -47,9 +46,12 @@ from tuntun_core.api.owner_reads import (
     owner_read_ports_from_request,
     reject_owner_read_request_authority,
     require_exact_owner_argument_read_model,
+    require_exact_owner_consent_read,
     require_exact_owner_filter_query,
     require_exact_owner_filtered_read_model,
     require_exact_owner_memory_read,
+    require_exact_owner_offline_read,
+    require_exact_owner_privacy_read,
     require_exact_owner_read_model,
 )
 from tuntun_core.api.profile_consent_dtos import (
@@ -60,6 +62,7 @@ from tuntun_core.api.profile_consent_dtos import (
     ProfileSummaryView,
     ProfileView,
 )
+from tuntun_core.api.provider_budget_read_dtos import OwnerBudgetView, OwnerProviderListView
 
 _OWNER_CONTEXT_DEPENDENCY = Depends(owner_context)
 
@@ -84,11 +87,16 @@ class _AuditFilterQuery(AuditFilter):
     model_config = ConfigDict(strict=False)
 
 
+class _BackupFilterQuery(BackupFilter):
+    model_config = ConfigDict(strict=False)
+
+
 type _ProfileFilterQueryParameter = Annotated[_ProfileFilterQuery, Query()]
 type _MemoryFilterQueryParameter = Annotated[_MemoryFilterQuery, Query()]
 type _ApprovalFilterQueryParameter = Annotated[_ApprovalFilterQuery, Query()]
 type _OwnerSearchFilterQueryParameter = Annotated[_OwnerSearchFilterQuery, Query()]
 type _AuditFilterQueryParameter = Annotated[_AuditFilterQuery, Query()]
+type _BackupFilterQueryParameter = Annotated[_BackupFilterQuery, Query()]
 
 _COMPOSED_READ_PATHS = (
     "/api/v1/access",
@@ -126,11 +134,11 @@ def register_owner_read_routes(app: FastAPI) -> None:
     async def providers(
         request: Request,
         context: OwnerRequestContext = _OWNER_CONTEXT_DEPENDENCY,
-    ) -> ProviderListView:
+    ) -> OwnerProviderListView:
         await reject_owner_read_request_authority(request)
         ports = owner_read_ports_from_request(request)
         return await require_exact_owner_read_model(
-            request, ports.providers, context, ProviderListView
+            request, ports.providers, context, OwnerProviderListView
         )
 
     async def capabilities(
@@ -154,30 +162,31 @@ def register_owner_read_routes(app: FastAPI) -> None:
     async def budget(
         request: Request,
         context: OwnerRequestContext = _OWNER_CONTEXT_DEPENDENCY,
-    ) -> BudgetView:
+    ) -> OwnerBudgetView:
         await reject_owner_read_request_authority(request)
         ports = owner_read_ports_from_request(request)
-        return await require_exact_owner_read_model(request, ports.budget, context, BudgetView)
+        return await require_exact_owner_read_model(request, ports.budget, context, OwnerBudgetView)
 
     async def reachy(
         request: Request,
         context: OwnerRequestContext = _OWNER_CONTEXT_DEPENDENCY,
-    ) -> ReachyView:
+    ) -> OwnerReachyStatusView:
         await reject_owner_read_request_authority(request)
         ports = owner_read_ports_from_request(request)
-        return await require_exact_owner_read_model(request, ports.reachy, context, ReachyView)
+        return await require_exact_owner_read_model(
+            request, ports.reachy, context, OwnerReachyStatusView
+        )
 
     async def offline(
         request: Request,
         context: OwnerRequestContext = _OWNER_CONTEXT_DEPENDENCY,
-    ) -> OfflineCapabilityView:
+    ) -> OwnerOfflineStatusView:
         await reject_owner_read_request_authority(request)
         ports = owner_read_ports_from_request(request)
-        return await require_exact_owner_read_model(
+        return await require_exact_owner_offline_read(
             request,
             ports.offline,
             context,
-            OfflineCapabilityView,
         )
 
     async def privacy(
@@ -186,16 +195,16 @@ def register_owner_read_routes(app: FastAPI) -> None:
     ) -> PrivacyView:
         await reject_owner_read_request_authority(request)
         ports = owner_read_ports_from_request(request)
-        return await require_exact_owner_read_model(request, ports.privacy, context, PrivacyView)
+        return await require_exact_owner_privacy_read(request, ports.privacy, context)
 
     async def access(
         request: Request,
         context: OwnerRequestContext = _OWNER_CONTEXT_DEPENDENCY,
-    ) -> AccessConfigView:
+    ) -> OwnerAccessStatusView:
         await reject_owner_read_request_authority(request)
         ports = owner_read_ports_from_request(request)
         return await require_exact_owner_read_model(
-            request, ports.access, context, AccessConfigView
+            request, ports.access, context, OwnerAccessStatusView
         )
 
     async def passkeys(
@@ -234,13 +243,11 @@ def register_owner_read_routes(app: FastAPI) -> None:
     ) -> ConsentListView:
         await reject_owner_read_request_authority(request)
         ports = owner_read_ports_from_request(request)
-        return await require_exact_owner_argument_read_model(
+        return await require_exact_owner_consent_read(
             request,
             ports.consents,
             context,
             profile_id,
-            ConsentListView,
-            lambda result: result.profile_id,
         )
 
     async def enrollment(
@@ -275,15 +282,19 @@ def register_owner_read_routes(app: FastAPI) -> None:
 
     async def backups(
         request: Request,
+        query: _BackupFilterQueryParameter,
         context: OwnerRequestContext = _OWNER_CONTEXT_DEPENDENCY,
     ) -> BackupListView:
-        await reject_owner_read_request_authority(request)
+        filters = await require_exact_owner_filter_query(request, query, BackupFilter)
         ports = owner_read_ports_from_request(request)
-        return await require_exact_owner_read_model(
+        return await require_exact_owner_filtered_read_model(
             request,
             ports.backups,
             context,
+            filters,
             BackupListView,
+            lambda result: result.items,
+            (BackupSummaryView,),
         )
 
     async def profiles(
@@ -317,7 +328,7 @@ def register_owner_read_routes(app: FastAPI) -> None:
             filters,
             MemoryListView,
             lambda result: result.items,
-            (OpaqueAdminMemoryView, MemoryBodyView),
+            (OpaqueAdminMemoryView,),
         )
 
     async def approvals(
@@ -382,7 +393,7 @@ def register_owner_read_routes(app: FastAPI) -> None:
         "/api/v1/providers",
         providers,
         methods=["GET"],
-        response_model=ProviderListView,
+        response_model=OwnerProviderListView,
         name="owner_reads.providers",
     )
     app.add_api_route(
@@ -396,21 +407,21 @@ def register_owner_read_routes(app: FastAPI) -> None:
         "/api/v1/budget",
         budget,
         methods=["GET"],
-        response_model=BudgetView,
+        response_model=OwnerBudgetView,
         name="owner_reads.budget",
     )
     app.add_api_route(
         "/api/v1/reachy",
         reachy,
         methods=["GET"],
-        response_model=ReachyView,
+        response_model=OwnerReachyStatusView,
         name="owner_reads.reachy",
     )
     app.add_api_route(
         "/api/v1/offline",
         offline,
         methods=["GET"],
-        response_model=OfflineCapabilityView,
+        response_model=OwnerOfflineStatusView,
         name="owner_reads.offline",
     )
     app.add_api_route(
@@ -424,7 +435,7 @@ def register_owner_read_routes(app: FastAPI) -> None:
         "/api/v1/access",
         access,
         methods=["GET"],
-        response_model=AccessConfigView,
+        response_model=OwnerAccessStatusView,
         name="owner_reads.access",
     )
     app.add_api_route(

@@ -18,7 +18,7 @@ from enum import Enum
 from functools import partial
 from json import JSONDecodeError
 from pathlib import Path
-from typing import Protocol, cast
+from typing import Literal, Protocol, cast
 from uuid import NAMESPACE_URL, UUID, uuid4, uuid5
 
 from pydantic import ValidationError
@@ -26,19 +26,37 @@ from sqlalchemy import Engine
 from sqlalchemy.exc import IntegrityError as SqlAlchemyIntegrityError
 from sqlalchemy.exc import OperationalError as SqlAlchemyOperationalError
 from tuntun_contracts.actions import ActionReceipt
+from tuntun_contracts.budget import BudgetSettlementRequest
 from tuntun_contracts.memory import MemoryReadContext, MemoryRecord
 from tuntun_contracts.policy import AuthContext
 from tuntun_contracts.ports import ClockPort
 from tuntun_core.adapters.sqlcipher.async_unit_of_work import AsyncUnitOfWorkFactory
 from tuntun_core.adapters.sqlcipher.connection import _registry_snapshot, open_sqlcipher
+from tuntun_core.adapters.sqlcipher.identity_repositories import (
+    finalize_revoked_subject_provider_calls_in_transaction,
+)
 from tuntun_core.adapters.sqlcipher.local_memory import LocalMemoryQueryService
+from tuntun_core.adapters.sqlcipher.memory_projection import current_memory_owner_generation
+from tuntun_core.adapters.sqlcipher.native_terminal import (
+    owned_connection,
+    publisher_cleanup_pending,
+)
+from tuntun_core.adapters.sqlcipher.profile_crypto import ProfileCrypto
+from tuntun_core.adapters.sqlcipher.restore_ownership import (
+    PublicationCompletion,
+    PublisherLease,
+    run_fenced_restore,
+)
 from tuntun_core.config.secure_paths import ensure_private_directory
 from tuntun_core.domain.profile import Profile
+from tuntun_core.services.actions.approval_closure_port import ApprovalClosureHistoryPort
+from tuntun_core.services.budget.guard import BudgetGuard
 from tuntun_core.services.data_lifecycle.backup import (
     BackupCreateCommand,
     BackupIntegrityState,
     BackupLifecycleState,
     BackupRestoreReceipt,
+    FailedBackupCreation,
     ManagedBackup,
 )
 from tuntun_core.services.data_lifecycle.backup_format import (
@@ -59,13 +77,19 @@ from tuntun_core.services.data_lifecycle.deletion import (
 from tuntun_core.services.data_lifecycle.export import (
     ACTION_RESULT_MAX_PAYLOAD_BYTES,
     ActionResult,
-    MemoryExportAuthorization,
+    ActionResultMetadata,
+    MemoryExportCommand,
     _receipt_matches_result,
     _sanitize_result_filename,
 )
 from tuntun_core.services.identity.subject_revocation import SubjectAuthorityRevocationCascade
+from tuntun_core.services.identity.subject_revocation_handlers import (
+    ProviderRevocationEvidenceQuarantined,
+)
 from tuntun_core.services.search.route_authorization import (
-    release_and_delete_proven_unsent_search_routes_in_transaction,
+    destroy_profile_search_evidence_in_transaction,
+    require_profile_search_cleanup_complete_in_transaction,
+    require_profile_search_graph_integrity_in_transaction,
 )
 from tuntun_core.services.storage_time import parse_utc_storage, utc_storage
 from tuntun_core.services.transactions.identity_uow import IdentityUnitOfWork
@@ -177,6 +201,254 @@ def _post_deletion_backup_id(job_id: UUID, profile_id: UUID) -> UUID:
 
 def _timer_cancel_idempotency_key(profile_id: UUID, idempotency_key: UUID) -> UUID:
     return uuid5(_PROFILE_DELETION_TIMER_CANCEL_NAMESPACE, f"{profile_id}:{idempotency_key}")
+
+
+def _profile_export_memory_record(record: MemoryRecord) -> Mapping[str, object]:
+    if type(record) is not MemoryRecord:
+        raise TypeError("profile export memory record requires exact record")
+    content = record.content.model_dump(mode="json")
+    kind = content.get("kind")
+    if type(kind) is not str:
+        raise ValueError("profile export memory content kind corrupt")
+    return {
+        "audience": record.audience.value,
+        "body": content,
+        "body_redaction_reason": None,
+        "body_visible": True,
+        "kind": kind,
+        "memory_id": str(record.memory_id),
+        "sensitivity": record.sensitivity.value,
+        "valid_until": None if record.valid_until is None else utc_storage(record.valid_until),
+        "version": record.version,
+    }
+
+
+def _profile_export_memory_snapshot_key(
+    row: Mapping[str, object],
+) -> tuple[str, int, str, str, str, str | None]:
+    reason = "profile export memory row corrupt"
+    valid_until = row["valid_until"]
+    valid_until_text = None
+    if valid_until is not None:
+        valid_until_text = utc_storage(
+            parse_utc_storage(_text_field(valid_until, reason, maximum=27))
+        )
+    return (
+        str(_uuid_field(row["memory_id"], reason)),
+        _int_field(row["version"], reason),
+        _text_field(row["kind"], reason, maximum=32),
+        _text_field(row["audience"], reason, maximum=32),
+        _text_field(row["sensitivity"], reason, maximum=32),
+        valid_until_text,
+    )
+
+
+def _profile_export_memory_record_key(
+    record: MemoryRecord,
+) -> tuple[str, int, str, str, str, str | None]:
+    kind = getattr(record.content, "kind", None)
+    if type(kind) is not str:
+        raise ValueError("profile export memory record corrupt")
+    return (
+        str(record.memory_id),
+        record.version,
+        kind,
+        record.audience.value,
+        record.sensitivity.value,
+        None if record.valid_until is None else utc_storage(record.valid_until),
+    )
+
+
+def _profile_export_consent_receipt(row: Mapping[str, object]) -> Mapping[str, object]:
+    granted = _int_field(row["granted"], "profile export consent row corrupt")
+    if granted not in {0, 1}:
+        raise ValueError("profile export consent row corrupt")
+    guardian_generation = row["guardian_generation"]
+    return {
+        "actor_id": str(_uuid_field(row["actor_id"], "profile export consent row corrupt")),
+        "created_at": row["created_at"],
+        "disclosure_version": _text_field(
+            row["disclosure_version"], "profile export consent row corrupt", maximum=128
+        ),
+        "expires_at": row["expires_at"],
+        "granted": bool(granted),
+        "guardian_generation": None
+        if guardian_generation is None
+        else _int_field(guardian_generation, "profile export consent row corrupt"),
+        "guardian_id": _optional_uuid_text(row["guardian_id"]),
+        "policy_version": _text_field(
+            row["policy_version"], "profile export consent row corrupt", maximum=128
+        ),
+        "purpose": _text_field(row["purpose"], "profile export consent row corrupt", maximum=64),
+        "receipt_id": str(_uuid_field(row["id"], "profile export consent row corrupt")),
+    }
+
+
+def _profile_export_summary(*, available: bool, count: int) -> Mapping[str, object]:
+    return {"available": available, "count": count}
+
+
+def _require_profile_export_current_owner_authority(
+    tx: UnitOfWorkProtocol,
+    *,
+    household_id: UUID,
+    actor_id: UUID,
+) -> int:
+    if not _table_exists(tx, "current_owner_authority"):
+        raise PermissionError("profile_export_not_authorized")
+    owner_generation = current_memory_owner_generation(tx, household_id, actor_id)
+    if owner_generation is None:
+        raise PermissionError("profile_export_not_authorized")
+    return owner_generation
+
+
+def _profile_export_unique_rows(
+    rows: tuple[Mapping[str, object], ...],
+    *,
+    identity_field: str,
+    duplicate_reason: str,
+) -> tuple[Mapping[str, object], ...]:
+    seen: set[str] = set()
+    for row in rows:
+        value = row[identity_field]
+        if type(value) is not str:
+            raise ValueError("profile export account row corrupt")
+        if value in seen:
+            raise PermissionError(duplicate_reason)
+        seen.add(value)
+    return tuple(sorted(rows, key=lambda row: cast(str, row[identity_field])))
+
+
+def _profile_export_enrollment_session(row: Mapping[str, object]) -> Mapping[str, object]:
+    return {
+        "closed_at": row["closed_at"],
+        "created_at": row["created_at"],
+        "enrollment_id": str(_uuid_field(row["id"], "profile export enrollment row corrupt")),
+        "expires_at": row["expires_at"],
+        "modality": _text_field(
+            row["modality"], "profile export enrollment row corrupt", maximum=16
+        ),
+        "reenrollment_days": _int_field(
+            row["reenrollment_days"], "profile export enrollment row corrupt"
+        ),
+        "state": _text_field(row["state"], "profile export enrollment row corrupt", maximum=16),
+    }
+
+
+def _profile_export_biometric_template(
+    row: Mapping[str, object],
+    *,
+    exported_at_text: str,
+) -> Mapping[str, object]:
+    revoked_at = row["revoked_at"]
+    expires_at = row["expires_at"]
+    status = (
+        "revoked"
+        if revoked_at is not None
+        else "expired"
+        if expires_at is not None and cast(str, expires_at) <= exported_at_text
+        else "active"
+    )
+    return {
+        "created_at": row["created_at"],
+        "expires_at": expires_at,
+        "modality": _text_field(
+            row["modality"], "profile export biometric row corrupt", maximum=16
+        ),
+        "model_version": _text_field(
+            row["model_version"], "profile export biometric row corrupt", maximum=128
+        ),
+        "revoked_at": revoked_at,
+        "status": status,
+        "template_id": str(_uuid_field(row["id"], "profile export biometric row corrupt")),
+    }
+
+
+def _profile_export_credential(row: Mapping[str, object]) -> Mapping[str, object]:
+    active = _int_field(row["active"], "profile export credential row corrupt")
+    if active not in {0, 1}:
+        raise ValueError("profile export credential row corrupt")
+    return {
+        "active": bool(active),
+        "authority_generation": _int_field(
+            row["authority_generation"], "profile export credential row corrupt"
+        ),
+        "capability": _text_field(
+            row["capability"], "profile export credential row corrupt", maximum=32
+        ),
+        "created_at": row["created_at"],
+        "credential_id": str(_uuid_field(row["id"], "profile export credential row corrupt")),
+        "factor": _text_field(row["factor"], "profile export credential row corrupt", maximum=16),
+        "failed_attempts": _int_field(
+            row["failed_attempts"], "profile export credential row corrupt"
+        ),
+        "last_failed_at": row["last_failed_at"],
+        "revoked_at": row["revoked_at"],
+        "throttle_until": row["throttle_until"],
+        "version": _int_field(row["version"], "profile export credential row corrupt"),
+    }
+
+
+def _profile_export_auth_challenge(row: Mapping[str, object]) -> Mapping[str, object]:
+    return {
+        "challenge_id": str(_uuid_field(row["id"], "profile export challenge row corrupt")),
+        "credential_id": _optional_uuid_text(row["credential_id"]),
+        "expires_at": row["expires_at"],
+        "factor": _text_field(row["factor"], "profile export challenge row corrupt", maximum=16),
+        "issued_at": row["issued_at"],
+        "requested_assurance": _text_field(
+            row["requested_assurance"], "profile export challenge row corrupt", maximum=32
+        ),
+        "state": _text_field(row["state"], "profile export challenge row corrupt", maximum=16),
+        "verified_at": row["verified_at"],
+    }
+
+
+def _profile_export_admin_session(row: Mapping[str, object]) -> Mapping[str, object]:
+    return {
+        "absolute_expires_at": row["absolute_expires_at"],
+        "access_mode": _text_field(
+            row["access_mode"], "profile export admin session row corrupt", maximum=16
+        ),
+        "admin_session_id": str(_uuid_field(row["id"], "profile export admin session row corrupt")),
+        "authenticated_at": row["authenticated_at"],
+        "idle_expires_at": row["idle_expires_at"],
+        "owner_generation": _int_field(
+            row["owner_generation"], "profile export admin session row corrupt"
+        ),
+        "profile_version": _int_field(
+            row["profile_version"], "profile export admin session row corrupt"
+        ),
+        "revoked_at": row["revoked_at"],
+        "session_version": _int_field(
+            row["session_version"], "profile export admin session row corrupt"
+        ),
+    }
+
+
+def _profile_export_timer(row: Mapping[str, object]) -> Mapping[str, object]:
+    return {
+        "created_at": row["created_at"],
+        "due_at": row["due_at"],
+        "duration_seconds": _int_field(row["duration_seconds"], "profile export timer row corrupt"),
+        "state": _text_field(row["state"], "profile export timer row corrupt", maximum=16),
+        "terminal_at": row["terminal_at"],
+        "timer_id": str(_uuid_field(row["timer_id"], "profile export timer row corrupt")),
+        "version": _int_field(row["version"], "profile export timer row corrupt"),
+    }
+
+
+def _profile_export_memory_proposal(row: Mapping[str, object]) -> Mapping[str, object]:
+    return {
+        "created_at": row["created_at"],
+        "expires_at": row["expires_at"],
+        "operation": _text_field(
+            row["operation"], "profile export proposal row corrupt", maximum=16
+        ),
+        "proposal_id": str(_uuid_field(row["proposal_id"], "profile export proposal row corrupt")),
+        "status": _text_field(row["status"], "profile export proposal row corrupt", maximum=16),
+        "target_memory_id": _optional_uuid_text(row["target_memory_id"]),
+    }
 
 
 def _state_field(value: object) -> DeletionJobState:
@@ -430,6 +702,40 @@ def _managed_backup_from_row(row: Mapping[str, object]) -> ManagedBackup:
             row.get("restore_run_id"), "managed backup row corrupt"
         ),
         restored_at=_optional_datetime(row["restored_at"], "managed backup row corrupt"),
+    )
+
+
+def _listed_backup_from_row(row: Mapping[str, object]) -> ManagedBackup | FailedBackupCreation:
+    if row["manifest_json"] is not None:
+        return _managed_backup_from_row(row)
+    if (
+        row["state"] != "failed"
+        or row["integrity_state"] != "failed"
+        or row["completed_at"] is None
+        or any(
+            row[name] is not None
+            for name in (
+                "manifest_sha256",
+                "archive_id",
+                "confirmation_label",
+                "verified_at",
+                "restore_run_id",
+                "restore_started_at",
+                "restored_at",
+                "content_indexed_at",
+            )
+        )
+    ):
+        raise ValueError("managed backup row corrupt")
+    return FailedBackupCreation(
+        backup_id=_uuid_field(row["backup_id"], "managed backup row corrupt"),
+        path=Path(_text_field(row["path"], "managed backup row corrupt", maximum=4096)),
+        created_at=parse_utc_storage(
+            _text_field(row["created_at"], "managed backup row corrupt", maximum=27)
+        ),
+        completed_at=parse_utc_storage(
+            _text_field(row["completed_at"], "managed backup row corrupt", maximum=27)
+        ),
     )
 
 
@@ -953,6 +1259,155 @@ class SqlOneTimeActionResultStore:
             await uow.commit()
         return _action_result_from_row(_require_action_result_row(row))
 
+    async def metadata_for_token_in_uow(
+        self,
+        uow: AsyncUnitOfWorkProtocol,
+        token: str,
+    ) -> ActionResultMetadata:
+        """Read routing fields only; callers must establish session authority first."""
+        self._require_privacy_open()
+        token_hash = _token_sha256(token)
+        row = await uow.run_sync(
+            lambda tx: self._metadata_in_tx(tx, "token_sha256=?", (token_hash,))
+        )
+        return self._metadata_from_row(row)
+
+    async def metadata_for_receipt_in_uow(
+        self,
+        uow: AsyncUnitOfWorkProtocol,
+        receipt: ActionReceipt,
+    ) -> ActionResultMetadata:
+        self._require_privacy_open()
+        if type(receipt) is not ActionReceipt:
+            raise PermissionError("action_result_receipt_mismatch")
+        row = await uow.run_sync(
+            lambda tx: self._metadata_in_tx(
+                tx,
+                "proposal_id=? AND receipt_id=?",
+                (str(receipt.proposal_id), str(receipt.receipt_id)),
+            )
+        )
+        return self._metadata_from_row(row)
+
+    @staticmethod
+    def _metadata_in_tx(
+        tx: UnitOfWorkProtocol,
+        where: str,
+        parameters: tuple[str, ...],
+    ) -> Mapping[str, object]:
+        row = _row_to_dict(
+            tx.exec_driver_sql(
+                "SELECT proposal_id,household_id,idempotency_key,subject_id,grant_id,receipt_id,"
+                "action_name,resource_scope,resource_id,profile_id,"
+                "created_at,last_seen_at,expires_at "
+                f"FROM lifecycle_action_results WHERE state='available' AND {where}",
+                parameters,
+            ).fetchone()
+        )
+        if row is None:
+            raise PermissionError("action_result_token_unknown")
+        return row
+
+    @staticmethod
+    def _metadata_from_row(row: Mapping[str, object]) -> ActionResultMetadata:
+        reason = "action result metadata corrupt"
+        return ActionResultMetadata(
+            proposal_id=_uuid_field(row["proposal_id"], reason),
+            household_id=_uuid_field(row["household_id"], reason),
+            idempotency_key=_uuid_field(row["idempotency_key"], reason),
+            subject_id=_uuid_field(row["subject_id"], reason),
+            grant_id=_uuid_field(row["grant_id"], reason),
+            receipt_id=_uuid_field(row["receipt_id"], reason),
+            action_name=_text_field(row["action_name"], reason, maximum=128),
+            resource_scope=_text_field(row["resource_scope"], reason, maximum=256),
+            resource_id=_uuid_field(row["resource_id"], reason),
+            profile_id=_uuid_field(row["profile_id"], reason),
+            created_at=parse_utc_storage(_text_field(row["created_at"], reason, maximum=27)),
+            last_seen_at=parse_utc_storage(_text_field(row["last_seen_at"], reason, maximum=27)),
+            expires_at=parse_utc_storage(_text_field(row["expires_at"], reason, maximum=27)),
+        )
+
+    async def recover_token_for_receipt_in_uow(
+        self,
+        uow: AsyncUnitOfWorkProtocol,
+        receipt: ActionReceipt,
+        auth: AuthContext,
+    ) -> ActionResult | None:
+        """Return None for a terminalized deleted target; the caller must commit."""
+        self._require_privacy_open()
+        if type(receipt) is not ActionReceipt or type(auth) is not AuthContext:
+            raise PermissionError("action_result_receipt_mismatch")
+        now_text = utc_storage(self._clock.now())
+        row = await uow.run_sync(
+            lambda tx: self._recover_for_receipt_in_tx(tx, receipt, auth, now_text=now_text)
+        )
+        if row == _CANCELLED_ACTION_RESULT_OUTCOME:
+            return None
+        return _action_result_from_row(_require_action_result_row(row))
+
+    async def consume_authenticated_once_in_uow(
+        self,
+        uow: AsyncUnitOfWorkProtocol,
+        token: str,
+        auth: AuthContext,
+        *,
+        receipt: ActionReceipt,
+    ) -> ActionResult | None:
+        """Reuse the atomic consume/clear transition without opening another UoW."""
+        self._require_privacy_open()
+        if type(receipt) is not ActionReceipt or type(auth) is not AuthContext:
+            raise PermissionError("action_result_receipt_mismatch")
+        token_hash = _token_sha256(token)
+        now_text = utc_storage(self._clock.now())
+        row = await uow.run_sync(
+            lambda tx: self._consume_in_tx(
+                tx,
+                token_hash=token_hash,
+                auth=auth,
+                receipt=receipt,
+                now_text=now_text,
+            )
+        )
+        if row == _CANCELLED_ACTION_RESULT_OUTCOME:
+            return None
+        return _action_result_from_row(_require_action_result_row(row))
+
+    async def record_recovery_observation_in_uow(
+        self,
+        uow: AsyncUnitOfWorkProtocol,
+        metadata: ActionResultMetadata,
+        *,
+        observed_at: datetime,
+    ) -> None:
+        """Persist the completed authority observation without renewing the token."""
+        self._require_privacy_open()
+        if type(metadata) is not ActionResultMetadata or (
+            type(observed_at) is not datetime or observed_at.utcoffset() != timedelta(0)
+        ):
+            raise TypeError("action result recovery observation invalid")
+        if not metadata.last_seen_at <= observed_at < metadata.expires_at:
+            raise PermissionError("action_result_recovery_observation_invalid")
+        observed_text = utc_storage(observed_at)
+        changed = await uow.run_sync(
+            lambda tx: (
+                tx.exec_driver_sql(
+                    "UPDATE lifecycle_action_results SET last_seen_at=? "
+                    "WHERE proposal_id=? AND receipt_id=? AND state='available' "
+                    "AND created_at=? AND expires_at=? AND last_seen_at<=?",
+                    (
+                        observed_text,
+                        str(metadata.proposal_id),
+                        str(metadata.receipt_id),
+                        utc_storage(metadata.created_at),
+                        utc_storage(metadata.expires_at),
+                        observed_text,
+                    ),
+                ).rowcount
+            )
+        )
+        if changed != 1:
+            raise PermissionError("action_result_recovery_observation_invalid")
+
     async def cancel_for_logout(self, subject_id: UUID) -> tuple[str, ...]:
         return await self._cancel_subject(subject_id)
 
@@ -1465,7 +1920,49 @@ def _close_profile_deletion_inventories(
     proposal_id: UUID,
     idempotency_key: UUID,
     now_text: str,
+    closures: ApprovalClosureHistoryPort,
 ) -> None:
+    closed_at = parse_utc_storage(now_text)
+    action_rows = (
+        tx.exec_driver_sql(
+            "SELECT id,1 FROM action_proposals "
+            "WHERE household_id=? AND subject_id=? AND status='pending' AND id<>?",
+            (str(household_id), str(profile_id), str(proposal_id)),
+        ).fetchall()
+        if _table_exists(tx, "action_proposals")
+        else ()
+    )
+    memory_rows = (
+        tx.exec_driver_sql(
+            "SELECT proposal_id,proposal_version FROM memory_proposals "
+            "WHERE household_id=? AND subject_id=? AND status='pending'",
+            (str(household_id), str(profile_id)),
+        ).fetchall()
+        if _table_exists(tx, "memory_proposals")
+        else ()
+    )
+
+    def preserve_closures(
+        namespace: Literal["action", "memory"],
+        rows: Sequence[Sequence[object]],
+    ) -> None:
+        for raw_id, raw_version in rows:
+            if type(raw_id) is not str or type(raw_version) is not int or raw_version != 1:
+                raise ValueError("invalid closure source identity")
+            request_id = UUID(raw_id)
+            if str(request_id) != raw_id:
+                raise ValueError("invalid closure source identity")
+            closures.preserve_first_closure_in_tx(
+                tx,
+                namespace=namespace,
+                request_id=request_id,
+                request_version=raw_version,
+                household_id=household_id,
+                cause="profile_deleted",
+                actor_subject_id=actor_id,
+                closed_at=closed_at,
+            )
+
     tx.exec_driver_sql(
         "UPDATE sessions SET speaker_subject_id=NULL,last_activity_at=? "
         "WHERE speaker_subject_id=? AND closed_at IS NULL",
@@ -1504,11 +2001,6 @@ def _close_profile_deletion_inventories(
             "AND json_extract(value_json,'$.route.subject_id')=?",
             (str(profile_id),),
         )
-        release_and_delete_proven_unsent_search_routes_in_transaction(
-            tx,
-            subject_id=profile_id,
-            now=parse_utc_storage(now_text),
-        )
     if _table_exists(tx, "auth_credentials"):
         tx.exec_driver_sql(
             "UPDATE auth_credentials SET active=0,revoked_at=? "
@@ -1539,6 +2031,7 @@ def _close_profile_deletion_inventories(
             "WHERE household_id=? AND subject_id=? AND status='pending' AND id<>?",
             (str(household_id), str(profile_id), str(proposal_id)),
         )
+        preserve_closures("action", action_rows)
     _terminalize_action_results_bound_to_profile(
         tx,
         household_id=household_id,
@@ -1566,6 +2059,7 @@ def _close_profile_deletion_inventories(
             "WHERE household_id=? AND subject_id=? AND status='pending'",
             (now_text, str(actor_id), str(household_id), str(profile_id)),
         )
+        preserve_closures("memory", memory_rows)
     if _table_exists(tx, "timers"):
         tx.exec_driver_sql(
             "UPDATE timers SET state='cancelled',version=version+1,claim_id=NULL,"
@@ -1691,8 +2185,24 @@ def _find_deletion_job_snapshot_by_id(
 
 
 class SqlProfileExportSource:
-    def __init__(self, uow_factory: AsyncUnitOfWorkFactory) -> None:
+    def __init__(
+        self,
+        uow_factory: AsyncUnitOfWorkFactory,
+        profile_crypto: ProfileCrypto,
+        *,
+        memory_queries: LocalMemoryQueryService | None,
+        clock: ClockPort | None,
+    ) -> None:
+        if type(profile_crypto) is not ProfileCrypto:
+            raise TypeError("profile export source requires exact profile crypto")
+        if type(memory_queries) is not LocalMemoryQueryService:
+            raise TypeError("profile export source requires canonical memory query service")
+        if not callable(getattr(clock, "now", None)):
+            raise TypeError("profile export source requires clock")
         self._uow_factory = uow_factory
+        self._profile_crypto = profile_crypto
+        self._memory_queries = memory_queries
+        self._clock = cast(ClockPort, clock)
 
     async def export_profile(
         self,
@@ -1702,8 +2212,31 @@ class SqlProfileExportSource:
     ) -> Mapping[str, object]:
         if type(profile_id) is not UUID or type(expected_version) is not int:
             raise TypeError("profile export requires exact identity values")
-        if expected_version < 1 or type(auth) is not AuthContext or auth.subject_id is None:
+        if (
+            expected_version < 1
+            or type(auth) is not AuthContext
+            or type(auth.subject_id) is not UUID
+        ):
             raise PermissionError("profile_export_not_authorized")
+        actor_id = auth.subject_id
+
+        exported_at = self._clock.now()
+        exported_at_text = utc_storage(exported_at)
+
+        def count_rows(
+            tx: UnitOfWorkProtocol,
+            table: str,
+            sql: str,
+            params: tuple[object, ...] | None = None,
+        ) -> int:
+            if not _table_exists(tx, table):
+                return 0
+            return int(
+                tx.exec_driver_sql(
+                    sql,
+                    (str(profile_id),) if params is None else params,
+                ).scalar_one()
+            )
 
         def export_in_tx(tx: UnitOfWorkProtocol) -> Mapping[str, object]:
             row = _row_to_dict(
@@ -1724,90 +2257,521 @@ class SqlProfileExportSource:
                 or row["revoked_at"] is not None
             ):
                 raise PermissionError("profile_export_not_authorized")
+            owner_generation = _require_profile_export_current_owner_authority(
+                tx,
+                household_id=household_id,
+                actor_id=actor_id,
+            )
+            encrypted_row = _row_to_dict(
+                tx.exec_driver_sql(
+                    "SELECT encrypted_display_label,encrypted_persona_traits "
+                    "FROM subjects WHERE id=? AND household_id=?",
+                    (str(profile_id), str(household_id)),
+                ).fetchone()
+            )
+            if encrypted_row is None:
+                raise PermissionError("profile_export_not_authorized")
             active_consent_count = int(
                 tx.exec_driver_sql(
-                    "SELECT COUNT(*) FROM consent_receipts "
-                    "WHERE household_id=? AND subject_id=? AND granted=1 "
-                    "AND (expires_at IS NULL OR expires_at>?)",
+                    "SELECT COUNT(*) FROM consent_receipts AS current "
+                    "WHERE current.household_id=? AND current.subject_id=? "
+                    "AND current.granted=1 AND current.created_at<=? "
+                    "AND (current.expires_at IS NULL OR current.expires_at>?) "
+                    "AND NOT EXISTS (SELECT 1 FROM consent_receipts AS newer "
+                    "WHERE newer.household_id=current.household_id "
+                    "AND newer.subject_id=current.subject_id "
+                    "AND newer.purpose=current.purpose "
+                    "AND newer.created_at>current.created_at)",
                     (
                         str(household_id),
                         str(profile_id),
-                        utc_storage(auth.consumed_at),
+                        exported_at_text,
+                        exported_at_text,
                     ),
                 ).scalar_one()
             )
+            consent_receipts: tuple[Mapping[str, object], ...] = ()
+            if _table_exists(tx, "consent_receipts"):
+                rows = tx.exec_driver_sql(
+                    "SELECT id,actor_id,guardian_id,guardian_generation,purpose,granted,"
+                    "policy_version,disclosure_version,created_at,expires_at "
+                    "FROM consent_receipts "
+                    "WHERE household_id=? AND subject_id=? "
+                    "ORDER BY created_at DESC,id DESC LIMIT 33",
+                    (str(household_id), str(profile_id)),
+                ).fetchall()
+                if len(rows) > 32:
+                    raise PermissionError("profile_export_source_overflow")
+                consent_receipts = tuple(
+                    _profile_export_consent_receipt(cast(_RowMappingSource, item)._mapping)
+                    for item in rows
+                )
+            active_session_count = count_rows(
+                tx,
+                "sessions",
+                "SELECT COUNT(*) FROM sessions "
+                "WHERE speaker_subject_id=? AND state='active' AND closed_at IS NULL",
+            )
+            credential_count = count_rows(
+                tx,
+                "auth_credentials",
+                "SELECT COUNT(*) FROM auth_credentials "
+                "WHERE household_id=? AND subject_id=? AND active=1",
+                (str(household_id), str(profile_id)),
+            )
+            credential_count += count_rows(
+                tx,
+                "webauthn_credentials",
+                "SELECT COUNT(*) FROM webauthn_credentials "
+                "WHERE household_id=? AND subject_id=? AND revoked_at IS NULL",
+                (str(household_id), str(profile_id)),
+            )
+            challenge_count = count_rows(
+                tx,
+                "authentication_challenges",
+                "SELECT COUNT(*) FROM authentication_challenges "
+                "WHERE household_id=? AND subject_id=? AND state='open' AND expires_at>?",
+                (str(household_id), str(profile_id), exported_at_text),
+            )
+            challenge_count += count_rows(
+                tx,
+                "webauthn_challenges",
+                "SELECT COUNT(*) FROM webauthn_challenges "
+                "WHERE household_id=? AND subject_id=? AND consumed_at IS NULL AND expires_at>?",
+                (str(household_id), str(profile_id), exported_at_text),
+            )
+            enrollment_session_count = count_rows(
+                tx,
+                "enrollment_sessions",
+                "SELECT COUNT(*) FROM enrollment_sessions "
+                "WHERE subject_id=? "
+                "AND state IN ('requested','capturing','calibrating','approved')",
+            )
+            biometric_template_count = count_rows(
+                tx,
+                "biometric_templates",
+                "SELECT COUNT(*) FROM biometric_templates "
+                "WHERE subject_id=? AND revoked_at IS NULL "
+                "AND (expires_at IS NULL OR expires_at>?)",
+                (str(profile_id), exported_at_text),
+            )
+            timer_count = count_rows(
+                tx,
+                "timers",
+                "SELECT COUNT(*) FROM timers WHERE subject_id=? "
+                "AND state IN ('scheduled','announcing')",
+            )
+            provider_summary_available = _table_exists(tx, "runtime_settings")
+            provider_route_count = count_rows(
+                tx,
+                "runtime_settings",
+                "SELECT COUNT(*) FROM runtime_settings WHERE "
+                "(key GLOB 'route.authorization.*' AND "
+                "CASE WHEN json_valid(value_json) "
+                "THEN json_extract(value_json,'$.route.subject_id') END=?) OR "
+                "(key GLOB 'search.route.authorization.*' AND "
+                "CASE WHEN json_valid(value_json) "
+                "THEN json_extract(value_json,'$.subject_id') END=?)",
+                (str(profile_id), str(profile_id)),
+            )
+            backup_summary_available = _table_exists(tx, "managed_backup_profile_index")
+            backup_count = count_rows(
+                tx,
+                "managed_backup_profile_index",
+                "SELECT COUNT(*) FROM managed_backup_profile_index WHERE profile_id=?",
+            )
+            lifecycle_summary_available = _table_exists(tx, "lifecycle_action_results")
+            lifecycle_count = count_rows(
+                tx,
+                "lifecycle_action_results",
+                "SELECT COUNT(*) FROM lifecycle_action_results "
+                "WHERE household_id=? AND "
+                "(profile_id=? OR (profile_id IS NULL AND subject_id=?))",
+                (str(household_id), str(profile_id), str(profile_id)),
+            )
+            enrollment_sessions: tuple[Mapping[str, object], ...] = ()
+            if _table_exists(tx, "enrollment_sessions"):
+                rows = tx.exec_driver_sql(
+                    "SELECT id,modality,state,reenrollment_days,created_at,expires_at,closed_at "
+                    "FROM enrollment_sessions WHERE subject_id=? "
+                    "ORDER BY created_at DESC,id DESC LIMIT 17",
+                    (str(profile_id),),
+                ).fetchall()
+                if len(rows) > 16:
+                    raise PermissionError("profile_export_source_overflow")
+                enrollment_sessions = _profile_export_unique_rows(
+                    tuple(
+                        _profile_export_enrollment_session(cast(_RowMappingSource, item)._mapping)
+                        for item in rows
+                    ),
+                    identity_field="enrollment_id",
+                    duplicate_reason="profile_export_duplicate_enrollment_session",
+                )
+            biometric_templates: tuple[Mapping[str, object], ...] = ()
+            if _table_exists(tx, "biometric_templates"):
+                rows = tx.exec_driver_sql(
+                    "SELECT id,modality,model_version,created_at,expires_at,revoked_at "
+                    "FROM biometric_templates WHERE subject_id=? "
+                    "ORDER BY created_at DESC,id DESC LIMIT 17",
+                    (str(profile_id),),
+                ).fetchall()
+                if len(rows) > 16:
+                    raise PermissionError("profile_export_source_overflow")
+                biometric_templates = _profile_export_unique_rows(
+                    tuple(
+                        _profile_export_biometric_template(
+                            cast(_RowMappingSource, item)._mapping,
+                            exported_at_text=exported_at_text,
+                        )
+                        for item in rows
+                    ),
+                    identity_field="template_id",
+                    duplicate_reason="profile_export_duplicate_biometric_template",
+                )
+            credentials: tuple[Mapping[str, object], ...] = ()
+            if _table_exists(tx, "auth_credentials"):
+                rows = tx.exec_driver_sql(
+                    "SELECT id,factor,capability,active,authority_generation,version,"
+                    "created_at,revoked_at,failed_attempts,throttle_until,last_failed_at "
+                    "FROM auth_credentials WHERE household_id=? AND subject_id=? "
+                    "ORDER BY created_at DESC,id DESC LIMIT 33",
+                    (str(household_id), str(profile_id)),
+                ).fetchall()
+                if len(rows) > 32:
+                    raise PermissionError("profile_export_source_overflow")
+                credentials = _profile_export_unique_rows(
+                    tuple(
+                        _profile_export_credential(cast(_RowMappingSource, item)._mapping)
+                        for item in rows
+                    ),
+                    identity_field="credential_id",
+                    duplicate_reason="profile_export_duplicate_credential",
+                )
+            authentication_challenges: tuple[Mapping[str, object], ...] = ()
+            if _table_exists(tx, "authentication_challenges"):
+                rows = tx.exec_driver_sql(
+                    "SELECT id,credential_id,requested_assurance,factor,state,issued_at,"
+                    "expires_at,verified_at FROM authentication_challenges "
+                    "WHERE household_id=? AND subject_id=? "
+                    "ORDER BY issued_at DESC,id DESC LIMIT 33",
+                    (str(household_id), str(profile_id)),
+                ).fetchall()
+                if len(rows) > 32:
+                    raise PermissionError("profile_export_source_overflow")
+                authentication_challenges = _profile_export_unique_rows(
+                    tuple(
+                        _profile_export_auth_challenge(cast(_RowMappingSource, item)._mapping)
+                        for item in rows
+                    ),
+                    identity_field="challenge_id",
+                    duplicate_reason="profile_export_duplicate_authentication_challenge",
+                )
+            admin_sessions: tuple[Mapping[str, object], ...] = ()
+            if _table_exists(tx, "admin_sessions"):
+                rows = tx.exec_driver_sql(
+                    "SELECT id,owner_generation,profile_version,session_version,access_mode,"
+                    "authenticated_at,idle_expires_at,absolute_expires_at,revoked_at "
+                    "FROM admin_sessions WHERE household_id=? AND subject_id=? "
+                    "ORDER BY authenticated_at DESC,id DESC LIMIT 33",
+                    (str(household_id), str(profile_id)),
+                ).fetchall()
+                if len(rows) > 32:
+                    raise PermissionError("profile_export_source_overflow")
+                admin_sessions = _profile_export_unique_rows(
+                    tuple(
+                        _profile_export_admin_session(cast(_RowMappingSource, item)._mapping)
+                        for item in rows
+                    ),
+                    identity_field="admin_session_id",
+                    duplicate_reason="profile_export_duplicate_admin_session",
+                )
+            timers: tuple[Mapping[str, object], ...] = ()
+            if _table_exists(tx, "timers"):
+                rows = tx.exec_driver_sql(
+                    "SELECT timer_id,duration_seconds,created_at,due_at,state,version,"
+                    "terminal_at FROM timers WHERE household_id=? AND subject_id=? "
+                    "ORDER BY created_at DESC,timer_id DESC LIMIT 33",
+                    (str(household_id), str(profile_id)),
+                ).fetchall()
+                if len(rows) > 32:
+                    raise PermissionError("profile_export_source_overflow")
+                timers = _profile_export_unique_rows(
+                    tuple(
+                        _profile_export_timer(cast(_RowMappingSource, item)._mapping)
+                        for item in rows
+                    ),
+                    identity_field="timer_id",
+                    duplicate_reason="profile_export_duplicate_timer",
+                )
+            memory_proposals: tuple[Mapping[str, object], ...] = ()
+            if _table_exists(tx, "memory_proposals"):
+                rows = tx.exec_driver_sql(
+                    "SELECT proposal_id,status,operation,target_memory_id,created_at,expires_at "
+                    "FROM memory_proposals WHERE household_id=? AND subject_id=? "
+                    "ORDER BY created_at DESC,proposal_id DESC LIMIT 65",
+                    (str(household_id), str(profile_id)),
+                ).fetchall()
+                if len(rows) > 64:
+                    raise PermissionError("profile_export_source_overflow")
+                memory_proposals = _profile_export_unique_rows(
+                    tuple(
+                        _profile_export_memory_proposal(cast(_RowMappingSource, item)._mapping)
+                        for item in rows
+                    ),
+                    identity_field="proposal_id",
+                    duplicate_reason="profile_export_duplicate_memory_proposal",
+                )
+            memory_metadata: tuple[Mapping[str, object], ...] = ()
+            if _table_exists(tx, "memory_records"):
+                rows = tx.exec_driver_sql(
+                    "SELECT memory_id,version,kind,audience,sensitivity,valid_until "
+                    "FROM memory_records "
+                    "WHERE household_id=? AND subject_id=? AND deleted_at IS NULL "
+                    "AND (valid_until IS NULL OR valid_until>?) "
+                    "ORDER BY updated_at DESC,memory_id DESC LIMIT 65",
+                    (str(household_id), str(profile_id), exported_at_text),
+                ).fetchall()
+                if len(rows) > 64:
+                    raise PermissionError("profile_export_source_overflow")
+                memory_metadata = tuple(
+                    dict(cast(_RowMappingSource, item)._mapping) for item in rows
+                )
             return {
-                "profile_id": str(profile_id),
-                "profile_version": expected_version,
-                "household_id": str(household_id),
-                "profile_class": str(row["profile_class"]),
-                "guardian_id": _optional_uuid_text(row["guardian_id"]),
-                "guardian_generation": _int_field(
-                    row["guardian_generation"], "profile row corrupt"
-                ),
+                "active_consent_count": active_consent_count,
+                "active_session_count": active_session_count,
+                "admin_sessions": admin_sessions,
+                "authentication_challenges": authentication_challenges,
                 "authority_generation": _int_field(
                     row["authority_generation"], "profile row corrupt"
                 ),
-                "next_reenrollment_reminder_at": row["next_reenrollment_reminder_at"],
+                "biometric_templates": biometric_templates,
+                "biometric_template_count": biometric_template_count,
+                "challenge_count": challenge_count,
+                "consent_receipts": consent_receipts,
+                "credentials": credentials,
+                "credential_count": credential_count,
                 "created_at": row["created_at"],
+                "encrypted_display_label": encrypted_row["encrypted_display_label"],
+                "encrypted_persona_traits": encrypted_row["encrypted_persona_traits"],
+                "enrollment_sessions": enrollment_sessions,
+                "enrollment_session_count": enrollment_session_count,
+                "guardian_generation": _int_field(
+                    row["guardian_generation"], "profile row corrupt"
+                ),
+                "guardian_id": _optional_uuid_text(row["guardian_id"]),
+                "household_id": household_id,
+                "backup_count": backup_count,
+                "backup_summary_available": backup_summary_available,
+                "lifecycle_count": lifecycle_count,
+                "lifecycle_summary_available": lifecycle_summary_available,
+                "memory_metadata": memory_metadata,
+                "memory_proposals": memory_proposals,
+                "next_reenrollment_reminder_at": row["next_reenrollment_reminder_at"],
+                "owner_generation": owner_generation,
+                "profile_class": str(row["profile_class"]),
+                "provider_route_count": provider_route_count,
+                "provider_summary_available": provider_summary_available,
+                "timers": timers,
+                "timer_count": timer_count,
                 "updated_at": row["updated_at"],
-                "active_consent_receipt_count": active_consent_count,
             }
 
+        def revalidate_in_tx(tx: UnitOfWorkProtocol) -> None:
+            row = _row_to_dict(
+                tx.exec_driver_sql(
+                    "SELECT household_id,active,authority_generation,version,revoked_at "
+                    "FROM subjects WHERE id=?",
+                    (str(profile_id),),
+                ).fetchone()
+            )
+            if row is None:
+                raise PermissionError("profile_export_not_authorized")
+            if (
+                _uuid_field(row["household_id"], "profile row corrupt") != auth.binding.household_id
+                or _int_field(row["version"], "profile row corrupt") != expected_version
+                or _int_field(row["active"], "profile row corrupt") != 1
+                or _int_field(row["authority_generation"], "profile row corrupt")
+                != snapshot["authority_generation"]
+                or row["revoked_at"] is not None
+            ):
+                raise PermissionError("profile_export_not_authorized")
+            current_owner_generation = _require_profile_export_current_owner_authority(
+                tx,
+                household_id=auth.binding.household_id,
+                actor_id=actor_id,
+            )
+            if current_owner_generation != snapshot["owner_generation"]:
+                raise PermissionError("profile_export_not_authorized")
+
         async with self._uow_factory() as uow:
-            document = await uow.run_sync(export_in_tx)
-            await uow.commit()
-        return document
+            snapshot = await uow.run_sync(export_in_tx)
+            await uow.rollback()
+
+        household_id = cast(UUID, snapshot["household_id"])
+
+        async def revalidate_current_profile_export_authority() -> None:
+            async with self._uow_factory() as uow:
+                await uow.run_sync(revalidate_in_tx)
+                await uow.rollback()
+
+        await revalidate_current_profile_export_authority()
+
+        display_label = self._profile_crypto.open_display_label(
+            household_id,
+            profile_id,
+            expected_version,
+            cast(bytes, snapshot["encrypted_display_label"]),
+        )
+        persona_traits = None
+        encrypted_persona_traits = snapshot["encrypted_persona_traits"]
+        if encrypted_persona_traits is not None:
+            persona_traits = self._profile_crypto.open_traits(
+                household_id,
+                profile_id,
+                expected_version,
+                cast(bytes, encrypted_persona_traits),
+            ).model_dump(mode="json")
+        memory_records: tuple[Mapping[str, object], ...] = ()
+        redacted_record_count = 0
+        projected = await self._memory_queries.profile_export_projection(
+            household_id=household_id,
+            subject_id=profile_id,
+            actor_subject_id=actor_id,
+            limit=64,
+        )
+        authorized_by_snapshot = {}
+        for record, metadata in projected:
+            key = _profile_export_memory_record_key(record)
+            if key in authorized_by_snapshot:
+                raise PermissionError("profile_export_memory_projection_corrupt")
+            authorized_by_snapshot[key] = (record, metadata)
+        selected = []
+        for row in cast(tuple[Mapping[str, object], ...], snapshot["memory_metadata"]):
+            candidate = authorized_by_snapshot.get(_profile_export_memory_snapshot_key(row))
+            if candidate is None:
+                redacted_record_count += 1
+            else:
+                selected.append(candidate)
+        # One fresh final batch checks the original profile authority and every
+        # exact metadata fingerprint; no body is an authorization input.
+        async with self._uow_factory() as uow:
+            final_keys = await self._memory_queries.revalidate_profile_export_records_in_uow(
+                cast(IdentityUnitOfWork, uow),
+                tuple(metadata for _, metadata in selected),
+                MemoryReadContext(household_id=household_id, actor_subject_id=actor_id),
+                revalidate_profile=revalidate_in_tx,
+                now=self._clock.now(),
+            )
+            final_visible_records = tuple(
+                record for record, _ in selected if (record.memory_id, record.version) in final_keys
+            )
+            redacted_record_count += len(selected) - len(final_visible_records)
+            memory_records = tuple(
+                _profile_export_memory_record(record) for record in final_visible_records
+            )
+            await uow.rollback()
+
+        return {
+            "schema_version": "tuntun.profile-export.v1",
+            "exported_at": exported_at_text,
+            "profile": {
+                "account_state": {
+                    "active": True,
+                    "active_session_count": snapshot["active_session_count"],
+                    "admin_sessions": snapshot["admin_sessions"],
+                    "audit_summary": _profile_export_summary(available=False, count=0),
+                    "authentication_challenges": snapshot["authentication_challenges"],
+                    "authority_generation": snapshot["authority_generation"],
+                    "backup_summary": _profile_export_summary(
+                        available=cast(bool, snapshot["backup_summary_available"]),
+                        count=cast(int, snapshot["backup_count"]),
+                    ),
+                    "biometric_templates": snapshot["biometric_templates"],
+                    "biometric_template_count": snapshot["biometric_template_count"],
+                    "challenge_count": snapshot["challenge_count"],
+                    "credentials": snapshot["credentials"],
+                    "credential_count": snapshot["credential_count"],
+                    "enrollment_sessions": snapshot["enrollment_sessions"],
+                    "enrollment_session_count": snapshot["enrollment_session_count"],
+                    "export_warnings": (
+                        {
+                            "code": "owner_export_copy_not_revocable",
+                            "text": "Owner-exported profile copies cannot be remotely revoked.",
+                        },
+                    ),
+                    "guardian_generation": snapshot["guardian_generation"],
+                    "lifecycle_summary": _profile_export_summary(
+                        available=cast(bool, snapshot["lifecycle_summary_available"]),
+                        count=cast(int, snapshot["lifecycle_count"]),
+                    ),
+                    "next_reenrollment_reminder_at": snapshot["next_reenrollment_reminder_at"],
+                    "provider_summary": _profile_export_summary(
+                        available=cast(bool, snapshot["provider_summary_available"]),
+                        count=cast(int, snapshot["provider_route_count"]),
+                    ),
+                    "timers": snapshot["timers"],
+                    "timer_count": snapshot["timer_count"],
+                },
+                "created_at": snapshot["created_at"],
+                "display_label": display_label,
+                "guardian_id": snapshot["guardian_id"],
+                "household_id": str(household_id),
+                "profile_class": snapshot["profile_class"],
+                "profile_id": str(profile_id),
+                "profile_version": expected_version,
+                "updated_at": snapshot["updated_at"],
+            },
+            "persona": {"traits": persona_traits},
+            "consents": {
+                "active_receipt_count": snapshot["active_consent_count"],
+                "receipts": snapshot["consent_receipts"],
+            },
+            "memories": {
+                "embedding_summary": _profile_export_summary(available=False, count=0),
+                "records": memory_records,
+                "proposals": snapshot["memory_proposals"],
+                "redacted_record_count": redacted_record_count,
+                "revision_summary": _profile_export_summary(available=False, count=0),
+            },
+        }
 
 
-class SqlMemoryExportProjectionPolicy:
+class SqlMemoryExportProjector:
     def __init__(self, memory_queries: LocalMemoryQueryService) -> None:
         if type(memory_queries) is not LocalMemoryQueryService:
-            raise TypeError("memory export projection requires canonical memory query service")
+            raise TypeError("memory export requires canonical query service")
         self._memory_queries = memory_queries
 
-    async def authorize_encrypted_metadata(
+    async def project_exact(
         self,
-        encrypted: object,
+        command: MemoryExportCommand,
         auth: AuthContext,
-    ) -> MemoryExportAuthorization:
-        if type(auth) is not AuthContext:
-            raise TypeError("memory export auth must be exact")
-        if type(encrypted) is not MemoryRecord or auth.subject_id is None:
-            return MemoryExportAuthorization(may_decrypt_body=False)
+    ) -> MemoryRecord:
+        if type(command) is not MemoryExportCommand or type(auth) is not AuthContext:
+            raise TypeError("memory export requires exact command and auth")
         binding = auth.binding
         if (
-            binding.action_name != "memory.export"
-            or binding.household_id != encrypted.household_id
-            or binding.resource_id != encrypted.memory_id
+            command.binding != binding
+            or auth.subject_id is None
+            or binding.subject_id != auth.subject_id
+            or binding.action_name != "memory.export"
+            or binding.household_id != command.household_id
+            or binding.resource_id != command.memory_id
+            or binding.resource_type != "memory"
+            or binding.proposal_id != command.proposal_id
+            or binding.idempotency_key != command.idempotency_key
         ):
-            return MemoryExportAuthorization(may_decrypt_body=False)
-        may_decrypt = await self._memory_queries.authorize_record_body(
-            encrypted,
-            MemoryReadContext(
-                household_id=encrypted.household_id,
+            raise PermissionError("memory_export_scope_mismatch")
+        return await self._memory_queries.project_exact(
+            household_id=command.household_id,
+            subject_id=command.subject_id,
+            memory_id=command.memory_id,
+            expected_version=command.expected_version,
+            context=MemoryReadContext(
+                household_id=command.household_id,
                 actor_subject_id=auth.subject_id,
             ),
         )
-        return MemoryExportAuthorization(
-            may_decrypt_body=may_decrypt,
-        )
-
-
-class SqlMemoryBodyDecryptor:
-    async def decrypt_exact(
-        self,
-        encrypted: object,
-        memory_id: UUID,
-        expected_version: int,
-    ) -> object:
-        if (
-            type(encrypted) is not MemoryRecord
-            or encrypted.memory_id != memory_id
-            or encrypted.version != expected_version
-        ):
-            raise PermissionError("memory_export_scope_mismatch")
-        return encrypted.content
 
 
 class SqlProfileSessionRevocations:
@@ -1831,16 +2795,42 @@ class SqlProfileSessionRevocations:
             await uow.commit()
 
 
+class SqlProfileDeletionSourceIntegrity:
+    def __init__(self, uow_factory: AsyncUnitOfWorkFactory) -> None:
+        self._uow_factory = uow_factory
+
+    async def require_profile_search_cleanup_complete(self, profile_id: UUID) -> None:
+        async with self._uow_factory() as uow:
+            try:
+                await uow.run_sync(
+                    lambda tx: require_profile_search_cleanup_complete_in_transaction(
+                        tx, profile_id=profile_id
+                    )
+                )
+            finally:
+                await uow.rollback()
+
+
 class SqlProfileDataDestroyer:
     def __init__(
         self,
         uow_factory: AsyncUnitOfWorkFactory,
         clock: ClockPort,
         *,
+        closures: ApprovalClosureHistoryPort,
+        budget_guard: BudgetGuard,
         subject_revocations: SubjectAuthorityRevocationCascade | None = None,
     ) -> None:
         self._uow_factory = uow_factory
         self._clock = clock
+        self._closures = closures
+        if (
+            type(budget_guard) is not BudgetGuard
+            or budget_guard._uow_factory is not uow_factory
+            or budget_guard._clock is not clock
+        ):
+            raise TypeError("profile deletion budget guard factory/clock mismatch")
+        self._budget_guard = budget_guard
         self._subject_revocations = subject_revocations
 
     async def destroy_profile_data(
@@ -1853,18 +2843,45 @@ class SqlProfileDataDestroyer:
             raise TypeError("profile data destruction requires exact profile identity")
         if expected_version < 1 or type(auth) is not AuthContext or auth.subject_id is None:
             raise PermissionError("profile_deletion_not_authorized")
-        if self._subject_revocations is not None:
-            return await self._destroy_with_subject_revocation_cascade(
-                profile_id,
-                expected_version,
-                auth,
+        try:
+            if self._subject_revocations is not None:
+                return await self._destroy_with_subject_revocation_cascade(
+                    profile_id, expected_version, auth
+                )
+            return await self._destroy_without_subject_revocation_cascade(
+                profile_id, expected_version, auth
             )
+        except ProviderRevocationEvidenceQuarantined as error:
+            if type(error.request) is not BudgetSettlementRequest:
+                raise TypeError("profile deletion quarantine request invalid") from error
+            await self._budget_guard.freeze_evidence_quarantine(
+                error.request, self._clock.now(), error.reason_code
+            )
+            raise PermissionError(error.reason_code) from error
 
-        return await self._destroy_without_subject_revocation_cascade(
-            profile_id,
-            expected_version,
-            auth,
-        )
+    def _destroy_profile_search_dependencies(
+        self,
+        tx: UnitOfWorkProtocol,
+        *,
+        profile_id: UUID,
+        now: datetime,
+    ) -> tuple[UUID, ...]:
+        try:
+            finalize_revoked_subject_provider_calls_in_transaction(
+                tx, profile_id, now, self._budget_guard
+            )
+        except RuntimeError as error:
+            if type(error) is not RuntimeError or error.args != (
+                "provider_route_authority_metadata_corrupt",
+            ):
+                raise
+            # Preserve the authentic finalizer's ordering and accounting errors.
+            # Only demonstrated search corruption changes this generic diagnosis.
+            require_profile_search_graph_integrity_in_transaction(tx)
+            raise
+        deleted = destroy_profile_search_evidence_in_transaction(tx, subject_id=profile_id, now=now)
+        require_profile_search_cleanup_complete_in_transaction(tx, profile_id=profile_id)
+        return deleted
 
     async def _destroy_with_subject_revocation_cascade(
         self,
@@ -1903,6 +2920,7 @@ class SqlProfileDataDestroyer:
                 )
 
                 def fence_and_close(tx: UnitOfWorkProtocol) -> None:
+                    self._destroy_profile_search_dependencies(tx, profile_id=profile_id, now=now)
                     _mark_deletion_job_tombstone_pending(
                         tx,
                         profile_id=profile_id,
@@ -1917,6 +2935,7 @@ class SqlProfileDataDestroyer:
                         proposal_id=auth.binding.proposal_id,
                         idempotency_key=auth.binding.idempotency_key,
                         now_text=now_text,
+                        closures=self._closures,
                     )
 
                 await uow.run_sync(fence_and_close)
@@ -1941,6 +2960,11 @@ class SqlProfileDataDestroyer:
                 current.authority_generation,
                 now,
             )
+            await uow.run_sync(
+                lambda tx: self._destroy_profile_search_dependencies(
+                    tx, profile_id=profile_id, now=now
+                )
+            )
             await subject_revocations.apply_in_uow(identity_uow, current, revoked, auth, now)
             await self._dispose_open_action_claims_for_profile(
                 identity_uow,
@@ -1957,6 +2981,7 @@ class SqlProfileDataDestroyer:
                     proposal_id=auth.binding.proposal_id,
                     idempotency_key=auth.binding.idempotency_key,
                     now_text=now_text,
+                    closures=self._closures,
                 )
             )
             await uow.commit()
@@ -2013,8 +3038,10 @@ class SqlProfileDataDestroyer:
             )
             if household_id != auth.binding.household_id:
                 raise PermissionError("profile_deletion_not_authorized")
-            now_text = utc_storage(self._clock.now())
+            now = self._clock.now()
+            now_text = utc_storage(now)
             if version == expected_version + 1 and active == 0 and row["revoked_at"] is not None:
+                self._destroy_profile_search_dependencies(tx, profile_id=profile_id, now=now)
                 _mark_deletion_job_tombstone_pending(
                     tx,
                     profile_id=profile_id,
@@ -2029,6 +3056,7 @@ class SqlProfileDataDestroyer:
                     proposal_id=auth.binding.proposal_id,
                     idempotency_key=auth.binding.idempotency_key,
                     now_text=now_text,
+                    closures=self._closures,
                 )
                 return tombstone_receipt_id
             if version != expected_version or active != 1 or row["revoked_at"] is not None:
@@ -2040,6 +3068,7 @@ class SqlProfileDataDestroyer:
                 now_text=now_text,
             )
             actor_id = cast(UUID, auth.subject_id)
+            self._destroy_profile_search_dependencies(tx, profile_id=profile_id, now=now)
             _close_profile_deletion_inventories(
                 tx,
                 household_id=household_id,
@@ -2048,6 +3077,7 @@ class SqlProfileDataDestroyer:
                 proposal_id=auth.binding.proposal_id,
                 idempotency_key=auth.binding.idempotency_key,
                 now_text=now_text,
+                closures=self._closures,
             )
             updated = tx.exec_driver_sql(
                 "UPDATE subjects SET active=0,authority_generation=authority_generation+1,"
@@ -2574,27 +3604,28 @@ class SqlManagedBackupCatalog:
             raise ValueError("managed backup failure reason invalid")
         factory = self._require_backup_uow_factory()
         now_text = utc_storage(self._clock())
-        async with factory() as uow:
+
+        def fail_in_tx(tx: UnitOfWorkProtocol) -> None:
             if restore_id is None:
-                await uow.run_sync(
-                    lambda tx: tx.exec_driver_sql(
-                        "UPDATE managed_backups SET state='failed',integrity_state='failed',"
-                        "last_error=?,completed_at=COALESCE(completed_at,?) WHERE backup_id=?",
-                        (reason[:128], now_text, str(backup_id)),
-                    )
+                tx.exec_driver_sql(
+                    "UPDATE managed_backups SET state='failed',integrity_state='failed',"
+                    "last_error=?,completed_at=COALESCE(completed_at,?) WHERE backup_id=?",
+                    (reason[:128], now_text, str(backup_id)),
                 )
             else:
-                await uow.run_sync(
-                    lambda tx: tx.exec_driver_sql(
-                        "UPDATE managed_backups SET state='failed',integrity_state='failed',"
-                        "last_error=?,completed_at=COALESCE(completed_at,?) "
-                        "WHERE backup_id=? AND state='restore_running' AND restore_run_id=?",
-                        (reason[:128], now_text, str(backup_id), str(restore_id)),
-                    )
+                tx.exec_driver_sql(
+                    "UPDATE managed_backups SET state='failed',integrity_state='failed',"
+                    "last_error=?,completed_at=COALESCE(completed_at,?) "
+                    "WHERE backup_id=? AND state='restore_running' AND restore_run_id=?",
+                    (reason[:128], now_text, str(backup_id), str(restore_id)),
                 )
+            return None
+
+        async with factory() as uow:
+            await uow.run_sync(fail_in_tx)
             await uow.commit()
 
-    async def list_backups(self) -> tuple[ManagedBackup, ...]:
+    async def list_backups(self) -> tuple[ManagedBackup | FailedBackupCreation, ...]:
         factory = self._require_backup_uow_factory()
         async with factory() as uow:
             rows = await uow.run_sync(
@@ -2607,7 +3638,7 @@ class SqlManagedBackupCatalog:
                 )
             )
             await uow.commit()
-        return tuple(_managed_backup_from_row(row) for row in rows if row is not None)
+        return tuple(_listed_backup_from_row(row) for row in rows if row is not None)
 
     async def require_backup(self, backup_id: UUID) -> ManagedBackup:
         if type(backup_id) is not UUID:
@@ -2623,7 +3654,7 @@ class SqlManagedBackupCatalog:
                 )
             )
             await uow.commit()
-        if row is None:
+        if row is None or (row["state"] == "failed" and row["manifest_json"] is None):
             raise PermissionError("managed_backup_not_found")
         return _managed_backup_from_row(row)
 
@@ -2808,16 +3839,19 @@ class SqlManagedBackupCatalog:
             ).scalar_one_or_none()
             if household_id is None:
                 raise ManagedBackupReconciliationPending("managed_backup_profile_not_found")
-            creating_rows = (
+            unknown_content_rows = (
                 tx.exec_driver_sql(
-                    "SELECT backup_id,household_id,proposal_id,create_idempotency_key,path "
-                    "FROM managed_backups WHERE state='creating' "
+                    "SELECT backup_id,household_id,proposal_id,create_idempotency_key,path,state "
+                    "FROM managed_backups WHERE (state='creating' "
+                    "OR (state='failed' AND manifest_json IS NULL)) "
                     "AND path NOT LIKE 'post-deletion://%'"
                 )
                 .mappings()
                 .all()
             )
-            for row in creating_rows:
+            for row in unknown_content_rows:
+                if row["state"] != "creating":
+                    raise ManagedBackupReconciliationPending("managed_backup_creation_in_progress")
                 if not _managed_backup_creating_row_is_current_post_deletion(
                     tx,
                     cast(Mapping[str, object], row),
@@ -3032,11 +4066,11 @@ class SqlCipherBackupContentIndexer:
 
 
 class SqlBackupRestoreSwitcher:
-    def __init__(
-        self, uow_factory: AsyncUnitOfWorkFactory, *, database_path: Path | None = None
-    ) -> None:
+    def __init__(self, uow_factory: AsyncUnitOfWorkFactory, *, database_path: Path) -> None:
         if type(uow_factory) is not AsyncUnitOfWorkFactory:
             raise TypeError("SQL backup restore switcher requires exact unit-of-work factory")
+        if not isinstance(database_path, Path) or not database_path.is_absolute():
+            raise TypeError("restore database path must be absolute")
         self._uow_factory = uow_factory
         self._engine: Engine = uow_factory._engine
         self._database_path = database_path
@@ -3044,23 +4078,38 @@ class SqlBackupRestoreSwitcher:
     async def atomic_restore(
         self, backup_id: UUID, verified: VerifiedBackup
     ) -> BackupRestoreReceipt:
-        if type(backup_id) is not UUID:
-            raise TypeError("backup id must be exact UUID")
-        if type(verified) is not VerifiedBackup:
-            raise TypeError("verified backup must be exact")
-        await self._uow_factory.run_exclusive_sync(
-            lambda engine: self._replace_database_sync(engine, verified)
-        )
-        return BackupRestoreReceipt(
-            backup_id=backup_id,
-            manifest_sha256=verified.manifest.manifest_sha256,
-            verified=verified,
-            provider_credentials_restored=False,
-            tls_credentials_restored=False,
+        if type(backup_id) is not UUID or type(verified) is not VerifiedBackup:
+            raise TypeError("restore arguments must be exact")
+
+        async def publish(
+            completion: PublicationCompletion,
+            publisher_lease: PublisherLease,
+        ) -> BackupRestoreReceipt:
+            def replace(engine: Engine) -> None:
+                self._replace_database_sync(engine, verified)
+                completion.mark_completed()
+
+            await self._uow_factory.run_exclusive_sync(
+                replace,
+                _publisher_lease=publisher_lease,
+            )
+            return BackupRestoreReceipt(
+                backup_id=backup_id,
+                manifest_sha256=verified.manifest.manifest_sha256,
+                verified=verified,
+                provider_credentials_restored=False,
+                tls_credentials_restored=False,
+            )
+
+        return await run_fenced_restore(
+            database=self._database_path,
+            factory=self._uow_factory,
+            operation_id=backup_id,
+            publish=publish,
         )
 
     def _replace_database_sync(self, engine: Engine, verified: VerifiedBackup) -> None:
-        target = self._database_path or self._database_path_sync()
+        target = self._database_path
         ensure_private_directory(target.parent)
         backup = target.with_name(f".{target.name}.{uuid4().hex}.rollback")
         staging = target.with_name(f".{target.name}.{uuid4().hex}.restore")
@@ -3097,6 +4146,10 @@ class SqlBackupRestoreSwitcher:
                     backup.unlink()
                 backup_identity = None
             except BaseException as error:
+                if publisher_cleanup_pending():
+                    cleanup_target_sidecars = False
+                    discard_rollback_backup = False
+                    raise
                 staged.unlink_if_named()
                 if backup_identity is not None and backup.exists():
                     try:
@@ -3158,22 +4211,14 @@ class SqlBackupRestoreSwitcher:
         _checkpoint_sqlcipher_wal(engine)
         engine.dispose()
 
-    def _database_path_sync(self) -> Path:
-        with self._engine.connect() as connection:
-            row = connection.exec_driver_sql("PRAGMA database_list").fetchone()
-        if row is None or len(row) < 3 or type(row[2]) is not str or not row[2]:
-            raise ManagedBackupReconciliationPending("database_path_unavailable")
-        path = Path(row[2])
-        if not path.is_absolute():
-            raise ManagedBackupReconciliationPending("database_path_unavailable")
-        return path
-
 
 def _checkpoint_sqlcipher_wal(engine: Engine) -> None:
     try:
-        with engine.connect() as connection:
+        with owned_connection(engine) as connection:
             row = connection.exec_driver_sql("PRAGMA wal_checkpoint(TRUNCATE)").fetchone()
     except SqlAlchemyOperationalError as error:
+        if publisher_cleanup_pending():
+            raise
         raise PermissionError("restore_active_sqlcipher_connections") from error
     if row is not None and len(row) >= 1 and row[0] != 0:
         raise PermissionError("restore_active_sqlcipher_connections")
@@ -3335,8 +4380,7 @@ __all__ = [
     "SqlDatabaseMaintenance",
     "SqlManagedBackupCatalog",
     "SqlActionResultRepository",
-    "SqlMemoryBodyDecryptor",
-    "SqlMemoryExportProjectionPolicy",
+    "SqlMemoryExportProjector",
     "SqlOneTimeActionResultStore",
     "SqlProfileDataDestroyer",
     "SqlProfileDeletionJobRepository",

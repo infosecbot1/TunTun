@@ -26,6 +26,7 @@ from tuntun_core.services.actions.receipts import ActionReceiptValidator
 from tuntun_core.services.policy.action_registry import ActionRegistry
 
 from scripts.evidence import canonical
+from scripts.release_async import SerialWorker
 
 if __package__ in {None, ""}:
     import sys
@@ -157,6 +158,7 @@ class PersistedReleaseActionReceiptVerifier:
         self._current_candidate = current_candidate
         self._runner: asyncio.Runner | None = None
         self._closed = False
+        self._worker = SerialWorker(self._close_on_worker)
 
     def commitment(self, purpose: str, parameters: Mapping[str, Any]) -> Commitment:
         try:
@@ -183,11 +185,11 @@ class PersistedReleaseActionReceiptVerifier:
             asyncio.get_running_loop()
         except RuntimeError:
             try:
-                return self._require_runner().run(
-                    self._verify(
+                return self._worker.call(
+                    lambda: self._run_verify_on_runner(
                         receipt_id,
-                        expected_binding=expected_binding,
-                        approved_at=approved_at,
+                        expected_binding,
+                        approved_at,
                     )
                 )
             except PermissionError:
@@ -203,11 +205,13 @@ class PersistedReleaseActionReceiptVerifier:
         approved_at: datetime,
     ) -> AuthContext:
         try:
-            return await asyncio.to_thread(
-                self._run_verify_on_runner,
-                receipt_id,
-                expected_binding,
-                approved_at,
+            # Admission and Runner ownership stay one indivisible boundary.
+            return await self._worker.acall(
+                lambda: self._run_verify_on_runner(
+                    receipt_id,
+                    expected_binding,
+                    approved_at,
+                )
             )
         except PermissionError:
             raise PermissionError("release action receipt invalid") from None
@@ -229,37 +233,16 @@ class PersistedReleaseActionReceiptVerifier:
         )
 
     async def aclose(self) -> None:
-        if self._closed:
-            return
-        runner = self._runner
-        if runner is not None:
-            await asyncio.to_thread(self._close_runner, runner)
-            return
-        await self._close_dependencies()
+        await self._worker.aclose()
 
-    async def _close_dependencies(self) -> asyncio.Runner | None:
-        if self._closed:
-            return None
+    async def _close_dependencies(self) -> None:
         self._closed = True
         closer = getattr(self._uow_factory, "aclose", None)
         if callable(closer):
             await closer()
-        runner = self._runner
-        self._runner = None
-        return runner
 
     def close(self) -> None:
-        if self._closed:
-            return
-        try:
-            asyncio.get_running_loop()
-        except RuntimeError:
-            runner = self._runner
-            if runner is None:
-                runner = asyncio.Runner()
-            self._close_runner(runner)
-            return
-        raise RuntimeError("release action verifier close requires aclose inside an event loop")
+        self._worker.close()
 
     def _require_runner(self) -> asyncio.Runner:
         runner = self._runner
@@ -270,13 +253,27 @@ class PersistedReleaseActionReceiptVerifier:
             self._runner = runner
         return runner
 
-    def _close_runner(self, runner: asyncio.Runner) -> None:
+    def _close_on_worker(self) -> None:
+        runner = self._runner
+        if runner is None:
+            runner = asyncio.Runner()
+            self._runner = runner
+        primary: BaseException | None = None
         try:
-            closed_runner = runner.run(self._close_dependencies())
+            runner.run(self._close_dependencies())
+        except BaseException as error:
+            primary = error
         finally:
             if self._runner is runner:
                 self._runner = None
-        (closed_runner or runner).close()
+        try:
+            runner.close()
+        except BaseException as runner_error:
+            if primary is not None:
+                raise primary from runner_error
+            raise
+        if primary is not None:
+            raise primary
 
     async def _verify(
         self,

@@ -11,8 +11,10 @@ from tuntun_core.api.downloads import OwnerDownloadPorts, register_owner_downloa
 from tuntun_core.api.middleware import OwnerApiBoundaryConfig, OwnerApiSecurityMiddleware
 from tuntun_core.api.owner_auth import OwnerAuthPorts
 from tuntun_core.api.owner_reads import OwnerReadPorts
+from tuntun_core.api.profile_mutations import OwnerProfileMutationPorts
 from tuntun_core.api.routes.owner_auth import register_owner_auth_routes
 from tuntun_core.api.routes.owner_reads import register_owner_read_routes
+from tuntun_core.api.routes.profiles import register_owner_profile_routes
 from tuntun_core.api.routes.search import register_owner_search_routes
 from tuntun_core.api.routes.status import OwnerStatusPorts, register_owner_status_route
 from tuntun_core.api.static import AdminStaticBundle, register_owner_static_routes
@@ -26,6 +28,7 @@ class OwnerAppDependencies:
     auth: OwnerAuthPorts
     reads: OwnerReadPorts
     downloads: OwnerDownloadPorts = field(default_factory=OwnerDownloadPorts)
+    profile_mutations: OwnerProfileMutationPorts = field(default_factory=OwnerProfileMutationPorts)
     status: OwnerStatusPorts = field(default_factory=OwnerStatusPorts)
     static: AdminStaticBundle | None = None
 
@@ -38,8 +41,12 @@ class OwnerAppDependencies:
             raise TypeError("owner authentication ports must be exact")
         if type(self.reads) is not OwnerReadPorts:
             raise TypeError("owner read ports must be exact")
+        if self.reads.bound_boundary is not None and self.reads.bound_boundary is not self.boundary:
+            raise ValueError("owner read boundary metadata must match the application boundary")
         if type(self.downloads) is not OwnerDownloadPorts:
             raise TypeError("owner download ports must be exact")
+        if type(self.profile_mutations) is not OwnerProfileMutationPorts:
+            raise TypeError("owner profile mutation ports must be exact")
         if type(self.status) is not OwnerStatusPorts:
             raise TypeError("owner status ports must be exact")
         if self.static is not None and type(self.static) is not AdminStaticBundle:
@@ -64,10 +71,12 @@ class OwnerApiApplication:
         inner.state.owner_auth_ports = dependencies.auth
         inner.state.owner_read_ports = dependencies.reads
         inner.state.owner_download_ports = dependencies.downloads
+        inner.state.owner_profile_mutation_ports = dependencies.profile_mutations
         inner.state.owner_status_ports = dependencies.status
         inner.add_exception_handler(RequestValidationError, _validation_error_handler)
         register_owner_auth_routes(inner)
         register_owner_read_routes(inner)
+        register_owner_profile_routes(inner)
         register_owner_search_routes(inner)
         register_owner_status_route(inner)
         register_owner_download_route(inner)

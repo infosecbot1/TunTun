@@ -1,11 +1,13 @@
 from __future__ import annotations
 
+from dataclasses import replace
 from datetime import UTC, datetime, timedelta
 from types import SimpleNamespace
 from typing import cast
 from uuid import UUID, uuid4, uuid5
 
 import pytest
+import sqlalchemy as sa
 from sqlalchemy.exc import IntegrityError
 from tuntun_contracts.actions import (
     ActionBinding,
@@ -27,9 +29,13 @@ from tuntun_core.adapters.sqlcipher.action_claim_repositories import (
 )
 from tuntun_core.adapters.sqlcipher.action_proposal_crypto import ActionProposalCrypto
 from tuntun_core.adapters.sqlcipher.action_repositories import (
+    SqlActionProposalRepository,
+    _pack_action_proposal_values,
+    _unpack_action_proposal_row,
     action_receipt_repository_facades,
     action_repository_facades,
 )
+from tuntun_core.adapters.sqlcipher.approval_evidence import ApprovalEvidenceRepository
 from tuntun_core.adapters.sqlcipher.async_unit_of_work import AsyncUnitOfWorkFactory
 from tuntun_core.adapters.sqlcipher.subject_revocation_effect_repository import (
     SubjectRevocationEffectRepository,
@@ -37,10 +43,7 @@ from tuntun_core.adapters.sqlcipher.subject_revocation_effect_repository import 
 from tuntun_core.adapters.sqlcipher.subject_revocation_outbox_repository import (
     SubjectRevocationOutboxRepository,
 )
-from tuntun_core.bootstrap.container import (
-    build_task1_identity_container,
-    build_task1_sqlcipher_uow_factory,
-)
+from tuntun_core.services.actions.approval_evidence import ApprovalEvidenceCommitments
 from tuntun_core.services.actions.claims import (
     ActionExecutionClaimAuthenticator,
     ActionExecutionClaimAuthorityService,
@@ -53,6 +56,7 @@ from tuntun_core.services.actions.proposals import ActionProposalService, Persis
 from tuntun_core.services.actions.provenance import ActionProposalProvenance
 from tuntun_core.services.actions.receipts import ActionReceiptAuthenticator, ActionReceiptValidator
 from tuntun_core.services.actions.validator import ActionValidator
+from tuntun_core.services.identity.runtime import PrivateCommitmentService
 from tuntun_core.services.identity.subject_revocation_handlers import (
     ActionAuthorityRevocationHandler,
     LeaseHeartbeatRunner,
@@ -61,9 +65,65 @@ from tuntun_core.services.policy.action_registry import ActionRegistry
 from tuntun_core.services.storage_time import utc_storage
 from tuntun_core.services.transactions.identity_uow import IdentityUnitOfWorkFactory
 
-from tests.identity_support import task1_test_identity_keys
+from tests.identity_support import (
+    build_test_local_authentication,
+    build_test_task1_accounting_factory,
+    task1_test_identity_keys,
+)
 
 _NOW = datetime(2026, 9, 4, 20, 0, tzinfo=UTC)
+
+
+def test_action_proposal_row_scalar_codec_is_exact_and_closed() -> None:
+    packed = _pack_action_proposal_values(
+        {
+            "none": None,
+            "text": "value",
+            "integer": 7,
+            "bytes": b"bytes",
+            "bytearray": bytearray(b"bytearray"),
+            "memoryview": memoryview(b"memoryview"),
+        }
+    )
+    assert type(packed) is bytes
+    assert _unpack_action_proposal_row(packed) == {
+        "none": None,
+        "text": "value",
+        "integer": 7,
+        "bytes": b"bytes",
+        "bytearray": b"bytearray",
+        "memoryview": b"memoryview",
+    }
+
+    for row in (
+        {"bool": True},
+        {"object": object()},
+        cast(dict[str, object], {1: "non-string-key"}),
+    ):
+        with pytest.raises(ValueError, match="action proposal row"):
+            _pack_action_proposal_values(row)
+
+
+@pytest.mark.parametrize(
+    "packed",
+    (
+        b"",
+        b"{",
+        b"{}",
+        b'[["key","n"],["key","n"]]',
+        b'[["key","unknown","value"]]',
+        b'[["key","b","!"]]',
+        b'[["key","b","AB=="]]',
+        b'[["key","i",true]]',
+        b'[["key","s",7]]',
+        b'[["key","n",null]]',
+        b"[\xff]",
+        b"x" * 1_000_001,
+    ),
+)
+def test_action_proposal_row_scalar_codec_rejects_malformed_payloads(packed: bytes) -> None:
+    with pytest.raises(ValueError, match="packed action proposal row"):
+        _unpack_action_proposal_row(packed)
 
 
 class _Clock:
@@ -257,7 +317,7 @@ async def test_action_proposal_repository_round_trips_exact_encrypted_row(
     factory = AsyncUnitOfWorkFactory(engine, action_repository_facades())
     try:
         async with factory() as uow:
-            await uow.action_proposals.insert(candidate)
+            await uow.action_proposals.insert(candidate, now=candidate.created_at)
             by_scope = await uow.action_proposals.find_scope_locked(candidate.idempotency_scope)
             assert by_scope == candidate
             await uow.commit()
@@ -277,6 +337,82 @@ async def test_action_proposal_repository_round_trips_exact_encrypted_row(
         ).one()
     assert b"chai" not in bytes(row[0])
     assert tuple(len(bytes(value)) for value in row[1:]) == (24, 48, 32, 32, 32)
+
+
+@pytest.mark.asyncio
+async def test_action_proposal_repository_lock_retains_missing_id_error(
+    migrated_sqlcipher_engine,
+) -> None:
+    engine = migrated_sqlcipher_engine.engine
+    missing_id = uuid4()
+    factory = AsyncUnitOfWorkFactory(engine, action_repository_facades())
+    try:
+        async with factory() as uow:
+            with pytest.raises(KeyError) as caught:
+                await uow.action_proposals.lock(missing_id)
+            assert caught.value.args == (missing_id,)
+            await uow.rollback()
+    finally:
+        await factory.aclose()
+
+
+@pytest.mark.asyncio
+async def test_action_proposal_repository_repeated_locks_use_registered_scalar_handoff(
+    migrated_sqlcipher_engine,
+) -> None:
+    engine = migrated_sqlcipher_engine.engine
+    household_id, subject_id, session_id = _seed_authority(engine)
+    candidates = tuple(_persisted(household_id, subject_id, session_id) for _index in range(130))
+    factory = AsyncUnitOfWorkFactory(engine, action_repository_facades())
+    try:
+        async with factory() as uow:
+            for candidate in candidates:
+                await uow.action_proposals.insert(candidate, now=candidate.created_at)
+            await uow.commit()
+
+        statements: list[str] = []
+
+        def observe(
+            connection: object,
+            cursor: object,
+            statement: str,
+            parameters: object,
+            context: object,
+            executemany: bool,
+        ) -> None:
+            del connection, cursor, parameters, context, executemany
+            statements.append(statement)
+
+        async with factory() as uow:
+            assert type(uow.action_proposals) is SqlActionProposalRepository
+            changed = await uow.run_sync(
+                lambda tx: (
+                    tx.exec_driver_sql(
+                        "UPDATE action_proposals SET policy_version=? WHERE id=?",
+                        ("phase1-v2", str(candidates[0].proposal_id)),
+                    ).rowcount
+                )
+            )
+            assert changed == 1
+            sa.event.listen(engine, "before_cursor_execute", observe)
+            try:
+                loaded_values = []
+                for candidate in candidates:
+                    loaded_values.append(await uow.action_proposals.lock(candidate.proposal_id))
+                loaded = tuple(loaded_values)
+            finally:
+                sa.event.remove(engine, "before_cursor_execute", observe)
+            await uow.rollback()
+        expected = (replace(candidates[0], policy_version="phase1-v2"), *candidates[1:])
+        assert loaded == expected
+        assert len(statements) == 130
+        assert all(statement.lstrip().upper().startswith("SELECT") for statement in statements)
+
+        async with factory() as uow:
+            assert await uow.action_proposals.lock(candidates[0].proposal_id) == candidates[0]
+            await uow.rollback()
+    finally:
+        await factory.aclose()
 
 
 @pytest.mark.asyncio
@@ -302,13 +438,13 @@ async def test_action_proposal_repository_enforces_exact_scoped_idempotency(
     factory = AsyncUnitOfWorkFactory(engine, action_repository_facades())
     try:
         async with factory() as uow:
-            await uow.action_proposals.insert(first)
-            await uow.action_proposals.insert(independent)
+            await uow.action_proposals.insert(first, now=first.created_at)
+            await uow.action_proposals.insert(independent, now=independent.created_at)
             await uow.commit()
 
         async with factory() as uow:
             with pytest.raises(IntegrityError):
-                await uow.action_proposals.insert(conflict)
+                await uow.action_proposals.insert(conflict, now=conflict.created_at)
             await uow.rollback()
     finally:
         await factory.aclose()
@@ -324,7 +460,7 @@ async def test_action_proposal_repository_rejects_non_integer_storage_projection
     factory = AsyncUnitOfWorkFactory(engine, action_repository_facades())
     try:
         async with factory() as uow:
-            await uow.action_proposals.insert(candidate)
+            await uow.action_proposals.insert(candidate, now=candidate.created_at)
             await uow.commit()
         with engine.begin() as connection:
             connection.exec_driver_sql("PRAGMA ignore_check_constraints=ON")
@@ -350,7 +486,7 @@ async def test_action_proposal_repository_rejects_noncanonical_uuid_storage(
     factory = AsyncUnitOfWorkFactory(engine, action_repository_facades())
     try:
         async with factory() as uow:
-            await uow.action_proposals.insert(candidate)
+            await uow.action_proposals.insert(candidate, now=candidate.created_at)
             await uow.commit()
         with engine.begin() as connection:
             connection.exec_driver_sql("PRAGMA ignore_check_constraints=ON")
@@ -360,6 +496,49 @@ async def test_action_proposal_repository_rejects_noncanonical_uuid_storage(
             )
         async with factory() as uow:
             with pytest.raises(ValueError, match="row UUID"):
+                await uow.action_proposals.lock(candidate.proposal_id)
+            await uow.rollback()
+    finally:
+        await factory.aclose()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("column", "value", "reason"),
+    (
+        ("draft_nonce", b"short", "row blob"),
+        ("policy_version", "", "row text"),
+    ),
+)
+async def test_action_proposal_repository_rejects_malformed_blob_or_text_storage(
+    migrated_sqlcipher_engine,
+    column: str,
+    value: object,
+    reason: str,
+) -> None:
+    engine = migrated_sqlcipher_engine.engine
+    household_id, subject_id, session_id = _seed_authority(engine)
+    candidate = _persisted(household_id, subject_id, session_id)
+    factory = AsyncUnitOfWorkFactory(engine, action_repository_facades())
+    try:
+        async with factory() as uow:
+            await uow.action_proposals.insert(candidate, now=candidate.created_at)
+            await uow.commit()
+        with engine.begin() as connection:
+            connection.exec_driver_sql("PRAGMA ignore_check_constraints=ON")
+            if column == "draft_nonce":
+                connection.exec_driver_sql(
+                    "UPDATE action_proposals SET draft_nonce=? WHERE id=?",
+                    (value, str(candidate.proposal_id)),
+                )
+            else:
+                assert column == "policy_version"
+                connection.exec_driver_sql(
+                    "UPDATE action_proposals SET policy_version=? WHERE id=?",
+                    (value, str(candidate.proposal_id)),
+                )
+        async with factory() as uow:
+            with pytest.raises(ValueError, match=reason):
                 await uow.action_proposals.lock(candidate.proposal_id)
             await uow.rollback()
     finally:
@@ -402,7 +581,12 @@ def _claim_authenticator() -> ActionExecutionClaimAuthenticator:
 
 def _proposal_authority_service(factory, clock, authentication):
     binding_verifier = ActionBindingVerifier()
+    approval_commitments = ApprovalEvidenceCommitments(
+        PrivateCommitmentService(task1_test_identity_keys().action_parameters)
+    )
     proposal_service = ActionProposalService(
+        approval_evidence=ApprovalEvidenceRepository(commitments=approval_commitments),
+        approval_commitments=approval_commitments,
         validator=ActionValidator(
             ActionRegistry.default(),
             ActionResourceScopeBuilder(),
@@ -431,12 +615,8 @@ def _proposal_authority_service(factory, clock, authentication):
 def _claim_factory_with_authority(engine, authority_factory):
     clock = _Clock()
     keys = task1_test_identity_keys()
-    factory = build_task1_sqlcipher_uow_factory(engine, clock, keys)
-    authentication = build_task1_identity_container(
-        factory,
-        clock,
-        keys,
-    ).identity_services.authentication
+    factory, _factory_budget_guard = build_test_task1_accounting_factory(engine, clock, keys)
+    authentication = build_test_local_authentication(factory, clock, keys)
     factory.register_repository_facades(action_repository_facades())
     factory.register_repository_facades(action_receipt_repository_facades(_receipt_authenticator()))
     authority = authority_factory(factory, clock, authentication)
@@ -565,7 +745,7 @@ async def test_action_receipt_repository_authenticates_exact_idempotent_retry(
     factory = AsyncUnitOfWorkFactory(engine, facades)
     try:
         async with factory() as uow:
-            await uow.action_proposals.insert(candidate)
+            await uow.action_proposals.insert(candidate, now=candidate.created_at)
             stored, created = await uow.action_receipts.add_or_get_exact(receipt)
             assert (stored, created) == (receipt, True)
             same, created_again = await uow.action_receipts.add_or_get_exact(receipt)
@@ -601,7 +781,7 @@ async def test_action_receipt_repository_rejects_scope_or_body_conflict(
     factory = AsyncUnitOfWorkFactory(engine, facades)
     try:
         async with factory() as uow:
-            await uow.action_proposals.insert(candidate)
+            await uow.action_proposals.insert(candidate, now=candidate.created_at)
             await uow.action_receipts.add_or_get_exact(receipt)
             await uow.commit()
 
@@ -642,7 +822,7 @@ async def test_action_receipt_repository_rejects_first_receipt_projection_substi
     factory = AsyncUnitOfWorkFactory(engine, facades)
     try:
         async with factory() as uow:
-            await uow.action_proposals.insert(candidate)
+            await uow.action_proposals.insert(candidate, now=candidate.created_at)
             with pytest.raises(PermissionError, match="action_receipt_scope_conflict"):
                 await uow.action_receipts.add_or_get_exact(receipt)
             count = await uow.run_sync(
@@ -668,7 +848,7 @@ async def test_action_receipt_repository_rejects_tampered_authenticated_row(
     factory = AsyncUnitOfWorkFactory(engine, facades)
     try:
         async with factory() as uow:
-            await uow.action_proposals.insert(candidate)
+            await uow.action_proposals.insert(candidate, now=candidate.created_at)
             await uow.action_receipts.add_or_get_exact(receipt)
             await uow.commit()
         with engine.begin() as connection:
@@ -697,7 +877,7 @@ async def test_action_proposal_mark_executed_requires_its_authenticated_receipt(
     factory = AsyncUnitOfWorkFactory(engine, facades)
     try:
         async with factory() as uow:
-            await uow.action_proposals.insert(candidate)
+            await uow.action_proposals.insert(candidate, now=candidate.created_at)
             with pytest.raises(PermissionError, match="action_proposal_receipt_mismatch"):
                 await uow.action_proposals.mark_executed(
                     candidate.proposal_id,
@@ -733,7 +913,7 @@ async def test_action_execution_claim_repository_authenticates_idempotent_claim(
     grant_id = await _confirmed_consumed_grant(factory, authentication, candidate)
     try:
         async with factory() as uow:
-            await uow.action_proposals.insert(candidate)
+            await uow.action_proposals.insert(candidate, now=candidate.created_at)
             claim, created = await uow.action_execution_claims.claim(
                 proposal_id=candidate.proposal_id,
                 grant_id=grant_id,
@@ -779,7 +959,7 @@ async def test_action_execution_claim_repository_rejects_conflicting_retry(
     second_grant = await _confirmed_consumed_grant(factory, authentication, candidate)
     try:
         async with factory() as uow:
-            await uow.action_proposals.insert(candidate)
+            await uow.action_proposals.insert(candidate, now=candidate.created_at)
             await uow.action_execution_claims.claim(
                 proposal_id=candidate.proposal_id,
                 grant_id=first_grant,
@@ -817,7 +997,7 @@ async def test_action_execution_claim_rejects_invalid_grant_authority_before_ins
         grant_id = grant.grant_id
     try:
         async with factory() as uow:
-            await uow.action_proposals.insert(candidate)
+            await uow.action_proposals.insert(candidate, now=candidate.created_at)
             with pytest.raises(PermissionError, match="action_execution_claim_authority_mismatch"):
                 await uow.action_execution_claims.claim(
                     proposal_id=candidate.proposal_id,
@@ -845,12 +1025,8 @@ async def test_action_execution_claim_rejects_recovery_assurance_for_pending_non
     candidate = _persisted(household_id, subject_id, session_id)
     clock = _Clock()
     keys = task1_test_identity_keys()
-    factory = build_task1_sqlcipher_uow_factory(engine, clock, keys)
-    real_authentication = build_task1_identity_container(
-        factory,
-        clock,
-        keys,
-    ).identity_services.authentication
+    factory, _factory_budget_guard = build_test_task1_accounting_factory(engine, clock, keys)
+    real_authentication = build_test_local_authentication(factory, clock, keys)
     authority_authentication = _DelegatingConsumedAuthentication(real_authentication)
     factory.register_repository_facades(action_repository_facades())
     factory.register_repository_facades(action_receipt_repository_facades(_receipt_authenticator()))
@@ -865,7 +1041,7 @@ async def test_action_execution_claim_rejects_recovery_assurance_for_pending_non
     )
     try:
         async with factory() as uow:
-            await uow.action_proposals.insert(candidate)
+            await uow.action_proposals.insert(candidate, now=candidate.created_at)
             with pytest.raises(PermissionError, match="action_execution_claim_authority_mismatch"):
                 await uow.action_execution_claims.claim(
                     proposal_id=candidate.proposal_id,
@@ -896,7 +1072,7 @@ async def test_action_execution_claim_rejects_same_subject_consumed_grant_bound_
     grant_id = await _confirmed_consumed_grant(factory, authentication, other_action)
     try:
         async with factory() as uow:
-            await uow.action_proposals.insert(candidate)
+            await uow.action_proposals.insert(candidate, now=candidate.created_at)
             with pytest.raises(PermissionError, match="action_execution_claim_authority_mismatch"):
                 await uow.action_execution_claims.claim(
                     proposal_id=candidate.proposal_id,
@@ -937,7 +1113,7 @@ async def test_action_execution_claim_rejects_revocation_consumed_grant(
         )
     try:
         async with factory() as uow:
-            await uow.action_proposals.insert(candidate)
+            await uow.action_proposals.insert(candidate, now=candidate.created_at)
             with pytest.raises(PermissionError, match="action_execution_claim_authority_mismatch"):
                 await uow.action_execution_claims.claim(
                     proposal_id=candidate.proposal_id,
@@ -977,7 +1153,7 @@ async def test_action_execution_claim_rejects_consumed_grant_after_original_expi
         )
     try:
         async with factory() as uow:
-            await uow.action_proposals.insert(candidate)
+            await uow.action_proposals.insert(candidate, now=candidate.created_at)
             with pytest.raises(PermissionError, match="action_execution_claim_authority_mismatch"):
                 await uow.action_execution_claims.claim(
                     proposal_id=candidate.proposal_id,
@@ -1013,7 +1189,7 @@ async def test_action_execution_claim_rejects_expired_pending_proposal(
     grant_id = await _confirmed_consumed_grant(factory, authentication, candidate)
     try:
         async with factory() as uow:
-            await uow.action_proposals.insert(candidate)
+            await uow.action_proposals.insert(candidate, now=candidate.created_at)
             with pytest.raises(PermissionError, match="action_execution_claim_authority_mismatch"):
                 await uow.action_execution_claims.claim(
                     proposal_id=candidate.proposal_id,
@@ -1046,7 +1222,7 @@ async def test_action_execution_claim_rejects_non_exact_claim_authority_result_b
     grant_id = await _confirmed_consumed_grant(factory, authentication, candidate)
     try:
         async with factory() as uow:
-            await uow.action_proposals.insert(candidate)
+            await uow.action_proposals.insert(candidate, now=candidate.created_at)
             with pytest.raises(PermissionError, match="action_execution_claim_authority_mismatch"):
                 await uow.action_execution_claims.claim(
                     proposal_id=candidate.proposal_id,
@@ -1076,7 +1252,7 @@ async def test_action_execution_claim_transitions_are_authenticated_and_cas_guar
     grant_id = await _confirmed_consumed_grant(factory, authentication, candidate)
     try:
         async with factory() as uow:
-            await uow.action_proposals.insert(candidate)
+            await uow.action_proposals.insert(candidate, now=candidate.created_at)
             claim, _created = await uow.action_execution_claims.claim(
                 proposal_id=candidate.proposal_id,
                 grant_id=grant_id,
@@ -1130,7 +1306,7 @@ async def test_action_execution_claim_success_rejects_non_exact_receipt_authorit
     receipt = _receipt(candidate, occurred_at=_NOW + timedelta(seconds=2))
     try:
         async with factory() as uow:
-            await uow.action_proposals.insert(candidate)
+            await uow.action_proposals.insert(candidate, now=candidate.created_at)
             claim, _created = await uow.action_execution_claims.claim(
                 proposal_id=candidate.proposal_id,
                 grant_id=grant_id,
@@ -1177,7 +1353,7 @@ async def test_action_execution_claim_success_rejects_receipt_time_outside_claim
     receipt = _receipt(candidate, occurred_at=receipt_time)
     try:
         async with factory() as uow:
-            await uow.action_proposals.insert(candidate)
+            await uow.action_proposals.insert(candidate, now=candidate.created_at)
             claim, _created = await uow.action_execution_claims.claim(
                 proposal_id=candidate.proposal_id,
                 grant_id=grant_id,
@@ -1215,7 +1391,7 @@ async def test_action_execution_claim_success_rejects_tampered_receipt_before_tr
     receipt = _receipt(candidate, occurred_at=_NOW + timedelta(seconds=2))
     try:
         async with factory() as uow:
-            await uow.action_proposals.insert(candidate)
+            await uow.action_proposals.insert(candidate, now=candidate.created_at)
             claim, _created = await uow.action_execution_claims.claim(
                 proposal_id=candidate.proposal_id,
                 grant_id=grant_id,
@@ -1259,7 +1435,7 @@ async def test_action_execution_claim_repository_rejects_tampered_state(
     grant_id = await _confirmed_consumed_grant(factory, authentication, candidate)
     try:
         async with factory() as uow:
-            await uow.action_proposals.insert(candidate)
+            await uow.action_proposals.insert(candidate, now=candidate.created_at)
             claim, _created = await uow.action_execution_claims.claim(
                 proposal_id=candidate.proposal_id,
                 grant_id=grant_id,
@@ -1301,7 +1477,7 @@ async def test_action_execution_claim_subject_revocation_preserves_send_boundary
     grant_id = await _confirmed_consumed_grant(factory, authentication, candidate)
     try:
         async with factory() as uow:
-            await uow.action_proposals.insert(candidate)
+            await uow.action_proposals.insert(candidate, now=candidate.created_at)
             claim, _created = await uow.action_execution_claims.claim(
                 proposal_id=candidate.proposal_id,
                 grant_id=grant_id,
@@ -1357,7 +1533,7 @@ async def test_action_authority_handler_disposes_only_revoked_subject_generation
         }
         async with factory() as uow:
             for candidate in candidates:
-                await uow.action_proposals.insert(candidate)
+                await uow.action_proposals.insert(candidate, now=candidate.created_at)
             pending_claim, _ = await uow.action_execution_claims.claim(
                 proposal_id=selected_pending.proposal_id,
                 grant_id=grant_ids[selected_pending.proposal_id],

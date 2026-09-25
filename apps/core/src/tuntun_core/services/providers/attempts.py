@@ -1,11 +1,11 @@
 from __future__ import annotations
 
 import asyncio
-from collections.abc import AsyncIterator, Awaitable, Callable, Coroutine, Mapping
+from collections.abc import AsyncIterator, Awaitable, Callable, Coroutine, Iterator, Mapping
+from contextlib import contextmanager
 from dataclasses import dataclass, replace
 from datetime import datetime
-from inspect import isawaitable
-from typing import Any, Literal, TypeVar, cast
+from typing import Any, Literal, Never, TypeVar, cast
 from uuid import UUID, uuid4
 
 from tuntun_contracts.base import Commitment, Sensitivity
@@ -21,6 +21,12 @@ from tuntun_contracts.provider import (
     RouteConsumption,
 )
 from tuntun_contracts.speech import SpeechChunk
+from tuntun_core.services.privacy.operation_lifetime import (
+    CoverageFaultCode,
+    OperationLease,
+    PrivacyOperationTracker,
+)
+from tuntun_core.services.providers._stream_cleanup import close_streams, join_cleanup
 from tuntun_core.services.providers.gateway import (
     ProviderNotSentCancellation,
     ProviderNotSentError,
@@ -148,6 +154,18 @@ class _AttemptState:
     terminalized: bool = False
 
 
+@dataclass(frozen=True, slots=True)
+class _StreamOutcome:
+    kind: Literal["success", "not_sent", "transient", "cancelled", "failure"]
+    error: BaseException | None = None
+    evidence_code: str | None = None
+
+
+@dataclass(slots=True)
+class _SourceLifetime:
+    closed: bool = True
+
+
 class AttemptRunner:
     def __init__(
         self,
@@ -158,7 +176,11 @@ class AttemptRunner:
         *,
         pre_reservation_authorizer: Callable[[AttemptTemplate], Awaitable[None]] | None = None,
         provider_circuit_breakers: Mapping[ProviderCircuitKey, CircuitBreaker] | None = None,
+        operations: PrivacyOperationTracker | None = None,
     ) -> None:
+        if operations is not None and type(operations) is not PrivacyOperationTracker:
+            raise TypeError("operations must be an exact PrivacyOperationTracker")
+        self._operations = operations
         if provider_circuit_breakers is not None:
             for key, breaker in provider_circuit_breakers.items():
                 if type(key) is not ProviderCircuitKey:
@@ -171,6 +193,25 @@ class AttemptRunner:
         self._clock = clock
         self._pre_reservation_authorizer = pre_reservation_authorizer
         self._provider_circuit_breakers = provider_circuit_breakers or {}
+
+    @contextmanager
+    def _operation(
+        self, template: AttemptTemplate, source_lifetime: _SourceLifetime | None = None
+    ) -> Iterator[OperationLease | None]:
+        tracker = self._operations
+        if tracker is None:
+            yield None
+            return
+        binding = tracker.require_active_turn(
+            household_id=template.household_id, turn_id=template.turn_id
+        )
+        lease = tracker.enter(binding)
+        try:
+            yield lease
+        finally:
+            if source_lifetime is not None and not source_lifetime.closed:
+                tracker.coverage_failed(code=CoverageFaultCode.SOURCE_CLOSE_UNPROVEN)
+            lease.finish_body()
 
     async def run(
         self,
@@ -187,130 +228,24 @@ class AttemptRunner:
         if prepare_authorization is not None and not callable(prepare_authorization):
             raise TypeError("prepare_authorization must be callable")
         self._validate_policy(template, policy)
-        breaker = self._provider_breaker_for(template)
-        prepared_receipt_ids: set[UUID] = set()
-        for attempt_index in range(policy.max_attempts):
-            permit = await self._admit_provider(breaker)
-            try:
-                state = await self._prepare_attempt(
-                    template,
-                    prepare_authorization=prepare_authorization,
-                    prepared_receipt_ids=prepared_receipt_ids,
-                )
-            except BaseException:
-                await self._record_provider_abort(permit)
-                raise
-            try:
-                result = await invoke(state.route, state.consumption)
-            except ProviderNotSentCancellation as error:
+        with self._operation(template) as operation:
+            breaker = self._provider_breaker_for(template)
+            prepared_receipt_ids: set[UUID] = set()
+            for attempt_index in range(policy.max_attempts):
+                if operation is not None:
+                    operation.require_active()
+                permit = await self._admit_provider(breaker)
                 try:
-                    await self._handle_not_sent(state, error)
-                finally:
+                    state = await self._prepare_attempt(
+                        template,
+                        prepare_authorization=prepare_authorization,
+                        prepared_receipt_ids=prepared_receipt_ids,
+                    )
+                except BaseException:
                     await self._record_provider_abort(permit)
-                raise error.cause from None
-            except ProviderNotSentError as error:
+                    raise
                 try:
-                    await self._handle_not_sent(state, error)
-                finally:
-                    await self._record_provider_abort(permit)
-                raise error.cause from None
-            except TransientProviderError as error:
-                terminal = await self._terminalize_transient(state, error)
-                await self._record_provider_transient_failure(permit)
-                if (
-                    error.disposition == "never_sent"
-                    and terminal == "released"
-                    and self._retryable(error)
-                    and attempt_index + 1 < policy.max_attempts
-                ):
-                    await self._delay(policy, attempt_index)
-                    continue
-                raise
-            except asyncio.CancelledError:
-                await self._release_or_settle(state, "cancelled_before_success")
-                await self._record_provider_abort(permit)
-                raise
-            except BaseException as error:
-                await self._release_or_settle(state, type(error).__name__)
-                await self._record_provider_non_transient(permit)
-                raise
-            await self._settle(state)
-            await self._record_provider_success(permit)
-            return result
-        raise RuntimeError("retry policy exhausted")
-
-    async def stream(
-        self,
-        template: AttemptTemplate,
-        policy: RetryPolicy,
-        invoke: Callable[[RouteAuthorization, RouteConsumption], AsyncIterator[SpeechChunk]],
-        *,
-        prepare_authorization: AuthorizationPreparer | None = None,
-    ) -> AsyncIterator[SpeechChunk]:
-        if type(template) is not AttemptTemplate:
-            raise TypeError("template must be an exact AttemptTemplate")
-        if type(policy) is not RetryPolicy:
-            raise TypeError("policy must be an exact RetryPolicy")
-        if prepare_authorization is not None and not callable(prepare_authorization):
-            raise TypeError("prepare_authorization must be callable")
-        self._validate_policy(template, policy)
-        breaker = self._provider_breaker_for(template)
-        attempt_index = 0
-        prepared_receipt_ids: set[UUID] = set()
-        while attempt_index < policy.max_attempts:
-            permit = await self._admit_provider(breaker)
-            try:
-                state = await self._prepare_attempt(
-                    template,
-                    prepare_authorization=prepare_authorization,
-                    prepared_receipt_ids=prepared_receipt_ids,
-                )
-            except BaseException:
-                await self._record_provider_abort(permit)
-                raise
-            first_payload_sent = False
-            expected_sequence = 0
-            try:
-                stream = invoke(state.route, state.consumption)
-            except ProviderNotSentCancellation as error:
-                try:
-                    await self._handle_not_sent(state, error)
-                finally:
-                    await self._record_provider_abort(permit)
-                raise error.cause from None
-            except ProviderNotSentError as error:
-                try:
-                    await self._handle_not_sent(state, error)
-                finally:
-                    await self._record_provider_abort(permit)
-                raise error.cause from None
-            except TransientProviderError as error:
-                terminal = await self._terminalize_transient(state, error)
-                await self._record_provider_transient_failure(permit)
-                if (
-                    error.disposition == "never_sent"
-                    and terminal == "released"
-                    and self._retryable(error)
-                    and attempt_index + 1 < policy.max_attempts
-                ):
-                    await self._delay(policy, attempt_index)
-                    attempt_index += 1
-                    continue
-                raise
-            except BaseException as error:
-                await self._release_or_settle(state, type(error).__name__)
-                await self._record_provider_non_transient(permit)
-                raise
-
-            iterator = stream.__aiter__()
-            while True:
-                try:
-                    chunk = await iterator.__anext__()
-                except StopAsyncIteration as error:
-                    await self._aclose(iterator)
-                    await self._release_or_settle(state, "stream_closed_without_terminal")
-                    await self._record_provider_non_transient(permit)
-                    raise RuntimeError("provider_stream_missing_terminal_chunk") from error
+                    result = await invoke(state.route, state.consumption)
                 except ProviderNotSentCancellation as error:
                     try:
                         await self._handle_not_sent(state, error)
@@ -327,74 +262,385 @@ class AttemptRunner:
                     terminal = await self._terminalize_transient(state, error)
                     await self._record_provider_transient_failure(permit)
                     if (
-                        not first_payload_sent
-                        and error.disposition == "never_sent"
+                        error.disposition == "never_sent"
                         and terminal == "released"
                         and self._retryable(error)
                         and attempt_index + 1 < policy.max_attempts
                     ):
-                        await self._aclose(iterator)
                         await self._delay(policy, attempt_index)
-                        attempt_index += 1
-                        break
+                        continue
                     raise
-                except (asyncio.CancelledError, GeneratorExit):
-                    await self._release_or_settle(state, "stream_cancelled")
+                except asyncio.CancelledError:
+                    await self._release_or_settle(state, "cancelled_before_success")
                     await self._record_provider_abort(permit)
                     raise
                 except BaseException as error:
                     await self._release_or_settle(state, type(error).__name__)
                     await self._record_provider_non_transient(permit)
                     raise
+                await self._settle(state)
+                await self._record_provider_success(permit)
+                return result
+            raise RuntimeError("retry policy exhausted")
 
-                if type(chunk) is not SpeechChunk:
-                    await self._release_or_settle(state, "invalid_speech_chunk")
-                    await self._record_provider_non_transient(permit)
-                    raise TypeError("invalid speech chunk")
-                if chunk.request_id != template.request_id or chunk.sequence != expected_sequence:
-                    await self._release_or_settle(state, "speech_chunk_sequence_mismatch")
-                    await self._record_provider_non_transient(permit)
-                    raise ValueError("speech chunk sequence mismatch")
-                expected_sequence += 1
-                if chunk.final:
-                    if chunk.pcm or not first_payload_sent:
-                        await self._aclose(iterator)
-                        await self._release_or_settle(state, "invalid_terminal_speech_chunk")
-                        await self._record_provider_non_transient(permit)
-                        raise ValueError("invalid terminal speech chunk")
-                    try:
-                        extra = await iterator.__anext__()
-                    except StopAsyncIteration:
-                        pass
-                    else:
-                        del extra
-                        await self._aclose(iterator)
-                        await self._release_or_settle(state, "duplicate_terminal_speech_chunk")
-                        await self._record_provider_non_transient(permit)
-                        raise RuntimeError("provider_stream_extra_after_terminal")
-                    await self._settle(state)
-                    await self._record_provider_success(permit)
-                    try:
-                        yield chunk
-                    finally:
-                        await self._aclose(iterator)
-                    return
-                if not chunk.pcm:
-                    await self._release_or_settle(state, "empty_nonterminal_speech_chunk")
-                    await self._record_provider_non_transient(permit)
-                    raise ValueError("empty nonterminal speech chunk")
-                first_payload_sent = True
+    async def stream(
+        self,
+        template: AttemptTemplate,
+        policy: RetryPolicy,
+        invoke: Callable[[RouteAuthorization, RouteConsumption], AsyncIterator[SpeechChunk]],
+        *,
+        prepare_authorization: AuthorizationPreparer | None = None,
+    ) -> AsyncIterator[SpeechChunk]:
+        if type(template) is not AttemptTemplate:
+            raise TypeError("template must be an exact AttemptTemplate")
+        if type(policy) is not RetryPolicy:
+            raise TypeError("policy must be an exact RetryPolicy")
+        if prepare_authorization is not None and not callable(prepare_authorization):
+            raise TypeError("prepare_authorization must be callable")
+        self._validate_policy(template, policy)
+        source_lifetime = _SourceLifetime()
+        with self._operation(template, source_lifetime) as operation:
+            breaker = self._provider_breaker_for(template)
+            attempt_index = 0
+            prepared_receipt_ids: set[UUID] = set()
+            while attempt_index < policy.max_attempts:
+                if operation is not None:
+                    operation.require_active()
+                permit = await self._admit_provider(breaker)
                 try:
-                    yield chunk
-                except (asyncio.CancelledError, GeneratorExit):
-                    await self._aclose(iterator)
-                    await self._release_or_settle(state, "stream_cancelled_after_payload")
+                    state = await self._prepare_attempt(
+                        template,
+                        prepare_authorization=prepare_authorization,
+                        prepared_receipt_ids=prepared_receipt_ids,
+                    )
+                except BaseException:
                     await self._record_provider_abort(permit)
                     raise
-            else:
-                return
-            continue
-        raise RuntimeError("retry policy exhausted")
+                first_payload_sent = False
+                expected_sequence = 0
+                source: object | None = None
+                iterator: AsyncIterator[SpeechChunk] | None = None
+                try:
+                    source = invoke(state.route, state.consumption)
+                    source_lifetime.closed = False
+                    iterator = source.__aiter__()
+                except BaseException as error:
+                    outcome = self._stream_error_outcome(error)
+                    terminal = await join_cleanup(
+                        self._finish_stream_attempt(
+                            source_lifetime, state, permit, source, iterator, outcome
+                        )
+                    )
+                    if self._should_retry_stream(
+                        outcome,
+                        terminal,
+                        first_payload_sent=False,
+                        attempt_index=attempt_index,
+                        policy=policy,
+                    ):
+                        await self._delay(policy, attempt_index)
+                        attempt_index += 1
+                        continue
+                    self._raise_stream_outcome(outcome)
+
+                while True:
+                    read_outcome: _StreamOutcome | None
+                    try:
+                        chunk = await iterator.__anext__()
+                    except StopAsyncIteration as error:
+                        missing = RuntimeError("provider_stream_missing_terminal_chunk")
+                        missing.__cause__ = error
+                        read_outcome = _StreamOutcome(
+                            "failure",
+                            missing,
+                            "stream_closed_without_terminal",
+                        )
+                    except BaseException as error:
+                        read_outcome = self._stream_error_outcome(error)
+                    else:
+                        read_outcome = None
+
+                    if read_outcome is not None:
+                        terminal = await join_cleanup(
+                            self._finish_stream_attempt(
+                                source_lifetime,
+                                state,
+                                permit,
+                                source,
+                                iterator,
+                                read_outcome,
+                            )
+                        )
+                        if self._should_retry_stream(
+                            read_outcome,
+                            terminal,
+                            first_payload_sent=first_payload_sent,
+                            attempt_index=attempt_index,
+                            policy=policy,
+                        ):
+                            await self._delay(policy, attempt_index)
+                            attempt_index += 1
+                            break
+                        self._raise_stream_outcome(read_outcome)
+
+                    if type(chunk) is not SpeechChunk:
+                        outcome = _StreamOutcome(
+                            "failure",
+                            TypeError("invalid speech chunk"),
+                            "invalid_speech_chunk",
+                        )
+                        await join_cleanup(
+                            self._finish_stream_attempt(
+                                source_lifetime,
+                                state,
+                                permit,
+                                source,
+                                iterator,
+                                outcome,
+                            )
+                        )
+                        self._raise_stream_outcome(outcome)
+                    if (
+                        chunk.request_id != template.request_id
+                        or chunk.sequence != expected_sequence
+                    ):
+                        outcome = _StreamOutcome(
+                            "failure",
+                            ValueError("speech chunk sequence mismatch"),
+                            "speech_chunk_sequence_mismatch",
+                        )
+                        await join_cleanup(
+                            self._finish_stream_attempt(
+                                source_lifetime,
+                                state,
+                                permit,
+                                source,
+                                iterator,
+                                outcome,
+                            )
+                        )
+                        self._raise_stream_outcome(outcome)
+                    expected_sequence += 1
+                    if chunk.final:
+                        if chunk.pcm or not first_payload_sent:
+                            outcome = _StreamOutcome(
+                                "failure",
+                                ValueError("invalid terminal speech chunk"),
+                                "invalid_terminal_speech_chunk",
+                            )
+                            await join_cleanup(
+                                self._finish_stream_attempt(
+                                    source_lifetime,
+                                    state,
+                                    permit,
+                                    source,
+                                    iterator,
+                                    outcome,
+                                )
+                            )
+                            self._raise_stream_outcome(outcome)
+                        try:
+                            extra = await iterator.__anext__()
+                        except StopAsyncIteration:
+                            pass
+                        except BaseException as error:
+                            outcome = self._stream_error_outcome(error)
+                            await join_cleanup(
+                                self._finish_stream_attempt(
+                                    source_lifetime,
+                                    state,
+                                    permit,
+                                    source,
+                                    iterator,
+                                    outcome,
+                                )
+                            )
+                            self._raise_stream_outcome(outcome)
+                        else:
+                            del extra
+                            outcome = _StreamOutcome(
+                                "failure",
+                                RuntimeError("provider_stream_extra_after_terminal"),
+                                "duplicate_terminal_speech_chunk",
+                            )
+                            await join_cleanup(
+                                self._finish_stream_attempt(
+                                    source_lifetime,
+                                    state,
+                                    permit,
+                                    source,
+                                    iterator,
+                                    outcome,
+                                )
+                            )
+                            self._raise_stream_outcome(outcome)
+                        await join_cleanup(
+                            self._finish_stream_attempt(
+                                source_lifetime,
+                                state,
+                                permit,
+                                source,
+                                iterator,
+                                _StreamOutcome("success"),
+                            )
+                        )
+                        if operation is not None:
+                            operation.suspend_body()
+                        try:
+                            yield chunk
+                        finally:
+                            if operation is not None:
+                                operation.resume_body()
+                        return
+                    if not chunk.pcm:
+                        outcome = _StreamOutcome(
+                            "failure",
+                            ValueError("empty nonterminal speech chunk"),
+                            "empty_nonterminal_speech_chunk",
+                        )
+                        await join_cleanup(
+                            self._finish_stream_attempt(
+                                source_lifetime,
+                                state,
+                                permit,
+                                source,
+                                iterator,
+                                outcome,
+                            )
+                        )
+                        self._raise_stream_outcome(outcome)
+                    first_payload_sent = True
+                    try:
+                        if operation is not None:
+                            operation.suspend_body()
+                        try:
+                            yield chunk
+                        finally:
+                            if operation is not None:
+                                operation.resume_body()
+                    except BaseException as error:
+                        outcome = self._stream_error_outcome(
+                            error,
+                            cancellation_evidence="stream_cancelled_after_payload",
+                        )
+                        await join_cleanup(
+                            self._finish_stream_attempt(
+                                source_lifetime, state, permit, source, iterator, outcome
+                            )
+                        )
+                        self._raise_stream_outcome(outcome)
+                continue
+            raise RuntimeError("retry policy exhausted")
+
+    @staticmethod
+    def _stream_error_outcome(
+        error: BaseException,
+        *,
+        cancellation_evidence: str = "stream_cancelled",
+    ) -> _StreamOutcome:
+        if isinstance(error, (ProviderNotSentCancellation, ProviderNotSentError)):
+            return _StreamOutcome("not_sent", error)
+        if isinstance(error, TransientProviderError):
+            return _StreamOutcome("transient", error)
+        if isinstance(error, (asyncio.CancelledError, GeneratorExit)):
+            return _StreamOutcome("cancelled", error, cancellation_evidence)
+        return _StreamOutcome("failure", error, type(error).__name__)
+
+    def _should_retry_stream(
+        self,
+        outcome: _StreamOutcome,
+        terminal: str,
+        *,
+        first_payload_sent: bool,
+        attempt_index: int,
+        policy: RetryPolicy,
+    ) -> bool:
+        if outcome.kind != "transient":
+            return False
+        error = cast(TransientProviderError, outcome.error)
+        return (
+            not first_payload_sent
+            and error.disposition == "never_sent"
+            and terminal == "released"
+            and self._retryable(error)
+            and attempt_index + 1 < policy.max_attempts
+        )
+
+    @staticmethod
+    def _raise_stream_outcome(outcome: _StreamOutcome) -> Never:
+        if outcome.kind == "not_sent":
+            not_sent_error = cast(
+                ProviderNotSentCancellation | ProviderNotSentError,
+                outcome.error,
+            )
+            raise not_sent_error.cause from None
+        outcome_error = outcome.error
+        if outcome_error is None:
+            raise AssertionError("stream outcome missing error")
+        raise outcome_error
+
+    @staticmethod
+    def _retain_stream_error_context(
+        primary: BaseException,
+        secondary: BaseException,
+    ) -> None:
+        current = primary
+        seen = {id(primary)}
+        while True:
+            linked = current.__cause__ or current.__context__
+            if linked is None or id(linked) in seen:
+                break
+            seen.add(id(linked))
+            current = linked
+        current.__context__ = secondary
+
+    async def _finish_stream_attempt(
+        self,
+        source_lifetime: _SourceLifetime,
+        state: _AttemptState,
+        permit: CircuitBreakerPermit | None,
+        source: object | None,
+        iterator: object | None,
+        outcome: _StreamOutcome,
+    ) -> str:
+        try:
+            await close_streams(iterator, source)
+        except BaseException as close_error:
+            try:
+                await self._record_provider_abort(permit)
+            except BaseException as abort_error:
+                self._retain_stream_error_context(close_error, abort_error)
+            if outcome.error is not None:
+                self._retain_stream_error_context(close_error, outcome.error)
+            raise
+
+        source_lifetime.closed = True
+        if outcome.kind == "success":
+            await self._settle(state)
+            await self._record_provider_success(permit)
+            return "settled"
+        if outcome.kind == "not_sent":
+            not_sent_error = cast(
+                ProviderNotSentCancellation | ProviderNotSentError,
+                outcome.error,
+            )
+            try:
+                await self._handle_not_sent(state, not_sent_error)
+            finally:
+                await self._record_provider_abort(permit)
+            return "terminal"
+        if outcome.kind == "transient":
+            transient_error = cast(TransientProviderError, outcome.error)
+            terminal = await self._terminalize_transient(state, transient_error)
+            await self._record_provider_transient_failure(permit)
+            return terminal
+        if outcome.kind == "cancelled":
+            await self._release_or_settle(state, cast(str, outcome.evidence_code))
+            await self._record_provider_abort(permit)
+        else:
+            await self._release_or_settle(state, cast(str, outcome.evidence_code))
+            await self._record_provider_non_transient(permit)
+        return "terminal"
 
     async def _prepare_attempt(
         self,
@@ -689,33 +935,4 @@ class AttemptRunner:
 
     @staticmethod
     async def _shield_terminal(awaitable: Coroutine[Any, Any, None]) -> None:
-        task: asyncio.Task[None] = asyncio.create_task(awaitable)
-        cancellation: asyncio.CancelledError | None = None
-        while not task.done():
-            try:
-                await asyncio.shield(task)
-            except asyncio.CancelledError as error:
-                if cancellation is None:
-                    cancellation = error
-        task.result()
-        if cancellation is not None:
-            raise cancellation
-
-    @staticmethod
-    async def _aclose(iterator: AsyncIterator[SpeechChunk]) -> None:
-        close = getattr(iterator, "aclose", None)
-        if close is not None:
-            result = close()
-            if not isawaitable(result):
-                raise TypeError("invalid async close")
-            task: asyncio.Future[None] = asyncio.ensure_future(cast(Awaitable[None], result))
-            cancellation: asyncio.CancelledError | None = None
-            while not task.done():
-                try:
-                    await asyncio.shield(task)
-                except asyncio.CancelledError as error:
-                    if cancellation is None:
-                        cancellation = error
-            task.result()
-            if cancellation is not None:
-                raise cancellation
+        await join_cleanup(awaitable)

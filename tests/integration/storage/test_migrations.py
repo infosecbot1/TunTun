@@ -48,6 +48,38 @@ EXPECTED_TABLES = {
     "reachy_duplex_correlations",
 }
 EXPECTED_TRIGGERS = {"audit_receipts_no_update", "audit_receipts_no_delete"}
+CURRENT_HEAD = "0026_owner_lockout_transaction"
+INSTALLATION_OWNERSHIP_TRIGGERS = {
+    "installation_ownership_no_delete",
+    "installation_ownership_no_reinsert",
+    "installation_ownership_transition",
+}
+EXPECTED_0023_TRIGGERS = EXPECTED_TRIGGERS | {
+    "action_proposals_admin_session_binding",
+    "action_proposals_session_binding_immutable",
+    "admin_sessions_action_binding_immutable",
+    "memory_record_child_authorities_no_update",
+    "action_approval_request_evidence_no_update",
+    "action_approval_event_evidence_no_update",
+    "memory_approval_request_evidence_no_update",
+    "memory_approval_event_evidence_no_update",
+}
+EXPECTED_0024_TRIGGERS = EXPECTED_0023_TRIGGERS | INSTALLATION_OWNERSHIP_TRIGGERS
+SEARCH_SUBJECT_BINDING_TRIGGERS = {
+    "search_operation_subject_no_update",
+    "search_operation_subject_owned_no_delete",
+}
+OWNER_LOCKOUT_TRIGGERS = {
+    "owner_lockout_retirement_snapshots_no_update",
+    "owner_lockout_retirement_snapshots_no_delete",
+    "owner_lockout_retirement_receipts_no_update",
+    "owner_lockout_retirement_receipts_no_delete",
+    "owner_lockout_login_evidence_no_update",
+    "owner_lockout_qualifications_no_update",
+    "owner_lockout_qualifications_no_delete",
+}
+EXPECTED_0025_TRIGGERS = EXPECTED_0024_TRIGGERS | SEARCH_SUBJECT_BINDING_TRIGGERS
+EXPECTED_HEAD_TRIGGERS = EXPECTED_0025_TRIGGERS | OWNER_LOCKOUT_TRIGGERS
 TASK1_TABLES = {
     "subjects",
     "current_owner_authority",
@@ -70,6 +102,15 @@ TASK1_TABLES = {
 MEMORY_TABLES = {
     "memory_records",
     "memory_proposals",
+    "memory_proposal_child_authorities",
+    "memory_record_child_authorities",
+    "child_memory_approval_locators",
+}
+APPROVAL_EVIDENCE_TABLES = {
+    "action_approval_request_evidence",
+    "action_approval_event_evidence",
+    "memory_approval_request_evidence",
+    "memory_approval_event_evidence",
 }
 PRIVACY_TABLES = {
     "privacy_post_response_jobs",
@@ -100,21 +141,47 @@ BACKUP_TABLES = {
     "managed_backup_profile_index",
     "backup_recovery_recipients",
 }
-EXPECTED_HEAD_TABLES = (
+SEARCH_STATUS_TABLES = {
+    "search_status_coverage",
+    "search_status_household",
+    "search_status_current",
+    "search_status_route_index",
+}
+EXPECTED_0023_TABLES = (
     EXPECTED_TABLES
     | TASK1_TABLES
     | MEMORY_TABLES
+    | APPROVAL_EVIDENCE_TABLES
     | PRIVACY_TABLES
     | OWNER_AUTH_TABLES
     | LIFECYCLE_TABLES
     | WEBAUTHN_TABLES
     | LOCAL_PRESENCE_TABLES
     | BACKUP_TABLES
+    | SEARCH_STATUS_TABLES
 )
+EXPECTED_0024_TABLES = EXPECTED_0023_TABLES | {"installation_ownership"}
+EXPECTED_0025_TABLES = EXPECTED_0024_TABLES | {"search_operation_subject_bindings"}
+OWNER_LOCKOUT_TABLES = {
+    "owner_admin_recovery_epochs",
+    "owner_lockout_runs",
+    "owner_lockout_retirement_snapshots",
+    "owner_lockout_retirement_receipts",
+    "owner_lockout_login_evidence",
+    "owner_lockout_qualifications",
+}
+EXPECTED_HEAD_TABLES = EXPECTED_0025_TABLES | OWNER_LOCKOUT_TABLES
 MAX_QUOTE_MICROS_SGD = 1_000_000_000_000
 
 assert len(EXPECTED_TABLES) == 17
-assert len(EXPECTED_HEAD_TABLES) == 53
+assert len(EXPECTED_0023_TABLES) == 64
+assert len(EXPECTED_0024_TABLES) == 65
+assert len(EXPECTED_0025_TABLES) == 66
+assert len(EXPECTED_HEAD_TABLES) == 72
+assert len(EXPECTED_0023_TRIGGERS) == 10
+assert len(EXPECTED_0024_TRIGGERS) == 13
+assert len(EXPECTED_0025_TRIGGERS) == 15
+assert len(EXPECTED_HEAD_TRIGGERS) == 22
 
 PRIVACY_ACK_NAMES = {
     "reachy",
@@ -265,16 +332,78 @@ def _config(path: Path, key: bytes = KEY) -> Config:
     return config
 
 
-def test_release_migration_graph_has_single_backup_head_after_local_presence(
+def test_release_migration_graph_has_single_search_status_lifecycle_head(
     tmp_path: Path,
 ) -> None:
     config = _config(_private_path(tmp_path, "single-head.db"))
     script = ScriptDirectory.from_config(config)
 
-    assert script.get_heads() == ["0014_argon2id_human_credentials"]
+    assert script.get_heads() == [CURRENT_HEAD]
+    assert script.get_revision(CURRENT_HEAD).down_revision == (
+        "0025_search_operation_subject_binding"
+    )
+    assert script.get_revision("0025_search_operation_subject_binding").down_revision == (
+        "0024_installation_ownership"
+    )
+    assert script.get_revision("0024_installation_ownership").down_revision == (
+        "0023_search_status_lifecycle"
+    )
+    assert script.get_revision("0023_search_status_lifecycle").down_revision == (
+        "0022_owner_approval_evidence"
+    )
+    assert script.get_revision("0022_owner_approval_evidence").down_revision == (
+        "0021_child_memory_locators"
+    )
+    assert script.get_revision("0021_child_memory_locators").down_revision == (
+        "0020_child_memory_record_auth"
+    )
+    assert script.get_revision("0020_child_memory_record_auth").down_revision == (
+        "0019_child_memory_proposal_auth"
+    )
+    assert script.get_revision("0019_child_memory_proposal_auth").down_revision == (
+        "0018_owner_backup_page_index"
+    )
+    assert script.get_revision("0018_owner_backup_page_index").down_revision == (
+        "0017_failed_backup_creation"
+    )
+    assert script.get_revision("0017_failed_backup_creation").down_revision == (
+        "0016_private_beta_child_trial_consent"
+    )
+    assert script.get_revision("0016_private_beta_child_trial_consent").down_revision == (
+        "0015_owner_action_sessions"
+    )
+    assert script.get_revision("0015_owner_action_sessions").down_revision == (
+        "0014_argon2id_human_credentials"
+    )
     assert script.get_revision("0014_argon2id_human_credentials").down_revision == (
         "0013_restore_webauthn_challenge_compat"
     )
+
+
+def test_head_consent_schema_has_ninth_purpose_and_exact_guardian_clause(
+    tmp_path: Path,
+) -> None:
+    path = _private_path(tmp_path, "child-trial-head-schema.db")
+    command.upgrade(_config(path), "head")
+    db = open_sqlcipher(path, KEY)
+    try:
+        schema = db.execute(
+            "SELECT sql FROM sqlite_master WHERE type='table' AND name='consent_receipts'"
+        ).fetchone()[0]
+        purpose_check = (
+            "CHECK (purpose IN "
+            "('face','voice','personalization','cloud_stt','cloud_reasoning','cloud_tts',"
+            "'web_search','child_durable_memory_v1','private_beta_child_trial'))"
+        )
+        guardian_check = (
+            "CHECK (purpose!='private_beta_child_trial' OR "
+            "(guardian_id IS NOT NULL AND guardian_generation IS NOT NULL "
+            "AND guardian_generation >= 1 AND actor_id=guardian_id))"
+        )
+        assert schema.count(purpose_check) == 1
+        assert schema.count(guardian_check) == 1
+    finally:
+        db.close()
 
 
 def test_0010_webauthn_challenges_allow_restore_only_with_bound_ceremony(
@@ -328,9 +457,7 @@ def test_upgrade_from_old_0010_rebuilds_webauthn_challenge_restore_checks(
             "SELECT purpose FROM webauthn_challenges WHERE id=?",
             (_owner_auth_uuid(9702),),
         ).fetchone() == ("restore",)
-        assert db.execute("SELECT version_num FROM alembic_version").fetchall() == [
-            ("0014_argon2id_human_credentials",)
-        ]
+        assert db.execute("SELECT version_num FROM alembic_version").fetchall() == [(CURRENT_HEAD,)]
     finally:
         db.close()
 
@@ -356,12 +483,12 @@ def test_0014_argon2id_migration_preserves_legacy_verifier_rows(
     finally:
         db.close()
 
-    command.upgrade(config, "head")
+    command.upgrade(config, "0023_search_status_lifecycle")
 
     db = open_sqlcipher(path, KEY)
     try:
         assert db.execute("SELECT version_num FROM alembic_version").fetchall() == [
-            ("0014_argon2id_human_credentials",)
+            ("0023_search_status_lifecycle",)
         ]
         assert db.execute(
             "SELECT verifier_scheme,verifier_salt,verifier_hmac FROM auth_credentials WHERE id=?",
@@ -390,7 +517,7 @@ def test_0014_argon2id_downgrade_refuses_new_verifiers_fail_closed(
 ) -> None:
     path = _private_path(tmp_path, "argon2-downgrade-refusal.db")
     config = _config(path)
-    command.upgrade(config, "head")
+    command.upgrade(config, "0023_search_status_lifecycle")
     db = open_sqlcipher(path, KEY)
     try:
         _seed_0007_admin_session(db, access_mode="loopback")
@@ -412,7 +539,7 @@ def test_0014_argon2id_downgrade_refuses_new_verifiers_fail_closed(
     db = open_sqlcipher(path, KEY)
     try:
         assert db.execute("SELECT version_num FROM alembic_version").fetchall() == [
-            ("0014_argon2id_human_credentials",)
+            ("0023_search_status_lifecycle",)
         ]
         assert db.execute(
             "SELECT verifier_scheme FROM auth_credentials WHERE id=?",
@@ -1694,8 +1821,28 @@ def test_foundation_upgrade_downgrade_upgrade(tmp_path: Path) -> None:
     command.upgrade(config, "head")
     db = open_sqlcipher(path, KEY)
     assert _non_sqlite_tables(db) == EXPECTED_HEAD_TABLES
-    assert _triggers(db) == EXPECTED_TRIGGERS
+    assert _triggers(db) == EXPECTED_HEAD_TRIGGERS
     db.close()
+
+
+def test_installation_ownership_0024_cannot_be_downgraded(tmp_path: Path) -> None:
+    path = _private_path(tmp_path, "ownership-downgrade.db")
+    config = _config(path)
+    command.upgrade(config, "0024_installation_ownership")
+    with pytest.raises(RuntimeError, match="installation ownership downgrade forbidden"):
+        command.downgrade(config, "0023_search_status_lifecycle")
+    db = open_sqlcipher(path, KEY)
+    try:
+        assert db.execute("SELECT version_num FROM alembic_version").fetchall() == [
+            ("0024_installation_ownership",)
+        ]
+        assert db.execute("SELECT state FROM installation_ownership").fetchall() == [
+            ("unavailable",)
+        ]
+        assert _non_sqlite_tables(db) == EXPECTED_0024_TABLES
+        assert _triggers(db) == EXPECTED_0024_TRIGGERS
+    finally:
+        db.close()
 
 
 def test_lifecycle_migration_state_verifier_accepts_exact_main_head_and_absent_search(
@@ -1707,9 +1854,9 @@ def test_lifecycle_migration_state_verifier_accepts_exact_main_head_and_absent_s
     assert storage_commands._verify_installed_migration_state(
         path,
         KEY,
-        "0014_argon2id_human_credentials",
+        CURRENT_HEAD,
     ) == {
-        "database_head": "0014_argon2id_human_credentials",
+        "database_head": CURRENT_HEAD,
         "search_feature": "absent",
     }
 
@@ -1729,7 +1876,7 @@ def test_lifecycle_migration_state_verifier_rejects_arbitrary_main_head(
         storage_commands._verify_installed_migration_state(
             path,
             KEY,
-            "0014_argon2id_human_credentials",
+            CURRENT_HEAD,
         )
 
 
@@ -1753,7 +1900,7 @@ def test_lifecycle_migration_state_verifier_rejects_arbitrary_search_namespace(
         storage_commands._verify_installed_migration_state(
             path,
             KEY,
-            "0014_argon2id_human_credentials",
+            CURRENT_HEAD,
         )
 
 
@@ -1771,7 +1918,7 @@ def test_lifecycle_migration_state_verifier_rejects_search_tables_without_namesp
         storage_commands._verify_installed_migration_state(
             path,
             KEY,
-            "0014_argon2id_human_credentials",
+            CURRENT_HEAD,
         )
 
 
@@ -1796,9 +1943,9 @@ def test_lifecycle_migration_state_verifier_accepts_exact_search_namespace(
     assert storage_commands._verify_installed_migration_state(
         path,
         KEY,
-        "0014_argon2id_human_credentials",
+        CURRENT_HEAD,
     ) == {
-        "database_head": "0014_argon2id_human_credentials",
+        "database_head": CURRENT_HEAD,
         "search_feature": "present",
     }
 
@@ -1824,7 +1971,7 @@ def test_lifecycle_migration_state_verifier_rejects_search_namespace_missing_tab
         storage_commands._verify_installed_migration_state(
             path,
             KEY,
-            "0014_argon2id_human_credentials",
+            CURRENT_HEAD,
         )
 
 
@@ -1860,7 +2007,7 @@ def test_lifecycle_migration_state_verifier_rejects_unexpected_search_feature_ta
         storage_commands._verify_installed_migration_state(
             path,
             KEY,
-            "0014_argon2id_human_credentials",
+            CURRENT_HEAD,
         )
 
 
@@ -1887,7 +2034,7 @@ def test_lifecycle_migration_state_verifier_rejects_unexpected_search_feature_vi
         storage_commands._verify_installed_migration_state(
             path,
             KEY,
-            "0014_argon2id_human_credentials",
+            CURRENT_HEAD,
         )
 
 
@@ -1952,7 +2099,7 @@ def test_downgrade_ddl_is_atomic_when_revision_fails(
 ) -> None:
     path = _private_path(tmp_path, "failed-downgrade.db")
     config = _config(path)
-    command.upgrade(config, "head")
+    command.upgrade(config, "0023_search_status_lifecycle")
     original_drop_all = MetaData.drop_all
 
     def drop_then_fail(self: MetaData, *args: object, **kwargs: object) -> None:
@@ -1964,10 +2111,10 @@ def test_downgrade_ddl_is_atomic_when_revision_fails(
         command.downgrade(config, "base")
 
     db = open_sqlcipher(path, KEY)
-    assert _non_sqlite_tables(db) == EXPECTED_HEAD_TABLES
-    assert _triggers(db) == EXPECTED_TRIGGERS
+    assert _non_sqlite_tables(db) == EXPECTED_0023_TABLES
+    assert _triggers(db) == EXPECTED_0023_TRIGGERS
     assert db.execute("SELECT version_num FROM alembic_version").fetchall() == [
-        ("0014_argon2id_human_credentials",)
+        ("0023_search_status_lifecycle",)
     ]
     db.close()
 
@@ -1976,7 +2123,7 @@ def test_enrollment_template_binding_columns_are_migrated(
     tmp_path: Path,
 ) -> None:
     path = _private_path(tmp_path, "biometric-template-binding.db")
-    command.upgrade(_config(path), "head")
+    command.upgrade(_config(path), "0023_search_status_lifecycle")
     db = open_sqlcipher(path, KEY)
 
     template_columns = {
@@ -2043,9 +2190,7 @@ def test_enrollment_template_binding_columns_are_migrated(
     }
     assert "enrollment_session_id" in reupgraded_template_columns
     assert "synthetic_template_id" in reupgraded_enrollment_columns
-    assert db.execute("SELECT version_num FROM alembic_version").fetchall() == [
-        ("0014_argon2id_human_credentials",)
-    ]
+    assert db.execute("SELECT version_num FROM alembic_version").fetchall() == [(CURRENT_HEAD,)]
     db.close()
 
 

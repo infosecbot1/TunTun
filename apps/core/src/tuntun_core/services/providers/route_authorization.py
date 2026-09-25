@@ -15,6 +15,7 @@ from tuntun_contracts.base import (
     ContractModel,
     ContractParseError,
     canonical_bytes,
+    canonical_mapping_bytes,
     parse_contract_json,
 )
 from tuntun_contracts.budget import LlmUsageUnits, SttUsageUnits, TtsUsageUnits
@@ -23,12 +24,19 @@ from tuntun_contracts.provider import (
     RouteAuthorizationRequest,
     RouteConsumption,
 )
+from tuntun_core.services.privacy.authority_store import PrivacyAuthorityStore
 from tuntun_core.services.privacy.route_receipts import PrivacyRouteReceiptVerifier
 from tuntun_core.services.transactions.protocols import (
     AsyncUnitOfWorkProtocol,
     UnitOfWorkProtocol,
 )
 
+from .privacy_admission import (
+    RoutePrivacyBindingV1,
+    RoutePrivacyPermit,
+    capture_privacy_permit,
+    require_privacy_binding,
+)
 from .review import ProviderReviewStore, RuntimeProviderIdentityReader
 from .route_verifier import authorization_from_request, verify_route_consumption
 
@@ -97,6 +105,7 @@ class RouteAuthorizationEnvelopeV1(ContractModel):
     route: RouteAuthorization
     subject_authority_generation: Annotated[int | None, Field(default=None, ge=1)]
     qwen_activation: QwenRouteActivationBindingV1 | None = None
+    privacy_binding: RoutePrivacyBindingV1 | None = None
 
     @model_validator(mode="after")
     def bindings_match_route(self) -> Self:
@@ -271,12 +280,22 @@ def _parse_persisted_route_envelope(raw: object) -> RouteAuthorizationEnvelopeV1
     if type(raw) is not str:
         raise PermissionError("route_authorization_corrupt")
     try:
-        return parse_contract_json(
+        envelope = parse_contract_json(
             RouteAuthorizationEnvelopeV1,
             raw.encode("utf-8"),
             max_bytes=_ROUTE_ENVELOPE_MAX_BYTES,
-            require_canonical=True,
         )
+        encoded = raw.encode("utf-8")
+        if canonical_bytes(envelope) != encoded:
+            # Older canonical envelopes predate the optional native binding.
+            # Only that field may be absent; all other canonical checks remain.
+            legacy = envelope.model_dump(mode="json")
+            if envelope.privacy_binding is not None:
+                raise ContractParseError("route envelope is not canonical")
+            del legacy["privacy_binding"]
+            if canonical_mapping_bytes(legacy) != encoded:
+                raise ContractParseError("route envelope is not canonical")
+        return envelope
     except (ContractParseError, UnicodeError, ValueError):
         raise PermissionError("route_authorization_corrupt") from None
 
@@ -901,7 +920,11 @@ class RouteAuthorizationService:
         clock: Clock,
         *,
         authorization_id_factory: Callable[[], UUID] = uuid4,
+        privacy_authority: PrivacyAuthorityStore | None = None,
     ) -> None:
+        if privacy_authority is not None and type(privacy_authority) is not PrivacyAuthorityStore:
+            raise TypeError("privacy authority must be an exact PrivacyAuthorityStore")
+        self._privacy_authority = privacy_authority
         self._uow_factory = uow_factory
         self._prerequisites = prerequisites
         self._clock = clock
@@ -910,6 +933,8 @@ class RouteAuthorizationService:
     async def authorize(self, request: RouteAuthorizationRequest) -> RouteAuthorization:
         if type(request) is not RouteAuthorizationRequest:
             raise TypeError("request must be an exact RouteAuthorizationRequest")
+        permit = capture_privacy_permit(self._privacy_authority)
+        committed = False
         async with self._uow_factory() as uow:
             already_issued = await uow.run_sync(
                 lambda transaction: _idempotency_exists(
@@ -965,6 +990,7 @@ class RouteAuthorizationService:
                 route=route,
                 subject_authority_generation=subject_generation,
                 qwen_activation=qwen_activation,
+                privacy_binding=None if permit is None else permit.binding,
             )
 
             def persist_authorization(transaction: UnitOfWorkProtocol) -> tuple[int, int]:
@@ -983,6 +1009,7 @@ class RouteAuthorizationService:
                     raise RuntimeError("route authorization clock moved backwards")
                 if persisted_at >= route.expires_at.astimezone(UTC):
                     raise PermissionError("route_authorization_expired")
+                require_privacy_binding(permit, envelope.privacy_binding)
                 route_count = transaction.exec_driver_sql(
                     "INSERT INTO runtime_settings(key,value_json,version,updated_at) "
                     "VALUES(?,?,1,?)",
@@ -1014,18 +1041,24 @@ class RouteAuthorizationService:
             if persisted != (1, 1):
                 raise RuntimeError("route authorization persistence lost ownership")
             await uow.commit()
-            return route
-        raise RuntimeError("route authorization transaction suppressed an exception")
+            require_privacy_binding(permit, envelope.privacy_binding)
+            committed = True
+        if not committed:
+            raise RuntimeError("route authorization transaction suppressed an exception")
+        require_privacy_binding(permit, envelope.privacy_binding)
+        return route
 
     async def consume(
         self,
         authorization_id: UUID,
         consumption: RouteConsumption,
-    ) -> None:
+    ) -> RoutePrivacyPermit | None:
         if type(authorization_id) is not UUID:
             raise TypeError("authorization_id must be an exact UUID")
         if type(consumption) is not RouteConsumption:
             raise TypeError("consumption must be an exact RouteConsumption")
+        permit = capture_privacy_permit(self._privacy_authority)
+        committed = False
         async with self._uow_factory() as uow:
             raw = await uow.run_sync(
                 lambda transaction: _select_text_setting(
@@ -1036,6 +1069,7 @@ class RouteAuthorizationService:
             if raw is None:
                 raise PermissionError("route_authorization_unknown")
             envelope = _parse_persisted_route_envelope(raw)
+            require_privacy_binding(permit, envelope.privacy_binding)
             route = envelope.route
             if route.authorization_id != authorization_id:
                 raise PermissionError("route_authorization_corrupt")
@@ -1084,6 +1118,7 @@ class RouteAuthorizationService:
                     raise RuntimeError("route authorization clock moved backwards")
                 verify_route_consumption(route, consumption, now=receipt_now)
                 receipt_id = uuid4()
+                require_privacy_binding(permit, envelope.privacy_binding)
                 return transaction.exec_driver_sql(
                     "INSERT INTO idempotency_receipts("
                     "id,operation,scope,idempotency_key,state,"
@@ -1105,6 +1140,12 @@ class RouteAuthorizationService:
             if persisted != 1:
                 raise RuntimeError("route consumption persistence lost ownership")
             await uow.commit()
+            require_privacy_binding(permit, envelope.privacy_binding)
+            committed = True
+        if not committed:
+            raise RuntimeError("route consumption transaction suppressed an exception")
+        require_privacy_binding(permit, envelope.privacy_binding)
+        return permit
 
     async def count_consumptions(self, authorization_id: UUID) -> int:
         if type(authorization_id) is not UUID:

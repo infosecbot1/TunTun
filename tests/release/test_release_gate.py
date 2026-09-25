@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import base64
 import json
+import sys
 from datetime import UTC, datetime, timedelta
 from hashlib import sha256
 from pathlib import Path
@@ -35,6 +36,24 @@ from scripts.release_gate import (
 from scripts.release_gate import (
     main as release_gate_main,
 )
+
+
+def test_default_publication_evidence_verifier_is_async(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import scripts.release_gate as release
+
+    async def verifier(*_args: object, **_kwargs: object) -> object:
+        return object()
+
+    monkeypatch.setitem(
+        sys.modules,
+        "scripts.release_evidence_async",
+        SimpleNamespace(verify_evidence_set_async=verifier),
+    )
+
+    assert release._default_evidence_verifier() is verifier
+
 
 NOW = datetime(2026, 9, 11, 12, 0, tzinfo=UTC)
 VERSION = "0.1.0-beta.1"

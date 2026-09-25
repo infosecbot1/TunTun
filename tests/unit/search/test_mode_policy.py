@@ -7,6 +7,7 @@ from uuid import UUID
 
 import pytest
 from tuntun_contracts.base import Commitment
+from tuntun_contracts.budget import BudgetReservation
 from tuntun_contracts.search import SearchRouteAuthorization
 from tuntun_core.domain.profile import ConsentPurpose, ProfileClass
 from tuntun_core.services.search.citation_compliance import (
@@ -52,6 +53,7 @@ class Budget:
         attempt_id: UUID | None = None,
         pricing_version: str = "openai-web-search-2026-08-27",
         expected_release_now: datetime = NOW,
+        outcome: str = "allow",
     ) -> None:
         self.live_reservations: set[UUID] = set()
         self.released: list[tuple[UUID, UUID]] = []
@@ -59,6 +61,7 @@ class Budget:
         self.attempt_id = attempt_id
         self.pricing_version = pricing_version
         self.expected_release_now = expected_release_now
+        self.outcome = outcome
         self.contexts: list[object] = []
 
     async def reserve_one_call(self, **kwargs):
@@ -66,11 +69,19 @@ class Budget:
         context = kwargs["context"]
         reservation_id = UUID(int=801)
         self.live_reservations.add(reservation_id)
-        return SimpleNamespace(
+        return BudgetReservation(
             reservation_id=reservation_id,
             request_id=context.request_id if self.request_id is None else self.request_id,
             attempt_id=context.attempt_id if self.attempt_id is None else self.attempt_id,
-            pricing_version=self.pricing_version,
+            outcome=self.outcome,
+            amount_micros_sgd=1 if self.outcome in {"allow", "allow_soft_warning"} else 0,
+            pricing_commitment=None
+            if self.outcome in {"deny_unknown_price", "deny_cloud_egress_frozen"}
+            else commitment(),
+            pricing_version=None
+            if self.outcome in {"deny_unknown_price", "deny_cloud_egress_frozen"}
+            else self.pricing_version,
+            expires_at=NOW + timedelta(days=90),
         )
 
     async def release_unsent_one_call(
@@ -85,11 +96,24 @@ class Budget:
         self.released.append((reservation_id, attempt_id))
 
 
+class _DecisionOnlyPolicy(WebModePolicy):
+    """Isolate decision rules; no permit, outcome, or persistence proof is supplied.
+
+    Genuine owner, transaction and abandonment coverage lives in route_policy integration.
+    """
+
+    async def decide(self, preflight, context):
+        return await super().decide(preflight, context, handoff=object(), record=object())
+
+    async def _persist_route(self, route, *, handoff, record):
+        await self._routes.persist_issued(route, handoff=handoff, record=record)
+
+
 class Routes:
     def __init__(self) -> None:
         self.persisted: list[SearchRouteAuthorization] = []
 
-    async def persist_issued(self, route: SearchRouteAuthorization) -> None:
+    async def persist_issued(self, route: SearchRouteAuthorization, *, handoff, record) -> None:
         self.persisted.append(route)
 
 
@@ -97,7 +121,7 @@ class FailingRoutes:
     def __init__(self) -> None:
         self.attempted: list[SearchRouteAuthorization] = []
 
-    async def persist_issued(self, route: SearchRouteAuthorization) -> None:
+    async def persist_issued(self, route: SearchRouteAuthorization, *, handoff, record) -> None:
         self.attempted.append(route)
         raise RuntimeError("injected_route_persist_failure")
 
@@ -151,7 +175,7 @@ def policy(
     }
     if id_factory is not None:
         values["id_factory"] = id_factory
-    return WebModePolicy(**values)
+    return _DecisionOnlyPolicy(**values)
 
 
 def commitment() -> Commitment:
@@ -403,7 +427,9 @@ async def test_search_budget_month_uses_singapore_calendar_boundary() -> None:
 
 
 @pytest.mark.asyncio
-async def test_search_route_issuance_uses_one_captured_aware_decision_instant() -> None:
+async def test_search_route_issuance_captures_after_reservation_preserving_review_snapshot() -> (
+    None
+):
     boundary = datetime(2026, 8, 31, 16, 30, tzinfo=UTC)
 
     class OneShotClock:
@@ -411,9 +437,9 @@ async def test_search_route_issuance_uses_one_captured_aware_decision_instant() 
 
         def __call__(self) -> datetime:
             self.calls += 1
-            if self.calls > 1:
-                raise AssertionError("mode policy must capture one decision instant")
-            return boundary
+            if self.calls > 2:
+                raise AssertionError("mode policy captures decision and issuance once each")
+            return boundary if self.calls == 1 else boundary + timedelta(seconds=2)
 
     clock = OneShotClock()
     budget = Budget(expected_release_now=boundary)
@@ -445,11 +471,11 @@ async def test_search_route_issuance_uses_one_captured_aware_decision_instant() 
 
     route = decision.search_authorization
     assert route is not None
-    assert clock.calls == 1
+    assert clock.calls == 2
     assert provider_reviews.calls == [("openai", "gpt-5.6-sol", "web_search", boundary)]
     assert budget.contexts[0].month_key == "2026-09"
-    assert route.issued_at == boundary
-    assert route.expires_at == boundary + timedelta(seconds=30)
+    assert route.issued_at == boundary + timedelta(seconds=2)
+    assert route.expires_at == boundary + timedelta(seconds=32)
 
 
 @pytest.mark.asyncio
@@ -516,7 +542,7 @@ async def test_route_versions_are_derived_from_authoritative_server_ports() -> N
 
 
 @pytest.mark.asyncio
-async def test_route_rejects_substituted_budget_binding_and_releases_reservation() -> None:
+async def test_route_rejects_substituted_budget_binding_without_releasing_arbitrary_id() -> None:
     budget = Budget(request_id=UUID(int=999))
     routes = Routes()
     with pytest.raises(PermissionError, match="search_budget_reservation_binding_mismatch"):
@@ -541,8 +567,8 @@ async def test_route_rejects_substituted_budget_binding_and_releases_reservation
         )
 
     assert routes.persisted == []
-    assert budget.live_reservations == set()
-    assert budget.released == [(UUID(int=801), UUID(int=101))]
+    assert budget.live_reservations == {UUID(int=801)}
+    assert budget.released == []
 
 
 @pytest.mark.asyncio
@@ -566,7 +592,7 @@ async def test_provider_review_failure_denies_search_before_budget_reservation()
 
 
 @pytest.mark.asyncio
-async def test_route_persistence_failure_releases_unsent_search_budget_reservation() -> None:
+async def test_isolated_persistence_failure_supplies_no_release_authority() -> None:
     budget = Budget()
     routes = FailingRoutes()
     with pytest.raises(RuntimeError, match="injected_route_persist_failure"):
@@ -592,5 +618,19 @@ async def test_route_persistence_failure_releases_unsent_search_budget_reservati
 
     assert routes.attempted
     failed_route = routes.attempted[0]
-    assert budget.live_reservations == set()
-    assert budget.released == [(failed_route.budget_reservation_id, failed_route.attempt_id)]
+    assert budget.live_reservations == {failed_route.budget_reservation_id}
+    assert budget.released == []
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "outcome", ("deny_hard_limit", "deny_unknown_price", "deny_cloud_egress_frozen")
+)
+async def test_denied_budget_result_stops_before_route_construction(outcome) -> None:
+    budget, routes = Budget(outcome=outcome), Routes()
+    with pytest.raises(SearchDenied, match="search_budget_denied"):
+        await policy(budget=budget, routes=routes).decide(
+            CloudPreflight("ONLINE_ALLOWED", "online", True),
+            context(),
+        )
+    assert routes.persisted == [] and budget.released == []

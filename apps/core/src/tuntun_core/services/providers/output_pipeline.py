@@ -11,6 +11,7 @@ from tuntun_contracts.base import Commitment, Sensitivity, parse_contract_json
 from tuntun_contracts.budget import TtsUsageUnits
 from tuntun_contracts.provider import ProviderResponse, RouteAuthorization, RouteConsumption
 from tuntun_contracts.speech import AuthorizedSynthesisRequest, SpeechChunk
+from tuntun_core.services.providers._stream_cleanup import close_streams, join_cleanup
 from tuntun_core.services.providers.attempts import (
     AttemptTemplate,
     AuthorizationPreparer,
@@ -242,9 +243,7 @@ class BoundedSentenceSegmenter:
     def _preferred_boundary(cls, text: str, maximum: int) -> int:
         sentence_boundary = 0
         for index, character in enumerate(text[:maximum], start=1):
-            if character in cls._TERMINATORS and (
-                index == len(text) or text[index].isspace()
-            ):
+            if character in cls._TERMINATORS and (index == len(text) or text[index].isspace()):
                 sentence_boundary = index
         if sentence_boundary:
             return sentence_boundary
@@ -430,13 +429,17 @@ class OutputPipeline:
                 request = request_attempt.bind(route)
                 return cast(AsyncIterator[SpeechChunk], self._tts.synthesize(request))
 
-            async for chunk in self._attempt_runner.stream(
+            stream = self._attempt_runner.stream(
                 attempt.template,
                 RetryPolicy(max_attempts=2, base_delay_ms=1),
                 invoke,
                 prepare_authorization=attempt.authorization_preparer,
-            ):
-                yield chunk
+            )
+            try:
+                async for chunk in stream:
+                    yield chunk
+            finally:
+                await join_cleanup(close_streams(stream))
 
 
 def _require_tts_consent_evidence(

@@ -2,6 +2,7 @@ from __future__ import annotations
 
 from collections.abc import Awaitable, Callable, Mapping
 from contextlib import AbstractAsyncContextManager
+from dataclasses import dataclass
 from datetime import datetime, timedelta
 from typing import Literal, Protocol, TypeVar, cast
 from uuid import UUID, uuid4
@@ -17,6 +18,7 @@ from tuntun_core.domain.profile import (
     GuestDisclosureChallenge,
     GuestSessionConsentReceipt,
     Profile,
+    ProfileClass,
     RevokeConsent,
     RevokeProfile,
     UpdatePersonaTraits,
@@ -59,6 +61,152 @@ class ConsentDenied(RuntimeError):
     pass
 
 
+def _require_utc(value: datetime) -> None:
+    if type(value) is not datetime or value.utcoffset() != timedelta(0):
+        raise ValueError("consent assessment timestamps must be exact UTC datetimes")
+
+
+def _validate_receipt(receipt: ConsentReceipt) -> None:
+    if type(receipt) is not ConsentReceipt:
+        raise TypeError("exact consent receipt required")
+    ConsentReceipt.model_validate(receipt.model_dump(mode="python", warnings=False), strict=True)
+    _require_utc(receipt.created_at)
+    if receipt.expires_at is not None:
+        _require_utc(receipt.expires_at)
+    if receipt.guardian_generation is not None and (
+        type(receipt.guardian_generation) is not int
+        or not 1 <= receipt.guardian_generation <= 2**53 - 1
+    ):
+        raise ValueError("consent guardian generation invalid")
+
+
+@dataclass(frozen=True, slots=True)
+class ConsentCurrentAssessment:
+    current_receipt: ConsentReceipt | None
+    denial_reason: (
+        Literal["current_consent_required", "current_primary_guardian_consent_required"] | None
+    )
+    next_change_at: datetime | None
+
+    def __post_init__(self) -> None:
+        if self.next_change_at is not None:
+            _require_utc(self.next_change_at)
+        if self.current_receipt is not None:
+            _validate_receipt(self.current_receipt)
+            if (
+                self.denial_reason is not None
+                or not self.current_receipt.granted
+                or self.next_change_at != self.current_receipt.expires_at
+                or (
+                    self.current_receipt.expires_at is not None
+                    and self.current_receipt.expires_at <= self.current_receipt.created_at
+                )
+            ):
+                raise ValueError("current consent assessment invalid")
+        elif type(self.denial_reason) is not str or self.denial_reason not in {
+            "current_consent_required",
+            "current_primary_guardian_consent_required",
+        }:
+            raise ValueError("consent assessment requires documented denial")
+        elif (
+            self.denial_reason == "current_primary_guardian_consent_required"
+            and self.next_change_at is not None
+        ):
+            raise ValueError("fixed guardian denial cannot have time boundary")
+
+
+type ConsentLatestState = Literal[
+    "granted", "revoked", "expired", "missing", "not_yet_valid", "authority_changed"
+]
+
+
+def applicable_consent_purposes(profile_class: ProfileClass) -> tuple[ConsentPurpose, ...]:
+    if type(profile_class) is not ProfileClass:
+        raise TypeError("exact consent profile class required")
+    common = (
+        ConsentPurpose.FACE,
+        ConsentPurpose.VOICE,
+        ConsentPurpose.PERSONALIZATION,
+        ConsentPurpose.CLOUD_STT,
+        ConsentPurpose.CLOUD_REASONING,
+        ConsentPurpose.CLOUD_TTS,
+    )
+    if profile_class in {ProfileClass.OWNER, ProfileClass.ADULT}:
+        return (*common, ConsentPurpose.WEB_SEARCH)
+    if profile_class in {ProfileClass.K2, ProfileClass.N1}:
+        return (
+            *common,
+            ConsentPurpose.CHILD_DURABLE_MEMORY,
+            ConsentPurpose.PRIVATE_BETA_CHILD_TRIAL,
+        )
+    raise ValueError("stored consent profile class required")
+
+
+def _validate_latest_receipt(receipt: ConsentReceipt) -> None:
+    _validate_receipt(receipt)
+    if set(receipt.__dict__) != set(ConsentReceipt.model_fields):
+        raise ValueError("exact consent receipt fields required")
+    if any(
+        type(value) is not UUID
+        for value in (receipt.id, receipt.household_id, receipt.subject_id, receipt.actor_id)
+    ) or (receipt.guardian_id is not None and type(receipt.guardian_id) is not UUID):
+        raise TypeError("exact consent receipt UUIDs required")
+    if type(receipt.purpose) is not ConsentPurpose:
+        raise TypeError("exact consent receipt purpose required")
+    if (
+        receipt.granted
+        and receipt.expires_at is not None
+        and receipt.expires_at <= receipt.created_at
+    ):
+        raise ValueError("granted consent interval invalid")
+
+
+@dataclass(frozen=True, slots=True)
+class ConsentLatestAssessment:
+    state: ConsentLatestState
+    latest_receipt: ConsentReceipt | None
+    observed_at: datetime
+    next_change_at: datetime | None
+
+    def __post_init__(self) -> None:
+        _require_utc(self.observed_at)
+        if self.next_change_at is not None:
+            _require_utc(self.next_change_at)
+        if type(self.state) is not str or self.state not in {
+            "granted",
+            "revoked",
+            "expired",
+            "missing",
+            "not_yet_valid",
+            "authority_changed",
+        }:
+            raise ValueError("latest consent state invalid")
+        receipt = self.latest_receipt
+        if receipt is None:
+            if self.state != "missing" or self.next_change_at is not None:
+                raise ValueError("missing consent assessment invalid")
+            return
+        _validate_latest_receipt(receipt)
+        # Authority is proved by ConsentReadService; construction checks coherence.
+        if self.state == "authority_changed":
+            expected_state: ConsentLatestState = "authority_changed"
+            boundary = None
+        elif not receipt.granted:
+            expected_state = "revoked"
+            boundary = None
+        elif receipt.expires_at is not None and receipt.expires_at <= self.observed_at:
+            expected_state = "expired"
+            boundary = None
+        elif receipt.created_at > self.observed_at:
+            expected_state = "not_yet_valid"
+            boundary = receipt.created_at
+        else:
+            expected_state = "granted"
+            boundary = receipt.expires_at
+        if self.state != expected_state or self.next_change_at != boundary:
+            raise ValueError("latest consent assessment incoherent")
+
+
 class ClockPort(Protocol):
     def now(self) -> datetime: ...
 
@@ -73,9 +221,7 @@ class AuditLedgerPort(Protocol):
     async def append(self, uow: IdentityUnitOfWork, draft: AuditDraft) -> None: ...
 
 
-class ReceiptSignerPort(Protocol):
-    def sign_fields(self, purpose: str, fields: tuple[object, ...]) -> tuple[str, bytes]: ...
-
+class ReceiptVerifierPort(Protocol):
     def verify_fields(
         self,
         purpose: str,
@@ -85,6 +231,10 @@ class ReceiptSignerPort(Protocol):
     ) -> bool: ...
 
 
+class ReceiptSignerPort(ReceiptVerifierPort, Protocol):
+    def sign_fields(self, purpose: str, fields: tuple[object, ...]) -> tuple[str, bytes]: ...
+
+
 class ConsentRevocationHandlerPort(Protocol):
     async def apply_in_uow(
         self,
@@ -92,6 +242,8 @@ class ConsentRevocationHandlerPort(Protocol):
         receipt: ConsentReceipt,
         auth: AuthContext,
         now: datetime,
+        *,
+        replaced_receipt_id: UUID,
     ) -> None: ...
 
 
@@ -130,7 +282,290 @@ class ProfileMutationServicePort(Protocol):
     ) -> Profile: ...
 
 
-class ConsentService:
+class ConsentReadService:
+    """Authenticated subject-consent reads; no mutation or resource ownership."""
+
+    def __init__(
+        self,
+        uow_factory: IdentityUnitOfWorkFactory,
+        receipt_verifier: ReceiptVerifierPort,
+    ) -> None:
+        self._uow_factory = uow_factory
+        self._signer: ReceiptVerifierPort = receipt_verifier
+
+    async def require_current(
+        self,
+        subject_id: UUID,
+        purpose: ConsentPurpose,
+        now: datetime,
+    ) -> ConsentReceipt:
+        async with self._uow_factory() as uow:
+            receipt = await self.require_current_in_uow(uow, subject_id, purpose, now)
+            await uow.rollback()
+        return receipt
+
+    async def require_current_in_uow(
+        self,
+        uow: IdentityUnitOfWork,
+        subject_id: UUID,
+        purpose: ConsentPurpose,
+        now: datetime,
+    ) -> ConsentReceipt:
+        subject = await uow.profiles.get(subject_id)
+        self._require_current_subject(subject, purpose)
+        receipt = await uow.consent_receipts.latest(subject_id, purpose)
+        if (
+            receipt is None
+            or not receipt.granted
+            or receipt.created_at > now
+            or (receipt.expires_at is not None and receipt.expires_at <= now)
+        ):
+            raise ConsentDenied("current_consent_required")
+        self._require_receipt_authority(subject, purpose, receipt)
+        return receipt
+
+    async def assess_current_in_uow(
+        self,
+        uow: IdentityUnitOfWork,
+        subject_id: UUID,
+        purpose: ConsentPurpose,
+        now: datetime,
+    ) -> ConsentCurrentAssessment:
+        if type(subject_id) is not UUID or type(purpose) is not ConsentPurpose:
+            raise TypeError("consent assessment requires exact subject and purpose")
+        _require_utc(now)
+        subject = await uow.profiles.get(subject_id)
+        if type(subject) is not Profile:
+            raise TypeError("consent assessment requires exact profile")
+        Profile.model_validate(subject.model_dump(mode="python"), strict=True)
+        if subject.id != subject_id:
+            raise ConsentDenied("current_active_subject_required")
+        self._require_current_subject(subject, purpose)
+        receipt = await uow.consent_receipts.latest(subject_id, purpose)
+        if receipt is None:
+            return ConsentCurrentAssessment(None, "current_consent_required", None)
+        _validate_receipt(receipt)
+        # All reported receipt facts, including a future start, must be authentic.
+        try:
+            self._require_receipt_authority(subject, purpose, receipt)
+        except ConsentDenied as error:
+            if str(error) == "current_primary_guardian_consent_required":
+                return ConsentCurrentAssessment(
+                    None, "current_primary_guardian_consent_required", None
+                )
+            raise
+        if not receipt.granted or (receipt.expires_at is not None and receipt.expires_at <= now):
+            return ConsentCurrentAssessment(None, "current_consent_required", None)
+        if receipt.created_at > now:
+            # An expiry at/before creation leaves no eligible future interval.
+            boundary = (
+                receipt.created_at
+                if (receipt.expires_at is None or receipt.expires_at > receipt.created_at)
+                else None
+            )
+            return ConsentCurrentAssessment(None, "current_consent_required", boundary)
+        return ConsentCurrentAssessment(receipt, None, receipt.expires_at)
+
+    async def assess_latest_in_uow(
+        self,
+        uow: IdentityUnitOfWork,
+        subject_id: UUID,
+        purpose: ConsentPurpose,
+        now: datetime,
+    ) -> ConsentLatestAssessment:
+        if type(subject_id) is not UUID or type(purpose) is not ConsentPurpose:
+            raise TypeError("consent assessment requires exact subject and purpose")
+        _require_utc(now)
+        subject = await uow.profiles.get(subject_id)
+        if type(subject) is not Profile:
+            raise TypeError("consent assessment requires exact profile")
+        if set(subject.__dict__) != set(Profile.model_fields):
+            raise ValueError("exact consent profile fields required")
+        Profile.model_validate(subject.model_dump(mode="python", warnings=False), strict=True)
+        if (
+            any(type(value) is not UUID for value in (subject.id, subject.household_id))
+            or (subject.guardian_id is not None and type(subject.guardian_id) is not UUID)
+            or any(type(value) is not UUID for value in subject.current_consent_receipt_ids)
+            or type(subject.profile_class) is not ProfileClass
+        ):
+            raise TypeError("exact consent profile UUIDs and class required")
+        if (
+            type(subject.guardian_generation) is not int
+            or not 0 <= subject.guardian_generation <= 2**53 - 1
+        ):
+            raise ValueError("consent profile guardian generation invalid")
+        for timestamp in (
+            subject.created_at,
+            subject.updated_at,
+            subject.next_reenrollment_reminder_at,
+            subject.revoked_at,
+        ):
+            if timestamp is not None:
+                _require_utc(timestamp)
+        if subject.id != subject_id:
+            raise ConsentDenied("current_active_subject_required")
+        self._require_current_subject(subject, purpose)
+        if purpose not in applicable_consent_purposes(subject.profile_class):
+            raise ConsentDenied("applicable_consent_purpose_required")
+        receipt = await uow.consent_receipts.latest(subject_id, purpose)
+        if receipt is None:
+            return ConsentLatestAssessment("missing", None, now, None)
+        _validate_latest_receipt(receipt)
+        try:
+            self._require_receipt_authority(subject, purpose, receipt)
+        except ConsentDenied as error:
+            if str(error) == "current_primary_guardian_consent_required":
+                return ConsentLatestAssessment("authority_changed", receipt, now, None)
+            raise
+        if not receipt.granted:
+            return ConsentLatestAssessment("revoked", receipt, now, None)
+        if receipt.expires_at is not None and receipt.expires_at <= now:
+            return ConsentLatestAssessment("expired", receipt, now, None)
+        if receipt.created_at > now:
+            return ConsentLatestAssessment("not_yet_valid", receipt, now, receipt.created_at)
+        return ConsentLatestAssessment("granted", receipt, now, receipt.expires_at)
+
+    @staticmethod
+    def _require_current_subject(subject: Profile, purpose: ConsentPurpose) -> None:
+        if not subject.active or subject.revoked_at is not None:
+            raise ConsentDenied("current_active_subject_required")
+        if (
+            purpose is ConsentPurpose.WEB_SEARCH
+            and subject.profile_class.value not in ADULT_CONSENT_CLASSES
+        ):
+            raise ConsentDenied("web_search_adult_self_consent_required")
+        if (
+            purpose is ConsentPurpose.CHILD_DURABLE_MEMORY
+            and subject.profile_class.value not in CHILD_CONSENT_CLASSES
+        ):
+            raise ConsentDenied("child_durable_memory_guardian_consent_required")
+        if (
+            purpose is ConsentPurpose.PRIVATE_BETA_CHILD_TRIAL
+            and subject.profile_class.value not in CHILD_CONSENT_CLASSES
+        ):
+            raise ConsentDenied("private_beta_child_trial_guardian_consent_required")
+
+    def _require_receipt_authority(
+        self, subject: Profile, purpose: ConsentPurpose, receipt: ConsentReceipt
+    ) -> None:
+        fields = _subject_consent_receipt_fields(
+            household_id=subject.household_id,
+            subject_id=subject.id,
+            purpose=purpose,
+            actor_id=receipt.actor_id,
+            guardian_id=receipt.guardian_id,
+            guardian_generation=receipt.guardian_generation,
+            granted=receipt.granted,
+            policy_version=receipt.policy_version,
+            disclosure_version=receipt.disclosure_version,
+            created_at=receipt.created_at,
+            expires_at=receipt.expires_at,
+        )
+        if (
+            receipt.household_id != subject.household_id
+            or receipt.subject_id != subject.id
+            or receipt.purpose is not purpose
+        ) or not self._signer.verify_fields(
+            "subject_consent_receipt",
+            receipt.commitment_key_id,
+            fields,
+            receipt.receipt_hmac,
+        ):
+            raise ConsentDenied("consent_receipt_hmac_invalid")
+        if subject.profile_class.value in ADULT_CONSENT_CLASSES and (
+            receipt.actor_id != subject.id
+            or receipt.guardian_id is not None
+            or receipt.guardian_generation is not None
+        ):
+            if purpose is ConsentPurpose.WEB_SEARCH:
+                raise ConsentDenied("web_search_adult_self_receipt_required")
+            raise ConsentDenied("adult_self_consent_receipt_required")
+        if purpose is ConsentPurpose.WEB_SEARCH and (
+            receipt.actor_id != subject.id
+            or receipt.guardian_id is not None
+            or receipt.guardian_generation is not None
+        ):
+            raise ConsentDenied("web_search_adult_self_receipt_required")
+        if purpose in {
+            ConsentPurpose.CHILD_DURABLE_MEMORY,
+            ConsentPurpose.PRIVATE_BETA_CHILD_TRIAL,
+        } and (
+            receipt.actor_id != subject.guardian_id
+            or receipt.guardian_id != subject.guardian_id
+            or receipt.guardian_generation != subject.guardian_generation
+        ):
+            raise ConsentDenied("current_primary_guardian_consent_required")
+        if subject.profile_class.value in CHILD_CONSENT_CLASSES and (
+            receipt.guardian_id != subject.guardian_id
+            or receipt.guardian_generation != subject.guardian_generation
+        ):
+            raise ConsentDenied("current_primary_guardian_consent_required")
+
+    async def require_current_hmac_valid(
+        self,
+        household_id: UUID,
+        subject_id: UUID,
+        purpose: ConsentPurpose,
+        now: datetime,
+    ) -> ConsentReceipt:
+        async with self._uow_factory() as uow:
+            receipt = await self.require_current_in_uow(uow, subject_id, purpose, now)
+            await uow.rollback()
+        if receipt.household_id != household_id:
+            raise ConsentDenied("consent_household_mismatch")
+        return receipt
+
+    async def is_current(
+        self,
+        subject_id: UUID,
+        purpose: ConsentPurpose,
+        now: datetime,
+    ) -> bool:
+        try:
+            await self.require_current(subject_id, purpose, now)
+        except ConsentDenied:
+            return False
+        return True
+
+    async def verify_receipt(self, receipt: ConsentReceipt) -> ConsentReceipt:
+        fields = _subject_consent_receipt_fields(
+            household_id=receipt.household_id,
+            subject_id=receipt.subject_id,
+            purpose=receipt.purpose,
+            actor_id=receipt.actor_id,
+            guardian_id=receipt.guardian_id,
+            guardian_generation=receipt.guardian_generation,
+            granted=receipt.granted,
+            policy_version=receipt.policy_version,
+            disclosure_version=receipt.disclosure_version,
+            created_at=receipt.created_at,
+            expires_at=receipt.expires_at,
+        )
+        if not self._signer.verify_fields(
+            "subject_consent_receipt",
+            receipt.commitment_key_id,
+            fields,
+            receipt.receipt_hmac,
+        ):
+            raise ConsentDenied("consent_receipt_hmac_invalid")
+        if receipt.purpose is ConsentPurpose.WEB_SEARCH and (
+            receipt.actor_id != receipt.subject_id
+            or receipt.guardian_id is not None
+            or receipt.guardian_generation is not None
+        ):
+            raise ConsentDenied("web_search_adult_self_receipt_required")
+        if (
+            receipt.actor_id != receipt.subject_id
+            and receipt.guardian_id is None
+            and receipt.guardian_generation is None
+        ):
+            raise ConsentDenied("adult_self_consent_receipt_required")
+        if receipt.guardian_id is not None or receipt.guardian_generation is not None:
+            raise ConsentDenied("current_primary_guardian_receipt_state_required")
+        return receipt
+
+
+class ConsentService(ConsentReadService):
     def __init__(
         self,
         uow_factory: IdentityUnitOfWorkFactory,
@@ -142,10 +577,10 @@ class ConsentService:
         revocation_cascade: ConsentRevocationCascade,
         clock: ClockPort,
     ) -> None:
-        self._uow_factory = uow_factory
+        super().__init__(uow_factory, receipt_signer)
         self._scope = mutation_scope
         self._audit = audit_ledger
-        self._signer = receipt_signer
+        self._signer: ReceiptSignerPort = receipt_signer
         self._parameters = parameter_verifier
         self._bindings = action_binding_verifier
         self._revocations = revocation_cascade
@@ -342,7 +777,13 @@ class ConsentService:
             expected_latest_receipt_id=current.id,
             auth=auth,
         )
-        await self._revocations.apply_in_uow(uow, receipt, auth, now)
+        await self._revocations.apply_in_uow(
+            uow,
+            receipt,
+            auth,
+            now,
+            replaced_receipt_id=current.id,
+        )
         await self._audit.append(uow, uow.consent_receipts.audit_draft(receipt, auth))
         return receipt
 
@@ -357,155 +798,6 @@ class ConsentService:
         self._require_action_binding(command, "consent.revoke")
         self._require_passkey(command, auth)
         return await self._revoke_in_active_uow(uow, command, auth)
-
-    async def require_current(
-        self,
-        subject_id: UUID,
-        purpose: ConsentPurpose,
-        now: datetime,
-    ) -> ConsentReceipt:
-        async with self._uow_factory() as uow:
-            receipt = await self.require_current_in_uow(uow, subject_id, purpose, now)
-            await uow.rollback()
-        return receipt
-
-    async def require_current_in_uow(
-        self,
-        uow: IdentityUnitOfWork,
-        subject_id: UUID,
-        purpose: ConsentPurpose,
-        now: datetime,
-    ) -> ConsentReceipt:
-        subject = await uow.profiles.get(subject_id)
-        if not subject.active or subject.revoked_at is not None:
-            raise ConsentDenied("current_active_subject_required")
-        if (
-            purpose is ConsentPurpose.WEB_SEARCH
-            and subject.profile_class.value not in ADULT_CONSENT_CLASSES
-        ):
-            raise ConsentDenied("web_search_adult_self_consent_required")
-        if (
-            purpose is ConsentPurpose.CHILD_DURABLE_MEMORY
-            and subject.profile_class.value not in CHILD_CONSENT_CLASSES
-        ):
-            raise ConsentDenied("child_durable_memory_guardian_consent_required")
-        receipt = await uow.consent_receipts.latest(subject_id, purpose)
-        if (
-            receipt is None
-            or not receipt.granted
-            or receipt.created_at > now
-            or (receipt.expires_at is not None and receipt.expires_at <= now)
-        ):
-            raise ConsentDenied("current_consent_required")
-        fields = _subject_consent_receipt_fields(
-            household_id=subject.household_id,
-            subject_id=subject.id,
-            purpose=purpose,
-            actor_id=receipt.actor_id,
-            guardian_id=receipt.guardian_id,
-            guardian_generation=receipt.guardian_generation,
-            granted=receipt.granted,
-            policy_version=receipt.policy_version,
-            disclosure_version=receipt.disclosure_version,
-            created_at=receipt.created_at,
-            expires_at=receipt.expires_at,
-        )
-        if receipt.household_id != subject.household_id or not self._signer.verify_fields(
-            "subject_consent_receipt",
-            receipt.commitment_key_id,
-            fields,
-            receipt.receipt_hmac,
-        ):
-            raise ConsentDenied("consent_receipt_hmac_invalid")
-        if subject.profile_class.value in ADULT_CONSENT_CLASSES and (
-            receipt.actor_id != subject.id
-            or receipt.guardian_id is not None
-            or receipt.guardian_generation is not None
-        ):
-            if purpose is ConsentPurpose.WEB_SEARCH:
-                raise ConsentDenied("web_search_adult_self_receipt_required")
-            raise ConsentDenied("adult_self_consent_receipt_required")
-        if purpose is ConsentPurpose.WEB_SEARCH and (
-            receipt.actor_id != subject.id
-            or receipt.guardian_id is not None
-            or receipt.guardian_generation is not None
-        ):
-            raise ConsentDenied("web_search_adult_self_receipt_required")
-        if purpose is ConsentPurpose.CHILD_DURABLE_MEMORY and (
-            receipt.actor_id != subject.guardian_id
-            or receipt.guardian_id != subject.guardian_id
-            or receipt.guardian_generation != subject.guardian_generation
-        ):
-            raise ConsentDenied("current_primary_guardian_consent_required")
-        if subject.profile_class.value in CHILD_CONSENT_CLASSES and (
-            receipt.guardian_id != subject.guardian_id
-            or receipt.guardian_generation != subject.guardian_generation
-        ):
-            raise ConsentDenied("current_primary_guardian_consent_required")
-        return receipt
-
-    async def require_current_hmac_valid(
-        self,
-        household_id: UUID,
-        subject_id: UUID,
-        purpose: ConsentPurpose,
-        now: datetime,
-    ) -> ConsentReceipt:
-        async with self._uow_factory() as uow:
-            receipt = await self.require_current_in_uow(uow, subject_id, purpose, now)
-            await uow.rollback()
-        if receipt.household_id != household_id:
-            raise ConsentDenied("consent_household_mismatch")
-        return receipt
-
-    async def is_current(
-        self,
-        subject_id: UUID,
-        purpose: ConsentPurpose,
-        now: datetime,
-    ) -> bool:
-        try:
-            await self.require_current(subject_id, purpose, now)
-        except ConsentDenied:
-            return False
-        return True
-
-    async def verify_receipt(self, receipt: ConsentReceipt) -> ConsentReceipt:
-        fields = _subject_consent_receipt_fields(
-            household_id=receipt.household_id,
-            subject_id=receipt.subject_id,
-            purpose=receipt.purpose,
-            actor_id=receipt.actor_id,
-            guardian_id=receipt.guardian_id,
-            guardian_generation=receipt.guardian_generation,
-            granted=receipt.granted,
-            policy_version=receipt.policy_version,
-            disclosure_version=receipt.disclosure_version,
-            created_at=receipt.created_at,
-            expires_at=receipt.expires_at,
-        )
-        if not self._signer.verify_fields(
-            "subject_consent_receipt",
-            receipt.commitment_key_id,
-            fields,
-            receipt.receipt_hmac,
-        ):
-            raise ConsentDenied("consent_receipt_hmac_invalid")
-        if receipt.purpose is ConsentPurpose.WEB_SEARCH and (
-            receipt.actor_id != receipt.subject_id
-            or receipt.guardian_id is not None
-            or receipt.guardian_generation is not None
-        ):
-            raise ConsentDenied("web_search_adult_self_receipt_required")
-        if (
-            receipt.actor_id != receipt.subject_id
-            and receipt.guardian_id is None
-            and receipt.guardian_generation is None
-        ):
-            raise ConsentDenied("adult_self_consent_receipt_required")
-        if receipt.guardian_id is not None or receipt.guardian_generation is not None:
-            raise ConsentDenied("current_primary_guardian_receipt_state_required")
-        return receipt
 
     def _require_subject_authority(
         self, command: GrantConsent | RevokeConsent, subject: Profile
@@ -524,6 +816,11 @@ class ConsentService:
             and profile_class not in CHILD_CONSENT_CLASSES
         ):
             raise ConsentDenied("child_durable_memory_guardian_consent_required")
+        if (
+            command.purpose is ConsentPurpose.PRIVATE_BETA_CHILD_TRIAL
+            and profile_class not in CHILD_CONSENT_CLASSES
+        ):
+            raise ConsentDenied("private_beta_child_trial_guardian_consent_required")
         if profile_class in ADULT_CONSENT_CLASSES:
             if command.actor_id != subject.id or command.guardian_generation is not None:
                 raise ConsentDenied("adult_self_consent_required")
@@ -548,8 +845,10 @@ class CloudRouteConsentRevocationHandler:
         receipt: ConsentReceipt,
         auth: AuthContext,
         now: datetime,
+        *,
+        replaced_receipt_id: UUID,
     ) -> None:
-        del auth
+        del auth, replaced_receipt_id
         await self._routes.invalidate_subject_purpose_in_uow(
             uow,
             receipt.subject_id,
@@ -575,10 +874,18 @@ class ConsentRevocationCascade:
         receipt: ConsentReceipt,
         auth: AuthContext,
         now: datetime,
+        *,
+        replaced_receipt_id: UUID,
     ) -> None:
         handler = self._handlers.get(receipt.purpose)
         if handler is not None:
-            await handler.apply_in_uow(uow, receipt, auth, now)
+            await handler.apply_in_uow(
+                uow,
+                receipt,
+                auth,
+                now,
+                replaced_receipt_id=replaced_receipt_id,
+            )
         event = uow.consent_receipts.identity_consent_revoked_event(receipt, now)
         await self._audit.append(uow, self._audit_mapper.revoked(event, auth))
 

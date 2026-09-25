@@ -389,6 +389,27 @@ async def test_expired_sent_shapes_settle_conservatively_and_close_call(
 
 
 @pytest.mark.asyncio
+async def test_expiry_shared_dispatch_counts_mixed_release_and_settlement(
+    production_provider_gateway_case,
+) -> None:
+    unsent = await production_provider_gateway_case()
+    ambiguous = await production_provider_gateway_case()
+    await ambiguous.mark_sent()
+    await unsent.expire()
+
+    reconciler = ExpiredBudgetReconciler(
+        unsent.factory,
+        unsent.clock,
+        unsent.budget_guard,
+    )
+    assert await reconciler.reconcile_batch() == 2
+    assert (await unsent.proof_rows())[0][:2] == ("released", "finished")
+    assert (await unsent.proof_rows())[2] == 0
+    assert (await ambiguous.proof_rows())[0][:2] == ("settled", "finished")
+    assert (await ambiguous.proof_rows())[2] == 1
+
+
+@pytest.mark.asyncio
 async def test_recovery_uses_persisted_exact_success_receipt_not_reservation(
     production_provider_gateway_case,
 ) -> None:

@@ -34,7 +34,6 @@ from tuntun_core.services.privacy.component_reconciliation import (
     ReachyPrivacyAckAdapter,
 )
 from tuntun_core.services.privacy.post_response_jobs import (
-    PrivacyEffectName,
     PrivacyPostResponseEffectReceipt,
     PrivacyPostResponseJobDraft,
 )
@@ -398,18 +397,7 @@ class _QueuedReachyStopAll:
         return int(self._lane.snapshot().evicted_safety_items)
 
 
-class _NoopPrivacyEffectPort:
-    def __init__(self, effect_name: PrivacyEffectName) -> None:
-        self._effect_name = effect_name
-
-    async def reconcile_open_once(
-        self,
-        job: object,
-        *,
-        idempotency_key: str,
-    ) -> PrivacyPostResponseEffectReceipt:
-        return self._receipt(job, idempotency_key=idempotency_key)
-
+class _NoopPrivacyAuditAppender:
     async def append_privacy_once(
         self,
         job: object,
@@ -425,10 +413,28 @@ class _NoopPrivacyEffectPort:
             raise TypeError("privacy job contract mismatch")
         return PrivacyPostResponseEffectReceipt(
             job_id=job_id,
-            effect_name=self._effect_name,
+            effect_name="audit",
             authority_generation=authority_generation,
             idempotency_key=idempotency_key,
-            downstream_receipt_id=uuid5(job_id, f"b2-effect:{self._effect_name}"),
+            downstream_receipt_id=uuid5(job_id, "b2-effect:audit"),
+        )
+
+    async def append_global_privacy_recovery_once(
+        self,
+        receipt: object,
+        *,
+        idempotency_key: str,
+    ) -> PrivacyPostResponseEffectReceipt:
+        receipt_id = getattr(receipt, "receipt_id", None)
+        authority_generation = getattr(receipt, "authority_generation", None)
+        if type(receipt_id) is not UUID or type(authority_generation) is not int:
+            raise TypeError("privacy recovery receipt contract mismatch")
+        return PrivacyPostResponseEffectReceipt(
+            job_id=receipt_id,
+            effect_name="audit",
+            authority_generation=authority_generation,
+            idempotency_key=idempotency_key,
+            downstream_receipt_id=uuid5(receipt_id, "b2-global-effect:audit"),
         )
 
 
@@ -517,9 +523,7 @@ class _ProductionPrivacyHarness:
                 privacy_post_response_enabled=True,
                 privacy_process_epoch=uuid5(NAMESPACE_URL, "tuntun-b2-production-privacy"),
                 privacy_component_ports=cast(Mapping[str, object], self.ack_ports),
-                privacy_transport_reconciler=_NoopPrivacyEffectPort("transport"),
-                privacy_budget_reconciler=_NoopPrivacyEffectPort("budget"),
-                privacy_audit_appender=_NoopPrivacyEffectPort("audit"),
+                privacy_audit_appender=_NoopPrivacyAuditAppender(),
             )
         if self.container.privacy_post_response is None:
             raise AssertionError("privacy production runtime was not bootstrapped")

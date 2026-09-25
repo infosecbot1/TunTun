@@ -233,10 +233,7 @@ def test_qualification_reachy_artifacts_keep_assembler_tar_gz_sidecar_names(
 
     by_role = {item["role"]: item for item in snapshot.artifacts}
     assert by_role["reachy_package"]["path"] == "dist/tuntun-edge-0.1.0-beta.1.tar.gz"
-    assert (
-        by_role["reachy_package_sha256"]["path"]
-        == "dist/tuntun-edge-0.1.0-beta.1.tar.gz.sha256"
-    )
+    assert by_role["reachy_package_sha256"]["path"] == "dist/tuntun-edge-0.1.0-beta.1.tar.gz.sha256"
     assert (
         by_role["reachy_package_manifest"]["path"]
         == "dist/tuntun-edge-0.1.0-beta.1.tar.gz.manifest.json"
@@ -584,8 +581,17 @@ def test_network_scanner_verifies_target_evidence_peer_with_commissioning_bound_
     ) in executor.calls
 
 
+@pytest.mark.parametrize(
+    "candidate_manifest_names",
+    [
+        (),
+        ("release-manifest.json",),
+        ("installed-release.json",),
+        ("release-manifest.json", "installed-release.json"),
+    ],
+)
 def test_production_runner_installs_and_verifies_exact_bytes_on_clean_target(
-    tmp_path, monkeypatch
+    tmp_path, monkeypatch, candidate_manifest_names: tuple[str, ...]
 ) -> None:
     from scripts.run_release_ceremony import (
         PHYSICAL_GATE_ENV,
@@ -600,6 +606,9 @@ def test_production_runner_installs_and_verifies_exact_bytes_on_clean_target(
     qualification_runner = __import__(
         "tests.security.task5_evidence_support", fromlist=["QualificationRunner"]
     ).QualificationRunner(candidate_dir, candidate)
+    candidate_manifest = b'{"synthetic_signed_candidate":"preserve-exact-bytes"}'
+    for name in candidate_manifest_names:
+        (candidate_dir / name).write_bytes(candidate_manifest)
     qualification = make_qualification_envelope(
         candidate, qualification_runner, keys["qualification"].signer
     )
@@ -635,8 +644,11 @@ def test_production_runner_installs_and_verifies_exact_bytes_on_clean_target(
     current = runner.runtime_root / "current"
     assert current.is_symlink()
     installed_release = current.resolve(strict=True)
+    for name in candidate_manifest_names:
+        assert (installed_release / name).read_bytes() == candidate_manifest
+    assert _tree_manifest(installed_release) == _tree_manifest(candidate_dir)
     manifest = evidence.parse_control_json(
-        installed_release / "release-manifest.json",
+        installed_release.with_name(installed_release.name + ".installed-release.json"),
         max_bytes=65_536,
         require_canonical=True,
     )
@@ -658,6 +670,15 @@ def test_production_runner_installs_and_verifies_exact_bytes_on_clean_target(
         commissioning,
         expected_manifest_sha256=evidence.signed_envelope_sha256(qualification),
     )
+    for candidate_manifest_name in candidate_manifest_names:
+        (installed_release / candidate_manifest_name).write_bytes(b"changed candidate manifest")
+        with pytest.raises(RuntimeError, match="qualified artifact mismatch"):
+            runner.verify_evidence_pending_install(
+                qualification,
+                commissioning,
+                expected_manifest_sha256=evidence.signed_envelope_sha256(qualification),
+            )
+        (installed_release / candidate_manifest_name).write_bytes(candidate_manifest)
     (installed_release / qualification.payload["artifacts"][0]["path"]).write_text(
         "tampered\n", encoding="utf-8"
     )

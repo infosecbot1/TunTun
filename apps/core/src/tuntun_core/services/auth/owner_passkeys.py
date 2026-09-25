@@ -8,7 +8,7 @@ import json
 import secrets
 from collections.abc import Mapping
 from dataclasses import dataclass, replace
-from datetime import datetime, timedelta
+from datetime import UTC, datetime, timedelta
 from typing import Any, Protocol, cast
 from uuid import UUID, uuid4
 
@@ -49,11 +49,19 @@ from tuntun_core.api.owner_auth import (
     OwnerRequestContext,
 )
 from tuntun_core.services.actions.parameter_binding import ActionParameterBindingVerifier
-from tuntun_core.services.auth.dpop import LoopbackDpopRejected, LoopbackDpopVerifier
+from tuntun_core.services.auth.dpop import (
+    LoopbackDpopRejected,
+    LoopbackDpopVerification,
+    LoopbackDpopVerifier,
+)
 from tuntun_core.services.auth.local import LocalAuthenticationService
+from tuntun_core.services.auth.owner_lockout_login import OwnerLockoutLoginRecorder
+from tuntun_core.services.auth.owner_lockout_qualification import OwnerLockoutQualificationService
+from tuntun_core.services.auth.owner_recovery_epoch import read_current_owner_recovery_epoch_in_tx
 from tuntun_core.services.auth.persistence import (
     WebAuthnChallengeRecord,
     WebAuthnCredentialRecord,
+    retirement_time_from_row,
 )
 from tuntun_core.services.auth.webauthn import (
     StoredWebAuthnCredential,
@@ -61,6 +69,7 @@ from tuntun_core.services.auth.webauthn import (
     WebAuthnCeremonyVerifier,
     WebAuthnRelyingParty,
 )
+from tuntun_core.services.policy.assurance import assurance_satisfies
 from tuntun_core.services.storage_time import parse_utc_storage, utc_storage
 from tuntun_core.services.transactions.protocols import UnitOfWorkProtocol
 
@@ -101,6 +110,12 @@ class _CurrentOwner:
 
 
 @dataclass(frozen=True, slots=True)
+class _PreparedActionAuthority:
+    binding: ActionBinding
+    required_assurance: AssuranceLevel
+
+
+@dataclass(frozen=True, slots=True)
 class _CredentialStepUpGrant:
     grant_id: UUID
     household_id: UUID
@@ -113,6 +128,15 @@ class _CredentialStepUpGrant:
     subject_authority_generation: int
     expires_at: datetime
     consumed_at: datetime | None
+    revoked_at: datetime | None
+
+
+@dataclass(frozen=True, slots=True)
+class _VerifiedLoopbackTransition:
+    principal: AdminSessionPrincipal
+    verification: LoopbackDpopVerification
+    proof_public_key_p256_jwk_json: bytes
+    next_nonce: str
 
 
 class ProductionOwnerPasskeyAuthService:
@@ -127,6 +151,8 @@ class ProductionOwnerPasskeyAuthService:
         local_authentication: LocalAuthenticationService | None = None,
         binding_root: bytes,
         binding_key_id: str,
+        owner_lockout_login: OwnerLockoutLoginRecorder | None = None,
+        owner_lockout_qualification: OwnerLockoutQualificationService | None = None,
     ) -> None:
         if not callable(uow_factory):
             raise TypeError("uow_factory must be callable")
@@ -139,6 +165,16 @@ class ProductionOwnerPasskeyAuthService:
         if type(binding_key_id) is not str or not 1 <= len(binding_key_id) <= 128:
             raise ValueError("binding key id must be bounded")
         self._uow_factory = uow_factory
+        if owner_lockout_login is not None:
+            if type(owner_lockout_login) is not OwnerLockoutLoginRecorder:
+                raise TypeError("owner_lockout_exact_login_recorder_required")
+            owner_lockout_login.require_uow_factory(uow_factory)
+        self._owner_lockout_login = owner_lockout_login
+        if owner_lockout_qualification is not None:
+            if type(owner_lockout_qualification) is not OwnerLockoutQualificationService:
+                raise TypeError("owner_lockout_exact_qualifier_required")
+            owner_lockout_qualification.require_uow_factory(uow_factory)
+        self._owner_lockout_qualification = owner_lockout_qualification
         self._clock = clock
         self._rp = relying_party
         self._verifier = WebAuthnCeremonyVerifier(relying_party)
@@ -155,7 +191,7 @@ class ProductionOwnerPasskeyAuthService:
             raise TypeError("passkey options request must be exact")
         now = _aware_now(self._clock)
         await self._admit_loopback_auth_request(now)
-        owner = await self._load_single_current_owner(now)
+        owner, recovery_generation = await self._load_single_current_owner(now)
         challenge = secrets.token_bytes(32)
         options = self._verifier.authentication_options(challenge=challenge)
         record = WebAuthnChallengeRecord(
@@ -189,11 +225,20 @@ class ProductionOwnerPasskeyAuthService:
         )
         record = _seal_webauthn_challenge(self._binding_root, record)
         async with self._uow_factory() as uow:
+            writer_now = _aware_now(self._clock)
+            await uow.run_sync(
+                lambda tx: _require_login_options_authority(
+                    tx,
+                    owner=owner,
+                    recovery_generation=recovery_generation,
+                    now=writer_now,
+                )
+            )
             await uow.run_sync(
                 lambda tx: _reserve_webauthn_challenge_slot(
                     tx,
                     household_id=record.household_id,
-                    now=now,
+                    now=writer_now,
                 )
             )
             await uow.webauthn_challenges.insert_in_uow(record)
@@ -235,54 +280,9 @@ class ProductionOwnerPasskeyAuthService:
             credential,
         )
         now = _aware_now(self._clock)
-        async with self._uow_factory() as uow:
-            await uow.run_sync(lambda tx: _require_current_owner_credential(tx, credential, now))
-            consumed = await uow.webauthn_challenges.consume_by_challenge_hash_in_uow(
-                "login",
-                challenge_hash,
-                now=now,
-            )
-            self._require_same_challenge(consumed, challenge_record)
-            await uow.webauthn_credentials.update_sign_count_in_uow(
-                credential.id,
-                current_sign_count=credential.sign_count,
-                new_sign_count=verified.new_sign_count,
-                now=now,
-            )
-            principal = AdminSessionPrincipal(
-                admin_session_id=uuid4(),
-                household_id=credential.household_id,
-                subject_id=credential.subject_id,
-                owner_generation=credential.owner_generation,
-                profile_version=credential.profile_version,
-                session_version=1,
-                access_mode="loopback",
-                authenticated_at=now,
-                idle_expires_at=now + timedelta(seconds=_LOOPBACK_IDLE_SECONDS),
-                absolute_expires_at=now + timedelta(seconds=_LOOPBACK_ABSOLUTE_SECONDS),
-            )
-            await uow.admin_sessions.insert_in_uow(principal, None)
-            await uow.run_sync(
-                lambda tx: _insert_webauthn_session_authority(
-                    tx,
-                    principal=principal,
-                    credential=credential,
-                    now=now,
-                )
-            )
-            token = "tkn_" + secrets.token_urlsafe(_TOKEN_BYTES)
-            nonce = "nonce_" + secrets.token_urlsafe(_NONCE_BYTES)
-            await uow.run_sync(
-                lambda tx: _insert_loopback_proof(
-                    tx,
-                    principal.admin_session_id,
-                    token,
-                    nonce,
-                    proof_key,
-                    now,
-                )
-            )
-            await uow.commit()
+        principal, token, nonce = await self._commit_normal_login(
+            credential, challenge_record, verified.new_sign_count, proof_key, now
+        )
         return LoopbackOrLanSessionView(
             access_mode="loopback",
             loopback_token=token,
@@ -292,69 +292,329 @@ class ProductionOwnerPasskeyAuthService:
             absolute_expires_at=principal.absolute_expires_at,
         )
 
-    async def verify_once(self, request: LoopbackProofRequest) -> LoopbackProofVerification:
-        now = _aware_now(self._clock)
-        token_hash = hashlib.sha256(request.token.encode("ascii")).digest()
-        async with self._uow_factory() as uow:
-            session = await uow.run_sync(lambda tx: _load_loopback_proof(tx, token_hash, now))
-            verifier = LoopbackDpopVerifier(
-                proof_public_key_p256_jwk_json=session["proof_public_key_p256_jwk_json"]
-            )
+    async def _commit_normal_login(
+        self,
+        credential: WebAuthnCredentialRecord,
+        challenge: WebAuthnChallengeRecord,
+        new_sign_count: int,
+        proof_key: bytes,
+        now: datetime,
+    ) -> tuple[AdminSessionPrincipal, str, str]:
+        recorder = self._owner_lockout_login
+        if recorder is None:
+            async with self._uow_factory() as uow:
+                await uow.run_sync(
+                    lambda tx: _require_no_unrecorded_lockout_login(tx, credential.id)
+                )
+                result = await self._produce_login_in_uow(
+                    uow, credential, challenge, new_sign_count, proof_key, now
+                )
+                await uow.commit()
+            return result
+        with recorder.acquire() as lease:
+            original = self._uow_factory()
+            lease.bind_original(original)
+            primary: BaseException | None = None
+            produced: tuple[AdminSessionPrincipal, str, str] | None = None
             try:
-                verified = verifier.verify(
-                    request,
-                    expected_nonce_sha256=session["current_nonce_sha256"],
-                    now=now,
+                await original.__aenter__()
+                run = await recorder.find_in_uow(
+                    original, lease, credential_id=credential.id, now=now
                 )
-            except LoopbackDpopRejected as error:
-                raise PermissionError("loopback_dpop_rejected") from error
-            next_nonce = "nonce_" + secrets.token_urlsafe(_NONCE_BYTES)
+                observed = _aware_now(self._clock)
+                if run is not None:
+                    recorder.require_time(run, now=observed, not_before=now)
+                produced = await self._produce_login_in_uow(
+                    original, credential, challenge, new_sign_count, proof_key, now
+                )
+                if run is not None:
+                    principal, token, _ = produced
+                    evidence_now = _aware_now(self._clock)
+                    recorder.require_time(run, now=evidence_now, not_before=observed)
+                    await recorder.record_login_in_uow(
+                        original,
+                        lease,
+                        run=run,
+                        credential=credential,
+                        challenge=challenge,
+                        principal=principal,
+                        token_sha256=hashlib.sha256(token.encode("ascii")).digest(),
+                        proof_public_key_p256_jwk_json=proof_key,
+                        now=evidence_now,
+                    )
+                    final = _aware_now(self._clock)
+                    recorder.require_time(run, now=final, not_before=evidence_now)
+                    await original.admin_sessions.require_principal_in_uow(principal, final)
+                    await original.run_sync(
+                        lambda tx: _require_webauthn_session_authority(
+                            tx, principal=principal, relying_party=self._rp, now=final
+                        )
+                    )
+                    terminal = _aware_now(self._clock)
+                    recorder.require_time(run, now=terminal, not_before=final)
+                    if not (
+                        principal.authenticated_at <= terminal < principal.idle_expires_at
+                        and terminal < principal.absolute_expires_at
+                        and challenge.issued_at <= terminal < challenge.expires_at
+                    ):
+                        raise PermissionError("owner_lockout_login_authority_expired")
+                await original.commit()
+            except BaseException as error:
+                primary = error
+            primary = await lease.close_original(original, primary)
+            outcome = original.transaction_outcome
+            if (
+                not original.terminal_release_complete
+                or outcome is None
+                or not outcome.exit_complete
+            ):
+                if primary is None:
+                    primary = RuntimeError("owner_lockout_original_cleanup_incomplete")
+            elif primary is None and outcome.state != "committed":
+                primary = RuntimeError("owner_lockout_terminal_outcome_unresolved")
+            if primary is not None:
+                raise primary.with_traceback(primary.__traceback__)
+            if produced is None:
+                raise RuntimeError("owner_lockout_login_result_missing")
+            return produced
+
+    async def _produce_login_in_uow(
+        self,
+        uow: Any,
+        credential: WebAuthnCredentialRecord,
+        challenge: WebAuthnChallengeRecord,
+        new_sign_count: int,
+        proof_key: bytes,
+        now: datetime,
+    ) -> tuple[AdminSessionPrincipal, str, str]:
+        await uow.run_sync(lambda tx: _require_current_owner_credential(tx, credential, now))
+        consumed = await uow.webauthn_challenges.consume_by_challenge_hash_in_uow(
+            "login", challenge.challenge_sha256, now=now
+        )
+        self._require_same_challenge(consumed, challenge)
+        await uow.webauthn_credentials.update_sign_count_in_uow(
+            credential.id,
+            current_sign_count=credential.sign_count,
+            new_sign_count=new_sign_count,
+            now=now,
+        )
+        principal = AdminSessionPrincipal(
+            admin_session_id=uuid4(),
+            household_id=credential.household_id,
+            subject_id=credential.subject_id,
+            owner_generation=credential.owner_generation,
+            profile_version=credential.profile_version,
+            session_version=1,
+            access_mode="loopback",
+            authenticated_at=now,
+            idle_expires_at=now + timedelta(seconds=_LOOPBACK_IDLE_SECONDS),
+            absolute_expires_at=now + timedelta(seconds=_LOOPBACK_ABSOLUTE_SECONDS),
+        )
+        await uow.admin_sessions.insert_in_uow(principal, None)
+        await uow.run_sync(
+            lambda tx: _insert_webauthn_session_authority(
+                tx, principal=principal, credential=credential, now=now
+            )
+        )
+        token = "tkn_" + secrets.token_urlsafe(_TOKEN_BYTES)
+        nonce = "nonce_" + secrets.token_urlsafe(_NONCE_BYTES)
+        await uow.run_sync(
+            lambda tx: _insert_loopback_proof(
+                tx, principal.admin_session_id, token, nonce, proof_key, now
+            )
+        )
+        return principal, token, nonce
+
+    async def verify_once(self, request: LoopbackProofRequest) -> LoopbackProofVerification:
+        qualifier = self._owner_lockout_qualification
+        if qualifier is None:
+            now = _aware_now(self._clock)
+            async with self._uow_factory() as uow:
+                result = await self._verify_loopback_in_uow(
+                    uow, request, now, require_unmatched=True
+                )
+                await uow.commit()
+        else:
+            result = await self._verify_scoped_loopback(request, qualifier)
+        return LoopbackProofVerification(principal=result.principal, next_nonce=result.next_nonce)
+
+    async def _verify_scoped_loopback(
+        self, request: LoopbackProofRequest, qualifier: OwnerLockoutQualificationService
+    ) -> _VerifiedLoopbackTransition:
+        with qualifier.acquire() as lease:
+            original = self._uow_factory()
+            lease.bind_original(original)
+            primary: BaseException | None = None
+            result: _VerifiedLoopbackTransition | None = None
+            try:
+                await original.__aenter__()
+                verified_at = _aware_now(self._clock)
+                result = await self._verify_loopback_in_uow(
+                    original, request, verified_at, require_unmatched=False
+                )
+                observed = _aware_now(self._clock)
+                receipt = await qualifier.qualify_in_uow(
+                    original,
+                    lease,
+                    principal=result.principal,
+                    verification=result.verification,
+                    proof_public_key_p256_jwk_json=result.proof_public_key_p256_jwk_json,
+                    next_nonce_sha256=hashlib.sha256(result.next_nonce.encode("ascii")).digest(),
+                    verified_at=verified_at,
+                    now=observed,
+                )
+                if receipt is not None:
+                    final = _aware_now(self._clock)
+                    qualifier.require_time(
+                        result.principal, result.verification, now=final, not_before=observed
+                    )
+                    await original.admin_sessions.require_principal_in_uow(result.principal, final)
+                    principal = result.principal
+                    await original.run_sync(
+                        lambda tx: _require_webauthn_session_authority(
+                            tx, principal=principal, relying_party=self._rp, now=final
+                        )
+                    )
+                    terminal = _aware_now(self._clock)
+                    qualifier.require_time(
+                        result.principal, result.verification, now=terminal, not_before=final
+                    )
+                await original.commit()
+            except BaseException as error:
+                primary = error
+            primary = await lease.close_original(original, primary)
+            outcome = original.transaction_outcome
+            if (
+                not original.terminal_release_complete
+                or outcome is None
+                or not outcome.exit_complete
+            ):
+                if primary is None:
+                    primary = RuntimeError("owner_lockout_original_cleanup_incomplete")
+            elif primary is None and outcome.state != "committed":
+                primary = RuntimeError("owner_lockout_terminal_outcome_unresolved")
+            if primary is not None:
+                raise primary.with_traceback(primary.__traceback__)
+            if result is None:
+                raise RuntimeError("owner_lockout_proof_result_missing")
+            return result
+
+    async def _verify_loopback_in_uow(
+        self,
+        uow: Any,
+        request: LoopbackProofRequest,
+        now: datetime,
+        *,
+        require_unmatched: bool,
+    ) -> _VerifiedLoopbackTransition:
+        token_hash = hashlib.sha256(request.token.encode("ascii")).digest()
+        session = await uow.run_sync(lambda tx: _load_loopback_proof(tx, token_hash, now))
+        if require_unmatched:
             await uow.run_sync(
-                lambda tx: _rotate_loopback_nonce(
-                    tx,
-                    token_hash=verified.token_sha256,
-                    current_nonce_sha256=session["current_nonce_sha256"],
-                    next_nonce=next_nonce,
-                    jti_sha256=verified.jti_sha256,
-                    now=now,
-                    expires_at=session["absolute_expires_at"],
+                lambda tx: _require_no_unqualified_lockout_proof(
+                    tx, session["principal"].admin_session_id
                 )
             )
-            principal = await uow.admin_sessions.require_principal_in_uow(
-                session["principal"],
-                now,
+        verifier = LoopbackDpopVerifier(
+            proof_public_key_p256_jwk_json=session["proof_public_key_p256_jwk_json"]
+        )
+        try:
+            verified = verifier.verify(
+                request,
+                expected_nonce_sha256=session["current_nonce_sha256"],
+                now=now,
             )
-            await uow.run_sync(
-                lambda tx: _require_webauthn_session_authority(
-                    tx,
-                    principal=principal,
-                    relying_party=self._rp,
-                    now=now,
-                )
+        except LoopbackDpopRejected as error:
+            raise PermissionError("loopback_dpop_rejected") from error
+        next_nonce = "nonce_" + secrets.token_urlsafe(_NONCE_BYTES)
+        await uow.run_sync(
+            lambda tx: _rotate_loopback_nonce(
+                tx,
+                token_hash=verified.token_sha256,
+                current_nonce_sha256=session["current_nonce_sha256"],
+                next_nonce=next_nonce,
+                jti_sha256=verified.jti_sha256,
+                now=now,
+                expires_at=session["absolute_expires_at"],
             )
-            await uow.commit()
-        return LoopbackProofVerification(principal=principal, next_nonce=next_nonce)
+        )
+        principal = await uow.admin_sessions.require_principal_in_uow(session["principal"], now)
+        await uow.run_sync(
+            lambda tx: _require_webauthn_session_authority(
+                tx, principal=principal, relying_party=self._rp, now=now
+            )
+        )
+        return _VerifiedLoopbackTransition(
+            principal=principal,
+            verification=verified,
+            proof_public_key_p256_jwk_json=verifier.public_key_jwk_json,
+            next_nonce=next_nonce,
+        )
 
     async def require_current_loopback_principal(
         self,
         principal: AdminSessionPrincipal,
     ) -> AdminSessionPrincipal:
-        now = _aware_now(self._clock)
+        now = _aware_now(self._clock).astimezone(UTC)
         async with self._uow_factory() as uow:
-            current = cast(
-                AdminSessionPrincipal,
-                await uow.admin_sessions.require_principal_in_uow(principal, now),
-            )
-            await uow.run_sync(
-                lambda tx: _require_webauthn_session_authority(
-                    tx,
-                    principal=current,
-                    relying_party=self._rp,
-                    now=now,
-                )
+            context = OwnerRequestContext(principal=principal)
+            current = await self.require_current_in_uow(
+                uow,
+                context,
+                now,
             )
             await uow.commit()
-            return current
+            return current.principal
+
+    def require_uow_factory(self, factory: object) -> None:
+        if factory is not self._uow_factory:
+            raise TypeError("owner_privacy_factory_mismatch")
+
+    async def require_sole_current_owner_in_uow(
+        self, uow: object, context: OwnerRequestContext, now: datetime
+    ) -> OwnerRequestContext:
+        current = await self.require_current_in_uow(uow, context, now)
+        if type(current) is not OwnerRequestContext or current != context:
+            raise PermissionError("owner_privacy_authority_mismatch")
+        owner = await cast(Any, uow).run_sync(lambda tx: _single_current_owner(tx, now))
+        principal = current.principal
+        if (
+            owner.household_id,
+            owner.subject_id,
+            owner.owner_generation,
+            owner.profile_version,
+        ) != (
+            principal.household_id,
+            principal.subject_id,
+            principal.owner_generation,
+            principal.profile_version,
+        ):
+            raise PermissionError("owner_privacy_authority_mismatch")
+        return current
+
+    async def require_current_in_uow(
+        self,
+        uow: object,
+        context: OwnerRequestContext,
+        now: datetime,
+    ) -> OwnerRequestContext:
+        _require_context(context)
+        now = _require_utc_time(now)
+        current = await cast(Any, uow).admin_sessions.require_principal_in_uow(
+            context.principal,
+            now,
+        )
+        if type(current) is not AdminSessionPrincipal or current != context.principal:
+            raise PermissionError("owner_mutation_authority_mismatch")
+        await cast(Any, uow).run_sync(
+            lambda tx: _require_webauthn_session_authority(
+                tx,
+                principal=current,
+                relying_party=self._rp,
+                now=now,
+            )
+        )
+        return context
 
     async def revoke_loopback_token(self, token: str) -> None:
         now = _aware_now(self._clock)
@@ -391,14 +651,16 @@ class ProductionOwnerPasskeyAuthService:
                 )
             except (KeyError, PermissionError) as error:
                 raise PermissionError("webauthn_step_up_binding_mismatch") from error
-            binding = await uow.run_sync(
-                lambda tx: _binding_for_prepared(
+            authority = await uow.run_sync(
+                lambda tx: _authority_for_prepared(
                     tx,
                     prepared.id,
                     context,
                     request.idempotency_key,
                 )
             )
+            _require_prepared_assurance(authority, AssuranceLevel.PASSKEY_VERIFIED)
+            binding = authority.binding
             credentials = await uow.webauthn_credentials.list_active_for_subject_in_uow(
                 context.principal.household_id,
                 context.principal.subject_id,
@@ -568,17 +830,30 @@ class ProductionOwnerPasskeyAuthService:
         if self._local_authentication is None:
             raise PermissionError("confirmation_unavailable")
         _require_context(context)
-        now = _aware_now(self._clock)
         async with self._uow_factory() as uow:
+            now = _aware_now(self._clock)
             await uow.admin_sessions.require_principal_in_uow(context.principal, now)
-            binding = await uow.run_sync(
-                lambda tx: _binding_for_prepared(
+            try:
+                prepared = await uow.prepared_mutations.require_for_session(
+                    request.prepared_mutation_id,
+                    context.principal.admin_session_id,
+                    request.idempotency_key,
+                    now=now,
+                )
+            except KeyError as error:
+                raise PermissionError("prepared_mutation_required") from error
+            if prepared.state != "open":
+                raise PermissionError("prepared_mutation_required")
+            authority = await uow.run_sync(
+                lambda tx: _authority_for_prepared(
                     tx,
                     request.prepared_mutation_id,
                     context,
                     request.idempotency_key,
                 )
             )
+            _require_prepared_assurance(authority, AssuranceLevel.CONFIRMED)
+            binding = authority.binding
             await uow.rollback()
         challenge = await self._local_authentication.start(
             AuthenticationRequest(
@@ -587,12 +862,15 @@ class ProductionOwnerPasskeyAuthService:
                 requested_assurance=AssuranceLevel.CONFIRMED,
             )
         )
-        grant = await self._local_authentication.verify(
+        grant = await self._local_authentication.verify_owner_prepared_action(
             AuthenticationResponse(
                 challenge_id=challenge.challenge_id,
                 response="CONFIRM",
                 occurred_at=now,
-            )
+            ),
+            context.principal,
+            request.prepared_mutation_id,
+            request.idempotency_key,
         )
         return StepUpGrantView(step_up_grant_id=grant.grant_id, expires_at=grant.expires_at)
 
@@ -606,17 +884,30 @@ class ProductionOwnerPasskeyAuthService:
         _require_context(context)
         if self._local_authentication is None:
             raise PermissionError("pin_step_up_unavailable")
-        now = _aware_now(self._clock)
         async with self._uow_factory() as uow:
+            now = _aware_now(self._clock)
             await uow.admin_sessions.require_principal_in_uow(context.principal, now)
-            binding = await uow.run_sync(
-                lambda tx: _binding_for_prepared(
+            try:
+                prepared = await uow.prepared_mutations.require_for_session(
+                    request.prepared_mutation_id,
+                    context.principal.admin_session_id,
+                    request.idempotency_key,
+                    now=now,
+                )
+            except KeyError as error:
+                raise PermissionError("prepared_mutation_required") from error
+            if prepared.state != "open":
+                raise PermissionError("prepared_mutation_required")
+            authority = await uow.run_sync(
+                lambda tx: _authority_for_prepared(
                     tx,
                     request.prepared_mutation_id,
                     context,
                     request.idempotency_key,
                 )
             )
+            _require_prepared_assurance(authority, AssuranceLevel.PIN_VERIFIED)
+            binding = authority.binding
             await uow.rollback()
         challenge = await self._local_authentication.start(
             AuthenticationRequest(
@@ -625,13 +916,15 @@ class ProductionOwnerPasskeyAuthService:
                 requested_assurance=AssuranceLevel.PIN_VERIFIED,
             )
         )
-        grant = await self._local_authentication.verify_owner_pin(
+        grant = await self._local_authentication.verify_owner_prepared_action(
             AuthenticationResponse(
                 challenge_id=challenge.challenge_id,
                 response=request.pin,
                 occurred_at=now,
             ),
             context.principal,
+            request.prepared_mutation_id,
+            request.idempotency_key,
         )
         return StepUpGrantView(step_up_grant_id=grant.grant_id, expires_at=grant.expires_at)
 
@@ -953,7 +1246,7 @@ class ProductionOwnerPasskeyAuthService:
         _require_context(context)
         now = _aware_now(self._clock)
         async with self._uow_factory() as uow:
-            await uow.admin_sessions.require_principal_in_uow(context.principal, now)
+            await self.require_current_in_uow(uow, context, now)
             records = await uow.webauthn_credentials.list_active_for_subject_in_uow(
                 context.principal.household_id,
                 context.principal.subject_id,
@@ -1163,14 +1456,18 @@ class ProductionOwnerPasskeyAuthService:
         ):
             raise PermissionError("webauthn_challenge_replay")
 
-    async def _load_single_current_owner(self, now: datetime) -> _CurrentOwner:
-        async with self._uow_factory() as uow:
-            owner = cast(
-                _CurrentOwner,
-                await uow.run_sync(lambda tx: _single_current_owner(tx, now)),
+    async def _load_single_current_owner(self, now: datetime) -> tuple[_CurrentOwner, int]:
+        def read(tx: UnitOfWorkProtocol) -> tuple[_CurrentOwner, int]:
+            owner = _single_current_owner(tx, now)
+            generation = read_current_owner_recovery_epoch_in_tx(
+                tx, household_id=owner.household_id, subject_id=owner.subject_id
             )
+            return owner, generation
+
+        async with self._uow_factory() as uow:
+            captured = cast(tuple[_CurrentOwner, int], await uow.run_sync(read))
             await uow.commit()
-            return owner
+            return captured
 
     async def _admit_loopback_auth_request(self, now: datetime) -> None:
         async with self._uow_factory() as uow:
@@ -1342,29 +1639,19 @@ def _admit_webauthn_request(
         raise PermissionError("webauthn_rate_limit_race")
 
 
-def _reserve_webauthn_challenge_slot(
+def _require_webauthn_challenge_slot(
     tx: UnitOfWorkProtocol,
     *,
     household_id: UUID,
     now: datetime,
 ) -> None:
     now_text = utc_storage(now)
-    tx.exec_driver_sql(
-        "DELETE FROM webauthn_challenges WHERE id IN "
-        "(SELECT id FROM webauthn_challenges WHERE expires_at<=? "
-        "ORDER BY expires_at LIMIT ?)",
-        (now_text, _CHALLENGE_CLEANUP_BATCH),
-    )
     rows = (
         tx.exec_driver_sql(
             "SELECT expires_at FROM webauthn_challenges "
             "WHERE household_id=? AND consumed_at IS NULL AND expires_at>? "
             "ORDER BY expires_at LIMIT ?",
-            (
-                str(household_id),
-                now_text,
-                _MAX_OPEN_WEBAUTHN_CHALLENGES + 1,
-            ),
+            (str(household_id), now_text, _MAX_OPEN_WEBAUTHN_CHALLENGES + 1),
         )
         .mappings()
         .all()
@@ -1377,6 +1664,33 @@ def _reserve_webauthn_challenge_slot(
         raise PermissionError("webauthn_challenge_quota_state_invalid")
     if len(expiries) >= _MAX_OPEN_WEBAUTHN_CHALLENGES:
         raise PermissionError("webauthn_challenge_quota_exceeded")
+
+
+def _reserve_webauthn_challenge_slot(
+    tx: UnitOfWorkProtocol,
+    *,
+    household_id: UUID,
+    now: datetime,
+) -> None:
+    now_text = utc_storage(now)
+    tx.exec_driver_sql(
+        "DELETE FROM webauthn_challenges WHERE id IN "
+        "(SELECT challenge.id FROM webauthn_challenges AS challenge "
+        "WHERE challenge.expires_at<=? "
+        "AND NOT EXISTS (SELECT 1 FROM owner_lockout_runs AS run "
+        "WHERE run.registration_challenge_id=challenge.id) "
+        "AND NOT EXISTS (SELECT 1 FROM owner_lockout_login_evidence AS evidence "
+        "WHERE evidence.login_challenge_id=challenge.id) "
+        "AND NOT EXISTS (SELECT 1 FROM owner_lockout_qualifications AS qualification "
+        "WHERE qualification.login_challenge_id=challenge.id) "
+        "AND NOT EXISTS (SELECT 1 FROM owner_lockout_retirement_snapshots AS snapshot, "
+        "json_each(CAST(snapshot.members_json AS TEXT), '$.members') AS member "
+        "WHERE json_extract(member.value, '$.kind')='webauthn_challenges' "
+        "AND json_extract(member.value, '$.locator')=challenge.id) "
+        "ORDER BY challenge.expires_at LIMIT ?)",
+        (now_text, _CHALLENGE_CLEANUP_BATCH),
+    )
+    _require_webauthn_challenge_slot(tx, household_id=household_id, now=now)
 
 
 def _require_passkey_registration_reservation_available(
@@ -1522,6 +1836,27 @@ def _insert_webauthn_session_authority(
     ).rowcount
     if changed != 1:
         raise RuntimeError("webauthn_session_authority_insert_lost_ownership")
+
+
+def _require_no_unqualified_lockout_proof(tx: UnitOfWorkProtocol, admin_session_id: UUID) -> None:
+    if (
+        tx.exec_driver_sql(
+            "SELECT 1 FROM webauthn_session_authorities AS authority "
+            "JOIN owner_lockout_runs AS run ON run.reserved_credential_id=authority.credential_id "
+            "WHERE authority.admin_session_id=? LIMIT 1",
+            (str(admin_session_id),),
+        ).fetchone()
+        is not None
+    ):
+        raise PermissionError("owner_lockout_qualifier_required")
+    if (
+        tx.exec_driver_sql(
+            "SELECT 1 FROM owner_lockout_login_evidence WHERE admin_session_id=? LIMIT 1",
+            (str(admin_session_id),),
+        ).fetchone()
+        is not None
+    ):
+        raise PermissionError("owner_lockout_qualifier_required")
 
 
 def _load_loopback_proof(
@@ -1727,6 +2062,30 @@ def _require_recoverable_passkey_revocation(
         raise PermissionError("last_owner_passkey_required")
 
 
+def _require_login_options_authority(
+    tx: UnitOfWorkProtocol,
+    *,
+    owner: _CurrentOwner,
+    recovery_generation: int,
+    now: datetime,
+) -> None:
+    current_owner = _single_current_owner(tx, now)
+    # Worker results use sealed data-record types; compare authority fields,
+    # not class-sensitive dataclass equality across the async boundary.
+    if (
+        current_owner.household_id != owner.household_id
+        or current_owner.subject_id != owner.subject_id
+        or current_owner.owner_generation != owner.owner_generation
+        or current_owner.profile_version != owner.profile_version
+    ):
+        raise PermissionError("current_owner_authority_required")
+    current = read_current_owner_recovery_epoch_in_tx(
+        tx, household_id=owner.household_id, subject_id=owner.subject_id
+    )
+    if current != recovery_generation:
+        raise PermissionError("owner_lockout_recovery_generation_changed")
+
+
 def _single_current_owner(tx: UnitOfWorkProtocol, now: datetime) -> _CurrentOwner:
     rows = (
         tx.exec_driver_sql(
@@ -1750,6 +2109,17 @@ def _single_current_owner(tx: UnitOfWorkProtocol, now: datetime) -> _CurrentOwne
         owner_generation=int(row["owner_generation"]),
         profile_version=int(row["version"]),
     )
+
+
+def _require_no_unrecorded_lockout_login(tx: UnitOfWorkProtocol, credential_id: UUID) -> None:
+    if (
+        tx.exec_driver_sql(
+            "SELECT 1 FROM owner_lockout_runs WHERE reserved_credential_id=? LIMIT 1",
+            (str(credential_id),),
+        ).fetchone()
+        is not None
+    ):
+        raise PermissionError("owner_lockout_login_recorder_required")
 
 
 def _require_current_owner_credential(
@@ -1802,7 +2172,8 @@ def _consume_credential_step_up_grant(
     )
     changed = tx.exec_driver_sql(
         "UPDATE authentication_grants SET consumed_at=? "
-        "WHERE id=? AND consumed_at IS NULL AND subject_authority_generation=?",
+        "WHERE id=? AND consumed_at IS NULL AND subject_authority_generation=? "
+        "AND revoked_at IS NULL",
         (utc_storage(now), str(grant.grant_id), grant.subject_authority_generation),
     ).rowcount
     if changed != 1:
@@ -1827,7 +2198,8 @@ def _require_credential_step_up_grant(
     row = (
         tx.exec_driver_sql(
             "SELECT id,household_id,subject_id,binding_json,binding_hmac_key_id,binding_hmac,"
-            "assurance,assurance_source,subject_authority_generation,expires_at,consumed_at "
+            "assurance,assurance_source,subject_authority_generation,"
+            "expires_at,consumed_at,revoked_at "
             "FROM authentication_grants WHERE id=?",
             (str(grant_id),),
         )
@@ -1844,6 +2216,8 @@ def _require_credential_step_up_grant(
         binding_root=binding_root,
         binding_key_id=binding_key_id,
     )
+    if grant.revoked_at is not None:
+        raise PermissionError("auth_grant_revoked")
     if grant.consumed_at is not None:
         raise PermissionError("auth_grant_already_consumed")
     if grant.expires_at <= now:
@@ -1883,6 +2257,7 @@ def _credential_step_up_grant_from_row(row: Mapping[str, object]) -> _Credential
             if row.get("consumed_at") is None
             else _time_from_row(row.get("consumed_at"), "auth grant consumed corrupt")
         ),
+        revoked_at=retirement_time_from_row(row, "revoked_at"),
     )
 
 
@@ -1944,12 +2319,20 @@ def _require_credential_grant_binding(
         raise PermissionError("auth_grant_binding_mismatch")
 
 
-def _binding_for_prepared(
+def _require_prepared_assurance(
+    authority: _PreparedActionAuthority,
+    requested: AssuranceLevel,
+) -> None:
+    if not assurance_satisfies(requested, authority.required_assurance):
+        raise PermissionError(f"{authority.required_assurance.value}_assurance_required")
+
+
+def _authority_for_prepared(
     tx: UnitOfWorkProtocol,
     prepared_mutation_id: UUID | None,
     context: OwnerRequestContext,
     idempotency_key: UUID,
-) -> ActionBinding:
+) -> _PreparedActionAuthority:
     if prepared_mutation_id is None:
         raise PermissionError("prepared_mutation_required")
     row = (
@@ -1957,7 +2340,8 @@ def _binding_for_prepared(
             "SELECT proposal.id AS proposal_id,proposal.household_id,proposal.subject_id,"
             "proposal.session_id,proposal.turn_id,proposal.action_name,proposal.resource_type,"
             "proposal.resource_id,proposal.parameter_commitment_key_id,"
-            "proposal.parameter_commitment_hmac,proposal.policy_version,proposal.idempotency_key "
+            "proposal.parameter_commitment_hmac,proposal.policy_version,proposal.idempotency_key,"
+            "proposal.required_assurance "
             "FROM prepared_mutations AS prepared "
             "JOIN action_proposals AS proposal ON proposal.id=prepared.proposal_id "
             "WHERE prepared.id=? AND prepared.admin_session_id=? AND prepared.idempotency_key=? "
@@ -1973,7 +2357,11 @@ def _binding_for_prepared(
     )
     if row is None:
         raise PermissionError("prepared_mutation_required")
-    return ActionBinding(
+    try:
+        required_assurance = AssuranceLevel(row["required_assurance"])
+    except (TypeError, ValueError) as error:
+        raise PermissionError("prepared_action_assurance_invalid") from error
+    binding = ActionBinding(
         household_id=UUID(str(row["household_id"])),
         proposal_id=UUID(str(row["proposal_id"])),
         turn_id=UUID(str(row["turn_id"])),
@@ -1992,6 +2380,7 @@ def _binding_for_prepared(
         session_id=UUID(str(row["session_id"])),
         subject_id=None if row["subject_id"] is None else UUID(str(row["subject_id"])),
     )
+    return _PreparedActionAuthority(binding=binding, required_assurance=required_assurance)
 
 
 def _insert_passkey_grant(
@@ -2215,6 +2604,15 @@ def _aware_now(clock: _Clock) -> datetime:
 def _require_context(context: OwnerRequestContext) -> None:
     if type(context) is not OwnerRequestContext:
         raise TypeError("owner request context must be exact")
+
+
+def _require_utc_time(value: object) -> datetime:
+    if type(value) is not datetime or value.tzinfo is None:
+        raise TypeError("owner authority time must be an aware UTC datetime")
+    offset = value.utcoffset()
+    if offset is None or offset.total_seconds() != 0:
+        raise TypeError("owner authority time must be an aware UTC datetime")
+    return value
 
 
 __all__ = (

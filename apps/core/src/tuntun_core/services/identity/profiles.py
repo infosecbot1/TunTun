@@ -26,6 +26,7 @@ from tuntun_core.services.actions.parameter_binding import (
     profile_persona_parameters,
     profile_revoke_parameters,
 )
+from tuntun_core.services.auth.owner_lockout_ports import OwnerLockoutFamilyQualificationPort
 from tuntun_core.services.identity.consent import ConsentDenied
 from tuntun_core.services.identity.subject_revocation import SubjectAuthorityRevocationCascade
 from tuntun_core.services.transactions.identity_uow import (
@@ -107,6 +108,14 @@ class ProfileCryptoPort(Protocol):
         display_label: str,
     ) -> bytes: ...
 
+    def open_display_label(
+        self,
+        household_id: UUID,
+        subject_id: UUID,
+        profile_version: int,
+        encrypted_display_label: bytes,
+    ) -> str: ...
+
     def seal_traits(
         self,
         household_id: UUID,
@@ -152,7 +161,14 @@ class ProfileService:
         parameter_verifier: ActionParameterBindingVerifier,
         action_binding_verifier: ActionBindingVerifier,
         clock: ClockPort,
+        *,
+        lockout_family: OwnerLockoutFamilyQualificationPort,
     ) -> None:
+        if not callable(getattr(lockout_family, "require_uow_factory", None)) or not callable(
+            getattr(lockout_family, "require_lockout_recovery_qualified_in_uow", None)
+        ):
+            raise TypeError("owner_lockout_family_guard_required")
+        lockout_family.require_uow_factory(uow_factory)
         self._uow_factory = uow_factory
         self._scope = mutation_scope
         self._audit = audit_ledger
@@ -162,6 +178,7 @@ class ProfileService:
         self._parameters = parameter_verifier
         self._bindings = action_binding_verifier
         self._clock = clock
+        self._lockout_family = lockout_family
 
     async def create(self, command: CreateProfile, auth: AuthContext) -> Profile:
         if command.profile_class not in {ProfileClass.ADULT, ProfileClass.K2, ProfileClass.N1}:
@@ -187,6 +204,17 @@ class ProfileService:
             auth.subject_id,
             now,
         )
+        await self._lockout_family.require_lockout_recovery_qualified_in_uow(
+            uow,
+            household_id=command.household_id,
+            owner_subject_id=auth.subject_id,
+            now=now,
+        )
+        checked_at = self._clock.now()
+        if checked_at < now:
+            raise PermissionError("owner_lockout_family_clock_regressed")
+        now = checked_at
+        require_fresh_passkey(auth, command.action_binding, now, self._bindings)
         encrypted_display_label = self._profile_crypto.seal_display_label(
             command.household_id,
             command.subject_id,
@@ -338,6 +366,10 @@ class ProfileService:
             raise PermissionError("profile_persona_household_mismatch")
         if profile.profile_class is not command.target_profile_class:
             raise PermissionError("profile_persona_target_class_changed")
+        if not profile.active or profile.revoked_at is not None:
+            raise PermissionError("current_active_subject_required")
+        if profile.version != command.expected_version:
+            raise StaleProfileVersion("stale_profile_version")
         self._require_persona_authority(profile, command)
         if command.traits is not None:
             await self._consents.require_current_in_uow(
@@ -357,12 +389,25 @@ class ProfileService:
         else:
             encrypted = None
             operation = "clear"
+        label = self._profile_crypto.open_display_label(
+            profile.household_id,
+            profile.id,
+            profile.version,
+            profile.encrypted_display_label,
+        )
+        next_label = self._profile_crypto.seal_display_label(
+            profile.household_id,
+            profile.id,
+            profile.version + 1,
+            label,
+        )
         try:
             updated = await uow.profiles.update_persona_expected_version(
                 profile.id,
                 command.expected_version,
                 encrypted,
                 now,
+                encrypted_display_label=next_label,
             )
         except RuntimeError as error:
             if "stale" in str(error).casefold() or "version" in str(error).casefold():

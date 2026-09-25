@@ -46,6 +46,7 @@ from scripts.evidence import (
     signed_envelope_sha256,
 )
 from scripts.verify_tag import SubprocessGitRunner, TagSignerRegistry, TagVerification, verify_tag
+from scripts.release_async import drain
 
 EVIDENCE_PATH_ROLES = {
     "security": "security_evidence",
@@ -579,10 +580,10 @@ async def _maybe_await(value: object) -> object:
 
 def _default_evidence_verifier() -> EvidenceVerifier:
     try:
-        from scripts.release_evidence_gate import verify_evidence_set
+        from scripts.release_evidence_async import verify_evidence_set_async
     except ImportError as error:
-        raise RuntimeError("Task 8 evidence verifier is unavailable") from error
-    return cast(EvidenceVerifier, verify_evidence_set)
+        raise RuntimeError("async release evidence verifier is unavailable") from error
+    return cast(EvidenceVerifier, verify_evidence_set_async)
 
 
 def _default_p1r0_verifier() -> P1R0Verifier:
@@ -728,6 +729,21 @@ def _load_composition() -> object:
     return load_release_ceremony_composition()
 
 
+def _candidate_identity(path: Path, schema: Mapping[str, Any]) -> tuple[str, str]:
+    candidate = parse_control_json(path, max_bytes=_MAX_JSON_BYTES, require_canonical=True)
+    jsonschema.Draft202012Validator(
+        schema,
+        format_checker=jsonschema.FormatChecker(),
+    ).validate(candidate)
+    if (
+        not isinstance(candidate, Mapping)
+        or type(candidate.get("version")) is not str
+        or type(candidate.get("commit")) is not str
+    ):
+        raise ValueError("candidate identity invalid")
+    return candidate["version"], candidate["commit"]
+
+
 def _composition_signer(composition: object, service: str, purpose: str, now: datetime) -> Any:
     class Clock:
         def now(self) -> datetime:
@@ -736,11 +752,13 @@ def _composition_signer(composition: object, service: str, purpose: str, now: da
     return cast(Any, composition).signer(service, purpose, Clock())
 
 
-async def _run_release_gate(args: argparse.Namespace) -> int:
+async def _run_release_gate(args: argparse.Namespace) -> SignedEvidence:
     now = datetime.now(UTC)
     schema = parse_control_json(args.candidate_schema, max_bytes=262_144, require_canonical=False)
     if not isinstance(schema, dict):
         raise ValueError("candidate schema invalid")
+    jsonschema.Draft202012Validator.check_schema(schema)
+    current_candidate = _candidate_identity(args.candidate, schema)
     evidence_schemas = load_evidence_schemas(
         Path("."),
         args.evidence_schema_paths,
@@ -750,32 +768,105 @@ async def _run_release_gate(args: argparse.Namespace) -> int:
 
     signer_registry = SignerRegistry.load(args.signer_registry_schema, args.signer_registry)
     composition = _load_composition()
-    candidate, p1r0 = await verify_candidate(
-        args.candidate,
-        schema,
-        evidence_schemas,
-        signer_registry,
-        now,
-        composition,
-        getattr(composition, "p1r0_receipt_verifier", lambda: object())(),
-        getattr(composition, "p1r0_binding_context", lambda: object())(),
-    )
-    tag_registry = TagSignerRegistry.load(args.tag_signers_schema, args.tag_signers)
-    tag = verify_tag(
-        args.tag,
-        args.version,
-        candidate.commit,
-        tag_registry,
-        now,
-        SubprocessGitRunner(),
-    )
-    decision = decide(candidate, p1r0, tag, args.installed_commit)
-    if not decision.allowed:
-        raise PermissionError("release gate failed: " + ",".join(decision.failures))
-    signer = _composition_signer(composition, args.publication_signer_service, "publication", now)
-    authorization = signer.sign(_authorization_payload(candidate, tag, args.installed_commit, now))
-    _write_signed_evidence(args.output, authorization)
-    return 0
+    try:
+        from scripts.evidence_schema_paths import load_evidence_schema_paths
+
+        schema_paths = load_evidence_schema_paths(
+            args.evidence_schema_paths,
+            args.evidence_schema_paths_schema,
+        )
+        composition.require_release_schema_paths(schema_paths)
+        composition.require_signer_registry_paths(
+            args.signer_registry,
+            args.signer_registry_schema,
+        )
+        dependencies = composition.async_release_verification_dependencies(
+            current_candidate=current_candidate,
+            now=now,
+        )
+        receipt_verifier = composition.p1r0_receipt_verifier(
+            current_candidate=current_candidate,
+        )
+        binding_context = composition.p1r0_binding_context()
+        candidate, p1r0 = await verify_candidate(
+            args.candidate,
+            schema,
+            evidence_schemas,
+            signer_registry,
+            now,
+            dependencies,
+            receipt_verifier,
+            binding_context,
+        )
+        if (candidate.version, candidate.commit) != current_candidate:
+            raise ValueError("candidate identity changed during verification")
+        tag_registry = TagSignerRegistry.load(args.tag_signers_schema, args.tag_signers)
+        tag = verify_tag(
+            args.tag,
+            args.version,
+            candidate.commit,
+            tag_registry,
+            now,
+            SubprocessGitRunner(),
+        )
+        decision = decide(candidate, p1r0, tag, args.installed_commit)
+        if not decision.allowed:
+            raise PermissionError("release gate failed: " + ",".join(decision.failures))
+        await asyncio.sleep(0)
+        signer = _composition_signer(
+            composition,
+            args.publication_signer_service,
+            "publication",
+            now,
+        )
+        authorization = signer.sign(
+            _authorization_payload(candidate, tag, args.installed_commit, now)
+        )
+        await asyncio.sleep(0)
+    except BaseException as primary:
+        try:
+            await drain(composition.aclose())
+        except BaseException as cleanup:
+            raise primary from cleanup
+        raise
+    await drain(composition.aclose())
+    return authorization
+
+
+async def _run_record_verified_draft(
+    args: argparse.Namespace,
+    authorization: VerifiedPublicationAuthorization,
+    hashes: Mapping[str, Any],
+    assets: Mapping[str, Any],
+    now: datetime,
+) -> SignedEvidence:
+    composition = _load_composition()
+    try:
+        await asyncio.sleep(0)
+        signer = _composition_signer(
+            composition,
+            args.publication_signer_service,
+            "publication",
+            now,
+        )
+        receipt = record_verified_draft(
+            authorization,
+            args.draft_release_id,
+            args.draft_tag,
+            cast(Mapping[str, str], hashes),
+            cast(Mapping[str, Mapping[str, Any]], assets),
+            signer,
+            now,
+        )
+        await asyncio.sleep(0)
+    except BaseException as primary:
+        try:
+            await drain(cast(Any, composition).aclose())
+        except BaseException as cleanup:
+            raise primary from cleanup
+        raise
+    await drain(cast(Any, composition).aclose())
+    return receipt
 
 
 def _build_parser() -> argparse.ArgumentParser:
@@ -872,21 +963,14 @@ def main(argv: tuple[str, ...] | None = None) -> int:
             raise ValueError("draft receipt inputs invalid")
         now = datetime.now(UTC)
         authorization = _read_verified_publication_authorization(args, now)
-        composition = _load_composition()
-        signer = _composition_signer(
-            composition,
-            args.publication_signer_service,
-            "publication",
-            now,
-        )
-        receipt = record_verified_draft(
-            authorization,
-            args.draft_release_id,
-            args.draft_tag,
-            cast(Mapping[str, str], hashes),
-            cast(Mapping[str, Mapping[str, Any]], assets),
-            signer,
-            now,
+        receipt = asyncio.run(
+            _run_record_verified_draft(
+                args,
+                authorization,
+                hashes,
+                assets,
+                now,
+            )
         )
         _write_signed_evidence(args.output, receipt)
         return 0
@@ -905,7 +989,9 @@ def main(argv: tuple[str, ...] | None = None) -> int:
         print("publication-record: PASS")
         return 0
     _require_default_args(args)
-    return asyncio.run(_run_release_gate(args))
+    authorization = asyncio.run(_run_release_gate(args))
+    _write_signed_evidence(args.output, authorization)
+    return 0
 
 
 if __name__ == "__main__":

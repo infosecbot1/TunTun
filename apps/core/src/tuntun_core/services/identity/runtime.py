@@ -1,11 +1,9 @@
 from __future__ import annotations
 
-import asyncio
 import hmac
 import json
 import re
 from contextlib import AbstractAsyncContextManager
-from contextvars import ContextVar, Token
 from dataclasses import dataclass
 from types import MappingProxyType, TracebackType
 from typing import Literal, Protocol, cast
@@ -19,6 +17,8 @@ from tuntun_contracts.commitments import commit_private
 from tuntun_contracts.policy import AuthContext
 from tuntun_contracts.ports import PolicyEnginePort
 from tuntun_core.services.audit.ledger import AsyncAuditLedger
+from tuntun_core.services.auth.local_presence import LocalPresenceService
+from tuntun_core.services.auth.recovery import RecoveryService
 from tuntun_core.services.identity.consent import (
     AuthenticationPort,
     ConsentService,
@@ -36,6 +36,10 @@ from tuntun_core.services.providers.consent_guard import (
     ConsentHmacVerifier,
 )
 from tuntun_core.services.transactions.identity_uow import IdentityUnitOfWork
+from tuntun_core.services.transactions.mutation_scope import (
+    MutationScopeAuthority,
+    MutationScopeToken,
+)
 
 _KEY_ID_PATTERN = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_.:-]{7,127}$", flags=re.ASCII)
 _TASK1_SECRET_MATERIAL_SLOTS = MappingProxyType(
@@ -157,12 +161,6 @@ def _require_task1_key_id(value: object) -> str:
 
 
 @dataclass(frozen=True, slots=True)
-class _ActiveIdentityScope:
-    uow: IdentityUnitOfWork
-    owner: asyncio.Task[object]
-
-
-@dataclass(frozen=True, slots=True)
 class Task1IdentityMutationServices:
     profiles: ProfileService
     consents: ConsentService
@@ -174,6 +172,8 @@ class Task1IdentityMutationServices:
     consent_evidence: ConsentEvidenceService
     consent_hmac_verifier: ConsentHmacVerifier
     authentication: AuthenticationPort
+    local_presence: LocalPresenceService
+    recovery: RecoveryService
     policy: PolicyEnginePort
     audit_ledger: IdentityAuditLedger
 
@@ -185,40 +185,22 @@ class IdentityUnitOfWorkContextFactory(Protocol):
 class SqlIdentityMutationScope:
     def __init__(self, uow_factory: IdentityUnitOfWorkContextFactory) -> None:
         self._uow_factory = uow_factory
-        self._active: ContextVar[_ActiveIdentityScope | None] = ContextVar(
-            f"task1_identity_active_uow_{id(self)}",
-            default=None,
-        )
+        self._authority = MutationScopeAuthority(uow_factory, kind="identity")
 
     def open(self) -> AbstractAsyncContextManager[IdentityUnitOfWork]:
         return _SqlIdentityMutationContext(self)
 
     def require_active_uow(self) -> IdentityUnitOfWork:
-        active = self._active.get()
-        current = asyncio.current_task()
-        if active is None or current is None or active.owner is not current:
-            raise RuntimeError("no active atomic mutation scope")
-        return active.uow
+        return cast(IdentityUnitOfWork, self._authority.require_active_uow())
 
     def _reject_nested_active(self) -> None:
-        current = asyncio.current_task()
-        if current is None:
-            raise RuntimeError("identity mutation scope requires an asyncio task")
-        active = self._active.get()
-        if active is not None and active.owner is current:
-            raise RuntimeError("nested identity mutation scope")
+        self._authority.reject_active()
 
-    def _set_active(self, uow: IdentityUnitOfWork) -> Token[_ActiveIdentityScope | None]:
-        current = asyncio.current_task()
-        if current is None:
-            raise RuntimeError("identity mutation scope requires an asyncio task")
-        active = self._active.get()
-        if active is not None and active.owner is current:
-            raise RuntimeError("nested identity mutation scope")
-        return self._active.set(_ActiveIdentityScope(uow, current))
+    def _set_active(self, uow: IdentityUnitOfWork) -> MutationScopeToken:
+        return self._authority.activate(uow)
 
-    def _clear_active(self, token: Token[_ActiveIdentityScope | None]) -> None:
-        self._active.reset(token)
+    def _clear_active(self, token: MutationScopeToken) -> None:
+        self._authority.clear(token)
 
     def _open_uow(self) -> AbstractAsyncContextManager[IdentityUnitOfWork]:
         return self._uow_factory()
@@ -229,7 +211,7 @@ class _SqlIdentityMutationContext:
         self._scope = scope
         self._context: AbstractAsyncContextManager[IdentityUnitOfWork] | None = None
         self._uow: IdentityUnitOfWork | None = None
-        self._token: Token[_ActiveIdentityScope | None] | None = None
+        self._token: MutationScopeToken | None = None
 
     async def __aenter__(self) -> IdentityUnitOfWork:
         self._scope._reject_nested_active()

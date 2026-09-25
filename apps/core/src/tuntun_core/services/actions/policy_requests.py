@@ -2,8 +2,9 @@ from __future__ import annotations
 
 from pydantic import ValidationError
 from tuntun_contracts.actions import ValidatedActionProposal
-from tuntun_contracts.policy import AuthContext, PolicyRequest
+from tuntun_contracts.policy import AssuranceLevel, AuthContext, PolicyRequest
 from tuntun_core.services.policy.action_registry import ActionRegistry
+from tuntun_core.services.policy.assurance import assurance_satisfies
 
 from .parameter_binding import ActionBindingVerifier
 
@@ -42,10 +43,17 @@ class ActionPolicyRequestFactory:
             raise PermissionError("unknown_action")
         if proposal.binding.policy_version != rule.version:
             raise PermissionError("policy_version_changed")
+        try:
+            proposal_floor = AssuranceLevel(proposal.required_assurance)
+        except (TypeError, ValueError) as exc:
+            raise PermissionError("invalid_proposal_required_assurance") from exc
+        if not assurance_satisfies(proposal_floor, rule.assurance):
+            raise PermissionError("proposal_required_assurance_below_registry_floor")
         return PolicyRequest(
             household_id=proposal.binding.household_id,
             subject_id=revalidated_auth.subject_id,
             action=proposal.draft,
             requested_risk=rule.risk,
             assurance=revalidated_auth.assurance,
+            proposal_required_assurance=proposal_floor,
         )

@@ -129,6 +129,11 @@ def _operational_error(
     return OperationalError("BEGIN IMMEDIATE", (), original)
 
 
+class _ScriptedDriverProxy:
+    def __init__(self) -> None:
+        self.driver_connection = object()
+
+
 class _ScriptedConnection:
     def __init__(
         self,
@@ -147,6 +152,7 @@ class _ScriptedConnection:
         self.rollback_count = 0
         self.close_count = 0
         self.closed = False
+        self.connection = _ScriptedDriverProxy()
 
     def exec_driver_sql(
         self,
@@ -337,7 +343,8 @@ def test_retry_sleeper_failure_retains_connection_until_close_retry() -> None:
         uow.__enter__()
 
     assert raised.value is sleep_error
-    assert any("close failure" in note for note in getattr(raised.value, "__notes__", ()))
+    assert "additional unit-of-work cleanup failure (close)" in raised.value.__notes__
+    assert "synthetic close failure" not in " ".join(raised.value.__notes__)
     assert not connection.closed
     uow.close()
     assert connection.closed
@@ -359,7 +366,8 @@ def test_exhausted_busy_error_survives_a_secondary_close_failure() -> None:
     assert connection.begin_count == 4
     assert connection.close_count == 1
     assert not connection.closed
-    assert any("close failure" in note for note in getattr(raised.value, "__notes__", ()))
+    assert "additional unit-of-work cleanup failure (close)" in raised.value.__notes__
+    assert "synthetic close failure" not in " ".join(raised.value.__notes__)
     uow.close()
     assert connection.closed
     assert connection.close_count == 2
@@ -381,8 +389,10 @@ def test_body_error_survives_rollback_and_close_failures() -> None:
 
     assert raised.value is body_error
     notes = getattr(raised.value, "__notes__", ())
-    assert any("rollback failure" in note for note in notes)
-    assert any("close failure" in note for note in notes)
+    assert "additional unit-of-work cleanup failure (rollback)" in notes
+    assert "synthetic rollback failure" not in " ".join(notes)
+    assert "additional unit-of-work cleanup failure (close)" in notes
+    assert "synthetic close failure" not in " ".join(notes)
     assert connection.rollback_count == 1
     assert connection.close_count == 1
     assert not connection.closed
@@ -390,6 +400,46 @@ def test_body_error_survives_rollback_and_close_failures() -> None:
     assert connection.rollback_count == 1
     assert connection.close_count == 2
     assert connection.closed
+
+
+@pytest.mark.parametrize("stage", ("entry", "rollback", "close"))
+@pytest.mark.parametrize("overridden_hook", (False, True))
+def test_native_secondary_notes_are_opaque_without_user_hooks(stage, overridden_hook) -> None:
+    conversions = []
+
+    class Secondary(RuntimeError):
+        def __str__(self):
+            conversions.append(True)
+            return "unique-native-secondary-secret"
+
+    class Primary(ValueError):
+        def add_note(self, note):
+            if overridden_hook:
+                raise AssertionError("primary note hook must not run")
+            super().add_note(note)
+
+    primary = Primary("selected primary")
+    secondary = Secondary()
+    connection = _ScriptedConnection(
+        [primary] if stage == "entry" else [None],
+        rollback_outcomes=[secondary] if stage == "rollback" else [],
+        close_outcomes=[secondary, None] if stage != "rollback" else [],
+    )
+    uow, _ = _scripted_uow(connection)
+    try:
+        with pytest.raises(Primary) as caught:
+            if stage == "entry":
+                uow.__enter__()
+            else:
+                with uow:
+                    raise primary
+        assert caught.value is primary
+        action = "rollback" if stage == "rollback" else "close"
+        assert primary.__notes__ == [f"additional unit-of-work cleanup failure ({action})"]
+        assert "unique-native-secondary-secret" not in " ".join(primary.__notes__)
+        assert conversions == []
+    finally:
+        uow.close()
 
 
 def test_explicit_rollback_failure_poisoned_unit_of_work_cannot_commit() -> None:
@@ -425,8 +475,10 @@ def test_commit_error_survives_exit_cleanup_failures() -> None:
 
     assert raised.value is commit_error
     notes = getattr(raised.value, "__notes__", ())
-    assert any("rollback failure" in note for note in notes)
-    assert any("close failure" in note for note in notes)
+    assert "additional unit-of-work cleanup failure (rollback)" in notes
+    assert "synthetic rollback failure" not in " ".join(notes)
+    assert "additional unit-of-work cleanup failure (close)" in notes
+    assert "synthetic close failure" not in " ".join(notes)
     assert connection.commit_count == 1
     assert connection.rollback_count == 1
     assert connection.close_count == 1

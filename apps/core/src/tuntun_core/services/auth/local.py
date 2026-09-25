@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import asyncio
+import base64
 import hashlib
 import hmac
 import json
@@ -11,7 +12,7 @@ from concurrent.futures import Future, ThreadPoolExecutor
 from dataclasses import dataclass
 from datetime import datetime, timedelta
 from functools import partial
-from typing import Any, Literal, Protocol, TypeVar, cast
+from typing import TYPE_CHECKING, Any, Literal, Protocol, TypeVar, cast
 from uuid import UUID, uuid4
 
 import rfc8785
@@ -33,12 +34,16 @@ from tuntun_core.services.actions.parameter_binding import (
     ActionParameterBindingVerifier,
     access_change_parameters,
 )
+from tuntun_core.services.auth.persistence import retirement_time_from_row
 from tuntun_core.services.storage_time import parse_utc_storage, utc_storage
 from tuntun_core.services.transactions.identity_uow import (
     IdentityUnitOfWork,
     IdentityUnitOfWorkFactory,
 )
 from tuntun_core.services.transactions.protocols import UnitOfWorkProtocol
+
+if TYPE_CHECKING:
+    from tuntun_core.services.actions.approval_history import ActionApprovalClosurePort
 
 LocalCredentialFactor = Literal["pin", "passkey", "recovery"]
 LocalCredentialCapability = Literal["owner_admin", "adult_self_consent", "profile_persona"]
@@ -140,8 +145,10 @@ class _GrantState:
     recovery_owner_generation: int | None
     recovery_profile_version: int | None
     recovery_subject_authority_generation: int | None
+    issued_at: datetime
     expires_at: datetime
     consumed_at: datetime | None
+    revoked_at: datetime | None
 
 
 @dataclass(frozen=True, slots=True)
@@ -193,6 +200,9 @@ class _OwnerSessionAuthority:
 class ActionAuthoritySubjectRevocationHandler:
     family = "action_authorities"
 
+    def __init__(self, *, closures: ActionApprovalClosurePort) -> None:
+        self._closures = closures
+
     async def revoke_in_uow(
         self,
         uow: IdentityUnitOfWork,
@@ -203,15 +213,34 @@ class ActionAuthoritySubjectRevocationHandler:
         reason: str,
         now: datetime,
     ) -> None:
-        del through_generation, reason
-        await uow.run_sync(
-            lambda tx: _revoke_local_auth_authorities(
+        if type(household_id) is not UUID or type(subject_id) is not UUID:
+            raise TypeError("exact action authority revocation identifiers required")
+        if type(through_generation) is not int:
+            raise TypeError("exact action authority revocation generation required")
+        if through_generation < 1:
+            raise ValueError("positive action authority revocation generation required")
+        if type(now) is not datetime:
+            raise TypeError("exact action authority revocation time required")
+        if now.tzinfo is None or now.utcoffset() != timedelta(0):
+            raise ValueError("UTC action authority revocation time required")
+        del reason
+
+        def revoke_and_close(tx: UnitOfWorkProtocol) -> None:
+            _revoke_local_auth_authorities(
                 tx,
                 household_id=household_id,
                 subject_id=subject_id,
                 now=now,
             )
-        )
+            self._closures.close_pending_actor_requests_in_tx(
+                tx,
+                household_id=household_id,
+                actor_subject_id=subject_id,
+                through_generation=through_generation,
+                closed_at=now,
+            )
+
+        await uow.run_sync(revoke_and_close)
 
 
 async def _acquire_argon2id_admission() -> None:
@@ -261,6 +290,10 @@ class LocalAuthenticationService:
         self._secret_key_id = _require_key_id(secret_key_id, "auth secret")
         self._binding_root = _require_hmac_root(binding_root, "auth binding")
         self._binding_key_id = _require_key_id(binding_key_id, "auth binding")
+
+    def require_uow_factory(self, factory: object) -> None:
+        if factory is not self._uow_factory:
+            raise TypeError("owner_lockout_authentication_factory_mismatch")
 
     async def _provision_bootstrap_credential(
         self,
@@ -437,6 +470,95 @@ class LocalAuthenticationService:
             await uow.commit()
         return grant
 
+    async def verify_owner_prepared_action(
+        self,
+        response: AuthenticationResponse,
+        principal: AdminSessionPrincipal,
+        prepared_mutation_id: UUID,
+        idempotency_key: UUID,
+    ) -> AuthGrant:
+        if type(response) is not AuthenticationResponse:
+            raise TypeError("authentication response must be exact")
+        if type(principal) is not AdminSessionPrincipal:
+            raise TypeError("owner principal must be exact")
+        if type(prepared_mutation_id) is not UUID or type(idempotency_key) is not UUID:
+            raise TypeError("prepared mutation scope must use exact UUIDs")
+        snapshot = await self._verification_snapshot(response, self._clock.now())
+        async with self._uow_factory() as preflight:
+            await self._require_owner_prepared_action_in_uow(
+                preflight,
+                principal,
+                prepared_mutation_id,
+                idempotency_key,
+                snapshot.challenge,
+                self._clock.now(),
+            )
+            await preflight.rollback()
+        verification = await self._verification_outside_transaction(snapshot, response)
+        async with self._uow_factory() as uow:
+            final_now = self._clock.now()
+            await self._require_owner_prepared_action_in_uow(
+                uow,
+                principal,
+                prepared_mutation_id,
+                idempotency_key,
+                snapshot.challenge,
+                final_now,
+            )
+            try:
+                grant = await self._verify_snapshot_in_uow(
+                    uow,
+                    response,
+                    final_now,
+                    snapshot=snapshot,
+                    verification=verification,
+                )
+            except PermissionError:
+                await uow.commit()
+                raise
+            await uow.commit()
+        return grant
+
+    async def _require_owner_prepared_action_in_uow(
+        self,
+        uow: IdentityUnitOfWork,
+        principal: AdminSessionPrincipal,
+        prepared_mutation_id: UUID,
+        idempotency_key: UUID,
+        challenge: _ChallengeState,
+        now: datetime,
+    ) -> None:
+        await uow.admin_sessions.require_principal_in_uow(principal, now)
+        await uow.run_sync(lambda tx: _require_exact_owner_principal(tx, principal))
+        try:
+            prepared = await uow.prepared_mutations.require_for_session(
+                prepared_mutation_id,
+                principal.admin_session_id,
+                idempotency_key,
+                now=now,
+            )
+        except KeyError as error:
+            raise PermissionError("prepared_mutation_required") from error
+        if prepared.state != "open":
+            raise PermissionError("prepared_mutation_required")
+        binding = challenge.binding
+        if (
+            prepared.proposal_id != binding.proposal_id
+            or prepared.owner_generation != principal.owner_generation
+            or prepared.profile_version != principal.profile_version
+            or prepared.session_version != principal.session_version
+            or prepared.access_mode != principal.access_mode
+            or prepared.lan_origin_generation is not None
+            or challenge.factor not in {"confirmation", "pin"}
+            or challenge.subject_id != principal.subject_id
+            or challenge.household_id != principal.household_id
+            or binding.subject_id != principal.subject_id
+            or binding.household_id != principal.household_id
+            or binding.idempotency_key != idempotency_key
+        ):
+            raise PermissionError("prepared_mutation_scope_conflict")
+        await uow.run_sync(lambda tx: _require_prepared_proposal_binding(tx, binding, principal))
+
     async def replace_owner_credentials(
         self,
         principal: AdminSessionPrincipal,
@@ -571,8 +693,17 @@ class LocalAuthenticationService:
         grant_id: UUID,
         binding: object,
     ) -> AuthContext:
+        return await self._consume_in_uow_at(uow, grant_id, binding, now=self._clock.now())
+
+    async def _consume_in_uow_at(
+        self,
+        uow: IdentityUnitOfWork,
+        grant_id: UUID,
+        binding: object,
+        *,
+        now: datetime,
+    ) -> AuthContext:
         supplied = _require_action_binding(binding)
-        now = self._clock.now()
         grant = await uow.run_sync(lambda tx: self._load_grant(tx, grant_id))
         if grant is None:
             raise PermissionError("auth_grant_required")
@@ -581,6 +712,8 @@ class LocalAuthenticationService:
             await uow.run_sync(lambda tx: _require_recovery_grant_owner_current(tx, grant))
         if grant.consumed_at is not None:
             raise PermissionError("auth_grant_already_consumed")
+        if now < grant.issued_at:
+            raise PermissionError("auth_grant_not_yet_valid")
         if grant.expires_at <= now:
             raise PermissionError("auth_grant_expired")
         try:
@@ -1048,7 +1181,7 @@ class LocalAuthenticationService:
                     "SELECT id,challenge_id,household_id,subject_id,binding_json,"
                     "binding_hmac_key_id,"
                     "binding_hmac,assurance,assurance_source,subject_authority_generation,"
-                    "issued_at,expires_at,consumed_at "
+                    "issued_at,expires_at,consumed_at,revoked_at "
                     "FROM authentication_grants WHERE challenge_id=?",
                     (str(challenge_id),),
                 )
@@ -1424,7 +1557,7 @@ class LocalAuthenticationService:
             tx.exec_driver_sql(
                 "SELECT id,household_id,subject_id,binding_json,binding_hmac_key_id,"
                 "binding_hmac,assurance,assurance_source,subject_authority_generation,"
-                "expires_at,consumed_at "
+                "issued_at,expires_at,consumed_at,revoked_at "
                 "FROM authentication_grants WHERE id=?",
                 (str(grant_id),),
             )
@@ -1442,6 +1575,8 @@ class LocalAuthenticationService:
                 grant.binding_hmac_key_id,
                 grant.binding_hmac,
             )
+        if grant.revoked_at is not None:
+            raise PermissionError("auth_grant_revoked")
         return grant
 
     def _require_recovery_grant_integrity(self, grant: _GrantState) -> None:
@@ -1685,6 +1820,13 @@ def _grant_from_row(row: Mapping[str, Any]) -> _GrantState:
         ) = _recovery_grant_binding_from_blob(row["binding_json"])
     else:
         binding = _binding_from_blob(row["binding_json"])
+    issued_at = parse_utc_storage(str(row["issued_at"]))
+    expires_at = parse_utc_storage(str(row["expires_at"]))
+    consumed_at = None if row["consumed_at"] is None else parse_utc_storage(str(row["consumed_at"]))
+    if issued_at >= expires_at or (
+        consumed_at is not None and not issued_at <= consumed_at < expires_at
+    ):
+        raise PermissionError("auth_grant_time_bounds_invalid")
     return _GrantState(
         grant_id=_uuid(row["id"], "auth grant id corrupt"),
         household_id=_uuid(row["household_id"], "auth grant household corrupt"),
@@ -1698,10 +1840,10 @@ def _grant_from_row(row: Mapping[str, Any]) -> _GrantState:
         recovery_owner_generation=recovery_owner_generation,
         recovery_profile_version=recovery_profile_version,
         recovery_subject_authority_generation=recovery_subject_authority_generation,
-        expires_at=parse_utc_storage(str(row["expires_at"])),
-        consumed_at=(
-            None if row["consumed_at"] is None else parse_utc_storage(str(row["consumed_at"]))
-        ),
+        issued_at=issued_at,
+        expires_at=expires_at,
+        consumed_at=consumed_at,
+        revoked_at=retirement_time_from_row(row, "revoked_at"),
     )
 
 
@@ -1900,6 +2042,42 @@ def _require_exact_owner_principal(
         raise PermissionError("current_owner_authority_required")
 
 
+def _require_prepared_proposal_binding(
+    tx: UnitOfWorkProtocol,
+    binding: ActionBinding,
+    principal: AdminSessionPrincipal,
+) -> None:
+    row = (
+        tx.exec_driver_sql(
+            "SELECT household_id,subject_id,session_id,turn_id,idempotency_key,action_name,"
+            "resource_type,resource_id,policy_version,parameter_commitment_key_id,"
+            "parameter_commitment_hmac,admin_session_id FROM action_proposals WHERE id=?",
+            (str(binding.proposal_id),),
+        )
+        .mappings()
+        .one_or_none()
+    )
+    expected = {
+        "household_id": str(binding.household_id),
+        "subject_id": str(binding.subject_id),
+        "session_id": str(binding.session_id),
+        "turn_id": str(binding.turn_id),
+        "idempotency_key": str(binding.idempotency_key),
+        "action_name": binding.action_name,
+        "resource_type": binding.resource_type,
+        "resource_id": None if binding.resource_id is None else str(binding.resource_id),
+        "policy_version": binding.policy_version,
+        "parameter_commitment_key_id": binding.parameter_commitment.key_id,
+        "parameter_commitment_hmac": base64.b64decode(binding.parameter_commitment.value_b64),
+    }
+    if (
+        row is None
+        or any(row[key] != value for key, value in expected.items())
+        or row["admin_session_id"] not in {None, str(principal.admin_session_id)}
+    ):
+        raise PermissionError("prepared_mutation_scope_conflict")
+
+
 def _require_owner_credential_binding(
     binding: ActionBinding,
     principal: AdminSessionPrincipal,
@@ -2072,7 +2250,8 @@ def _consume_current_grant(
     return int(
         tx.exec_driver_sql(
             "UPDATE authentication_grants SET consumed_at=? "
-            "WHERE id=? AND consumed_at IS NULL AND subject_authority_generation=?",
+            "WHERE id=? AND consumed_at IS NULL AND subject_authority_generation=? "
+            "AND revoked_at IS NULL",
             (
                 utc_storage(now),
                 str(grant.grant_id),

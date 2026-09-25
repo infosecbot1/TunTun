@@ -261,6 +261,7 @@ def _service(
     jobs = _DeletionJobs(profile_id, idempotency_key)
     database = _DatabaseMaintenance()
     service = ProfileDeletionService(
+        source_integrity=_CleanProfileSearchIntegrity(),
         sessions=sessions,
         profile_data=data,
         deletion_jobs=jobs,
@@ -387,3 +388,8 @@ async def test_completed_profile_deletion_clears_all_managed_private_stores() ->
     assert database.checkpoints == 1
     assert jobs.job.state == "complete"
     assert jobs.job.post_deletion_backup_id == outcome.post_deletion_backup_id
+
+
+class _CleanProfileSearchIntegrity:
+    async def require_profile_search_cleanup_complete(self, profile_id: UUID) -> None:
+        assert type(profile_id) is UUID

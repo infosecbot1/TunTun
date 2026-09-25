@@ -7,6 +7,7 @@ import shutil
 import tomllib
 from collections.abc import Iterator
 from contextlib import contextmanager
+from dataclasses import replace
 from datetime import UTC, datetime
 from pathlib import Path, PurePosixPath
 
@@ -93,9 +94,10 @@ def test_repository_live_cloud_resource_bundle_uses_strict_loaders_and_commitmen
         "vosk-small-en-us-0.15",
         "vosk-small-hi-0.22",
     ]
-    assert bundle.offline_prompt_manifest_path == (
-        ROOT / "assets/offline-prompts/manifest.json"
-    ).resolve()
+    assert (
+        bundle.offline_prompt_manifest_path
+        == (ROOT / "assets/offline-prompts/manifest.json").resolve()
+    )
     assert bundle.offline_prompt_manifest.ids == ("confirm", "unavailable", "timer_due")
     assert tuple(item.logical_path for item in bundle.commitments) == tuple(
         sorted(item.logical_path for item in bundle.commitments)
@@ -123,6 +125,24 @@ def test_repository_live_cloud_resource_bundle_uses_strict_loaders_and_commitmen
     )
     assert bundle.model_manifest_sha256 == _sha256(ROOT / "models/manifest.yaml")
     assert bundle.bundle_sha256 != "0" * 64
+
+
+def test_bundle_has_separate_search_reasoning_prompt_provenance() -> None:
+    from tuntun_core.resources.live_cloud_bundle import (
+        load_live_cloud_poc_resource_bundle_from_paths,
+        repository_live_cloud_resource_paths,
+    )
+
+    bundle = load_live_cloud_poc_resource_bundle_from_paths(
+        repository_live_cloud_resource_paths(ROOT)
+    )
+    assert hasattr(bundle, "search_reasoning_prompt_sha256")
+    from tuntun_core.services.search.reasoning_controls import (
+        search_reasoning_prompt_sha256,
+    )
+
+    assert bundle.search_reasoning_prompt_sha256 == search_reasoning_prompt_sha256()
+    assert bundle.prompt_bundle_sha256 == bundle.persona_builder.prompt_bundle_sha256
 
 
 def test_packaged_live_cloud_resource_bundle_materializes_transient_resource_paths(
@@ -186,6 +206,10 @@ def test_packaged_live_cloud_resource_bundle_materializes_transient_resource_pat
         assert bundle.provider_defaults_path.is_file()
         assert bundle.offline_prompt_manifest_path.is_file()
         assert bundle.offline_prompt_manifest.require("timer_due").path.is_file()
+        assert (
+            bundle.search_reasoning_prompt_sha256
+            == live_cloud_bundle.search_reasoning_prompt_sha256()
+        )
 
         manifest = bundle.offline_prompt_manifest
         provider_defaults_path = bundle.provider_defaults_path
@@ -260,6 +284,46 @@ def test_live_cloud_resource_bundle_currentness_is_checked_at_admission_time() -
         bundle.require_current(datetime(2026, 11, 20, tzinfo=UTC))
     with pytest.raises(ValueError, match="live cloud resource currentness timestamp invalid"):
         bundle.require_current(datetime(2026, 9, 9))
+
+
+@pytest.mark.parametrize("value", [None, "0" * 64, "malformed"])
+def test_live_cloud_resource_bundle_rejects_invalid_search_reasoning_prompt_digest(
+    value: object,
+) -> None:
+    from tuntun_core.resources.live_cloud_bundle import (
+        load_live_cloud_poc_resource_bundle_from_paths,
+        repository_live_cloud_resource_paths,
+    )
+
+    bundle = load_live_cloud_poc_resource_bundle_from_paths(
+        repository_live_cloud_resource_paths(ROOT)
+    )
+
+    with pytest.raises(ValueError, match="live cloud resource bundle invalid"):
+        replace(bundle, search_reasoning_prompt_sha256=value)  # type: ignore[arg-type]
+
+
+def test_search_reasoning_control_change_only_updates_separate_digest(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from tuntun_core.resources import live_cloud_bundle
+    from tuntun_core.services.search import reasoning_controls
+
+    paths = live_cloud_bundle.repository_live_cloud_resource_paths(ROOT)
+    before = live_cloud_bundle.load_live_cloud_poc_resource_bundle_from_paths(paths)
+
+    monkeypatch.setattr(
+        reasoning_controls,
+        "_SEARCH_REASONING_SYSTEM_TEXT",
+        reasoning_controls._SEARCH_REASONING_SYSTEM_TEXT + " Public control revision.",
+    )
+    after = live_cloud_bundle.load_live_cloud_poc_resource_bundle_from_paths(paths)
+
+    assert after.search_reasoning_prompt_sha256 != before.search_reasoning_prompt_sha256
+    assert after.prompt_bundle_sha256 == before.prompt_bundle_sha256
+    assert after.bundle_sha256 == before.bundle_sha256
+    assert after.model_manifest_sha256 == before.model_manifest_sha256
+    assert after.commitments == before.commitments
 
 
 def test_live_cloud_resource_bundle_routes_paths_through_existing_strict_loaders(

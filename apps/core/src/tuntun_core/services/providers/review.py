@@ -185,6 +185,26 @@ class ProviderReviewV1(ContractModel):
         return value
 
 
+type ProviderReviewState = Literal[
+    "current",
+    "missing",
+    "stale",
+    "not_yet_valid",
+    "invalid",
+    "unavailable",
+    "drifted",
+    "not_covered",
+]
+
+
+@dataclass(frozen=True, slots=True)
+class ProviderReviewAssessment:
+    state: ProviderReviewState
+    review: ProviderReviewV1 | None
+    reviewed_at: datetime | None
+    next_change_at: datetime | None
+
+
 def _trusted_now(value: datetime) -> datetime:
     if type(value) is not datetime or value.tzinfo is None or value.utcoffset() is None:
         raise PermissionError("provider_review_not_current")
@@ -277,6 +297,131 @@ def _require_current_review_for_identity(
         or identity.admin_key_present is not False
     ):
         raise PermissionError("provider_review_not_current")
+
+
+def _assessment_time(value: datetime) -> datetime:
+    if type(value) is not datetime:
+        raise TypeError("provider review assessment arguments invalid")
+    try:
+        if value.tzinfo is None or value.utcoffset() != timedelta(0):
+            raise TypeError("provider review assessment arguments invalid")
+        return value.astimezone(UTC)
+    except Exception:
+        raise TypeError("provider review assessment arguments invalid") from None
+
+
+def _hard_limit_commitment_is_valid(review: ProviderReviewV1) -> bool:
+    hard_limit = review.provider_hard_limit
+    calculated = hashlib.sha256(
+        canonical_mapping_bytes(hard_limit.committed_settings())
+    ).hexdigest()
+    return hmac.compare_digest(hard_limit.settings_commitment_sha256, calculated)
+
+
+def _exposed_review_digests_are_valid(review: ProviderReviewV1) -> bool:
+    return (
+        review.source_sha256 != "0" * 64
+        and review.provider_hard_limit.dashboard_evidence_sha256 != "0" * 64
+    )
+
+
+def _runtime_identity_representation_is_valid(identity: object) -> bool:
+    if type(identity) is not RuntimeProviderIdentity:
+        return False
+    try:
+        return (
+            type(identity.project_id_commitment_sha256) is str
+            and re.fullmatch(_HEX_SHA256_PATTERN, identity.project_id_commitment_sha256) is not None
+            and type(identity.credential_kind) is str
+            and 1 <= len(identity.credential_kind) <= 128
+            and identity.credential_kind.isascii()
+            and all(0x20 <= ord(character) <= 0x7E for character in identity.credential_kind)
+            and type(identity.admin_key_present) is bool
+            and type(identity.credential_keychain_service) is str
+            and identity.credential_keychain_service == "tuntun.provider.openai"
+            and type(identity.credential_keychain_account) is str
+            and identity.credential_keychain_account == "api-v1"
+        )
+    except AttributeError:
+        return False
+
+
+def assess_openai_review(
+    *,
+    raw: object,
+    updated_at: object,
+    model: str,
+    purpose: str,
+    observed_at: datetime,
+    runtime_identity: RuntimeProviderIdentity | None,
+) -> ProviderReviewAssessment:
+    """Classify stored OpenAI review evidence without reading external state."""
+    configured_routes = {
+        ("cloud_stt", "gpt-transcribe"),
+        ("cloud_reasoning", "gpt-5.6-sol"),
+        ("cloud_tts", "tts-1"),
+    }
+    if (
+        type(model) is not str
+        or type(purpose) is not str
+        or (purpose, model) not in configured_routes
+    ):
+        raise TypeError("provider review assessment arguments invalid")
+    normalized_observed_at = _assessment_time(observed_at)
+    absent = ProviderReviewAssessment("missing", None, None, None)
+    invalid = ProviderReviewAssessment("invalid", None, None, None)
+    if raw is None and updated_at is None:
+        return absent
+    if raw is None or updated_at is None:
+        return invalid
+    try:
+        review = _parse_review(raw)
+        reviewed_at = _parse_storage_timestamp(updated_at)
+    except PermissionError:
+        return invalid
+    expires_at = review.expires_at.astimezone(UTC)
+    try:
+        maximum_expiry = reviewed_at + _REVIEW_MAX_AGE
+    except OverflowError:
+        return invalid
+    if (
+        expires_at <= reviewed_at
+        or expires_at > maximum_expiry
+        or not _hard_limit_commitment_is_valid(review)
+        or not _exposed_review_digests_are_valid(review)
+    ):
+        return invalid
+    if normalized_observed_at < reviewed_at:
+        return ProviderReviewAssessment("not_yet_valid", review, reviewed_at, reviewed_at)
+    if normalized_observed_at >= expires_at:
+        return ProviderReviewAssessment("stale", review, reviewed_at, None)
+    if model not in review.models or purpose not in review.purposes:
+        return ProviderReviewAssessment("not_covered", review, reviewed_at, expires_at)
+    if runtime_identity is None or not _runtime_identity_representation_is_valid(runtime_identity):
+        return ProviderReviewAssessment("unavailable", review, reviewed_at, expires_at)
+    hard_limit = review.provider_hard_limit
+    if (
+        not hmac.compare_digest(
+            hard_limit.project_id_commitment_sha256,
+            runtime_identity.project_id_commitment_sha256,
+        )
+        or hard_limit.runtime_credential_kind != runtime_identity.credential_kind
+        or hard_limit.runtime_admin_key_present is not runtime_identity.admin_key_present
+    ):
+        return ProviderReviewAssessment("drifted", review, reviewed_at, expires_at)
+    try:
+        _require_current_review_for_identity(
+            review,
+            reviewed_at,
+            "openai",
+            model,
+            purpose,
+            normalized_observed_at,
+            runtime_identity,
+        )
+    except PermissionError:
+        return invalid
+    return ProviderReviewAssessment("current", review, reviewed_at, expires_at)
 
 
 def commission_openai_provider_review_for_owner_attended_ceremony(

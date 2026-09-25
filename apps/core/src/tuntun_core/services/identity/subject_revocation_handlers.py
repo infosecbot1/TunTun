@@ -111,6 +111,13 @@ class NetworkRevocationSummaryPort(Protocol):
     reservations_settled_atomically: bool
 
 
+class ProviderRevocationEvidenceQuarantined(Exception):
+    def __init__(self, request: object, reason_code: str) -> None:
+        super().__init__(reason_code)
+        self.request = request
+        self.reason_code = reason_code
+
+
 class ProviderCallsRevocationPort(Protocol):
     async def reconcile_revoked_subject_once(
         self,
@@ -121,15 +128,6 @@ class ProviderCallsRevocationPort(Protocol):
         through_generation: int,
         idempotency_key: UUID,
     ) -> NetworkRevocationSummaryPort: ...
-
-
-class BudgetReservationsRevocationPort(Protocol):
-    async def settle_conservative_once(
-        self,
-        reservation_ids: tuple[UUID, ...],
-        *,
-        idempotency_key: UUID,
-    ) -> None: ...
 
 
 class SearchActiveTaskRegistryPort(Protocol):
@@ -325,14 +323,13 @@ class ProviderRouteRevocationHandler(_OnceHandler):
         effects: EffectRepositoryPort,
         heartbeats: LeaseHeartbeatRunner,
         uow_factory: IdentityUnitOfWorkFactory,
-        provider_calls: ProviderCallsRevocationPort | None = None,
-        budget_reservations: BudgetReservationsRevocationPort | None = None,
+        *,
+        provider_calls: ProviderCallsRevocationPort,
         search_active_tasks: SearchActiveTaskRegistryPort | None = None,
     ) -> None:
         super().__init__(effects, heartbeats)
-        self._uow = uow_factory
+        del uow_factory
         self._provider_calls = provider_calls
-        self._budget_reservations = budget_reservations
         self._search_active_tasks = search_active_tasks
 
     async def _apply(
@@ -349,41 +346,15 @@ class ProviderRouteRevocationHandler(_OnceHandler):
             )
             if type(cancelled) is not int or cancelled < 0:
                 raise RuntimeError("search_active_task_canceller_returned_invalid_count")
-        if self._provider_calls is not None:
-            summary = await self._provider_calls.reconcile_revoked_subject_once(
-                event_id=event_id,
-                family=self.family,
-                subject_id=subject_id,
-                through_generation=through_generation,
-                idempotency_key=key,
-            )
-            if not summary.reservations_settled_atomically:
-                if self._budget_reservations is None:
-                    raise RuntimeError("provider_route_budget_revocation_port_required")
-                await self._budget_reservations.settle_conservative_once(
-                    summary.network_started_reservation_ids,
-                    idempotency_key=key,
-                )
-            return summary.downstream_effect_receipt
-        async with self._uow() as uow:
-            provider_calls = uow.provider_calls
-            await uow.rollback()
-        summary = cast(
-            NetworkRevocationSummaryPort,
-            await provider_calls.reconcile_revoked_subject_once(
-                event_id=event_id,
-                family=self.family,
-                subject_id=subject_id,
-                through_generation=through_generation,
-                idempotency_key=key,
-            ),
+        summary = await self._provider_calls.reconcile_revoked_subject_once(
+            event_id=event_id,
+            family=self.family,
+            subject_id=subject_id,
+            through_generation=through_generation,
+            idempotency_key=key,
         )
-        async with self._uow() as uow:
-            await uow.budget_reservations.settle_conservative_once(
-                summary.network_started_reservation_ids,
-                idempotency_key=key,
-            )
-            await uow.commit()
+        if not summary.reservations_settled_atomically:
+            raise RuntimeError("provider_route_atomic_settlement_required")
         return summary.downstream_effect_receipt
 
 

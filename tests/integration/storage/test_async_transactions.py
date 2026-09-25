@@ -702,8 +702,10 @@ async def test_commit_error_remains_primary_when_async_exit_cannot_close(
 
         assert raised.value is commit_failure
         assert any(
-            "preterminal cleanup failure" in note for note in getattr(raised.value, "__notes__", ())
+            note == "additional async unit-of-work cleanup failure (close)"
+            for note in getattr(raised.value, "__notes__", ())
         )
+        assert "synthetic preterminal cleanup failure" not in " ".join(raised.value.__notes__)
         assert pending._sync is not None
         assert pending._sync.active
         assert factory._transaction_lock.locked()
@@ -1171,7 +1173,8 @@ async def test_async_close_failure_does_not_replace_body_error(
             async with factory():
                 raise body_error
         assert raised.value is body_error
-        assert any("close failure" in note for note in getattr(raised.value, "__notes__", ()))
+        assert "additional async unit-of-work cleanup failure (close)" in raised.value.__notes__
+        assert "synthetic async close failure" not in " ".join(raised.value.__notes__)
         assert not factory._transaction_lock.locked()
     finally:
         await factory.aclose()
@@ -1257,21 +1260,53 @@ async def test_entry_failure_retains_live_writer_when_cleanup_cannot_close(
     monkeypatch.setattr(UnitOfWork, "__exit__", fail_before_close)
     pending = factory()
     try:
+        assert type(pending.terminal_release_complete) is bool
+        assert pending.terminal_release_complete is False
         with pytest.raises(RuntimeError) as raised:
             await pending.__aenter__()
 
         assert raised.value is entry_failure
         assert any(
-            "entry cleanup close failure" in note for note in getattr(raised.value, "__notes__", ())
+            note == "additional async unit-of-work cleanup failure (close)"
+            for note in getattr(raised.value, "__notes__", ())
         )
+        assert "synthetic entry cleanup close failure" not in " ".join(raised.value.__notes__)
         assert pending._sync is not None
         assert pending._sync.active
+        assert factory._transaction_lock.locked()
+        active = pending.transaction_outcome
+        assert active is not None
+        assert type(active.transaction_id) is UUID and active.transaction_id.int != 0
+        assert active.state == "active" and active.exit_complete is False
+        assert pending.terminal_release_complete is False
+        assert pending._task_owner is asyncio.current_task()
+        assert factory._active_owner is asyncio.current_task()
+
+        async def foreign_retry() -> None:
+            with pytest.raises(RuntimeError, match="owning task"):
+                await pending.aclose()
+
+        async with asyncio.timeout(10):
+            await asyncio.create_task(foreign_retry())
+        assert pending.transaction_outcome == active
+        assert pending.terminal_release_complete is False
+        assert pending._sync is not None and pending._sync.active
         assert factory._transaction_lock.locked()
 
         monkeypatch.setattr(UnitOfWork, "__exit__", original_exit)
         await pending.aclose()
         assert pending._sync is None
         assert not factory._transaction_lock.locked()
+        released = pending.transaction_outcome
+        assert released is not None
+        assert released.transaction_id == active.transaction_id
+        assert released.state == "rolled_back" and released.exit_complete is True
+        assert pending.terminal_release_complete is True
+        assert pending._task_owner is None and factory._active_owner is None
+        assert active.state == "active" and active.exit_complete is False
+        await pending.aclose()
+        assert pending.transaction_outcome == released
+        assert pending.terminal_release_complete is True
     finally:
         monkeypatch.setattr(UnitOfWork, "__exit__", original_exit)
         if pending._sync is not None:
@@ -1452,9 +1487,10 @@ async def test_body_error_survives_owner_release_failure_and_close_retry(
 
         assert raised.value is body_failure
         assert any(
-            "owner release cleanup failure" in note
+            note == "additional async unit-of-work cleanup failure (ownership release)"
             for note in getattr(raised.value, "__notes__", ())
         )
+        assert "synthetic owner release cleanup failure" not in " ".join(raised.value.__notes__)
         assert factory._transaction_lock.locked()
         assert pending._owns_lock
 
@@ -1466,6 +1502,51 @@ async def test_body_error_survives_owner_release_failure_and_close_retry(
         if factory._transaction_lock.locked():
             original_release()
             factory._transaction_lock.release()
+        await factory.aclose()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("overridden_hook", (False, True))
+async def test_native_async_secondary_notes_are_opaque_without_user_hooks(
+    migrated_database,
+    overridden_hook,
+) -> None:
+    conversions = []
+
+    class Secondary(RuntimeError):
+        def __str__(self):
+            conversions.append(True)
+            raise AssertionError("secondary string conversion must not run")
+
+    class Primary(ValueError):
+        def add_note(self, note):
+            if overridden_hook:
+                raise AssertionError("primary note hook must not run")
+            super().add_note(note)
+
+    factory = AsyncUnitOfWorkFactory(migrated_database.engine)
+    pending = factory()
+    release = pending._release_owner
+    primary, secondary = Primary("selected primary"), Secondary()
+
+    def failed_release():
+        raise secondary
+
+    pending._release_owner = failed_release
+    try:
+        with pytest.raises(Primary) as caught:
+            async with pending:
+                raise primary
+        assert caught.value is primary
+        assert primary.__notes__ == [
+            "additional async unit-of-work cleanup failure (ownership release)"
+        ]
+        assert conversions == []
+        assert not pending.transaction_outcome.exit_complete
+    finally:
+        pending._release_owner = release
+        await pending.aclose()
+        assert pending.transaction_outcome.exit_complete
         await factory.aclose()
 
 
@@ -2446,7 +2527,7 @@ async def test_compound_cancellation_storm_preserves_rejection_and_releases_writ
         assert any(
             "strongly quarantined" in note for note in getattr(raised.value, "__notes__", ())
         )
-        assert any("CancelledError" in note for note in getattr(raised.value, "__notes__", ()))
+        assert "additional async unit-of-work cleanup failure (close)" in raised.value.__notes__
         assert not factory._transaction_lock.locked()
 
         async with factory() as next_uow:

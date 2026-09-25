@@ -2,8 +2,9 @@ from __future__ import annotations
 
 import os
 import stat
-from collections.abc import Iterator
+from collections.abc import Callable, Iterator
 from contextlib import contextmanager
+from contextvars import ContextVar
 from dataclasses import dataclass
 from pathlib import Path
 from threading import Lock, get_ident
@@ -384,6 +385,9 @@ class QualifiedSQLCipherConnection(sqlcipher3.Connection):  # type: ignore[misc]
         if self._path_guard is not None:
             raise RuntimeError("path guard already bound")
         self._path_guard = guard
+        observer = _native_capture.get()
+        if observer is not None:
+            observer(self)
 
     def revalidate_storage_path(self) -> None:
         if self._path_guard is None:
@@ -452,6 +456,11 @@ class QualifiedSQLCipherConnection(sqlcipher3.Connection):  # type: ignore[misc]
         guard = self._close_and_release_locked()
         guard._close_parent_after_release()
         self._path_guard = None
+
+
+_native_capture: ContextVar[Callable[[QualifiedSQLCipherConnection], None] | None] = ContextVar(
+    "sqlcipher_native_capture", default=None
+)
 
 
 _CHECKPOINTS = frozenset(
@@ -536,7 +545,10 @@ def open_sqlcipher(path: Path, key: bytes) -> sqlcipher3.Connection:
                         connection,
                         initialization_error,
                         close_error,
-                        guard,
+                        connection._path_guard
+                        if isinstance(connection, QualifiedSQLCipherConnection)
+                        and connection._path_guard is not None
+                        else guard,
                     ) from close_error
             if guard is not None:
                 guard.rollback_connect_failure_locked()

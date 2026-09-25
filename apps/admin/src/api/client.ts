@@ -3,12 +3,16 @@ import type {components, paths} from "./generated/admin-v1";
 
 const MAX_RESPONSE_BYTES = 1024 * 1024;
 const MAX_PROOF_BODY_BYTES = 1024 * 1024;
-const MAX_DOWNLOAD_BYTES = 1024 * 1024;
+const MAX_DOWNLOAD_BYTES = 512 * 1024 * 1024;
 const MAX_PROOF_URL_BYTES = 8 * 1024;
 const DEFAULT_REQUEST_TIMEOUT_MS = 10_000;
 const MIN_REQUEST_TIMEOUT_MS = 100;
 const MAX_REQUEST_TIMEOUT_MS = 30_000;
+const DEFAULT_DOWNLOAD_TIMEOUT_MS = 600_000;
+const MIN_DOWNLOAD_TIMEOUT_MS = 100;
+const MAX_DOWNLOAD_TIMEOUT_MS = 600_000;
 const REQUEST_TIMEOUT_MESSAGE = "request timed out; session is cleared";
+const DOWNLOAD_TIMEOUT_MESSAGE = "download timed out; session is cleared";
 const OPAQUE_VALUE = /^[\x21-\x7e]{43,512}$/;
 const UUID_VALUE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/;
 const VISIBLE_ASCII = /^[\x21-\x7e]+$/;
@@ -175,6 +179,9 @@ const OWNER_PATH_PARAMETER_RULES = {
 };
 
 const OWNER_READ_QUERY_PARAMETERS = {
+  "/api/v1/backups": {
+    cursor: {kind: "cursor"},
+  },
   "/api/v1/profiles": {
     active: {kind: "boolean"},
     cursor: {kind: "cursor"},
@@ -182,7 +189,7 @@ const OWNER_READ_QUERY_PARAMETERS = {
     profile_class: {kind: "token", maximumLength: 64},
   },
   "/api/v1/memories": {
-    consent_health: {kind: "list", maximumItems: 4, itemMaximumLength: 64},
+    consent_health: {kind: "list", maximumItems: 5, itemMaximumLength: 64},
     created_after: {kind: "date_time"},
     created_before: {kind: "date_time"},
     cursor: {kind: "cursor"},
@@ -290,9 +297,9 @@ const MUTATION_PAYLOAD_SPECS = {
     fields: {desired_profile: "json_object"},
   },
   "DELETE /api/v1/profiles/{profile_id}": {
-    required: [],
+    required: ["exact_label"],
     optional: [],
-    fields: {},
+    fields: {exact_label: "exact_label"},
   },
   "POST /api/v1/profiles/{profile_id}/consents": {
     required: ["desired_consent"],
@@ -305,9 +312,12 @@ const MUTATION_PAYLOAD_SPECS = {
     fields: {desired_consent: "json_object"},
   },
   "POST /api/v1/profiles/{profile_id}/exports": {
-    required: ["desired_export"],
+    required: ["exact_label", "desired_export"],
     optional: [],
-    fields: {desired_export: "json_object"},
+    fields: {
+      exact_label: "exact_label",
+      desired_export: "profile_export",
+    },
   },
   "POST /api/v1/identity/enrollments": {
     required: ["profile_id", "modality"],
@@ -644,11 +654,13 @@ type BodyFieldRule =
   | "budget_hard_limit"
   | "confirmation"
   | "date_time"
+  | "exact_label"
   | "json_object"
   | "memory_handle"
   | "owner_credential_capability"
   | "pin"
   | "privacy_activation_reason"
+  | "profile_export"
   | "reenrollment_days"
   | "token"
   | "uuid";
@@ -814,12 +826,19 @@ export type LoopbackTransportRequest = Readonly<{
 
 export type StepUpRequired = Readonly<GeneratedStepUpRequired>;
 export type OwnerClientAccessMode = "lan_https" | "loopback";
+export type OwnerDownloadArtifact = Readonly<{
+  bytes: Uint8Array;
+  filename: string;
+  mediaType: "application/json" | "application/octet-stream";
+}>;
 
 type CommonTuntunClientOptions = Readonly<{
   baseOrigin: string;
   transport: (request: LoopbackTransportRequest) => Promise<Response>;
   idempotencyKey?: () => string;
+  onAuthenticationCleared?: () => void;
   requestTimeoutMs?: number;
+  downloadTimeoutMs?: number;
 }>;
 
 export type LoopbackTuntunClientOptions = CommonTuntunClientOptions &
@@ -910,9 +929,16 @@ export class TuntunClient {
   readonly #transport: (request: LoopbackTransportRequest) => Promise<Response>;
   readonly #idempotencyKey: () => string;
   readonly #requestTimeoutMs: number;
+  readonly #downloadTimeoutMs: number;
+  readonly #onAuthenticationCleared: (() => void) | undefined;
   #auth: OwnerAuthState | null;
   #generation = 0;
   #requestTail: Promise<void> = Promise.resolve();
+  #downloadTail: Promise<void> = Promise.resolve();
+  #downloadQueueDepth = 0;
+  readonly #activeDownloadControllers = new Set<AbortController>();
+  readonly #downloadControllersWithHeaders = new Set<AbortController>();
+  #logoutPending = false;
 
   constructor(options: TuntunClientOptions) {
     const accessMode = options.accessMode ?? "loopback";
@@ -942,9 +968,17 @@ export class TuntunClient {
     if (options.idempotencyKey !== undefined && typeof options.idempotencyKey !== "function") {
       throw new TypeError("idempotency key factory must be callable");
     }
+    if (
+      options.onAuthenticationCleared !== undefined &&
+      typeof options.onAuthenticationCleared !== "function"
+    ) {
+      throw new TypeError("authentication observer must be callable");
+    }
     this.#transport = options.transport;
     this.#idempotencyKey = options.idempotencyKey ?? (() => crypto.randomUUID());
+    this.#onAuthenticationCleared = options.onAuthenticationCleared;
     this.#requestTimeoutMs = requireRequestTimeoutMs(options.requestTimeoutMs);
+    this.#downloadTimeoutMs = requireDownloadTimeoutMs(options.downloadTimeoutMs);
   }
 
   read<P extends OwnerJsonReadPath>(
@@ -994,6 +1028,14 @@ export class TuntunClient {
     path: P,
     options: RequestOptions<OperationFor<P, "GET">>,
   ): Promise<Uint8Array> {
+    return this.downloadArtifact(path, options).then(({bytes}) => bytes);
+  }
+
+  downloadArtifact<P extends OwnerDownloadPath>(
+    path: P,
+    options: RequestOptions<OperationFor<P, "GET">>,
+    downloadOptions?: {signal?: AbortSignal},
+  ): Promise<OwnerDownloadArtifact> {
     if (!OWNER_DOWNLOAD_PATH_SET.has(path)) {
       throw new TuntunClientProtocolError("download route is not allowed");
     }
@@ -1005,11 +1047,47 @@ export class TuntunClient {
       throw new TuntunClientProtocolError("SSE resume is only allowed for event streams");
     }
     const materializedPath = materializeOwnerApiPath(path, runtimeOptions);
-    return this.#sendParsed("GET", materializedPath, undefined, {
-      Accept: DOWNLOAD_ACCEPT_HEADER,
-    }, async (response, signal) => {
-      await requireGeneratedSuccessResponse(response, signal, 200, DOWNLOAD_RESPONSE_MEDIA_TYPES);
-      return readBoundedBytes(response, signal, MAX_DOWNLOAD_BYTES, "download");
+    const url = requireOwnerApiUrl(this.#baseOrigin, materializedPath);
+    const bodyBytes = new Uint8Array();
+    requireProofMaterialBounds(url, bodyBytes);
+    const headers = requireAdditionalHeaders({Accept: DOWNLOAD_ACCEPT_HEADER});
+    const callerSignal = downloadOptions?.signal;
+    if (callerSignal !== undefined && !(callerSignal instanceof AbortSignal)) {
+      throw new TypeError("download signal must be an AbortSignal");
+    }
+    const controller = new AbortController();
+    let dispatchedLoopback = false;
+    let acceptedResponse = false;
+    const abort = (): void => {
+      const error = new TuntunClientProtocolError("download cancelled");
+      // Dispatch consumes nonce authority, even when a transport ignores abort
+      // and resolves later. Accepted headers already transferred a fresh nonce.
+      if (dispatchedLoopback && !acceptedResponse) this.#clearAuthentication(error);
+      controller.abort(error);
+    };
+    if (callerSignal?.aborted) {
+      abort();
+      return Promise.reject(requestDeadlineError(controller.signal));
+    }
+    callerSignal?.addEventListener("abort", abort, {once: true});
+    const run = this.#enqueueDownloadOperation(() => {
+      if (controller.signal.aborted) return Promise.reject(requestDeadlineError(controller.signal));
+      if (this.#logoutPending) return Promise.reject(new TuntunClientProtocolError("owner logout is pending"));
+      return this.#downloadArtifactOnce(url, bodyBytes, headers, controller,
+        mode => {dispatchedLoopback = mode === "loopback";},
+        () => {acceptedResponse = true;});
+    });
+    // The caller may leave a queued entry promptly; its real completion remains
+    // the serialized tail so no successor can bypass a live predecessor.
+    const delivery = run.then(artifact => {
+      if (controller.signal.aborted) {
+        artifact.bytes.fill(0);
+        throw requestDeadlineError(controller.signal);
+      }
+      return artifact;
+    });
+    return waitForSignalAbort(delivery, controller.signal, artifact => artifact.bytes.fill(0)).finally(() => {
+      callerSignal?.removeEventListener("abort", abort);
     });
   }
 
@@ -1080,6 +1158,17 @@ export class TuntunClient {
   }
 
   async logout(): Promise<void> {
+    this.#logoutPending = true;
+    const hasHeaderPendingDownload = Array.from(this.#activeDownloadControllers).some(
+      (controller) => !this.#downloadControllersWithHeaders.has(controller),
+    );
+    if (hasHeaderPendingDownload) {
+      this.clear();
+    } else {
+      this.#abortActiveDownloads(
+        new TuntunClientProtocolError("download cancelled for logout"),
+      );
+    }
     try {
       await this.#sendParsed(
         "POST",
@@ -1120,15 +1209,152 @@ export class TuntunClient {
   #enqueueRequest<T>(
     operation: (deadline: RequestDeadline) => Promise<T>,
   ): Promise<T> {
-    const run = this.#requestTail.then(
-      () => this.#runWithDeadline(operation),
-      () => this.#runWithDeadline(operation),
-    );
+    return this.#enqueueOperation(() => this.#runWithDeadline(operation));
+  }
+
+  #enqueueOperation<T>(operation: () => Promise<T>): Promise<T> {
+    const run = this.#requestTail.then(operation, operation);
     this.#requestTail = run.then(
       () => undefined,
       () => undefined,
     );
     return run;
+  }
+
+  #enqueueDownloadOperation<T>(operation: () => Promise<T>): Promise<T> {
+    this.#downloadQueueDepth += 1;
+    const run =
+      this.#downloadQueueDepth === 1
+        ? operation()
+        : this.#downloadTail.then(operation, operation);
+    this.#downloadTail = run.then(
+      () => undefined,
+      () => undefined,
+    ).then(() => {
+      this.#downloadQueueDepth -= 1;
+    });
+    return run;
+  }
+
+  async #downloadArtifactOnce(
+    url: string,
+    bodyBytes: Uint8Array,
+    headers: Readonly<Record<string, string>>,
+    controller: AbortController,
+    onDispatch: (mode: OwnerClientAccessMode) => void,
+    onAccepted: () => void,
+  ): Promise<OwnerDownloadArtifact> {
+    if (this.#auth === null) {
+      throw new TuntunClientProtocolError("owner session is cleared");
+    }
+    const generation = this.#generation;
+    this.#activeDownloadControllers.add(controller);
+    let response: Response | undefined;
+    let completed = false;
+    let deadline: RequestDeadline | undefined;
+    try {
+      const headerOperation = this.#enqueueOperation(() =>
+        this.#downloadHeadersOnce(url, bodyBytes, headers, controller, (acceptedResponse) => {
+          // Own cleanup before the raw promise resolves: abortable handoffs may
+          // discard its value without ever assigning an awaited response.
+          response = acceptedResponse;
+          this.#downloadControllersWithHeaders.add(controller);
+          onAccepted();
+        }, onDispatch),
+      );
+      const headerResult = await waitForSignalAbort(
+        headerOperation.then((result) => {
+          if (controller.signal.aborted) {
+            throw requestDeadlineError(controller.signal);
+          }
+          return result;
+        }),
+        controller.signal,
+      );
+      deadline = createRequestDeadline(
+        this.#downloadTimeoutMs,
+        controller,
+        DOWNLOAD_TIMEOUT_MESSAGE,
+      );
+      const bytes = await Promise.race([
+        readBoundedBytes(headerResult.response, controller.signal, MAX_DOWNLOAD_BYTES, "download"),
+        deadline.promise,
+      ]);
+      if (controller.signal.aborted) {
+        bytes.fill(0);
+        throw requestDeadlineError(controller.signal);
+      }
+      if (generation !== this.#generation) {
+        bytes.fill(0);
+        throw new TuntunClientProtocolError("session was cleared during download");
+      }
+      completed = true;
+      return {...headerResult.metadata, bytes};
+    } catch (error) {
+      if (deadline?.timedOut() === true) {
+        this.clear();
+        throw deadline.error;
+      }
+      throw error;
+    } finally {
+      deadline?.clear();
+      this.#activeDownloadControllers.delete(controller);
+      this.#downloadControllersWithHeaders.delete(controller);
+      if (response !== undefined && !completed) {
+        cancelResponseBodyWithoutWaiting(response, controller.signal.reason);
+      }
+    }
+  }
+
+  async #downloadHeadersOnce(
+    url: string,
+    bodyBytes: Uint8Array,
+    headers: Readonly<Record<string, string>>,
+    controller: AbortController,
+    onAcceptedResponse: (response: Response) => void,
+    onDispatch: (mode: OwnerClientAccessMode) => void,
+  ): Promise<Readonly<{
+    response: Response;
+    metadata: Pick<OwnerDownloadArtifact, "filename" | "mediaType">;
+  }>> {
+    if (controller.signal.aborted) {
+      throw requestDeadlineError(controller.signal);
+    }
+    const deadline = createRequestDeadline(this.#requestTimeoutMs, controller);
+    try {
+      const response = await waitForSignalAbort(
+        Promise.race([
+          this.#rawOnceWithinDeadline(
+            "GET",
+            url,
+            bodyBytes,
+            false,
+            headers,
+            controller.signal,
+            onAcceptedResponse,
+            onDispatch,
+          ),
+          deadline.promise,
+        ]),
+        controller.signal,
+      );
+      const metadata = await Promise.race([
+        requireDownloadArtifactHeaders(response, controller.signal),
+        deadline.promise,
+      ]);
+      if (controller.signal.aborted) {
+        throw requestDeadlineError(controller.signal);
+      }
+      return {response, metadata};
+    } catch (error) {
+      if (deadline.timedOut()) {
+        this.clear();
+        throw deadline.error;
+      }
+      throw error;
+    } finally {
+      deadline.clear();
+    }
   }
 
   async #runWithDeadline<T>(
@@ -1266,8 +1492,33 @@ export class TuntunClient {
   }
 
   clear(): void {
+    this.#clearAuthentication(
+      new TuntunClientProtocolError("session was cleared during download"),
+    );
+  }
+
+  #clearAuthentication(reason: TuntunClientProtocolError): void {
+    const authenticationChanged = this.#auth !== null;
     this.#generation += 1;
     this.#auth = null;
+    this.#abortActiveDownloads(reason);
+    if (authenticationChanged) {
+      try {
+        this.#onAuthenticationCleared?.();
+      } catch {
+        // Observation cannot replace the authentication-clearing outcome.
+      }
+    }
+  }
+
+  isAuthenticated(): boolean {
+    return this.#auth !== null;
+  }
+
+  #abortActiveDownloads(reason: TuntunClientProtocolError): void {
+    for (const controller of this.#activeDownloadControllers) {
+      controller.abort(reason);
+    }
   }
 
   async #rawOnceWithinDeadline(
@@ -1277,6 +1528,8 @@ export class TuntunClient {
     hasBody: boolean,
     additionalHeaders: Readonly<Record<string, string>>,
     signal: AbortSignal,
+    onAcceptedResponse?: (response: Response) => void,
+    onDispatch?: (mode: OwnerClientAccessMode) => void,
   ): Promise<Response> {
     if (this.#auth === null) {
       throw new TuntunClientProtocolError("owner session is cleared");
@@ -1294,6 +1547,7 @@ export class TuntunClient {
         url,
         body: Uint8Array.from(bodyBytes),
       });
+      if (signal.aborted) throw requestDeadlineError(signal);
       if (generation !== this.#generation) {
         throw new TuntunClientProtocolError("session was cleared during request");
       }
@@ -1312,8 +1566,10 @@ export class TuntunClient {
     if (!("Accept" in headers)) headers.Accept = "application/json";
     if (hasBody) headers["Content-Type"] = "application/json";
 
+    if (signal.aborted) throw requestDeadlineError(signal);
     let response: Response;
     try {
+      onDispatch?.(auth.mode);
       response = await this.#transport({
         method,
         url,
@@ -1326,14 +1582,23 @@ export class TuntunClient {
         referrerPolicy: "no-referrer",
       });
     } catch {
-      this.clear();
-      throw new TuntunClientProtocolError("request outcome is ambiguous; session is cleared");
+      const error = new TuntunClientProtocolError(
+        "request outcome is ambiguous; session is cleared",
+      );
+      this.#clearAuthentication(error);
+      throw error;
     }
     if (!(response instanceof Response)) {
-      this.clear();
-      throw new TuntunClientProtocolError("transport returned an invalid response");
+      const error = new TuntunClientProtocolError("transport returned an invalid response");
+      this.#clearAuthentication(error);
+      throw error;
+    }
+    if (signal.aborted) {
+      cancelResponseBodyWithoutWaiting(response, signal.reason);
+      throw requestDeadlineError(signal);
     }
     if (generation !== this.#generation) {
+      cancelResponseBodyWithoutWaiting(response);
       throw new TuntunClientProtocolError("session was cleared during request");
     }
     if (auth.mode === "loopback") {
@@ -1343,11 +1608,16 @@ export class TuntunClient {
         !OPAQUE_VALUE.test(nextNonce) ||
         nextNonce === priorNonce
       ) {
-        this.clear();
-        throw new TuntunClientProtocolError("server did not provide a fresh proof nonce");
+        cancelResponseBodyWithoutWaiting(response);
+        const error = new TuntunClientProtocolError(
+          "server did not provide a fresh proof nonce",
+        );
+        this.#clearAuthentication(error);
+        throw error;
       }
       this.#auth = {...auth, proofNonce: nextNonce};
     }
+    onAcceptedResponse?.(response);
     return response;
   }
 }
@@ -1657,9 +1927,26 @@ function requireRequestTimeoutMs(value: number | undefined): number {
   return value;
 }
 
-function createRequestDeadline(timeoutMs: number): RequestDeadline {
-  const controller = new AbortController();
-  const error = new TuntunClientProtocolError(REQUEST_TIMEOUT_MESSAGE);
+function requireDownloadTimeoutMs(value: number | undefined): number {
+  if (value === undefined) return DEFAULT_DOWNLOAD_TIMEOUT_MS;
+  if (
+    !Number.isSafeInteger(value) ||
+    value < MIN_DOWNLOAD_TIMEOUT_MS ||
+    value > MAX_DOWNLOAD_TIMEOUT_MS
+  ) {
+    throw new TuntunClientProtocolError(
+      `download timeout must be between ${MIN_DOWNLOAD_TIMEOUT_MS} and ${MAX_DOWNLOAD_TIMEOUT_MS} ms`,
+    );
+  }
+  return value;
+}
+
+function createRequestDeadline(
+  timeoutMs: number,
+  controller = new AbortController(),
+  message = REQUEST_TIMEOUT_MESSAGE,
+): RequestDeadline {
+  const error = new TuntunClientProtocolError(message);
   let timer: ReturnType<typeof setTimeout> | undefined;
   let timedOut = false;
   const promise = new Promise<never>((_resolve, reject) => {
@@ -1793,7 +2080,13 @@ function pathSegmentMatchesRule(value: string, rule: PathParameterRule | undefin
   if (rule === "uuid") return UUID_VALUE.test(value);
   if (rule === "provider") return /^[a-z][a-z0-9_]{0,63}$/.test(value);
   if (rule === "gesture") return value === "nod";
-  if (rule === "memory_handle") return /^memh_v1_[A-Za-z0-9_]+$/.test(value) && value.length <= 128;
+  if (rule === "memory_handle") {
+    return (
+      /^memh_v1_[A-Za-z0-9_]+$/.test(value) &&
+      value.length >= 16 &&
+      value.length <= 128
+    );
+  }
   if (rule === "approval_handle") return /^appr_[A-Za-z0-9_-]{11,123}$/.test(value);
   if (rule === "backup_handle") {
     return /^backh_v1_[A-Za-z0-9_]+$/.test(value) && value.length <= 128;
@@ -2014,6 +2307,19 @@ function requireBodyField(rule: BodyFieldRule, key: string, value: unknown): voi
     }
     return;
   }
+  if (rule === "profile_export") {
+    if (
+      !isPlainObject(value) ||
+      Object.keys(value).length !== 2 ||
+      !hasOwn(value, "format") ||
+      !hasOwn(value, "scope") ||
+      value.format !== "ttbk" ||
+      value.scope !== "whole_profile"
+    ) {
+      throw new TuntunClientProtocolError(`request body field is invalid: ${key}`);
+    }
+    return;
+  }
   if (rule === "owner_credential_capability") {
     if (!OWNER_CREDENTIAL_CAPABILITIES.has(value)) {
       throw new TuntunClientProtocolError(`request body field is invalid: ${key}`);
@@ -2107,6 +2413,17 @@ function requireBodyField(rule: BodyFieldRule, key: string, value: unknown): voi
       value.length === 0 ||
       value.length > 512 ||
       containsControlCharacter(value)
+    ) {
+      throw new TuntunClientProtocolError(`request body field is invalid: ${key}`);
+    }
+    return;
+  }
+  if (rule === "exact_label") {
+    if (
+      typeof value !== "string" ||
+      [...value].length === 0 ||
+      [...value].length > 128 ||
+      containsExactLabelForbiddenCodePoint(value)
     ) {
       throw new TuntunClientProtocolError(`request body field is invalid: ${key}`);
     }
@@ -2297,6 +2614,36 @@ async function parseSuccess<T>(response: Response, signal: AbortSignal): Promise
   return (await readBoundedJson(response, signal)) as T;
 }
 
+async function requireDownloadArtifactHeaders(
+  response: Response,
+  signal: AbortSignal,
+): Promise<Pick<OwnerDownloadArtifact, "filename" | "mediaType">> {
+  await requireGeneratedSuccessResponse(
+    response,
+    signal,
+    200,
+    DOWNLOAD_RESPONSE_MEDIA_TYPES,
+  );
+  const contentType = response.headers.get("Content-Type");
+  const mediaType = contentType?.split(";", 1)[0].trim();
+  if (mediaType !== "application/json" && mediaType !== "application/octet-stream") {
+    throw new TuntunClientProtocolError(
+      "response media does not match generated contract",
+    );
+  }
+  const disposition = response.headers.get("Content-Disposition");
+  const match = /^attachment; filename="([A-Za-z0-9][A-Za-z0-9._-]{0,126})"$/.exec(
+    disposition ?? "",
+  );
+  if (match === null) {
+    throw new TuntunClientProtocolError("download filename metadata is invalid");
+  }
+  return {
+    filename: match[1],
+    mediaType,
+  };
+}
+
 async function requireLogoutNoContent(response: Response, signal: AbortSignal): Promise<void> {
   await requireGeneratedSuccessResponse(response, signal, 204, "none");
 }
@@ -2347,6 +2694,18 @@ function containsControlCharacter(value: string): boolean {
   return Array.from(value).some((character) => {
     const codePoint = character.codePointAt(0);
     return codePoint !== undefined && (codePoint <= 0x1f || codePoint === 0x7f);
+  });
+}
+
+function containsExactLabelForbiddenCodePoint(value: string): boolean {
+  return Array.from(value).some((character) => {
+    const codePoint = character.codePointAt(0);
+    return (
+      codePoint !== undefined &&
+      (codePoint <= 0x1f ||
+        (codePoint >= 0x7f && codePoint <= 0x9f) ||
+        (codePoint >= 0xd800 && codePoint <= 0xdfff))
+    );
   });
 }
 
@@ -2418,26 +2777,31 @@ async function readBoundedBytes(
   const chunks: Uint8Array[] = [];
   let total = 0;
   const cancelOnAbort = (): void => {
-    void reader.cancel(requestDeadlineError(signal)).catch(() => undefined);
+    cancelReaderWithoutWaiting(reader, requestDeadlineError(signal));
   };
-  if (signal.aborted) {
-    cancelOnAbort();
-    throw requestDeadlineError(signal);
-  }
-  signal.addEventListener("abort", cancelOnAbort, {once: true});
   try {
+    if (signal.aborted) {
+      cancelOnAbort();
+      throw requestDeadlineError(signal);
+    }
+    signal.addEventListener("abort", cancelOnAbort, {once: true});
     while (true) {
       const result = await readBodyChunk(reader, signal);
       if (result.done) break;
       total += result.value.byteLength;
       if (total > maximumBytes) {
-        await reader.cancel();
+        cancelReaderWithoutWaiting(reader);
         throw new TuntunClientProtocolError(`${label} exceeds the fixed byte limit`);
       }
       chunks.push(result.value);
     }
   } finally {
     signal.removeEventListener("abort", cancelOnAbort);
+    try {
+      reader.releaseLock();
+    } catch {
+      // A hostile stream may keep a read pending after cancellation; preserve the primary error.
+    }
   }
   if (declaredLength !== null && Number(declaredLength) !== total) {
     throw new TuntunClientProtocolError("response content length does not match body");
@@ -2449,6 +2813,58 @@ async function readBoundedBytes(
     offset += chunk.byteLength;
   }
   return bytes;
+}
+
+function cancelReaderWithoutWaiting(
+  reader: ReadableStreamDefaultReader<Uint8Array>,
+  reason?: unknown,
+): void {
+  try {
+    void reader.cancel(reason).catch(() => undefined);
+  } catch {
+    // Cleanup must never replace the primary protocol or transport failure.
+  }
+}
+
+function cancelResponseBodyWithoutWaiting(response: Response, reason?: unknown): void {
+  if (response.body === null || response.body.locked) return;
+  try {
+    void response.body.cancel(reason).catch(() => undefined);
+  } catch {
+    // Cleanup must never replace the primary protocol or transport failure.
+  }
+}
+
+function waitForSignalAbort<T>(
+  operation: Promise<T>, signal: AbortSignal, discard?: (value: T) => void,
+): Promise<T> {
+  if (signal.aborted) {
+    void operation.then(value => discard?.(value), () => undefined);
+    return Promise.reject(requestDeadlineError(signal));
+  }
+  return new Promise<T>((resolve, reject) => {
+    let settled = false;
+    const abort = (): void => {
+      if (settled) return;
+      settled = true;
+      reject(requestDeadlineError(signal));
+    };
+    signal.addEventListener("abort", abort, {once: true});
+    operation.then(
+      (value) => {
+        if (settled) {discard?.(value); return;}
+        settled = true;
+        signal.removeEventListener("abort", abort);
+        resolve(value);
+      },
+      (error: unknown) => {
+        if (settled) return;
+        settled = true;
+        signal.removeEventListener("abort", abort);
+        reject(error);
+      },
+    );
+  });
 }
 
 async function readBodyChunk(

@@ -36,6 +36,7 @@ from tuntun_core.adapters.sqlcipher.action_repositories import (
     action_receipt_repository_facades,
     action_repository_facades,
 )
+from tuntun_core.adapters.sqlcipher.approval_evidence import ApprovalEvidenceRepository
 from tuntun_core.adapters.sqlcipher.async_unit_of_work import AsyncUnitOfWorkFactory
 from tuntun_core.adapters.sqlcipher.data_lifecycle import (
     SqlOneTimeActionResultStore,
@@ -44,8 +45,9 @@ from tuntun_core.adapters.sqlcipher.data_lifecycle import (
 from tuntun_core.adapters.sqlcipher.engine import create_sqlcipher_engine
 from tuntun_core.bootstrap.container import (
     build_task1_identity_container,
-    build_task1_sqlcipher_uow_factory,
 )
+from tuntun_core.services.actions.approval_evidence import ApprovalEvidenceCommitments
+from tuntun_core.services.actions.approval_history import AcceptedActionApprovalHistory
 from tuntun_core.services.actions.claim_audit import ActionClaimAuditMapper
 from tuntun_core.services.actions.claims import (
     ActionExecutionClaim,
@@ -78,12 +80,21 @@ from tuntun_core.services.auth.local import (
     LocalAuthenticationService,
     LocalCredentialBootstrapService,
 )
+from tuntun_core.services.data_lifecycle.backup_format import (
+    BackupKeyBundle,
+    BackupRecipient,
+    BackupWriter,
+)
 from tuntun_core.services.data_lifecycle.export import ActionResult
 from tuntun_core.services.identity.runtime import PrivateCommitmentService
 from tuntun_core.services.policy.action_registry import ActionRegistry
 from tuntun_core.services.storage_time import parse_utc_storage, utc_storage
 
-from tests.identity_support import task1_test_identity_keys
+from tests.fixtures.owner_lockout_custody import owner_sync_connection
+from tests.identity_support import (
+    build_test_task1_accounting_factory,
+    task1_test_identity_keys,
+)
 
 _NOW = datetime(2026, 9, 4, 21, 30, tzinfo=UTC)
 _OWNER_GENERATION = 7
@@ -246,10 +257,14 @@ class _SqlObservingReachyProvider:
         clock: _Clock,
         *,
         include_result: bool = False,
+        custody: Any | None = None,
+        expected_owner_generation: int | None = None,
     ) -> None:
         self._engine = engine
         self._clock = clock
         self._include_result = include_result
+        self._custody = custody
+        self._expected_owner_generation = expected_owner_generation
         self.calls: list[tuple[ValidatedActionProposal, AuthContext]] = []
         self.observed: list[_ObservedProviderIo] = []
         self._receipt_id = uuid4()
@@ -266,6 +281,8 @@ class _SqlObservingReachyProvider:
             proposal=proposal,
             auth=auth,
             provider_name=self.provider_name,
+            custody=self._custody,
+            expected_owner_generation=self._expected_owner_generation,
         )
         self.observed.append(observed)
         receipt = ActionReceipt(
@@ -356,6 +373,15 @@ class _SqlDeletingProfileExportProvider:
             reason_code="profile_export_raced_with_delete",
             occurred_at=self._clock.now(),
         )
+        manifest, encrypted_payload = BackupWriter(
+            Path("profile-export-test-unused.ttbk")
+        ).write_payload_bytes(
+            json.dumps({"private_profile_payload": self.private_marker}).encode("utf-8"),
+            (BackupRecipient.local_slot("local-slot", "local-slot-v1"),),
+            BackupKeyBundle(local_slot_key=b"L" * 32, archive_key=b"E" * 32),
+            max_plaintext_bytes=1_048_576,
+        )
+        assert self.private_marker.encode() not in encrypted_payload
         return ExternalActionCompletion(
             receipt=receipt,
             result=ActionResult(
@@ -365,12 +391,21 @@ class _SqlDeletingProfileExportProvider:
                 grant_id=auth.grant_id,
                 receipt_id=receipt.receipt_id,
                 receipt=receipt,
-                media_type="application/json",
+                media_type="application/octet-stream",
                 cache_control="no-store",
-                document=MappingProxyType({"private_profile_payload": self.private_marker}),
+                payload=encrypted_payload,
+                document=MappingProxyType(
+                    {
+                        "archive_id": manifest.archive_id,
+                        "format": "TTBK1",
+                        "manifest_sha256": manifest.manifest_sha256,
+                        # Deliberate test poison keeps the no-document-leak probe meaningful.
+                        "private_profile_payload": self.private_marker,
+                    }
+                ),
                 expires_at=receipt.occurred_at + timedelta(minutes=10),
                 profile_id=target_profile_id,
-                filename="profile-export.json",
+                filename="profile-export.ttbk",
             ),
         )
 
@@ -503,13 +538,43 @@ def _build_environment(
 ) -> _ActionExecutionEnvironment:
     clock = _Clock()
     keys = task1_test_identity_keys()
-    factory = build_task1_sqlcipher_uow_factory(engine, clock, keys)
+    factory, factory_budget_guard = build_test_task1_accounting_factory(engine, clock, keys)
     identity = build_task1_identity_container(
         factory,
         clock,
         keys,
+        budget_guard=factory_budget_guard,
         action_authorities_installed=action_authorities_installed,
     )
+
+    def make_provider() -> _SqlActionProvider:
+        if provider_kind == "profile_export_delete_target":
+            return _SqlDeletingProfileExportProvider(engine, clock)
+        return _SqlObservingReachyProvider(engine, clock, include_result=include_result)
+
+    return _compose_environment(
+        factory=factory,
+        clock=clock,
+        keys=keys,
+        identity_services=identity.identity_services,
+        provider_factory=make_provider,
+        install_repository_facades=factory.register_repository_facades,
+        mutation_scope_factory=mutation_scope_factory,
+        replay_policy=replay_policy,
+    )
+
+
+def _compose_environment(
+    *,
+    factory: AsyncUnitOfWorkFactory,
+    clock: Any,
+    keys: Any,
+    identity_services: Any,
+    provider_factory: Callable[[], _SqlActionProvider],
+    install_repository_facades: Callable[[Mapping[str, Any]], None],
+    mutation_scope_factory: Callable[[AsyncUnitOfWorkFactory], object] | None = None,
+    replay_policy: Literal["deny", "idempotent_resume"] = "deny",
+) -> _ActionExecutionEnvironment:
     source_receipts = AuditActionSourceReceiptService(
         chain_key_id=keys.audit_chain.key_id,
         chain_root=keys.audit_chain.root_key,
@@ -524,7 +589,13 @@ def _build_environment(
     binding_verifier = ActionBindingVerifier()
     registry = ActionRegistry.default()
     audit = _RecordingAudit()
+    approval_commitments = ApprovalEvidenceCommitments(
+        PrivateCommitmentService(task1_test_identity_keys().action_parameters)
+    )
+    approval_evidence = ApprovalEvidenceRepository(commitments=approval_commitments)
     proposals = ActionProposalService(
+        approval_evidence=approval_evidence,
+        approval_commitments=approval_commitments,
         validator=ActionValidator(registry, ActionResourceScopeBuilder(), clock),
         provenance=provenance,
         source_evidence=_LocalSourceEvidence(source_receipts),
@@ -539,14 +610,14 @@ def _build_environment(
         clock=clock,
     )
     receipt_validator = ActionReceiptValidator()
-    factory.register_repository_facades(action_repository_facades())
-    factory.register_repository_facades(action_receipt_repository_facades(_receipt_authenticator()))
-    factory.register_repository_facades(
+    install_repository_facades(action_repository_facades())
+    install_repository_facades(action_receipt_repository_facades(_receipt_authenticator()))
+    install_repository_facades(
         action_claim_repository_facades(
             _claim_authenticator(),
             ActionExecutionClaimAuthorityService(
                 proposals=proposals,
-                authentication=identity.identity_services.authentication,
+                authentication=identity_services.authentication,
                 binding_verifier=binding_verifier,
                 receipt_validator=receipt_validator,
             ),
@@ -557,15 +628,12 @@ def _build_environment(
         clock=clock,
         token_factory=lambda: "reachy-result-token-000000000000",
     )
-    factory.register_repository_facades(action_result_repository_facades(action_results))
-    if provider_kind == "profile_export_delete_target":
-        provider = _SqlDeletingProfileExportProvider(engine, clock)
-    else:
-        provider = _SqlObservingReachyProvider(engine, clock, include_result=include_result)
+    install_repository_facades(action_result_repository_facades(action_results))
+    provider = provider_factory()
     providers = ActionProviderRegistry()
     providers.register_external(provider, replay_policy=replay_policy)
     executor = ActionExecutor(
-        policy=identity.identity_services.policy,
+        policy=identity_services.policy,
         policy_requests=ActionPolicyRequestFactory(registry, binding_verifier),
         providers=providers,
         receipt_validator=receipt_validator,
@@ -577,8 +645,12 @@ def _build_environment(
         else mutation_scope_factory(factory)
     )
     coordinator = ActionMutationCoordinator(
+        history=AcceptedActionApprovalHistory(
+            evidence=approval_evidence,
+            commitments=approval_commitments,
+        ),
         proposals=proposals,
-        authentication=identity.identity_services.authentication,
+        authentication=identity_services.authentication,
         executor=executor,
         receipt_audits=_ReceiptAuditMapper(),
         claim_audits=ActionClaimAuditMapper(
@@ -591,7 +663,7 @@ def _build_environment(
     )
     return _ActionExecutionEnvironment(
         factory=factory,
-        authentication=identity.identity_services.authentication,
+        authentication=identity_services.authentication,
         proposals=proposals,
         provenance=provenance,
         source_receipts=source_receipts,
@@ -761,9 +833,17 @@ def _assert_sent_claim_is_durable_before_provider_io(
     proposal: ValidatedActionProposal,
     auth: AuthContext,
     provider_name: str,
+    custody: Any | None = None,
+    expected_owner_generation: int | None = None,
 ) -> _ObservedProviderIo:
     assert auth.grant_id is not None
-    with engine.connect() as connection:
+    if custody is not None:
+        if engine is not custody["engine"]:
+            raise AssertionError("provider observation requires the exact owned engine")
+        if type(expected_owner_generation) is not int or expected_owner_generation < 1:
+            raise AssertionError("provider observation requires an explicit owner generation")
+    manager = engine.connect() if custody is None else owner_sync_connection(custody)
+    with manager as connection:
         claim = (
             connection.exec_driver_sql(
                 "SELECT proposal_id,grant_id,provider_name,state,receipt_id,sent_at,finished_at "
@@ -806,7 +886,9 @@ def _assert_sent_claim_is_durable_before_provider_io(
     assert stored_proposal["execution_receipt_id"] is None
     assert receipt_count == 0
     assert _text(grant, "consumed_at")
-    assert _integer(grant, "subject_authority_generation") == _OWNER_GENERATION
+    assert _integer(grant, "subject_authority_generation") == (
+        _OWNER_GENERATION if expected_owner_generation is None else expected_owner_generation
+    )
     return _ObservedProviderIo(
         proposal_status=_text(stored_proposal, "status"),
         claim_state=_text(claim, "state"),
@@ -912,9 +994,9 @@ def _integer(row: Mapping[str, Any], key: str) -> int:
 
 @pytest.mark.asyncio
 async def test_external_execute_commits_claim_before_provider_io_and_retries_from_receipt(
-    migrated_sqlcipher_engine,
+    head_sqlcipher_engine: Engine,
 ) -> None:
-    engine = migrated_sqlcipher_engine.engine
+    engine = head_sqlcipher_engine
     household_id, subject_id, session_id = _seed_owner_authority(engine)
     environment = _build_environment(engine)
     try:

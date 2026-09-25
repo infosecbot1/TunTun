@@ -11,6 +11,15 @@ from uuid import UUID
 
 from tuntun_contracts.base import Commitment
 from tuntun_contracts.policy import AdminSessionPrincipal
+from tuntun_core.adapters.sqlcipher.installation_ownership import close_ownership_in_tx
+from tuntun_core.adapters.sqlcipher.owner_lockout_repositories import (
+    OwnerLockoutFactorVerifier,
+    SqlOwnerLockoutRepository,
+    initialize_owner_recovery_epoch_in_tx,
+)
+from tuntun_core.services.auth.owner_lockout_challenge import OwnerLockoutChallengeVerifier
+from tuntun_core.services.auth.owner_lockout_ports import OwnerLockoutUnitOfWork
+from tuntun_core.services.auth.owner_lockout_records import OwnerLockoutRecordAuthenticator
 from tuntun_core.services.auth.persistence import (
     EncryptedPreparedMutationDisplay,
     LanAdminSessionRecord,
@@ -19,6 +28,7 @@ from tuntun_core.services.auth.persistence import (
     WebAuthnChallengePurpose,
     WebAuthnChallengeRecord,
     WebAuthnCredentialRecord,
+    retirement_time_from_row,
 )
 from tuntun_core.services.storage_time import parse_utc_storage, utc_storage
 from tuntun_core.services.transactions.protocols import (
@@ -31,6 +41,8 @@ _DISPLAY_NONCE_BYTES = 24
 _WRAPPED_DEK_BYTES = 48
 _MAX_DISPLAY_CIPHERTEXT_BYTES = 16_384
 _LAN_ADMISSION_FRESHNESS_SECONDS = 60
+_PREPARED_EXPIRY_FAILURE = "prepared_expiry_reconciliation_failed"
+_TOMBSTONED_DEK = bytes(_WRAPPED_DEK_BYTES)
 
 
 class _FacadeFactory:
@@ -41,14 +53,38 @@ class _FacadeFactory:
         return self._factory(cast(AsyncUnitOfWorkProtocol, uow))
 
 
-def owner_auth_repository_facades() -> Mapping[str, _FacadeFactory]:
-    return {
+def owner_auth_repository_facades(
+    *,
+    owner_lockout_authenticator: OwnerLockoutRecordAuthenticator | None = None,
+    owner_lockout_challenges: OwnerLockoutChallengeVerifier | None = None,
+    owner_lockout_factors: OwnerLockoutFactorVerifier | None = None,
+) -> Mapping[str, _FacadeFactory]:
+    facades = {
         "admin_sessions": _FacadeFactory(SqlAdminSessionRepository),
         "prepared_mutations": _FacadeFactory(SqlPreparedMutationRepository),
         "lan_admin_sessions": _FacadeFactory(SqlLanAdminSessionRepository),
         "webauthn_challenges": _FacadeFactory(SqlWebAuthnChallengeRepository),
         "webauthn_credentials": _FacadeFactory(SqlWebAuthnCredentialRepository),
     }
+    supplied = (owner_lockout_authenticator, owner_lockout_challenges, owner_lockout_factors)
+    if any(value is not None for value in supplied) and any(value is None for value in supplied):
+        raise TypeError("owner_lockout_integrity_dependencies_must_be_supplied_together")
+    if owner_lockout_authenticator is not None:
+        if type(owner_lockout_authenticator) is not OwnerLockoutRecordAuthenticator:
+            raise TypeError("owner_lockout_authenticator_required")
+        if type(owner_lockout_challenges) is not OwnerLockoutChallengeVerifier:
+            raise TypeError("owner_lockout_challenge_verifier_required")
+        if type(owner_lockout_factors) is not OwnerLockoutFactorVerifier:
+            raise TypeError("owner_lockout_factor_verifier_required")
+        facades["owner_lockout"] = _FacadeFactory(
+            lambda uow: SqlOwnerLockoutRepository(
+                cast(OwnerLockoutUnitOfWork, uow),
+                owner_lockout_authenticator,
+                owner_lockout_challenges,
+                owner_lockout_factors,
+            )
+        )
+    return facades
 
 
 def _row_dict(row: object | None) -> dict[str, object] | None:
@@ -170,7 +206,7 @@ def _optional_time(row: Mapping[str, object], key: str) -> datetime | None:
     return None if row.get(key) is None else _time(row, key)
 
 
-_WEBAUTHN_PURPOSES = frozenset({"login", "registration", "step_up", "restore"})
+_WEBAUTHN_PURPOSES = frozenset({"login", "registration", "step_up", "restore", "owner_recovery"})
 _WEBAUTHN_CAPABILITIES = frozenset({"owner_admin", "adult_self_consent", "profile_persona"})
 _WEBAUTHN_TRANSPORTS = frozenset({"ble", "hybrid", "internal", "nfc", "usb"})
 
@@ -394,6 +430,17 @@ def _insert_webauthn_credential(
             None if record.revoked_at is None else utc_storage(record.revoked_at),
         ),
     )
+    if record.capability == "owner_admin":
+        closed = close_ownership_in_tx(
+            tx,
+            state="closed_enrolled",
+            closure_id=str(record.id),
+            household_id=str(record.household_id),
+            subject_id=str(record.subject_id),
+        )
+        if not closed:
+            raise PermissionError("ownership_projection_unavailable")
+        initialize_owner_recovery_epoch_in_tx(tx, record.household_id, record.subject_id)
     return record
 
 
@@ -414,6 +461,35 @@ class SqlWebAuthnChallengeRepository:
         if record.binding_hmac is not None:
             _digest_bytes(record.binding_hmac, "webauthn challenge binding hmac")
         return await self._uow.run_sync(lambda tx: _insert_webauthn_challenge(tx, record))
+
+    async def find_open_by_id_in_uow(
+        self,
+        purpose: WebAuthnChallengePurpose,
+        challenge_id: UUID,
+        *,
+        now: datetime,
+    ) -> WebAuthnChallengeRecord:
+        purpose = cast(
+            WebAuthnChallengePurpose,
+            _literal(purpose, _WEBAUTHN_PURPOSES, "webauthn purpose is invalid"),
+        )
+        if type(challenge_id) is not UUID or challenge_id.int == 0:
+            raise TypeError("webauthn challenge ID must be an exact nonzero UUID")
+        now = _require_datetime(now, "webauthn challenge observation")
+        now_text = utc_storage(now)
+        row = await self._uow.run_sync(
+            lambda tx: _row_dict(
+                tx.exec_driver_sql(
+                    "SELECT * FROM webauthn_challenges "
+                    "WHERE purpose=? AND id=? AND consumed_at IS NULL "
+                    "AND issued_at<=? AND expires_at>?",
+                    (purpose, str(challenge_id), now_text, now_text),
+                ).fetchone()
+            )
+        )
+        if row is None:
+            raise PermissionError("webauthn_challenge_not_open")
+        return _webauthn_challenge_from_row(row)
 
     async def find_open_by_challenge_hash_in_uow(
         self,
@@ -682,6 +758,7 @@ def _prepared_from_row(row: Mapping[str, object]) -> PreparedMutationRecord:
         created_at=_time(row, "created_at"),
         expires_at=_time(row, "expires_at"),
         executed_at=_optional_time(row, "executed_at"),
+        authority_retired_at=retirement_time_from_row(row, "authority_retired_at"),
     )
 
 
@@ -719,10 +796,98 @@ def _lan_session_from_row(row: Mapping[str, object]) -> LanAdminSessionRecord:
     )
 
 
+def require_current_admin_session_writer_in_tx(
+    tx: UnitOfWorkProtocol,
+    *,
+    admin_session_id: UUID,
+    now: datetime,
+) -> tuple[AdminSessionPrincipal, int | None]:
+    _require_uuid(admin_session_id, "admin session id")
+    now_text = utc_storage(_require_datetime(now, "admin session writer observation"))
+    row = _row_dict(
+        tx.exec_driver_sql(
+            "SELECT s.* FROM admin_sessions AS s "
+            "JOIN current_owner_authority AS owner ON owner.household_id=s.household_id "
+            "AND owner.subject_id=s.subject_id AND owner.owner_generation=s.owner_generation "
+            "JOIN subjects AS subject ON subject.id=s.subject_id "
+            "AND subject.household_id=s.household_id AND subject.profile_class='owner' "
+            "AND subject.active=1 AND subject.revoked_at IS NULL "
+            "AND subject.version=s.profile_version "
+            "WHERE s.id=? AND s.revoked_at IS NULL AND owner.changed_at<=? "
+            "AND s.authenticated_at<=? AND s.idle_expires_at>? AND s.absolute_expires_at>?",
+            (str(admin_session_id), now_text, now_text, now_text, now_text),
+        ).fetchone()
+    )
+    if row is None:
+        raise PermissionError("current_owner_authority_required")
+    principal = _admin_principal_from_row(row)
+    if principal.access_mode == "loopback":
+        return principal, None
+    origin = tx.exec_driver_sql(
+        "SELECT l.origin_generation FROM lan_admin_sessions AS l "
+        "JOIN lan_origin_commissioning AS origin "
+        "ON origin.singleton_id=1 AND origin.generation=l.origin_generation "
+        "AND origin.state='enabled' AND origin.last_verified_at IS NOT NULL "
+        "AND origin.committed_at<=? AND origin.last_verified_at>? "
+        "AND origin.last_verified_at<=? "
+        "WHERE l.admin_session_id=? AND l.revoked_at IS NULL",
+        (now_text, _fresh_after(now), now_text, str(admin_session_id)),
+    ).scalar_one_or_none()
+    if type(origin) is not int or origin < 1:
+        raise PermissionError("lan_session_authority_required")
+    return principal, origin
+
+
 def _insert_prepared(
     tx: UnitOfWorkProtocol,
     record: PreparedMutationRecord,
+    *,
+    now: datetime,
 ) -> int:
+    conflict = tx.exec_driver_sql(
+        "SELECT 1 FROM prepared_mutations WHERE id=? OR proposal_id=? "
+        "OR (admin_session_id=? AND idempotency_key=?) LIMIT 1",
+        (
+            str(record.id),
+            str(record.proposal_id),
+            str(record.admin_session_id),
+            str(record.idempotency_key),
+        ),
+    ).first()
+    if conflict is not None:
+        return 0  # Preserve the existing exact duplicate/conflict resolution.
+    principal, lan_generation = require_current_admin_session_writer_in_tx(
+        tx, admin_session_id=record.admin_session_id, now=now
+    )
+    if (
+        principal.owner_generation,
+        principal.profile_version,
+        principal.session_version,
+        principal.access_mode,
+        lan_generation,
+    ) != (
+        record.owner_generation,
+        record.profile_version,
+        record.session_version,
+        record.access_mode,
+        record.lan_origin_generation,
+    ):
+        raise PermissionError("prepared_mutation_authority_mismatch")
+    linked = tx.exec_driver_sql(
+        "SELECT 1 FROM action_proposals WHERE id=? AND admin_session_id=? "
+        "AND session_id=? AND household_id=? AND subject_id=? AND idempotency_key=? "
+        "AND origin='admin' AND status='pending' AND authority_retired_at IS NULL",
+        (
+            str(record.proposal_id),
+            str(record.admin_session_id),
+            str(record.admin_session_id),
+            str(principal.household_id),
+            str(principal.subject_id),
+            str(record.idempotency_key),
+        ),
+    ).scalar_one_or_none()
+    if linked != 1:
+        raise PermissionError("prepared_mutation_proposal_authority_required")
     display = record.encrypted_display
     return int(
         tx.exec_driver_sql(
@@ -760,6 +925,158 @@ def _insert_prepared(
             ),
         ).rowcount
     )
+
+
+def _expire_stale_prepared(
+    tx: UnitOfWorkProtocol,
+    *,
+    now: datetime,
+    limit: int,
+) -> int:
+    now_text = utc_storage(now)
+    rows = tx.exec_driver_sql(
+        "SELECT pm.id AS prepared_id,pm.admin_session_id AS prepared_admin_session_id,"
+        "pm.proposal_id AS prepared_proposal_id,"
+        "pm.idempotency_key AS prepared_idempotency_key,pm.state AS prepared_state,"
+        "pm.grant_id AS prepared_grant_id,pm.claim_id AS prepared_claim_id,"
+        "pm.provider_name AS prepared_provider_name,pm.receipt_id AS prepared_receipt_id,"
+        "pm.executed_at AS prepared_executed_at,pm.expires_at AS prepared_expires_at,"
+        "pm.wrapped_dek AS prepared_wrapped_dek,"
+        "p.id AS proposal_id,p.session_id AS proposal_session_id,"
+        "p.admin_session_id AS proposal_admin_session_id,p.origin AS proposal_origin,"
+        "p.idempotency_key AS proposal_idempotency_key,p.status AS proposal_status,"
+        "p.execution_receipt_id AS proposal_execution_receipt_id,"
+        "p.wrapped_dek AS proposal_wrapped_dek,"
+        "EXISTS(SELECT 1 FROM action_execution_claims AS claim "
+        "WHERE claim.proposal_id=p.id) AS has_claim,"
+        "EXISTS(SELECT 1 FROM action_receipts AS receipt "
+        "WHERE receipt.proposal_id=p.id) AS has_receipt "
+        "FROM prepared_mutations AS pm "
+        "JOIN action_proposals AS p ON p.id=pm.proposal_id "
+        "WHERE pm.expires_at<=? AND pm.state IN ('open','expired') "
+        "AND p.origin='admin' "
+        "AND NOT (pm.state='expired' AND pm.wrapped_dek=zeroblob(48) "
+        "AND p.status='expired' AND p.wrapped_dek=zeroblob(48)) "
+        "ORDER BY pm.expires_at,pm.id LIMIT ?",
+        (now_text, limit),
+    ).fetchall()
+    candidates: list[dict[str, object]] = []
+    try:
+        for raw in rows:
+            row = _row_dict(raw)
+            if row is None:
+                raise ValueError(_PREPARED_EXPIRY_FAILURE)
+            prepared_id = _row_uuid(row, "prepared_id")
+            prepared_admin_session_id = _row_uuid(row, "prepared_admin_session_id")
+            prepared_proposal_id = _row_uuid(row, "prepared_proposal_id")
+            prepared_idempotency_key = _row_uuid(row, "prepared_idempotency_key")
+            prepared_state = _literal(
+                row.get("prepared_state"),
+                frozenset({"open", "expired"}),
+                _PREPARED_EXPIRY_FAILURE,
+            )
+            prepared_expires_at = _time(row, "prepared_expires_at")
+            prepared_wrapped_dek = _blob(
+                row,
+                "prepared_wrapped_dek",
+                minimum=_WRAPPED_DEK_BYTES,
+                maximum=_WRAPPED_DEK_BYTES,
+            )
+            proposal_id = _row_uuid(row, "proposal_id")
+            proposal_session_id = _row_uuid(row, "proposal_session_id")
+            proposal_admin_session_id = _row_uuid(row, "proposal_admin_session_id")
+            proposal_idempotency_key = _row_uuid(row, "proposal_idempotency_key")
+            proposal_status = _literal(
+                row.get("proposal_status"),
+                frozenset({"pending", "expired"}),
+                _PREPARED_EXPIRY_FAILURE,
+            )
+            proposal_wrapped_dek = _blob(
+                row,
+                "proposal_wrapped_dek",
+                minimum=_WRAPPED_DEK_BYTES,
+                maximum=_WRAPPED_DEK_BYTES,
+            )
+            if (
+                prepared_expires_at > now
+                or any(
+                    row.get(column) is not None
+                    for column in (
+                        "prepared_grant_id",
+                        "prepared_claim_id",
+                        "prepared_provider_name",
+                        "prepared_receipt_id",
+                        "prepared_executed_at",
+                        "proposal_execution_receipt_id",
+                    )
+                )
+                or row.get("proposal_origin") != "admin"
+                or proposal_id != prepared_proposal_id
+                or proposal_session_id != prepared_admin_session_id
+                or proposal_admin_session_id != prepared_admin_session_id
+                or proposal_idempotency_key != prepared_idempotency_key
+                or row.get("has_claim") != 0
+                or row.get("has_receipt") != 0
+            ):
+                raise ValueError(_PREPARED_EXPIRY_FAILURE)
+            candidates.append(
+                {
+                    "prepared_id": prepared_id,
+                    "admin_session_id": prepared_admin_session_id,
+                    "proposal_id": prepared_proposal_id,
+                    "idempotency_key": prepared_idempotency_key,
+                    "prepared_state": prepared_state,
+                    "expires_at": prepared_expires_at,
+                    "prepared_wrapped_dek": prepared_wrapped_dek,
+                    "proposal_status": proposal_status,
+                    "proposal_wrapped_dek": proposal_wrapped_dek,
+                }
+            )
+    except (TypeError, ValueError):
+        raise RuntimeError(_PREPARED_EXPIRY_FAILURE) from None
+
+    for candidate in candidates:
+        prepared_changed = tx.exec_driver_sql(
+            "UPDATE prepared_mutations SET wrapped_dek=?,state='expired' "
+            "WHERE id=? AND admin_session_id=? AND proposal_id=? AND idempotency_key=? "
+            "AND expires_at=? AND state=? AND wrapped_dek=? "
+            "AND grant_id IS NULL AND claim_id IS NULL AND provider_name IS NULL "
+            "AND receipt_id IS NULL AND executed_at IS NULL",
+            (
+                _TOMBSTONED_DEK,
+                str(candidate["prepared_id"]),
+                str(candidate["admin_session_id"]),
+                str(candidate["proposal_id"]),
+                str(candidate["idempotency_key"]),
+                utc_storage(cast(datetime, candidate["expires_at"])),
+                candidate["prepared_state"],
+                candidate["prepared_wrapped_dek"],
+            ),
+        ).rowcount
+        if prepared_changed != 1:
+            raise RuntimeError(_PREPARED_EXPIRY_FAILURE)
+        proposal_changed = tx.exec_driver_sql(
+            "UPDATE action_proposals SET wrapped_dek=?,status='expired' "
+            "WHERE id=? AND origin='admin' AND session_id=? AND admin_session_id=? "
+            "AND idempotency_key=? AND status=? AND execution_receipt_id IS NULL "
+            "AND wrapped_dek=? "
+            "AND NOT EXISTS(SELECT 1 FROM action_execution_claims AS claim "
+            "WHERE claim.proposal_id=action_proposals.id) "
+            "AND NOT EXISTS(SELECT 1 FROM action_receipts AS receipt "
+            "WHERE receipt.proposal_id=action_proposals.id)",
+            (
+                _TOMBSTONED_DEK,
+                str(candidate["proposal_id"]),
+                str(candidate["admin_session_id"]),
+                str(candidate["admin_session_id"]),
+                str(candidate["idempotency_key"]),
+                candidate["proposal_status"],
+                candidate["proposal_wrapped_dek"],
+            ),
+        ).rowcount
+        if proposal_changed != 1:
+            raise RuntimeError(_PREPARED_EXPIRY_FAILURE)
+    return len(candidates)
 
 
 def _claim_matches_prepared(
@@ -900,6 +1217,8 @@ def _require_prepared_started(record: PreparedMutationRecord, now: datetime) -> 
 
 def _require_prepared_active(record: PreparedMutationRecord, now: datetime) -> None:
     _require_prepared_started(record, now)
+    if record.authority_retired_at is not None:
+        raise PermissionError("owner_authority_retired")
     if record.expires_at <= now:
         raise PermissionError("prepared_mutation_expired")
 
@@ -967,6 +1286,13 @@ class SqlPreparedMutationRepository:
     def __init__(self, uow: AsyncUnitOfWorkProtocol) -> None:
         self._uow = uow
 
+    async def expire_stale_in_uow(self, *, now: datetime, limit: int) -> int:
+        if type(now) is not datetime or now.tzinfo is None or now.utcoffset() != timedelta(0):
+            raise TypeError("prepared expiry time must be an exact UTC datetime")
+        if type(limit) is not int or not 1 <= limit <= 1000:
+            raise ValueError("prepared expiry limit must be an exact integer from 1 to 1000")
+        return await self._uow.run_sync(lambda tx: _expire_stale_prepared(tx, now=now, limit=limit))
+
     async def insert_once_in_uow(
         self,
         record: PreparedMutationRecord,
@@ -977,7 +1303,7 @@ class SqlPreparedMutationRepository:
             raise TypeError("prepared mutation record must be exact")
         now = _require_datetime(now, "prepared mutation observation time")
         _require_prepared_active(record, now)
-        changed = await self._uow.run_sync(lambda tx: _insert_prepared(tx, record))
+        changed = await self._uow.run_sync(lambda tx: _insert_prepared(tx, record, now=now))
         if changed == 1:
             return record
         if changed != 0:
@@ -1140,7 +1466,8 @@ class SqlPreparedMutationRepository:
                     "UPDATE prepared_mutations SET state='external_pending',grant_id=?,"
                     "claim_id=?,provider_name=? WHERE id=? AND state='open' "
                     "AND grant_id IS NULL AND claim_id IS NULL AND provider_name IS NULL "
-                    "AND receipt_id IS NULL AND executed_at IS NULL",
+                    "AND receipt_id IS NULL AND executed_at IS NULL "
+                    "AND authority_retired_at IS NULL",
                     (
                         str(grant_id),
                         str(claim_id),
@@ -1196,7 +1523,8 @@ class SqlPreparedMutationRepository:
                     "UPDATE prepared_mutations SET state='executed',grant_id=?,receipt_id=?,"
                     "executed_at=? WHERE id=? AND state IN ('open','external_pending') "
                     "AND (grant_id IS NULL OR grant_id=?) AND receipt_id IS NULL "
-                    "AND executed_at IS NULL",
+                    "AND executed_at IS NULL "
+                    "AND (state='external_pending' OR authority_retired_at IS NULL)",
                     (
                         str(grant_id),
                         str(receipt_id),

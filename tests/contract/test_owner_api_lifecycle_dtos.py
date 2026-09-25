@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import importlib
+import json
 from datetime import UTC, datetime, timedelta
 from types import ModuleType
 from uuid import UUID
@@ -8,6 +9,7 @@ from uuid import UUID
 import pytest
 from pydantic import ValidationError
 from tuntun_contracts.base import ContractModel
+from tuntun_core.api.owner_admin_dtos import ApprovalSummaryView
 
 from tests.contract.test_owner_api_contract import FORBIDDEN_CLIENT_AUTHORITY_FIELDS
 
@@ -15,7 +17,7 @@ LIFECYCLE_ROUTE_ROWS: tuple[tuple[str, str, str, str], ...] = (
     ("GET", "/api/v1/audit", "AuditFilter", "AuditListView"),
     ("POST", "/api/v1/audit/verify", "AuditVerifyRequest", "AuditVerificationView"),
     ("POST", "/api/v1/audit/exports", "AuditExportRequest", "OneTimeDownloadView"),
-    ("GET", "/api/v1/backups", "Empty", "BackupListView"),
+    ("GET", "/api/v1/backups", "BackupFilter", "BackupListView"),
     ("POST", "/api/v1/backups", "BackupCreateRequest", "BackupView"),
     (
         "POST",
@@ -44,6 +46,7 @@ EXPECTED_PUBLIC_MODEL_NAMES: tuple[str, ...] = (
     "AuditVerifyRequest",
     "AuditVerificationView",
     "AuditExportRequest",
+    "BackupFilter",
     "BackupSummaryView",
     "BackupListView",
     "BackupCreateRequest",
@@ -65,6 +68,7 @@ EXPECTED_ROUTE_REQUEST_MODEL_NAMES: tuple[str, ...] = (
     "AuditFilter",
     "AuditVerifyRequest",
     "AuditExportRequest",
+    "BackupFilter",
     "BackupCreateRequest",
     "BackupVerifyRequest",
     "BackupRestoreRequest",
@@ -216,6 +220,9 @@ def _valid_payloads() -> dict[str, dict[str, object]]:
             "start_audit_handle": "audh_v1_0123456789abcdea",
             "end_audit_handle": "audh_v1_0123456789abcdef",
         },
+        "BackupFilter": {
+            "cursor": None,
+        },
         "BackupSummaryView": backup_summary,
         "BackupListView": {
             "items": (backup_summary,),
@@ -251,6 +258,164 @@ def _valid_payloads() -> dict[str, dict[str, object]]:
 def _assert_rejects_payload(model: type[ContractModel], payload: dict[str, object]) -> None:
     with pytest.raises(ValidationError):
         model.model_validate(payload)
+
+
+@pytest.mark.parametrize("state", ["approved", "rejected", "closed"])
+def test_approval_history_without_recorded_review(state: str) -> None:
+    value = ApprovalSummaryView.model_validate_json(
+        json.dumps(
+            {
+                "approval_id": "appr_r1_" + "A" * 106,
+                "kind": "provider",
+                "state": state,
+                "risk": "unavailable",
+                "sensitivity": "unavailable",
+                "summary": "approval.provider.review",
+                "created_at": "2026-09-21T09:00:00+08:00",
+                "reviewed_at": None,
+                "expires_at": "2026-09-21T02:00:00Z",
+                "storage_impact": "unavailable",
+                "count_impact": "unavailable",
+                "consent_health": "unavailable",
+                "requires_step_up": False,
+            }
+        ),
+        strict=True,
+    )
+    assert value.state == state
+    assert value.reviewed_at is None
+
+
+@pytest.mark.parametrize("state", ["pending", "expired"])
+def test_approval_undecided_states_require_deadline_and_no_review(state: str) -> None:
+    base = {
+        "approval_id": "appr_r1_" + "B" * 106,
+        "kind": "memory",
+        "state": state,
+        "risk": "low",
+        "sensitivity": "moderate",
+        "summary": "approval.memory.create",
+        "created_at": _aware(),
+        "reviewed_at": None,
+        "expires_at": _aware(60),
+        "storage_impact": "none",
+        "count_impact": "single",
+        "consent_health": "ok",
+        "requires_step_up": False,
+    }
+    for updates in ({"expires_at": None}, {"reviewed_at": _aware(30)}):
+        with pytest.raises(ValidationError, match="undecided approvals"):
+            ApprovalSummaryView.model_validate(base | updates)
+
+
+def test_approval_closed_rejects_review_and_common_time_corruption() -> None:
+    base = {
+        "approval_id": "appr_r1_" + "C" * 106,
+        "kind": "identity_enrollment",
+        "state": "closed",
+        "risk": "unavailable",
+        "sensitivity": "unavailable",
+        "summary": "approval.closed.invalidated",
+        "created_at": _aware(),
+        "reviewed_at": None,
+        "expires_at": None,
+        "storage_impact": "unavailable",
+        "count_impact": "unavailable",
+        "consent_health": "unavailable",
+        "requires_step_up": False,
+    }
+    with pytest.raises(ValidationError, match="closed approvals"):
+        ApprovalSummaryView.model_validate(base | {"reviewed_at": _aware(30)})
+    with pytest.raises(ValidationError, match="approval expiry"):
+        ApprovalSummaryView.model_validate(base | {"expires_at": _aware()})
+
+
+def test_approval_lifecycle_uses_python_microsecond_timestamp_precision() -> None:
+    base = {
+        "approval_id": "appr_r1_" + "D" * 106,
+        "kind": "provider",
+        "state": "pending",
+        "risk": "low",
+        "sensitivity": "moderate",
+        "summary": "approval.provider.review",
+        "created_at": "2026-09-21T01:00:00.0000001Z",
+        "reviewed_at": None,
+        "expires_at": "2026-09-21T01:00:00.0000009Z",
+        "storage_impact": "none",
+        "count_impact": "single",
+        "consent_health": "ok",
+        "requires_step_up": False,
+    }
+    with pytest.raises(ValidationError, match="approval expiry"):
+        ApprovalSummaryView.model_validate_json(json.dumps(base), strict=True)
+    with pytest.raises(ValidationError, match="approval expiry"):
+        ApprovalSummaryView.model_validate_json(
+            json.dumps(
+                base
+                | {
+                    "created_at": "2026-09-21T01:00:00.0000019Z",
+                    "expires_at": "2026-09-21T01:00:00.0000011Z",
+                }
+            ),
+            strict=True,
+        )
+
+    pending = ApprovalSummaryView.model_validate_json(
+        json.dumps(
+            base
+            | {
+                "created_at": "2026-09-21T01:00:00.0000009Z",
+                "expires_at": "2026-09-21T01:00:00.0000011Z",
+            }
+        ),
+        strict=True,
+    )
+    assert pending.expires_at is not None
+    assert pending.expires_at > pending.created_at
+
+    same_instant_review = ApprovalSummaryView.model_validate_json(
+        json.dumps(
+            base
+            | {
+                "created_at": "2026-09-21T01:00:00.0000009Z",
+                "expires_at": "2026-09-21T01:00:01Z",
+                "reviewed_at": "2026-09-21T09:00:00.0000001+08:00",
+                "state": "approved",
+            }
+        ),
+        strict=True,
+    )
+    assert same_instant_review.reviewed_at == same_instant_review.created_at
+
+    with pytest.raises(ValidationError, match="reviewed_at must precede"):
+        ApprovalSummaryView.model_validate_json(
+            json.dumps(
+                base
+                | {
+                    "created_at": "2026-09-21T01:00:00Z",
+                    "expires_at": "2026-09-21T01:00:01.0000009Z",
+                    "reviewed_at": "2026-09-21T01:00:01.0000001Z",
+                    "state": "rejected",
+                }
+            ),
+            strict=True,
+        )
+
+    reviewed = ApprovalSummaryView.model_validate_json(
+        json.dumps(
+            base
+            | {
+                "created_at": "2026-09-21T01:00:00Z",
+                "expires_at": "2026-09-21T01:00:01.0000011Z",
+                "reviewed_at": "2026-09-21T01:00:01.0000009Z",
+                "state": "rejected",
+            }
+        ),
+        strict=True,
+    )
+    assert reviewed.reviewed_at is not None
+    assert reviewed.expires_at is not None
+    assert reviewed.reviewed_at < reviewed.expires_at
 
 
 def test_lifecycle_route_slice_is_exact_download_route_remains_stream_only() -> None:

@@ -8,9 +8,12 @@ import os
 import stat
 from collections.abc import Callable, Coroutine, Mapping
 from contextlib import suppress
+from dataclasses import dataclass
 from datetime import datetime
 from pathlib import Path
-from typing import Any, Protocol, cast
+from threading import RLock
+from typing import Any, Literal, Protocol, cast
+from weakref import WeakKeyDictionary
 
 from tuntun_contracts.reachy import SafetyReceipt
 from tuntun_core.services.budget.reconciler import ExpiredBudgetReconciler
@@ -31,72 +34,211 @@ async def shutdown(coordinator: TurnCoordinator) -> None:
         await coordinator.cancel(active, "shutdown")
 
 
+_CoreLeaseStage = Literal["opening", "held", "invalid", "releasing", "released", "release_failed"]
+_CoreFileIdentity = tuple[int, int, int, int]
+_CORE_PROCESS_LEASE_LOCK = RLock()
+
+
+def _core_file_identity(metadata: os.stat_result) -> _CoreFileIdentity:
+    return (
+        metadata.st_dev,
+        metadata.st_ino,
+        metadata.st_uid,
+        metadata.st_mode,
+    )
+
+
+@dataclass(slots=True)
+class _CoreLeaseRegistration:
+    path: Path
+    process_id: int
+    parent_identity: _CoreFileIdentity
+    descriptor: int | None = None
+    file_identity: _CoreFileIdentity | None = None
+    stage: _CoreLeaseStage = "opening"
+    unlock_complete: bool = False
+    failure: BaseException | None = None
+
+
 class CoreProcessLease:
-    """Lifetime-held single-core lease in the owner-only SQLCipher state root."""
+    """Exact acquired original; one descriptor retained through native close."""
 
     def __init__(self, path: Path, descriptor: int) -> None:
+        # Construction alone does not register acquisition or take fd custody.
         self.path = path
         self._descriptor = descriptor
-        self._held = True
+        self._held = False
 
     @classmethod
     def acquire(cls, path: Path) -> CoreProcessLease:
-        if not path.is_absolute():
-            raise ValueError("core_process_lease_requires_absolute_path")
-        parent = path.parent.lstat()
-        if (
-            not stat.S_ISDIR(parent.st_mode)
-            or parent.st_uid != os.geteuid()
-            or stat.S_IMODE(parent.st_mode) != 0o700
-        ):
-            raise PermissionError("core_process_lease_directory_not_owner_only")
-        flags = os.O_RDWR | os.O_CREAT | os.O_CLOEXEC | os.O_NOFOLLOW
-        try:
-            descriptor = os.open(path, flags | os.O_EXCL, 0o600)
-        except FileExistsError:
-            try:
-                descriptor = os.open(path, flags, 0o600)
-            except OSError as error:
-                if error.errno == errno.ELOOP:
-                    raise PermissionError("core_process_lease_symlink_rejected") from error
-                raise
-        except OSError as error:
-            if error.errno == errno.ELOOP:
-                raise PermissionError("core_process_lease_symlink_rejected") from error
-            raise
-        try:
-            metadata = os.fstat(descriptor)
+        if cls is not CoreProcessLease:
+            raise TypeError("core_process_lease_exact_type_required")
+        with _CORE_PROCESS_LEASE_LOCK:
+            if not path.is_absolute():
+                raise ValueError("core_process_lease_requires_absolute_path")
+            parent = path.parent.lstat()
             if (
-                not stat.S_ISREG(metadata.st_mode)
-                or metadata.st_uid != os.geteuid()
-                or stat.S_IMODE(metadata.st_mode) != 0o600
+                not stat.S_ISDIR(parent.st_mode)
+                or parent.st_uid != os.geteuid()
+                or stat.S_IMODE(parent.st_mode) != 0o700
             ):
-                raise PermissionError("core_process_lease_file_not_owner_only")
+                raise PermissionError("core_process_lease_directory_not_owner_only")
+            flags = os.O_RDWR | os.O_CREAT | os.O_CLOEXEC | os.O_NOFOLLOW
+            # All object/record/registry/custody allocations precede os.open.
+            # An unopened registration is not held authority and owns no fd.
+            lease = cls(path, -1)
+            registration = _CoreLeaseRegistration(
+                path=path,
+                process_id=os.getpid(),
+                parent_identity=_core_file_identity(parent),
+            )
             try:
-                fcntl.flock(descriptor, fcntl.LOCK_EX | fcntl.LOCK_NB)
-            except BlockingIOError as error:
-                raise RuntimeError("core_process_lease_held") from error
-            return cls(path, descriptor)
-        except BaseException:
-            os.close(descriptor)
-            raise
+                _CORE_PROCESS_LEASES[lease] = registration
+                _CORE_PROCESS_LEASE_CUSTODY.add(lease)
+                try:
+                    registration.descriptor = os.open(path, flags | os.O_EXCL, 0o600)
+                except FileExistsError:
+                    try:
+                        registration.descriptor = os.open(path, flags, 0o600)
+                    except OSError as error:
+                        if error.errno == errno.ELOOP:
+                            raise PermissionError("core_process_lease_symlink_rejected") from error
+                        raise
+                except OSError as error:
+                    if error.errno == errno.ELOOP:
+                        raise PermissionError("core_process_lease_symlink_rejected") from error
+                    raise
+                descriptor = registration.descriptor
+                assert descriptor is not None
+                lease._descriptor = descriptor
+                metadata = os.fstat(descriptor)
+                if (
+                    not stat.S_ISREG(metadata.st_mode)
+                    or metadata.st_uid != os.geteuid()
+                    or stat.S_IMODE(metadata.st_mode) != 0o600
+                ):
+                    raise PermissionError("core_process_lease_file_not_owner_only")
+                registration.file_identity = _core_file_identity(metadata)
+                try:
+                    fcntl.flock(descriptor, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                except BlockingIOError as error:
+                    raise RuntimeError("core_process_lease_held") from error
+                registration.stage = "held"
+                lease._held = True
+                lease.require_held()
+                return lease
+            except BaseException as primary:
+                if registration.descriptor is None:
+                    registration.stage = "released"
+                    _CORE_PROCESS_LEASE_CUSTODY.discard(lease)
+                    _CORE_PROCESS_LEASES.pop(lease, None)
+                    raise
+                registration.stage = "releasing"
+                try:
+                    # This unreturned descriptor has never left acquisition's
+                    # custody. Close releases any uncertain acquisition flock.
+                    os.close(registration.descriptor)
+                except BaseException as close_error:
+                    registration.stage = "release_failed"
+                    registration.failure = close_error
+                    try:  # noqa: SIM105 - do not allocate on the unresolved native-close path.
+                        primary.add_note("core_process_lease_acquire_close_unresolved")
+                    except BaseException:
+                        # Diagnostic allocation cannot replace the primary.
+                        pass
+                else:
+                    registration.stage = "released"
+                    registration.failure = None
+                    lease._held = False
+                    _CORE_PROCESS_LEASE_CUSTODY.discard(lease)
+                raise
+
+    def _registered_original(self) -> _CoreLeaseRegistration:
+        registration = _CORE_PROCESS_LEASES.get(self) if type(self) is CoreProcessLease else None
+        if registration is None or registration.process_id != os.getpid():
+            raise RuntimeError("core_process_lease_not_acquired")
+        return registration
+
+    def _require_original_descriptor(
+        self, registration: _CoreLeaseRegistration
+    ) -> _CoreFileIdentity:
+        if (
+            type(self._descriptor) is not int
+            or self._descriptor != registration.descriptor
+            or self.path != registration.path
+            or registration.descriptor is None
+            or registration.file_identity is None
+        ):
+            raise RuntimeError("core_process_lease_native_identity_changed")
+        observed = _core_file_identity(os.fstat(registration.descriptor))
+        expected = registration.file_identity
+        if (observed[0], observed[1], stat.S_IFMT(observed[3])) != (
+            expected[0],
+            expected[1],
+            stat.S_IFMT(expected[3]),
+        ):
+            raise RuntimeError("core_process_lease_native_identity_changed")
+        return observed
 
     def require_held(self) -> None:
-        if not self._held:
-            raise RuntimeError("core_process_lease_not_held")
-        try:
-            os.fstat(self._descriptor)
-        except OSError as error:
-            self._held = False
-            raise RuntimeError("core_process_lease_not_held") from error
+        with _CORE_PROCESS_LEASE_LOCK:
+            registration = self._registered_original()
+            if registration.stage != "held" or self._held is not True:
+                raise RuntimeError("core_process_lease_not_held")
+            try:
+                observed = self._require_original_descriptor(registration)
+                assert registration.file_identity is not None
+                if (
+                    observed != registration.file_identity
+                    or _core_file_identity(registration.path.parent.lstat())
+                    != registration.parent_identity
+                    or _core_file_identity(registration.path.lstat()) != registration.file_identity
+                    or registration.file_identity[2] != os.geteuid()
+                ):
+                    raise RuntimeError("core_process_lease_path_identity_changed")
+            except (OSError, RuntimeError) as error:
+                registration.stage = "invalid"
+                registration.failure = error
+                raise RuntimeError("core_process_lease_not_held") from error
 
     def release_after_shutdown(self) -> None:
-        """Called only after traffic/readiness/workers have stopped."""
-
-        if self._held:
+        """Release this original only; callers still own the shutdown barrier."""
+        with _CORE_PROCESS_LEASE_LOCK:
+            registration = self._registered_original()
+            if registration.stage == "released":
+                return
+            if registration.stage not in {"held", "invalid"}:
+                raise RuntimeError("core_process_lease_release_unresolved")
+            try:
+                # Path drift invalidates authority, but the genuine unchanged
+                # descriptor can still be closed. Never open/touch a replacement.
+                self._require_original_descriptor(registration)
+            except (OSError, RuntimeError) as error:
+                registration.stage = "invalid"
+                registration.failure = error
+                raise RuntimeError("core_process_lease_native_identity_changed") from error
+            registration.stage = "releasing"
+            assert registration.descriptor is not None
+            try:
+                fcntl.flock(registration.descriptor, fcntl.LOCK_UN)
+                registration.unlock_complete = True
+                os.close(registration.descriptor)
+            except BaseException as error:
+                registration.stage = "release_failed"
+                registration.failure = error
+                # Do not retry close: an OS error may leave descriptor reuse
+                # uncertain. Keep original metadata and strong native custody.
+                raise
+            registration.stage = "released"
+            registration.failure = None
             self._held = False
-            fcntl.flock(self._descriptor, fcntl.LOCK_UN)
-            os.close(self._descriptor)
+            _CORE_PROCESS_LEASE_CUSTODY.discard(self)
+
+
+_CORE_PROCESS_LEASES: WeakKeyDictionary[CoreProcessLease, _CoreLeaseRegistration] = (
+    WeakKeyDictionary()
+)
+_CORE_PROCESS_LEASE_CUSTODY: set[CoreProcessLease] = set()
 
 
 class DataLifecycleStartupReconcilerPort(Protocol):
@@ -305,9 +447,12 @@ class BudgetReconciliationSupervisor:
         self,
         reconciler: ExpiredBudgetReconciler,
         startup_recovery: StartupTurnRecovery,
+        *,
+        before_lease_release: Callable[[], Coroutine[Any, Any, None]] | None = None,
     ) -> None:
         self.reconciler = reconciler
         self.startup_recovery = startup_recovery
+        self._before_lease_release = before_lease_release
         self._stop = asyncio.Event()
         self._start_task: asyncio.Task[None] | None = None
         self._worker: asyncio.Task[None] | None = None
@@ -357,7 +502,12 @@ class BudgetReconciliationSupervisor:
             await self._cancel_and_observe_worker()
             await self.startup_recovery.cancel_owned_startup_activity()
         finally:
-            self.startup_recovery.process_lease.release_after_shutdown()
+            await self._release_lease_after_shutdown()
+
+    async def _release_lease_after_shutdown(self) -> None:
+        if self._before_lease_release is not None:
+            await self._before_lease_release()
+        self.startup_recovery.process_lease.release_after_shutdown()
 
     async def _cleanup_failed_start_uninterrupted(self) -> None:
         self._prepare_shutdown_cleanup()
@@ -504,7 +654,7 @@ class BudgetReconciliationSupervisor:
             if primary is None:
                 primary = error
         finally:
-            self.startup_recovery.process_lease.release_after_shutdown()
+            await self._release_lease_after_shutdown()
         return primary
 
     async def _stop_cleanup_uninterrupted(
@@ -755,10 +905,7 @@ class ProductionReachyLifecycle:
                 surface_stop_loop_failure
                 and self._stop_loop_failure is not None
                 and not self._started
-                and (
-                    not self._cleanup_pending
-                    or self._stop_loop_failure_cleanup_complete
-                )
+                and (not self._cleanup_pending or self._stop_loop_failure_cleanup_complete)
             ):
                 failure = self._stop_loop_failure
                 self._stop_loop_failure = None
@@ -771,11 +918,13 @@ class ProductionReachyLifecycle:
                 caller_task = asyncio.current_task()
                 if self._start_task is caller_task:
                     raise RuntimeError("reachy_production_lifecycle_stop_from_start_task")
-                primary, cleanup_cancelled, cleanup_completed = (
-                    await self._stop_cleanup_uninterrupted(
-                        caller_task,
-                        surface_stop_loop_failure=surface_stop_loop_failure,
-                    )
+                (
+                    primary,
+                    cleanup_cancelled,
+                    cleanup_completed,
+                ) = await self._stop_cleanup_uninterrupted(
+                    caller_task,
+                    surface_stop_loop_failure=surface_stop_loop_failure,
                 )
                 stop_loop_failure_reported = (
                     surface_stop_loop_failure
@@ -786,8 +935,7 @@ class ProductionReachyLifecycle:
                     async with self._state_lock:
                         self._started = False
                         self._cleanup_pending = (
-                            not surface_stop_loop_failure
-                            and self._stop_loop_failure is not None
+                            not surface_stop_loop_failure and self._stop_loop_failure is not None
                         )
                         self._stop_loop_failure_cleanup_complete = self._cleanup_pending
                         if stop_loop_failure_reported:
@@ -1006,9 +1154,7 @@ class ProductionReachyLifecycle:
         *,
         surface_stop_loop_failure: bool,
     ) -> tuple[BaseException | None, bool]:
-        stop_loop_failure = (
-            self._stop_loop_failure if surface_stop_loop_failure else None
-        )
+        stop_loop_failure = self._stop_loop_failure if surface_stop_loop_failure else None
         primary = await self._cancel_and_observe_start(caller_task)
         if primary is None and stop_loop_failure is not None:
             primary = stop_loop_failure
@@ -1024,9 +1170,7 @@ class ProductionReachyLifecycle:
                 if primary is None:
                     primary = cleanup_error
                 pre_authority_failed = True
-        if pre_authority_failed or (
-            primary is not None and primary is not stop_loop_failure
-        ):
+        if pre_authority_failed or (primary is not None and primary is not stop_loop_failure):
             return primary, False
         cleanup_completed = True
         for operation in (

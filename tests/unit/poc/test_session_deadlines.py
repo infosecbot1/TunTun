@@ -2,20 +2,28 @@ from __future__ import annotations
 
 import asyncio
 import gc
+import inspect
 import sys
 from collections.abc import Awaitable, Coroutine
 from contextlib import suppress
 from typing import Any, cast
+from uuid import uuid4
 from weakref import ref
 
 import pytest
 from tuntun_core.services.poc import deadlines as deadline_module
+from tuntun_core.services.poc import operation_tasks
 from tuntun_core.services.poc.deadlines import (
     DeadlineCleanupIncomplete,
     DeadlineClockError,
     DeadlineExceeded,
     DeadlineGuard,
     masks_cleanup_incomplete,
+)
+from tuntun_core.services.privacy.operation_lifetime import (
+    CoverageFaultCode,
+    OperationAttachments,
+    PrivacyOperationTracker,
 )
 
 
@@ -46,11 +54,829 @@ class _Clock:
         self.current = deadline if self.wake_at is None else self.wake_at
 
 
+@pytest.mark.asyncio
+async def test_guard_original_future_survives_invalid_deadline_until_actual_completion() -> None:
+    class UnhashableFuture(asyncio.Future[None]):
+        __hash__ = None  # type: ignore[assignment]
+
+    tracker = PrivacyOperationTracker(None)
+    binding = tracker.admit_turn(household_id=uuid4(), turn_id=uuid4(), permit=None)
+    lease = tracker.enter(binding)
+    guard = DeadlineGuard(_Clock(), operation_attachments=lease.attachments)
+    original = UnhashableFuture()
+    try:
+        with pytest.raises(DeadlineCleanupIncomplete):
+            await guard.run(original, deadline=float("nan"))
+        assert not asyncio.Future.done(original)
+        assert not asyncio.Future.cancelled(original)
+        drain = tracker.seal_turn(binding)
+        lease.finish_body()
+        with pytest.raises(RuntimeError, match="operation_pending"):
+            drain.require_drained()
+        original.set_result(None)
+        await drain.wait(deadline=asyncio.get_running_loop().time() + 1)
+    finally:
+        if not asyncio.Future.done(original):
+            original.set_result(None)
+        lease.finish_body()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("factory_kind", ["default", "custom", "eager"])
+@pytest.mark.parametrize("helper", ["create", "ensure"])
+async def test_attached_task_gate_registers_before_body_with_actual_factory(
+    factory_kind: str, helper: str
+) -> None:
+    tracker = PrivacyOperationTracker(None)
+    binding = tracker.admit_turn(household_id=uuid4(), turn_id=uuid4(), permit=None)
+    lease = tracker.enter(binding)
+    loop = asyncio.get_running_loop()
+    previous = loop.get_task_factory()
+    calls: list[object] = []
+    registered: list[asyncio.Future[int]] = []
+
+    def factory(
+        loop: asyncio.AbstractEventLoop, coroutine: Any, **kwargs: Any
+    ) -> asyncio.Task[Any]:
+        calls.append(coroutine)
+        return asyncio.Task(coroutine, loop=loop, eager_start=factory_kind == "eager", **kwargs)
+
+    async def body() -> int:
+        assert registered == [asyncio.current_task()]
+        child = loop.create_future()
+        lease.attachments.retain(child)
+        child.set_result(None)
+        return 42
+
+    if factory_kind != "default":
+        loop.set_task_factory(factory)
+    try:
+        if helper == "create":
+            task = operation_tasks._create_attached_task(
+                body(),
+                operation_attachments=lease.attachments,
+                name="ptt-gated-probe",
+                before_start=registered.append,
+            )
+            assert task.get_name() == "ptt-gated-probe"
+        else:
+            task = operation_tasks._ensure_attached_future(
+                body(), operation_attachments=lease.attachments, before_start=registered.append
+            )
+        assert isinstance(task, asyncio.Task)
+        assert len(calls) == (0 if factory_kind == "default" else 1)
+        drain = tracker.seal_turn(binding)
+        lease.finish_body()
+        assert await task == 42
+        await drain.wait(deadline=loop.time() + 1)
+    finally:
+        loop.set_task_factory(previous)
+        lease.finish_body()
+
+
+@pytest.mark.asyncio
+async def test_attached_helpers_preserve_future_identity_and_close_unstarted_coroutine() -> None:
+    tracker = PrivacyOperationTracker(None)
+    binding = tracker.admit_turn(household_id=uuid4(), turn_id=uuid4(), permit=None)
+    lease = tracker.enter(binding)
+    guard = DeadlineGuard(_Clock(), operation_attachments=lease.attachments)
+    future = asyncio.get_running_loop().create_future()
+    assert guard._ensure_attached_future(future) is future
+    ran = False
+
+    async def body() -> None:
+        nonlocal ran
+        ran = True
+
+    coroutine = body()
+    task = guard._create_attached_task(coroutine)
+    task.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await task
+    assert not ran
+    assert coroutine.cr_frame is None
+    future.set_result(None)
+    drain = tracker.seal_turn(binding)
+    lease.finish_body()
+    await drain.wait(deadline=asyncio.get_running_loop().time() + 1)
+
+
+@pytest.mark.asyncio
+async def test_attached_factory_failure_closes_coroutine_without_retry() -> None:
+    tracker = PrivacyOperationTracker(None)
+    binding = tracker.admit_turn(household_id=uuid4(), turn_id=uuid4(), permit=None)
+    lease = tracker.enter(binding)
+    loop = asyncio.get_running_loop()
+    previous = loop.get_task_factory()
+    error = RuntimeError("factory-probe")
+    calls = 0
+
+    def factory(
+        loop: asyncio.AbstractEventLoop, coroutine: Any, **kwargs: Any
+    ) -> asyncio.Task[Any]:
+        nonlocal calls
+        calls += 1
+        raise error
+
+    coroutine = _coroutine(None)
+    loop.set_task_factory(factory)
+    try:
+        with pytest.raises(RuntimeError) as caught:
+            operation_tasks._create_attached_task(
+                coroutine, operation_attachments=lease.attachments
+            )
+        assert caught.value is error
+        assert calls == 1
+        assert coroutine.cr_frame is None
+    finally:
+        loop.set_task_factory(previous)
+        lease.finish_body()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("error_type", [RuntimeError, asyncio.CancelledError])
+@pytest.mark.parametrize("eager", [False, True])
+@pytest.mark.parametrize(
+    ("helper", "tracked", "hook"),
+    [
+        ("create", True, "none"),
+        ("create", True, "dispose"),
+        ("create", True, "fail"),
+        ("create", False, "dispose"),
+        ("ensure", True, "none"),
+        ("guard", True, "none"),
+    ],
+)
+async def test_rejected_factory_settles_actual_eager_owner_without_closing_live_wrapper(
+    error_type: type[BaseException], eager: bool, helper: str, tracked: bool, hook: str
+) -> None:
+    tracker = PrivacyOperationTracker(None)
+    binding = tracker.admit_turn(household_id=uuid4(), turn_id=uuid4(), permit=None)
+    lease = tracker.enter(binding)
+    loop = asyncio.get_running_loop()
+    previous = loop.get_task_factory()
+    primary = error_type("factory-first")
+    calls: list[Coroutine[Any, Any, Any]] = []
+    witnesses: list[asyncio.Task[Any]] = []
+    hook_calls: list[bool] = []
+    ran: list[bool] = []
+    nested = _coroutine(None)
+
+    async def body() -> None:
+        ran.append(True)
+
+    original = body()
+
+    class CountedCoroutine(Coroutine[Any, Any, None]):
+        close_calls = 0
+
+        def __await__(self) -> Any:
+            return original.__await__()
+
+        def send(self, value: Any) -> Any:
+            return original.send(value)
+
+        def throw(self, *args: Any) -> Any:
+            return original.throw(*args)
+
+        def close(self) -> None:
+            self.close_calls += 1
+            original.close()
+
+    candidate = CountedCoroutine()
+
+    def dispose_nested() -> None:
+        hook_calls.append(True)
+        nested.close()
+        if hook == "fail":
+            raise _FatalProbe("secondary-disposal-failure")
+
+    def reject(loop: asyncio.AbstractEventLoop, coroutine: Any, **kwargs: Any) -> asyncio.Task[Any]:
+        calls.append(coroutine)
+        if eager:
+            task = asyncio.Task(coroutine, loop=loop, eager_start=True, **kwargs)
+            witnesses.append(task)
+            assert not task.done()
+            assert inspect.getcoroutinestate(coroutine) == inspect.CORO_SUSPENDED
+        raise primary
+
+    loop.set_task_factory(reject)
+    try:
+        with pytest.raises(error_type) as caught:
+            if helper == "ensure":
+                operation_tasks._ensure_attached_future(
+                    candidate, operation_attachments=lease.attachments
+                )
+            elif helper == "guard":
+                guard = DeadlineGuard(_Clock(), operation_attachments=lease.attachments)
+                guard._create_attached_task(candidate)
+            else:
+                operation_tasks._create_attached_task(
+                    candidate,
+                    operation_attachments=lease.attachments if tracked else None,
+                    on_unstarted=dispose_nested if hook != "none" else None,
+                )
+        assert caught.value is primary
+        assert len(calls) == 1
+        assert len(witnesses) == int(eager)
+        assert candidate.close_calls == 1
+        assert inspect.getcoroutinestate(original) == inspect.CORO_CLOSED
+        assert hook_calls == ([] if hook == "none" else [True])
+        if hook != "none":
+            assert inspect.getcoroutinestate(nested) == inspect.CORO_CLOSED
+
+        loop.set_task_factory(previous)
+        # Success observations precede failure-only cancellation in finally.
+        await asyncio.sleep(0)
+        assert all(task.done() for task in witnesses)
+        assert all(task.cancelled() for task in witnesses)
+        assert all(inspect.getcoroutinestate(wrapper) == inspect.CORO_CLOSED for wrapper in calls)
+        assert candidate.close_calls == 1
+        assert hook_calls == ([] if hook == "none" else [True])
+        assert not ran
+        expected_fault = (
+            CoverageFaultCode.ATTACHMENT_FAILED
+            if eager and tracked
+            else CoverageFaultCode.SOURCE_CLOSE_UNPROVEN
+            if hook == "fail"
+            else None
+        )
+        assert tracker._fault is expected_fault
+        drain = tracker.seal_turn(binding)
+        lease.finish_body()
+        if expected_fault is None:
+            drain.require_drained()
+        else:
+            with pytest.raises(RuntimeError, match="operation_coverage_unproven"):
+                drain.require_drained()
+    finally:
+        loop.set_task_factory(previous)
+        for task in witnesses:
+            if not task.done():
+                task.cancel()
+        # Bounded teardown also consumes the broken implementation's RuntimeError.
+        await asyncio.sleep(0)
+        assert all(task.done() for task in witnesses)
+        for task in witnesses:
+            if not task.cancelled():
+                task.exception()
+        original.close()
+        nested.close()
+        lease.finish_body()
+
+
+@pytest.mark.asyncio
+async def test_attached_guard_work_factory_failure_closes_original_coroutine() -> None:
+    tracker = PrivacyOperationTracker(None)
+    binding = tracker.admit_turn(household_id=uuid4(), turn_id=uuid4(), permit=None)
+    lease = tracker.enter(binding)
+    guard = DeadlineGuard(_Clock(), operation_attachments=lease.attachments)
+    loop = asyncio.get_running_loop()
+    previous = loop.get_task_factory()
+    error = RuntimeError("work-factory-probe")
+
+    def factory(
+        loop: asyncio.AbstractEventLoop, coroutine: Any, **kwargs: Any
+    ) -> asyncio.Task[Any]:
+        raise error
+
+    operation = _coroutine(None)
+    loop.set_task_factory(factory)
+    try:
+        with pytest.raises(RuntimeError) as caught:
+            await guard.run(operation, deadline=10.0)
+        assert caught.value is error
+        assert operation.cr_frame is None
+    finally:
+        loop.set_task_factory(previous)
+        operation.close()
+        lease.finish_body()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("cleanup_kind", ["discard", "owned"])
+@pytest.mark.parametrize("failure", ["reject", "cancel-before-start"])
+async def test_guard_cleanup_start_failure_disposes_original_resource(
+    cleanup_kind: str, failure: str
+) -> None:
+    tracker = PrivacyOperationTracker(None)
+    binding = tracker.admit_turn(household_id=uuid4(), turn_id=uuid4(), permit=None)
+    lease = tracker.enter(binding)
+    guard = DeadlineGuard(_Clock(), operation_attachments=lease.attachments)
+    loop = asyncio.get_running_loop()
+    previous = loop.get_task_factory()
+    rejection = RuntimeError("cleanup-factory-rejected")
+    primary = _FatalProbe("timer-factory-rejected")
+    calls: list[str] = []
+    owners: list[asyncio.Task[Any]] = []
+    ran = False
+
+    async def resource(candidate: bytearray) -> None:
+        nonlocal ran
+        ran = True
+        await asyncio.Event().wait()
+        candidate.clear()
+
+    operation = resource(bytearray(b"private-synthetic-resource"))
+
+    def factory(
+        loop: asyncio.AbstractEventLoop, coroutine: Any, **kwargs: Any
+    ) -> asyncio.Task[Any]:
+        actual = coroutine.cr_frame.f_locals["coroutine"]
+        name = actual.cr_code.co_name
+        calls.append(name)
+        if name == "capture_timer":
+            raise primary
+        if name in {"dispose", "cleanup"} and failure == "reject":
+            raise rejection
+        task = asyncio.Task(coroutine, loop=loop, **kwargs)
+        owners.append(task)
+        if name in {"capture", "dispose", "cleanup"}:
+            task.cancel("prestart-resource-probe")
+        return task
+
+    loop.set_task_factory(factory)
+    try:
+        with pytest.raises(BaseException) as caught:
+            await guard.run(operation, deadline=float("nan") if cleanup_kind == "discard" else 10)
+        if cleanup_kind == "owned":
+            assert caught.value is primary
+        elif failure == "reject":
+            assert caught.value is rejection
+        else:
+            assert isinstance(caught.value, DeadlineCleanupIncomplete)
+        assert not ran
+        assert operation.cr_frame is None
+        assert calls == (
+            ["dispose"] if cleanup_kind == "discard" else ["capture", "capture_timer", "cleanup"]
+        )
+        drain = tracker.seal_turn(binding)
+        lease.finish_body()
+        if cleanup_kind == "owned":
+            assert tracker._fault is CoverageFaultCode.SOURCE_CLOSE_UNPROVEN
+            with pytest.raises(RuntimeError):
+                drain.require_drained()
+        else:
+            await drain.wait(deadline=loop.time() + 1)
+    finally:
+        loop.set_task_factory(previous)
+        await asyncio.gather(*owners, return_exceptions=True)
+        operation.close()
+        lease.finish_body()
+
+
+@pytest.mark.asyncio
+async def test_guard_discard_rejection_does_not_close_started_borrowed_coroutine() -> None:
+    tracker = PrivacyOperationTracker(None)
+    binding = tracker.admit_turn(household_id=uuid4(), turn_id=uuid4(), permit=None)
+    lease = tracker.enter(binding)
+    guard = DeadlineGuard(_Clock(), operation_attachments=lease.attachments)
+    loop = asyncio.get_running_loop()
+    previous = loop.get_task_factory()
+    finalized: list[bool] = []
+
+    async def resource() -> None:
+        try:
+            await asyncio.sleep(0)
+        finally:
+            finalized.append(True)
+
+    operation = resource()
+    operation.send(None)
+    rejection = RuntimeError("discard-rejected")
+
+    def reject(loop: asyncio.AbstractEventLoop, coroutine: Any, **kwargs: Any) -> Any:
+        raise rejection
+
+    loop.set_task_factory(reject)
+    try:
+        with pytest.raises(RuntimeError) as caught:
+            await guard.run(operation, deadline=float("nan"))
+        assert caught.value is rejection
+        assert operation.cr_frame is not None
+        assert not finalized
+        assert tracker._fault is CoverageFaultCode.SOURCE_CLOSE_UNPROVEN
+        drain = tracker.seal_turn(binding)
+        lease.finish_body()
+        with pytest.raises(RuntimeError):
+            drain.require_drained()
+    finally:
+        loop.set_task_factory(previous)
+        operation.close()
+        lease.finish_body()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("secondary_kind", ["ordinary", "scalar", "cancellation"])
+@pytest.mark.parametrize("caller_cancelled", [False, True])
+async def test_initial_scalar_clock_error_precedes_discard_factory_rejection(
+    secondary_kind: str, caller_cancelled: bool
+) -> None:
+    tracker = PrivacyOperationTracker(None)
+    binding = tracker.admit_turn(household_id=uuid4(), turn_id=uuid4(), permit=None)
+    lease = tracker.enter(binding)
+    primary = _FatalProbe("initial-clock-primary")
+    secondary = {
+        "ordinary": RuntimeError("discard-factory-secondary"),
+        "scalar": _FatalProbe("discard-factory-secondary"),
+        "cancellation": asyncio.CancelledError("discard-factory-secondary"),
+    }[secondary_kind]
+    owner = asyncio.current_task()
+    assert owner is not None
+
+    class Clock(_Clock):
+        def now(self) -> float:
+            if caller_cancelled:
+                owner.cancel("actual-owner-cancellation")
+            raise primary
+
+    guard = DeadlineGuard(Clock(), operation_attachments=lease.attachments)
+    original = _coroutine(bytearray(b"synthetic-clock-disposal"))
+    loop = asyncio.get_running_loop()
+    previous = loop.get_task_factory()
+    calls = 0
+
+    def reject(loop: asyncio.AbstractEventLoop, coroutine: Any, **kwargs: Any) -> Any:
+        nonlocal calls
+        calls += 1
+        raise secondary
+
+    loop.set_task_factory(reject)
+    try:
+        with pytest.raises(BaseException) as caught:
+            await guard.run(original, deadline=10)
+        assert caught.value is not secondary
+        if caller_cancelled:
+            assert isinstance(caught.value, asyncio.CancelledError)
+            assert caught.value.args == ("actual-owner-cancellation",)
+        else:
+            assert caught.value is primary
+        assert calls == 1
+        assert original.cr_frame is None
+        assert tracker._fault is None
+        drain = tracker.seal_turn(binding)
+        lease.finish_body()
+        drain.require_drained()
+    finally:
+        loop.set_task_factory(previous)
+        original.close()
+        lease.finish_body()
+        if caller_cancelled:
+            owner.uncancel()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("tracked", [False, True])
+@pytest.mark.parametrize("factory_kind", ["default", "custom", "eager"])
+@pytest.mark.parametrize("cancel", [False, True])
+async def test_nested_prestart_disposal_is_once_only_and_retained(
+    tracked: bool, factory_kind: str, cancel: bool, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    tracker = PrivacyOperationTracker(None)
+    binding = tracker.admit_turn(household_id=uuid4(), turn_id=uuid4(), permit=None)
+    lease = tracker.enter(binding)
+    loop = asyncio.get_running_loop()
+    previous = loop.get_task_factory()
+    original = _coroutine(bytearray(b"synthetic-frame"))
+    hook_calls: list[bool] = []
+    factory_calls: list[object] = []
+    premature: list[bool] = []
+
+    def dispose_nested() -> None:
+        hook_calls.append(True)
+        original.close()
+
+    async def cleanup() -> None:
+        original.close()
+
+    def install(future: asyncio.Future[Any], callback: Any) -> None:
+        def inspect_after_registry(done: asyncio.Future[Any]) -> None:
+            callback(done)
+            try:
+                drain.require_drained()
+            except RuntimeError:
+                premature.append(False)
+            else:
+                premature.append(original.cr_frame is not None)
+
+        asyncio.Future.add_done_callback(future, inspect_after_registry)
+
+    def factory(
+        loop: asyncio.AbstractEventLoop, coroutine: Any, **kwargs: Any
+    ) -> asyncio.Task[Any]:
+        factory_calls.append(coroutine)
+        return asyncio.Task(coroutine, loop=loop, eager_start=factory_kind == "eager", **kwargs)
+
+    monkeypatch.setattr(
+        PrivacyOperationTracker, "_install_retained_callback", staticmethod(install)
+    )
+    if factory_kind != "default":
+        loop.set_task_factory(factory)
+    try:
+        task = operation_tasks._create_attached_task(
+            cleanup(),
+            operation_attachments=lease.attachments if tracked else None,
+            on_unstarted=dispose_nested,
+            name="nested-disposal-owner",
+        )
+        assert task.get_name() == "nested-disposal-owner"
+        if cancel:
+            task.cancel("first")
+        drain = tracker.seal_turn(binding)
+        lease.finish_body()
+        if cancel:
+            with pytest.raises(asyncio.CancelledError) as caught:
+                await task
+            assert caught.value.args == ("first",)
+        else:
+            await task
+        assert hook_calls == ([True] if cancel else [])
+        assert original.cr_frame is None
+        assert factory_calls == ([] if factory_kind == "default" else [task.get_coro()])
+        assert premature == ([False] if tracked else [])
+        await drain.wait(deadline=loop.time() + 1)
+    finally:
+        loop.set_task_factory(previous)
+        original.close()
+        lease.finish_body()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("failure", ["reject", "cancel-before-start"])
+async def test_nested_disposal_failure_keeps_primary_and_faults(failure: str) -> None:
+    tracker = PrivacyOperationTracker(None)
+    binding = tracker.admit_turn(household_id=uuid4(), turn_id=uuid4(), permit=None)
+    lease = tracker.enter(binding)
+    loop = asyncio.get_running_loop()
+    previous = loop.get_task_factory()
+    primary = asyncio.CancelledError("creation-first")
+    calls: list[bool] = []
+    wrapper = _coroutine(None)
+
+    def failed_disposal() -> None:
+        calls.append(True)
+        raise _FatalProbe("nested-close-failed")
+
+    def reject(loop: asyncio.AbstractEventLoop, coroutine: Any, **kwargs: Any) -> Any:
+        raise primary
+
+    try:
+        if failure == "reject":
+            loop.set_task_factory(reject)
+            with pytest.raises(asyncio.CancelledError) as caught:
+                operation_tasks._create_attached_task(
+                    wrapper, operation_attachments=lease.attachments, on_unstarted=failed_disposal
+                )
+            assert caught.value is primary
+        else:
+            task = operation_tasks._create_attached_task(
+                wrapper, operation_attachments=lease.attachments, on_unstarted=failed_disposal
+            )
+            task.cancel("owner-first")
+            with pytest.raises(asyncio.CancelledError) as caught:
+                await task
+            assert caught.value.args == ("owner-first",)
+        assert calls == [True]
+        assert wrapper.cr_frame is None
+        assert tracker._fault is CoverageFaultCode.SOURCE_CLOSE_UNPROVEN
+        drain = tracker.seal_turn(binding)
+        lease.finish_body()
+        with pytest.raises(RuntimeError):
+            drain.require_drained()
+    finally:
+        loop.set_task_factory(previous)
+        lease.finish_body()
+
+
+@pytest.mark.asyncio
+async def test_guard_discard_factory_rejection_preserves_original_cancellation() -> None:
+    tracker = PrivacyOperationTracker(None)
+    binding = tracker.admit_turn(household_id=uuid4(), turn_id=uuid4(), permit=None)
+    lease = tracker.enter(binding)
+    guard = DeadlineGuard(_Clock(), operation_attachments=lease.attachments)
+    loop = asyncio.get_running_loop()
+    previous = loop.get_task_factory()
+    primary = asyncio.CancelledError("original-owner-cancellation")
+    original = _coroutine(bytearray(b"synthetic-candidate"))
+
+    def reject(loop: asyncio.AbstractEventLoop, coroutine: Any, **kwargs: Any) -> Any:
+        raise RuntimeError("secondary-factory-rejection")
+
+    loop.set_task_factory(reject)
+    try:
+        with pytest.raises(asyncio.CancelledError) as caught:
+            await guard._discard(original, deadline=loop.time() + 1, owner_cancellation=primary)
+        assert caught.value is primary
+        assert original.cr_frame is None
+        drain = tracker.seal_turn(binding)
+        lease.finish_body()
+        drain.require_drained()
+    finally:
+        loop.set_task_factory(previous)
+        original.close()
+        lease.finish_body()
+
+
+@pytest.mark.asyncio
+async def test_attached_prestart_disposal_reserves_processing_before_future_done(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    tracker = PrivacyOperationTracker(None)
+    binding = tracker.admit_turn(household_id=uuid4(), turn_id=uuid4(), permit=None)
+    lease = tracker.enter(binding)
+    operation = _coroutine(None)
+    premature: list[bool] = []
+
+    def install(future: asyncio.Future[Any], callback: Any) -> None:
+        def inspect_after_registry_done(done: asyncio.Future[Any]) -> None:
+            callback(done)
+            try:
+                drain.require_drained()
+            except RuntimeError:
+                premature.append(False)
+            else:
+                premature.append(operation.cr_frame is not None)
+
+        asyncio.Future.add_done_callback(future, inspect_after_registry_done)
+
+    monkeypatch.setattr(
+        PrivacyOperationTracker, "_install_retained_callback", staticmethod(install)
+    )
+    task = operation_tasks._create_attached_task(operation, operation_attachments=lease.attachments)
+    task.cancel()
+    drain = tracker.seal_turn(binding)
+    lease.finish_body()
+    with pytest.raises(asyncio.CancelledError):
+        await task
+    assert premature == [False]
+    assert operation.cr_frame is None
+    await drain.wait(deadline=asyncio.get_running_loop().time() + 1)
+
+
+@pytest.mark.asyncio
+async def test_attached_failed_unstarted_disposal_faults_without_replacing_cancellation() -> None:
+    tracker = PrivacyOperationTracker(None)
+    binding = tracker.admit_turn(household_id=uuid4(), turn_id=uuid4(), permit=None)
+    lease = tracker.enter(binding)
+    operation = _started_coroutine_whose_close_raises()
+    task = operation_tasks._create_attached_task(operation, operation_attachments=lease.attachments)
+    task.cancel("first-cancellation")
+    with pytest.raises(asyncio.CancelledError) as caught:
+        await task
+    assert caught.value.args == ("first-cancellation",)
+    assert tracker._fault is CoverageFaultCode.SOURCE_CLOSE_UNPROVEN
+    drain = tracker.seal_turn(binding)
+    lease.finish_body()
+    with pytest.raises(RuntimeError):
+        drain.require_drained()
+
+
+@pytest.mark.asyncio
+async def test_attached_foreign_loop_future_faults_without_cancelling_or_replacing_it() -> None:
+    tracker = PrivacyOperationTracker(None)
+    binding = tracker.admit_turn(household_id=uuid4(), turn_id=uuid4(), permit=None)
+    lease = tracker.enter(binding)
+    foreign_loop = asyncio.new_event_loop()
+    future = foreign_loop.create_future()
+    try:
+        assert (
+            operation_tasks._ensure_attached_future(future, operation_attachments=lease.attachments)
+            is future
+        )
+        assert not future.done()
+        assert not future.cancelled()
+        assert tracker._fault is not None
+        drain = tracker.seal_turn(binding)
+        lease.finish_body()
+        with pytest.raises(RuntimeError):
+            drain.require_drained()
+    finally:
+        future.set_result(None)
+        lease.finish_body()
+        foreign_loop.close()
+
+
 async def _forever(finalized: asyncio.Event) -> None:
     try:
         await asyncio.Event().wait()
     finally:
         finalized.set()
+
+
+@pytest.mark.asyncio
+async def test_attached_guard_hook_failure_preserves_unhashable_quarantine(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    class UnhashableFuture(asyncio.Future[None]):
+        __hash__ = None  # type: ignore[assignment]
+
+    tracker = PrivacyOperationTracker(None)
+    binding = tracker.admit_turn(household_id=uuid4(), turn_id=uuid4(), permit=None)
+    lease = tracker.enter(binding)
+    guard = DeadlineGuard(_Clock(), operation_attachments=lease.attachments)
+    future = UnhashableFuture()
+
+    def fail(*args: Any, **kwargs: Any) -> None:
+        raise RuntimeError("attachment-probe")
+
+    monkeypatch.setattr(OperationAttachments, "retain", fail)
+    try:
+        with pytest.raises(DeadlineCleanupIncomplete):
+            await guard.run(future, deadline=float("nan"))
+        assert guard._fallback_quarantine[id(future)] is future
+        assert tracker._fault is CoverageFaultCode.ATTACHMENT_FAILED
+        assert not future.cancelled()
+    finally:
+        future.set_result(None)
+        lease.finish_body()
+    await asyncio.sleep(0)
+    assert id(future) not in guard._fallback_quarantine
+
+
+@pytest.mark.asyncio
+async def test_attached_guard_reclaims_small_capacity_across_repeated_tasks() -> None:
+    tracker = PrivacyOperationTracker(None, max_retained_records=1)
+    binding = tracker.admit_turn(household_id=uuid4(), turn_id=uuid4(), permit=None)
+    lease = tracker.enter(binding)
+    guard = DeadlineGuard(_Clock(), operation_attachments=lease.attachments)
+    for index in range(140):
+        assert await guard._create_attached_task(_coroutine(index)) == index
+    drain = tracker.seal_turn(binding)
+    lease.finish_body()
+    await drain.wait(deadline=asyncio.get_running_loop().time() + 1)
+    assert tracker._fault is None
+
+
+@pytest.mark.asyncio
+async def test_attached_before_start_failure_faults_but_releases_body() -> None:
+    tracker = PrivacyOperationTracker(None)
+    binding = tracker.admit_turn(household_id=uuid4(), turn_id=uuid4(), permit=None)
+    lease = tracker.enter(binding)
+
+    def fail(task: asyncio.Task[None]) -> None:
+        raise RuntimeError("callback-probe")
+
+    task = operation_tasks._create_attached_task(
+        _coroutine(None), operation_attachments=lease.attachments, before_start=fail
+    )
+    assert await task is None
+    assert tracker._fault is CoverageFaultCode.CALLBACK_REGISTRATION
+    lease.finish_body()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("failure", ["callback-registration", "processor"])
+async def test_attached_guard_completion_failures_remain_sticky(
+    failure: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    tracker = PrivacyOperationTracker(None)
+    binding = tracker.admit_turn(household_id=uuid4(), turn_id=uuid4(), permit=None)
+    lease = tracker.enter(binding)
+    guard = DeadlineGuard(_Clock(), operation_attachments=lease.attachments)
+    future = asyncio.get_running_loop().create_future()
+
+    if failure == "callback-registration":
+        monkeypatch.setattr(deadline_module, "_trusted_add_done_callback", lambda *args: False)
+    else:
+
+        def fail(*args: Any, **kwargs: Any) -> Any:
+            raise RuntimeError("completion-probe")
+
+        monkeypatch.setattr(DeadlineGuard, "_observe_terminal", fail)
+    guard._ensure_attached_future(future)
+    future.set_result(None)
+    await asyncio.sleep(0)
+    assert tracker._fault is (
+        CoverageFaultCode.CALLBACK_REGISTRATION
+        if failure == "callback-registration"
+        else CoverageFaultCode.COMPLETION_PROCESSING_FAILED
+    )
+    drain = tracker.seal_turn(binding)
+    lease.finish_body()
+    with pytest.raises(RuntimeError):
+        drain.require_drained()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("api", ["run", "cancel-one", "cancel-many"])
+async def test_attached_guard_rejects_current_owner_before_retention(api: str) -> None:
+    tracker = PrivacyOperationTracker(None)
+    binding = tracker.admit_turn(household_id=uuid4(), turn_id=uuid4(), permit=None)
+    lease = tracker.enter(binding)
+    guard = DeadlineGuard(_Clock(), operation_attachments=lease.attachments)
+    task = asyncio.current_task()
+    assert task is not None
+    with pytest.raises(DeadlineCleanupIncomplete if api == "run" else ValueError):
+        if api == "run":
+            await guard.run(task, deadline=float("nan"))
+        elif api == "cancel-one":
+            await guard.cancel_and_observe(task)
+        else:
+            await guard.cancel_many(task)
+    assert tracker._fault is None
+    drain = tracker.seal_turn(binding)
+    lease.finish_body()
+    drain.require_drained()
 
 
 async def _settle_after_loaded_loop_cancellation(

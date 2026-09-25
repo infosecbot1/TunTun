@@ -12,7 +12,7 @@ import re
 import stat
 import subprocess
 import threading
-from collections.abc import Callable, Mapping, Sequence
+from collections.abc import Awaitable, Callable, Mapping, Sequence
 from contextlib import suppress
 from dataclasses import dataclass, field
 from datetime import UTC, datetime, timedelta
@@ -44,6 +44,7 @@ from .backup_format import (
     stage_current_verified_backup_snapshot,
 )
 from .deletion import ProfileDeletionOutcome
+from .restore_reconciliation import restore_requires_reconciliation
 
 _BACKUP_LABEL = re.compile(r"^backup-[A-Za-z0-9][A-Za-z0-9._-]{0,120}$", flags=re.ASCII)
 _BOUND_BACKUP_LABEL = re.compile(
@@ -244,6 +245,25 @@ class RestoreReceipt:
                 raise TypeError(f"{name} must be an exact bool")
 
 
+class FreshMacRestoreBoundaryPort(Protocol):
+    async def run(
+        self,
+        *,
+        database: Path,
+        key: bytes,
+        operation_id: UUID,
+        publish: Callable[[], Awaitable[RestoreReceipt]],
+    ) -> RestoreReceipt: ...
+
+    async def replay(
+        self,
+        *,
+        database: Path,
+        journal_exists: Callable[[], bool],
+        rollback: Callable[[], Awaitable[None]],
+    ) -> None: ...
+
+
 @dataclass(frozen=True, slots=True)
 class OwnerRecoveryState:
     phase: str
@@ -359,6 +379,7 @@ class DataLifecycleStartupReconciler:
         *,
         restore_switcher: RestoreSwitcherPort | None = None,
         restore_stager: RestoreStagerPort | None = None,
+        ownership_reconcile: Callable[[], Awaitable[None]] | None = None,
         profile_deletions: ProfileDeletionStartupReconcilerPort | None = None,
         action_results: ActionResultCleanupPort | None = None,
         download_cleanup_limit: int = 1024,
@@ -367,6 +388,7 @@ class DataLifecycleStartupReconciler:
             raise ValueError("startup download cleanup limit must be positive")
         self._restore_switcher = restore_switcher
         self._restore_stager = restore_stager
+        self._ownership_reconcile = ownership_reconcile
         self._profile_deletions = profile_deletions
         self._action_results = action_results
         self._download_cleanup_limit = download_cleanup_limit
@@ -376,6 +398,8 @@ class DataLifecycleStartupReconciler:
             await self._restore_switcher.rollback_incomplete_restore()
         if self._restore_stager is not None:
             await _rollback_incomplete_stage(self._restore_stager)
+        if self._ownership_reconcile is not None:
+            await self._ownership_reconcile()
         deletion_outcomes: tuple[ProfileDeletionOutcome, ...] = ()
         if self._profile_deletions is not None:
             deletion_outcomes = await self._profile_deletions.reconcile_pending()
@@ -946,12 +970,14 @@ class KeychainRestoreSwitcher:
         *,
         secret_provider: SecretProvider,
         database_path: Path,
+        restore_boundary: FreshMacRestoreBoundaryPort,
         journal_path: Path | None = None,
         crash_after_phase: str | None = None,
         local_backup_slot_key_source: Callable[[], bytes] | None = None,
     ) -> None:
         self._secrets = secret_provider
         self._database_path = Path(database_path)
+        self._restore_boundary = restore_boundary
         self._journal_path = (
             Path(journal_path)
             if journal_path is not None
@@ -965,6 +991,17 @@ class KeychainRestoreSwitcher:
     async def atomic_import_without_provider_or_tls(self, temp: object) -> RestoreReceipt:
         if type(temp) is not KeychainStagedRestore:
             raise TypeError("keychain staged restore must be exact")
+        operation_id = UUID(temp.restore_id)
+        return await self._restore_boundary.run(
+            database=self._database_path,
+            key=temp.recovery_bundle.sqlcipher_db_key.root_key,
+            operation_id=operation_id,
+            publish=lambda: self._atomic_import_without_provider_or_tls_locked(temp),
+        )
+
+    async def _atomic_import_without_provider_or_tls_locked(
+        self, temp: KeychainStagedRestore
+    ) -> RestoreReceipt:
         self._require_no_prohibited_credentials()
         imported: list[tuple[str, str, str]] = []
         staging_database: VerifiedBackupStagedSnapshot | None = None
@@ -1073,7 +1110,7 @@ class KeychainRestoreSwitcher:
             raise
         except BaseException:
             with suppress(BaseException):
-                await self.rollback_incomplete_restore()
+                await self._rollback_incomplete_restore_locked()
             raise
         finally:
             if staging_database is not None:
@@ -1093,6 +1130,13 @@ class KeychainRestoreSwitcher:
             raise RuntimeError(_error_code(errors[0])) from errors[0]
 
     async def rollback_incomplete_restore(self) -> None:
+        await self._restore_boundary.replay(
+            database=self._database_path,
+            journal_exists=lambda: os.path.lexists(self._journal_path),
+            rollback=self._rollback_incomplete_restore_locked,
+        )
+
+    async def _rollback_incomplete_restore_locked(self) -> None:
         journal = self._read_journal()
         if journal is None:
             return
@@ -1422,6 +1466,9 @@ class StagedRestore:
         self._closed = False
 
     async def activate(self, factor: object) -> RestoreReceipt:
+        primary: BaseException | None = None
+        completed_import = False
+        receipt: RestoreReceipt | None = None
         try:
             if self._closed:
                 raise PermissionError("restore_stage_closed")
@@ -1444,33 +1491,74 @@ class StagedRestore:
                     or not receipt.database_restored
                 ):
                     raise PermissionError("restore_imported_prohibited_credentials")
+                completed_import = True
                 await self._states.record(OwnerRecoveryState(phase="activated"))
-                return receipt
             except BaseException as error:
+                if completed_import or restore_requires_reconciliation(error):
+                    await self._record_pending_preserving(error)
+                else:
+                    await _rollback_preserving(
+                        switcher=self._switcher,
+                        temp=self._temp,
+                        states=self._states,
+                        primary=error,
+                    )
+                raise
+        except BaseException as error:
+            primary = error
+        finally:
+            primary = await self._finish_cleanup(primary, completed_import=completed_import)
+        if primary is not None:
+            raise primary.with_traceback(primary.__traceback__)
+        assert receipt is not None
+        return receipt
+
+    async def _record_pending_preserving(self, primary: BaseException) -> None:
+        try:
+            await self._states.record(
+                OwnerRecoveryState(
+                    phase="restore_closure_pending",
+                    primary_error=_error_code(primary),
+                )
+            )
+        except BaseException as error:
+            _note_recovery_cleanup(primary, error)
+
+    async def abort(self) -> None:
+        primary: BaseException | None = None
+        try:
+            if not self._closed:
                 await _rollback_preserving(
                     switcher=self._switcher,
                     temp=self._temp,
                     states=self._states,
-                    primary=error,
+                    primary=PermissionError("restore_stage_aborted"),
                 )
-                raise
+        except BaseException as error:
+            primary = error
         finally:
-            _delete_staging_inventory_for_temp(self._temp)
-            self._release_recovery_lock()
+            primary = await self._finish_cleanup(primary, completed_import=False)
+        if primary is not None:
+            raise primary.with_traceback(primary.__traceback__)
 
-    async def abort(self) -> None:
-        try:
-            if self._closed:
-                return
-            await _rollback_preserving(
-                switcher=self._switcher,
-                temp=self._temp,
-                states=self._states,
-                primary=PermissionError("restore_stage_aborted"),
-            )
-        finally:
-            _delete_staging_inventory_for_temp(self._temp)
-            self._release_recovery_lock()
+    async def _finish_cleanup(
+        self, primary: BaseException | None, *, completed_import: bool
+    ) -> BaseException | None:
+        cleanups: tuple[Callable[[], None], ...] = (
+            lambda: _delete_staging_inventory_for_temp(self._temp),
+            self._release_recovery_lock,
+        )
+        for cleanup in cleanups:
+            try:
+                cleanup()
+            except BaseException as error:
+                if primary is None:
+                    primary = error
+                    if completed_import:
+                        await self._record_pending_preserving(primary)
+                else:
+                    _note_recovery_cleanup(primary, error)
+        return primary
 
     def _release_recovery_lock(self) -> None:
         if self._closed:
@@ -1497,13 +1585,24 @@ async def _rollback_preserving(
     except BaseException as rollback_error:
         rollback_errors.append(_error_code(rollback_error))
     phase = "rollback_incomplete" if rollback_errors else "rolled_back"
-    await states.record(
-        OwnerRecoveryState(
-            phase=phase,
-            primary_error=_error_code(primary),
-            rollback_errors=tuple(rollback_errors),
+    try:
+        await states.record(
+            OwnerRecoveryState(
+                phase=phase,
+                primary_error=_error_code(primary),
+                rollback_errors=tuple(rollback_errors),
+            )
         )
-    )
+    except BaseException as error:
+        _note_recovery_cleanup(primary, error)
+
+
+def _note_recovery_cleanup(primary: BaseException, secondary: BaseException) -> None:
+    if primary is not secondary:
+        try:  # noqa: SIM105 - diagnostics must not allocate a context manager.
+            BaseException.add_note(primary, "additional recovery cleanup failure")
+        except BaseException:
+            pass
 
 
 def _restore_targets(bundle: RecoveryKeyBundle) -> tuple[tuple[tuple[str, str], bytes], ...]:

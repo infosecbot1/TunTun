@@ -47,7 +47,10 @@ type BackupConfirmationLabel = Annotated[
     Field(
         min_length=8,
         max_length=128,
-        pattern=r"^backup-[A-Za-z0-9][A-Za-z0-9._-]{0,120}$",
+        pattern=(
+            r"^(?:backup-[A-Za-z0-9][A-Za-z0-9._-]{0,120}"
+            r"|post-deletion-[0-9a-f]{12}-[0-9a-f]{12})$"
+        ),
     ),
 ]
 type LifecycleCountBand = Literal["none", "single", "few", "many"]
@@ -189,20 +192,37 @@ class AuditExportRequest(LifecycleBoundMutationRequest):
     end_audit_handle: OpaqueAuditHandle | None = None
 
 
+class BackupFilter(LifecycleOwnerApiModel):
+    cursor: OpaqueLifecycleCursor | None = None
+
+
 class BackupSummaryView(LifecycleOwnerApiModel):
     backup_handle: OpaqueBackupHandle
-    confirmation_label: BackupConfirmationLabel
+    confirmation_label: BackupConfirmationLabel | None
     state: BackupLifecycleState
     created_at: AwareDatetime
     completed_at: AwareDatetime | None
     expires_at: AwareDatetime | None
-    size_band: LifecycleSizeBand
-    chunk_count_band: LifecycleCountBand
+    size_band: LifecycleSizeBand | None
+    chunk_count_band: LifecycleCountBand | None
     integrity_state: BackupIntegrityState
     manifest_hash_hex: IntegrityHashHex | None
 
     @model_validator(mode="after")
     def backup_lifecycle_summary_is_consistent(self) -> Self:
+        public_metadata = (
+            self.confirmation_label,
+            self.size_band,
+            self.chunk_count_band,
+        )
+        if any(value is None for value in public_metadata):
+            if not all(value is None for value in public_metadata):
+                raise ValueError("backup public metadata must be wholly present or unavailable")
+            allowed_incomplete_state = (
+                self.state == "creating" and self.integrity_state == "unavailable"
+            ) or (self.state == "failed" and self.integrity_state == "failed")
+            if not allowed_incomplete_state or self.manifest_hash_hex is not None:
+                raise ValueError("unavailable backup metadata requires an incomplete backup state")
         if self.completed_at is not None and self.completed_at < self.created_at:
             raise ValueError("backup completion must not precede creation")
         if self.expires_at is not None and self.expires_at <= self.created_at:
@@ -235,7 +255,7 @@ class BackupSummaryView(LifecycleOwnerApiModel):
         if self.integrity_state != "verified" and self.manifest_hash_hex is not None:
             raise ValueError("unverified backup integrity must not expose manifest hash")
         if (
-            self.state in {"verified", "restore_pending", "restore_running", "restored"}
+            self.state in {"verified", "restore_pending", "restored"}
             and self.integrity_state != "verified"
         ):
             raise ValueError("verified or restoring backup requires verified integrity")
@@ -252,11 +272,19 @@ class BackupCreateRequest(LifecycleBoundMutationRequest):
 
 
 class BackupView(BackupSummaryView):
+    confirmation_label: BackupConfirmationLabel
+    size_band: LifecycleSizeBand
+    chunk_count_band: LifecycleCountBand
     verified_at: AwareDatetime | None
     restore_available: bool
 
     @model_validator(mode="after")
     def backup_detail_summary_is_consistent(self) -> Self:
+        if (
+            self.state in {"verified", "restore_pending", "restore_running", "restored"}
+            and self.integrity_state != "verified"
+        ):
+            raise ValueError("verified or restoring backup requires verified integrity")
         if self.verified_at is not None and self.verified_at < self.created_at:
             raise ValueError("backup verification must not precede creation")
         if (
@@ -328,6 +356,7 @@ LIFECYCLE_ROUTE_REQUEST_MODELS: Final[tuple[type[LifecycleOwnerApiModel], ...]] 
     AuditFilter,
     AuditVerifyRequest,
     AuditExportRequest,
+    BackupFilter,
     BackupCreateRequest,
     BackupVerifyRequest,
     BackupRestoreRequest,
@@ -350,6 +379,7 @@ LIFECYCLE_PUBLIC_DTO_MODELS: Final[tuple[type[LifecycleOwnerApiModel], ...]] = (
     AuditVerifyRequest,
     AuditVerificationView,
     AuditExportRequest,
+    BackupFilter,
     BackupSummaryView,
     BackupListView,
     BackupCreateRequest,
@@ -374,6 +404,7 @@ __all__ = (
     "BackupCreateRequest",
     "BackupCreateScope",
     "BackupConfirmationLabel",
+    "BackupFilter",
     "BackupIntegrityState",
     "BackupLifecycleState",
     "BackupListView",

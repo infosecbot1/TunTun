@@ -505,7 +505,8 @@ class ReleaseEvidenceRunner:
             "commit": COMMIT,
             "installed_artifact_sha256": DIGEST_B,
         }
-        (release / "release-manifest.json").write_bytes(evidence.canonical(manifest))
+        installed_record = release.with_name(release.name + ".installed-release.json")
+        installed_record.write_bytes(evidence.canonical(manifest))
         (self.runtime_root / "current").symlink_to(release)
         (self.config_root / "tls").mkdir(parents=True)
         (self.config_root / "tls" / "core-cert.pem").write_text(

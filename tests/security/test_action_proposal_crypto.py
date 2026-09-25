@@ -5,8 +5,10 @@ from datetime import UTC, datetime, timedelta
 from uuid import UUID, uuid4
 
 import pytest
+from pydantic_core import PydanticSerializationError
 from tuntun_contracts.actions import (
     ActionBinding,
+    SearchActionDraft,
     TimerCreateActionDraft,
     ValidatedActionProposal,
 )
@@ -63,6 +65,49 @@ def _proposal() -> ValidatedActionProposal:
 def _crypto(seed: int = 0) -> ActionProposalCrypto:
     root = bytes(((seed + index) % 251) + 1 for index in range(32))
     return ActionProposalCrypto(root, source_key_id=f"action-parameters-root-{seed}-v1")
+
+
+def _search_proposal(**updates: object) -> ValidatedActionProposal:
+    subject_id = UUID(int=900)
+    commitment = Commitment(
+        algorithm="HMAC-SHA-256",
+        key_id="search-parameters-test-v1",
+        value_b64="AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=",
+    )
+    values: dict[str, object] = {
+        "proposal_id": UUID(int=901),
+        "schema_version": "1.0",
+        "action_name": "search.profile_mode.change",
+        "resource_type": "search",
+        "resource_id": subject_id,
+        "parameters_commitment": commitment,
+        "uncertainty_micros": 0,
+        "expires_at": _NOW + timedelta(minutes=5),
+        "idempotency_key": UUID(int=902),
+        "subject_id": subject_id,
+        "expected_profile_version": 1,
+        "mode": "no_web",
+    }
+    values.update(updates)
+    draft = SearchActionDraft(**values)
+    return ValidatedActionProposal(
+        draft=draft,
+        binding=ActionBinding(
+            household_id=UUID(int=903),
+            proposal_id=draft.proposal_id,
+            turn_id=UUID(int=904),
+            idempotency_key=draft.idempotency_key,
+            action_name=draft.action_name,
+            resource_type=draft.resource_type,
+            resource_id=draft.resource_id,
+            parameter_commitment=draft.parameters_commitment,
+            policy_version="phase1-v1",
+            session_id=UUID(int=905),
+            subject_id=draft.subject_id,
+        ),
+        resource_scope=f"search:{subject_id}",
+        required_assurance="passkey_verified",
+    )
 
 
 def test_action_proposal_envelope_round_trips_and_hides_plaintext() -> None:
@@ -177,3 +222,38 @@ def test_action_proposal_crypto_rejects_non_exact_context_identifiers() -> None:
             household_id=_DerivedUuid(str(proposal.binding.household_id)),
             proposal_id=proposal.draft.proposal_id,
         )
+
+
+def test_search_session_identity_changes_crypto_commitment() -> None:
+    crypto = _crypto(10)
+    profile = _search_proposal()
+    session = _search_proposal(
+        scope="conversation_session",
+        target_context_session_id=UUID(int=910),
+        expected_context_revision=1,
+    )
+    other_target = _search_proposal(
+        scope="conversation_session",
+        target_context_session_id=UUID(int=911),
+        expected_context_revision=1,
+    )
+    other_revision = _search_proposal(
+        scope="conversation_session",
+        target_context_session_id=UUID(int=910),
+        expected_context_revision=2,
+    )
+
+    commitments = {
+        crypto.seal(proposal).draft_commitment.value_b64
+        for proposal in (profile, session, other_target, other_revision)
+    }
+    assert len(commitments) == 4
+
+
+def test_crypto_seal_propagates_fail_closed_search_serialization_boundary() -> None:
+    proposal = _search_proposal()
+    malformed = proposal.draft.model_copy(update={"target_context_session_id": UUID(int=910)})
+    unchecked = proposal.model_copy(update={"draft": malformed})
+
+    with pytest.raises(PydanticSerializationError):
+        _crypto().seal(unchecked)

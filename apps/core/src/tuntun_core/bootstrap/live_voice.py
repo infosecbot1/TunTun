@@ -3,13 +3,16 @@
 from __future__ import annotations
 
 import asyncio
-from collections.abc import Awaitable
+from collections.abc import Awaitable, Callable
+from dataclasses import dataclass
 from datetime import datetime
-from typing import Any
+from typing import Any, cast
 from uuid import UUID
 
 from tuntun_core.adapters.sqlcipher.async_unit_of_work import AsyncUnitOfWorkFactory
+from tuntun_core.services.privacy.operation_lifetime import TurnBinding
 from tuntun_core.services.sessions.manager import SessionAdmission, SessionManager
+from tuntun_core.services.sessions.turn_coordinator import PttCleanupRegistration
 from tuntun_core.services.storage_time import utc_storage
 from tuntun_core.services.transactions.protocols import UnitOfWorkProtocol
 
@@ -18,11 +21,25 @@ _TURN_FAILURE_REASON = "workflow_cancelled"
 _MAX_CONTEXT_TURNS = 50
 
 
+@dataclass(frozen=True, slots=True)
+class GuestVoiceContextAdmission:
+    """An owned durable guest context, without physical turn authority."""
+
+    household_id: UUID
+    device_id: UUID
+    context_session_id: UUID
+
+    def __post_init__(self) -> None:
+        for value in (self.household_id, self.device_id, self.context_session_id):
+            _require_uuid(value, "live_voice_context_admission_invalid")
+
+
 class SqlGuestVoiceSessions:
     """Bind in-memory turn ownership to one durable, guest-only SQL session."""
 
     __slots__ = (
         "_active_turn_id",
+        "_cancel_cleanup_pending",
         "_clock",
         "_context_session_id",
         "_device_id",
@@ -30,7 +47,9 @@ class SqlGuestVoiceSessions:
         "_household_id",
         "_lock",
         "_manager",
+        "_manager_context_opened",
         "_opened_once",
+        "_pending_insert_timestamp",
         "_terminal",
         "_turn_ids",
         "_uow_factory",
@@ -67,10 +86,36 @@ class SqlGuestVoiceSessions:
         self._context_session_id = context_session_id
         self._lock = asyncio.Lock()
         self._active_turn_id: UUID | None = None
+        self._cancel_cleanup_pending = False
         self._opened_once = False
+        self._manager_context_opened = False
+        self._pending_insert_timestamp: str | None = None
         self._durable_active = False
         self._terminal = False
         self._turn_ids: set[UUID] = set()
+
+    async def open_context(
+        self, household_id: UUID, *, context_session_id: UUID
+    ) -> GuestVoiceContextAdmission:
+        self._require_scope(household_id, context_session_id)
+        async with self._lock:
+            if self._terminal:
+                raise PermissionError("live_voice_context_closed")
+            if self._opened_once:
+                raise PermissionError("live_voice_context_already_open")
+            if self._manager.active is not None:
+                raise RuntimeError("live_voice_turn_active")
+            try:
+                await self._open_or_touch_durable(allow_existing=False)
+            except BaseException as error:
+                await self._cleanup_failed_context_open(error)
+                raise
+            self._opened_once = True
+            self._pending_insert_timestamp = None
+            self._durable_active = True
+            return GuestVoiceContextAdmission(
+                self._household_id, self._device_id, self._context_session_id
+            )
 
     async def open(
         self,
@@ -88,11 +133,17 @@ class SqlGuestVoiceSessions:
                 raise PermissionError("live_voice_turn_replayed")
             if len(self._turn_ids) >= _MAX_CONTEXT_TURNS:
                 raise PermissionError("live_voice_context_turn_limit")
-            admission = await self._manager.open(
-                household_id,
-                turn_id,
-                context_session_id=context_session_id,
-            )
+            try:
+                admission = await self._manager.open(
+                    household_id,
+                    turn_id,
+                    context_session_id=context_session_id,
+                )
+            except BaseException as error:
+                if self._durable_active and not self._has_active_context_turn():
+                    await self._cleanup_failed_context_open(error)
+                raise
+            self._manager_context_opened = True
             if (
                 type(admission) is not SessionAdmission
                 or admission.household_id != self._household_id
@@ -100,7 +151,7 @@ class SqlGuestVoiceSessions:
                 or admission.context_session_id != self._context_session_id
                 or admission.one_turn_context
             ):
-                await self._cleanup_failed_open(turn_id, owns_durable=False)
+                await self._cleanup_failed_open(turn_id, owns_durable=self._durable_active)
                 raise PermissionError("live_voice_session_admission_invalid")
             self._turn_ids.add(turn_id)
             self._active_turn_id = turn_id
@@ -113,8 +164,26 @@ class SqlGuestVoiceSessions:
                 await self._cleanup_failed_open(turn_id, owns_durable=self._durable_active)
                 raise PermissionError("live_voice_session_persistence_required") from None
             self._opened_once = True
+            self._pending_insert_timestamp = None
             self._durable_active = True
             return admission
+
+    def register_ptt_cleanup(
+        self, binding: TurnBinding, request: Callable[[float], None]
+    ) -> PttCleanupRegistration:
+        active = self._manager.active
+        if (
+            self._terminal
+            or not self._opened_once
+            or not self._durable_active
+            or self._lock.locked()
+            or active is None
+            or active.turn_id != self._active_turn_id
+            or active.household_id != self._household_id
+            or active.context_session_id != self._context_session_id
+        ):
+            raise PermissionError("live_voice_ptt_cleanup_scope")
+        return self._manager.register_ptt_cleanup(binding, request)
 
     async def finish(self, turn_id: UUID) -> bool:
         _require_uuid(turn_id, "live_voice_turn_invalid")
@@ -155,6 +224,7 @@ class SqlGuestVoiceSessions:
                 return
             if not self._owns_active_turn(turn_id):
                 return
+            owns_durable = self._opened_once and self._durable_active
             primary: BaseException | None = None
             try:
                 await _observe_to_completion(self._manager.cancel(turn_id, _TURN_FAILURE_REASON))
@@ -163,37 +233,38 @@ class SqlGuestVoiceSessions:
             await self._terminalize_after_manager(primary, state="cancelled")
             if primary is not None:
                 raise primary
+            # A terminal flag also covers failed cleanup. Acknowledge only an
+            # owned cancellation whose durable and manager cleanup succeeded.
+            self._cancel_cleanup_pending = owns_durable and not self._has_active_context_turn()
 
     async def close_context(self) -> bool:
         async with self._lock:
-            if self._terminal or not self._opened_once:
+            if self._terminal:
+                acknowledged = self._cancel_cleanup_pending
+                self._cancel_cleanup_pending = False
+                return acknowledged
+            if not self._opened_once:
                 return False
-            if self._manager.active is not None:
+            if self._has_active_context_turn():
                 raise RuntimeError("live_voice_turn_active")
-            primary: BaseException | None = None
-            try:
-                await self._close_durable("closed")
-            except BaseException as error:
-                primary = error
-            self._terminal = True
-            self._active_turn_id = None
-            self._durable_active = False
-            try:
-                ended = await _observe_to_completion(
-                    self._manager.end_context_session(self._context_session_id)
-                )
-                if type(ended) is not bool or not ended:
-                    raise RuntimeError("live_voice_context_end_invalid")
-            except BaseException as error:
-                if primary is None:
-                    primary = error
-                else:
-                    primary.add_note("additional live voice context cleanup failure")
-            if primary is not None:
-                if isinstance(primary, asyncio.CancelledError):
-                    raise primary
-                raise PermissionError("live_voice_session_persistence_required") from None
+            await _observe_to_completion(self._terminalize_after_manager(None, state="closed"))
             return True
+
+    async def abort_context(self) -> None:
+        async with self._lock:
+            if self._terminal:
+                return
+            if self._has_active_context_turn():
+                raise RuntimeError("live_voice_turn_active")
+            await _observe_to_completion(self._terminalize_after_manager(None, state="cancelled"))
+
+    async def _cleanup_failed_context_open(self, primary: BaseException) -> None:
+        # Insertion can commit before open publishes _opened_once. Ownership of
+        # that possible row lives in _durable_active, not the returned admission.
+        try:
+            await _observe_to_completion(self._terminalize_after_manager(None, state="cancelled"))
+        except BaseException:
+            primary.add_note("additional live voice context cleanup failure")
 
     def _require_scope(self, household_id: UUID, context_session_id: UUID) -> None:
         _require_uuid(household_id, "live_voice_household_invalid")
@@ -206,6 +277,13 @@ class SqlGuestVoiceSessions:
             return False
         active = self._manager.active
         return active is not None and active.turn_id == turn_id
+
+    def _has_active_context_turn(self) -> bool:
+        active = self._manager.active
+        return active is not None and (
+            active.turn_id == self._active_turn_id
+            or active.context_session_id == self._context_session_id
+        )
 
     async def _open_or_touch_durable(self, *, allow_existing: bool) -> None:
         now = _trusted_now(self._clock)
@@ -270,6 +348,7 @@ class SqlGuestVoiceSessions:
                 # From this point a cancellation can race with a successful commit.
                 # Treat the row as owned so cleanup always attempts a terminal write.
                 self._durable_active = True
+                self._pending_insert_timestamp = timestamp
             await uow.commit()
 
     async def _touch_durable(self) -> None:
@@ -283,12 +362,26 @@ class SqlGuestVoiceSessions:
         if not self._durable_active:
             return
         timestamp = utc_storage(_trusted_now(self._clock))
+        pending_insert_timestamp = self._pending_insert_timestamp
 
         def close(transaction: UnitOfWorkProtocol) -> None:
+            # Before admission is published, a failed commit may have rolled back
+            # our insert. Never terminalize a differently stamped replacement.
+            witness_clause = (
+                " AND opened_at=? AND last_activity_at=?"
+                if pending_insert_timestamp is not None
+                else ""
+            )
+            witness_parameters = (
+                (pending_insert_timestamp, pending_insert_timestamp)
+                if pending_insert_timestamp is not None
+                else ()
+            )
             changed = transaction.exec_driver_sql(
                 "UPDATE sessions SET state=?,last_activity_at=?,closed_at=? "
                 "WHERE id=? AND household_id=? AND device_id=? "
-                "AND state='active' AND speaker_subject_id IS NULL AND closed_at IS NULL",
+                "AND state='active' AND speaker_subject_id IS NULL AND closed_at IS NULL"
+                + witness_clause,
                 (
                     state,
                     timestamp,
@@ -296,7 +389,8 @@ class SqlGuestVoiceSessions:
                     str(self._context_session_id),
                     str(self._household_id),
                     str(self._device_id),
-                ),
+                )
+                + witness_parameters,
             ).rowcount
             if changed != 1:
                 raise PermissionError("live_voice_session_close_lost")
@@ -322,7 +416,7 @@ class SqlGuestVoiceSessions:
         self._terminal = True
         self._active_turn_id = None
         self._durable_active = False
-        if self._manager.active is None:
+        if self._manager_context_opened and not self._has_active_context_turn():
             try:
                 await _observe_to_completion(
                     self._manager.end_context_session(self._context_session_id)
@@ -366,17 +460,21 @@ class SqlGuestVoiceSessions:
         self._terminal = True
         self._active_turn_id = None
         self._durable_active = False
-        if self._opened_once and self._manager.active is None:
+        if self._manager_context_opened and not self._has_active_context_turn():
             try:
-                await _observe_to_completion(
+                ended = await _observe_to_completion(
                     self._manager.end_context_session(self._context_session_id)
                 )
+                if type(ended) is not bool or not ended:
+                    raise RuntimeError("live_voice_context_end_invalid")
             except BaseException as error:
                 if primary is None:
                     primary = error
                 else:
                     primary.add_note("additional live voice context cleanup failure")
-        if primary is not None and not isinstance(primary, asyncio.CancelledError):
+        if primary is not None:
+            if not isinstance(primary, Exception):
+                raise primary
             raise PermissionError("live_voice_session_persistence_required") from None
 
     def __repr__(self) -> str:
@@ -384,7 +482,15 @@ class SqlGuestVoiceSessions:
 
 
 async def _observe_to_completion[ResultT](awaitable: Awaitable[ResultT]) -> ResultT:
-    task = asyncio.ensure_future(awaitable)
+    async def capture_outcome() -> tuple[ResultT | None, BaseException | None]:
+        try:
+            return await awaitable, None
+        except BaseException as error:
+            # Process control must reach the observing caller, not escape an
+            # owned task and stop the event loop before cleanup is observed.
+            return None, error
+
+    task = asyncio.create_task(capture_outcome())
     cancellation: asyncio.CancelledError | None = None
     while not task.done():
         try:
@@ -394,16 +500,14 @@ async def _observe_to_completion[ResultT](awaitable: Awaitable[ResultT]) -> Resu
                 cancellation = error
         except BaseException:
             pass
-    try:
-        result = task.result()
-    except BaseException as error:
-        if cancellation is not None:
-            cancellation.add_note(f"live voice owned cleanup failed: {type(error).__name__}")
-            raise cancellation from None
-        raise
+    result, owned_error = task.result()
     if cancellation is not None:
+        if owned_error is not None:
+            cancellation.add_note(f"live voice owned cleanup failed: {type(owned_error).__name__}")
         raise cancellation
-    return result
+    if owned_error is not None:
+        raise owned_error
+    return cast(ResultT, result)
 
 
 def _trusted_now(clock: Any) -> datetime:

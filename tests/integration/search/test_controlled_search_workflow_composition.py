@@ -7,12 +7,12 @@ from typing import Any
 from uuid import UUID
 
 import pytest
+import pytest_asyncio
 from tuntun_contracts.base import Commitment, Sensitivity
 from tuntun_contracts.budget import LlmUsageUnits
 from tuntun_contracts.commitments import commit_private
 from tuntun_contracts.search import (
     SanitizedSearchRequest,
-    SearchAnswer,
     SearchRouteAuthorization,
     SearchRouteConsumptionClaim,
     WebModeDecision,
@@ -21,19 +21,65 @@ from tuntun_core.adapters.openai.search import (
     OpenAISearchWireIntent,
     build_openai_search_wire_body_for_intent,
 )
+from tuntun_core.adapters.sqlcipher.search_status_repository import SqlSearchStatusRepository
+from tuntun_core.bootstrap.search_process_binding import _SearchProcessBinding
 from tuntun_core.domain.profile import ProfileClass
 from tuntun_core.services.personalized_turn_context import (
     ProviderTurnContext,
     provider_messages_sha256,
 )
+from tuntun_core.services.privacy.operation_lifetime import (
+    CoverageFaultCode,
+    PrivacyOperationTracker,
+)
 from tuntun_core.services.search.mode_policy import CloudPreflight
+from tuntun_core.services.search.operation_handoff import _Cleanup, _OperationHandoff, _Record
+from tuntun_core.services.search.status_writes import _SearchStatusBridge
 from tuntun_core.services.search.two_pass import TwoPassSearchOutcome
+from tuntun_core.services.sessions.manager import SessionAdmission
 from tuntun_core.workflows.conversation import (
     BaselineNoWebBranch,
     ControlledSearchAnswerBranch,
     ControlledSearchPlannedBranch,
     OfflineOnlyBranch,
+    SearchCloseReason,
 )
+from tuntun_testing.fake_clock import FakeClock
+
+from tests.integration.search.test_search_status_budget_writes import (  # noqa: F401
+    database,
+    route_clock,
+)
+
+pytest_plugins = ("tests.fixtures.budget",)
+__all__ = ["database", "route_clock"]
+
+
+def _status_graph(database, clock, evidence):
+    """Exact passed fixture roots; caller owns original transaction lifetime."""
+    bridge = _SearchStatusBridge(process_epoch=database.process_epoch, clock=clock)
+    bridge._configure_process_binding(
+        _SearchProcessBinding(
+            lease=database.process_lease,
+            factory=database.factory,
+            database=database.path,
+            epoch=database.process_epoch,
+        )
+    )
+    repository = SqlSearchStatusRepository(
+        budget_evidence=evidence, clock=clock, status=bridge._worker_facet()
+    )
+    return {"uow_factory": database.factory, "status": bridge, "status_repository": repository}
+
+
+@pytest_asyncio.fixture
+async def status_graph(database, budget_evidence):
+    graph = _status_graph(database, FakeClock(NOW), budget_evidence)
+    async with database.factory() as original:
+        await original.run_sync(graph["status_repository"].install_legacy_index_in_uow)
+        await original.commit()
+    yield graph
+
 
 NOW = datetime(2026, 9, 6, 9, 30, tzinfo=UTC)
 ROOT = b"w" * 32
@@ -216,7 +262,9 @@ class _ModePolicy:
         self._events = events
         self.contexts: list[object] = []
 
-    async def decide(self, preflight: CloudPreflight, context: object) -> WebModeDecision:
+    async def decide(
+        self, preflight: CloudPreflight, context: object, *, handoff: Any, record: Any
+    ) -> WebModeDecision:
         self._events.append("mode.decide")
         assert preflight.cloud_state == "ONLINE_ALLOWED"
         self.contexts.append(context)
@@ -266,6 +314,10 @@ class _OrchestratorRun:
     request: SanitizedSearchRequest
     route: SearchRouteAuthorization
     session_id: UUID
+    handoff: object
+    record: object
+    first_pass_key: object
+    first_pass_revision: int
 
 
 class _Orchestrator:
@@ -279,19 +331,21 @@ class _Orchestrator:
         request: SanitizedSearchRequest,
         route: SearchRouteAuthorization,
         session_id: UUID,
+        handoff: Any,
+        record: Any,
+        first_pass_key: Any,
+        first_pass_revision: int,
     ) -> TwoPassSearchOutcome:
         self._events.append("orchestrator.run")
-        self.runs.append(_OrchestratorRun(request, route, session_id))
-        return TwoPassSearchOutcome(
-            answer=SearchAnswer(
-                schema_version="1.0",
-                answer_text="controlled answer",
-                citation_ids=("cit_000000000000000000000001",),
-            ),
-            decision_code="answered_with_citations",
-            accepted_source_count=1,
-            first_pass_response_commitment=_commitment("first-pass-response-v1"),
+        self.runs.append(
+            _OrchestratorRun(
+                request, route, session_id, handoff, record, first_pass_key, first_pass_revision
+            )
         )
+        # Isolated decision/forwarding fixtures supply no finance or receipt
+        # producer and must never impersonate a successful owned answer.
+        handoff.check(record)
+        raise RuntimeError("isolated_orchestrator_forwarding_boundary")
 
 
 class _OrchestratorFactory:
@@ -329,17 +383,50 @@ class _CitationRegistries:
 
 
 class _RouteLifecycle:
+    """Call-order observer; successful return supplies no durable cleanup proof."""
+
     def __init__(self, events: list[str]) -> None:
         self._events = events
         self.close_calls: list[tuple[UUID, str]] = []
+        self.owned_calls: list[tuple[_OperationHandoff, _Record, _Cleanup]] = []
 
-    async def close_turn(self, *, turn_id: UUID, reason: str) -> None:
+    def _record_close(self, turn_id: UUID, reason: str) -> None:
         self._events.append(f"routes.close.{reason}")
         self.close_calls.append((turn_id, reason))
+
+    async def close_turn(self, *, turn_id: UUID, reason: str) -> None:
+        self._record_close(turn_id, reason)
+
+    async def close_owned_turn(
+        self,
+        *,
+        handoff: _OperationHandoff,
+        record: _Record,
+        cleanup: _Cleanup,
+        reason: SearchCloseReason,
+    ) -> None:
+        handoff._cleanup_owner(record, cleanup)
+        assert handoff.routes is self
+        self.owned_calls.append((handoff, record, cleanup))
+        self._record_close(record.admission.turn_id, reason)
+
+
+def _tracking_dependencies(status_graph) -> dict[str, Any]:
+    tracker = PrivacyOperationTracker(None)
+    tracker.admit_turn(household_id=HOUSEHOLD_ID, turn_id=TURN_ID, permit=None)
+    admission = SessionAdmission(HOUSEHOLD_ID, TURN_ID, context_session_id=SESSION_ID)
+
+    def resolve_admission(turn_id: UUID) -> SessionAdmission:
+        if turn_id != admission.turn_id:
+            raise PermissionError("search_admission_unavailable")
+        return admission
+
+    return {"operations": tracker, "resolve_admission": resolve_admission, **status_graph}
 
 
 def _workflow_fixture(
     workflow_module: Any,
+    status_graph,
     *,
     first_pass_wire_body_builder: Any = _first_pass_wire_body,
 ) -> tuple[
@@ -360,6 +447,7 @@ def _workflow_fixture(
     citations = _CitationRegistries(events)
     route_lifecycle = _RouteLifecycle(events)
     workflow = workflow_module.ControlledSearchWorkflow(
+        **_tracking_dependencies(status_graph),
         authority_provider=_AuthorityProvider(events, workflow_module),
         intent_builder=intent_builder,
         mode_policy=mode_policy,
@@ -384,10 +472,12 @@ def _workflow_fixture(
 
 
 @pytest.mark.asyncio
-async def test_first_pass_commitment_is_exact_before_web_mode_policy_decides() -> None:
+async def test_first_pass_commitment_is_exact_before_web_mode_policy_decides(status_graph) -> None:
     from tuntun_core.services.search import workflow as search_workflow
 
-    workflow, intent_builder, mode_policy, _, _, _, _, events = _workflow_fixture(search_workflow)
+    workflow, intent_builder, mode_policy, _, _, _, route_lifecycle, events = _workflow_fixture(
+        search_workflow, status_graph
+    )
 
     branch = await workflow.decide(TURN_ID, _provider_context())
 
@@ -398,11 +488,27 @@ async def test_first_pass_commitment_is_exact_before_web_mode_policy_decides() -
     assert not hasattr(mode_policy.contexts[0], "messages")
     assert not hasattr(mode_policy.contexts[0], "reasoning")
     assert events == ["authority.prepare", "intent.build", "mode.decide"]
+    with pytest.raises(PermissionError, match="^search_status_pending_recovery$") as caught:
+        await workflow.close_turn(TURN_ID, "cancel")
+    assert len(route_lifecycle.owned_calls) == 1
+    handoff, record, cleanup = route_lifecycle.owned_calls[0]
+    assert handoff is workflow._handoff and record is handoff.current
+    assert cleanup.owner is not None and cleanup.owner.done()
+    assert cleanup.settlement.done()
+    assert cleanup.owner.result().error is caught.value
+    assert cleanup.settlement.result().error is caught.value
+    assert record.lease is None and record.cleanup is None
+    assert record.status.cursor.phase == "deciding"
+    assert record.status.retired is False
+    assert handoff.operations._fault is CoverageFaultCode.CLEANUP_REQUEST_FAILED
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("invalid_body", (b"", "not-bytes", b"x" * 8_388_609))
+@pytest.mark.parametrize(
+    "invalid_body", (b"", "not-bytes", b"x" * 8_388_609), ids=("empty", "text", "oversized")
+)
 async def test_first_pass_wire_builder_failure_denies_web_before_policy(
+    status_graph,
     invalid_body: object,
 ) -> None:
     from tuntun_core.services.search import workflow as search_workflow
@@ -412,6 +518,7 @@ async def test_first_pass_wire_builder_failure_denies_web_before_policy(
 
     workflow, _intent, mode_policy, *_rest, events = _workflow_fixture(
         search_workflow,
+        status_graph,
         first_pass_wire_body_builder=invalid_builder,
     )
 
@@ -424,7 +531,7 @@ async def test_first_pass_wire_builder_failure_denies_web_before_policy(
 
 
 @pytest.mark.asyncio
-async def test_first_pass_wire_builder_exception_denies_web_before_policy() -> None:
+async def test_first_pass_wire_builder_exception_denies_web_before_policy(status_graph) -> None:
     from tuntun_core.services.search import workflow as search_workflow
 
     def failing_builder(_intent: object) -> bytes:
@@ -432,6 +539,7 @@ async def test_first_pass_wire_builder_exception_denies_web_before_policy() -> N
 
     workflow, _intent, mode_policy, *_rest, events = _workflow_fixture(
         search_workflow,
+        status_graph,
         first_pass_wire_body_builder=failing_builder,
     )
 
@@ -444,90 +552,131 @@ async def test_first_pass_wire_builder_exception_denies_web_before_policy() -> N
 
 
 @pytest.mark.asyncio
-async def test_answer_consumes_only_minimized_request_and_turn_private_citations() -> None:
-    from tuntun_core.services.search import workflow as search_workflow
+async def test_answer_consumes_only_minimized_request_and_turn_private_citations(
+    database,
+    route_clock,
+    catalog,
+    budget_evidence,
+) -> None:
+    from tests.fixtures.search_answer_path import answer_fixture
+    from tests.integration.search.test_openai_search_adapter import provider_response
+    from tests.integration.search.test_search_status_answer_path import _ReceiptFactory
 
-    (
-        workflow,
-        _intent_builder,
-        _mode_policy,
-        adapter_authorizer,
-        orchestrator_factory,
-        citations,
-        _route_lifecycle,
-        events,
-    ) = _workflow_fixture(search_workflow)
-    branch = await workflow.decide(TURN_ID, _provider_context())
+    events, authorizations, builds, runs = [], [], [], []
 
-    answer = await workflow.answer(TURN_ID, branch)
+    async def invoke(payload):
+        events.append("provider.invoke")
+        return provider_response()
 
-    assert type(answer) is ControlledSearchAnswerBranch
-    assert answer.answer_text == "controlled answer"
-    assert answer.citation_ids == ("cit_000000000000000000000001",)
-    assert answer.decision_code == "answered_with_citations"
-    assert adapter_authorizer.calls == [
-        {
-            "route_authorization_id": UUID(int=10_100),
-            "turn_id": TURN_ID,
-            "query_fragment": "What is current in Singapore?",
-            "locale": "en",
-            "freshness_need": "current",
-            "result_cap": 4,
-            "pass_number": 1,
+    class ObservedFactory(_ReceiptFactory):
+        def build_for(self, *, planned, citations):
+            events.append("orchestrator.build")
+            builds.append((planned, citations))
+            orchestrator = super().build_for(planned=planned, citations=citations)
+            original = orchestrator.run
+
+            async def run(**kwargs):
+                events.append("orchestrator.run")
+                runs.append(kwargs)
+                kwargs["handoff"].check(kwargs["record"])
+                cursor = kwargs["record"].status.cursor
+                assert (cursor.key, cursor.revision, cursor.phase) == (
+                    kwargs["first_pass_key"],
+                    kwargs["first_pass_revision"],
+                    "first_pass",
+                )
+                return await original(**kwargs)
+
+            orchestrator.run = run
+            return orchestrator
+
+    async with answer_fixture(
+        database,
+        route_clock,
+        catalog,
+        budget_evidence,
+        invoke=invoke,
+        orchestrators=lambda f: ObservedFactory(f, "answer"),
+    ) as f:
+        authorize = f.workflow._adapter_authorizer.authorize
+
+        async def observed_authorize(**kwargs):
+            result = await authorize(**kwargs)
+            authorizations.append(kwargs)
+            events.append("adapter.authorize")
+            return result
+
+        f.workflow._adapter_authorizer.authorize = observed_authorize
+        branch = await f.workflow.decide(f.admission.turn_id, _provider_context())
+        answer = await f.workflow.answer(f.admission.turn_id, branch)
+        assert type(answer) is ControlledSearchAnswerBranch
+        assert answer.answer_text == "Verified synthetic fact."
+        assert answer.citation_ids and answer.decision_code == "answered_with_citations"
+        intent, route = branch.request_intent, branch.route
+        assert authorizations == [
+            {
+                "route_authorization_id": route.route_authorization_id,
+                "turn_id": route.turn_id,
+                "query_fragment": intent.query_fragment,
+                "locale": intent.locale,
+                "freshness_need": intent.freshness_need,
+                "result_cap": intent.result_cap,
+                "pass_number": 1,
+            }
+        ]
+        assert len(builds) == len(runs) == 1 and builds[0][0] is branch
+        run = runs[0]
+        assert run["route"] is route and run["session_id"] == route.session_id
+        assert run["handoff"] is f.workflow._handoff
+        request = run["request"]
+        assert request.query_fragment == intent.query_fragment
+        assert set(request.model_dump()) == {
+            "schema_version",
+            "turn_id",
+            "query_fragment",
+            "locale",
+            "freshness_need",
+            "result_cap",
+            "mode",
+            "experimental_parent_capability_id",
+            "pass_number",
+            "route_authorization_id",
+            "route_consumption",
         }
-    ]
-    assert citations.registry_calls == [
-        {
-            "session_id": SESSION_ID,
-            "turn_id": TURN_ID,
-            "provider_review_version": "provider-review-v1",
-            "policy_version": "policy-v1",
-        }
-    ]
-    assert orchestrator_factory.calls == [(branch, citations.registry)]
-    run = orchestrator_factory.orchestrator.runs[0]
-    assert run.route == branch.route
-    assert run.session_id == SESSION_ID
-    assert set(run.request.model_dump()) == {
-        "schema_version",
-        "turn_id",
-        "query_fragment",
-        "locale",
-        "freshness_need",
-        "result_cap",
-        "mode",
-        "experimental_parent_capability_id",
-        "pass_number",
-        "route_authorization_id",
-        "route_consumption",
-    }
-    assert not any(
-        hasattr(run.request, private_field)
-        for private_field in (
-            "household_id",
-            "subject_id",
-            "privacy_generation",
-            "consent_receipt_id",
-            "provider_review_version",
+        assert not any(
+            hasattr(request, field)
+            for field in (
+                "household_id",
+                "subject_id",
+                "privacy_generation",
+                "consent_receipt_id",
+                "provider_review_version",
+            )
         )
-    )
-    assert events == [
-        "authority.prepare",
-        "intent.build",
-        "mode.decide",
-        "adapter.authorize",
-        "citations.registry",
-        "orchestrator.build",
-        "orchestrator.run",
-    ]
+        registry = builds[0][1]
+        citation = registry.resolve_for_inspection(
+            citation_id=answer.citation_ids[0], turn_id=route.turn_id, session_id=route.session_id
+        )
+        assert citation.excerpt.normalized_text == ""
+        assert citation.source.candidate.cited_text is None
+        assert events == [
+            "adapter.authorize",
+            "orchestrator.build",
+            "orchestrator.run",
+            "provider.invoke",
+        ]
+        assert await f.receipts.load_for_turn(route.turn_id) is not None
 
 
 @pytest.mark.asyncio
-async def test_privacy_closed_authority_fails_decision_closed_offline_before_any_egress() -> None:
+async def test_privacy_closed_authority_fails_decision_closed_offline_before_any_egress(
+    status_graph,
+) -> None:
     from tuntun_core.services.search import workflow as search_workflow
 
     events: list[str] = []
     workflow = search_workflow.ControlledSearchWorkflow(
+        **_tracking_dependencies(status_graph),
         authority_provider=_ClosedAuthorityProvider(events),
         intent_builder=_IntentBuilder(events, search_workflow),
         mode_policy=_ModePolicy(events),
@@ -553,13 +702,16 @@ async def test_privacy_closed_authority_fails_decision_closed_offline_before_any
 
 
 @pytest.mark.asyncio
-async def test_controlled_workflow_close_owns_citation_turn_lifecycle() -> None:
+async def test_controlled_workflow_close_owns_citation_turn_lifecycle(status_graph) -> None:
     from tuntun_core.services.search import workflow as search_workflow
 
-    workflow, *_unused, citations, route_lifecycle, events = _workflow_fixture(search_workflow)
+    workflow, *_unused, citations, route_lifecycle, events = _workflow_fixture(
+        search_workflow, status_graph
+    )
 
     await workflow.close_turn(TURN_ID, "cancel")
 
     assert route_lifecycle.close_calls == [(TURN_ID, "cancel")]
     assert citations.close_calls == [(TURN_ID, "cancel")]
     assert events == ["routes.close.cancel", "citations.close.cancel"]
+    assert route_lifecycle.owned_calls == []

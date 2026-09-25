@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import os
 import stat
+from collections.abc import Callable
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Protocol, cast
@@ -17,8 +18,14 @@ from tuntun_core.config.secure_paths import (
     open_owned_directory,
 )
 
-from .connection import FileIdentity, SQLCipherCleanupError, open_sqlcipher
+from .connection import (
+    FileIdentity,
+    QualifiedSQLCipherConnection,
+    SQLCipherCleanupError,
+    open_sqlcipher,
+)
 from .engine import create_sqlcipher_engine
+from .native_terminal import NativeTerminal
 
 _CREATE_FLAGS = os.O_RDWR | os.O_CREAT | os.O_EXCL | os.O_CLOEXEC | os.O_NONBLOCK | os.O_NOFOLLOW
 _OPEN_FLAGS = os.O_RDONLY | os.O_CLOEXEC | os.O_NONBLOCK | os.O_NOFOLLOW
@@ -465,7 +472,14 @@ def _config(
     return config
 
 
-def upgrade_encrypted(path: Path, key: bytes, backup: Path | None) -> None:
+def upgrade_encrypted(
+    path: Path,
+    key: bytes,
+    backup: Path | None,
+    *,
+    fresh_initializer: Callable[[Connection], None] | None = None,
+    retain_unreleased: Callable[[tuple[object, ...]], None] | None = None,
+) -> None:
     """Upgrade a SQLCipher database, requiring a durable backup if it exists."""
 
     absolute = absolute_lexical_path(path)
@@ -489,6 +503,8 @@ def upgrade_encrypted(path: Path, key: bytes, backup: Path | None) -> None:
             raise RuntimeError("existing database is empty; owner repair required")
         if backup is None:
             raise RuntimeError("existing database requires encrypted pre-migration backup")
+    if fresh_initializer is not None and fresh is None:
+        raise PermissionError("ownership_fresh_database_required")
 
     engine: Engine | None = None
     connection: Connection | None = None
@@ -498,11 +514,19 @@ def upgrade_encrypted(path: Path, key: bytes, backup: Path | None) -> None:
     cleanup_identities_bound = True
     initialization_guard_retained = False
     error: BaseException | None = None
-    connection_released = True
+    original = NativeTerminal()
     try:
         engine = create_sqlcipher_engine(existing_path, key)
-        connection = engine.connect()
-        guard = cast(_GuardedConnection, connection.connection.driver_connection)
+        with original.capture():
+            connection = engine.connect()
+            original.attach(connection)
+        returned_native = connection.connection.driver_connection
+        if isinstance(returned_native, QualifiedSQLCipherConnection) and (
+            original.native is not returned_native
+        ):
+            original.retain_rejected(returned_native)
+            raise RuntimeError("original_qualified_capture_required")
+        guard = cast(_GuardedConnection, returned_native)
         if _connection_identity(guard) != expected_identity:
             raise PermissionError("unsafe database path")
         if fresh is not None:
@@ -536,6 +560,8 @@ def upgrade_encrypted(path: Path, key: bytes, backup: Path | None) -> None:
             if locked_data_version != data_version:
                 raise RuntimeError("database changed during encrypted backup")
         command.upgrade(_config(existing_path, key, connection), "head")
+        if fresh_initializer is not None:
+            fresh_initializer(connection)
         transaction.commit()
         transaction = None
         checkpoint = cast(
@@ -556,39 +582,56 @@ def upgrade_encrypted(path: Path, key: bytes, backup: Path | None) -> None:
                     fresh.bind(initialization_connection)
                 except BaseException:
                     cleanup_identities_bound = False
-                    caught.add_note(_CLEANUP_NOTE)
+                    BaseException.add_note(caught, _CLEANUP_NOTE)
 
     if transaction is not None and transaction.is_active:
         try:
             transaction.rollback()
         except BaseException:
             assert error is not None
-            error.add_note(_CLEANUP_NOTE)
+            BaseException.add_note(error, _CLEANUP_NOTE)
 
-    if connection is not None:
-        try:
-            connection.close()
-        except BaseException as close_error:
-            if error is None:
-                error = close_error
-            else:
-                error.add_note(_CLEANUP_NOTE)
-            connection_released = False
-            if guard is not None:
-                try:
-                    guard.storage_identities()
-                except PermissionError:
-                    connection_released = True
-                except BaseException:
-                    pass
+    try:
+        original.close_once()
+    except BaseException as close_error:
+        if error is None:
+            error = close_error
+        else:
+            BaseException.add_note(error, _CLEANUP_NOTE)
+    connection_released = original.complete
 
     if initialization_connection is not None:
-        error, initialization_released = _close_connection(initialization_connection, error)
+        if initialization_connection is original.native:
+            initialization_released = original.complete
+        else:
+            # A prebind failure has no captured original worker. Retain its
+            # exception-owned native and separate guard without an outer retry.
+            initialization_released = False
         if initialization_guard_retained:
             initialization_released = False
             assert error is not None
-            error.add_note(_QUARANTINE_NOTE)
+            BaseException.add_note(error, _QUARANTINE_NOTE)
         connection_released = connection_released and initialization_released
+
+    if retain_unreleased is not None and (not connection_released or initialization_guard_retained):
+        originals = (
+            original,
+            engine,
+            connection,
+            guard,
+            initialization_connection,
+            fresh,
+            error,
+        )
+        try:
+            retain_unreleased(originals)
+        except BaseException as retention_error:
+            if error is None:
+                error = retention_error
+            else:
+                BaseException.add_note(
+                    error, "ownership original-resource retention callback failed"
+                )
 
     if engine is not None:
         try:
@@ -597,7 +640,7 @@ def upgrade_encrypted(path: Path, key: bytes, backup: Path | None) -> None:
             if error is None:
                 error = dispose_error
             else:
-                error.add_note(_CLEANUP_NOTE)
+                BaseException.add_note(error, _CLEANUP_NOTE)
 
     if fresh is not None:
         if error is None:
@@ -608,9 +651,13 @@ def upgrade_encrypted(path: Path, key: bytes, backup: Path | None) -> None:
         if error is not None and connection_released and cleanup_identities_bound:
             fresh.remove(error)
         elif error is not None and not initialization_guard_retained and not connection_released:
-            error.add_note("fresh database retained because migration connection close failed")
+            BaseException.add_note(
+                error, "fresh database retained because migration connection close failed"
+            )
         elif error is not None and not initialization_guard_retained:
-            error.add_note("fresh database retained because cleanup identities were unavailable")
+            BaseException.add_note(
+                error, "fresh database retained because cleanup identities were unavailable"
+            )
         error = fresh.close(error)
 
     if error is not None:

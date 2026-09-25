@@ -113,6 +113,14 @@ class PolicyEngine:
             return self._decision(PolicyEffect.DENY, "invalid_action_draft", rule.version)
         if validated != action:
             return self._decision(PolicyEffect.DENY, "invalid_action_draft", rule.version)
+        try:
+            revalidated_request = PolicyRequest.model_validate(
+                {field: getattr(request, field) for field in PolicyRequest.model_fields}
+            )
+        except (AttributeError, TypeError, ValidationError):
+            return self._decision(PolicyEffect.DENY, "invalid_policy_request", rule.version)
+        if revalidated_request != request:
+            return self._decision(PolicyEffect.DENY, "invalid_policy_request", rule.version)
         return None
 
     def _decide_registered(
@@ -150,6 +158,11 @@ class PolicyEngine:
             )
         risk_floor = _RISK_ASSURANCE[effective_risk(rule.risk, request.requested_risk)]
         required = required_assurance_floor(rule.assurance, risk_floor)
+        if request.proposal_required_assurance is not None:
+            required = required_assurance_floor(
+                required,
+                request.proposal_required_assurance,
+            )
         if not assurance_satisfies(request.assurance, required):
             return self._decision(
                 PolicyEffect.STEP_UP,

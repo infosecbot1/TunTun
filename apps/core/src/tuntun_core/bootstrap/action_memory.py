@@ -22,27 +22,35 @@ from tuntun_core.adapters.sqlcipher.action_repositories import (
     action_receipt_repository_facades,
     action_repository_facades,
 )
+from tuntun_core.adapters.sqlcipher.approval_evidence import ApprovalEvidenceRepository
 from tuntun_core.adapters.sqlcipher.async_unit_of_work import AsyncUnitOfWorkFactory
+from tuntun_core.adapters.sqlcipher.child_memory_decisions import SqlChildMemoryDecisionService
 from tuntun_core.adapters.sqlcipher.data_lifecycle import (
     SqlBackupRecipientRepository,
     SqlBackupRestoreSwitcher,
     SqlCipherBackupContentIndexer,
     SqlDatabaseMaintenance,
     SqlManagedBackupCatalog,
-    SqlMemoryBodyDecryptor,
-    SqlMemoryExportProjectionPolicy,
+    SqlMemoryExportProjector,
     SqlOneTimeActionResultStore,
     SqlProfileDataDestroyer,
     SqlProfileDeletionJobRepository,
+    SqlProfileDeletionSourceIntegrity,
     SqlProfileExportSource,
     SqlProfileSessionRevocations,
     action_result_repository_facades,
 )
 from tuntun_core.adapters.sqlcipher.local_memory import (
+    ChildMemoryConsentVerifierPort,
     LocalMemoryProposalService,
     LocalMemoryQueryService,
 )
 from tuntun_core.adapters.sqlcipher.memory_repository import SqlMemoryRepository
+from tuntun_core.adapters.sqlcipher.profile_crypto import ProfileCrypto
+from tuntun_core.bootstrap.local_presence import build_local_presence_service
+from tuntun_core.services.actions.approval_closures import ApprovalClosureHistory
+from tuntun_core.services.actions.approval_evidence import ApprovalEvidenceCommitments
+from tuntun_core.services.actions.approval_history import AcceptedActionApprovalHistory
 from tuntun_core.services.actions.claim_audit import ActionClaimAuditMapper
 from tuntun_core.services.actions.claims import (
     ActionExecutionClaimAuthenticator,
@@ -65,18 +73,21 @@ from tuntun_core.services.actions.provenance import (
     ActionProposalProvenance,
 )
 from tuntun_core.services.actions.provider_registry import ActionProviderRegistry
+from tuntun_core.services.actions.providers.identity import IdentityLocalActionProvider
+from tuntun_core.services.actions.providers.memory import MemoryLocalActionProvider
 from tuntun_core.services.actions.providers.timer import ActionReceiptFactoryPort
 from tuntun_core.services.actions.receipt_audit import ActionReceiptAuditMapper
 from tuntun_core.services.actions.receipts import ActionReceiptAuthenticator, ActionReceiptValidator
 from tuntun_core.services.actions.source_receipts import AuditActionSourceReceiptService
 from tuntun_core.services.actions.validator import ActionValidator
 from tuntun_core.services.audit.ledger import AsyncAuditLedger, AuditLedger
+from tuntun_core.services.auth.local import LocalAuthenticationService
 from tuntun_core.services.auth.local_presence import (
-    LocalPresenceKeychainAuthority,
+    AsyncMacOSLocalConsoleInspector,
     LocalPresenceService,
-    MacOSLocalConsoleInspector,
 )
 from tuntun_core.services.budget.evidence import BudgetEvidenceService
+from tuntun_core.services.budget.guard import BudgetGuard
 from tuntun_core.services.data_lifecycle.backup import (
     BackupExternalActionProvider,
     BackupLifecycleActionCommandMapper,
@@ -109,6 +120,9 @@ from tuntun_core.services.identity.runtime import (
     Task1IdentityMutationServices,
 )
 from tuntun_core.services.identity.subject_revocation import SubjectAuthorityRevocationCascade
+from tuntun_core.services.memory.approval_history import ActionBackedMemoryApprovalHistory
+from tuntun_core.services.memory.child_authority import MemoryChildAuthorityCommitments
+from tuntun_core.services.memory.direct_approval_history import DirectMemoryApprovalHistory
 from tuntun_core.services.policy.action_registry import ActionRegistry
 from tuntun_core.services.providers.output_validator import AssistantTurn
 from tuntun_core.services.providers.proposal_staging import (
@@ -123,7 +137,9 @@ from tuntun_core.services.providers.response_receipts import (
     ProviderResponseReceiptService,
 )
 from tuntun_core.services.transactions.identity_uow import IdentityUnitOfWorkFactory
-from tuntun_core.services.transactions.mutation_scope import AtomicMutationScope
+from tuntun_core.services.transactions.installation_mutation_scope import (
+    InstallationOwnedMutationScope,
+)
 
 _ACTION_PROPOSAL_AUDIT_PURPOSE = "action.proposal.audit.v1"
 _ACTION_RECEIPT_AUDIT_PURPOSE = "action.receipt.audit.v1"
@@ -249,6 +265,28 @@ class ProductionActionReceiptFactory(ActionReceiptFactoryPort):
 
 
 @dataclass(frozen=True, slots=True)
+class ActionEvidenceRuntime:
+    authentication: LocalAuthenticationService
+    policy_registry: ActionRegistry
+    ids: UuidFactory
+    audit_commitments: PrivateCommitmentService
+    action_parameter_commitments: PrivateCommitmentService
+    approval_commitments: ApprovalEvidenceCommitments
+    approval_evidence: ApprovalEvidenceRepository
+    pseudonyms: ActionActorPseudonymService
+    action_commitments: ActionReceiptCommitmentService
+    action_audit: AsyncAuditLedger
+    binding_verifier: ActionBindingVerifier
+    parameter_verifier: ActionParameterBindingVerifier
+    receipt_validator: ActionReceiptValidator
+    provider_response_receipts: ProviderResponseReceiptService
+    action_provenance: ActionProposalProvenance
+    local_action_sources: AuditActionSourceReceiptService
+    action_proposals: ActionProposalService
+    action_receipts: ProductionActionReceiptFactory
+
+
+@dataclass(frozen=True, slots=True)
 class ActionMemoryRuntime:
     action_provider_registry: ActionProviderRegistry
     action_receipts: ProductionActionReceiptFactory
@@ -261,6 +299,7 @@ class ActionMemoryRuntime:
     action_mutations: ActionMutationCoordinator
     memory_proposals: LocalMemoryProposalService
     memory_queries: LocalMemoryQueryService
+    child_memory_consents: ChildMemoryConsentVerifierPort
     provider_response_receipts: ProviderResponseReceiptService
     proposal_stager: AssistantProposalStager
 
@@ -333,23 +372,20 @@ def _build_local_presence_service(
     clock: ClockPort,
     keys: Task1IdentityKeyBundle,
 ) -> LocalPresenceService:
-    return LocalPresenceService(
-        cast(IdentityUnitOfWorkFactory, async_uow_factory),
-        clock,
-        LocalPresenceKeychainAuthority(
-            keys.receipt.root_key,
-            key_id=keys.receipt.key_id,
+    return build_local_presence_service(
+        async_uow_factory=async_uow_factory,
+        clock=clock,
+        keys=keys,
+        audit=AsyncAuditLedger(
+            AuditLedger(keys.audit_chain.key_id, keys.audit_chain.root_key, clock)
         ),
-        AsyncAuditLedger(AuditLedger(keys.audit_chain.key_id, keys.audit_chain.root_key, clock)),
-        audit_root=keys.audit_payload.root_key,
-        audit_key_id=keys.audit_payload.key_id,
     )
 
 
 def _backup_local_presence_receipt_source(
     local_presence: LocalPresenceService,
 ) -> Any:
-    console = MacOSLocalConsoleInspector()
+    console = AsyncMacOSLocalConsoleInspector()
 
     async def issue(
         proposal: ValidatedActionProposal,
@@ -357,7 +393,8 @@ def _backup_local_presence_receipt_source(
     ) -> object:
         if proposal.binding != auth.binding:
             raise PermissionError("backup_owner_presence_receipt_mismatch")
-        return await local_presence.issue(console.observe(), auth.binding)
+        observation = await console.observe()
+        return await local_presence.issue(observation, auth.binding)
 
     return issue
 
@@ -367,6 +404,7 @@ def build_backup_external_action_provider(
     *,
     receipts: ProductionActionReceiptFactory,
     destination_root: Path,
+    database_path: Path | None = None,
     async_uow_factory: AsyncUnitOfWorkFactory | None = None,
     clock: ClockPort | None = None,
     secret_provider: SecretProvider | None = None,
@@ -394,7 +432,9 @@ def build_backup_external_action_provider(
         ):
             raise TypeError("backup provider production composition incomplete")
         if switcher is None:
-            switcher = SqlBackupRestoreSwitcher(async_uow_factory)
+            if not isinstance(database_path, Path) or not database_path.is_absolute():
+                raise TypeError("backup restore database path must be absolute")
+            switcher = SqlBackupRestoreSwitcher(async_uow_factory, database_path=database_path)
         local_presence = _build_local_presence_service(
             async_uow_factory=async_uow_factory,
             clock=clock,
@@ -446,6 +486,7 @@ def build_sqlcipher_lifecycle_external_action_provider(
     keys: Task1IdentityKeyBundle,
     *,
     receipts: ProductionActionReceiptFactory,
+    budget_guard: BudgetGuard,
     action_results: SqlOneTimeActionResultStore,
     memory_queries: LocalMemoryQueryService,
     subject_revocations: SubjectAuthorityRevocationCascade,
@@ -471,11 +512,8 @@ def build_sqlcipher_lifecycle_external_action_provider(
         keys.action_parameters.root_key,
         key_id=keys.action_parameters.key_id,
     )
-    memory_repository = SqlMemoryRepository(async_uow_factory, clock)
     memory_exports = MemoryExportService(
-        memories=memory_repository,
-        projection_policy=SqlMemoryExportProjectionPolicy(memory_queries),
-        decryptor=SqlMemoryBodyDecryptor(),
+        projector=SqlMemoryExportProjector(memory_queries),
         binding_verifier=binding_verifier,
         parameter_verifier=parameter_verifier,
         clock=clock,
@@ -494,7 +532,12 @@ def build_sqlcipher_lifecycle_external_action_provider(
             SecretProviderProfileExportIdentityProvider(secret_provider)
         )
     profile_exports = ProfileExportService(
-        profiles=SqlProfileExportSource(async_uow_factory),
+        profiles=SqlProfileExportSource(
+            async_uow_factory,
+            ProfileCrypto(keys.profile.root_key, key_id=keys.profile.key_id),
+            memory_queries=memory_queries,
+            clock=clock,
+        ),
         archive_writer=profile_export_writer,
         archive_verifier=profile_export_verifier,
         binding_verifier=binding_verifier,
@@ -528,11 +571,20 @@ def build_sqlcipher_lifecycle_external_action_provider(
         backup_catalog = backups
         post_deletion_backups = None
 
+    profile_closure_commitments = ApprovalEvidenceCommitments(
+        PrivateCommitmentService(keys.action_parameters)
+    )
     profile_deletions = ProfileDeletionService(
+        source_integrity=SqlProfileDeletionSourceIntegrity(async_uow_factory),
         sessions=SqlProfileSessionRevocations(async_uow_factory, clock),
         profile_data=SqlProfileDataDestroyer(
             async_uow_factory,
             clock,
+            budget_guard=budget_guard,
+            closures=ApprovalClosureHistory(
+                evidence=ApprovalEvidenceRepository(commitments=profile_closure_commitments),
+                commitments=profile_closure_commitments,
+            ),
             subject_revocations=subject_revocations,
         ),
         deletion_jobs=SqlProfileDeletionJobRepository(async_uow_factory, clock),
@@ -554,19 +606,43 @@ def build_sqlcipher_lifecycle_external_action_provider(
     )
 
 
-def build_sqlcipher_action_memory_runtime(
+def build_sqlcipher_action_evidence_authentication(
+    async_uow_factory: AsyncUnitOfWorkFactory,
+    clock: ClockPort,
+    keys: Task1IdentityKeyBundle,
+) -> LocalAuthenticationService:
+    """Compose real local authentication without an identity mutation runtime."""
+    return LocalAuthenticationService(
+        cast(IdentityUnitOfWorkFactory, async_uow_factory),
+        clock,
+        ActionBindingVerifier(),
+        ActionParameterBindingVerifier(
+            keys.action_parameters.root_key,
+            key_id=keys.action_parameters.key_id,
+        ),
+        secret_root=keys.receipt.root_key,
+        secret_key_id=keys.receipt.key_id,
+        binding_root=keys.action_parameters.root_key,
+        binding_key_id=keys.action_parameters.key_id,
+    )
+
+
+def build_sqlcipher_action_evidence_runtime(
     async_uow_factory: AsyncUnitOfWorkFactory,
     clock: ClockPort,
     keys: Task1IdentityKeyBundle,
     *,
-    identity_services: Task1IdentityMutationServices,
+    authentication: LocalAuthenticationService,
     budget_evidence: BudgetEvidenceService,
-    privacy_authority: Any | None = None,
-) -> ActionMemoryRuntime:
+) -> ActionEvidenceRuntime:
+    """Compose authenticated action evidence, without family/memory execution."""
+    authentication.require_uow_factory(async_uow_factory)
     policy_registry = ActionRegistry.default()
     ids = UuidFactory()
     audit_commitments = PrivateCommitmentService(keys.audit_payload)
     action_parameter_commitments = PrivateCommitmentService(keys.action_parameters)
+    approval_commitments = ApprovalEvidenceCommitments(action_parameter_commitments)
+    approval_evidence = ApprovalEvidenceRepository(commitments=approval_commitments)
     pseudonyms = ActionActorPseudonymService(audit_commitments)
     action_commitments = ActionReceiptCommitmentService(audit_commitments)
     action_audit = AsyncAuditLedger(
@@ -600,6 +676,8 @@ def build_sqlcipher_action_memory_runtime(
         clock=clock,
     )
     action_proposals = ActionProposalService(
+        approval_evidence=approval_evidence,
+        approval_commitments=approval_commitments,
         validator=ActionValidator(policy_registry, ActionResourceScopeBuilder(), clock),
         provenance=action_provenance,
         source_evidence=ActionSourceEvidenceService(
@@ -628,12 +706,71 @@ def build_sqlcipher_action_memory_runtime(
             ActionExecutionClaimAuthenticator(keys.receipt.root_key, key_id=keys.receipt.key_id),
             ActionExecutionClaimAuthorityService(
                 proposals=action_proposals,
-                authentication=cast(Any, identity_services.authentication),
+                authentication=cast(Any, authentication),
                 binding_verifier=binding_verifier,
                 receipt_validator=receipt_validator,
             ),
         )
     )
+    return ActionEvidenceRuntime(
+        authentication=authentication,
+        policy_registry=policy_registry,
+        ids=ids,
+        audit_commitments=audit_commitments,
+        action_parameter_commitments=action_parameter_commitments,
+        approval_commitments=approval_commitments,
+        approval_evidence=approval_evidence,
+        pseudonyms=pseudonyms,
+        action_commitments=action_commitments,
+        action_audit=action_audit,
+        binding_verifier=binding_verifier,
+        parameter_verifier=parameter_verifier,
+        receipt_validator=receipt_validator,
+        provider_response_receipts=provider_response_receipts,
+        action_provenance=action_provenance,
+        local_action_sources=local_sources,
+        action_proposals=action_proposals,
+        action_receipts=action_receipts,
+    )
+
+
+def build_sqlcipher_action_memory_runtime(
+    async_uow_factory: AsyncUnitOfWorkFactory,
+    clock: ClockPort,
+    keys: Task1IdentityKeyBundle,
+    *,
+    identity_services: Task1IdentityMutationServices,
+    budget_evidence: BudgetEvidenceService,
+    privacy_authority: Any | None = None,
+) -> ActionMemoryRuntime:
+    mutation_scope = identity_services.enrollment_mutations.mutation_scope
+    if type(mutation_scope) is not InstallationOwnedMutationScope:
+        raise TypeError("action_memory_installation_mutation_scope_required")
+    mutation_scope.require_uow_factory(async_uow_factory)
+    evidence = build_sqlcipher_action_evidence_runtime(
+        async_uow_factory,
+        clock,
+        keys,
+        authentication=cast(LocalAuthenticationService, identity_services.authentication),
+        budget_evidence=budget_evidence,
+    )
+    policy_registry = evidence.policy_registry
+    ids = evidence.ids
+    audit_commitments = evidence.audit_commitments
+    action_parameter_commitments = evidence.action_parameter_commitments
+    approval_commitments = evidence.approval_commitments
+    approval_evidence = evidence.approval_evidence
+    pseudonyms = evidence.pseudonyms
+    action_commitments = evidence.action_commitments
+    action_audit = evidence.action_audit
+    binding_verifier = evidence.binding_verifier
+    parameter_verifier = evidence.parameter_verifier
+    receipt_validator = evidence.receipt_validator
+    provider_response_receipts = evidence.provider_response_receipts
+    action_provenance = evidence.action_provenance
+    local_sources = evidence.local_action_sources
+    action_proposals = evidence.action_proposals
+    action_receipts = evidence.action_receipts
     action_provider_registry = ActionProviderRegistry()
     action_policy_requests = ActionPolicyRequestFactory(policy_registry, binding_verifier)
     action_results = SqlOneTimeActionResultStore(
@@ -650,25 +787,59 @@ def build_sqlcipher_action_memory_runtime(
         clock=clock,
     )
     action_mutations = ActionMutationCoordinator(
+        history=AcceptedActionApprovalHistory(
+            evidence=approval_evidence, commitments=approval_commitments
+        ),
         proposals=cast(Any, action_proposals),
         authentication=cast(Any, identity_services.authentication),
         executor=action_executor,
         receipt_audits=ActionReceiptAuditMapper(ids, pseudonyms, action_commitments),
         claim_audits=ActionClaimAuditMapper(ids, pseudonyms, action_commitments),
         audit=cast(Any, action_audit),
-        mutation_scope=cast(Any, AtomicMutationScope(async_uow_factory)),
+        mutation_scope=cast(Any, mutation_scope),
     )
     memory_repository = SqlMemoryRepository(async_uow_factory, clock)
     memory_proposals = LocalMemoryProposalService(
         async_uow_factory,
         memory_repository,
         clock,
+        approval_evidence=approval_evidence,
+        approval_commitments=approval_commitments,
+        authentication=cast(LocalAuthenticationService, identity_services.authentication),
+        direct_history=DirectMemoryApprovalHistory(
+            evidence=approval_evidence,
+            commitments=approval_commitments,
+        ),
         decision_parameter_verifier=parameter_verifier,
+        child_memory_consents=identity_services.consents,
+        child_authority_commitments=MemoryChildAuthorityCommitments(action_parameter_commitments),
+        child_decisions=SqlChildMemoryDecisionService(
+            authentication=cast(LocalAuthenticationService, identity_services.authentication),
+            proposals=action_proposals,
+            consents=identity_services.consents,
+            commitments=MemoryChildAuthorityCommitments(action_parameter_commitments),
+            history=ActionBackedMemoryApprovalHistory(
+                evidence=approval_evidence,
+                commitments=approval_commitments,
+            ),
+            parameters=parameter_verifier,
+            clock=clock,
+            audit=action_audit,
+            audit_commitments=audit_commitments,
+            pseudonyms=pseudonyms,
+        ),
+    )
+    action_provider_registry.register_local(
+        IdentityLocalActionProvider(identity_services.enrollments, action_receipts)
+    )
+    action_provider_registry.register_local(
+        MemoryLocalActionProvider(memory_proposals, action_receipts)
     )
     memory_queries = LocalMemoryQueryService(
         async_uow_factory,
         clock,
         child_memory_consents=identity_services.consents,
+        child_authority_commitments=MemoryChildAuthorityCommitments(action_parameter_commitments),
     )
     proposal_stager = AssistantProposalStager(
         uow_factory=async_uow_factory,
@@ -700,6 +871,7 @@ def build_sqlcipher_action_memory_runtime(
         action_mutations=action_mutations,
         memory_proposals=memory_proposals,
         memory_queries=memory_queries,
+        child_memory_consents=identity_services.consents,
         provider_response_receipts=provider_response_receipts,
         proposal_stager=proposal_stager,
     )
@@ -715,12 +887,15 @@ def _require_utc_now(value: object) -> datetime:
 
 __all__ = [
     "ActionActorPseudonymService",
+    "ActionEvidenceRuntime",
     "ActionMemoryRuntime",
     "ActionProposalAuditMapper",
     "ActionReceiptCommitmentService",
     "ProductionActionReceiptFactory",
     "UuidFactory",
     "build_backup_external_action_provider",
+    "build_sqlcipher_action_evidence_authentication",
+    "build_sqlcipher_action_evidence_runtime",
     "build_sqlcipher_action_memory_runtime",
     "build_sqlcipher_lifecycle_external_action_provider",
     "install_backup_external_action_provider",

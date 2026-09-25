@@ -337,7 +337,7 @@ class SearchStatusV1(ContractModel):
     search_tool_version: Annotated[str | None, Field(max_length=128)]
     reserved_cost_micro_sgd: Annotated[int, Field(ge=0)]
     actual_cost_micro_sgd: Annotated[int, Field(ge=0)]
-    citation_status: Literal["not_started", "validated", "rejected", "partial"]
+    citation_status: Literal["not_started", "validated", "rejected", "partial", "unavailable"]
     latest_receipt_id: UUID | None
     observed_at: AwareDatetime
     valid_until: AwareDatetime

@@ -1642,7 +1642,7 @@ def _strip_non_report_fields(report: Mapping[str, Any]) -> dict[str, Any]:
 def _signature_payload(report: Mapping[str, Any]) -> bytes:
     payload = dict(report)
     payload.pop("signature", None)
-    return cast(bytes, canonical_mapping_bytes(cast(Mapping[str, Any], payload)))
+    return canonical_mapping_bytes(payload)
 
 
 def _acceptance_matrix_manifest_sha256(suite_results: Mapping[str, Mapping[str, Any]]) -> str:

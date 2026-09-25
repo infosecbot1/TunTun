@@ -6,7 +6,11 @@ from datetime import UTC, datetime
 def utc_storage(value: datetime) -> str:
     if type(value) is not datetime or value.tzinfo is None or value.utcoffset() is None:
         raise TypeError("stored timestamp must be timezone-aware")
-    return value.astimezone(UTC).strftime("%Y-%m-%dT%H:%M:%S.%fZ")
+    converted = value.astimezone(UTC)
+    if converted.year < 1000:
+        # Preserve platform-specific %Y padding in existing stored/signed bytes.
+        return converted.strftime("%Y-%m-%dT%H:%M:%S.%fZ")
+    return converted.isoformat(timespec="microseconds")[:-6] + "Z"
 
 
 def parse_utc_storage(value: str) -> datetime:

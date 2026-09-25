@@ -11,7 +11,7 @@ import shutil
 import stat
 import sys
 import tempfile
-from collections.abc import Callable, Iterable, Mapping
+from collections.abc import Awaitable, Callable, Iterable, Mapping
 from contextlib import ExitStack
 from dataclasses import asdict, dataclass
 from datetime import UTC, datetime
@@ -34,6 +34,7 @@ from scripts.evidence import (  # noqa: E402
     signed_envelope_sha256,
 )
 from scripts.qualify_release_artifacts import QUALIFIED_DISTRIBUTABLE_ROLES  # noqa: E402
+from scripts.release_async import drain  # noqa: E402
 
 REACHY_PACKAGE_ROLES = frozenset(
     {"reachy_package", "reachy_package_sha256", "reachy_package_manifest"}
@@ -180,7 +181,7 @@ class CliVerificationContext:
     dependencies: object
     p1r0_receipt_verifier: object
     p1r0_binding_context: object
-    close: Callable[[], None]
+    close: Callable[[], Awaitable[None]]
 
 
 class FrozenInput:
@@ -402,10 +403,10 @@ def _validate_release_candidate_manifest(payload: Mapping[str, Any]) -> None:
 
 def _default_evidence_verifier() -> EvidenceVerifier:
     try:
-        from scripts.release_evidence_gate import verify_evidence_set
+        from scripts.release_evidence_async import verify_evidence_set_async
     except ImportError as error:
-        raise RuntimeError("Task 8 evidence verifier is unavailable") from error
-    return cast(EvidenceVerifier, verify_evidence_set)
+        raise RuntimeError("async release evidence verifier is unavailable") from error
+    return cast(EvidenceVerifier, verify_evidence_set_async)
 
 
 def _default_qualification_verifier(
@@ -780,7 +781,7 @@ def _load_cli_registry(registry_path: Path, registry_schema_path: Path) -> Signe
     return SignerRegistry.load(registry_schema_path, registry_path)
 
 
-def _build_cli_verification_context(
+async def _build_cli_verification_context(
     *,
     version: str,
     commit: str,
@@ -801,22 +802,25 @@ def _build_cli_verification_context(
             arguments.signer_registry,
             arguments.signer_registry_schema,
         )
-        dependencies = composition.release_verification_dependencies(
+        dependencies = composition.async_release_verification_dependencies(
             current_candidate=(version, commit),
             now=now,
         )
-        receipt_verifier = composition.p1r0_approval_service(
+        receipt_verifier = composition.p1r0_receipt_verifier(
             current_candidate=(version, commit),
         )
         binding_context = composition.p1r0_binding_context()
-    except BaseException:
-        composition.close()
+    except BaseException as primary:
+        try:
+            await drain(composition.aclose())
+        except BaseException as cleanup:
+            raise primary from cleanup
         raise
     return CliVerificationContext(
         dependencies=dependencies,
         p1r0_receipt_verifier=receipt_verifier,
         p1r0_binding_context=binding_context,
-        close=composition.close,
+        close=composition.aclose,
     )
 
 
@@ -827,45 +831,67 @@ async def _cmd_assemble(arguments: argparse.Namespace) -> int:
         arguments.evidence_schema_paths_schema,
     )
     registry = _load_cli_registry(arguments.signer_registry, arguments.signer_registry_schema)
-    context = _build_cli_verification_context(
+    context = await _build_cli_verification_context(
         version=arguments.version,
         commit=arguments.commit,
         now=now,
         arguments=arguments,
     )
-    try:
-        role_paths = _load_cli_role_paths(arguments.role_paths)
-        role_paths.update(
-            {
-                "qualification_manifest": _resolve_cli_path(arguments.qualification_manifest),
-                "security_evidence": _resolve_cli_path(arguments.security),
-                "acceptance_evidence": _resolve_cli_path(arguments.acceptance),
-                "soak_evidence": _resolve_cli_path(arguments.soak_bundle),
-                "family_trial_evidence": _resolve_cli_path(arguments.trial),
-                "p1r0_approval": _resolve_cli_path(arguments.p1r0),
-            }
-        )
-        inputs = ReleaseInputs(
-            version=arguments.version,
-            commit=arguments.commit,
-            evidence_paths={
-                "security": role_paths["security_evidence"],
-                "acceptance": role_paths["acceptance_evidence"],
-                "soak_bundle": role_paths["soak_evidence"],
-                "family_trial": role_paths["family_trial_evidence"],
-            },
-            schemas=schemas,
-            registry=registry,
-            now=now,
-            dependencies=context.dependencies,
-            p1r0_path=role_paths["p1r0_approval"],
-            p1r0_receipt_verifier=context.p1r0_receipt_verifier,
-            p1r0_binding_context=context.p1r0_binding_context,
-            role_paths=role_paths,
-        )
-        await assemble(inputs, arguments.output)
-    finally:
-        context.close()
+    with ExitStack() as staging:
+        try:
+            output = Path(arguments.output)
+            if output.exists() or output.is_symlink():
+                raise FileExistsError(output)
+            output.parent.mkdir(parents=True, exist_ok=True)
+            private_root = Path(
+                staging.enter_context(
+                    tempfile.TemporaryDirectory(prefix=".release-assembly-", dir=output.parent)
+                )
+            )
+            private_candidate = private_root / "candidate"
+            role_paths = _load_cli_role_paths(arguments.role_paths)
+            role_paths.update(
+                {
+                    "qualification_manifest": _resolve_cli_path(arguments.qualification_manifest),
+                    "security_evidence": _resolve_cli_path(arguments.security),
+                    "acceptance_evidence": _resolve_cli_path(arguments.acceptance),
+                    "soak_evidence": _resolve_cli_path(arguments.soak_bundle),
+                    "family_trial_evidence": _resolve_cli_path(arguments.trial),
+                    "p1r0_approval": _resolve_cli_path(arguments.p1r0),
+                }
+            )
+            inputs = ReleaseInputs(
+                version=arguments.version,
+                commit=arguments.commit,
+                evidence_paths={
+                    "security": role_paths["security_evidence"],
+                    "acceptance": role_paths["acceptance_evidence"],
+                    "soak_bundle": role_paths["soak_evidence"],
+                    "family_trial": role_paths["family_trial_evidence"],
+                },
+                schemas=schemas,
+                registry=registry,
+                now=now,
+                dependencies=context.dependencies,
+                p1r0_path=role_paths["p1r0_approval"],
+                p1r0_receipt_verifier=context.p1r0_receipt_verifier,
+                p1r0_binding_context=context.p1r0_binding_context,
+                role_paths=role_paths,
+            )
+            # The direct API still assembles atomically, but the CLI keeps its
+            # candidate private until owned verification resources finish closing.
+            await assemble(inputs, private_candidate)
+        except BaseException as primary:
+            try:
+                await drain(context.close())
+            except BaseException as cleanup:
+                raise primary from cleanup
+            raise
+        await drain(context.close())
+        if output.exists() or output.is_symlink():
+            raise FileExistsError(output)
+        os.replace(private_candidate, output)
+        _fsync_directory(output.parent)
     return 0
 
 

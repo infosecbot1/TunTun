@@ -15,10 +15,23 @@ from tuntun_contracts.budget import BudgetReconciliationRequest, TransportProof
 from tuntun_contracts.ports import BudgetPort, ClockPort, ReachyPort
 from tuntun_contracts.reachy import SafetyReceipt
 from tuntun_core.domain.offline import ConsentChallenge, OfflineMatch
+from tuntun_core.services.privacy.authority_store import (
+    PrivacyAuthorityObservation,
+    PrivacyAuthorityStore,
+)
+from tuntun_core.services.privacy.operation_lifetime import (
+    CoverageFaultCode,
+    PrivacyOperationTracker,
+    TurnBinding,
+    TurnDrain,
+    _require_exact_closed_observation,
+)
+from tuntun_core.services.providers.privacy_admission import RoutePrivacyPermit
 
 _TaskResultT = TypeVar("_TaskResultT")
 _MAX_TRACKED_ATTEMPTS = 8
 _CONSENT_RESPONSE_REQUIRED = "active_consent_challenge_response_required"
+_PTT_CLEANUP_KEY = object()
 _CANCELLATION_REASONS = frozenset(
     {
         "cancel",
@@ -56,6 +69,60 @@ class SafetyBlockedRecord:
 
 class SafetyBlockedError(RuntimeError):
     """The active turn cannot be released without a verified safety recovery."""
+
+
+class PttCleanupRegistration:
+    """Identity-bound synchronous request; disposal never ends an operation body."""
+
+    def __init__(
+        self,
+        key: object,
+        coordinator: TurnCoordinator,
+        binding: TurnBinding,
+        turn_id: UUID,
+        request: Callable[[float], None],
+    ) -> None:
+        if key is not _PTT_CLEANUP_KEY:
+            raise TypeError("ptt_cleanup_private_registration")
+        self._coordinator = coordinator
+        self._binding = binding
+        self._turn_id = turn_id
+        self._request: Callable[[float], None] | None = request
+        self._loop = asyncio.get_running_loop()
+        self._sealed = False
+        self._delivered = False
+        self._disposed = False
+
+    @property
+    def binding(self) -> TurnBinding:
+        return self._binding
+
+    @property
+    def turn_id(self) -> UUID:
+        return self._turn_id
+
+    def _affinity(self) -> None:
+        if asyncio.get_running_loop() is not self._loop:
+            raise RuntimeError("ptt_cleanup_affinity")
+
+    def dispose(self) -> bool:
+        self._affinity()
+        if self._coordinator._ptt_cleanup is self:
+            self._coordinator._ptt_cleanup = None
+        self._disposed = True
+        self._request = None
+        return self._sealed
+
+    def _deliver(self, *, triggered_at: float) -> None:
+        self._affinity()
+        if self._disposed or self._delivered:
+            return
+        if not self._sealed or self._coordinator._ptt_cleanup is not self:
+            raise RuntimeError("ptt_cleanup_binding")
+        self._delivered = True
+        request, self._request = self._request, None
+        if request is None or request(triggered_at) is not None:
+            raise RuntimeError("ptt_cleanup_request_invalid")
 
 
 @dataclass(frozen=True, slots=True)
@@ -139,14 +206,10 @@ async def route_post_wake(
 
 
 def _matches_active_consent_challenge(match: OfflineMatch, challenge: ConsentChallenge) -> bool:
-    return (
-        match.challenge_id == challenge.challenge_id
-        and match.intent
-        in {
-            f"{challenge.purpose}_consent_yes",
-            f"{challenge.purpose}_consent_no",
-        }
-    )
+    return match.challenge_id == challenge.challenge_id and match.intent in {
+        f"{challenge.purpose}_consent_yes",
+        f"{challenge.purpose}_consent_no",
+    }
 
 
 class OwnerRecoveryPort(Protocol):
@@ -203,6 +266,8 @@ class TurnCoordinator:
         reachy: ReachyPort,
         clock: ClockPort,
         *,
+        privacy_authority: PrivacyAuthorityStore | None = None,
+        operations: PrivacyOperationTracker | None = None,
         health: CancellationHealthRecorder | None = None,
         owner_recovery: OwnerRecoveryPort | None = None,
         safety_retry_limit: int = 3,
@@ -218,9 +283,22 @@ class TurnCoordinator:
             raise ValueError("invalid tracked join timeout")
         if not _valid_timeout(reconciliation_timeout, maximum=10.0):
             raise ValueError("invalid reconciliation timeout")
+        if privacy_authority is not None and type(privacy_authority) is not PrivacyAuthorityStore:
+            raise TypeError("privacy_authority must be an exact PrivacyAuthorityStore")
+        if operations is not None and (
+            type(operations) is not PrivacyOperationTracker
+            or operations.authority is not privacy_authority
+        ):
+            raise TypeError("operation_privacy_authority_mismatch")
         self._budget = budget
         self._reachy = reachy
         self._clock = clock
+        self._privacy_authority = privacy_authority
+        self._operations = operations
+        self._operation_binding: TurnBinding | None = None
+        self._operation_drain: TurnDrain | None = None
+        self._ptt_cleanup: PttCleanupRegistration | None = None
+        self._sealed_ptt_cleanup: PttCleanupRegistration | None = None
         self._health = health or CancellationHealthRecorder()
         self._owner_recovery = owner_recovery
         self._safety_retry_limit = safety_retry_limit
@@ -254,16 +332,83 @@ class TurnCoordinator:
         return self._health
 
     @property
+    def privacy_authority(self) -> PrivacyAuthorityStore | None:
+        return self._privacy_authority
+
+    @property
+    def operations(self) -> PrivacyOperationTracker | None:
+        return self._operations
+
+    def require_closed_cleanup_idle(self, observed: PrivacyAuthorityObservation) -> None:
+        authority = self._privacy_authority
+        if type(authority) is not PrivacyAuthorityStore:
+            raise RuntimeError("privacy_transport_cleanup_pending")
+        _require_exact_closed_observation(authority, observed)
+        live = any(not asyncio.Future.done(task) for task in self._background)
+        live |= any(
+            not asyncio.Future.done(task) for tasks in self._tasks.values() for task in tasks
+        )
+        live |= any(not asyncio.Future.done(task) for task in self._cancelling.values())
+        live |= any(
+            not asyncio.Future.done(task)
+            for tasks in self._reconciliation_tasks.values()
+            for task in tasks
+        )
+        pending = (
+            live
+            or self._active is not None
+            or self._state is not CoordinatorState.IDLE
+            or self._process_restart_required
+        )
+        _require_exact_closed_observation(authority, observed)
+        if pending:
+            raise RuntimeError("privacy_transport_cleanup_pending")
+
+    def require_operation_join_allowed(self, turn_id: UUID) -> None:
+        """Check the original requester before any owned-task indirection."""
+
+        _require_uuid(turn_id, name="turn_id")
+        if turn_id == self._active and self._operations is not None:
+            binding = self._operation_binding
+            if binding is None:
+                raise RuntimeError("operation_turn_binding_missing")
+            self._operations.require_not_joining(binding, asyncio.current_task())
+
+    @property
     def requires_process_restart(self) -> bool:
         return self._process_restart_required
 
-    async def start(self, turn_id: UUID) -> None:
+    async def start(
+        self,
+        turn_id: UUID,
+        *,
+        household_id: UUID | None = None,
+        privacy_permit: RoutePrivacyPermit | None = None,
+    ) -> None:
         _require_uuid(turn_id, name="turn_id")
         async with self._lock:
             if self._state is CoordinatorState.SAFETY_BLOCKED:
                 raise RuntimeError("household safety blocked; owner recovery required")
             if self._state is not CoordinatorState.IDLE or self._active is not None:
                 raise RuntimeError("household conversation busy")
+            if self._privacy_authority is None:
+                if privacy_permit is not None:
+                    raise PermissionError("route_invalidated:privacy")
+            else:
+                if (
+                    type(privacy_permit) is not RoutePrivacyPermit
+                    or privacy_permit.authority is not self._privacy_authority
+                ):
+                    raise PermissionError("route_invalidated:privacy")
+                privacy_permit.require_current()
+            if self._operations is not None:
+                _require_uuid(household_id, name="household_id")
+                assert household_id is not None
+                self._operation_binding = self._operations.admit_turn(
+                    household_id=household_id,
+                    turn_id=turn_id,
+                    permit=privacy_permit,
+                )
             self._active = turn_id
             self._state = CoordinatorState.ACTIVE
             self.cancel_started.clear()
@@ -354,11 +499,13 @@ class TurnCoordinator:
         """Run the normal full safety barrier and release exactly once."""
 
         _require_uuid(turn_id, name="turn_id")
+        self.require_operation_join_allowed(turn_id)
         async with self._lock:
             if turn_id != self._active or self._state is not CoordinatorState.ACTIVE:
                 return False
             if self._attempts.get(turn_id):
                 raise RuntimeError("turn_has_unsettled_budget_attempts")
+            self._seal_operations()
             self._state = CoordinatorState.CANCELLING
             barrier = self._create_barrier(turn_id, "normal_finish")
         await asyncio.shield(barrier)
@@ -366,6 +513,7 @@ class TurnCoordinator:
 
     async def cancel(self, turn_id: UUID, reason: str) -> None:
         _require_uuid(turn_id, name="turn_id")
+        self.require_operation_join_allowed(turn_id)
         async with self._lock:
             if turn_id != self._active:
                 return
@@ -376,6 +524,7 @@ class TurnCoordinator:
             if barrier is None:
                 if self._state is not CoordinatorState.ACTIVE:
                     raise RuntimeError("turn cancellation owner missing")
+                self._seal_operations()
                 self._state = CoordinatorState.CANCELLING
                 barrier = self._create_barrier(turn_id, safe_reason)
                 self.cancel_started.set()
@@ -383,6 +532,7 @@ class TurnCoordinator:
 
     async def recover_safety_block(self, turn_id: UUID, proof: object) -> None:
         _require_uuid(turn_id, name="turn_id")
+        self.require_operation_join_allowed(turn_id)
         async with self._lock:
             if self._process_restart_required:
                 raise SafetyBlockedError("turn_safety_blocked:process_restart_required")
@@ -403,6 +553,41 @@ class TurnCoordinator:
             self._state = CoordinatorState.CANCELLING
             barrier = self._create_barrier(turn_id, "verified_owner_recovery")
         await asyncio.shield(barrier)
+
+    def register_ptt_cleanup(
+        self, binding: TurnBinding, request: Callable[[float], None]
+    ) -> PttCleanupRegistration:
+        if (
+            self._operations is None
+            or type(binding) is not TurnBinding
+            or binding is not self._operation_binding
+            or self._active is None
+            or self._state is not CoordinatorState.ACTIVE
+            or self._operation_drain is not None
+        ):
+            raise RuntimeError("ptt_cleanup_binding")
+        if not callable(request):
+            raise TypeError("ptt_cleanup_request_required")
+        # Validate the opaque binding and owner loop without joining any requester.
+        self._operations.require_not_joining(binding, None)
+        if self._ptt_cleanup is not None:
+            raise RuntimeError("ptt_cleanup_registered")
+        registration = PttCleanupRegistration(
+            _PTT_CLEANUP_KEY, self, binding, self._active, request
+        )
+        self._ptt_cleanup = registration
+        return registration
+
+    def _seal_operations(self) -> None:
+        if self._operations is None:
+            return
+        binding = self._operation_binding
+        if binding is None:
+            raise RuntimeError("operation_turn_binding_missing")
+        self._operation_drain = self._operations.seal_turn(binding)
+        self._sealed_ptt_cleanup = self._ptt_cleanup
+        if self._sealed_ptt_cleanup is not None:
+            self._sealed_ptt_cleanup._sealed = True
 
     def _require_registration_open(self, turn_id: UUID) -> None:
         if turn_id != self._active or self._state is CoordinatorState.IDLE:
@@ -491,6 +676,7 @@ class TurnCoordinator:
         barrier_verified = False
         failure_codes: tuple[str, ...] = ()
         try:
+            self.require_operation_join_allowed(turn_id)
             tasks = tuple(self._tasks.get(turn_id, ()))
             first_reachy_attempt_started = asyncio.get_running_loop().create_future()
 
@@ -520,6 +706,15 @@ class TurnCoordinator:
                     await asyncio.shield(safety)
                 raise SafetyBlockedError("turn_safety_blocked:process_restart_required")
 
+            registration = self._sealed_ptt_cleanup
+            if registration is not None:
+                try:
+                    registration._deliver(triggered_at=asyncio.get_running_loop().time())
+                except BaseException:
+                    assert self._operations is not None
+                    self._operations.coverage_failed(code=CoverageFaultCode.CLEANUP_REQUEST_FAILED)
+                    failure_codes = (*failure_codes, "ptt_cleanup:request_failed")
+
             for task in tasks:
                 task.cancel()
             task_join = self._retain_background(
@@ -529,27 +724,6 @@ class TurnCoordinator:
                 )
             )
 
-            reconciliation: asyncio.Task[tuple[Any, ...]] | None = None
-            reconciliation_error: BaseException | None = None
-            if self._live_reconciliation_tasks(turn_id):
-                reconciliation_error = SafetyBlockedError(
-                    "turn_safety_blocked:prior_reconciliation_live"
-                )
-            else:
-                try:
-                    request = self._reconciliation_request(turn_id, reason)
-                    reconciliation = self._retain_reconciliation(
-                        turn_id,
-                        self._retain_background(
-                            self._spawn_owned(
-                                lambda: self._budget.reconcile_turn(request),
-                                name=f"budget_reconciliation:{turn_id}",
-                            )
-                        ),
-                    )
-                except BaseException as error:
-                    reconciliation_error = error
-
             try:
                 safety_verified, safety_failures = await asyncio.shield(safety)
                 failure_codes = (*failure_codes, *safety_failures)
@@ -557,11 +731,46 @@ class TurnCoordinator:
                 safety_verified = False
                 failure_codes = (*failure_codes, f"reachy_safety:{type(error).__name__}")
 
+            join_failed = False
             try:
                 stubborn_tasks = await asyncio.shield(task_join)
             except BaseException as error:
+                join_failed = True
                 stubborn_tasks = tasks
                 failure_codes = (*failure_codes, f"tracked_tasks:{type(error).__name__}")
+
+            reconciliation: asyncio.Task[tuple[Any, ...]] | None = None
+            reconciliation_error: BaseException | None = None
+            operation_error: BaseException | None = None
+            if not join_failed and not stubborn_tasks and self._operation_drain is not None:
+                try:
+                    await self._operation_drain.wait(
+                        deadline=asyncio.get_running_loop().time() + self._tracked_join_timeout
+                    )
+                    self._operation_drain.require_drained()
+                except BaseException as error:
+                    operation_error = error
+            if not join_failed and not stubborn_tasks and operation_error is None:
+                if self._live_reconciliation_tasks(turn_id):
+                    reconciliation_error = SafetyBlockedError(
+                        "turn_safety_blocked:prior_reconciliation_live"
+                    )
+                else:
+                    try:
+                        if self._operation_drain is not None:
+                            self._operation_drain.require_drained()
+                        request = self._reconciliation_request(turn_id, reason)
+                        reconciliation = self._retain_reconciliation(
+                            turn_id,
+                            self._retain_background(
+                                self._spawn_owned(
+                                    lambda: self._budget.reconcile_turn(request),
+                                    name=f"budget_reconciliation:{turn_id}",
+                                )
+                            ),
+                        )
+                    except BaseException as error:
+                        reconciliation_error = error
 
             if reconciliation is not None:
                 done, pending = await asyncio.wait(
@@ -579,9 +788,16 @@ class TurnCoordinator:
 
             if not safety_verified:
                 raise SafetyBlockedError("turn_safety_blocked:owner_recovery_required")
+            if join_failed:
+                raise SafetyBlockedError("turn_safety_blocked:tracked_task_restart_required")
             if stubborn_tasks:
                 failure_codes = (*failure_codes, "tracked_tasks:timeout")
                 raise SafetyBlockedError("turn_safety_blocked:tracked_task_restart_required")
+            if operation_error is not None:
+                failure_codes = (*failure_codes, "provider_operations:unproven")
+                raise SafetyBlockedError(
+                    "turn_safety_blocked:provider_operations_unproven"
+                ) from operation_error
             if reconciliation_error is not None:
                 failure_codes = (
                     *failure_codes,
@@ -605,7 +821,13 @@ class TurnCoordinator:
                 if self._cancelling.get(turn_id) is asyncio.current_task():
                     self._cancelling.pop(turn_id, None)
                 if barrier_verified:
-                    self._release_turn(turn_id)
+                    try:
+                        self._release_turn(turn_id)
+                    except BaseException:
+                        self._latch_barrier_failure(
+                            turn_id, reason, ("provider_operations:release_unproven",)
+                        )
+                        raise
                 else:
                     self._latch_barrier_failure(turn_id, reason, failure_codes)
 
@@ -740,6 +962,16 @@ class TurnCoordinator:
         return await self._reachy.stop_all(turn_id)
 
     def _release_turn(self, turn_id: UUID) -> None:
+        if self._operations is not None:
+            binding = self._operation_binding
+            if binding is None:
+                raise RuntimeError("operation_turn_binding_missing")
+            self._operations.retire_turn(binding)
+            self._operation_binding = None
+            self._operation_drain = None
+        if self._ptt_cleanup is not None:
+            self._ptt_cleanup.dispose()
+        self._sealed_ptt_cleanup = None
         self._active = None
         self._state = CoordinatorState.IDLE
         self._safety_blocked_record = None

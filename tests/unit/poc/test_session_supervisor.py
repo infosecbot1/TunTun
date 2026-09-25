@@ -1,7 +1,9 @@
 from __future__ import annotations
 
 import asyncio
+import inspect
 from collections.abc import AsyncIterator, Awaitable, Callable, Iterable
+from contextlib import suppress
 from typing import Any, cast
 from uuid import UUID
 
@@ -32,6 +34,10 @@ from tuntun_core.services.poc import deadlines as deadline_module
 from tuntun_core.services.poc import session_supervisor as supervisor_module
 from tuntun_core.services.poc.ports import CapturedTurn, CorePttEvent, PttSendCommit
 from tuntun_core.services.poc.session_supervisor import CorePttSessionSupervisor
+from tuntun_core.services.privacy.operation_lifetime import (
+    CoverageFaultCode,
+    PrivacyOperationTracker,
+)
 
 TURN_ID = UUID("30000000-0000-4000-8000-000000000001")
 REQUEST_ID = UUID("31000000-0000-4000-8000-000000000001")
@@ -1303,10 +1309,11 @@ def _record_cleanup_dispatches(
         cleanup_trigger_t0: float | None = None,
     ) -> None:
         original_dispatch(self, frame, now=now, cleanup_trigger_t0=cleanup_trigger_t0)
-        if (
-            isinstance(frame, ControlFrame)
-            and frame.control.kind in {ControlKind.STOP, ControlKind.CANCEL, ControlKind.ERROR}
-        ):
+        if isinstance(frame, ControlFrame) and frame.control.kind in {
+            ControlKind.STOP,
+            ControlKind.CANCEL,
+            ControlKind.ERROR,
+        }:
             dispatches.append(
                 (
                     frame.control.kind,
@@ -4619,3 +4626,809 @@ async def test_provider_completion_tie_wipes_the_unclaimed_success_buffer_once(
     supervisor._wipe_completed_provider_result(provider)  # noqa: SLF001 - finalizer replay
     assert playback == bytearray()
     assert wipe_calls == [16]
+
+
+@pytest.mark.asyncio
+async def test_operation_drain_waits_for_actual_late_provider_pcm_disposal(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    for name in ("_PROVIDER_CLOSE_SECONDS", "_PROVIDER_JOIN_SECONDS"):
+        monkeypatch.setattr(supervisor_module, name, 0.005)
+    for name in ("_CLEANUP_ACK_SECONDS", "_CLEANUP_TOTAL_SECONDS", "_BRIDGE_CLOSE_SECONDS"):
+        monkeypatch.setattr(supervisor_module, name, 0.03)
+    tracker = PrivacyOperationTracker(None)
+    binding = tracker.admit_turn(household_id=REQUEST_ID, turn_id=TURN_ID, permit=None)
+    clock = _Clock()
+    pipeline = _CancellationSuppressingResultPipeline(clock)
+    input_port = _Input((CorePttEvent.START, CorePttEvent.SUBMIT))
+    supervisor = _supervisor(
+        mode=PttInputMode.CORE_TERMINAL_TOGGLE,
+        clock=clock,
+        bridge=_Bridge(mode=PttInputMode.CORE_TERMINAL_TOGGLE),
+        pipeline=pipeline,
+        input_port=input_port,
+    )
+    held: list[tuple[Callable[..., Any], Any]] = []
+
+    class HeldDisposalTask(asyncio.Task[Any]):
+        def add_done_callback(self, fn: Callable[..., Any], *, context: Any = None) -> None:
+            if (
+                self.get_name() == "core-ptt-provider"
+                and supervisor._late_provider_cleanup_registered  # noqa: SLF001
+            ):
+                held.append((fn, context))
+            else:
+                super().add_done_callback(fn, context=context)
+
+    loop = asyncio.get_running_loop()
+    previous = loop.get_task_factory()
+    loop.set_task_factory(lambda loop, coro, **kw: HeldDisposalTask(coro, loop=loop, **kw))
+
+    async def execute() -> PttSessionOutcome:
+        lease = tracker.enter(binding)
+        supervisor._operation_attachments = lease.attachments  # noqa: SLF001
+        supervisor._deadlines = deadline_module.DeadlineGuard(  # noqa: SLF001
+            clock, operation_attachments=lease.attachments
+        )
+        try:
+            return await supervisor.run(TURN_ID)
+        finally:
+            lease.finish_body()
+
+    run = asyncio.create_task(execute())
+    try:
+        await asyncio.wait_for(pipeline.entered.wait(), 1)
+        input_port.put(CorePttEvent.CANCEL)
+        assert await asyncio.wait_for(run, 1) is PttSessionOutcome.CLEANUP_INCOMPLETE
+        provider = supervisor._provider_task  # noqa: SLF001
+        assert provider is not None
+        drain = tracker.seal_turn(binding)
+        pipeline.release.set()
+        for _ in range(50):
+            if provider.done():
+                break
+            await asyncio.sleep(0)
+        assert provider.done()
+        await asyncio.sleep(0)
+        assert provider.result().value == bytearray(PLAYBACK_PCM)
+        assert held
+        with pytest.raises(RuntimeError, match="operation_pending"):
+            drain.require_drained()
+        for callback, context in held:
+            if context is None:
+                callback(provider)
+            else:
+                context.run(callback, provider)
+        assert provider.result().value == bytearray()
+        await drain.wait(deadline=loop.time() + 1)
+        assert supervisor._provider_task is None  # noqa: SLF001
+    finally:
+        loop.set_task_factory(previous)
+        pipeline.release.set()
+        if not run.done():
+            run.cancel()
+        await asyncio.gather(run, return_exceptions=True)
+
+
+@pytest.mark.asyncio
+async def test_provider_task_creation_failure_clears_handed_off_capture(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    clock = _Clock()
+    captured_buffers: list[bytearray] = []
+    original_take = CapturedTurn.take_ownership
+
+    def take(**kwargs: Any) -> CapturedTurn:
+        captured_buffers.append(kwargs["pcm"])
+        return original_take(**kwargs)
+
+    monkeypatch.setattr(CapturedTurn, "take_ownership", take)
+    original_create = asyncio.create_task
+
+    def create(coro: Any, *, name: str | None = None, **kwargs: Any) -> Any:
+        if name == "core-ptt-provider":
+            raise RuntimeError("provider-task-creation")
+        return original_create(coro, name=name, **kwargs)
+
+    monkeypatch.setattr(asyncio, "create_task", create)
+    supervisor = _supervisor(
+        mode=PttInputMode.REACHY_LOCAL,
+        clock=clock,
+        bridge=_Bridge(mode=PttInputMode.REACHY_LOCAL),
+        pipeline=_Pipeline(clock),
+        input_port=None,
+    )
+    assert await supervisor.run(TURN_ID) is PttSessionOutcome.CLEANUP_INCOMPLETE
+    assert len(captured_buffers) == 1
+    assert captured_buffers[0] == bytearray()
+
+
+@pytest.mark.asyncio
+async def test_final_teardown_task_creation_failure_attempts_actual_teardown(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    clock = _Clock()
+    bridge = _Bridge(mode=PttInputMode.REACHY_LOCAL)
+    supervisor = _supervisor(
+        mode=PttInputMode.REACHY_LOCAL,
+        clock=clock,
+        bridge=bridge,
+        pipeline=_Pipeline(clock),
+        input_port=None,
+    )
+    original_create = asyncio.create_task
+
+    def create(coro: Any, *, name: str | None = None, **kwargs: Any) -> Any:
+        if name == "core-ptt-final-teardown":
+            raise RuntimeError("teardown-task-creation")
+        return original_create(coro, name=name, **kwargs)
+
+    monkeypatch.setattr(asyncio, "create_task", create)
+    assert await supervisor.run(TURN_ID) is PttSessionOutcome.CLEANUP_INCOMPLETE
+    assert bridge.closed == 1
+    assert supervisor._tasks == set()  # noqa: SLF001
+
+
+@pytest.mark.asyncio
+async def test_provider_cancelled_before_start_clears_handed_off_capture(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    clock = _Clock()
+    captured_buffers: list[bytearray] = []
+    original_take = CapturedTurn.take_ownership
+
+    def take(**kwargs: Any) -> CapturedTurn:
+        captured_buffers.append(kwargs["pcm"])
+        return original_take(**kwargs)
+
+    monkeypatch.setattr(CapturedTurn, "take_ownership", take)
+    original_create = asyncio.create_task
+
+    def create(coro: Any, *, name: str | None = None, **kwargs: Any) -> Any:
+        task = original_create(coro, name=name, **kwargs)
+        if name == "core-ptt-provider":
+            task.cancel()
+        return task
+
+    monkeypatch.setattr(asyncio, "create_task", create)
+    pipeline = _Pipeline(clock)
+    supervisor = _supervisor(
+        mode=PttInputMode.REACHY_LOCAL,
+        clock=clock,
+        bridge=_Bridge(mode=PttInputMode.REACHY_LOCAL),
+        pipeline=pipeline,
+        input_port=None,
+    )
+    outcome = await supervisor.run(TURN_ID)
+    assert captured_buffers == [bytearray()]
+    assert pipeline.calls == 0
+    assert outcome is PttSessionOutcome.CLEANUP_INCOMPLETE
+
+
+@pytest.mark.asyncio
+async def test_terminal_input_close_failure_denies_operation_drain() -> None:
+    tracker = PrivacyOperationTracker(None)
+    binding = tracker.admit_turn(household_id=REQUEST_ID, turn_id=TURN_ID, permit=None)
+    lease = tracker.enter(binding)
+    clock = _Clock()
+
+    class FailingInputClose(_Input):
+        async def close(self) -> None:
+            raise RuntimeError("private-close-error")
+
+    supervisor = _supervisor(
+        mode=PttInputMode.CORE_TERMINAL_TOGGLE,
+        clock=clock,
+        bridge=_Bridge(mode=PttInputMode.CORE_TERMINAL_TOGGLE),
+        pipeline=_Pipeline(clock),
+        input_port=FailingInputClose((CorePttEvent.START, CorePttEvent.SUBMIT)),
+    )
+    supervisor._operation_attachments = lease.attachments  # noqa: SLF001
+    supervisor._deadlines = deadline_module.DeadlineGuard(  # noqa: SLF001
+        clock, operation_attachments=lease.attachments
+    )
+    assert await supervisor.run(TURN_ID) is PttSessionOutcome.CLEANUP_INCOMPLETE
+    lease.finish_body()
+    await asyncio.sleep(0)
+    with pytest.raises(RuntimeError, match="operation_coverage_unproven"):
+        tracker.seal_turn(binding).require_drained()
+    assert tracker._fault is CoverageFaultCode.SOURCE_CLOSE_UNPROVEN  # noqa: SLF001
+
+
+@pytest.mark.parametrize(
+    "factory_kind", ["default", "eager", "reject_callback", "capacity", "hook_failure"]
+)
+@pytest.mark.asyncio
+async def test_tracked_playback_transfer_and_completion_failure_containment(
+    factory_kind: str,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    tracker = PrivacyOperationTracker(
+        None, max_pending_completion_tickets=1 if factory_kind == "capacity" else 8
+    )
+    binding = tracker.admit_turn(household_id=REQUEST_ID, turn_id=TURN_ID, permit=None)
+    lease = tracker.enter(binding)
+    clock = _Clock()
+    bridge = _Bridge(mode=PttInputMode.REACHY_LOCAL)
+    pipeline = _Pipeline(clock)
+    supervisor = _supervisor(
+        mode=PttInputMode.REACHY_LOCAL,
+        clock=clock,
+        bridge=bridge,
+        pipeline=pipeline,
+        input_port=None,
+    )
+    supervisor._operation_attachments = lease.attachments  # noqa: SLF001
+    supervisor._deadlines = deadline_module.DeadlineGuard(  # noqa: SLF001
+        clock, operation_attachments=lease.attachments
+    )
+    if factory_kind == "hook_failure":
+        original_track = supervisor._track  # noqa: SLF001
+        failed = False
+
+        def fail_once(task, *, report_child=False):
+            nonlocal failed
+            result = original_track(task, report_child=report_child)
+            if not failed:
+                failed = True
+                raise RuntimeError("private-before-start-hook")
+            return result
+
+        monkeypatch.setattr(supervisor, "_track", fail_once)
+
+    class RejectCallbackTask(asyncio.Task[Any]):
+        def add_done_callback(self, fn: Callable[..., Any], *, context: Any = None) -> None:
+            if getattr(fn, "__name__", None) == "completed":
+                raise RuntimeError("callback-rejected")
+            super().add_done_callback(fn, context=context)
+
+    loop = asyncio.get_running_loop()
+    previous = loop.get_task_factory()
+    if factory_kind == "eager":
+        loop.set_task_factory(asyncio.eager_task_factory)
+    elif factory_kind == "reject_callback":
+        loop.set_task_factory(lambda loop, coro, **kw: RejectCallbackTask(coro, loop=loop, **kw))
+    try:
+        outcome = await supervisor.run(TURN_ID)
+    finally:
+        loop.set_task_factory(previous)
+        lease.finish_body()
+    assert outcome is PttSessionOutcome.COMPLETED
+    assert (
+        b"".join(frame.pcm for frame in bridge.sent if isinstance(frame, PcmFrame)) == PLAYBACK_PCM
+    )
+    assert supervisor._playback == bytearray()  # noqa: SLF001
+    assert supervisor._provider_task is None  # noqa: SLF001
+    assert supervisor._tasks == set()  # noqa: SLF001
+    assert pipeline.finalized == 1
+    drain = tracker.seal_turn(binding)
+    if factory_kind in {"reject_callback", "capacity", "hook_failure"}:
+        with pytest.raises(RuntimeError, match="operation_coverage_unproven"):
+            drain.require_drained()
+    else:
+        await drain.wait(deadline=loop.time() + 1)
+
+
+@pytest.mark.asyncio
+async def test_operation_cleanup_request_is_task_free_and_preserves_stronger_signal() -> None:
+    clock = _Clock()
+    pipeline = _BlockingPipeline(clock)
+    supervisor = _supervisor(
+        mode=PttInputMode.CORE_TERMINAL_TOGGLE,
+        clock=clock,
+        bridge=_Bridge(mode=PttInputMode.CORE_TERMINAL_TOGGLE),
+        pipeline=pipeline,
+        input_port=_Input((CorePttEvent.START, CorePttEvent.SUBMIT)),
+    )
+    run = asyncio.create_task(supervisor.run(TURN_ID))
+    await pipeline.entered.wait()
+    tasks_before = asyncio.all_tasks()
+    started = asyncio.get_running_loop().time()
+    supervisor.request_operation_cleanup(turn_id=TURN_ID, triggered_at=started)
+    assert asyncio.all_tasks() == tasks_before
+    assert supervisor._cleanup_trigger_t0 == started  # noqa: SLF001
+    assert supervisor._normal_output_closed.is_set()  # noqa: SLF001
+    assert supervisor._interrupt.is_set()  # noqa: SLF001
+    supervisor._signal = supervisor_module._Signal.PROTOCOL_POISONED  # noqa: SLF001
+    supervisor.request_operation_cleanup(turn_id=TURN_ID, triggered_at=started + 1)
+    assert supervisor._signal is supervisor_module._Signal.PROTOCOL_POISONED  # noqa: SLF001
+    assert supervisor._cleanup_trigger_t0 == started  # noqa: SLF001
+    assert asyncio.all_tasks() == tasks_before
+    with pytest.raises(supervisor_module.CorePttSessionError, match="cleanup-turn"):
+        supervisor.request_operation_cleanup(turn_id=REQUEST_ID, triggered_at=started)
+    assert await asyncio.wait_for(run, 1) is PttSessionOutcome.CLEANUP_INCOMPLETE
+
+
+@pytest.mark.asyncio
+async def test_final_teardown_cancelled_before_start_faults_coverage(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    tracker = PrivacyOperationTracker(None)
+    binding = tracker.admit_turn(household_id=REQUEST_ID, turn_id=TURN_ID, permit=None)
+    lease = tracker.enter(binding)
+    clock = _Clock()
+    supervisor = _supervisor(
+        mode=PttInputMode.REACHY_LOCAL,
+        clock=clock,
+        bridge=_Bridge(mode=PttInputMode.REACHY_LOCAL),
+        pipeline=_Pipeline(clock),
+        input_port=None,
+    )
+    supervisor._operation_attachments = lease.attachments  # noqa: SLF001
+    supervisor._deadlines = deadline_module.DeadlineGuard(  # noqa: SLF001
+        clock, operation_attachments=lease.attachments
+    )
+    original_create = asyncio.create_task
+
+    def create(coro: Any, *, name: str | None = None, **kwargs: Any) -> Any:
+        task = original_create(coro, name=name, **kwargs)
+        if name == "core-ptt-final-teardown":
+            task.cancel("teardown-pre-start")
+        return task
+
+    monkeypatch.setattr(asyncio, "create_task", create)
+    try:
+        with pytest.raises(asyncio.CancelledError):
+            await supervisor.run(TURN_ID)
+        lease.finish_body()
+        assert tracker._fault is CoverageFaultCode.SOURCE_CLOSE_UNPROVEN  # noqa: SLF001
+    finally:
+        # Test cleanup has explicit descendant authority while the body remains open.
+        if not lease._finished:  # noqa: SLF001
+            await supervisor._teardown()  # noqa: SLF001
+            lease.finish_body()
+        else:
+            for task in tuple(supervisor._tasks):  # noqa: SLF001
+                task.cancel()
+            await asyncio.gather(*supervisor._tasks, return_exceptions=True)  # noqa: SLF001
+
+
+@pytest.mark.parametrize("late_error", [False, True])
+@pytest.mark.asyncio
+async def test_bridge_close_retains_original_future_even_when_await_returns_early(
+    late_error: bool,
+) -> None:
+    tracker = PrivacyOperationTracker(None)
+    binding = tracker.admit_turn(household_id=REQUEST_ID, turn_id=TURN_ID, permit=None)
+    lease = tracker.enter(binding)
+
+    class EarlyAwaitFuture(asyncio.Future[None]):
+        def __await__(self):
+            if False:
+                yield
+            return None
+
+    original_close = EarlyAwaitFuture()
+
+    class FutureCloseBridge(_Bridge):
+        def close(self) -> Awaitable[None]:
+            self.output_fenced = True
+            self.closed += 1
+            return original_close
+
+    clock = _Clock()
+    supervisor = _supervisor(
+        mode=PttInputMode.REACHY_LOCAL,
+        clock=clock,
+        bridge=FutureCloseBridge(mode=PttInputMode.REACHY_LOCAL),
+        pipeline=_Pipeline(clock),
+        input_port=None,
+    )
+    supervisor._operation_attachments = lease.attachments  # noqa: SLF001
+    supervisor._deadlines = deadline_module.DeadlineGuard(  # noqa: SLF001
+        clock, operation_attachments=lease.attachments
+    )
+    assert await supervisor.run(TURN_ID) is PttSessionOutcome.COMPLETED
+    lease.finish_body()
+    drain = tracker.seal_turn(binding)
+    with pytest.raises(RuntimeError, match="operation_pending"):
+        drain.require_drained()
+    if late_error:
+        original_close.set_exception(RuntimeError("private-late-close"))
+        original_close.exception()
+        with pytest.raises(RuntimeError, match="operation_coverage_unproven"):
+            await drain.wait(deadline=asyncio.get_running_loop().time() + 1)
+    else:
+        original_close.set_result(None)
+        await drain.wait(deadline=asyncio.get_running_loop().time() + 1)
+
+
+@pytest.mark.asyncio
+async def test_terminal_provider_transport_close_failure_denies_operation_drain() -> None:
+    tracker = PrivacyOperationTracker(None)
+    binding = tracker.admit_turn(household_id=REQUEST_ID, turn_id=TURN_ID, permit=None)
+    lease = tracker.enter(binding)
+    clock = _Clock()
+    supervisor = _supervisor(
+        mode=PttInputMode.CORE_TERMINAL_TOGGLE,
+        clock=clock,
+        bridge=_Bridge(mode=PttInputMode.CORE_TERMINAL_TOGGLE),
+        pipeline=_Pipeline(clock),
+        input_port=_Input((CorePttEvent.CANCEL,)),
+        cancellation=_SynchronousFailingCancellation(RuntimeError("private-close")),
+    )
+    supervisor._operation_attachments = lease.attachments  # noqa: SLF001
+    supervisor._deadlines = deadline_module.DeadlineGuard(  # noqa: SLF001
+        clock, operation_attachments=lease.attachments
+    )
+    assert await supervisor.run(TURN_ID) is PttSessionOutcome.CLEANUP_INCOMPLETE
+    lease.finish_body()
+    assert tracker._fault is CoverageFaultCode.SOURCE_CLOSE_UNPROVEN  # noqa: SLF001
+    with pytest.raises(RuntimeError, match="operation_coverage_unproven"):
+        tracker.seal_turn(binding).require_drained()
+
+
+@pytest.mark.asyncio
+async def test_bridge_close_task_creation_failure_closes_only_unstarted_wrapper(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    close_operations: list[Any] = []
+
+    class ObservedCloseBridge(_Bridge):
+        def close(self) -> Awaitable[None]:
+            operation = super().close()
+            close_operations.append(operation)
+            return operation
+
+    original_create = asyncio.create_task
+
+    def create(coro: Any, *, name: str | None = None, **kwargs: Any) -> Any:
+        if name == "core-ptt-bridge-close":
+            raise RuntimeError("close-task-creation")
+        return original_create(coro, name=name, **kwargs)
+
+    monkeypatch.setattr(asyncio, "create_task", create)
+    clock = _Clock()
+    supervisor = _supervisor(
+        mode=PttInputMode.REACHY_LOCAL,
+        clock=clock,
+        bridge=ObservedCloseBridge(mode=PttInputMode.REACHY_LOCAL),
+        pipeline=_Pipeline(clock),
+        input_port=None,
+    )
+    assert await supervisor.run(TURN_ID) is PttSessionOutcome.CLEANUP_INCOMPLETE
+    assert len(close_operations) == 1
+    assert inspect.getcoroutinestate(close_operations[0]) == inspect.CORO_CLOSED
+
+
+@pytest.mark.parametrize("request_at", ["before_bind", "final_ack"])
+@pytest.mark.asyncio
+async def test_real_phase_binds_supervisor_and_closes_after_session_cleanup_request(
+    request_at: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from tuntun_core.services.poc.ptt_execution import PttExecutionPhase
+
+    from tests.integration.test_provider_operation_drain import _composition
+
+    for name in ("_CLEANUP_ACK_SECONDS", "_CLEANUP_TOTAL_SECONDS", "_BRIDGE_CLOSE_SECONDS"):
+        monkeypatch.setattr(supervisor_module, name, 0.03)
+    tracker, budget, reachy, _, sessions = _composition()
+    await sessions.open(REQUEST_ID, TURN_ID)
+    binding = tracker.require_active_turn(household_id=REQUEST_ID, turn_id=TURN_ID)
+    requested = asyncio.Event()
+    original_requests: list[float] = []
+
+    def register(request):
+        def deliver(triggered_at: float) -> None:
+            original_requests.append(triggered_at)
+            request(triggered_at)
+            requested.set()
+
+        return sessions.register_ptt_cleanup(binding, deliver)
+
+    phase = PttExecutionPhase(tracker=tracker, binding=binding, register_cleanup=register)
+    transport_closes: list[None] = []
+
+    async def close_transport() -> None:
+        transport_closes.append(None)
+
+    phase.install_transport(close_transport)
+    phase.ready()
+    phase.begin_execution()
+    ack_entered, ack_release = asyncio.Event(), asyncio.Event()
+
+    class AckBridge(_Bridge):
+        async def send(self, frame: bytes, *, priority: bool = False) -> PttSendCommit:
+            decoded = FrameDecoder().feed(frame)
+            result = await super().send(frame, priority=priority)
+            if (
+                decoded
+                and isinstance(decoded[0], ControlFrame)
+                and decoded[0].control.kind is ControlKind.SAFETY_ACK
+            ):
+                ack_entered.set()
+                await ack_release.wait()
+            return result
+
+    clock = _Clock()
+    bridge = AckBridge(mode=PttInputMode.REACHY_LOCAL)
+    pipeline = _Pipeline(clock)
+    supervisor = CorePttSessionSupervisor(
+        input_mode=PttInputMode.REACHY_LOCAL,
+        input_port=None,
+        bridge=bridge,
+        pipeline=pipeline,
+        provider_cancellation=_Cancellation(),
+        clock=clock,
+        execution=phase,
+    )
+    assert supervisor._operation_attachments is phase.attachments  # noqa: SLF001
+    assert supervisor._deadlines._operation_attachments is phase.attachments  # noqa: SLF001
+
+    async def cancel_session() -> None:
+        if request_at == "final_ack":
+            await ack_entered.wait()
+        await sessions.cancel(TURN_ID, "privacy")
+
+    cancellation = asyncio.create_task(cancel_session())
+
+    async def release_ack() -> None:
+        await requested.wait()
+        assert not budget.reconciliations
+        assert reachy.stopped_turns == [TURN_ID]
+        ack_release.set()
+
+    release = asyncio.create_task(release_ack())
+    try:
+        if request_at == "before_bind":
+            await asyncio.wait_for(requested.wait(), 1)
+        outcome = await supervisor.run(TURN_ID)
+        report = await phase.close_execution()
+        await asyncio.wait_for(cancellation, 1)
+        await release
+        assert report.complete and report.seal_requested
+        assert transport_closes == [None]
+        assert supervisor._cleanup_trigger_t0 == original_requests[0]  # noqa: SLF001
+        assert len(budget.reconciliations) == 1
+        kinds = [frame.control.kind for frame in bridge.sent if isinstance(frame, ControlFrame)]
+        if request_at == "before_bind":
+            assert pipeline.calls == 0
+            assert ControlKind.SESSION_OPEN not in kinds
+            assert outcome is not PttSessionOutcome.COMPLETED
+        else:
+            assert kinds.count(ControlKind.SAFETY_ACK) == 1
+            assert ControlKind.ABORT not in kinds
+    finally:
+        ack_release.set()
+        await phase.close_execution()
+        await asyncio.gather(cancellation, release, return_exceptions=True)
+
+
+@pytest.mark.parametrize("target", ["pcm_send", "provider_close"])
+@pytest.mark.parametrize("failure", ["creation", "pre_start_cancel"])
+@pytest.mark.asyncio
+async def test_nested_operation_is_disposed_when_its_owner_never_starts(
+    target: str, failure: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    tracker = PrivacyOperationTracker(None)
+    binding = tracker.admit_turn(household_id=REQUEST_ID, turn_id=TURN_ID, permit=None)
+    lease = tracker.enter(binding)
+    clock = _Clock()
+    operations: list[Any] = []
+    reject_next_send = False
+
+    class ObservedSendBridge(_Bridge):
+        def send(self, frame: bytes, *, priority: bool = False) -> Awaitable[PttSendCommit]:
+            nonlocal reject_next_send
+            operation = super().send(frame, priority=priority)
+            if target == "pcm_send" and isinstance(FrameDecoder().feed(frame)[0], PcmFrame):
+                operations.append(operation)
+                reject_next_send = True
+            return operation
+
+    class ObservedCancellation(_Cancellation):
+        def close_active_transport(self, *, turn_id: UUID) -> Awaitable[None]:
+            operation = super().close_active_transport(turn_id=turn_id)
+            operations.append(operation)
+            return operation
+
+    original_create = asyncio.create_task
+
+    def create(coro: Any, *, name: str | None = None, **kwargs: Any) -> Any:
+        nonlocal reject_next_send
+        affected = (target == "provider_close" and name == "core-ptt-provider-close") or (
+            target == "pcm_send" and name == "core-ptt-wire-send" and reject_next_send
+        )
+        if affected:
+            reject_next_send = False
+            if failure == "creation":
+                raise RuntimeError("nested-owner-creation")
+        task = original_create(coro, name=name, **kwargs)
+        if affected:
+            task.cancel("nested-owner-pre-start")
+        return task
+
+    monkeypatch.setattr(asyncio, "create_task", create)
+    supervisor = _supervisor(
+        mode=PttInputMode.CORE_TERMINAL_TOGGLE,
+        clock=clock,
+        bridge=ObservedSendBridge(mode=PttInputMode.CORE_TERMINAL_TOGGLE),
+        pipeline=_Pipeline(clock),
+        input_port=_Input(
+            (CorePttEvent.CANCEL,)
+            if target == "provider_close"
+            else (CorePttEvent.START, CorePttEvent.SUBMIT)
+        ),
+        cancellation=ObservedCancellation() if target == "provider_close" else None,
+    )
+    supervisor._operation_attachments = lease.attachments  # noqa: SLF001
+    supervisor._deadlines = deadline_module.DeadlineGuard(  # noqa: SLF001
+        clock, operation_attachments=lease.attachments
+    )
+    try:
+        assert await supervisor.run(TURN_ID) is PttSessionOutcome.CLEANUP_INCOMPLETE
+        lease.finish_body()
+        assert len(operations) == 1
+        assert inspect.getcoroutinestate(operations[0]) == inspect.CORO_CLOSED
+        assert operations[0].cr_frame is None
+        drain = tracker.seal_turn(binding)
+        if target == "provider_close":
+            with pytest.raises(RuntimeError, match="operation_coverage_unproven"):
+                drain.require_drained()
+        else:
+            await drain.wait(deadline=asyncio.get_running_loop().time() + 1)
+    finally:
+        for operation in operations:
+            if inspect.getcoroutinestate(operation) == inspect.CORO_CREATED:
+                operation.close()
+        lease.finish_body()
+
+
+@pytest.mark.parametrize("observer", ["pipeline", "deadline"])
+@pytest.mark.parametrize("failure", ["factory", "immediate", "late"])
+@pytest.mark.asyncio
+async def test_observer_failure_cannot_be_masked_by_a_late_provider(
+    observer: str, failure: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    for name in ("_PROVIDER_CLOSE_SECONDS", "_PROVIDER_JOIN_SECONDS"):
+        monkeypatch.setattr(supervisor_module, name, 0.005)
+    for name in ("_CLEANUP_ACK_SECONDS", "_CLEANUP_TOTAL_SECONDS", "_BRIDGE_CLOSE_SECONDS"):
+        monkeypatch.setattr(supervisor_module, name, 0.03)
+    tracker = PrivacyOperationTracker(None)
+    binding = tracker.admit_turn(household_id=REQUEST_ID, turn_id=TURN_ID, permit=None)
+    clock = _Clock()
+    pipeline = _CancellationSuppressingResultPipeline(clock)
+    input_port = _Input((CorePttEvent.START, CorePttEvent.SUBMIT))
+    supervisor = _supervisor(
+        mode=PttInputMode.CORE_TERMINAL_TOGGLE,
+        clock=clock,
+        bridge=_Bridge(mode=PttInputMode.CORE_TERMINAL_TOGGLE),
+        pipeline=pipeline,
+        input_port=input_port,
+    )
+    observer_release = asyncio.Event()
+    observer_tasks: list[asyncio.Task[Any]] = []
+
+    async def fail_observer() -> bool:
+        task = asyncio.current_task()
+        assert task is not None
+        observer_tasks.append(task)
+        if failure == "late":
+            while not observer_release.is_set():
+                with suppress(asyncio.CancelledError):
+                    await observer_release.wait()
+        raise RuntimeError("private-quarantine-observer-failure")
+
+    def failing_observer(*, deadline: float) -> Awaitable[bool]:
+        if failure == "factory":
+            raise RuntimeError("private-quarantine-observer-factory")
+        return fail_observer()
+
+    if observer == "pipeline":
+        monkeypatch.setattr(pipeline, "observe_quarantine", failing_observer)
+    else:
+        original_observe = deadline_module.DeadlineGuard.observe_quarantine
+
+        def deadline_observer(guard, *, deadline):
+            if guard is supervisor._deadlines:  # noqa: SLF001
+                return failing_observer(deadline=deadline)
+            return original_observe(guard, deadline=deadline)
+
+        monkeypatch.setattr(deadline_module.DeadlineGuard, "observe_quarantine", deadline_observer)
+
+    async def execute() -> PttSessionOutcome:
+        lease = tracker.enter(binding)
+        supervisor._operation_attachments = lease.attachments  # noqa: SLF001
+        supervisor._deadlines = deadline_module.DeadlineGuard(  # noqa: SLF001
+            clock, operation_attachments=lease.attachments
+        )
+        try:
+            return await supervisor.run(TURN_ID)
+        finally:
+            lease.finish_body()
+
+    run = asyncio.create_task(execute())
+    try:
+        await asyncio.wait_for(pipeline.entered.wait(), 1)
+        input_port.put(CorePttEvent.CANCEL)
+        assert await asyncio.wait_for(run, 1) is PttSessionOutcome.CLEANUP_INCOMPLETE
+        provider = supervisor._provider_task  # noqa: SLF001
+        assert provider is not None and not provider.done()
+        drain = tracker.seal_turn(binding)
+        if failure == "late":
+            assert tracker._fault is None  # noqa: SLF001 - unfinished is not a terminal failure
+            with pytest.raises(RuntimeError, match="operation_pending"):
+                drain.require_drained()
+        pipeline.release.set()
+        await asyncio.wait_for(asyncio.shield(provider), 1)
+        observer_release.set()
+        await asyncio.gather(*observer_tasks, return_exceptions=True)
+        await asyncio.sleep(0)
+        assert provider.result().value == bytearray()
+        assert tracker._fault is CoverageFaultCode.SOURCE_CLOSE_UNPROVEN  # noqa: SLF001
+        with pytest.raises(RuntimeError, match="operation_coverage_unproven"):
+            await drain.wait(deadline=asyncio.get_running_loop().time() + 1)
+    finally:
+        pipeline.release.set()
+        observer_release.set()
+        await asyncio.gather(run, *observer_tasks, return_exceptions=True)
+
+
+@pytest.mark.parametrize("target", ["pcm_send", "provider_close"])
+@pytest.mark.asyncio
+async def test_nested_disposal_does_not_close_a_live_borrowed_coroutine(
+    target: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    tracker = PrivacyOperationTracker(None)
+    binding = tracker.admit_turn(household_id=REQUEST_ID, turn_id=TURN_ID, permit=None)
+    lease = tracker.enter(binding)
+    entered, release = asyncio.Event(), asyncio.Event()
+
+    async def foreign_operation() -> Any:
+        entered.set()
+        await release.wait()
+        return PttSendCommit.COMMITTED if target == "pcm_send" else None
+
+    operation = foreign_operation()
+    foreign_owner = asyncio.create_task(operation)
+    lease.attachments.retain(foreign_owner)
+    await entered.wait()
+    reject_send = False
+
+    class BorrowingBridge(_Bridge):
+        def send(self, frame: bytes, *, priority: bool = False) -> Awaitable[PttSendCommit]:
+            nonlocal reject_send
+            if target == "pcm_send" and isinstance(FrameDecoder().feed(frame)[0], PcmFrame):
+                reject_send = True
+                return operation
+            return super().send(frame, priority=priority)
+
+    class BorrowingCancellation(_Cancellation):
+        def close_active_transport(self, *, turn_id: UUID) -> Awaitable[None]:
+            return operation
+
+    original_create = asyncio.create_task
+
+    def create(coro: Any, *, name: str | None = None, **kwargs: Any) -> Any:
+        if (target == "provider_close" and name == "core-ptt-provider-close") or (
+            target == "pcm_send" and name == "core-ptt-wire-send" and reject_send
+        ):
+            raise RuntimeError("borrowed-wrapper-creation")
+        return original_create(coro, name=name, **kwargs)
+
+    monkeypatch.setattr(asyncio, "create_task", create)
+    clock = _Clock()
+    supervisor = _supervisor(
+        mode=PttInputMode.CORE_TERMINAL_TOGGLE,
+        clock=clock,
+        bridge=BorrowingBridge(mode=PttInputMode.CORE_TERMINAL_TOGGLE),
+        pipeline=_Pipeline(clock),
+        input_port=_Input(
+            (CorePttEvent.CANCEL,)
+            if target == "provider_close"
+            else (CorePttEvent.START, CorePttEvent.SUBMIT)
+        ),
+        cancellation=BorrowingCancellation() if target == "provider_close" else None,
+    )
+    supervisor._operation_attachments = lease.attachments  # noqa: SLF001
+    supervisor._deadlines = deadline_module.DeadlineGuard(  # noqa: SLF001
+        clock, operation_attachments=lease.attachments
+    )
+    try:
+        assert await supervisor.run(TURN_ID) is PttSessionOutcome.CLEANUP_INCOMPLETE
+        assert inspect.getcoroutinestate(operation) == inspect.CORO_SUSPENDED
+        assert not foreign_owner.done() and not foreign_owner.cancelling()
+    finally:
+        release.set()
+        await foreign_owner
+        lease.finish_body()

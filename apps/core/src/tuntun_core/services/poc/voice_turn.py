@@ -83,13 +83,13 @@ async def _await_untrusted(
     deadlines: DeadlineGuard,
     protected_tasks: tuple[asyncio.Task[object], ...],
 ) -> None:
-    if _is_protected_task(awaitable, protected_tasks):
+    if awaitable is asyncio.current_task() or _is_protected_task(awaitable, protected_tasks):
         raise VoiceTurnError
-    target = asyncio.ensure_future(awaitable)
+    target = deadlines._ensure_attached_future(awaitable)
     current = asyncio.current_task()
     if target is current or _is_protected_task(target, protected_tasks):
         raise VoiceTurnError
-    observer = asyncio.create_task(
+    observer = deadlines._create_attached_task(
         _capture_asyncio_future(target),
         name="voice-turn-passive-awaitable-observer",
     )
@@ -173,7 +173,7 @@ async def _close(
     protected_tasks: tuple[asyncio.Task[object], ...],
 ) -> None:
     started = asyncio.Event()
-    close_task = asyncio.create_task(
+    close_task = deadlines._create_attached_task(
         _capture_close(
             iterator,
             deadlines=deadlines,

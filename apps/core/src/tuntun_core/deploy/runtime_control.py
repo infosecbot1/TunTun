@@ -1,6 +1,5 @@
 from __future__ import annotations
 
-import asyncio
 import ipaddress
 import json
 import os
@@ -39,6 +38,7 @@ from .lifecycle import (
     _write_json_atomic,
     owner_home,
 )
+from .service_application import OwnedServiceApplication, _thread_was_started
 
 SERVICE_PROTOCOL_VERSION = "tuntun.core.phase1.service.v1"
 _DATABASE_SERVICE = "tuntun.database"
@@ -437,20 +437,36 @@ class ProductionServiceRuntime:
         self._socket_factory = socket_factory
         self._sleep = sleep
         self._listeners: list[_ASGIHTTPListener] = []
+        self._application: OwnedServiceApplication | None = None
+        self._lifecycle_lock = threading.RLock()
+        self._started = False
         self._stop_requested = False
 
     def run_forever(self) -> int:
         self.start()
-        previous_handlers = self._install_signal_handlers()
+        previous_handlers: dict[int, Any] = {}
+        errors: list[BaseException] = []
         try:
+            self._install_signal_handlers(previous_handlers)
             while not self._stop_requested:
+                self._require_application_healthy()
                 self._sleep(0.5)
+        except BaseException as error:
+            errors.append(error)
         finally:
-            self._restore_signal_handlers(previous_handlers)
-            self.stop()
+            _attempt_cleanup(lambda: self._restore_signal_handlers(previous_handlers), errors)
+            _attempt_cleanup(self.stop, errors)
+        _raise_cleanup_errors(errors)
         return 0
 
     def start(self) -> ServiceRuntimeStatus:
+        with self._lifecycle_lock:
+            if self._started:
+                raise RuntimeError("service runtime start is single-use")
+            self._started = True
+            return self._start()
+
+    def _start(self) -> ServiceRuntimeStatus:
         lan_address = self.lan_address or discover_private_lan_address()
         if self.require_rfc1918_lan:
             _require_rfc1918(lan_address)
@@ -494,19 +510,43 @@ class ProductionServiceRuntime:
             )
             app = InstalledPhase1Runtime(self.layout, self.settings, status).application()
             _register_service_protocol_routes(app, lambda: status)
+            self._application = OwnedServiceApplication(app)
+            self._application.start()
             for listener in listeners:
-                opened = _ASGIHTTPListener(listener, app, self._socket_factory)
-                opened.start()
+                self._require_application_healthy()
+                opened = _ASGIHTTPListener(listener, app, self._socket_factory, self._application)
                 self._listeners.append(opened)
+                opened.start()
+            self._require_application_healthy()
             write_service_runtime_status(self.layout, status)
             return status
-        except BaseException:
-            self.stop()
+        except BaseException as error:
+            errors = [error]
+            _attempt_cleanup(self.stop, errors)
+            for secondary in errors[1:]:
+                _add_secondary_diagnostics(error, secondary, "service cleanup failed")
             raise
 
     def stop(self) -> None:
-        while self._listeners:
-            self._listeners.pop().stop()
+        with self._lifecycle_lock:
+            errors: list[BaseException] = []
+            application = self._application
+            if application is not None:
+                _attempt_cleanup(application.close_admission, errors)
+            for listener in self._listeners:
+                _attempt_cleanup(listener.request_stop, errors)
+            if application is not None:
+                _attempt_cleanup(application.stop, errors)
+            for listener in self._listeners:
+                _attempt_cleanup(listener.stop, errors)
+            self._listeners = [listener for listener in self._listeners if not listener.closed]
+            if application is not None and application.closed:
+                self._application = None
+            _raise_cleanup_errors(errors)
+
+    def _require_application_healthy(self) -> None:
+        if self._application is None or not self._application.healthy:
+            raise InstallationError("service application unavailable")
 
     def _storage_ready(self) -> bool:
         try:
@@ -548,22 +588,24 @@ class ProductionServiceRuntime:
         )
         return InstalledPhase1Runtime(self.layout, self.settings, status).reachy_available()
 
-    def _install_signal_handlers(self) -> dict[int, Any]:
-        previous: dict[int, Any] = {}
+    def _install_signal_handlers(self, previous: dict[int, Any]) -> None:
         for signum in (signal.SIGINT, signal.SIGTERM):
             try:
                 previous[signum] = signal.getsignal(signum)
                 signal.signal(signum, self._handle_signal)
             except ValueError:
                 continue
-        return previous
 
     def _restore_signal_handlers(self, previous: Mapping[int, Any]) -> None:
+        errors: list[BaseException] = []
         for signum, handler in previous.items():
             try:
                 signal.signal(signum, handler)
             except ValueError:
                 continue
+            except BaseException as error:
+                errors.append(error)
+        _raise_cleanup_errors(errors)
 
     def _handle_signal(self, signum: int, frame: FrameType | None) -> None:
         del signum, frame
@@ -595,12 +637,19 @@ class _ASGIHTTPListener:
         listener: _Listener,
         app: Any,
         socket_factory: Callable[[int, int], socket.socket],
+        application: OwnedServiceApplication,
     ) -> None:
         self._listener = listener
         self._app = app
-        self._socket = _bind_listener(listener, socket_factory)
-        self._socket.settimeout(0.2)
+        self._application = application
+        self._socket_factory = socket_factory
+        self._socket: socket.socket | None = None
+        self._connections: set[socket.socket] = set()
+        self._ownership_lock = threading.Lock()
+        self._failure: BaseException | None = None
+        self._started = False
         self._stop = threading.Event()
+        self._thread_entered = threading.Event()
         self._thread = threading.Thread(
             target=self._serve,
             name=f"tuntun-asgi-{listener.host}-{listener.port}",
@@ -608,36 +657,139 @@ class _ASGIHTTPListener:
         )
 
     def start(self) -> None:
-        self._thread.start()
+        if self._started or self._stop.is_set():
+            raise RuntimeError("listener start is single-use")
+        self._started = True
+
+        def acquire(family: int, kind: int) -> socket.socket:
+            opened = self._socket_factory(family, kind)
+            self._socket = opened
+            return opened
+
+        try:
+            opened = _bind_listener(self._listener, acquire)
+            opened.settimeout(0.2)
+            self._thread.start()
+        except BaseException as error:
+            errors = [error]
+            # The supervisor must drain application calls before joining a thread
+            # that may have begun running before start() reported failure.
+            _attempt_cleanup(self.request_stop, errors)
+            for secondary in errors[1:]:
+                _add_secondary_diagnostics(error, secondary, "listener cleanup failed")
+            raise
+
+    @property
+    def closed(self) -> bool:
+        with self._ownership_lock:
+            return (
+                self._stop.is_set()
+                and self._socket is None
+                and not self._connections
+                and (not _thread_was_started(self._thread) or self._thread_entered.is_set())
+                and not self._thread.is_alive()
+            )
+
+    def request_stop(self) -> None:
+        with self._ownership_lock:
+            self._stop.set()
+            listening = self._socket
+            connections = tuple(self._connections)
+        errors: list[BaseException] = []
+        for connection in (listening, *connections):
+            if connection is None:
+                continue
+            try:
+                connection.shutdown(socket.SHUT_RDWR)
+            except OSError:
+                pass
+            except BaseException as error:
+                errors.append(error)
+            try:
+                connection.close()
+            except BaseException as error:
+                errors.append(error)
+            else:
+                with self._ownership_lock:
+                    if connection is self._socket:
+                        self._socket = None
+                    self._connections.discard(connection)
+        _raise_cleanup_errors(errors)
 
     def stop(self) -> None:
-        self._stop.set()
-        with suppress(OSError):
-            self._socket.shutdown(socket.SHUT_RDWR)
-        with suppress(OSError):
-            self._socket.close()
-        if self._thread is not threading.current_thread():
-            self._thread.join(timeout=2.0)
+        if self._thread is threading.current_thread():
+            raise RuntimeError("listener cannot join its own thread")
+        errors: list[BaseException] = []
+        _attempt_cleanup(self.request_stop, errors)
+        if _thread_was_started(self._thread):
+            # A native thread can exist before Thread.start publishes its identity.
+            # Wait outside ownership locks until bootstrap makes joining legal.
+            self._thread_entered.wait()
+            _attempt_cleanup(self._thread.join, errors)
+        if self._failure is not None:
+            errors.append(self._failure)
+        _raise_cleanup_errors(errors)
 
     def _serve(self) -> None:
+        self._thread_entered.set()
+        listening = self._socket
+        if listening is None:
+            return
         while not self._stop.is_set():
             try:
-                connection, address = self._socket.accept()
+                connection, address = listening.accept()
             except TimeoutError:
                 continue
             except OSError:
                 break
-            with connection:
-                self._handle(connection, address)
+            except BaseException as error:
+                self._failure = error
+                self._stop.set()
+                break
+            with self._ownership_lock:
+                admitted = not self._stop.is_set()
+                self._connections.add(connection)
+            try:
+                if admitted:
+                    self._handle(connection, address)
+            except BaseException as error:
+                self._record_failure(error)
+                self._stop.set()
+            finally:
+                try:
+                    connection.close()
+                except BaseException as error:
+                    self._record_failure(error)
+                    self._stop.set()
+                else:
+                    with self._ownership_lock:
+                        self._connections.discard(connection)
+
+    def _record_failure(self, error: BaseException) -> None:
+        if self._failure is None:
+            self._failure = error
+            return
+        _add_secondary_diagnostics(self._failure, error, "listener cleanup failed")
 
     def _handle(self, connection: socket.socket, address: tuple[str, int]) -> None:
         try:
             connection.settimeout(1.0)
             raw = _read_http_request(connection)
-            status, headers, body = asyncio.run(
-                _invoke_asgi(self._app, raw, address, self._listener)
+            status, headers, body = self._application.call(
+                lambda: _invoke_asgi(
+                    self._app,
+                    raw,
+                    address,
+                    self._listener,
+                    state=self._application.scope_state(),
+                )
             )
-            connection.sendall(_http_response(status, headers, body))
+            response = _http_response(status, headers, body)
+            if not self._application.healthy:
+                raise RuntimeError("application is not accepting responses")
+            # The health check authorizes this emission. Socket I/O must stay
+            # outside application locks so shutdown can interrupt blocked sends.
+            connection.sendall(response)
         except BaseException:
             with suppress(OSError):
                 connection.sendall(
@@ -707,8 +859,12 @@ async def _invoke_asgi(
     raw: bytes,
     client: tuple[str, int],
     listener: _Listener,
+    *,
+    state: Mapping[str, Any] | None = None,
 ) -> tuple[int, list[tuple[bytes, bytes]], bytes]:
     scope, body = _scope_from_request(raw, client, listener)
+    if state is not None:
+        scope["state"] = dict(state)
     messages = iter(({"type": "http.request", "body": body, "more_body": False},))
     status = 500
     headers: list[tuple[bytes, bytes]] = []
@@ -917,10 +1073,43 @@ def _bind_listener(
     socket_factory: Callable[[int, int], socket.socket],
 ) -> socket.socket:
     opened = socket_factory(socket.AF_INET, socket.SOCK_STREAM)
-    opened.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
-    opened.bind((listener.host, listener.port))
-    opened.listen(128)
+    try:
+        opened.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+        opened.bind((listener.host, listener.port))
+        opened.listen(128)
+    except BaseException as error:
+        try:
+            opened.close()
+        except BaseException as secondary:
+            error.add_note(f"socket cleanup failed: {secondary!r}")
+        raise
     return opened
+
+
+def _attempt_cleanup(operation: Callable[[], object], errors: list[BaseException]) -> None:
+    try:
+        operation()
+    except BaseException as error:
+        errors.append(error)
+
+
+def _add_secondary_diagnostics(
+    primary: BaseException,
+    secondary: BaseException,
+    relationship: str,
+) -> None:
+    secondary_notes = tuple(getattr(secondary, "__notes__", ()))
+    primary.add_note(f"{relationship}: {secondary!r}")
+    for note in secondary_notes:
+        primary.add_note(f"{relationship} detail: {note}")
+
+
+def _raise_cleanup_errors(errors: list[BaseException]) -> None:
+    if errors:
+        primary = errors[0]
+        for secondary in errors[1:]:
+            _add_secondary_diagnostics(primary, secondary, "service cleanup failed")
+        raise primary
 
 
 def _readiness_report(status: ServiceRuntimeStatus, *, require_reachy: bool) -> Any:

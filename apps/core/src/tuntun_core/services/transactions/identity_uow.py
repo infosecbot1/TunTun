@@ -64,6 +64,8 @@ class ProfileRepositoryPort(Protocol):
         expected_version: int,
         encrypted_persona_traits: bytes | None,
         now: object,
+        *,
+        encrypted_display_label: bytes,
     ) -> Profile: ...
 
     async def revoke_and_advance_authority_generation_expected_version(

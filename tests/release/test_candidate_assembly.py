@@ -1,8 +1,11 @@
 from __future__ import annotations
 
+import asyncio
 import copy
 import json
-from collections.abc import Mapping
+import sys
+from argparse import Namespace
+from collections.abc import Awaitable, Callable, Mapping
 from dataclasses import dataclass
 from datetime import UTC, datetime
 from hashlib import sha256
@@ -276,6 +279,23 @@ def test_assemble_release_cli_rejects_unknown_arguments() -> None:
         assemble_release_main(("--unknown-release-argument",))
 
 
+def test_default_assembly_evidence_verifier_is_async(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import scripts.assemble_release as release
+
+    async def verifier(*_args: object, **_kwargs: object) -> object:
+        return object()
+
+    monkeypatch.setitem(
+        sys.modules,
+        "scripts.release_evidence_async",
+        SimpleNamespace(verify_evidence_set_async=verifier),
+    )
+
+    assert release._default_evidence_verifier() is verifier
+
+
 def test_assemble_release_cli_consumes_role_paths_and_writes_candidate(
     assembly_fixture: AssemblyFixture,
     tmp_path: Path,
@@ -305,18 +325,25 @@ def test_assemble_release_cli_consumes_role_paths_and_writes_candidate(
         lambda *_args, **_kwargs: {"p1r0_approval": {"type": "object"}},
     )
     monkeypatch.setattr(release, "_load_cli_registry", lambda *_args, **_kwargs: object())
-    monkeypatch.setattr(
-        release,
-        "_build_cli_verification_context",
-        lambda *_args, **_kwargs: release.CliVerificationContext(
+
+    async def close_context() -> None:
+        return None
+
+    async def build_context(*_args: object, **_kwargs: object) -> release.CliVerificationContext:
+        return release.CliVerificationContext(
             dependencies=SimpleNamespace(
                 artifact_inventory=assembly_fixture.artifact_inventory,
                 qualified_artifacts=assembly_fixture.qualified_artifacts,
             ),
             p1r0_receipt_verifier=object(),
             p1r0_binding_context=object(),
-            close=lambda: None,
-        ),
+            close=close_context,
+        )
+
+    monkeypatch.setattr(
+        release,
+        "_build_cli_verification_context",
+        build_context,
     )
     monkeypatch.setattr(release, "_default_evidence_verifier", lambda: assembly_fixture.verifier)
     monkeypatch.setattr(release, "_default_p1r0_verifier", lambda: assembly_fixture.p1r0_verifier)
@@ -363,6 +390,155 @@ def test_assemble_release_cli_consumes_role_paths_and_writes_candidate(
     assert result == 0
     assert (output / "release-candidate.json").is_file()
     assert (output / "SHA256SUMS").is_file()
+
+
+def _real_assembly_cli_arguments(
+    fixture: AssemblyFixture,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    close: Callable[[], Awaitable[None]],
+) -> Namespace:
+    import scripts.assemble_release as release
+
+    inputs = fixture.inputs()
+
+    async def context(**_kwargs: object) -> release.CliVerificationContext:
+        return release.CliVerificationContext(
+            inputs.dependencies, inputs.p1r0_receipt_verifier, inputs.p1r0_binding_context, close
+        )
+
+    monkeypatch.setattr(release, "_build_cli_verification_context", context)
+    monkeypatch.setattr(release, "_load_cli_schemas", lambda *_args: inputs.schemas)
+    monkeypatch.setattr(release, "_load_cli_registry", lambda *_args: inputs.registry)
+    monkeypatch.setattr(release, "_load_cli_role_paths", lambda *_args: dict(fixture.role_paths))
+    monkeypatch.setattr(release, "_default_evidence_verifier", lambda: fixture.verifier)
+    monkeypatch.setattr(release, "_default_p1r0_verifier", lambda: fixture.p1r0_verifier)
+    monkeypatch.setattr(release, "_default_qualification_verifier", fixture.qualification_verifier)
+    monkeypatch.setattr(release, "verify_reachy_package_set", lambda *_args: None)
+    return Namespace(
+        version=VERSION,
+        commit=COMMIT,
+        qualification_manifest=fixture.role_paths["qualification_manifest"],
+        role_paths=tmp_path / "role-paths.json",
+        security=fixture.role_paths["security_evidence"],
+        acceptance=fixture.role_paths["acceptance_evidence"],
+        soak_bundle=fixture.role_paths["soak_evidence"],
+        trial=fixture.role_paths["family_trial_evidence"],
+        p1r0=fixture.role_paths["p1r0_approval"],
+        evidence_schema_paths=tmp_path / "schema-paths.json",
+        evidence_schema_paths_schema=tmp_path / "schema-paths.schema.json",
+        signer_registry=tmp_path / "signers.json",
+        signer_registry_schema=tmp_path / "signers.schema.json",
+        output=tmp_path / "candidate",
+    )
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("outcome", ["success", "failure", "cancel", "cancel_and_failure"])
+async def test_real_assembly_cli_waits_for_terminal_cleanup_before_promotion(
+    assembly_fixture: AssemblyFixture,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    outcome: str,
+) -> None:
+    import scripts.assemble_release as release
+
+    cleanup_entered = asyncio.Event()
+    release_cleanup = asyncio.Event()
+    cleanup_finished = False
+
+    async def close() -> None:
+        nonlocal cleanup_finished
+        cleanup_entered.set()
+        await release_cleanup.wait()
+        cleanup_finished = True
+        if "failure" in outcome:
+            raise RuntimeError("terminal cleanup failed")
+
+    arguments = _real_assembly_cli_arguments(assembly_fixture, tmp_path, monkeypatch, close)
+    task = asyncio.create_task(release._cmd_assemble(arguments))
+    try:
+        await asyncio.wait_for(cleanup_entered.wait(), timeout=5)
+        visible_during_cleanup = arguments.output.exists()
+        assert not task.done()
+        if "cancel" in outcome:
+            task.cancel()
+            await asyncio.sleep(0)
+            task.cancel()
+            await asyncio.sleep(0)
+            assert not task.done()
+    finally:
+        release_cleanup.set()
+        results = await asyncio.gather(task, return_exceptions=True)
+
+    assert cleanup_finished
+    if "cancel" in outcome:
+        assert isinstance(results[0], asyncio.CancelledError)
+    elif outcome == "failure":
+        assert isinstance(results[0], RuntimeError)
+        assert str(results[0]) == "terminal cleanup failed"
+    else:
+        assert results == [0]
+        manifest = json.loads((arguments.output / "release-candidate.json").read_text())
+        schema = json.loads(release.RELEASE_CANDIDATE_SCHEMA_PATH.read_text())
+        jsonschema.Draft202012Validator(schema).validate(manifest)
+        for artifact in manifest["artifacts"]:
+            assert digest(arguments.output / artifact["path"]) == artifact["sha256"]
+    assert not visible_during_cleanup
+    if outcome != "success":
+        assert not arguments.output.exists()
+    assert {path.name for path in tmp_path.iterdir()} == (
+        {"inputs", "candidate"} if outcome == "success" else {"inputs"}
+    )
+
+
+@pytest.mark.asyncio
+async def test_real_assembly_cli_preserves_operation_error_and_removes_private_staging(
+    assembly_fixture: AssemblyFixture,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import scripts.assemble_release as release
+
+    assembly_fixture.p1r0_verifier.allowed = False
+
+    async def close() -> None:
+        raise RuntimeError("terminal cleanup failed")
+
+    arguments = _real_assembly_cli_arguments(assembly_fixture, tmp_path, monkeypatch, close)
+    with pytest.raises(RuntimeError, match="P1R0 blocked") as caught:
+        await release._cmd_assemble(arguments)
+
+    assert isinstance(caught.value.__cause__, RuntimeError)
+    assert str(caught.value.__cause__) == "terminal cleanup failed"
+    assert {path.name for path in tmp_path.iterdir()} == {"inputs"}
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("created_during_cleanup", [False, True])
+async def test_real_assembly_cli_does_not_overwrite_existing_output(
+    assembly_fixture: AssemblyFixture,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    created_during_cleanup: bool,
+) -> None:
+    import scripts.assemble_release as release
+
+    output = tmp_path / "candidate"
+
+    async def close() -> None:
+        if created_during_cleanup:
+            output.mkdir()
+
+    arguments = _real_assembly_cli_arguments(assembly_fixture, tmp_path, monkeypatch, close)
+    if not created_during_cleanup:
+        output.mkdir()
+    with pytest.raises(FileExistsError):
+        await release._cmd_assemble(arguments)
+
+    assert output.is_dir()
+    assert not list(output.iterdir())
+    assert {path.name for path in tmp_path.iterdir()} == {"inputs", "candidate"}
 
 
 @pytest.mark.asyncio

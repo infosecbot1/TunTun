@@ -25,7 +25,10 @@ from tuntun_core.adapters.reachy.production_ptt import (
     ReachyLivePttSafetyBridge,
     ReachyLiveVoiceTurn,
     ReachyLiveVoiceTurnFactory,
+    _add_cleanup_note,
+    _close_live_voice_execution,
 )
+from tuntun_core.services.poc.deadlines import _capture_asyncio_future
 from tuntun_core.services.poc.live_voice_turn import LiveCloudVoiceTurnPipeline
 from tuntun_core.services.poc.ports import CorePttEvent, MonotonicClock
 from tuntun_core.services.poc.production_live_attempts import (
@@ -33,7 +36,13 @@ from tuntun_core.services.poc.production_live_attempts import (
     ProductionLiveVoiceAttemptFactory,
 )
 from tuntun_core.services.poc.production_tts import ProductionTtsSegmentFactory
+from tuntun_core.services.poc.ptt_execution import PttExecutionPhase
 from tuntun_core.services.poc.session_supervisor import CorePttSessionSupervisor
+from tuntun_core.services.privacy.operation_lifetime import (
+    CoverageFaultCode,
+    OperationAttachments,
+    PrivacyOperationTracker,
+)
 from tuntun_core.services.providers.attempts import AttemptRunner
 from tuntun_core.services.providers.fallback import ProductionReasoningTemplateFactory
 from tuntun_core.services.providers.output_pipeline import (
@@ -73,9 +82,22 @@ class _LoopMonotonicClock:
 class OpenAITurnTransport:
     """Close exactly the OpenAI client owned by one voice turn."""
 
-    __slots__ = ("_close", "_closed", "_lock", "_turn_id")
+    __slots__ = (
+        "_close",
+        "_close_future",
+        "_closed",
+        "_lock",
+        "_operation_attachments",
+        "_turn_id",
+    )
 
-    def __init__(self, client: Any, *, turn_id: UUID) -> None:
+    def __init__(
+        self,
+        client: Any,
+        *,
+        turn_id: UUID,
+        operation_attachments: OperationAttachments | None = None,
+    ) -> None:
         close = getattr(client, "close", None)
         if not callable(close):
             raise TypeError("openai_turn_client_close_required")
@@ -85,6 +107,8 @@ class OpenAITurnTransport:
         self._turn_id = turn_id
         self._lock = asyncio.Lock()
         self._closed = False
+        self._operation_attachments = operation_attachments
+        self._close_future: asyncio.Future[object] | None = None
 
     async def close_active_transport(self, *, turn_id: UUID) -> None:
         if type(turn_id) is not UUID or turn_id != self._turn_id:
@@ -98,10 +122,26 @@ class OpenAITurnTransport:
         async with self._lock:
             if self._closed:
                 return
-            candidate = self._close()
+            candidate = self._close_future if self._close_future is not None else self._close()
             if not isawaitable(candidate):
                 raise TypeError("openai_turn_client_close_invalid")
-            result = await candidate
+            if self._operation_attachments is not None and isinstance(candidate, asyncio.Future):
+                # Keep the borrowed original across observer cancellation and
+                # retries; wrapper completion cannot prove client closure.
+                if self._close_future is None:
+                    self._close_future = candidate
+                    try:
+                        self._operation_attachments.retain(candidate)
+                    except BaseException:
+                        self._operation_attachments.coverage_failed(
+                            code=CoverageFaultCode.ATTACHMENT_FAILED
+                        )
+                outcome = await _capture_asyncio_future(candidate)
+                if outcome.error is not None:
+                    raise outcome.error
+                result = outcome.value
+            else:
+                result = await candidate
             if result is not None:
                 raise RuntimeError("openai_turn_client_close_invalid")
             self._closed = True
@@ -111,7 +151,7 @@ class OpenAITurnTransport:
 
 
 class _OpenAITurnFinalizer:
-    __slots__ = ("_done", "_lock", "_sessions", "_transport", "_turn_id")
+    __slots__ = ("_done", "_execution", "_lock", "_sessions", "_transport", "_turn_id")
 
     def __init__(
         self,
@@ -119,8 +159,10 @@ class _OpenAITurnFinalizer:
         transport: OpenAITurnTransport,
         sessions: Any,
         turn_id: UUID,
+        execution: PttExecutionPhase | None = None,
     ) -> None:
         self._transport = transport
+        self._execution = execution
         self._sessions = sessions
         self._turn_id = turn_id
         self._lock = asyncio.Lock()
@@ -133,11 +175,21 @@ class _OpenAITurnFinalizer:
             if self._done:
                 return
             primary: BaseException | None = None
-            try:
-                await self._transport.aclose()
-            except BaseException as error:
-                primary = error
-            successful = outcome is PttSessionOutcome.COMPLETED and primary is None
+            if self._execution is None:
+                try:
+                    await self._transport.aclose()
+                except BaseException as error:
+                    primary = error
+                successful = outcome is PttSessionOutcome.COMPLETED and primary is None
+            else:
+                report = self._execution.require_closed()
+                primary = report.cancellation if report.cancellation is not None else report.error
+                successful = (
+                    outcome is PttSessionOutcome.COMPLETED
+                    and report.complete
+                    and not report.seal_requested
+                    and primary is None
+                )
             try:
                 if successful:
                     finished = await self._sessions.finish(self._turn_id)
@@ -154,7 +206,7 @@ class _OpenAITurnFinalizer:
                 if primary is None:
                     primary = error
                 else:
-                    primary.add_note("additional live session finalization failure")
+                    _add_cleanup_note(primary, "additional live session finalization failure")
             if primary is not None:
                 raise primary from None
             self._done = True
@@ -191,6 +243,7 @@ class OpenAILiveVoiceTurnFactory:
         policy: LiveVoicePolicySnapshot,
         resilience: ProductionResilienceRuntime,
         ptt_safety_authority: ReachyLivePttSafetyAuthority | None = None,
+        operations: PrivacyOperationTracker | None = None,
     ) -> None:
         if type(household_id) is not UUID or household_id.int == 0:
             raise ValueError("openai_live_household_invalid")
@@ -257,6 +310,8 @@ class OpenAILiveVoiceTurnFactory:
             raise TypeError("openai_live_policy_required")
         if type(resilience) is not ProductionResilienceRuntime:
             raise TypeError("openai_live_resilience_required")
+        if operations is not None and type(operations) is not PrivacyOperationTracker:
+            raise TypeError("openai_live_operations_required")
         if (
             ptt_safety_authority is not None
             and type(ptt_safety_authority) is not ReachyLivePttSafetyAuthority
@@ -271,6 +326,7 @@ class OpenAILiveVoiceTurnFactory:
         self._authority = authority
         self._budget = budget
         self._turn_attempts = turn_attempts
+        self._operations = operations
         self._wall_clock = wall_clock
         self._consent = consent
         self._contexts = contexts
@@ -329,9 +385,34 @@ class OpenAILiveVoiceTurnFactory:
             await self._cancel_open(turn_id)
             raise PermissionError("openai_live_session_binding_invalid")
         transport: OpenAITurnTransport | None = None
+        execution: PttExecutionPhase | None = None
         try:
+            if self._operations is not None:
+                binding = self._operations.require_active_turn(
+                    household_id=self._household_id, turn_id=turn_id
+                )
+                execution = PttExecutionPhase(
+                    tracker=self._operations,
+                    binding=binding,
+                    register_cleanup=lambda request: self._sessions.register_ptt_cleanup(
+                        binding, request
+                    ),
+                )
             client = self._client_factory()
-            transport = OpenAITurnTransport(client, turn_id=turn_id)
+            try:
+                transport = OpenAITurnTransport(
+                    client,
+                    turn_id=turn_id,
+                    operation_attachments=execution.attachments if execution is not None else None,
+                )
+            except BaseException:
+                if execution is not None:
+                    execution.attachments.coverage_failed(
+                        code=CoverageFaultCode.SOURCE_CLOSE_UNPROVEN
+                    )
+                raise
+            if execution is not None:
+                execution.install_transport(transport.aclose)
             context = OutputContext(
                 household_id=self._household_id,
                 subject_id=self._subject_id,
@@ -344,6 +425,7 @@ class OpenAILiveVoiceTurnFactory:
                 self._turn_attempts,
                 self._wall_clock,
                 provider_circuit_breakers=self._attempt_circuit_breakers,
+                operations=self._operations,
             )
             attempts = ProductionLiveVoiceAttemptFactory(
                 context=context,
@@ -406,27 +488,39 @@ class OpenAILiveVoiceTurnFactory:
                 converter=Pcm16Converter(),
                 tts_source_format=OPENAI_TTS_SOURCE_FORMAT,
                 clock=clock,
+                operation_attachments=execution.attachments if execution is not None else None,
             )
             finalizer = _OpenAITurnFinalizer(
                 transport=transport,
                 sessions=self._sessions,
                 turn_id=turn_id,
+                execution=execution,
             )
+            if execution is not None:
+                execution.ready()
             return ReachyLiveVoiceTurn(
                 pipeline=pipeline,
                 provider_cancellation=transport,
                 finalizer=finalizer.finalize,
+                execution=execution,
             )
         except BaseException as error:
-            if transport is not None:
+            if execution is not None:
+                try:
+                    report = await execution.close_execution()
+                    if report.error is not None or report.cancellation is not None:
+                        _add_cleanup_note(error, "additional live client cleanup failure")
+                except BaseException:
+                    _add_cleanup_note(error, "additional live client cleanup failure")
+            elif transport is not None:
                 try:
                     await transport.aclose()
                 except BaseException:
-                    error.add_note("additional live client cleanup failure")
+                    _add_cleanup_note(error, "additional live client cleanup failure")
             try:
                 await self._cancel_open(turn_id)
             except BaseException:
-                error.add_note("additional live session cleanup failure")
+                _add_cleanup_note(error, "additional live session cleanup failure")
             raise
 
     async def _cancel_open(self, turn_id: UUID) -> None:
@@ -469,6 +563,8 @@ async def run_live_cloud_simulated_turn(
         if type(candidate) is not ReachyLiveVoiceTurn:
             raise LiveCloudSimulatedTurnError
         lease = candidate
+        if lease.execution is not None:
+            lease.execution.begin_execution()
         if lease.pipeline.clock is not clock:
             raise LiveCloudSimulatedTurnError
         bridge = await SimulatedEdgeBridge.spawn(
@@ -484,6 +580,7 @@ async def run_live_cloud_simulated_turn(
             pipeline=lease.pipeline,
             provider_cancellation=lease.provider_cancellation,
             clock=clock,
+            execution=lease.execution,
         )
         outcome = await supervisor.run(turn_id)
     except asyncio.CancelledError as error:
@@ -495,6 +592,7 @@ async def run_live_cloud_simulated_turn(
     except BaseException as error:
         failure = error
     finally:
+        outcome, failure = await _close_live_voice_execution(lease, outcome, failure)
         if lease is not None:
             try:
                 await lease.finalize(outcome if failure is None else None)
@@ -502,17 +600,19 @@ async def run_live_cloud_simulated_turn(
                 if failure is None:
                     failure = error
                 else:
-                    failure.add_note("additional live simulated finalization cancellation")
+                    _add_cleanup_note(
+                        failure, "additional live simulated finalization cancellation"
+                    )
             except (OSError, PermissionError, RuntimeError, TypeError, ValueError):
                 if failure is None:
                     failure = LiveCloudSimulatedTurnError()
                 else:
-                    failure.add_note("additional live simulated finalization failure")
+                    _add_cleanup_note(failure, "additional live simulated finalization failure")
             except BaseException as error:
                 if failure is None:
                     failure = error
                 else:
-                    failure.add_note("additional live simulated finalization failure")
+                    _add_cleanup_note(failure, "additional live simulated finalization failure")
         if bridge is not None:
             try:
                 await bridge.close()
@@ -520,17 +620,17 @@ async def run_live_cloud_simulated_turn(
                 if failure is None:
                     failure = error
                 else:
-                    failure.add_note("additional live simulated bridge cancellation")
+                    _add_cleanup_note(failure, "additional live simulated bridge cancellation")
             except (OSError, PermissionError, RuntimeError, TypeError, ValueError):
                 if failure is None:
                     failure = LiveCloudSimulatedTurnError()
                 else:
-                    failure.add_note("additional live simulated bridge failure")
+                    _add_cleanup_note(failure, "additional live simulated bridge failure")
             except BaseException as error:
                 if failure is None:
                     failure = error
                 else:
-                    failure.add_note("additional live simulated bridge failure")
+                    _add_cleanup_note(failure, "additional live simulated bridge failure")
     if failure is not None:
         raise failure from None
     if type(outcome) is not PttSessionOutcome:

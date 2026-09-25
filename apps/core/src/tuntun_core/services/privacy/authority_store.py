@@ -3,7 +3,11 @@ from __future__ import annotations
 import time
 from contextlib import suppress
 from dataclasses import dataclass
+from typing import TYPE_CHECKING
 from uuid import UUID, uuid5
+
+if TYPE_CHECKING:
+    from .observations import ObservationClock, PrivacyObservationStore
 
 from tuntun_contracts.privacy import PrivacyActivation
 from tuntun_privacy_atomic import (
@@ -131,7 +135,13 @@ def _post_cas_failure_code(error: PrivacyNativeClosePostCasError) -> str:
 class PrivacyAuthorityStore:
     """Process-local authority backed by one lock-free native atomic word."""
 
-    def __init__(self, process_epoch: UUID, initial_generation: int = 1) -> None:
+    def __init__(
+        self,
+        process_epoch: UUID,
+        initial_generation: int = 1,
+        *,
+        observation_clock: ObservationClock | None = None,
+    ) -> None:
         if not isinstance(process_epoch, UUID):
             raise ValueError("privacy process epoch required")
         self._process_epoch = process_epoch
@@ -141,6 +151,19 @@ class PrivacyAuthorityStore:
         self._native_close_count = 0
         self.database_calls = 0
         self.filesystem_calls = 0
+        self._observations: PrivacyObservationStore | None = None
+        if observation_clock is not None:
+            try:
+                from .observations import PrivacyObservationStore
+
+                self._observations = PrivacyObservationStore(self, observation_clock)
+                self._observations.record_authority("initial_closed", self.state_snapshot())
+            except BaseException:
+                self._observations = None
+
+    @property
+    def observations(self) -> PrivacyObservationStore | None:
+        return self._observations
 
     @property
     def is_closed(self) -> bool:
@@ -195,6 +218,9 @@ class PrivacyAuthorityStore:
             raise PermissionError("privacy_authority_epoch_stale")
         if not self._word.reopen(observed.raw_word):
             raise PermissionError("privacy_generation_stale")
+        with suppress(BaseException):
+            if self._observations is not None:
+                self._observations.record_authority("verified_owner_reopen", self.state_snapshot())
 
     def receipt_id_for(self, generation: int) -> UUID:
         return PrivacyClosureSeed(self._process_epoch, generation, exhausted=False).receipt_id
@@ -214,6 +240,14 @@ class PrivacyAuthorityStore:
         closed, exhausted, generation = decode_word(raw)
         if not closed:
             raise AssertionError("native privacy close invariant")
+        with suppress(BaseException):
+            if self._observations is not None:
+                self._observations.record_authority(
+                    "activation_close",
+                    PrivacyAuthorityObservation(self._process_epoch, closed, generation, raw),
+                    closed_monotonic_ns=closed_monotonic_ns,
+                    tick_failure_code=tick_failure_code,
+                )
         return PrivacyNativeClose(
             seed=PrivacyClosureSeed(self._process_epoch, generation, exhausted),
             closed_monotonic_ns=closed_monotonic_ns,

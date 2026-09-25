@@ -34,6 +34,7 @@ DEFAULT_CONFIG_ROOT = Path.home() / "Library/Application Support/Tuntun/config"
 STREAM_BYTES = 1024 * 1024
 MAX_CONFIG_FILES = 100_000
 MAX_CONTROL_BYTES = 1_048_576
+INSTALLED_RELEASE_RECORD_SUFFIX = ".installed-release.json"
 
 
 def _read_frozen_bytes(path: Path, limit: int = MAX_CONTROL_BYTES) -> bytes:
@@ -170,9 +171,9 @@ def _installed_binding(
     if not current_link.is_symlink():
         raise RuntimeError("installed release link invalid")
     current = current_link.resolve(strict=True)
-    if not current.is_relative_to(releases):
+    if current == releases or not current.is_relative_to(releases) or not current.is_dir():
         raise RuntimeError("installed release link invalid")
-    manifest_path = current / "release-manifest.json"
+    manifest_path = current.with_name(current.name + INSTALLED_RELEASE_RECORD_SUFFIX)
     if manifest_path.is_symlink() or not manifest_path.is_file():
         raise RuntimeError("installed release manifest invalid")
     manifest_bytes = _read_frozen_bytes(manifest_path)

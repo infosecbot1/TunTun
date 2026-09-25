@@ -10,7 +10,7 @@ import {
 type AccessConfigView = ManagementViews["access"];
 type ApprovalListView = ManagementViews["approvals"];
 type AuditListView = ManagementViews["audit"];
-type OfflineCapabilityView = ManagementViews["offline"];
+type OwnerOfflineStatusView = ManagementViews["offline"];
 type PrivacyApiView = ManagementViews["privacy"];
 type ReachyView = ManagementViews["reachy"];
 
@@ -23,26 +23,34 @@ test("remaining Phase 1 management routes are privacy-safe and storage-free", as
     next_cursor: null,
   } satisfies ApprovalListView);
   await mockAdminGet(page, "/api/v1/reachy", {
-    gesture_tests: [{display_text: "Nod readiness check", gesture: "nod"}],
-    privacy_blocked: false,
-    ready: true,
+    gesture_tests: [{display_text: "Nod once.", gesture: "nod"}],
+    privacy_closed: false,
+    transport_configured: true,
+    transport_ready: true,
+    authenticated_session_available: true,
     state: "ready",
-    updated_at: "2026-08-27T09:00:00Z",
+    observed_at: "2026-08-27T09:00:00Z",
   } satisfies ReachyView);
   await mockAdminGet(page, "/api/v1/offline", {
     offline_asr_available: true,
+    initialization_state: "ready",
+    privacy_closed: false,
+    asr_observed_at: "2026-08-27T08:59:00Z",
     prompt_catalog_version: "guest-1",
     prompt_tests: [
-      {
-        catalog_version: "guest-1",
-        display_text: "Cloud STT remains disabled in offline test",
-        language: "en",
-        prompt_id: "guest_cloud_stt",
-      },
+      {prompt_id: "guest_cloud_stt", language: "en", catalog_version: "guest-1", display_text: "Cloud STT consent prompt."},
+      {prompt_id: "guest_cloud_stt", language: "hi", catalog_version: "guest-1", display_text: "Cloud STT Hindi consent prompt."},
+      {prompt_id: "guest_cloud_stt", language: "hinglish", catalog_version: "guest-1", display_text: "Cloud STT Hinglish consent prompt."},
+      {prompt_id: "guest_cloud_reasoning", language: "en", catalog_version: "guest-1", display_text: "Cloud reasoning consent prompt."},
+      {prompt_id: "guest_cloud_reasoning", language: "hi", catalog_version: "guest-1", display_text: "Cloud reasoning Hindi consent prompt."},
+      {prompt_id: "guest_cloud_reasoning", language: "hinglish", catalog_version: "guest-1", display_text: "Cloud reasoning Hinglish consent prompt."},
+      {prompt_id: "guest_cloud_tts", language: "en", catalog_version: "guest-1", display_text: "Cloud TTS consent prompt."},
+      {prompt_id: "guest_cloud_tts", language: "hi", catalog_version: "guest-1", display_text: "Cloud TTS Hindi consent prompt."},
+      {prompt_id: "guest_cloud_tts", language: "hinglish", catalog_version: "guest-1", display_text: "Cloud TTS Hinglish consent prompt."},
     ],
     state: "ready",
-    updated_at: "2026-08-27T09:00:00Z",
-  } satisfies OfflineCapabilityView);
+    observed_at: "2026-08-27T09:00:00Z",
+  } satisfies OwnerOfflineStatusView);
   await mockAdminGet(page, "/api/v1/privacy", {
     edge_acknowledged: true,
     local_authority_closed: true,
@@ -52,13 +60,9 @@ test("remaining Phase 1 management routes are privacy-safe and storage-free", as
     updated_at: "2026-08-27T09:00:00Z",
   } satisfies PrivacyApiView);
   await mockAdminGet(page, "/api/v1/access", {
-    access_mode: "lan_https",
-    lan_https: {
-      csrf_required: true,
-      https_required: true,
-      passkey_required: true,
-    },
-    updated_at: "2026-08-27T09:00:00Z",
+    access_mode: "loopback",
+    lan_https: null,
+    observed_at: "2026-08-27T09:00:00Z",
   } satisfies AccessConfigView);
   await mockAdminGet(page, "/api/v1/audit", {
     items: [
@@ -107,7 +111,8 @@ test("remaining Phase 1 management routes are privacy-safe and storage-free", as
   ] as const) {
     await expect(page.getByText(label, {exact: true})).toBeVisible();
   }
-  await expect(page.getByText("Remote sessions")).toBeVisible();
+  await expect(page.getByRole("article", {name: "Owner access configuration"})).toBeVisible();
+  await expect(page.getByText("Loopback only")).toBeVisible();
 
   expect(await page.evaluate(() => [localStorage.length, sessionStorage.length])).toEqual([
     0,

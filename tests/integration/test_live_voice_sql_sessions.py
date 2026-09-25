@@ -12,7 +12,10 @@ from tuntun_contracts.ports import BudgetPort, ReachyPort
 from tuntun_contracts.reachy import SafetyReceipt
 from tuntun_core.adapters.sqlcipher.async_unit_of_work import AsyncUnitOfWorkFactory
 from tuntun_core.bootstrap.live_voice import SqlGuestVoiceSessions
-from tuntun_core.services.sessions.manager import SessionManager
+from tuntun_core.services.privacy.authority_store import PrivacyAuthorityStore
+from tuntun_core.services.privacy.operation_lifetime import PrivacyOperationTracker
+from tuntun_core.services.providers.privacy_admission import RoutePrivacyPermit
+from tuntun_core.services.sessions.manager import SessionManager, SessionRejected
 from tuntun_core.services.sessions.turn_coordinator import TurnCoordinator
 from tuntun_core.services.storage_time import parse_utc_storage, utc_storage
 from tuntun_testing.fake_clock import FakeClock  # type: ignore[import-untyped]
@@ -114,6 +117,153 @@ def _session_row(engine: Engine) -> tuple[object, ...] | None:
             (str(CONTEXT_SESSION_ID),),
         ).fetchone()
     return None if row is None else tuple(row)
+
+
+@pytest.mark.asyncio
+async def test_guest_voice_forwards_only_owned_active_ptt_cleanup_registration(
+    migrated_sqlcipher_engine: _EngineFixture,
+) -> None:
+    _seed_household_and_devices(migrated_sqlcipher_engine.engine)
+    clock = FakeClock(NOW)
+    tracker = PrivacyOperationTracker(None)
+    coordinator = TurnCoordinator(
+        budget=cast(BudgetPort, _Budget()),
+        reachy=cast(ReachyPort, _Reachy()),
+        clock=clock,
+        operations=tracker,
+    )
+    manager = SessionManager(coordinator)
+    kwargs = dict(
+        manager=manager,
+        uow_factory=AsyncUnitOfWorkFactory(migrated_sqlcipher_engine.engine),
+        clock=clock,
+        household_id=HOUSEHOLD_ID,
+        device_id=DEVICE_ID,
+        context_session_id=CONTEXT_SESSION_ID,
+    )
+    sessions = SqlGuestVoiceSessions(**kwargs)
+    unowned = SqlGuestVoiceSessions(**kwargs)
+    await sessions.open(HOUSEHOLD_ID, TURN_ID, context_session_id=CONTEXT_SESSION_ID)
+    binding = tracker.require_active_turn(household_id=HOUSEHOLD_ID, turn_id=TURN_ID)
+    foreign = PrivacyOperationTracker(None).admit_turn(
+        household_id=HOUSEHOLD_ID,
+        turn_id=TURN_ID,
+        permit=None,
+    )
+    requests: list[float] = []
+    try:
+        with pytest.raises(PermissionError, match="live_voice_ptt_cleanup_scope"):
+            unowned.register_ptt_cleanup(binding, requests.append)
+        with pytest.raises(RuntimeError, match="ptt_cleanup_binding"):
+            sessions.register_ptt_cleanup(foreign, requests.append)
+        registration = sessions.register_ptt_cleanup(binding, requests.append)
+        assert registration.binding is binding and registration.turn_id == TURN_ID
+        with pytest.raises(RuntimeError, match="ptt_cleanup_registered"):
+            sessions.register_ptt_cleanup(binding, requests.append)
+        await sessions.cancel(TURN_ID, "privacy")
+        assert len(requests) == 1
+        assert registration.dispose() is True
+        with pytest.raises(PermissionError, match="live_voice_ptt_cleanup_scope"):
+            sessions.register_ptt_cleanup(binding, requests.append)
+        row = _session_row(migrated_sqlcipher_engine.engine)
+        assert row is not None and row[2] == "cancelled"
+    finally:
+        await sessions.cancel(TURN_ID, "test_cleanup")
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("preopened_context", (False, True))
+@pytest.mark.parametrize("invalidation_timing", ("before", "after_start"))
+async def test_guest_native_privacy_denial_leaves_no_durable_active_session(
+    migrated_sqlcipher_engine: _EngineFixture,
+    preopened_context: bool,
+    invalidation_timing: str,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    _seed_household_and_devices(migrated_sqlcipher_engine.engine)
+    clock = FakeClock(NOW)
+    authority = PrivacyAuthorityStore(uuid4())
+    if authority.is_closed:
+        authority.reopen_after_verified_owner(authority.observe_closed_for_verified_owner())
+    assert not authority.is_closed
+    coordinator = TurnCoordinator(
+        budget=cast(BudgetPort, _Budget()),
+        reachy=cast(ReachyPort, _Reachy()),
+        clock=clock,
+        privacy_authority=authority,
+    )
+    manager = SessionManager(coordinator)
+    completed_starts: list[UUID] = []
+    if invalidation_timing == "after_start":
+        original_start = coordinator.start
+
+        async def close_after_start(
+            turn_id: UUID, *, privacy_permit: RoutePrivacyPermit | None = None
+        ) -> None:
+            await original_start(turn_id, privacy_permit=privacy_permit)
+            completed_starts.append(turn_id)
+            if turn_id == TURN_ID:
+                authority.close_and_capture()
+
+        monkeypatch.setattr(coordinator, "start", close_after_start)
+    factory = AsyncUnitOfWorkFactory(migrated_sqlcipher_engine.engine)
+    sessions = SqlGuestVoiceSessions(
+        manager=manager,
+        uow_factory=factory,
+        clock=clock,
+        household_id=HOUSEHOLD_ID,
+        device_id=DEVICE_ID,
+        context_session_id=CONTEXT_SESSION_ID,
+    )
+    try:
+        if preopened_context:
+            await sessions.open_context(HOUSEHOLD_ID, context_session_id=CONTEXT_SESSION_ID)
+            before = _session_row(migrated_sqlcipher_engine.engine)
+            assert before is not None and before[2] == "active"
+        if invalidation_timing == "before":
+            authority.close_and_capture()
+
+        with pytest.raises(SessionRejected, match="session_rejected:privacy_blocked"):
+            await sessions.open(HOUSEHOLD_ID, TURN_ID, context_session_id=CONTEXT_SESSION_ID)
+
+        cleanup = tuple(manager._operations.values())
+        if cleanup:
+            await asyncio.wait_for(asyncio.gather(*cleanup), timeout=2.0)
+        assert completed_starts == ([TURN_ID] if invalidation_timing == "after_start" else [])
+        assert manager.active is None
+        assert coordinator.active_turn_id() is None
+        assert TURN_ID not in manager._turn_context_sessions
+        assert TURN_ID not in manager._one_turn_context_turns
+        assert CONTEXT_SESSION_ID not in manager._known_context_sessions
+        assert CONTEXT_SESSION_ID not in manager._context_session_households
+        row = _session_row(migrated_sqlcipher_engine.engine)
+        if preopened_context:
+            assert row is not None
+            assert row[2] == "cancelled"
+            assert row[6] == utc_storage(NOW)
+        else:
+            assert row is None
+            authority.reopen_after_verified_owner(authority.observe_closed_for_verified_owner())
+            fresh_turn = uuid4()
+            admission = await sessions.open(
+                HOUSEHOLD_ID, fresh_turn, context_session_id=CONTEXT_SESSION_ID
+            )
+            assert admission.turn_id == fresh_turn
+            fresh_row = _session_row(migrated_sqlcipher_engine.engine)
+            assert fresh_row is not None
+            assert fresh_row[2] == "active"
+            assert await sessions.finish(fresh_turn) is True
+            assert await sessions.close_context() is True
+            closed_row = _session_row(migrated_sqlcipher_engine.engine)
+            assert closed_row is not None
+            assert closed_row[2] == "closed"
+    finally:
+        active = coordinator.active_turn_id()
+        if active is not None:
+            await sessions.cancel(active, "privacy")
+            if coordinator.is_current(active):
+                await coordinator.cancel(active, "privacy")
+        await factory.aclose()
 
 
 @pytest.mark.asyncio

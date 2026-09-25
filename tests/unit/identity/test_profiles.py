@@ -117,6 +117,17 @@ def test_profile_crypto_binds_household_version_and_purpose_to_record_envelope()
         crypto.open_traits(household_id, subject_id, 3, bytes(tampered_schema))
 
 
+def test_profile_crypto_opens_display_label_with_distinct_context_binding() -> None:
+    crypto = ProfileCrypto(b"x" * 32, key_id="profile-aead-v1")
+    household_id = uuid4()
+    subject_id = uuid4()
+    sealed = crypto.seal_display_label(household_id, subject_id, 3, "Shalini")
+
+    assert crypto.open_display_label(household_id, subject_id, 3, sealed) == "Shalini"
+    with pytest.raises(PermissionError, match="encrypted_display_label_invalid"):
+        crypto.open_display_label(uuid4(), subject_id, 3, sealed)
+
+
 def test_future_passkey_consumed_at_is_rejected(
     bound_profile_command_factory,
     passkey_auth_factory,

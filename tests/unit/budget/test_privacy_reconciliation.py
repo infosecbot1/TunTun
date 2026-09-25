@@ -13,6 +13,7 @@ from tuntun_core.services.privacy.post_response_jobs import (
     PrivacyPostResponseEffectReceipt,
     PrivacyPostResponseJobClaim,
     PrivacyPostResponseJobRow,
+    privacy_effect_idempotency_key,
 )
 
 NOW = datetime(2026, 8, 29, 1, 2, 3, 4, tzinfo=UTC)
@@ -118,3 +119,34 @@ async def test_budget_privacy_adapter_rejects_non_exact_settlement_result() -> N
 
     with pytest.raises(RuntimeError, match="privacy_budget_reconciliation_receipt_contract"):
         await adapter.reconcile_privacy_budget(_claim())
+
+
+@pytest.mark.asyncio
+async def test_scoped_entrypoint_requires_concrete_global_configuration() -> None:
+    adapter = PrivacyBudgetReconciliationAdapter(_BudgetGuard(()))
+    job = _job()
+
+    with pytest.raises(
+        RuntimeError,
+        match="privacy_budget_global_reconciliation_not_configured",
+    ):
+        await adapter.reconcile_open_once(
+            job,
+            idempotency_key=privacy_effect_idempotency_key(job.job_id, "budget"),
+            scope=object(),
+        )
+
+
+def test_global_configuration_requires_both_exact_concrete_dependencies() -> None:
+    budget = _BudgetGuard(())
+
+    with pytest.raises(ValueError, match="privacy_budget_global_configuration_incomplete"):
+        PrivacyBudgetReconciliationAdapter(budget, reconciler=object())
+    with pytest.raises(ValueError, match="privacy_budget_global_configuration_incomplete"):
+        PrivacyBudgetReconciliationAdapter(budget, reconciliation_boundary=object())
+    with pytest.raises(TypeError, match="privacy_budget_global_configuration_invalid"):
+        PrivacyBudgetReconciliationAdapter(
+            budget,
+            reconciliation_boundary=object(),
+            reconciler=object(),
+        )

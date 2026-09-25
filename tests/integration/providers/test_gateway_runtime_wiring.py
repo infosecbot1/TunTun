@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import inspect
 import shutil
+from contextlib import asynccontextmanager
 from dataclasses import replace
 from datetime import timedelta
 from pathlib import Path
@@ -12,10 +13,12 @@ from tuntun_contracts.base import Commitment, Sensitivity, canonical_bytes
 from tuntun_contracts.budget import BudgetReservationRequest, LlmUsageUnits
 from tuntun_contracts.provider import (
     ProviderResponse,
+    RedactionReceipt,
     RouteAuthorization,
     RouteAuthorizationRequest,
     RouteConsumption,
 )
+from tuntun_core.services.privacy.component_reconciliation import ACK_NAMES
 from tuntun_core.services.privacy.route_receipts import (
     PrivacyReceiptBindingV1,
     PrivacyRouteReceiptDraft,
@@ -102,7 +105,20 @@ class _UnusedTimerPromptPlayer:
         raise AssertionError((prompt_id, turn_id))
 
 
-_GUEST_DISCLOSURE_VERSION = "c11-route-disclosure-v1"
+class _UnusedPrivacyPort:
+    """Synthetic component/audit ports: route-only tests never start the worker."""
+
+    async def acknowledge_privacy_component(self, *_args, **_kwargs):
+        raise AssertionError("privacy component work is outside route fixture")
+
+    async def append_privacy_once(self, *_args, **_kwargs):
+        raise AssertionError("privacy audit is outside route fixture")
+
+    async def append_global_privacy_recovery_once(self, *_args, **_kwargs):
+        raise AssertionError("global privacy audit is outside route fixture")
+
+
+_GUEST_DISCLOSURE_VERSION = "phase1-disclosure-v1"
 
 
 def _commitment() -> Commitment:
@@ -353,6 +369,7 @@ def _build_test_production_container(
     catalog,
     budget_evidence,
     tmp_path: Path,
+    privacy_enabled: bool = False,
 ):
     from tuntun_core.bootstrap import container as container_module
 
@@ -373,6 +390,11 @@ def _build_test_production_container(
             price_catalog=catalog,
             budget_evidence=budget_evidence,
             provider_defaults_path=defaults_path,
+            privacy_post_response_enabled=privacy_enabled,
+            privacy_component_ports=(
+                {name: _UnusedPrivacyPort() for name in ACK_NAMES} if privacy_enabled else None
+            ),
+            privacy_audit_appender=_UnusedPrivacyPort() if privacy_enabled else None,
         )
 
 
@@ -660,6 +682,60 @@ async def _provider_call_count(async_uow_factory, route: RouteAuthorization) -> 
     return int(count)
 
 
+async def _native_privacy_guest_request(production, async_uow_factory, route_clock):
+    from tests.integration.providers.test_route_authorization_once import _openai_review
+
+    privacy = production.privacy_post_response
+    assert privacy is not None
+    authority = privacy.authority
+    authority.reopen_after_verified_owner(authority.observe_closed_for_verified_owner())
+    request = await _guest_route_request(production, async_uow_factory, route_clock)
+    review = _openai_review(route_clock.now())
+    async with async_uow_factory() as uow:
+        await uow.run_sync(
+            lambda transaction: (
+                transaction.exec_driver_sql(
+                    "INSERT INTO runtime_settings(key,value_json,version,updated_at) "
+                    "VALUES('provider.review.openai',?,1,?)",
+                    (canonical_bytes(review).decode("utf-8"), utc_storage(route_clock.now())),
+                ).rowcount
+            )
+        )
+        await uow.commit()
+    reservation = await production.core.budget_guard.reserve(
+        BudgetReservationRequest(
+            household_id=request.household_id,
+            turn_id=request.turn_id,
+            request_id=request.request_id,
+            attempt_id=request.attempt_id,
+            provider=request.provider,
+            model=request.model,
+            category="llm",
+            usage_ceiling=LlmUsageUnits(category="llm", input_tokens=8, output_tokens=2),
+            month_key="2026-08",
+        )
+    )
+    assert reservation.outcome in {"allow", "allow_soft_warning"}
+    request = request.model_copy(update={"budget_reservation_id": reservation.reservation_id})
+    redaction = RedactionReceipt(
+        receipt_id=uuid4(),
+        purpose="cloud_reasoning",
+        input_commitment=request.request_commitment,
+        output_commitment=request.request_commitment,
+        removed_categories=(),
+        removed_count=0,
+        policy_version="synthetic-native-privacy-v1",
+        maximum_sensitivity=request.maximum_sensitivity,
+    )
+    await production.core.redaction_receipt_repository.record(redaction)
+    await _production_privacy_route_receipts(production).record_once(
+        replace(
+            _privacy_route_draft(request, route_clock), redaction_receipt_id=redaction.receipt_id
+        )
+    )
+    return request, redaction.receipt_id
+
+
 def _provider_defaults_document(
     *,
     soft_limit: int,
@@ -721,6 +797,7 @@ def test_production_composition_requires_explicit_provider_defaults_contract() -
     container_signature = inspect.signature(ProductionContainer)
     assert "provider_secret_provider" not in container_signature.parameters
     assert "runtime_provider_identities" not in container_signature.parameters
+    assert "owner_provider_budget_read_sources" not in container_signature.parameters
 
     build_signature = inspect.signature(ProductionContainer.build)
     provider_defaults_path = build_signature.parameters["provider_defaults_path"]
@@ -733,6 +810,7 @@ def test_production_composition_requires_explicit_provider_defaults_contract() -
     assert "provider_secret_provider" not in build_signature.parameters
     assert "allow_test_provider_secret_provider" not in build_signature.parameters
     assert "runtime_provider_identities" not in build_signature.parameters
+    assert "owner_provider_budget_read_sources" not in build_signature.parameters
     assert "test_runtime_provider_identities" not in build_signature.parameters
     assert "allow_test_runtime_provider_identity_reader" not in build_signature.parameters
     assert "build_for_tests" not in vars(ProductionContainer)
@@ -749,6 +827,19 @@ def test_production_composition_requires_explicit_provider_defaults_contract() -
     for name, value in rejected_production_overrides.items():
         with pytest.raises(TypeError, match=name):
             ProductionContainer.build(**{name: value})  # type: ignore[arg-type]
+
+
+def test_owner_provider_budget_read_sources_are_unavailable_before_real_build() -> None:
+    from tuntun_core.bootstrap.container import ProductionContainer
+
+    unbuilt = object.__new__(ProductionContainer)
+    unbuilt._owner_provider_budget_read_sources = None
+
+    with pytest.raises(
+        RuntimeError,
+        match="production_owner_provider_budget_read_sources_not_configured",
+    ):
+        unbuilt.require_owner_provider_budget_read_sources()
 
 
 def test_production_controlled_search_owns_openai_runtime_identity_and_client() -> None:
@@ -999,6 +1090,8 @@ def test_production_container_constructs_exact_sql_route_receipt_gate(
     keys = task1_test_identity_keys()
     authorizer = production_container.core.route_authorizer
     assert type(authorizer) is RouteAuthorizationService
+    assert production_container.privacy_post_response is None
+    assert authorizer._privacy_authority is None
     assert production_container.core.provider_gateway._authorizations is authorizer
     prerequisites = authorizer._prerequisites
     assert type(prerequisites) is SqlRoutePrerequisites
@@ -1434,6 +1527,196 @@ async def test_production_provider_gateway_rejects_invalid_privacy_route_receipt
 
 
 @pytest.mark.asyncio
+async def test_native_privacy_closure_blocks_production_route_issuance(
+    async_uow_factory, route_clock, catalog, budget_evidence, tmp_path
+) -> None:
+    production = _build_test_production_container(
+        async_uow_factory=async_uow_factory,
+        route_clock=route_clock,
+        catalog=catalog,
+        budget_evidence=budget_evidence,
+        tmp_path=tmp_path,
+        privacy_enabled=True,
+    )
+    try:
+        request, _redaction_id = await _native_privacy_guest_request(
+            production, async_uow_factory, route_clock
+        )
+        production.privacy_post_response.authority.close_and_capture()
+        with pytest.raises(PermissionError, match="route_invalidated:privacy"):
+            await production.core.route_authorizer.authorize(request)
+        assert (
+            production.core.route_authorizer._privacy_authority
+            is production.privacy_post_response.authority
+        )
+        async with async_uow_factory() as uow:
+            issued = await uow.run_sync(
+                lambda transaction: transaction.exec_driver_sql(
+                    "SELECT count(*) FROM idempotency_receipts "
+                    "WHERE operation='provider.route.authorize' AND idempotency_key=?",
+                    (str(request.attempt_id),),
+                ).scalar_one()
+            )
+            await uow.rollback()
+        assert issued == 0
+    finally:
+        production.core_process_lease.release_after_shutdown()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("streaming", (False, True))
+@pytest.mark.parametrize(
+    ("close_at", "reopen"),
+    [("open", False)]
+    + [
+        (point, reopen)
+        for point in ("before_consume", "accounting", "network_start")
+        for reopen in (False, True)
+    ],
+)
+async def test_native_privacy_production_gateway_fences_dispatch(
+    async_uow_factory,
+    route_clock,
+    catalog,
+    budget_evidence,
+    tmp_path,
+    monkeypatch,
+    streaming,
+    close_at,
+    reopen,
+) -> None:
+    production = _build_test_production_container(
+        async_uow_factory=async_uow_factory,
+        route_clock=route_clock,
+        catalog=catalog,
+        budget_evidence=budget_evidence,
+        tmp_path=tmp_path,
+        privacy_enabled=True,
+    )
+    try:
+        request, redaction_id = await _native_privacy_guest_request(
+            production, async_uow_factory, route_clock
+        )
+        route = await production.core.route_authorizer.authorize(request)
+        consumption = RouteConsumption(
+            request_id=route.request_id,
+            attempt_id=route.attempt_id,
+            purpose=route.purpose,
+            household_id=route.household_id,
+            subject_id=route.subject_id,
+            session_id=route.session_id,
+            turn_id=route.turn_id,
+            provider=route.provider,
+            model=route.model,
+            request_commitment=route.request_commitment,
+            input_bytes=route.max_input_bytes,
+            input_units=route.max_input_units,
+            consumed_at=route_clock.now(),
+        )
+        authority = production.privacy_post_response.authority
+        transition_count = 0
+
+        def close_privacy():
+            nonlocal transition_count
+            transition_count += 1
+            authority.close_and_capture()
+            if reopen:
+                authority.reopen_after_verified_owner(authority.observe_closed_for_verified_owner())
+
+        gateway = production.core.provider_gateway
+        if close_at == "before_consume":
+            close_privacy()
+        elif close_at == "accounting":
+            original = production.core.budget_guard.require_accounting_context
+
+            async def accounting_then_close(*args):
+                result = await original(*args)
+                close_privacy()
+                return result
+
+            monkeypatch.setattr(
+                production.core.budget_guard, "require_accounting_context", accounting_then_close
+            )
+        elif close_at == "network_start":
+            original = gateway.calls.mark_network_invocation_starting
+
+            async def mark_then_close(*args):
+                result = await original(*args)
+                close_privacy()
+                return result
+
+            monkeypatch.setattr(gateway.calls, "mark_network_invocation_starting", mark_then_close)
+
+        network_calls = []
+        observations = []
+
+        async def invoke():
+            network_calls.append("send")
+            return "ok"
+
+        @asynccontextmanager
+        async def open_response():
+            network_calls.append("stream")
+            yield "ok"
+
+        async def observe(result):
+            observations.append(result)
+            return ProviderUsageObservation(
+                LlmUsageUnits(category="llm", input_tokens=1, output_tokens=1),
+                "synthetic-native-privacy-response",
+            )
+
+        async def dispatch():
+            if streaming:
+                async with gateway.open_stream(
+                    route, consumption, redaction_id, open_response, observe
+                ) as lease:
+                    assert lease.response == "ok"
+                    return await lease.finalize()
+            result = await gateway.send(route, consumption, redaction_id, invoke, observe)
+            assert result.value == "ok"
+            return result.provider_usage_receipt_id
+
+        if close_at == "open":
+            assert await dispatch() is not None
+            assert network_calls == ["stream" if streaming else "send"]
+            assert observations == ["ok"]
+            assert transition_count == 0
+        else:
+            exception = ProviderNotSentError if close_at == "before_consume" else PermissionError
+            with pytest.raises(exception) as failure:
+                await dispatch()
+            cause = (
+                failure.value.cause
+                if isinstance(failure.value, ProviderNotSentError)
+                else failure.value
+            )
+            assert str(cause) == "route_invalidated:privacy"
+            assert network_calls == []
+            assert observations == []
+            assert transition_count == 1
+        async with async_uow_factory() as uow:
+            rows = await uow.run_sync(
+                lambda transaction: tuple(
+                    tuple(row)
+                    for row in transaction.exec_driver_sql(
+                        "SELECT outcome,transport_phase FROM provider_calls WHERE attempt_id=?",
+                        (str(route.attempt_id),),
+                    ).fetchall()
+                )
+            )
+            await uow.rollback()
+        expected = (
+            ()
+            if close_at == "before_consume"
+            else (("succeeded" if close_at == "open" else "ambiguous", "finished"),)
+        )
+        assert rows == expected
+    finally:
+        production.core_process_lease.release_after_shutdown()
+
+
+@pytest.mark.asyncio
 async def test_core_container_uses_provider_defaults_for_budget_limits_and_expiry(
     async_uow_factory,
     route_clock,
@@ -1547,6 +1830,73 @@ def test_production_container_build_loads_explicit_provider_defaults_path(
         assert production.core.budget_guard._hard_limit == 10
         assert production.core.budget_guard._soft_limit == 5
         assert production.core.budget_guard._reservation_expiry == timedelta(seconds=45)
+    finally:
+        production.core_process_lease.release_after_shutdown()
+
+
+def test_production_container_owns_exact_provider_budget_read_sources(
+    monkeypatch: pytest.MonkeyPatch,
+    async_uow_factory,
+    route_clock,
+    catalog,
+    budget_evidence,
+    tmp_path,
+) -> None:
+    from tuntun_core.adapters.openai.runtime_identity import (
+        _FixedPathKeychainRuntimeProviderIdentityReader,
+    )
+    from tuntun_core.adapters.sqlcipher.cloud_activation_evidence import (
+        SqlCloudActivationEvidenceStore,
+    )
+    from tuntun_core.bootstrap import container as container_module
+    from tuntun_core.services.providers.tts_activation import (
+        ProductionCloudSttActivationEvidenceVerifier,
+        ProductionCloudTtsActivationEvidenceVerifier,
+    )
+
+    defaults_path = tmp_path / "provider-defaults.yaml"
+    loaded_defaults = _provider_defaults_document(
+        soft_limit=5,
+        hard_limit=10,
+        expiry_seconds=45,
+    )
+    monkeypatch.setattr(
+        container_module,
+        "load_provider_defaults",
+        lambda path: loaded_defaults if path == defaults_path else None,
+    )
+    application_paths = _application_paths(tmp_path, "production-owner-read-state")
+
+    with installed_test_production_openai_runtime_identity(
+        container_module,
+        application_paths,
+    ):
+        production = container_module.ProductionContainer.build(
+            reachy=object(),
+            sqlcipher_uow_factory=async_uow_factory,
+            timer_prompt_player=_UnusedTimerPromptPlayer(),
+            task1_identity_key_provider=StaticTask1IdentityKeyProvider(),
+            clock=route_clock,
+            price_catalog=catalog,
+            budget_evidence=budget_evidence,
+            provider_defaults_path=defaults_path,
+        )
+    try:
+        sources = production.require_owner_provider_budget_read_sources()
+        activation = sources.activation_evidence
+        task1_keys = task1_test_identity_keys()
+
+        assert sources.provider_defaults is loaded_defaults
+        assert sources.price_catalog is catalog
+        assert sources.runtime_identities is production._runtime_provider_identities
+        assert type(sources.runtime_identities) is _FixedPathKeychainRuntimeProviderIdentityReader
+        assert type(activation) is SqlCloudActivationEvidenceStore
+        assert type(activation._stt_verifier) is ProductionCloudSttActivationEvidenceVerifier
+        assert type(activation._tts_verifier) is ProductionCloudTtsActivationEvidenceVerifier
+        assert activation._stt_verifier._root == task1_keys.receipt.root_key
+        assert activation._stt_verifier._key_id == task1_keys.receipt.key_id
+        assert activation._tts_verifier._root == task1_keys.receipt.root_key
+        assert activation._tts_verifier._key_id == task1_keys.receipt.key_id
     finally:
         production.core_process_lease.release_after_shutdown()
 

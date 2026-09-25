@@ -134,6 +134,9 @@ def _install_default_macos_adapter_stubs(
             calls.append(("LocalAuthentication.evaluatePolicy", (policy, localized_reason)))
             reply(local_auth_accepts, None)
 
+        def invalidate(self) -> None:
+            calls.append(("LocalAuthentication.invalidate", None))
+
     local_auth = SimpleNamespace(
         LAContext=_LAContext,
         LAPolicyDeviceOwnerAuthentication=7,
@@ -210,6 +213,11 @@ def _seed_owner(engine: sa.Engine, now: datetime = _NOW) -> None:
             "INSERT INTO current_owner_authority"
             "(household_id,subject_id,owner_generation,changed_at) VALUES (?,?,1,?)",
             (str(_HOUSEHOLD_ID), str(_OWNER_ID), utc_storage(now)),
+        )
+        connection.exec_driver_sql(
+            "INSERT INTO owner_admin_recovery_epochs "
+            "(household_id,owner_subject_id,owner_admin_recovery_generation) VALUES (?,?,1)",
+            (str(_HOUSEHOLD_ID), str(_OWNER_ID)),
         )
 
 

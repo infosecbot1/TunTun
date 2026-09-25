@@ -5,14 +5,23 @@ import multiprocessing
 import os
 from collections.abc import Callable, Iterator
 from dataclasses import dataclass
+from datetime import timedelta
 from pathlib import Path
 from typing import Any, Literal, NoReturn, Protocol, cast
 from uuid import UUID, uuid4
 
 import pytest
 from alembic import command as alembic_command
+from tuntun_contracts.base import canonical_mapping_bytes
+from tuntun_contracts.budget import (
+    BudgetReservationRequest,
+    BudgetSettlementRequest,
+    WebSearchUsageUnits,
+)
+from tuntun_contracts.commitments import commit_private
 from tuntun_contracts.policy import AuthContext
 from tuntun_contracts.reachy import SafetyReceipt
+from tuntun_contracts.search import SearchRouteAuthorization
 from tuntun_core.adapters.sqlcipher import data_lifecycle as sql_lifecycle
 from tuntun_core.adapters.sqlcipher.async_unit_of_work import AsyncUnitOfWorkFactory
 from tuntun_core.adapters.sqlcipher.data_lifecycle import (
@@ -23,6 +32,9 @@ from tuntun_core.adapters.sqlcipher.data_lifecycle import (
 from tuntun_core.adapters.sqlcipher.engine import create_sqlcipher_engine
 from tuntun_core.bootstrap.lifecycle import StartupTurnRecovery
 from tuntun_core.config.secure_paths import ensure_private_directory
+from tuntun_core.deploy.ownership_store import OwnershipStore, fence_installation
+from tuntun_core.services.budget.evidence import BudgetEvidenceService
+from tuntun_core.services.budget.month import singapore_month_key
 from tuntun_core.services.data_lifecycle.backup import (
     BackupCatalogPort,
     BackupCreateCommand,
@@ -39,7 +51,12 @@ from tuntun_core.services.data_lifecycle.backup_format import (
 )
 from tuntun_core.services.data_lifecycle.deletion import ManagedBackupReconciliationPending
 from tuntun_core.services.data_lifecycle.recovery import DataLifecycleStartupReconciler
+from tuntun_core.services.providers.call_repository import ProviderCallRepository
+from tuntun_core.services.providers.redaction_repository import RedactionReceiptRepository
+from tuntun_core.services.search.receipts import ControlledSearchReceiptStore
+from tuntun_core.services.search.route_authorization import SqlSearchRouteAuthorizations
 
+from tests.identity_support import build_test_budget_guard
 from tests.integration.data_lifecycle.test_export_delete import (
     BACKUP_LOCAL_SLOT_KEY,
     SQLCIPHER_KEY,
@@ -52,7 +69,9 @@ from tests.integration.data_lifecycle.test_export_delete import (
     _seed_deleted_profile_memory,
     _seed_deletion_inventory,
     _sql_profile_deletion_service,
+    _task1_test_keys,
 )
+from tests.integration.search.test_search_receipts import _draft as _search_receipt_draft
 
 _LOCAL_SLOT_RECIPIENT_ID = "local-slot"
 _LOCAL_SLOT_KEY_ID = "local-slot-v1"
@@ -160,6 +179,26 @@ class _ManagedArchive:
     backup_id: UUID
     path: Path
     manifest_sha256: str
+
+
+type _SettledSearchAccounting = tuple[
+    tuple[object, ...],
+    tuple[object, ...],
+    tuple[object, ...],
+]
+
+
+@dataclass(frozen=True, slots=True)
+class _SettledSearchArchiveProof:
+    route_authorization_id: UUID
+    turn_id: UUID
+    attempt_id: UUID
+    reservation_id: UUID
+    provider_call_id: UUID
+    settlement_id: UUID
+    route_key: str
+    receipt_key: str
+    accounting: _SettledSearchAccounting
 
 
 class _ReadyRecoveryLease:
@@ -294,6 +333,193 @@ async def _active_profiles_in_archive(path: Path, quarantine: Path) -> tuple[UUI
     return await SqlCipherBackupContentIndexer().active_profile_ids(
         verified.path,
         SQLCIPHER_KEY,
+    )
+
+
+def _read_settled_search_accounting(
+    db: Any,
+    *,
+    reservation_id: UUID,
+    attempt_id: UUID,
+    provider_call_id: UUID,
+    settlement_id: UUID,
+) -> _SettledSearchAccounting:
+    reservation = tuple(
+        db.exec_driver_sql(
+            "SELECT * FROM budget_reservations WHERE id=? AND attempt_id=?",
+            (str(reservation_id), str(attempt_id)),
+        ).one()
+    )
+    provider_call = tuple(
+        db.exec_driver_sql(
+            "SELECT * FROM provider_calls WHERE id=? AND budget_reservation_id=? AND attempt_id=?",
+            (str(provider_call_id), str(reservation_id), str(attempt_id)),
+        ).one()
+    )
+    cost_ledger = tuple(
+        db.exec_driver_sql(
+            "SELECT * FROM cost_ledger WHERE reservation_id=?",
+            (str(reservation_id),),
+        ).one()
+    )
+    assert cost_ledger[0] == str(settlement_id)
+    return reservation, provider_call, cost_ledger
+
+
+async def _persist_settled_target_search(
+    factory: AsyncUnitOfWorkFactory,
+    *,
+    clock: _Clock,
+    inventory_route: SearchRouteAuthorization,
+) -> _SettledSearchArchiveProof:
+    keys = _task1_test_keys()
+    evidence = BudgetEvidenceService(keys.receipt.root_key, keys.receipt.key_id, clock)
+    guard = build_test_budget_guard(factory, clock, keys)
+    now = clock.now()
+    request_id = uuid4()
+    attempt_id = uuid4()
+    turn_id = uuid4()
+    route_authorization_id = uuid4()
+    reservation = await guard.reserve(
+        BudgetReservationRequest(
+            household_id=inventory_route.household_id,
+            turn_id=turn_id,
+            request_id=request_id,
+            attempt_id=attempt_id,
+            provider="openai",
+            model="gpt-5.6-sol",
+            category="web_search",
+            usage_ceiling=WebSearchUsageUnits(
+                category="web_search",
+                input_tokens=2_000,
+                output_tokens=1_000,
+                web_search_calls=1,
+            ),
+            month_key=singapore_month_key(now),
+        )
+    )
+    assert reservation.outcome in {"allow", "allow_soft_warning"}
+    assert reservation.pricing_version is not None
+    route = SearchRouteAuthorization(
+        schema_version="1.0",
+        route_authorization_id=route_authorization_id,
+        request_id=request_id,
+        attempt_id=attempt_id,
+        household_id=inventory_route.household_id,
+        subject_id=inventory_route.subject_id,
+        subject_authority_generation=inventory_route.subject_authority_generation,
+        session_id=inventory_route.session_id,
+        turn_id=turn_id,
+        experimental_parent_capability_id=None,
+        pass_number=1,
+        consent_receipt_id=inventory_route.consent_receipt_id,
+        consent_generation=inventory_route.consent_generation,
+        privacy_generation=inventory_route.privacy_generation,
+        purpose="web_search",
+        provider="openai",
+        model="gpt-5.6-sol",
+        provider_review_version="provider-review-v1",
+        policy_version="policy-v1",
+        pricing_version=reservation.pricing_version,
+        citation_review_version="citation-review-v1",
+        source_cap=8,
+        pass_cap=1,
+        budget_reservation_id=reservation.reservation_id,
+        idempotency_key=uuid4(),
+        request_commitment=commit_private(
+            keys.receipt.root_key,
+            keys.receipt.key_id,
+            "provider.request.web_search",
+            canonical_mapping_bytes(
+                {
+                    "profile_id": str(inventory_route.subject_id),
+                    "route_authorization_id": str(route_authorization_id),
+                }
+            ),
+        ),
+        issued_at=now,
+        expires_at=now + timedelta(seconds=30),
+    )
+    routes = SqlSearchRouteAuthorizations()
+    async with factory() as uow:
+        await routes.persist_issued_in_uow(uow, route)
+        persisted_route, claim = await routes.consume_for_adapter_in_uow(
+            uow,
+            route.route_authorization_id,
+            now,
+        )
+        await uow.commit()
+    assert persisted_route == route
+
+    await guard.mark_sent(route.budget_reservation_id, route.attempt_id)
+    provider_calls = ProviderCallRepository(
+        factory,
+        clock,
+        RedactionReceiptRepository(factory, clock),
+        evidence=evidence,
+    )
+    await provider_calls.mark_network_invocation_starting(claim.provider_call_id)
+    usage_receipt = evidence.attest_provider_usage(
+        call_id=claim.provider_call_id,
+        route=route,
+        category="web_search",
+        accounting_basis="provider_reported_exact",
+        billable_usage=WebSearchUsageUnits(
+            category="web_search",
+            input_tokens=11,
+            output_tokens=7,
+            web_search_calls=1,
+        ),
+        provider_response_identifier="resp_profile_search_archive_1",
+    )
+    await provider_calls.finish(
+        claim.provider_call_id,
+        "succeeded",
+        route,
+        usage_receipt,
+    )
+    settlement = await guard.settle(
+        BudgetSettlementRequest(
+            reservation_id=route.budget_reservation_id,
+            attempt_id=route.attempt_id,
+        )
+    )
+    receipt_store = ControlledSearchReceiptStore(
+        uow_factory=factory,
+        routes=routes,
+        clock=clock,
+        budget_evidence=evidence,
+        commitment_root=keys.receipt.root_key,
+        commitment_key_id=keys.receipt.key_id,
+    )
+    receipt = await receipt_store.record(_search_receipt_draft(route))
+    assert receipt.route_authorization_ids == (route.route_authorization_id,)
+    assert receipt.budget_reservation_ids == (route.budget_reservation_id,)
+    assert receipt.actual_cost_micro_sgd == settlement.charged_micros_sgd
+    assert len(receipt.budget_settlement_ids) == 1
+    settlement_id = receipt.budget_settlement_ids[0]
+
+    async with factory() as uow:
+        accounting = await uow.run_sync(
+            lambda db: _read_settled_search_accounting(
+                db,
+                reservation_id=route.budget_reservation_id,
+                attempt_id=route.attempt_id,
+                provider_call_id=claim.provider_call_id,
+                settlement_id=settlement_id,
+            )
+        )
+        await uow.rollback()
+    return _SettledSearchArchiveProof(
+        route_authorization_id=route.route_authorization_id,
+        turn_id=route.turn_id,
+        attempt_id=route.attempt_id,
+        reservation_id=route.budget_reservation_id,
+        provider_call_id=claim.provider_call_id,
+        settlement_id=settlement_id,
+        route_key=routes._key(route.route_authorization_id),
+        receipt_key=receipt_store.key_for_turn(route.turn_id),
+        accounting=accounting,
     )
 
 
@@ -462,6 +688,7 @@ async def _assert_archives_cannot_resurrect_profile(
     profile_id: UUID,
     pre_delete_archives: tuple[_ManagedArchive, ...],
     post_deletion_backup_id: UUID,
+    settled_search: _SettledSearchArchiveProof,
 ) -> None:
     for archive in pre_delete_archives:
         assert not archive.path.exists()
@@ -473,10 +700,57 @@ async def _assert_archives_cannot_resurrect_profile(
 
     post_delete_path = database.path.parent / "managed-backups" / f"{post_deletion_backup_id}.ttbk"
     assert post_delete_path.exists()
-    assert profile_id not in await _active_profiles_in_archive(
+    quarantine = database.path.parent / f"post-delete-{post_deletion_backup_id}"
+    ensure_private_directory(quarantine)
+    verified = BackupReader(quarantine).verify(
         post_delete_path,
-        database.path.parent / f"post-delete-{post_deletion_backup_id}",
+        BackupIdentity.local_slot(
+            _LOCAL_SLOT_RECIPIENT_ID,
+            _LOCAL_SLOT_KEY_ID,
+            BACKUP_LOCAL_SLOT_KEY,
+        ),
     )
+    assert profile_id not in await SqlCipherBackupContentIndexer().active_profile_ids(
+        verified.path,
+        SQLCIPHER_KEY,
+    )
+    archive_engine = create_sqlcipher_engine(verified.path, SQLCIPHER_KEY)
+    try:
+        with archive_engine.connect() as connection:
+            route_count = int(
+                connection.exec_driver_sql(
+                    "SELECT count(*) FROM runtime_settings WHERE key=?",
+                    (settled_search.route_key,),
+                ).scalar_one()
+            )
+            receipt_count = int(
+                connection.exec_driver_sql(
+                    "SELECT count(*) FROM runtime_settings WHERE key=?",
+                    (settled_search.receipt_key,),
+                ).scalar_one()
+            )
+            marker_count = int(
+                connection.exec_driver_sql(
+                    "SELECT count(*) FROM idempotency_receipts "
+                    "WHERE operation='search.route.consume' "
+                    "AND scope=? AND idempotency_key=?",
+                    (
+                        str(settled_search.route_authorization_id),
+                        str(settled_search.attempt_id),
+                    ),
+                ).scalar_one()
+            )
+            accounting = _read_settled_search_accounting(
+                connection,
+                reservation_id=settled_search.reservation_id,
+                attempt_id=settled_search.attempt_id,
+                provider_call_id=settled_search.provider_call_id,
+                settlement_id=settled_search.settlement_id,
+            )
+        assert (route_count, receipt_count, marker_count) == (0, 0, 0)
+        assert accounting == settled_search.accounting
+    finally:
+        archive_engine.dispose()
 
 
 def _uuid_text(value: object) -> UUID:
@@ -516,6 +790,9 @@ async def test_completed_profile_delete_unlinks_every_managed_backup_archive(
     household_id = uuid4()
     profile_id = uuid4()
     clock = _Clock()
+    fence = fence_installation(lifecycle_database.path, "restore", uuid4())
+    marker_path = OwnershipStore(lifecycle_database.path).root / "closed.json"
+    marker_before = marker_path.read_bytes()
     _seed_deletion_inventory(
         lifecycle_database,
         household_id=household_id,
@@ -588,6 +865,9 @@ async def test_completed_profile_delete_unlinks_every_managed_backup_archive(
         )
     finally:
         await factory.aclose()
+    assert marker_path.read_bytes() == marker_before
+    with OwnershipStore(lifecycle_database.path).locked() as store:
+        assert store.require_fenced() == fence
 
 
 @pytest.mark.parametrize("boundary", _DELETE_CRASH_BOUNDARIES)
@@ -600,7 +880,7 @@ async def test_startup_reconciliation_finishes_delete_after_process_kill_boundar
     profile_id = uuid4()
     clock = _Clock()
     wal_sentinel = f"C21-WAL-SENTINEL:{profile_id}".encode("ascii")
-    _seed_deletion_inventory(
+    inventory_route = _seed_deletion_inventory(
         lifecycle_database,
         household_id=household_id,
         profile_id=profile_id,
@@ -622,6 +902,11 @@ async def test_startup_reconciliation_finishes_delete_after_process_kill_boundar
         backups=None,
     )
     try:
+        settled_search = await _persist_settled_target_search(
+            factory,
+            clock=clock,
+            inventory_route=inventory_route,
+        )
         pre_delete_archives = (
             await _create_real_managed_backup(
                 lifecycle_database,
@@ -674,6 +959,7 @@ async def test_startup_reconciliation_finishes_delete_after_process_kill_boundar
         profile_id=profile_id,
         pre_delete_archives=pre_delete_archives,
         post_deletion_backup_id=outcome.post_deletion_backup_id,
+        settled_search=settled_search,
     )
     _assert_wal_sentinel_absent(lifecycle_database, wal_sentinel)
 
@@ -685,7 +971,7 @@ async def test_startup_reconciliation_adopts_post_deletion_creating_row_after_be
     household_id = uuid4()
     profile_id = uuid4()
     clock = _Clock()
-    _seed_deletion_inventory(
+    inventory_route = _seed_deletion_inventory(
         lifecycle_database,
         household_id=household_id,
         profile_id=profile_id,
@@ -696,6 +982,19 @@ async def test_startup_reconciliation_adopts_post_deletion_creating_row_after_be
         household_id=household_id,
         profile_id=profile_id,
     )
+    factory, _deletion = _sql_profile_deletion_service(
+        lifecycle_database,
+        clock=clock,
+        backups=None,
+    )
+    try:
+        settled_search = await _persist_settled_target_search(
+            factory,
+            clock=clock,
+            inventory_route=inventory_route,
+        )
+    finally:
+        await factory.aclose()
 
     _run_delete_crash_boundary(
         lifecycle_database,
@@ -742,6 +1041,7 @@ async def test_startup_reconciliation_adopts_post_deletion_creating_row_after_be
         profile_id=profile_id,
         pre_delete_archives=(),
         post_deletion_backup_id=outcome.post_deletion_backup_id,
+        settled_search=settled_search,
     )
 
 

@@ -8,6 +8,7 @@ from uuid import UUID
 
 from tuntun_contracts.policy import AuthContext
 from tuntun_core.domain.profile import ConsentPurpose, Profile
+from tuntun_core.services.actions.approval_closure_port import ApprovalClosureHistoryPort
 from tuntun_core.services.providers.route_authorization import (
     _authorization_id_from_runtime_key,
     _consumption_exists,
@@ -432,8 +433,9 @@ class SearchCapabilitySubjectAuthorityRevocationHandler(_SqlFamilyRevocationHand
 
 
 class MemorySubjectAuthorityRevocationHandler(_SqlFamilyRevocationHandler):
-    def __init__(self) -> None:
+    def __init__(self, *, closures: ApprovalClosureHistoryPort) -> None:
         super().__init__("memory_authorities")
+        self._closures = closures
 
     async def revoke_in_uow(
         self,
@@ -451,12 +453,33 @@ class MemorySubjectAuthorityRevocationHandler(_SqlFamilyRevocationHandler):
         def expire_pending(tx: UnitOfWorkProtocol) -> None:
             if not _table_exists(tx, "memory_proposals"):
                 return
+            pending = tx.exec_driver_sql(
+                "SELECT proposal_id,proposal_version FROM memory_proposals "
+                "WHERE household_id=? AND subject_id=? AND status='pending'",
+                (str(household_id), str(subject_id)),
+            ).all()
             tx.exec_driver_sql(
                 "UPDATE memory_proposals SET status='expired',decided_at=?,"
                 "decided_by_subject_id=?,decision_grant_id=NULL "
                 "WHERE household_id=? AND subject_id=? AND status='pending'",
                 (now_text, str(subject_id), str(household_id), str(subject_id)),
             )
+            for raw_id, raw_version in pending:
+                if type(raw_id) is not str or type(raw_version) is not int or raw_version != 1:
+                    raise ValueError("invalid closure source identity")
+                request_id = UUID(raw_id)
+                if str(request_id) != raw_id:
+                    raise ValueError("invalid closure source identity")
+                self._closures.preserve_first_closure_in_tx(
+                    tx,
+                    namespace="memory",
+                    request_id=request_id,
+                    request_version=raw_version,
+                    household_id=household_id,
+                    cause="subject_revoked",
+                    actor_subject_id=None,
+                    closed_at=now,
+                )
 
         await uow.run_sync(expire_pending)
 

@@ -20,6 +20,7 @@ from tuntun_core.services.actions.parameter_binding import (
 from tuntun_core.services.identity.consent import (
     CloudRouteConsentRevocationHandler,
     ConsentDenied,
+    _subject_consent_receipt_fields,
 )
 
 from tests.identity_support import COMMITMENT_ROOT, _grant_consent_command, _revoke_consent_command
@@ -92,6 +93,161 @@ async def test_guardian_can_grant_current_private_beta_child_trial_consent(
     assert current == receipt
     assert receipt.guardian_id == guardian.id
     assert receipt.guardian_generation == child.guardian_generation
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("profile_class", [ProfileClass.OWNER, ProfileClass.ADULT])
+@pytest.mark.parametrize("operation", ["grant", "revoke", "require_current"])
+async def test_private_beta_child_trial_is_denied_for_adults_before_receipt_lookup(
+    identity_env,
+    consent_service,
+    adult_subject_factory,
+    actor_auth_factory,
+    consent_repository_spy,
+    profile_class,
+    operation,
+) -> None:
+    subject = adult_subject_factory(profile_class)
+
+    with pytest.raises(
+        ConsentDenied,
+        match="private_beta_child_trial_guardian_consent_required",
+    ):
+        if operation == "require_current":
+            await consent_service.require_current(
+                subject.id,
+                ConsentPurpose.PRIVATE_BETA_CHILD_TRIAL,
+                identity_env.clock.now(),
+            )
+        else:
+            command = (
+                _grant_consent_command(
+                    identity_env,
+                    subject,
+                    subject.id,
+                    ConsentPurpose.PRIVATE_BETA_CHILD_TRIAL,
+                )
+                if operation == "grant"
+                else _revoke_consent_command(
+                    subject,
+                    subject.id,
+                    ConsentPurpose.PRIVATE_BETA_CHILD_TRIAL,
+                    uuid4(),
+                )
+            )
+            await getattr(consent_service, operation)(
+                command,
+                actor_auth_factory(command.actor_id, command.action_binding),
+            )
+
+    assert consent_repository_spy.read_count == 0
+
+
+@pytest.mark.asyncio
+async def test_private_beta_child_trial_current_receipt_requires_guardian_actor(
+    identity_env,
+    consent_service,
+    consent_repository,
+    guardian,
+    child,
+    adult_b,
+) -> None:
+    now = identity_env.clock.now()
+    fields = _subject_consent_receipt_fields(
+        household_id=child.household_id,
+        subject_id=child.id,
+        purpose=ConsentPurpose.PRIVATE_BETA_CHILD_TRIAL,
+        actor_id=adult_b.id,
+        guardian_id=guardian.id,
+        guardian_generation=child.guardian_generation,
+        granted=True,
+        policy_version="phase1-v1",
+        disclosure_version="phase1-disclosure-v1",
+        created_at=now,
+        expires_at=None,
+    )
+    key_id, receipt_hmac = identity_env.signer.sign_fields(
+        "subject_consent_receipt",
+        fields,
+    )
+    await consent_repository.install_latest(
+        ConsentReceipt(
+            id=uuid4(),
+            household_id=child.household_id,
+            subject_id=child.id,
+            actor_id=adult_b.id,
+            guardian_id=guardian.id,
+            guardian_generation=child.guardian_generation,
+            purpose=ConsentPurpose.PRIVATE_BETA_CHILD_TRIAL,
+            granted=True,
+            policy_version="phase1-v1",
+            disclosure_version="phase1-disclosure-v1",
+            commitment_key_id=key_id,
+            receipt_hmac=receipt_hmac,
+            created_at=now,
+            expires_at=None,
+        )
+    )
+
+    with pytest.raises(ConsentDenied, match="current_primary_guardian_consent_required"):
+        await consent_service.require_current(
+            child.id,
+            ConsentPurpose.PRIVATE_BETA_CHILD_TRIAL,
+            now,
+        )
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("operation", ["grant", "revoke"])
+@pytest.mark.parametrize("stale_case", ["reassigned_guardian", "old_generation"])
+async def test_private_beta_child_trial_requires_exact_current_guardian_before_receipt_lookup(
+    identity_env,
+    consent_service,
+    guardian,
+    guardian_auth_factory,
+    consent_repository_spy,
+    operation,
+    stale_case,
+) -> None:
+    other_guardian = identity_env.profile_factory(
+        ProfileClass.ADULT,
+        name=f"trial-other-guardian-{uuid4()}",
+    )
+    child = identity_env.profile_factory(
+        ProfileClass.K2,
+        name=f"trial-stale-child-{uuid4()}",
+        guardian_id=(other_guardian.id if stale_case == "reassigned_guardian" else guardian.id),
+    )
+    generation = (
+        child.guardian_generation + 1
+        if stale_case == "old_generation"
+        else child.guardian_generation
+    )
+    command = (
+        _grant_consent_command(
+            identity_env,
+            child,
+            guardian.id,
+            ConsentPurpose.PRIVATE_BETA_CHILD_TRIAL,
+            guardian_generation=generation,
+        )
+        if operation == "grant"
+        else _revoke_consent_command(
+            child,
+            guardian.id,
+            ConsentPurpose.PRIVATE_BETA_CHILD_TRIAL,
+            uuid4(),
+            guardian_generation=generation,
+        )
+    )
+
+    with pytest.raises(ConsentDenied, match="current_primary_guardian_required"):
+        await getattr(consent_service, operation)(
+            command,
+            guardian_auth_factory(command.action_binding),
+        )
+
+    assert consent_repository_spy.read_count == 0
 
 
 def test_action_parameter_commitment_key_id_substitution_is_rejected(
@@ -664,7 +820,13 @@ async def test_cloud_route_consent_revocation_handler_invalidates_only_revoked_s
     uow = object()
     receipt = identity_env.install_consent(adult_a, adult_a.id, ConsentPurpose.CLOUD_REASONING)
 
-    await handler.apply_in_uow(uow, receipt, object(), now)
+    await handler.apply_in_uow(
+        uow,
+        receipt,
+        object(),
+        now,
+        replaced_receipt_id=uuid4(),
+    )
 
     assert routes.calls == [(uow, adult_a.id, ConsentPurpose.CLOUD_REASONING.value, now)]
 

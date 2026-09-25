@@ -35,6 +35,7 @@
     "disabledButtons": [
       "Enable provider",
       "Review provider",
+      "Review provider",
       "Save"
     ],
     "hash": "#/ai-budget",
@@ -42,7 +43,7 @@
     "routeLinkText": "AI & budget",
     "searchBoundaryText": "Web boundaryControlled searchHealthyCloud routeOnline allowedWeb modeControlled search8 sources / 1 passProvider reviewopenai-search-review-v1Review age60 secondsPricing versionopenai-search-pricing-v1Search toolweb-search-v1Reserved costSGD 0.002000Actual costSGD 0.001000CitationsValidatedReasonsearch_authorizedSeen27 Aug 2026, 9:00 amValid27 Aug 2026, 9:00 amQueries and page content stay ephemeral. store=false is not Zero Data Retention.Experimental research is not included in this build.",
     "searchResultText": "",
-    "workspaceText": "EnvironmentLocal betaRouteAI & budgetSessionactiveRoute originlocalhostAttention0ShieldPrivacy Shield not confirmedFeature manifest and freshnessSearch owner consoleHelp: AI budgets show only Core-priced provider posture.Core evidence loadedMicrophoneNot verifiedSeenNo evidenceValidNot applicableNo microphone evidence loadedReachyNot verifiedSeenNo evidenceValidNot applicableNo robot evidence loadedCloudNot verifiedSeenNo evidenceValidNot applicableNo route evidence loadedPrivacy modeNot verifiedSeenNo evidenceValidNot applicableNo privacy receipt loadedTimerNot verifiedSeenNo evidenceValidNot applicableNo action evidence loadedSystem healthNot verifiedSeenNo evidenceValidNot applicableNo runtime evidence loadedPricingAI & budgetHard limitSaveMonth2026-08SpentSGD 80.00ProjectedSGD 89.00Pricingstalereview_requiredqwenstaleEnablednoPricingstaleRoutes0Review providerEnable provider"
+    "workspaceText": "EnvironmentLocal betaRouteAI & budgetSessionactiveRoute originlocalhostAttention0ShieldPrivacy Shield not confirmedFeature manifest and freshnessSearch owner consoleHelp: AI budgets show only Core-priced provider posture.Core evidence loadedMicrophoneNot verifiedSeenNo evidenceValidNot applicableNo microphone evidence loadedReachyNot verifiedSeenNo evidenceValidNot applicableNo robot evidence loadedCloudNot verifiedSeenNo evidenceValidNot applicableNo route evidence loadedPrivacy modeNot verifiedSeenNo evidenceValidNot applicableNo privacy receipt loadedTimerNot verifiedSeenNo evidenceValidNot applicableNo action evidence loadedSystem healthNot verifiedSeenNo evidenceValidNot applicableNo runtime evidence loadedPricingAI & budgetMonthly budgetSpending readiness unavailableMonth2026-08 (Asia/Singapore)Recorded settled chargesSGD 80.00Outstanding reservationsSGD 5.00Recorded total commitme"
   },
   {
     "id": "degraded",
@@ -54,7 +55,7 @@
     "mainHeading": "Privacy & access",
     "routeLinkText": "Privacy & access",
     "searchResultText": "",
-    "workspaceText": "EnvironmentLocal betaRoutePrivacy & accessSessionactiveRoute originlocalhostAttention0ShieldPrivacy Shield activeFeature manifest and freshnessSearch owner consoleHelp: Privacy effects are independent Core-reported facts.Core evidence loadedMicrophoneNot verifiedSeenNo evidenceValidNot applicableNo microphone evidence loadedReachyNot verifiedSeenNo evidenceValidNot applicableNo robot evidence loadedCloudNot verifiedSeenNo evidenceValidNot applicableNo route evidence loadedPrivacy modeNot verifiedSeenNo evidenceValidNot applicableNo privacy receipt loadedTimerNot verifiedSeenNo evidenceValidNot applicableNo action evidence loadedSystem healthNot verifiedSeenNo evidenceValidNot applicableNo runtime evidence loadedPrivacy & accessPrivacy & accessConversation capturephysically verifiedTuntun Home dispatchphysically verifiedCamera outcomesphysically verifiedRoom media displayphysically verifi"
+    "workspaceText": "EnvironmentLocal betaRoutePrivacy & accessSessionactiveRoute originlocalhostAttention0ShieldPrivacy Shield activeFeature manifest and freshnessSearch owner consoleHelp: Privacy effects are independent Core-reported facts.Core evidence loadedMicrophoneNot verifiedSeenNo evidenceValidNot applicableNo microphone evidence loadedReachyNot verifiedSeenNo evidenceValidNot applicableNo robot evidence loadedCloudNot verifiedSeenNo evidenceValidNot applicableNo route evidence loadedPrivacy modeNot verifiedSeenNo evidenceValidNot applicableNo privacy receipt loadedTimerNot verifiedSeenNo evidenceValidNot applicableNo action evidence loadedSystem healthNot verifiedSeenNo evidenceValidNot applicableNo runtime evidence loadedPrivacy & accessPrivacy & accessOwner access configurationAccess modeLoopback onlyObserved at27 Aug 2026, 9:00 amThis describes the composed owner app configuration, not a running"
   },
   {
     "id": "privacy-on",

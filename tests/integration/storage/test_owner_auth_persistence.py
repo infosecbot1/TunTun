@@ -411,14 +411,14 @@ def _seed_owner_auth_rows(engine: sa.Engine) -> _SeededOwnerAuthRows:
                 "draft_commitment_key_id,draft_commitment_hmac,provenance_receipt_id,"
                 "provenance_commitment_key_id,provenance_commitment_hmac,"
                 "uncertainty_micros,idempotency_key,policy_version,required_assurance,"
-                "status,execution_receipt_id,created_at,expires_at) "
-                "VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
+                "status,execution_receipt_id,created_at,expires_at,admin_session_id) "
+                "VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
                 (
                     str(current_proposal_id),
                     str(household_id),
                     str(subject_id),
                     1,
-                    str(session_id),
+                    str(admin_session_id),
                     str(_uuid(1100 + current_proposal_id.int % 10)),
                     "admin",
                     "1.0",
@@ -445,6 +445,7 @@ def _seed_owner_auth_rows(engine: sa.Engine) -> _SeededOwnerAuthRows:
                     None,
                     now_text,
                     expires_text,
+                    str(admin_session_id),
                 ),
             )
         connection.exec_driver_sql(
@@ -2200,8 +2201,8 @@ async def test_prepared_mutation_repository_rejects_expired_require_replay(
     )
     record = _prepared(
         seed,
-        created_at=_NOW - timedelta(minutes=10),
-        expires_at=_NOW - timedelta(seconds=1),
+        created_at=_NOW,
+        expires_at=_NOW + timedelta(seconds=1),
     )
     try:
         async with factory() as uow:
@@ -2214,7 +2215,7 @@ async def test_prepared_mutation_repository_rejects_expired_require_replay(
                     record.id,
                     record.admin_session_id,
                     record.idempotency_key,
-                    now=_NOW,
+                    now=_NOW + timedelta(seconds=2),
                 )
             await uow.rollback()
     finally:
@@ -2232,8 +2233,8 @@ async def test_prepared_mutation_repository_rejects_expired_external_pending(
     )
     record = _prepared(
         seed,
-        created_at=_NOW - timedelta(minutes=10),
-        expires_at=_NOW - timedelta(seconds=1),
+        created_at=_NOW,
+        expires_at=_NOW + timedelta(seconds=1),
     )
     try:
         async with factory() as uow:
@@ -2247,7 +2248,7 @@ async def test_prepared_mutation_repository_rejects_expired_external_pending(
                     seed.grant_id,
                     seed.claim_id,
                     "credential-recovery",
-                    now=_NOW,
+                    now=_NOW + timedelta(seconds=2),
                 )
             await uow.rollback()
 
@@ -2274,8 +2275,8 @@ async def test_prepared_mutation_repository_rejects_expired_direct_execute(
     )
     record = _prepared(
         seed,
-        created_at=_NOW - timedelta(minutes=10),
-        expires_at=_NOW - timedelta(seconds=1),
+        created_at=_NOW,
+        expires_at=_NOW + timedelta(seconds=1),
     )
     try:
         async with factory() as uow:
@@ -2288,8 +2289,8 @@ async def test_prepared_mutation_repository_rejects_expired_direct_execute(
                     record.id,
                     seed.grant_id,
                     seed.receipt_id,
-                    _NOW,
-                    now=_NOW,
+                    _NOW + timedelta(seconds=2),
+                    now=_NOW + timedelta(seconds=2),
                 )
             await uow.rollback()
 

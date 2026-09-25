@@ -15,6 +15,7 @@ from alembic import command as alembic_command
 from fastapi import FastAPI
 from starlette.types import Message
 from tuntun_contracts.actions import ActionReceipt
+from tuntun_contracts.memory import MemoryAudience
 from tuntun_contracts.policy import AdminSessionPrincipal, AuthContext
 from tuntun_core.adapters.sqlcipher.async_unit_of_work import AsyncUnitOfWorkFactory
 from tuntun_core.adapters.sqlcipher.data_lifecycle import (
@@ -55,6 +56,7 @@ from tests.integration.data_lifecycle.test_export_delete import (
     _auth_with,
     _binding,
     _Clock,
+    _insert_child_lifecycle_memory_fixture_sql,
     _lifecycle_config,
     _LifecycleDatabase,
     _MutableClock,
@@ -593,10 +595,12 @@ async def test_profile_export_token_for_deleted_target_is_terminalized_by_profil
         actor_id=owner_id,
         profile_class="k2",
     )
-    await _seed_deleted_profile_memory(
+    # Historical pre-action-boundary child row; cleanup must still handle it.
+    _insert_child_lifecycle_memory_fixture_sql(
         lifecycle_database,
         household_id=household_id,
-        profile_id=child_id,
+        subject_id=child_id,
+        audience=MemoryAudience.SUBJECT_PRIVATE,
     )
     deleted_api_result, deleted_api_receipt, deleted_api_auth = _result_with_receipt(
         household_id=household_id,
@@ -691,10 +695,12 @@ async def test_profile_export_stream_rechecks_deleted_child_target_after_consump
         actor_id=owner_id,
         profile_class="k2",
     )
-    await _seed_deleted_profile_memory(
+    # Historical pre-action-boundary child row; cleanup must still handle it.
+    _insert_child_lifecycle_memory_fixture_sql(
         lifecycle_database,
         household_id=household_id,
-        profile_id=child_id,
+        subject_id=child_id,
+        audience=MemoryAudience.SUBJECT_PRIVATE,
     )
     result, receipt, auth = _result_with_receipt(
         household_id=household_id,
@@ -768,10 +774,12 @@ async def test_production_action_result_download_consumer_rechecks_deleted_child
         actor_id=owner_id,
         profile_class="k2",
     )
-    await _seed_deleted_profile_memory(
+    # Historical pre-action-boundary child row; cleanup must still handle it.
+    _insert_child_lifecycle_memory_fixture_sql(
         lifecycle_database,
         household_id=household_id,
-        profile_id=child_id,
+        subject_id=child_id,
+        audience=MemoryAudience.SUBJECT_PRIVATE,
     )
     result, receipt, auth = _result_with_receipt(
         household_id=household_id,
@@ -867,10 +875,12 @@ async def test_startup_reconciliation_terminalizes_deleted_target_export_after_t
         actor_id=owner_id,
         profile_class="k2",
     )
-    await _seed_deleted_profile_memory(
+    # Historical pre-action-boundary child row; cleanup must still handle it.
+    _insert_child_lifecycle_memory_fixture_sql(
         lifecycle_database,
         household_id=household_id,
-        profile_id=child_id,
+        subject_id=child_id,
+        audience=MemoryAudience.SUBJECT_PRIVATE,
     )
     result, receipt, auth = _result_with_receipt(
         household_id=household_id,
@@ -1288,11 +1298,13 @@ async def test_memory_export_token_for_deleted_child_target_is_terminalized_by_p
         actor_id=owner_id,
         profile_class="k2",
     )
-    child_memory_id = await _seed_deleted_profile_memory(
+    # Historical pre-action-boundary child row; cleanup must still handle it.
+    child_memory_id = _insert_child_lifecycle_memory_fixture_sql(
         lifecycle_database,
         household_id=household_id,
-        profile_id=child_id,
-    )
+        subject_id=child_id,
+        audience=MemoryAudience.SUBJECT_PRIVATE,
+    ).memory_id
     owner_memory_id = await _seed_deleted_profile_memory(
         lifecycle_database,
         household_id=household_id,
@@ -1430,11 +1442,13 @@ async def test_memory_export_stream_rechecks_deleted_child_target_after_consumpt
         actor_id=owner_id,
         profile_class="k2",
     )
-    child_memory_id = await _seed_deleted_profile_memory(
+    # Historical pre-action-boundary child row; cleanup must still handle it.
+    child_memory_id = _insert_child_lifecycle_memory_fixture_sql(
         lifecycle_database,
         household_id=household_id,
-        profile_id=child_id,
-    )
+        subject_id=child_id,
+        audience=MemoryAudience.SUBJECT_PRIVATE,
+    ).memory_id
     result, receipt, auth = _memory_result_with_receipt(
         household_id=household_id,
         actor_id=owner_id,
@@ -1524,11 +1538,13 @@ async def test_startup_reconciliation_cancels_deleted_target_memory_export_after
         actor_id=owner_id,
         profile_class="k2",
     )
-    child_memory_id = await _seed_deleted_profile_memory(
+    # Historical pre-action-boundary child row; cleanup must still handle it.
+    child_memory_id = _insert_child_lifecycle_memory_fixture_sql(
         lifecycle_database,
         household_id=household_id,
-        profile_id=child_id,
-    )
+        subject_id=child_id,
+        audience=MemoryAudience.SUBJECT_PRIVATE,
+    ).memory_id
     result, receipt, auth = _memory_result_with_receipt(
         household_id=household_id,
         actor_id=owner_id,
@@ -1586,11 +1602,13 @@ async def test_memory_export_publish_rejects_mismatched_memory_profile_binding(
         actor_id=owner_id,
         profile_class="k2",
     )
-    child_memory_id = await _seed_deleted_profile_memory(
+    # Historical pre-action-boundary child row; cleanup must still handle it.
+    child_memory_id = _insert_child_lifecycle_memory_fixture_sql(
         lifecycle_database,
         household_id=household_id,
-        profile_id=child_id,
-    )
+        subject_id=child_id,
+        audience=MemoryAudience.SUBJECT_PRIVATE,
+    ).memory_id
     result, _receipt, _auth = _memory_result_with_receipt(
         household_id=household_id,
         actor_id=owner_id,

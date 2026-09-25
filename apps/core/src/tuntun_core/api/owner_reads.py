@@ -1,11 +1,12 @@
 from __future__ import annotations
 
+import inspect
 import re
 from collections.abc import Awaitable, Callable
 from dataclasses import dataclass, fields
 from datetime import datetime
 from enum import Enum
-from typing import Annotated
+from typing import Annotated, cast
 from uuid import UUID
 
 from fastapi import HTTPException, Request
@@ -20,29 +21,41 @@ from tuntun_core.api.identity_memory_dtos import (
     MemoryView,
     OpaqueAdminMemoryView,
 )
-from tuntun_core.api.lifecycle_dtos import AuditFilter, AuditListView, BackupListView
+from tuntun_core.api.lifecycle_dtos import (
+    AuditFilter,
+    AuditListView,
+    BackupFilter,
+    BackupListView,
+)
+from tuntun_core.api.middleware import OwnerApiBoundaryConfig
 from tuntun_core.api.operational_dtos import (
-    AccessConfigView,
-    OfflineCapabilityView,
+    OfflinePromptOptionView,
+    PrivacyEffectStatusView,
     PrivacyView,
-    ReachyView,
+)
+from tuntun_core.api.operational_read_dtos import (
+    OwnerAccessStatusView,
+    OwnerOfflineStatusView,
+    OwnerReachyStatusView,
 )
 from tuntun_core.api.owner_admin_dtos import (
     ApprovalFilter,
     ApprovalListView,
-    BudgetView,
     OwnerSearchFilter,
     OwnerSearchView,
-    ProviderListView,
 )
 from tuntun_core.api.owner_auth import OwnerRequestContext, revalidate_owner_request_context
+from tuntun_core.api.owner_offline_read import OwnerOfflineReadResult
+from tuntun_core.api.owner_privacy_read import OwnerPrivacyReadResult
 from tuntun_core.api.profile_consent_dtos import (
     ConsentListView,
+    ConsentView,
     OverviewView,
     ProfileFilter,
     ProfileListView,
     ProfileView,
 )
+from tuntun_core.api.provider_budget_read_dtos import OwnerBudgetView, OwnerProviderListView
 from tuntun_core.api.search_dtos import SearchStatusV1
 
 _CANONICAL_UUID = re.compile(r"^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$")
@@ -71,18 +84,18 @@ type OpaqueMemoryHandlePath = Annotated[
 ]
 
 type OverviewReader = Callable[[OwnerRequestContext], Awaitable[OverviewView]]
-type ProviderListReader = Callable[[OwnerRequestContext], Awaitable[ProviderListView]]
-type BudgetReader = Callable[[OwnerRequestContext], Awaitable[BudgetView]]
-type ReachyReader = Callable[[OwnerRequestContext], Awaitable[ReachyView]]
-type OfflineCapabilityReader = Callable[[OwnerRequestContext], Awaitable[OfflineCapabilityView]]
-type PrivacyReader = Callable[[OwnerRequestContext], Awaitable[PrivacyView]]
-type AccessConfigReader = Callable[[OwnerRequestContext], Awaitable[AccessConfigView]]
+type ProviderListReader = Callable[[OwnerRequestContext], Awaitable[OwnerProviderListView]]
+type BudgetReader = Callable[[OwnerRequestContext], Awaitable[OwnerBudgetView]]
+type ReachyReader = Callable[[OwnerRequestContext], Awaitable[OwnerReachyStatusView]]
+type OfflineCapabilityReader = Callable[[OwnerRequestContext], Awaitable[OwnerOfflineReadResult]]
+type PrivacyReader = Callable[[OwnerRequestContext], Awaitable[OwnerPrivacyReadResult]]
+type AccessConfigReader = Callable[[OwnerRequestContext], Awaitable[OwnerAccessStatusView]]
 type PasskeyListReader = Callable[[OwnerRequestContext], Awaitable[PasskeyListView]]
 type ProfileReader = Callable[[OwnerRequestContext, UUID], Awaitable[ProfileView]]
 type ConsentListReader = Callable[[OwnerRequestContext, UUID], Awaitable[ConsentListView]]
 type EnrollmentReader = Callable[[OwnerRequestContext, UUID], Awaitable[EnrollmentView]]
 type MemoryReader = Callable[[OwnerRequestContext, str], Awaitable[MemoryView]]
-type BackupListReader = Callable[[OwnerRequestContext], Awaitable[BackupListView]]
+type BackupListReader = Callable[[OwnerRequestContext, BackupFilter], Awaitable[BackupListView]]
 type ProfileListReader = Callable[[OwnerRequestContext, ProfileFilter], Awaitable[ProfileListView]]
 type MemoryListReader = Callable[[OwnerRequestContext, MemoryFilter], Awaitable[MemoryListView]]
 type ApprovalListReader = Callable[
@@ -118,31 +131,39 @@ class OwnerReadPorts:
     owner_search_reader: OwnerSearchReader
     search_status_reader: SearchStatusReader
     audit_list_reader: AuditListReader
+    bound_boundary: OwnerApiBoundaryConfig | None = None
 
     def __post_init__(self) -> None:
         for dependency in fields(self):
+            if dependency.name == "bound_boundary":
+                continue
             if not callable(getattr(self, dependency.name)):
                 raise TypeError("owner read ports must be callable")
+        if (
+            self.bound_boundary is not None
+            and type(self.bound_boundary) is not OwnerApiBoundaryConfig
+        ):
+            raise TypeError("owner read boundary metadata must be exact")
 
     async def overview(self, context: OwnerRequestContext) -> OverviewView:
         return await self.overview_reader(context)
 
-    async def providers(self, context: OwnerRequestContext) -> ProviderListView:
+    async def providers(self, context: OwnerRequestContext) -> OwnerProviderListView:
         return await self.provider_list_reader(context)
 
-    async def budget(self, context: OwnerRequestContext) -> BudgetView:
+    async def budget(self, context: OwnerRequestContext) -> OwnerBudgetView:
         return await self.budget_reader(context)
 
-    async def reachy(self, context: OwnerRequestContext) -> ReachyView:
+    async def reachy(self, context: OwnerRequestContext) -> OwnerReachyStatusView:
         return await self.reachy_reader(context)
 
-    async def offline(self, context: OwnerRequestContext) -> OfflineCapabilityView:
+    async def offline(self, context: OwnerRequestContext) -> OwnerOfflineReadResult:
         return await self.offline_capability_reader(context)
 
-    async def privacy(self, context: OwnerRequestContext) -> PrivacyView:
+    async def privacy(self, context: OwnerRequestContext) -> OwnerPrivacyReadResult:
         return await self.privacy_reader(context)
 
-    async def access(self, context: OwnerRequestContext) -> AccessConfigView:
+    async def access(self, context: OwnerRequestContext) -> OwnerAccessStatusView:
         return await self.access_config_reader(context)
 
     async def passkeys(self, context: OwnerRequestContext) -> PasskeyListView:
@@ -164,8 +185,12 @@ class OwnerReadPorts:
     async def memory(self, context: OwnerRequestContext, memory_handle: str) -> MemoryView:
         return await self.memory_reader(context, memory_handle)
 
-    async def backups(self, context: OwnerRequestContext) -> BackupListView:
-        return await self.backup_list_reader(context)
+    async def backups(
+        self,
+        context: OwnerRequestContext,
+        filters: BackupFilter,
+    ) -> BackupListView:
+        return await self.backup_list_reader(context, filters)
 
     async def profiles(
         self,
@@ -273,6 +298,83 @@ async def require_exact_owner_filter_query[
     return result
 
 
+def _reconstruct_exact_privacy(result: object) -> PrivacyView:
+    if inspect.iscoroutine(result):
+        result.close()
+    if type(result) is not PrivacyView:
+        raise TypeError("exact privacy status required")
+    if set(result.__dict__) != set(PrivacyView.model_fields) or result.__pydantic_extra__:
+        raise ValueError("exact privacy fields required")
+    if type(result.privacy_effects) is not tuple or any(
+        type(row) is not PrivacyEffectStatusView
+        or set(row.__dict__) != set(PrivacyEffectStatusView.model_fields)
+        or row.__pydantic_extra__
+        for row in result.privacy_effects
+    ):
+        raise ValueError("exact privacy effect fields required")
+    payload = dict(result.__dict__)
+    payload["privacy_effects"] = tuple(
+        PrivacyEffectStatusView.model_validate(dict(row.__dict__), strict=True)
+        for row in result.privacy_effects
+    )
+    return PrivacyView.model_validate(payload, strict=True)
+
+
+async def require_exact_owner_privacy_read(
+    request: Request, reader: PrivacyReader, context: OwnerRequestContext
+) -> PrivacyView:
+    try:
+        pending = await reader(context)
+        if type(pending) is not OwnerPrivacyReadResult:
+            raise TypeError("exact privacy read result required")
+        pending.__post_init__()
+    except Exception as error:
+        raise owner_read_unavailable() from error
+    await revalidate_owner_request_context(request, context)
+    try:
+        await pending.revalidate()
+        return _reconstruct_exact_privacy(pending.finalize())
+    except Exception as error:
+        raise owner_read_unavailable() from error
+
+
+async def require_exact_owner_offline_read(
+    request: Request,
+    reader: OfflineCapabilityReader,
+    context: OwnerRequestContext,
+) -> OwnerOfflineStatusView:
+    try:
+        pending = await reader(context)
+        if type(pending) is not OwnerOfflineReadResult:
+            raise TypeError("exact offline read result required")
+        pending.__post_init__()
+    except Exception as error:
+        raise owner_read_unavailable() from error
+    await revalidate_owner_request_context(request, context)
+    try:
+        result = pending.finalize()
+        if inspect.iscoroutine(result):
+            result.close()
+        if type(result) is not OwnerOfflineStatusView:
+            raise TypeError("exact offline status required")
+        if set(result.__dict__) != set(OwnerOfflineStatusView.model_fields):
+            raise ValueError("exact offline fields required")
+        if type(result.prompt_tests) is not tuple or any(
+            type(item) is not OfflinePromptOptionView
+            or set(item.__dict__) != set(OfflinePromptOptionView.model_fields)
+            for item in result.prompt_tests
+        ):
+            raise ValueError("exact offline prompt fields required")
+        payload = dict(result.__dict__)
+        payload["prompt_tests"] = tuple(
+            OfflinePromptOptionView.model_validate(dict(item.__dict__), strict=True)
+            for item in result.prompt_tests
+        )
+        return OwnerOfflineStatusView.model_validate(payload, strict=True)
+    except Exception as error:
+        raise owner_read_unavailable() from error
+
+
 async def require_exact_owner_read_model[OwnerReadModel: OwnerApiModel](
     request: Request,
     reader: Callable[[OwnerRequestContext], Awaitable[OwnerReadModel]],
@@ -313,6 +415,45 @@ async def require_exact_owner_argument_read_model[ReadArgument, OwnerReadModel: 
     return result
 
 
+async def require_exact_owner_consent_read(
+    request: Request,
+    reader: ConsentListReader,
+    context: OwnerRequestContext,
+    profile_id: UUID,
+) -> ConsentListView:
+    try:
+        result = await reader(context, profile_id)
+        if type(result) is not ConsentListView:
+            raise TypeError("exact consent list required")
+        if set(result.__dict__) != set(ConsentListView.model_fields):
+            raise ValueError("exact consent list fields required")
+        if type(result.profile_id) is not UUID or result.profile_id != profile_id:
+            raise ValueError("consent list profile mismatch")
+        if type(result.consents) is not tuple or any(
+            type(item) is not ConsentView for item in result.consents
+        ):
+            raise TypeError("exact consent tuple required")
+        if any(set(item.__dict__) != set(ConsentView.model_fields) for item in result.consents):
+            raise ValueError("exact consent item fields required")
+        rebuilt = ConsentListView.model_validate(
+            result.model_dump(mode="python", warnings="error"),
+            strict=True,
+        )
+        exact_result = type(rebuilt) is ConsentListView and rebuilt == result
+        if (
+            not exact_result
+            or type(rebuilt.profile_id) is not UUID
+            or rebuilt.profile_id != profile_id
+            or type(rebuilt.consents) is not tuple
+            or any(type(item) is not ConsentView for item in rebuilt.consents)
+        ):
+            raise ValueError("consent result reconstruction changed")
+    except Exception as error:
+        raise owner_read_unavailable() from error
+    await revalidate_owner_request_context(request, context)
+    return rebuilt
+
+
 async def require_exact_owner_memory_read(
     request: Request,
     reader: MemoryReader,
@@ -325,10 +466,38 @@ async def require_exact_owner_memory_read(
         raise owner_read_unavailable() from error
     if type(result) not in {OpaqueAdminMemoryView, MemoryBodyView}:
         raise owner_read_unavailable()
-    if type(result.memory_handle) is not str or result.memory_handle != memory_handle:
+    try:
+        result_handle = result.memory_handle
+    except Exception as error:
+        raise owner_read_unavailable() from error
+    if type(result_handle) is not str or result_handle != memory_handle:
+        raise owner_read_unavailable()
+    result_type = type(result)
+    if result_type is OpaqueAdminMemoryView:
+        rebuilt = _strict_reconstruct_memory_result(result, OpaqueAdminMemoryView)
+    else:
+        rebuilt = _strict_reconstruct_memory_result(result, MemoryBodyView)
+    if type(rebuilt.memory_handle) is not str or rebuilt.memory_handle != memory_handle:
         raise owner_read_unavailable()
     await revalidate_owner_request_context(request, context)
-    return result
+    return rebuilt
+
+
+def _strict_reconstruct_memory_result[
+    MemoryResult: OpaqueAdminMemoryView | MemoryBodyView | MemoryListView,
+](
+    result: MemoryResult,
+    model_type: type[MemoryResult],
+) -> MemoryResult:
+    try:
+        values = result.model_dump(mode="python", warnings="error")
+        rebuilt = model_type.model_validate(values, strict=True)
+        exact_result = type(rebuilt) is model_type and rebuilt == result
+    except Exception as error:
+        raise owner_read_unavailable() from error
+    if not exact_result:
+        raise owner_read_unavailable()
+    return cast(MemoryResult, rebuilt)
 
 
 async def require_exact_owner_filtered_read_model[
@@ -355,6 +524,16 @@ async def require_exact_owner_filtered_read_model[
         raise owner_read_unavailable() from error
     if type(items) is not tuple or any(type(item) not in item_types for item in items):
         raise owner_read_unavailable()
+    if model_type is MemoryListView:
+        memory_list = _strict_reconstruct_memory_result(
+            cast(MemoryListView, result),
+            MemoryListView,
+        )
+        if type(memory_list.items) is not tuple or any(
+            type(item) is not OpaqueAdminMemoryView for item in memory_list.items
+        ):
+            raise owner_read_unavailable()
+        result = cast(OwnerReadModel, memory_list)
     await revalidate_owner_request_context(request, context)
     return result
 
@@ -403,8 +582,10 @@ __all__ = (
     "owner_read_unavailable",
     "reject_owner_read_request_authority",
     "require_exact_owner_argument_read_model",
+    "require_exact_owner_consent_read",
     "require_exact_owner_filter_query",
     "require_exact_owner_filtered_read_model",
     "require_exact_owner_memory_read",
+    "require_exact_owner_offline_read",
     "require_exact_owner_read_model",
 )

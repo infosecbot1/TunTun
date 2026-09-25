@@ -10,8 +10,10 @@ from tuntun_core.api import (
     identity_memory_dtos,
     lifecycle_dtos,
     operational_dtos,
+    operational_read_dtos,
     owner_admin_dtos,
     profile_consent_dtos,
+    provider_budget_read_dtos,
     search_dtos,
 )
 from tuntun_core.api.dtos import (
@@ -391,8 +393,10 @@ _CONCRETE_DTO_MODEL_SOURCES: Final[tuple[tuple[type[OwnerApiModel], ...], ...]] 
     _owner_model_tuple(profile_consent_dtos.PROFILE_CONSENT_OWNER_DTO_MODELS),
     _owner_model_tuple(identity_memory_dtos.IDENTITY_MEMORY_PUBLIC_DTO_MODELS),
     _owner_model_tuple(owner_admin_dtos.OWNER_ADMIN_OWNER_DTO_MODELS),
+    _owner_model_tuple(provider_budget_read_dtos.OWNER_PROVIDER_BUDGET_READ_DTO_MODELS),
     _owner_model_tuple(search_dtos.SEARCH_OWNER_DTO_MODELS),
     _owner_model_tuple(operational_dtos.OPERATIONAL_OWNER_DTO_MODELS),
+    _owner_model_tuple(operational_read_dtos.OWNER_OPERATIONAL_READ_DTO_MODELS),
     _owner_model_tuple(lifecycle_dtos.LIFECYCLE_PUBLIC_DTO_MODELS),
 )
 

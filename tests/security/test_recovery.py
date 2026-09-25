@@ -20,7 +20,6 @@ from tuntun_contracts.policy import (
     AuthGrant,
 )
 from tuntun_core.bootstrap.container import (
-    build_task1_identity_container,
     build_task1_sqlcipher_uow_factory,
 )
 from tuntun_core.services.audit.ledger import AsyncAuditLedger, AuditLedger
@@ -41,7 +40,11 @@ from tuntun_core.services.auth.recovery import RecoveryService, _RecoveryCandida
 from tuntun_core.services.storage_time import parse_utc_storage, utc_storage
 from tuntun_testing.fake_clock import FakeClock  # type: ignore[import-untyped]
 
-from tests.identity_support import task1_test_identity_keys
+from tests.identity_support import (
+    build_test_local_authentication,
+    build_test_task1_accounting_factory,
+    task1_test_identity_keys,
+)
 from tests.unit.privacy.sqlcipher_support import SqlcipherDatabase, migrated_sqlcipher_database
 
 pytestmark = pytest.mark.asyncio
@@ -94,6 +97,11 @@ def _seed_owner(engine: sa.Engine, now: datetime = _NOW) -> None:
             "INSERT INTO current_owner_authority"
             "(household_id,subject_id,owner_generation,changed_at) VALUES (?,?,1,?)",
             (str(_HOUSEHOLD_ID), str(_OWNER_ID), utc_storage(now)),
+        )
+        connection.exec_driver_sql(
+            "INSERT INTO owner_admin_recovery_epochs "
+            "(household_id,owner_subject_id,owner_admin_recovery_generation) VALUES (?,?,1)",
+            (str(_HOUSEHOLD_ID), str(_OWNER_ID)),
         )
 
 
@@ -185,12 +193,12 @@ async def _services(
     clock: FakeClock,
 ) -> tuple[LocalAuthenticationService, RecoveryService, LocalPresenceService]:
     keys = task1_test_identity_keys()
-    uow_factory = build_task1_sqlcipher_uow_factory(database.engine, clock, keys)
-    authentication = build_task1_identity_container(
-        uow_factory,
+    uow_factory, _budget_guard = build_test_task1_accounting_factory(
+        database.engine,
         clock,
         keys,
-    ).identity_services.authentication
+    )
+    authentication = build_test_local_authentication(uow_factory, clock, keys)
     assert isinstance(authentication, LocalAuthenticationService)
     presence = _presence_service(database, clock)
     return authentication, _recovery_service(database, clock, authentication, presence), presence
@@ -985,12 +993,12 @@ async def test_owner_passkey_step_up_reader_rejects_recovery_grant_before_bindin
 ) -> None:
     _seed_owner(auth_database.engine)
     keys = task1_test_identity_keys()
-    uow_factory = build_task1_sqlcipher_uow_factory(auth_database.engine, clock, keys)
-    authentication = build_task1_identity_container(
-        uow_factory,
+    uow_factory, _budget_guard = build_test_task1_accounting_factory(
+        auth_database.engine,
         clock,
         keys,
-    ).identity_services.authentication
+    )
+    authentication = build_test_local_authentication(uow_factory, clock, keys)
     assert isinstance(authentication, LocalAuthenticationService)
     binding = _binding()
     grant_id = _insert_pin_verified_grant(

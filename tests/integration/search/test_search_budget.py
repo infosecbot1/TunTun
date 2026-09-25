@@ -9,27 +9,15 @@ import pytest
 from pydantic import ValidationError
 from tuntun_contracts.budget import BudgetReservationRequest, WebSearchUsageUnits
 from tuntun_core.services.budget.catalog import PriceRecord
+from tuntun_core.services.budget.evidence import parse_usage_units_json
 from tuntun_core.services.budget.pricing import Pricing
-from tuntun_core.services.search.consent_budget import SearchBudgetService
 
-pytest_plugins = ("tests.fixtures.budget",)
+from tests.fixtures.search_status_owned import _owner, _review, _setting, start_deciding
+from tests.integration.search.test_search_status_budget_writes import database as search_database
 
+__all__ = ["search_database"]
 
-class Budget:
-    def __init__(self) -> None:
-        self.requests = []
-
-    async def reserve(self, request: BudgetReservationRequest):
-        self.requests.append(request)
-        return SimpleNamespace(
-            reservation_id=UUID(int=99),
-            usage_ceiling=request.usage_ceiling,
-            price_snapshot=SimpleNamespace(
-                web_search_micro_usd_per_call=10_000,
-                primary_accounting_basis="provider_reported_exact",
-                missing_evidence_policy="conservative_full_reservation",
-            ),
-        )
+pytest_plugins = ("tests.fixtures.provider_egress",)
 
 
 @pytest.fixture
@@ -38,31 +26,57 @@ def route_clock():
 
 
 @pytest.mark.asyncio
-async def test_search_call_count_is_server_issued_and_exactly_one() -> None:
-    budget = Budget()
-    service = SearchBudgetService(budget)
-    assert "web_search_calls" not in inspect.signature(service.reserve_one_call).parameters
-    reservation = await service.reserve_one_call(
-        context=SimpleNamespace(
-            household_id=UUID(int=1),
-            turn_id=UUID(int=2),
-            request_id=UUID(int=3),
-            attempt_id=UUID(int=4),
-            month_key="2026-08",
-        ),
-        input_token_ceiling=2_000,
-        output_token_ceiling=1_000,
-    )
-    assert reservation.usage_ceiling == WebSearchUsageUnits(
-        category="web_search",
-        input_tokens=2_000,
-        output_tokens=1_000,
-        web_search_calls=1,
-    )
-    assert budget.requests[0].usage_ceiling.web_search_calls == 1
-    assert reservation.price_snapshot.web_search_micro_usd_per_call > 0
-    assert reservation.price_snapshot.primary_accounting_basis == "provider_reported_exact"
-    assert reservation.price_snapshot.missing_evidence_policy == "conservative_full_reservation"
+async def test_search_call_count_is_server_issued_and_exactly_one(
+    search_database,
+    route_clock,
+    catalog,
+    budget_evidence,
+) -> None:
+    async_uow_factory = search_database.factory
+    database = search_database
+    async with _owner(database, route_clock, catalog, budget_evidence) as owner:
+        await _setting(
+            database, "provider.review.openai", _review(route_clock.now()), route_clock.now()
+        )
+        await start_deciding(database, owner)
+        service = owner.service
+        assert "web_search_calls" not in inspect.signature(service.reserve_one_call).parameters
+        reservation = await service.reserve_one_call(
+            context=SimpleNamespace(
+                household_id=owner.record.admission.household_id,
+                turn_id=owner.record.admission.turn_id,
+                request_id=UUID(int=3),
+                attempt_id=UUID(int=4),
+                month_key="2026-08",
+            ),
+            input_token_ceiling=2_000,
+            output_token_ceiling=1_000,
+            handoff=owner.handoff,
+            record=owner.record,
+        )
+
+        def read(db):
+            row = (
+                db.exec_driver_sql(
+                    "SELECT * FROM budget_reservations WHERE id=?",
+                    (str(reservation.reservation_id),),
+                )
+                .mappings()
+                .one()
+            )
+            price = budget_evidence.require_pricing_snapshot(row)
+            assert parse_usage_units_json(row["usage_ceiling_json"]) == WebSearchUsageUnits(
+                category="web_search",
+                input_tokens=2_000,
+                output_tokens=1_000,
+                web_search_calls=1,
+            )
+            assert price.web_search_micro_usd_per_call > 0
+            assert price.primary_accounting_basis == "provider_reported_exact"
+            assert price.missing_evidence_policy == "conservative_full_reservation"
+
+        async with async_uow_factory() as original:
+            await original.run_sync(read)
 
 
 @pytest.mark.parametrize("calls", (0, 2, -1, 17))

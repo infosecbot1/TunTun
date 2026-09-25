@@ -1,0 +1,289 @@
+@@ -728,14 +728,169 @@
+         and values[7] == "reserved"
+         and values[8] == 1
+         and values[9] in transport_phases
++    )
++
++
++_SearchRouteConsumptionClass = Literal["unconsumed", "consumed"]
++
++
++def _search_route_consumption_integrity() -> PermissionError:
++    return PermissionError("search_route_consumption_integrity")
++
++
++def _search_route_cleanup_integrity() -> PermissionError:
++    return PermissionError("search_route_cleanup_integrity")
++
++
++def _search_route_consume_markers(
++    db: UnitOfWorkProtocol,
++    route: SearchRouteAuthorization,
++) -> tuple[tuple[Any, ...], ...]:
++    rows = db.exec_driver_sql(
++        "SELECT id,idempotency_key,state,expires_at FROM idempotency_receipts "
++        "WHERE operation='search.route.consume' AND scope=? ORDER BY id",
++        (str(route.route_authorization_id),),
++    ).fetchall()
++    return tuple(tuple(cast(Any, row)) for row in rows)
++
++
++def _search_route_provider_calls(
++    db: UnitOfWorkProtocol,
++    route: SearchRouteAuthorization,
++) -> tuple[tuple[Any, ...], ...]:
++    rows = db.exec_driver_sql(
++        "SELECT id,request_id,attempt_id,authorization_id,budget_reservation_id,purpose,"
++        "provider,model,redaction_receipt_id,request_hmac_key_id,request_hmac_b64,"
++        "category,outcome,gateway_ordering_version,transport_phase,finished_at,"
++        "provider_usage_json,provider_usage_receipt_key_id,provider_usage_receipt_hmac_b64 "
++        "FROM provider_calls WHERE authorization_id=? OR budget_reservation_id=? "
++        "OR attempt_id=? ORDER BY id",
++        (
++            str(route.route_authorization_id),
++            str(route.budget_reservation_id),
++            str(route.attempt_id),
++        ),
++    ).fetchall()
++    return tuple(tuple(cast(Any, row)) for row in rows)
++
++
++def _require_exact_search_route_consume_marker(
++    route: SearchRouteAuthorization,
++    markers: tuple[tuple[Any, ...], ...],
++) -> None:
++    if len(markers) != 1 or len(markers[0]) != 4:
++        raise _search_route_consumption_integrity()
++    marker_id, idempotency_key, state, expires_at = markers[0]
++    try:
++        canonical_marker_id = str(UUID(str(marker_id)))
++        parsed_expiry = parse_utc_storage(expires_at)
++    except (TypeError, ValueError):
++        raise _search_route_consumption_integrity() from None
++    if (
++        marker_id != canonical_marker_id
++        or idempotency_key != str(route.attempt_id)
++        or state != "consumed"
++        or parsed_expiry != route.expires_at.astimezone(UTC)
++    ):
++        raise _search_route_consumption_integrity()
++
++
++def _require_exact_search_route_call(
++    route: SearchRouteAuthorization,
++    calls: tuple[tuple[Any, ...], ...],
++    *,
++    outcome: str,
++    transport_phase: str,
++    usage_mismatch_is_integrity: bool = True,
++) -> UUID:
++    if len(calls) != 1 or len(calls[0]) != 19:
++        raise _search_route_consumption_integrity()
++    values = calls[0]
++    try:
++        call_id = UUID(str(values[0]))
++    except (TypeError, ValueError):
++        raise _search_route_consumption_integrity() from None
++    if str(call_id) != values[0]:
++        raise _search_route_consumption_integrity()
++    expected = (
++        str(route.request_id),
++        str(route.attempt_id),
++        str(route.route_authorization_id),
++        str(route.budget_reservation_id),
++        route.purpose,
++        route.provider,
++        route.model,
++        None,
++        route.request_commitment.key_id,
++        route.request_commitment.value_b64,
++        route.purpose,
++        outcome,
++        1,
++        transport_phase,
+     )
++    if tuple(values[1:15]) != expected:
++        raise _search_route_consumption_integrity()
++    if any(value is not None for value in values[16:]):
++        if usage_mismatch_is_integrity:
++            raise _search_route_consumption_integrity()
++        raise PermissionError("search_route_budget_not_proven_unsent")
++    if transport_phase == "claim_begun":
++        if values[15] is not None:
++            raise _search_route_consumption_integrity()
++    else:
++        try:
++            parse_utc_storage(values[15])
++        except (TypeError, ValueError):
++            raise _search_route_consumption_integrity() from None
++    return call_id
+ 
+ 
++def _classify_proven_unsent_search_route(
++    db: UnitOfWorkProtocol,
++    route: SearchRouteAuthorization,
++    *,
++    budget_phase: str,
++    already_released: bool,
++) -> tuple[_SearchRouteConsumptionClass, UUID | None]:
++    markers = _search_route_consume_markers(db, route)
++    calls = _search_route_provider_calls(db, route)
++    if already_released:
++        if not calls and not markers:
++            return "unconsumed", None
++        _require_exact_search_route_consume_marker(route, markers)
++        return (
++            "consumed",
++            _require_exact_search_route_call(
++                route,
++                calls,
++                outcome="cancelled",
++                transport_phase="finished",
++            ),
++        )
++    if budget_phase == "not_claimed":
++        if calls or markers:
++            raise _search_route_consumption_integrity()
++        return "unconsumed", None
++    if budget_phase != "claim_begun":
++        raise PermissionError("search_route_budget_not_proven_unsent")
++    _require_exact_search_route_consume_marker(route, markers)
++    return (
++        "consumed",
++        _require_exact_search_route_call(
++            route,
++            calls,
++            outcome="started",
++            transport_phase="claim_begun",
++            usage_mismatch_is_integrity=False,
++        ),
++    )
++
++
+ def _release_proven_unsent_search_route_budget_in_transaction(
+     db: UnitOfWorkProtocol,
+     route: SearchRouteAuthorization,
+     now: datetime,
+-) -> None:
++) -> _SearchRouteConsumptionClass:
+     boundary_now = _trusted_route_boundary_now(now)
+     row = db.exec_driver_sql(
+         "SELECT request_id,attempt_id,provider,model,category,pricing_version,"
+@@ -760,20 +915,22 @@
+     )
+     if not bound_to_route:
+         raise PermissionError("search_route_budget_not_proven_unsent")
+-    if (
++    already_released = (
+         len(values) >= 13
+         and values[9] == "finished"
+-        and (
+-            (
+-                values[7] == "released"
+-                and values[10] is None
+-                and values[11] is None
+-                and values[12] is not None
+-            )
+-            or (values[7] == "settled" and values[10] is not None and values[11] is not None)
++        and values[7] == "released"
++        and values[10] is None
++        and values[11] is None
++        and values[12] is not None
++    )
++    if already_released:
++        classification, _ = _classify_proven_unsent_search_route(
++            db,
++            route,
++            budget_phase="finished",
++            already_released=True,
+         )
+-    ):
+-        return
++        return classification
+     if not _budget_row_matches_route(
+         values[:10],
+         route,
+@@ -781,31 +938,22 @@
+     ):
+         raise PermissionError("search_route_budget_not_proven_unsent")
+     phase = str(values[9])
+-    calls = db.exec_driver_sql(
+-        "SELECT id,gateway_ordering_version,transport_phase,outcome,"
+-        "provider_usage_json,provider_usage_receipt_key_id,"
+-        "provider_usage_receipt_hmac_b64 "
+-        "FROM provider_calls WHERE budget_reservation_id=? AND attempt_id=?",
+-        (str(route.budget_reservation_id), str(route.attempt_id)),
+-    ).fetchall()
+-    proven = (phase == "not_claimed" and calls == []) or (
+-        phase == "claim_begun"
+-        and len(calls) == 1
+-        and tuple(calls[0][1:4]) == (1, "claim_begun", "started")
+-        and all(value is None for value in calls[0][4:])
++    classification, call_id = _classify_proven_unsent_search_route(
++        db,
++        route,
++        budget_phase=phase,
++        already_released=False,
+     )
+-    if not proven:
+-        raise PermissionError("search_route_budget_not_proven_unsent")
+-    if calls:
++    if call_id is not None:
+         closed = db.exec_driver_sql(
+             "UPDATE provider_calls SET outcome='cancelled',"
+             "transport_phase='finished',finished_at=? "
+             "WHERE id=? AND outcome='started' AND gateway_ordering_version=1 "
+             "AND transport_phase='claim_begun'",
+-            (utc_storage(boundary_now), calls[0][0]),
++            (utc_storage(boundary_now), str(call_id)),
+         )
+         if closed.rowcount != 1:
+-            raise PermissionError("search_route_budget_not_proven_unsent")
++            raise _search_route_cleanup_integrity()
+     released = db.exec_driver_sql(
+         "UPDATE budget_reservations SET state='released',"
+         "transport_phase='finished',reconciled_at=? "
+@@ -819,7 +967,8 @@
+         ),
+     )
+     if released.rowcount != 1:
+-        raise PermissionError("search_route_budget_not_proven_unsent")
++        raise _search_route_cleanup_integrity()
++    return classification
+ 
+ 
+ def release_and_delete_proven_unsent_search_routes_in_transaction(
+@@ -845,6 +994,8 @@
+         if type(key) is not str:
+             raise PermissionError("search_route_authorization_corrupt")
+         route = _parse_persisted_search_route(raw)
++        if key != SqlSearchRouteAuthorizations._key(route.route_authorization_id):
++            raise PermissionError("search_route_authorization_key_mismatch")
+         if subject_id is not None and route.subject_id != subject_id:
+             continue
+         if purpose is not None and route.purpose != purpose:
+@@ -852,11 +1003,23 @@
+         if turn_id is not None and route.turn_id != turn_id:
+             continue
+         try:
+-            _release_proven_unsent_search_route_budget_in_transaction(db, route, boundary_now)
++            classification = _release_proven_unsent_search_route_budget_in_transaction(
++                db,
++                route,
++                boundary_now,
++            )
+         except PermissionError as error:
+             if str(error) == "search_route_budget_not_proven_unsent":
+                 continue
+             raise
++        if classification == "consumed":
++            marker = db.exec_driver_sql(
++                "DELETE FROM idempotency_receipts WHERE operation='search.route.consume' "
++                "AND scope=? AND idempotency_key=? AND state='consumed'",
++                (str(route.route_authorization_id), str(route.attempt_id)),
++            )
++            if marker.rowcount != 1:
++                raise _search_route_consumption_integrity()
+         deleted = db.exec_driver_sql("DELETE FROM runtime_settings WHERE key=?", (key,))
+         if deleted.rowcount != 1:
+             raise RuntimeError("search route deletion lost ownership")

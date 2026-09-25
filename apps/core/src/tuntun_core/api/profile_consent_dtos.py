@@ -1,12 +1,22 @@
 from __future__ import annotations
 
-from typing import Annotated, Final, Literal
+import json
+from collections.abc import Callable, Mapping
+from typing import Annotated, Any, Final, Literal, cast
 from uuid import UUID
 
-from pydantic import AwareDatetime, Field, model_validator
+from pydantic import (
+    AwareDatetime,
+    Field,
+    TypeAdapter,
+    ValidationInfo,
+    field_validator,
+    model_validator,
+)
 from tuntun_core.api.dtos import (
     AcceptedOperationView,
     BoundMutationRequest,
+    ExactLabelMutationRequest,
     OneTimeDownloadView,
     OwnerApiModel,
     ProfileDeleteRequest,
@@ -19,9 +29,17 @@ _OPAQUE_CURSOR_PATTERN: Final = r"^[A-Za-z0-9_-]+$"
 type ConsentDecision = Literal["granted", "revoked"]
 type ConsentHealth = Literal["ok", "needs_attention", "unavailable"]
 type ConsentState = Literal["granted", "revoked", "expired", "missing"]
+type ConsentListState = Literal[
+    "granted",
+    "revoked",
+    "expired",
+    "missing",
+    "not_yet_valid",
+    "authority_changed",
+]
 type CreatableProfileClass = Literal[ProfileClass.ADULT, ProfileClass.K2, ProfileClass.N1]
-type ProfileExportFormat = Literal["json"]
-type ProfileExportScope = Literal["profile_metadata", "profile_and_consent_status"]
+type ProfileExportFormat = Literal["ttbk"]
+type ProfileExportScope = Literal["whole_profile"]
 type StatusEventKind = Literal[
     "overview_changed",
     "operation_state_changed",
@@ -97,7 +115,7 @@ class ConsentRevokeRequest(BoundMutationRequest):
     desired_consent: ConsentRevokeFields
 
 
-class ProfileExportRequest(BoundMutationRequest):
+class ProfileExportRequest(ExactLabelMutationRequest):
     desired_export: ProfileExportFields
 
 
@@ -123,6 +141,38 @@ class ProfileSummaryView(OwnerApiModel):
     consent_health: ConsentHealth
     updated_at: AwareDatetime
 
+    @model_validator(mode="before")
+    @classmethod
+    def normalize_and_validate_contract_value(
+        cls,
+        value: Any,
+        info: ValidationInfo,
+    ) -> Any:
+        normalize = cast(
+            Callable[[Any, ValidationInfo], Any],
+            super().normalize_and_validate_contract_value,
+        )
+        if not isinstance(value, Mapping) or "display_label" not in value:
+            return normalize(value, info)
+        raw_display_label = value["display_label"]
+        normalized_input = dict(value)
+        del normalized_input["display_label"]
+        normalized = normalize(normalized_input, info)
+        if not isinstance(normalized, Mapping):
+            return normalized
+        result = dict(normalized)
+        result["display_label"] = raw_display_label
+        return result
+
+    @field_validator("display_label")
+    @classmethod
+    def display_label_is_utf8_encodable(cls, value: str) -> str:
+        try:
+            value.encode("utf-8")
+        except UnicodeEncodeError as error:
+            raise ValueError("display_label must be UTF-8 encodable") from error
+        return value
+
 
 class ProfileView(ProfileSummaryView):
     created_at: AwareDatetime
@@ -139,19 +189,102 @@ class ProfileListView(OwnerApiModel):
     profiles: Annotated[tuple[ProfileSummaryView, ...], Field(max_length=100)] = ()
     next_cursor: OpaquePageCursor | None = None
 
+    @model_validator(mode="before")
+    @classmethod
+    def normalize_and_validate_contract_value(
+        cls,
+        value: Any,
+        info: ValidationInfo,
+    ) -> Any:
+        normalize = cast(
+            Callable[[Any, ValidationInfo], Any],
+            super().normalize_and_validate_contract_value,
+        )
+        if not isinstance(value, Mapping) or "profiles" not in value:
+            return normalize(value, info)
+        raw_profiles = value["profiles"]
+        normalized_input = dict(value)
+        del normalized_input["profiles"]
+        normalized = normalize(normalized_input, info)
+        if not isinstance(normalized, Mapping):
+            return normalized
+        result = dict(normalized)
+        if info.mode == "json":
+            profiles_json = json.dumps(
+                raw_profiles,
+                allow_nan=False,
+                ensure_ascii=True,
+                separators=(",", ":"),
+            )
+            profiles_field = cls.model_fields["profiles"]
+            result["profiles"] = TypeAdapter(profiles_field.rebuild_annotation()).validate_json(
+                profiles_json,
+                strict=True,
+                context=info.context,
+            )
+        else:
+            result["profiles"] = raw_profiles
+        return result
+
 
 class ConsentView(OwnerApiModel):
     purpose: ConsentPurpose
-    state: ConsentState
+    state: ConsentListState
     display_text: DisplayText
     granted_at: AwareDatetime | None = None
     expires_at: AwareDatetime | None = None
-    updated_at: AwareDatetime
+    updated_at: AwareDatetime | None
+
+    @field_validator("display_text")
+    @classmethod
+    def display_text_is_utf8_encodable(cls, value: str) -> str:
+        try:
+            value.encode("utf-8")
+        except UnicodeEncodeError as error:
+            raise ValueError("display_text must be UTF-8 encodable") from error
+        return value
+
+    @model_validator(mode="after")
+    def dates_match_projection_state(self) -> ConsentView:
+        if self.state == "missing":
+            if any(
+                value is not None for value in (self.granted_at, self.expires_at, self.updated_at)
+            ):
+                raise ValueError("missing consent cannot have decision dates")
+            return self
+
+        if self.updated_at is None:
+            raise ValueError("recorded consent requires updated_at")
+
+        if self.state == "revoked":
+            if self.granted_at is not None or self.expires_at is not None:
+                raise ValueError("revoked consent cannot have grant dates")
+            return self
+
+        if self.state == "authority_changed" and self.granted_at is None:
+            if self.expires_at is not None:
+                raise ValueError("revoked authority change cannot have expires_at")
+            return self
+
+        if self.granted_at is None or self.granted_at != self.updated_at:
+            raise ValueError("grant-bearing consent requires matching decision dates")
+        if self.expires_at is not None and self.expires_at <= self.granted_at:
+            raise ValueError("consent expiry must be later than grant")
+        if self.state == "expired" and self.expires_at is None:
+            raise ValueError("expired consent requires expires_at")
+        return self
 
 
 class ConsentListView(OwnerApiModel):
     profile_id: UUID
     consents: Annotated[tuple[ConsentView, ...], Field(max_length=8)] = ()
+
+    @model_validator(mode="after")
+    def consent_purposes_are_unique(self) -> ConsentListView:
+        purposes = tuple(consent.purpose for consent in self.consents)
+        if len(purposes) != len(set(purposes)):
+            raise ValueError("duplicate consent purpose")
+        return self
 
 
 class ConsentReceiptView(OwnerApiModel):
@@ -212,6 +345,7 @@ PROFILE_CONSENT_SUPPORTING_DTO_MODELS: Final[tuple[type[OwnerApiModel], ...]] = 
 PROFILE_CONSENT_SHARED_BASE_MODELS: Final[tuple[type[OwnerApiModel], ...]] = (
     OwnerApiModel,
     BoundMutationRequest,
+    ExactLabelMutationRequest,
 )
 
 PROFILE_CONSENT_DOMAIN_MUTATION_REQUEST_MODELS: Final[tuple[type[BoundMutationRequest], ...]] = (
@@ -234,6 +368,7 @@ __all__ = (
     "ConsentGrantFields",
     "ConsentGrantRequest",
     "ConsentHealth",
+    "ConsentListState",
     "ConsentListView",
     "ConsentPurpose",
     "ConsentReceiptView",
@@ -244,6 +379,7 @@ __all__ = (
     "CreatableProfileClass",
     "DisplayLabel",
     "DisplayText",
+    "ExactLabelMutationRequest",
     "OneTimeDownloadView",
     "OpaquePageCursor",
     "OwnerApiModel",

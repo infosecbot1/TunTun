@@ -10,6 +10,7 @@ from uuid import uuid4
 import pytest
 from tuntun_contracts.actions import (
     ACTION_RESOURCE_TYPE_BY_NAME,
+    MemoryActionDraft,
     ProviderActionDraft,
     SafetyActionDraft,
     TimerCreateActionDraft,
@@ -125,6 +126,40 @@ def _safety_request(action_name: str) -> PolicyRequest:
     )
 
 
+def _memory_request(
+    *,
+    assurance: AssuranceLevel,
+    proposal_required_assurance: object | None = None,
+) -> PolicyRequest:
+    household_id = uuid4()
+    subject_id = uuid4()
+    memory_proposal_id = uuid4()
+    request = PolicyRequest(
+        household_id=household_id,
+        subject_id=subject_id,
+        action=MemoryActionDraft(
+            proposal_id=uuid4(),
+            schema_version="1.0",
+            action_name="memory.approve",
+            resource_type="memory",
+            resource_id=memory_proposal_id,
+            parameters_commitment=_commitment(),
+            uncertainty_micros=0,
+            expires_at=_NOW,
+            idempotency_key=uuid4(),
+            subject_id=subject_id,
+            proposal_id_ref=memory_proposal_id,
+            expected_version=1,
+            decision="approve",
+        ),
+        requested_risk=RiskTier.MEDIUM,
+        assurance=assurance,
+    )
+    if proposal_required_assurance is None:
+        return request
+    return request.model_copy(update={"proposal_required_assurance": proposal_required_assurance})
+
+
 def test_default_registry_has_exact_contract_action_coverage() -> None:
     registry = ActionRegistry.default()
 
@@ -191,6 +226,64 @@ async def test_requested_risk_can_only_raise_required_assurance() -> None:
 
     assert decision.effect is PolicyEffect.STEP_UP
     assert decision.required_assurance is AssuranceLevel.PASSKEY_VERIFIED
+
+
+@pytest.mark.asyncio
+async def test_proposal_floor_steps_pin_up_to_passkey_and_allows_passkey() -> None:
+    engine = PolicyEngine(ActionRegistry.default(), _Profiles(ProfileClass.ADULT), _Clock())
+
+    step_up = await engine.decide(
+        _memory_request(
+            assurance=AssuranceLevel.PIN_VERIFIED,
+            proposal_required_assurance=AssuranceLevel.PASSKEY_VERIFIED,
+        )
+    )
+    allowed = await engine.decide(
+        _memory_request(
+            assurance=AssuranceLevel.PASSKEY_VERIFIED,
+            proposal_required_assurance=AssuranceLevel.PASSKEY_VERIFIED,
+        )
+    )
+
+    assert (step_up.effect, step_up.required_assurance) == (
+        PolicyEffect.STEP_UP,
+        AssuranceLevel.PASSKEY_VERIFIED,
+    )
+    assert allowed.effect is PolicyEffect.ALLOW
+
+
+@pytest.mark.asyncio
+async def test_recovery_cannot_substitute_for_proposal_passkey_floor() -> None:
+    engine = PolicyEngine(ActionRegistry.default(), _Profiles(ProfileClass.ADULT), _Clock())
+
+    decision = await engine.decide(
+        _memory_request(
+            assurance=AssuranceLevel.RECOVERY_VERIFIED,
+            proposal_required_assurance=AssuranceLevel.PASSKEY_VERIFIED,
+        )
+    )
+
+    assert (decision.effect, decision.required_assurance) == (
+        PolicyEffect.STEP_UP,
+        AssuranceLevel.PASSKEY_VERIFIED,
+    )
+
+
+@pytest.mark.asyncio
+async def test_policy_engine_denies_constructed_invalid_proposal_floor() -> None:
+    profiles = _Profiles(ProfileClass.ADULT)
+    engine = PolicyEngine(ActionRegistry.default(), profiles, _Clock())
+
+    decision = await engine.decide(
+        _memory_request(
+            assurance=AssuranceLevel.PIN_VERIFIED,
+            proposal_required_assurance="biometric",
+        )
+    )
+
+    assert decision.effect is PolicyEffect.DENY
+    assert decision.reason_code == "invalid_policy_request"
+    assert profiles.calls == []
 
 
 @pytest.mark.parametrize(

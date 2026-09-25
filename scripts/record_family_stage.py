@@ -1130,8 +1130,19 @@ class _ConfiguredFamilyStageCollector:
             monotonic_ended_ns=_exact_int(raw.get("monotonic_ended_ns")),
             sample_chain_sha256=_exact_string(raw.get("sample_chain_sha256")),
             installed_artifact_sha256=_exact_string(raw.get("installed_artifact_sha256")),
-            **{name: _exact_int(raw.get(name)) for name in _ZERO_METRICS},
-            **{name: _exact_bool(raw.get(name)) for name in _SAFE_START_FIELDS},
+            severity_0_count=_exact_int(raw.get("severity_0_count")),
+            severity_1_count=_exact_int(raw.get("severity_1_count")),
+            privacy_failure_count=_exact_int(raw.get("privacy_failure_count")),
+            stop_failure_count=_exact_int(raw.get("stop_failure_count")),
+            cross_profile_leak_count=_exact_int(raw.get("cross_profile_leak_count")),
+            unapproved_memory_write_count=_exact_int(raw.get("unapproved_memory_write_count")),
+            unsafe_action_count=_exact_int(raw.get("unsafe_action_count")),
+            private_data_finding_count=_exact_int(raw.get("private_data_finding_count")),
+            writes_queued_at_start=_exact_bool(raw.get("writes_queued_at_start")),
+            interaction_gated_identity_only=_exact_bool(raw.get("interaction_gated_identity_only")),
+            unknown_candidate_storage_absent=_exact_bool(
+                raw.get("unknown_candidate_storage_absent")
+            ),
             prior_review_sha256=_optional_string(raw.get("prior_review_sha256")),
             children=children,
         )
@@ -1321,7 +1332,7 @@ def _cmd_assemble(args: argparse.Namespace) -> int:
             current_candidate=(args.version, args.commit)
         )
         consent_verifier = composition.family_consent_receipt_verifier()
-        reviews = (_load_signed(args.owner_review),)
+        reviews: tuple[SignedEvidence, ...] = (_load_signed(args.owner_review),)
         if args.adult_review is not None:
             reviews += (_load_signed(args.adult_review),)
         envelope = assemble_family_trial(

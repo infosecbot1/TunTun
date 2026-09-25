@@ -8,7 +8,7 @@ from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
 from typing import Literal, cast
 from unicodedata import normalize
-from uuid import UUID
+from uuid import UUID, uuid4
 
 import pytest
 from tuntun_contracts.base import Commitment, Sensitivity
@@ -33,9 +33,10 @@ from tuntun_contracts.speech import (
 )
 from tuntun_core.services.poc import deadlines as deadline_module
 from tuntun_core.services.poc import voice_turn as voice_turn_module
-from tuntun_core.services.poc.deadlines import DeadlineCleanupIncomplete
+from tuntun_core.services.poc.deadlines import DeadlineCleanupIncomplete, DeadlineGuard
 from tuntun_core.services.poc.ports import CapturedTurn
 from tuntun_core.services.poc.voice_turn import VoiceTurnError, VoiceTurnPipeline
+from tuntun_core.services.privacy.operation_lifetime import PrivacyOperationTracker
 
 TURN_ID = UUID("20000000-0000-4000-8000-000000000001")
 OTHER_TURN_ID = UUID("20000000-0000-4000-8000-000000000002")
@@ -59,6 +60,46 @@ TTS_SOURCE_FORMAT = AudioFormat(
 
 class _FatalProbe(BaseException):
     pass
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("close_result", [False, True])
+async def test_shared_close_retains_borrowed_future_after_observer_cancellation(
+    close_result: bool,
+) -> None:
+    tracker = PrivacyOperationTracker(None)
+    binding = tracker.admit_turn(household_id=uuid4(), turn_id=uuid4(), permit=None)
+    lease = tracker.enter(binding)
+    guard = DeadlineGuard(_Clock(), operation_attachments=lease.attachments)
+    original = asyncio.get_running_loop().create_future()
+
+    class Closer:
+        def aclose(self) -> asyncio.Future[None]:
+            return original
+
+    try:
+        with pytest.raises(DeadlineCleanupIncomplete):
+            if close_result:
+                await voice_turn_module._close(Closer(), deadlines=guard, protected_tasks=())
+            else:
+                await voice_turn_module._await_untrusted(
+                    original, deadlines=guard, protected_tasks=()
+                )
+        for observer in guard._quarantine_snapshot():
+            observer.cancel()
+        await asyncio.sleep(0)
+        assert not original.done()
+        assert not original.cancelled()
+        drain = tracker.seal_turn(binding)
+        lease.finish_body()
+        with pytest.raises(RuntimeError, match="operation_pending"):
+            drain.require_drained()
+        original.set_result(None)
+        await drain.wait(deadline=asyncio.get_running_loop().time() + 1)
+    finally:
+        if not original.done():
+            original.set_result(None)
+        lease.finish_body()
 
 
 class _Clock:

@@ -73,6 +73,13 @@ RECORD_ROOT_KEY = b"R" * 32
 PROFILE_ROOT_KEY = b"P" * 32
 
 
+@pytest.fixture(autouse=True)
+def _file_mechanics_restore_projection(monkeypatch):
+    from tuntun_core.adapters.sqlcipher import restore_ownership
+
+    monkeypatch.setattr(restore_ownership, "project_restore_closure_in_tx", lambda tx, **kw: False)
+
+
 class _PresenceVerifier:
     async def verify_and_consume(
         self,

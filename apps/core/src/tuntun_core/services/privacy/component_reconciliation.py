@@ -3,10 +3,17 @@ from __future__ import annotations
 import hmac
 from collections.abc import Mapping
 from dataclasses import dataclass
-from typing import Literal, Protocol
+from typing import TYPE_CHECKING, Literal, Protocol, cast
 from uuid import UUID, uuid5
 
 from tuntun_contracts.reachy import SafetyReceipt
+
+if TYPE_CHECKING:
+    from .observations import (
+        PrivacyObservationOperation,
+        PrivacyObservationRequestHandle,
+        PrivacyObservationStore,
+    )
 
 PrivacyAckName = Literal[
     "reachy",
@@ -225,7 +232,12 @@ class ReachyPrivacyAckAdapter:
 
 
 class PrivacyComponentReconciler:
-    def __init__(self, ports: Mapping[PrivacyAckName, PrivacyComponentAckPort]) -> None:
+    def __init__(
+        self,
+        ports: Mapping[PrivacyAckName, PrivacyComponentAckPort],
+        *,
+        observations: PrivacyObservationStore | None = None,
+    ) -> None:
         seen: set[PrivacyAckName] = set()
         normalized: dict[PrivacyAckName, PrivacyComponentAckPort] = {}
         for raw_code in ports:
@@ -240,6 +252,7 @@ class PrivacyComponentReconciler:
         if seen != ACK_NAME_SET:
             raise ValueError("privacy_component_ack_ports_missing")
         self._ports = normalized
+        self._observations = observations
 
     @property
     def registered_ack_names(self) -> tuple[PrivacyAckName, ...]:
@@ -248,6 +261,8 @@ class PrivacyComponentReconciler:
     async def reconcile(
         self,
         request: PrivacyComponentAckRequest,
+        *,
+        observation_operation: PrivacyObservationOperation | None = None,
     ) -> PrivacyComponentAckReceipt:
         if type(request) is not PrivacyComponentAckRequest:
             raise TypeError("privacy component ack request must be exact")
@@ -255,6 +270,20 @@ class PrivacyComponentReconciler:
             port = self._ports[request.component_code]
         except KeyError as error:
             raise RuntimeError("privacy_component_ack_port_missing") from error
+        request_handle = (
+            self._observations.request_started(
+                cast("PrivacyObservationOperation", observation_operation),
+                request,
+            )
+            if self._observations is not None
+            else None
+        )
         receipt = await port.acknowledge_privacy_component(request)
         require_component_receipt_matches_request(request, receipt)
+        if self._observations is not None:
+            self._observations.acknowledgement_received(
+                cast("PrivacyObservationRequestHandle", request_handle),
+                request,
+                receipt,
+            )
         return receipt

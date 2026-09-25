@@ -12,7 +12,10 @@ from sqlalchemy.exc import IntegrityError
 from tuntun_contracts.actions import ActionBinding
 from tuntun_contracts.audit import AuditDraft
 from tuntun_contracts.base import Commitment
+from tuntun_contracts.budget import BudgetSettlementRequest
 from tuntun_contracts.policy import AssuranceLevel, AuthContext
+from tuntun_contracts.provider import RouteAuthorization
+from tuntun_contracts.search import SearchRouteAuthorization
 from tuntun_core.adapters.sqlcipher.local_guest_disclosure import (
     LOCAL_GUEST_DISCLOSURE_COMMITMENT_PURPOSE,
     local_guest_disclosure_authority_commitment,
@@ -42,8 +45,12 @@ from tuntun_core.domain.profile import (
     ProfileClass,
     RequestEnrollment,
 )
+from tuntun_core.services.budget.evidence import BudgetEvidenceQuarantined
 from tuntun_core.services.identity.consent import ConsentDenied
 from tuntun_core.services.identity.face_enrollment import FaceTemplateCiphertext
+from tuntun_core.services.identity.subject_revocation_handlers import (
+    ProviderRevocationEvidenceQuarantined,
+)
 from tuntun_core.services.providers.route_authorization import (
     _parse_persisted_route_envelope,
 )
@@ -77,14 +84,62 @@ class _FacadeFactory:
         return self._factory(cast(AsyncUnitOfWorkProtocol, uow))
 
 
+class _BudgetFacadeFactory(_FacadeFactory):
+    def __init__(
+        self,
+        factory: Callable[[AsyncUnitOfWorkProtocol], object],
+        settlement: BudgetSettlementInTransactionPort,
+    ) -> None:
+        super().__init__(factory)
+        self._settlement = settlement
+
+    def requires_settlement_authority(self, settlement: object) -> bool:
+        return self._settlement is settlement
+
+
 class AuditCommitmentPort(Protocol):
     def commit_private(self, purpose: str, payload: bytes) -> Commitment: ...
+
+
+class BudgetSettlementInTransactionPort(Protocol):
+    def settle_in_transaction(
+        self,
+        tx: UnitOfWorkProtocol,
+        request: BudgetSettlementRequest,
+        now: datetime,
+    ) -> object: ...
+
+    def require_settlement_in_transaction(
+        self,
+        tx: UnitOfWorkProtocol,
+        request: BudgetSettlementRequest,
+    ) -> object: ...
+
+    def require_releasable_in_transaction(
+        self,
+        tx: UnitOfWorkProtocol,
+        request: BudgetSettlementRequest,
+    ) -> str: ...
+
+    def require_released_in_transaction(
+        self,
+        tx: UnitOfWorkProtocol,
+        request: BudgetSettlementRequest,
+    ) -> None: ...
+
+    async def freeze_evidence_quarantine(
+        self,
+        request: BudgetSettlementRequest,
+        now: datetime,
+        reason: str,
+    ) -> None: ...
 
 
 def task1_identity_repository_facades(
     clock: ClockCallable,
     audit_commitments: AuditCommitmentPort,
 ) -> Mapping[str, _FacadeFactory]:
+    del clock
     return {
         "profiles": _FacadeFactory(lambda uow: SqlProfileRepository(uow, audit_commitments)),
         "consent_receipts": _FacadeFactory(
@@ -104,11 +159,17 @@ def task1_identity_repository_facades(
         ),
         "subject_revocation_outbox": _FacadeFactory(SubjectRevocationOutboxUnitOfWorkFacade),
         "subject_revocation_effects": _FacadeFactory(SubjectRevocationEffectUnitOfWorkFacade),
-        "provider_calls": _FacadeFactory(
-            lambda uow: SqlProviderCallsRevocationRepository(uow, clock)
-        ),
-        "budget_reservations": _FacadeFactory(
-            lambda uow: SqlBudgetReservationsRevocationRepository(uow, clock)
+    }
+
+
+def task1_revocation_accounting_repository_facades(
+    clock: ClockCallable,
+    settlement: BudgetSettlementInTransactionPort,
+) -> Mapping[str, _FacadeFactory]:
+    return {
+        "provider_calls": _BudgetFacadeFactory(
+            lambda uow: SqlProviderCallsRevocationRepository(uow, clock, settlement),
+            settlement,
         ),
     }
 
@@ -117,6 +178,12 @@ def _row_to_dict(row: object | None) -> dict[str, object] | None:
     if row is None:
         return None
     return dict(cast(_RowMappingSource, row)._mapping)
+
+
+def _row_to_items(row: object | None) -> tuple[tuple[str, object], ...] | None:
+    if row is None:
+        return None
+    return tuple(cast(_RowMappingSource, row)._mapping.items())
 
 
 def _bool_int(value: object) -> bool:
@@ -631,16 +698,16 @@ class SqlProfileRepository:
             raise RuntimeError("profile_insert_lost_ownership")
 
     async def get(self, subject_id: UUID) -> Profile:
-        row = await self._uow.run_sync(
-            lambda tx: _row_to_dict(
+        items = await self._uow.run_sync(
+            lambda tx: _row_to_items(
                 tx.exec_driver_sql(
                     "SELECT * FROM subjects WHERE id=?", (str(subject_id),)
                 ).fetchone()
             )
         )
-        if row is None:
+        if items is None:
             raise KeyError(subject_id)
-        return _profile_from_row(row)
+        return _profile_from_row(dict(items))
 
     async def get_scoped(self, household_id: UUID, subject_id: UUID) -> Profile:
         profile = await self.get(subject_id)
@@ -732,15 +799,24 @@ class SqlProfileRepository:
         expected_version: int,
         encrypted_persona_traits: bytes | None,
         now: object,
+        *,
+        encrypted_display_label: bytes,
     ) -> Profile:
         timestamp = utc_storage(cast(datetime, now))
         row = await self._uow.run_sync(
             lambda tx: _row_to_dict(
                 tx.exec_driver_sql(
-                    "UPDATE subjects SET encrypted_persona_traits=?,version=version+1,"
-                    "updated_at=? WHERE id=? AND version=? AND active=1 "
+                    "UPDATE subjects SET encrypted_display_label=?,"
+                    "encrypted_persona_traits=?,version=version+1,updated_at=? "
+                    "WHERE id=? AND version=? AND active=1 "
                     "RETURNING *",
-                    (encrypted_persona_traits, timestamp, str(subject_id), expected_version),
+                    (
+                        encrypted_display_label,
+                        encrypted_persona_traits,
+                        timestamp,
+                        str(subject_id),
+                        expected_version,
+                    ),
                 ).fetchone()
             )
         )
@@ -865,8 +941,8 @@ class SqlConsentReceiptRepository:
         )
 
     async def latest(self, subject_id: UUID, purpose: ConsentPurpose) -> ConsentReceipt | None:
-        row = await self._uow.run_sync(
-            lambda tx: _row_to_dict(
+        items = await self._uow.run_sync(
+            lambda tx: _row_to_items(
                 tx.exec_driver_sql(
                     "SELECT * FROM consent_receipts WHERE subject_id=? AND purpose=? "
                     "ORDER BY created_at DESC LIMIT 1",
@@ -874,7 +950,7 @@ class SqlConsentReceiptRepository:
                 ).fetchone()
             )
         )
-        return None if row is None else _consent_from_row(row)
+        return None if items is None else _consent_from_row(dict(items))
 
     async def latest_for_update(
         self,
@@ -2121,9 +2197,15 @@ class NetworkRevocationSummary:
 
 
 class SqlProviderCallsRevocationRepository:
-    def __init__(self, uow: AsyncUnitOfWorkProtocol, clock: ClockCallable) -> None:
+    def __init__(
+        self,
+        uow: AsyncUnitOfWorkProtocol,
+        clock: ClockCallable,
+        settlement: BudgetSettlementInTransactionPort,
+    ) -> None:
         self._uow = uow
         self._clock = clock
+        self._settlement = settlement
 
     async def reconcile_revoked_subject_once(
         self,
@@ -2136,7 +2218,12 @@ class SqlProviderCallsRevocationRepository:
     ) -> NetworkRevocationSummary:
         now = self._clock()
         reservation_ids = await self._uow.run_sync(
-            lambda tx: _close_and_settle_revoked_subject_provider_calls(tx, subject_id, now)
+            lambda tx: finalize_revoked_subject_provider_calls_in_transaction(
+                tx,
+                subject_id,
+                now,
+                self._settlement,
+            )
         )
         return NetworkRevocationSummary(
             reservation_ids,
@@ -2153,33 +2240,16 @@ class SqlProviderCallsRevocationRepository:
         )
 
 
-class SqlBudgetReservationsRevocationRepository:
-    def __init__(self, uow: AsyncUnitOfWorkProtocol, clock: ClockCallable) -> None:
-        self._uow = uow
-        self._clock = clock
-
-    async def settle_conservative_once(
-        self,
-        reservation_ids: tuple[UUID, ...],
-        *,
-        idempotency_key: UUID,
-    ) -> None:
-        del idempotency_key
-        if not reservation_ids:
-            return
-        now = utc_storage(self._clock())
-        for reservation_id in reservation_ids:
-
-            def settle(tx: UnitOfWorkProtocol, item: UUID = reservation_id) -> int:
-                return _settle_budget_reservation(tx, item, now)
-
-            await self._uow.run_sync(settle)
-
-
 class SqlProviderCallsRevocationPort:
-    def __init__(self, uow_factory: IdentityUnitOfWorkFactory, clock: ClockCallable) -> None:
+    def __init__(
+        self,
+        uow_factory: IdentityUnitOfWorkFactory,
+        clock: ClockCallable,
+        settlement: BudgetSettlementInTransactionPort,
+    ) -> None:
         self._uow_factory = uow_factory
         self._clock = clock
+        self._settlement = settlement
 
     async def reconcile_revoked_subject_once(
         self,
@@ -2191,15 +2261,35 @@ class SqlProviderCallsRevocationPort:
         idempotency_key: UUID,
     ) -> NetworkRevocationSummary:
         now = self._clock()
+        quarantine: ProviderRevocationEvidenceQuarantined | None = None
         async with self._uow_factory() as uow:
-            reservation_ids = await uow.run_sync(
-                lambda tx: _close_and_settle_revoked_subject_provider_calls(
-                    tx,
-                    subject_id,
-                    now,
+            try:
+                reservation_ids = await uow.run_sync(
+                    lambda tx: finalize_revoked_subject_provider_calls_in_transaction(
+                        tx,
+                        subject_id,
+                        now,
+                        self._settlement,
+                    )
                 )
+            except ProviderRevocationEvidenceQuarantined as error:
+                await uow.rollback()
+                quarantine = error
+                reservation_ids = ()
+            except BaseException:
+                await uow.rollback()
+                raise
+            else:
+                await uow.commit()
+        if quarantine is not None:
+            if type(quarantine.request) is not BudgetSettlementRequest:
+                raise TypeError("provider_revocation_quarantine_request_invalid")
+            await self._settlement.freeze_evidence_quarantine(
+                quarantine.request,
+                now,
+                quarantine.reason_code,
             )
-            await uow.commit()
+            raise PermissionError(quarantine.reason_code) from quarantine
         return NetworkRevocationSummary(
             reservation_ids,
             DownstreamEffectReceipt(
@@ -2214,164 +2304,168 @@ class SqlProviderCallsRevocationPort:
             reservations_settled_atomically=True,
         )
 
-
-class SqlBudgetReservationsRevocationPort:
-    def __init__(self, uow_factory: IdentityUnitOfWorkFactory, clock: ClockCallable) -> None:
-        self._uow_factory = uow_factory
-        self._clock = clock
-
-    async def settle_conservative_once(
+    async def freeze_evidence_quarantine(
         self,
-        reservation_ids: tuple[UUID, ...],
-        *,
-        idempotency_key: UUID,
+        request: object,
+        now: datetime,
+        reason_code: str,
     ) -> None:
-        del idempotency_key
-        if not reservation_ids:
-            return
-        now = utc_storage(self._clock())
-        async with self._uow_factory() as uow:
-            for reservation_id in reservation_ids:
-
-                def settle(tx: UnitOfWorkProtocol, item: UUID = reservation_id) -> int:
-                    return _settle_budget_reservation(tx, item, now)
-
-                await uow.run_sync(settle)
-            await uow.commit()
+        if type(request) is not BudgetSettlementRequest:
+            raise TypeError("provider_revocation_quarantine_request_invalid")
+        await self._settlement.freeze_evidence_quarantine(request, now, reason_code)
 
 
-def _settle_budget_reservation(
-    tx: UnitOfWorkProtocol,
-    reservation_id: UUID,
-    settled_at: str,
-) -> int:
-    return tx.exec_driver_sql(
-        "UPDATE budget_reservations SET state='settled',"
-        "transport_phase='finished',charged_micros_sgd=reserved_micros_sgd,"
-        "settled_at=? WHERE id=? AND state IN ('reserved','sent')",
-        (settled_at, str(reservation_id)),
-    ).rowcount
-
-
-def _close_and_settle_revoked_subject_provider_calls(
+def finalize_revoked_subject_provider_calls_in_transaction(
     tx: UnitOfWorkProtocol,
     subject_id: UUID,
     now: datetime,
-) -> tuple[UUID, ...]:
-    reservation_ids = _close_revoked_subject_provider_calls(tx, subject_id, now)
-    settled_at = utc_storage(now)
-    for reservation_id in reservation_ids:
-        _require_conservative_reservation_settlement(tx, reservation_id, settled_at)
-    return reservation_ids
-
-
-def _require_conservative_reservation_settlement(
-    tx: UnitOfWorkProtocol,
-    reservation_id: UUID,
-    settled_at: str,
-) -> None:
-    changed = _settle_budget_reservation(tx, reservation_id, settled_at)
-    if changed == 1:
-        return
-    row = tx.exec_driver_sql(
-        "SELECT state,transport_phase,reserved_micros_sgd,charged_micros_sgd,settled_at "
-        "FROM budget_reservations WHERE id=?",
-        (str(reservation_id),),
-    ).fetchone()
-    if row is None:
-        raise RuntimeError("provider_budget_reservation_settlement_unproven")
-    state, phase, reserved, charged, recorded_settled_at = row
-    try:
-        reserved_int = int(str(reserved)) if reserved is not None else None
-        charged_int = int(str(charged)) if charged is not None else None
-    except ValueError:
-        raise RuntimeError("provider_budget_reservation_settlement_unproven") from None
-    if (
-        str(state) == "settled"
-        and str(phase) == "finished"
-        and recorded_settled_at is not None
-        and charged_int is not None
-        and reserved_int is not None
-        and charged_int == reserved_int
-    ):
-        return
-    raise RuntimeError("provider_budget_reservation_settlement_unproven")
-
-
-def _close_revoked_subject_provider_calls(
-    tx: UnitOfWorkProtocol,
-    subject_id: UUID,
-    now: datetime,
+    settlement: BudgetSettlementInTransactionPort,
 ) -> tuple[UUID, ...]:
     rows = tx.exec_driver_sql(
         "SELECT call.id,call.authorization_id,call.budget_reservation_id,"
-        "call.attempt_id,call.transport_phase,setting.key,setting.value_json,"
+        "call.request_id,call.attempt_id,call.provider,call.model,call.category,"
+        "call.outcome,call.transport_phase,setting.key,setting.value_json,"
         "search_setting.key,search_setting.value_json "
         "FROM provider_calls AS call "
         "LEFT JOIN runtime_settings AS setting "
         "ON setting.key=('route.authorization.' || call.authorization_id) "
         "LEFT JOIN runtime_settings AS search_setting "
-        "ON search_setting.key=('search.route.authorization.' || call.authorization_id) "
-        "WHERE call.outcome='started'",
+        "ON search_setting.key=('search.route.authorization.' || call.authorization_id)",
     ).fetchall()
-    network_started: list[UUID] = []
+    accounted: list[UUID] = []
     for (
         call_id,
         authorization_id,
         reservation_id,
+        request_id,
         attempt_id,
+        provider,
+        model,
+        category,
+        outcome,
         phase,
         setting_key,
         raw,
         search_setting_key,
         search_raw,
     ) in rows:
-        if (setting_key is None) == (search_setting_key is None):
+        if setting_key is None and search_setting_key is None:
+            if outcome == "started":
+                raise RuntimeError("provider_route_authority_metadata_corrupt")
+            continue
+        if setting_key is not None and search_setting_key is not None:
             raise RuntimeError("provider_route_authority_metadata_corrupt")
         if setting_key is not None and type(raw) is not str:
             raise RuntimeError("provider_route_authority_metadata_corrupt")
         if search_setting_key is not None and type(search_raw) is not str:
             raise RuntimeError("provider_route_authority_metadata_corrupt")
+        route: RouteAuthorization | SearchRouteAuthorization
         try:
             if setting_key is not None:
                 envelope = _parse_persisted_route_envelope(raw)
-                route_subject_id = envelope.route.subject_id
-                route_authorization_id = envelope.route.authorization_id
+                route = envelope.route
+                route_subject_id = route.subject_id
+                route_authorization_id = route.authorization_id
             else:
-                search_route = _parse_persisted_search_route(search_raw)
-                route_subject_id = search_route.subject_id
-                route_authorization_id = search_route.route_authorization_id
+                route = _parse_persisted_search_route(search_raw)
+                route_subject_id = route.subject_id
+                route_authorization_id = route.route_authorization_id
         except PermissionError:
             raise RuntimeError("provider_route_authority_metadata_corrupt") from None
-        if str(route_authorization_id) != str(authorization_id):
+        expected_category = {
+            "cloud_stt": "stt",
+            "cloud_reasoning": "llm",
+            "cloud_tts": "tts",
+            "web_search": "web_search",
+        }.get(route.purpose)
+        if (
+            str(route_authorization_id) != authorization_id
+            or str(route.request_id) != request_id
+            or str(route.attempt_id) != attempt_id
+            or str(route.budget_reservation_id) != reservation_id
+            or route.provider != provider
+            or route.model != model
+            or expected_category != category
+        ):
             raise RuntimeError("provider_route_authority_metadata_corrupt")
         if route_subject_id != subject_id:
             continue
-        if phase == "claim_begun":
+        if outcome == "started" and phase == "claim_begun":
+            request = BudgetSettlementRequest(
+                reservation_id=route.budget_reservation_id,
+                attempt_id=route.attempt_id,
+            )
+            try:
+                proven_call_id = settlement.require_releasable_in_transaction(tx, request)
+            except BudgetEvidenceQuarantined as error:
+                raise ProviderRevocationEvidenceQuarantined(
+                    request,
+                    error.reason_code,
+                ) from error
+            if proven_call_id != str(call_id):
+                raise RuntimeError("provider_budget_reservation_release_unproven")
             _release_revoked_unsent_provider_call_reservation(
                 tx,
-                call_id=call_id,
+                call_id=proven_call_id,
                 reservation_id=reservation_id,
                 attempt_id=attempt_id,
                 now=now,
             )
             continue
-        elif phase in {"marked_sent", "network_invocation_starting"}:
-            outcome = "ambiguous"
-            if reservation_id is None:
-                raise RuntimeError("provider_route_authority_metadata_corrupt")
+        if outcome == "started" and phase in {"marked_sent", "network_invocation_starting"}:
             try:
-                network_started.append(UUID(str(reservation_id)))
-            except ValueError:
-                raise RuntimeError("provider_route_authority_metadata_corrupt") from None
-        else:
+                request = BudgetSettlementRequest(
+                    reservation_id=route.budget_reservation_id,
+                    attempt_id=route.attempt_id,
+                )
+                settlement.settle_in_transaction(tx, request, now)
+            except BudgetEvidenceQuarantined as error:
+                raise ProviderRevocationEvidenceQuarantined(
+                    request,
+                    error.reason_code,
+                ) from error
+            except OverflowError as error:
+                raise ProviderRevocationEvidenceQuarantined(
+                    request,
+                    "budget_total_invalid_unknown_overage",
+                ) from error
+            accounted.append(route.budget_reservation_id)
+            continue
+        if outcome in {"succeeded", "failed", "cancelled", "ambiguous"} and phase == "finished":
+            request = BudgetSettlementRequest(
+                reservation_id=route.budget_reservation_id,
+                attempt_id=route.attempt_id,
+            )
+            try:
+                reservation_state = tx.exec_driver_sql(
+                    "SELECT state FROM budget_reservations WHERE id=? AND attempt_id=?",
+                    (str(request.reservation_id), str(request.attempt_id)),
+                ).scalar_one_or_none()
+                if reservation_state == "settled":
+                    settlement.require_settlement_in_transaction(tx, request)
+                    accounted.append(route.budget_reservation_id)
+                elif reservation_state == "released":
+                    settlement.require_released_in_transaction(tx, request)
+                elif reservation_state in {"reserved", "sent"}:
+                    settlement.settle_in_transaction(tx, request, now)
+                    accounted.append(route.budget_reservation_id)
+                else:
+                    raise PermissionError("budget_terminal_settlement_unproven")
+            except BudgetEvidenceQuarantined as error:
+                raise ProviderRevocationEvidenceQuarantined(
+                    request,
+                    error.reason_code,
+                ) from error
+            except OverflowError as error:
+                raise ProviderRevocationEvidenceQuarantined(
+                    request,
+                    "budget_total_invalid_unknown_overage",
+                ) from error
+            continue
+        if outcome == "started":
             raise RuntimeError("provider_call_transport_phase_unknown")
-        tx.exec_driver_sql(
-            "UPDATE provider_calls SET outcome=?,transport_phase='finished',finished_at=? "
-            "WHERE id=? AND outcome='started' AND transport_phase=?",
-            (outcome, utc_storage(now), str(call_id), str(phase)),
-        )
-    return tuple(network_started)
+        raise RuntimeError("provider_call_transport_phase_unknown")
+    return tuple(accounted)
 
 
 def _release_revoked_unsent_provider_call_reservation(
@@ -2388,25 +2482,34 @@ def _release_revoked_unsent_provider_call_reservation(
     attempt_id_text = str(attempt_id)
     call_id_text = str(call_id)
     reservation = tx.exec_driver_sql(
-        "SELECT state,gateway_ordering_version,transport_phase,outcome "
+        "SELECT state,gateway_ordering_version,transport_phase,outcome,"
+        "request_id,provider,model,category,charged_micros_sgd,settled_at,reconciled_at "
         "FROM budget_reservations WHERE id=? AND attempt_id=?",
         (reservation_id_text, attempt_id_text),
     ).fetchone()
     calls = tx.exec_driver_sql(
         "SELECT id,gateway_ordering_version,transport_phase,outcome,"
+        "request_id,provider,model,category,"
         "provider_usage_json,provider_usage_receipt_key_id,"
         "provider_usage_receipt_hmac_b64 "
         "FROM provider_calls WHERE budget_reservation_id=? AND attempt_id=?",
         (reservation_id_text, attempt_id_text),
     ).fetchall()
+    ledger_count = tx.exec_driver_sql(
+        "SELECT COUNT(*) FROM cost_ledger WHERE reservation_id=?",
+        (reservation_id_text,),
+    ).scalar_one()
     proven = (
         reservation is not None
         and tuple(reservation[:3]) == ("reserved", 1, "claim_begun")
         and reservation[3] in {"allow", "allow_soft_warning"}
+        and all(value is None for value in reservation[8:])
         and len(calls) == 1
         and str(calls[0][0]) == call_id_text
         and tuple(calls[0][1:4]) == (1, "claim_begun", "started")
-        and all(value is None for value in calls[0][4:])
+        and tuple(reservation[4:8]) == tuple(calls[0][4:8])
+        and all(value is None for value in calls[0][8:])
+        and ledger_count == 0
     )
     if not proven:
         raise RuntimeError("provider_budget_reservation_release_unproven")

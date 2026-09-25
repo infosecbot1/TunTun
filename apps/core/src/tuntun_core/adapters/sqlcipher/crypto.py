@@ -44,6 +44,7 @@ class RecordContext(ContractModel):
         "memory_embeddings",
         "recovery_sensitive_values",
         "action_proposals",
+        "prepared_mutations",
     ]
     row_id: UUID
     purpose: Literal[
@@ -54,13 +55,18 @@ class RecordContext(ContractModel):
         "memory-embedding",
         "recovery-sensitive",
         "action-proposal",
+        "prepared-mutation-display",
     ]
     schema_version: Literal["1.0"]
     profile_version: Annotated[int | None, Field(default=None, ge=1)] = None
+    proposal_id: UUID | None = None
+    admin_session_id: UUID | None = None
 
-    @field_validator("household_id", "row_id")
+    @field_validator("household_id", "row_id", "proposal_id", "admin_session_id")
     @classmethod
-    def exact_uuid_type(cls, value: UUID) -> UUID:
+    def exact_uuid_type(cls, value: UUID | None) -> UUID | None:
+        if value is None:
+            return value
         if type(value) is not UUID:
             raise ValueError("record context identifiers must be exact UUID values")
         return value
@@ -72,26 +78,43 @@ class RecordContext(ContractModel):
                 self.table == "subjects"
                 and self.purpose in {"profile-display-label", "profile-persona-traits"}
                 and self.profile_version is not None
+                and self.proposal_id is None
+                and self.admin_session_id is None
             )
             or (
                 self.table == "biometric_templates"
                 and self.purpose in {"face-template", "voice-template"}
                 and self.profile_version is None
+                and self.proposal_id is None
+                and self.admin_session_id is None
             )
             or (
                 self.table == "memory_embeddings"
                 and self.purpose == "memory-embedding"
                 and self.profile_version is None
+                and self.proposal_id is None
+                and self.admin_session_id is None
             )
             or (
                 self.table == "recovery_sensitive_values"
                 and self.purpose == "recovery-sensitive"
                 and self.profile_version is None
+                and self.proposal_id is None
+                and self.admin_session_id is None
             )
             or (
                 self.table == "action_proposals"
                 and self.purpose == "action-proposal"
                 and self.profile_version is None
+                and self.proposal_id is None
+                and self.admin_session_id is None
+            )
+            or (
+                self.table == "prepared_mutations"
+                and self.purpose == "prepared-mutation-display"
+                and self.profile_version is None
+                and self.proposal_id is not None
+                and self.admin_session_id is not None
             )
         )
         if not valid:
@@ -113,6 +136,10 @@ class RecordContext(ContractModel):
         }
         if self.profile_version is not None:
             fields["profile_version"] = self.profile_version
+        if self.proposal_id is not None:
+            fields["proposal_id"] = self.proposal_id
+        if self.admin_session_id is not None:
+            fields["admin_session_id"] = self.admin_session_id
         return canonical_mapping_bytes(fields)
 
 
@@ -186,6 +213,8 @@ class RecordCipher:
             purpose=context.purpose,
             schema_version=context.schema_version,
             profile_version=context.profile_version,
+            proposal_id=context.proposal_id,
+            admin_session_id=context.admin_session_id,
         )
 
     @staticmethod

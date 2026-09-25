@@ -454,6 +454,26 @@ class _ProductionLabelAuditReader:
         )
 
 
+class _PrivacyRequestRecordAuditReader:
+    async def list_records(
+        self,
+        query: AuditRetentionViewQuery,
+    ) -> AuditRetentionResult:
+        del query
+        return AuditRetentionResult(
+            records=(
+                _record(
+                    actor_pseudonym="privacy-shield",
+                    resource_pseudonym=f"resource:pseudonym:v1:{SAFE_RESOURCE_TOKEN}",
+                    action_code="privacy.post_response.request_recorded",
+                    reason_code="privacy_post_response:queued_job",
+                    retention_class="privacy_receipt",
+                ),
+            ),
+            chain_health=_chain(),
+        )
+
+
 class _MixedProductionAuditReader:
     async def list_records(
         self,
@@ -856,6 +876,22 @@ async def test_audit_retention_accepts_real_writer_labels_and_safe_pseudonym_for
         "privacy_post_response:queued_job",
     ]
     rendered = _render(view)
+    for sentinel in SENTINELS:
+        assert sentinel not in rendered
+
+
+@pytest.mark.asyncio
+async def test_audit_retention_preserves_privacy_request_record_without_private_payload() -> None:
+    view = await AuditRetentionViewService(
+        reader=_PrivacyRequestRecordAuditReader(),
+        clock=_Clock(),
+    ).view(AuditRetentionViewQuery(limit=25))
+
+    assert view.status == "available"
+    assert view.records[0].action_code == "privacy.post_response.request_recorded"
+    rendered = _render(view)
+    assert "payload" not in rendered
+    assert "canonical_body_json" not in rendered
     for sentinel in SENTINELS:
         assert sentinel not in rendered
 

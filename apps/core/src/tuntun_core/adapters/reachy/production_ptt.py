@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import asyncio
 from collections.abc import AsyncIterator, Awaitable, Callable, Coroutine
-from contextlib import AbstractAsyncContextManager, asynccontextmanager
+from contextlib import AbstractAsyncContextManager, asynccontextmanager, suppress
 from dataclasses import dataclass
 from typing import Any, Protocol, runtime_checkable
 from uuid import UUID, uuid4, uuid5
@@ -32,6 +32,7 @@ from tuntun_core.services.poc.ports import (
     ProviderCancellationPort,
     VoiceTurnPort,
 )
+from tuntun_core.services.poc.ptt_execution import PttExecutionPhase
 from tuntun_core.services.poc.session_supervisor import CorePttSessionSupervisor
 
 _RUN_OPERATION_NAMESPACE = UUID("b949d21b-e00e-5197-bb3f-2d0ca30a5b7c")
@@ -64,12 +65,14 @@ class ReachyLiveVoiceTurn:
     pipeline: VoiceTurnPort
     provider_cancellation: ProviderCancellationPort
     finalizer: Callable[[PttSessionOutcome | None], Awaitable[None]]
+    execution: PttExecutionPhase | None = None
 
     def __post_init__(self) -> None:
         if (
             not isinstance(self.pipeline, VoiceTurnPort)
             or not isinstance(self.provider_cancellation, ProviderCancellationPort)
             or not callable(self.finalizer)
+            or (self.execution is not None and type(self.execution) is not PttExecutionPhase)
         ):
             raise ValueError("invalid Reachy live voice turn")
 
@@ -408,6 +411,8 @@ class ReachyA05TalkRuntime:
                 if type(candidate) is not ReachyLiveVoiceTurn:
                     raise ReachyTalkError
                 live_voice = candidate
+                if live_voice.execution is not None:
+                    live_voice.execution.begin_execution()
                 if live_voice.pipeline.clock is not clock:
                     raise ReachyTalkError
                 pipeline = live_voice.pipeline
@@ -424,6 +429,7 @@ class ReachyA05TalkRuntime:
                 pipeline=pipeline,
                 provider_cancellation=provider_cancellation,
                 clock=clock,
+                execution=live_voice.execution if live_voice is not None else None,
             )
             outcome = await supervisor.run(turn_id)
         except asyncio.CancelledError as error:
@@ -444,65 +450,201 @@ class ReachyA05TalkRuntime:
         except BaseException as error:
             failure = error
         finally:
-            if live_voice is not None:
-                try:
-                    await live_voice.finalize(outcome if failure is None else None)
-                except asyncio.CancelledError as error:
-                    if failure is None:
-                        failure = error
-                    else:
-                        failure.add_note("additional live provider cleanup cancellation")
-                except (OSError, PermissionError, RuntimeError, TypeError, ValueError):
-                    if failure is None:
-                        failure = ReachyTalkError()
-                    else:
-                        failure.add_note("additional live provider cleanup failure")
-                except BaseException as error:
-                    if failure is None:
-                        failure = error
-                    else:
-                        failure.add_note("additional live provider cleanup failure")
-            if bridge is not None:
-                try:
-                    await bridge.close()
-                except asyncio.CancelledError as error:
-                    if failure is None:
-                        failure = error
-                    else:
-                        failure.add_note("additional Reachy SSH cleanup cancellation")
-                except (OSError, PermissionError, RuntimeError, TypeError, ValueError):
-                    if failure is None:
-                        failure = ReachyTalkError()
-                    else:
-                        failure.add_note("additional Reachy SSH cleanup failure")
-                except BaseException as error:
-                    if failure is None:
-                        failure = error
-                    else:
-                        failure.add_note("additional Reachy SSH cleanup failure")
-            if safety_binding_entered and safety_binding is not None:
-                try:
-                    await safety_binding.__aexit__(None, None, None)
-                except asyncio.CancelledError as error:
-                    if failure is None:
-                        failure = error
-                    else:
-                        failure.add_note("additional live PTT safety release cancellation")
-                except (OSError, PermissionError, RuntimeError, TypeError, ValueError):
-                    if failure is None:
-                        failure = ReachyTalkError()
-                    else:
-                        failure.add_note("additional live PTT safety release failure")
-                except BaseException as error:
-                    if failure is None:
-                        failure = error
-                    else:
-                        failure.add_note("additional live PTT safety release failure")
+            outcome, failure = await _close_live_voice_execution(live_voice, outcome, failure)
+            cleanup_error, cleanup_cancellation = await _run_turn_cleanup_uninterrupted(
+                live_voice=live_voice,
+                outcome=outcome if failure is None else None,
+                bridge=bridge,
+                safety_binding=safety_binding,
+                safety_binding_entered=safety_binding_entered,
+            )
+            if failure is not None:
+                _attach_turn_cleanup_failure(failure, cleanup_error)
+                if cleanup_cancellation is not None:
+                    _add_cleanup_note(failure, "additional Reachy turn cleanup cancellation")
+            elif cleanup_cancellation is not None:
+                _attach_turn_cleanup_failure(cleanup_cancellation, cleanup_error)
+                failure = cleanup_cancellation
+            elif cleanup_error is not None:
+                failure = cleanup_error
         if failure is not None:
             raise failure from None
         if type(outcome) is not PttSessionOutcome:
             raise ReachyTalkError
         return outcome
+
+
+def _add_cleanup_note(error: BaseException, note: str) -> None:
+    """Diagnostics must never replace a failure or interrupt remaining cleanup."""
+    with suppress(BaseException):
+        BaseException.add_note(error, note)
+
+
+async def _close_live_voice_execution(
+    live_voice: ReachyLiveVoiceTurn | None,
+    outcome: PttSessionOutcome | None,
+    failure: BaseException | None,
+) -> tuple[PttSessionOutcome | None, BaseException | None]:
+    if live_voice is None or live_voice.execution is None:
+        return outcome, failure
+    close_failure: BaseException | None
+    try:
+        report = await live_voice.execution.close_execution()
+    except BaseException as error:
+        close_failure = error
+    else:
+        if report.seal_requested and outcome is PttSessionOutcome.COMPLETED:
+            outcome = PttSessionOutcome.CANCELLED
+        close_failure = report.cancellation if report.cancellation is not None else report.error
+    if close_failure is not None:
+        if failure is None:
+            failure = close_failure
+        else:
+            _add_cleanup_note(failure, "additional PTT execution close failure")
+    return outcome, failure
+
+
+async def _run_turn_cleanup_uninterrupted(
+    *,
+    live_voice: ReachyLiveVoiceTurn | None,
+    outcome: PttSessionOutcome | None,
+    bridge: SshPttBridge | None,
+    safety_binding: AbstractAsyncContextManager[None] | None,
+    safety_binding_entered: bool,
+) -> tuple[BaseException | None, asyncio.CancelledError | None]:
+    coroutine = _cleanup_turn(
+        live_voice=live_voice,
+        outcome=outcome,
+        bridge=bridge,
+        safety_binding=safety_binding,
+        safety_binding_entered=safety_binding_entered,
+    )
+    creation_error: BaseException | None = None
+    try:
+        cleanup = asyncio.create_task(coroutine, name="reachy-ptt-turn-cleanup")
+    except BaseException as error:
+        coroutine.close()
+        if isinstance(error, Exception):
+            creation_error = ReachyTalkError()
+            _add_cleanup_note(creation_error, "Reachy turn cleanup task creation failure")
+        else:
+            creation_error = error
+        fallback = _cleanup_turn(
+            live_voice=live_voice,
+            outcome=outcome,
+            bridge=bridge,
+            safety_binding=safety_binding,
+            safety_binding_entered=safety_binding_entered,
+        )
+        try:
+            cleanup = asyncio.Task(
+                fallback,
+                loop=asyncio.get_running_loop(),
+                name="reachy-ptt-turn-cleanup",
+            )
+        except BaseException as fallback_error:
+            fallback.close()
+            if isinstance(creation_error, Exception) and not isinstance(
+                fallback_error,
+                Exception,
+            ):
+                return fallback_error, None
+            if isinstance(creation_error, Exception):
+                _add_cleanup_note(creation_error, "additional Reachy cleanup owner failure")
+            return creation_error, None
+
+    cancellation: asyncio.CancelledError | None = None
+    while not cleanup.done():
+        try:
+            await asyncio.shield(cleanup)
+        except asyncio.CancelledError as error:
+            if cancellation is None:
+                cancellation = error
+        except BaseException:
+            pass
+    try:
+        cleanup_error = cleanup.result()
+    except BaseException as error:
+        cleanup_error = error
+    if creation_error is not None:
+        _attach_turn_cleanup_failure(creation_error, cleanup_error)
+        cleanup_error = creation_error
+    return cleanup_error, cancellation
+
+
+async def _cleanup_turn(
+    *,
+    live_voice: ReachyLiveVoiceTurn | None,
+    outcome: PttSessionOutcome | None,
+    bridge: SshPttBridge | None,
+    safety_binding: AbstractAsyncContextManager[None] | None,
+    safety_binding_entered: bool,
+) -> BaseException | None:
+    primary: BaseException | None = None
+    if live_voice is not None:
+        try:
+            await live_voice.finalize(outcome)
+        except asyncio.CancelledError as error:
+            if primary is None:
+                primary = error
+            else:
+                _add_cleanup_note(primary, "additional live provider cleanup cancellation")
+        except (OSError, PermissionError, RuntimeError, TypeError, ValueError):
+            if primary is None:
+                primary = ReachyTalkError()
+            else:
+                _add_cleanup_note(primary, "additional live provider cleanup failure")
+        except BaseException as error:
+            if primary is None:
+                primary = error
+            else:
+                _add_cleanup_note(primary, "additional live provider cleanup failure")
+    if bridge is not None:
+        try:
+            await bridge.close()
+        except asyncio.CancelledError as error:
+            if primary is None:
+                primary = error
+            else:
+                _add_cleanup_note(primary, "additional Reachy SSH cleanup cancellation")
+        except (OSError, PermissionError, RuntimeError, TypeError, ValueError):
+            if primary is None:
+                primary = ReachyTalkError()
+            else:
+                _add_cleanup_note(primary, "additional Reachy SSH cleanup failure")
+        except BaseException as error:
+            if primary is None:
+                primary = error
+            else:
+                _add_cleanup_note(primary, "additional Reachy SSH cleanup failure")
+    if safety_binding_entered and safety_binding is not None:
+        try:
+            await safety_binding.__aexit__(None, None, None)
+        except asyncio.CancelledError as error:
+            if primary is None:
+                primary = error
+            else:
+                _add_cleanup_note(primary, "additional live PTT safety release cancellation")
+        except (OSError, PermissionError, RuntimeError, TypeError, ValueError):
+            if primary is None:
+                primary = ReachyTalkError()
+            else:
+                _add_cleanup_note(primary, "additional live PTT safety release failure")
+        except BaseException as error:
+            if primary is None:
+                primary = error
+            else:
+                _add_cleanup_note(primary, "additional live PTT safety release failure")
+    return primary
+
+
+def _attach_turn_cleanup_failure(
+    primary: BaseException,
+    cleanup_error: BaseException | None,
+) -> None:
+    if cleanup_error is None:
+        return
+    _add_cleanup_note(primary, "additional Reachy turn cleanup failure")
 
 
 def _run_operation_id(

@@ -4,10 +4,12 @@ import asyncio
 import base64
 import os
 from collections.abc import Mapping
+from contextlib import suppress
 from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
-from typing import TYPE_CHECKING, Any, cast
+from threading import RLock
+from typing import TYPE_CHECKING, Any, Protocol, cast
 from uuid import UUID, uuid4
 
 import rfc8785
@@ -33,11 +35,9 @@ from tuntun_core.adapters.keychain.provider import (
     validate_secret_value,
 )
 from tuntun_core.adapters.sqlcipher.async_unit_of_work import AsyncUnitOfWorkFactory
-from tuntun_core.bootstrap.action_memory import ActionMemoryRuntime
-from tuntun_core.bootstrap.container import (
-    build_task1_identity_container,
-    build_task1_sqlcipher_uow_factory,
-)
+from tuntun_core.bootstrap.action_memory import ActionEvidenceRuntime
+from tuntun_core.bootstrap.container import build_task1_sqlcipher_uow_factory
+from tuntun_core.domain.profile import ConsentPurpose, ConsentReceipt
 from tuntun_core.services.actions.parameter_binding import (
     ActionBindingVerifier,
     ActionParameterBindingVerifier,
@@ -45,11 +45,14 @@ from tuntun_core.services.actions.parameter_binding import (
 from tuntun_core.services.actions.receipts import ActionReceiptValidator
 from tuntun_core.services.auth.local import LocalAuthenticationService
 from tuntun_core.services.budget.evidence import BudgetEvidenceService
+from tuntun_core.services.identity.consent import ConsentReadService
 from tuntun_core.services.identity.runtime import (
+    HmacReceiptSigner,
     SecretProviderTask1IdentityKeyProvider,
     Task1IdentityKeyBundle,
 )
 from tuntun_core.services.policy.action_registry import ActionRegistry
+from tuntun_core.services.transactions.identity_uow import IdentityUnitOfWorkFactory
 
 from scripts.evidence import (
     Clock,
@@ -61,8 +64,19 @@ from scripts.evidence import (
     release_evidence_key_spec_for_service,
     verify_keychain_signer_registry_binding,
 )
+from scripts.release_async import drain
 
 if TYPE_CHECKING:
+    from scripts.approve_family_review import (
+        FamilyReviewApprovalRequest,
+        FamilyReviewBindingContext,
+        PersistedFamilyReviewApprovalService,
+    )
+    from scripts.approve_latency_deviation import PersistedLatencyDeviationReceiptVerifier
+    from scripts.approve_p1r0 import P1R0ApprovalRequest, PersistedP1R0ApprovalService
+    from scripts.release_action_approval import PersistedReleaseActionReceiptVerifier
+    from scripts.release_evidence_async import AsyncEvidenceVerification
+    from scripts.release_evidence_gate import VerificationDependencies
     from scripts.run_acceptance import (
         AcceptanceArtifactRoots,
         AcceptanceEvidenceBinding,
@@ -70,6 +84,7 @@ if TYPE_CHECKING:
         EvidenceSigner,
         ProductionAcceptanceMeasurements,
     )
+    from scripts.verify_p1r0 import P1R0BindingContext
 
 COMPOSITION_CONFIG_ENV = "TUNTUN_RELEASE_CEREMONY_CONFIG"
 
@@ -93,6 +108,22 @@ class _MutableClock:
 class _SystemUtcClock:
     def now(self) -> datetime:
         return datetime.now(UTC)
+
+
+class _FamilyConsentLookup(Protocol):
+    async def require_current(
+        self,
+        subject_id: UUID,
+        purpose: ConsentPurpose,
+        at: datetime,
+    ) -> ConsentReceipt: ...
+
+
+class _FamilyConsentRuntime(Protocol):
+    @property
+    def consents(self) -> _FamilyConsentLookup: ...
+
+    async def aclose(self) -> None: ...
 
 
 @dataclass(frozen=True, slots=True)
@@ -122,12 +153,40 @@ class _ProductionAcceptanceArtifacts:
 
 
 @dataclass(slots=True)
+class _PartialReleaseRuntime:
+    """Retain acquired resources until construction or owned cleanup completes."""
+
+    engine: Engine
+    factory: AsyncUnitOfWorkFactory | None = None
+    construction_error: BaseException | None = None
+    closed: bool = False
+
+    async def aclose(self) -> None:
+        if self.closed:
+            return
+        try:
+            if self.factory is not None:
+                if not self.factory._closed:
+                    await self.factory.aclose()
+                if not self.factory._closed:
+                    raise RuntimeError("release runtime factory shutdown incomplete")
+            self.engine.dispose()
+        except BaseException as error:
+            if self.construction_error is not None:
+                self.construction_error.add_note(
+                    f"partial release runtime cleanup failed: {type(error).__name__}: {error}"
+                )
+            raise
+        self.closed = True
+
+
+@dataclass(slots=True)
 class _ReleaseRuntime:
     engine: Engine
     factory: AsyncUnitOfWorkFactory
     authentication: LocalAuthenticationService
-    action_memory: ActionMemoryRuntime
-    consents: object
+    action_memory: ActionEvidenceRuntime
+    consents: ConsentReadService
     keys: Task1IdentityKeyBundle
     clock: _MutableClock
     closed: bool = False
@@ -135,27 +194,30 @@ class _ReleaseRuntime:
     async def aclose(self) -> None:
         if self.closed:
             return
-        try:
-            try:
-                await self.factory.aclose()
-            except RuntimeError as error:
-                if "belongs to another event loop" not in str(error):
-                    raise
-        finally:
-            self.engine.dispose()
-            self.closed = True
+        if not self.factory._closed:
+            await self.factory.aclose()
+        if not self.factory._closed:
+            raise RuntimeError("release runtime factory shutdown incomplete")
+        self.engine.dispose()
+        self.closed = True
 
 
 class _PersistedFamilyConsentReceiptVerifier:
     """Reopen the same current guardian receipt at stage start and verification time."""
 
-    def __init__(self, consents: object, clock: Clock) -> None:
-        if not callable(getattr(consents, "require_current", None)) or not callable(
-            getattr(clock, "now", None)
+    def __init__(self, runtime: _FamilyConsentRuntime, clock: Clock) -> None:
+        consents = getattr(runtime, "consents", None)
+        if (
+            not callable(getattr(runtime, "aclose", None))
+            or not callable(getattr(consents, "require_current", None))
+            or not callable(getattr(clock, "now", None))
         ):
             raise TypeError("production family consent verifier dependencies required")
-        self._consents = consents
+        self._runtime = runtime
+        self._consents: _FamilyConsentLookup = runtime.consents
         self._clock = clock
+        self._runner: asyncio.Runner | None = None
+        self._closed = False
 
     def verify(
         self,
@@ -165,8 +227,14 @@ class _PersistedFamilyConsentReceiptVerifier:
         purpose: str,
         at: datetime,
     ) -> None:
-        from tuntun_core.domain.profile import ConsentPurpose, ConsentReceipt
-
+        if self._closed:
+            raise PermissionError("family consent receipt rejected")
+        try:
+            asyncio.get_running_loop()
+        except RuntimeError:
+            pass
+        else:
+            raise PermissionError("family consent receipt rejected")
         if (
             type(receipt_id) is not UUID
             or receipt_id.int == 0
@@ -184,22 +252,22 @@ class _PersistedFamilyConsentReceiptVerifier:
         now = self._clock.now()
         if type(now) is not datetime or now.tzinfo is None or now.astimezone(UTC) < stage_start:
             raise PermissionError("family consent receipt rejected")
+        runner = self._require_runner()
         try:
-            with asyncio.Runner() as runner:
-                at_start = runner.run(
-                    self._consents.require_current(
-                        child_subject_id,
-                        ConsentPurpose.PRIVATE_BETA_CHILD_TRIAL,
-                        stage_start,
-                    )
+            at_start = runner.run(
+                self._consents.require_current(
+                    child_subject_id,
+                    ConsentPurpose.PRIVATE_BETA_CHILD_TRIAL,
+                    stage_start,
                 )
-                current = runner.run(
-                    self._consents.require_current(
-                        child_subject_id,
-                        ConsentPurpose.PRIVATE_BETA_CHILD_TRIAL,
-                        now.astimezone(UTC),
-                    )
+            )
+            current = runner.run(
+                self._consents.require_current(
+                    child_subject_id,
+                    ConsentPurpose.PRIVATE_BETA_CHILD_TRIAL,
+                    now.astimezone(UTC),
                 )
+            )
         except (KeyError, PermissionError, RuntimeError, TypeError, ValueError):
             raise PermissionError("family consent receipt rejected") from None
         if (
@@ -222,6 +290,41 @@ class _PersistedFamilyConsentReceiptVerifier:
             )
         ):
             raise PermissionError("family consent receipt rejected")
+
+    def close(self) -> None:
+        if self._closed:
+            return
+        try:
+            asyncio.get_running_loop()
+        except RuntimeError:
+            pass
+        else:
+            raise RuntimeError("family consent verifier close requires a synchronous context")
+        runner = self._require_runner()
+        shutdown_failed = False
+        try:
+            runner.run(self._runtime.aclose())
+        except BaseException:
+            shutdown_failed = True
+            raise
+        finally:
+            self._closed = True
+            if self._runner is runner:
+                self._runner = None
+            if shutdown_failed:
+                with suppress(BaseException):
+                    runner.close()
+            else:
+                runner.close()
+
+    def _require_runner(self) -> asyncio.Runner:
+        if self._closed:
+            raise PermissionError("family consent receipt rejected")
+        runner = self._runner
+        if runner is None:
+            runner = asyncio.Runner()
+            self._runner = runner
+        return runner
 
 
 class _StaticFileSecretProvider:
@@ -290,26 +393,154 @@ class ReleaseCeremonyComposition:
         self._registry_schema = self._path(self._str(raw, "signer_registry_schema"))
         self._registry_path = self._path(self._str(raw, "signer_registry"))
         self._registry: SignerRegistry | None = None
-        self._runtimes: list[_ReleaseRuntime] = []
+        self._runtimes: list[_ReleaseRuntime | _PartialReleaseRuntime] = []
         self._verifiers: list[object] = []
+        self._async_evidence_verifications: list[object] = []
+        self._close_lock = RLock()
+        self._async_close_task: asyncio.Task[None] | None = None
+        self._sync_close_started = False
+        self._sync_close_complete = False
+        self._sync_close_error: BaseException | None = None
+        self._registration_sealed = False
 
     @property
     def raw(self) -> Mapping[str, Any]:
         return self._raw
 
     def close(self) -> None:
-        while self._verifiers:
-            verifier = self._verifiers.pop()
+        try:
+            asyncio.get_running_loop()
+        except RuntimeError:
+            pass
+        else:
+            raise RuntimeError("release ceremony composition close requires a synchronous context")
+        with self._close_lock:
+            async_close = self._async_close_task
+            if async_close is not None:
+                if not async_close.done():
+                    raise RuntimeError("release ceremony asynchronous close is in progress")
+                async_close.result()
+                return
+            if self._sync_close_complete:
+                if self._sync_close_error is not None:
+                    raise self._sync_close_error
+                return
+            if self._sync_close_started:
+                raise RuntimeError("release ceremony synchronous close is in progress")
+            self._sync_close_started = True
+            self._registration_sealed = True
+        failures: list[BaseException] = []
+        for verification in reversed(tuple(self._async_evidence_verifications)):
+            try:
+                cast(Any, verification).close()
+            except BaseException as error:
+                failures.append(error)
+            else:
+                self._remove_owned(self._async_evidence_verifications, verification)
+        for verifier in reversed(tuple(self._verifiers)):
             close = getattr(verifier, "close", None)
-            if callable(close):
-                close()
+            try:
+                if callable(close):
+                    close()
+            except BaseException as error:
+                failures.append(error)
+            else:
+                self._remove_owned(self._verifiers, verifier)
 
         async def _close_all() -> None:
-            while self._runtimes:
-                runtime = self._runtimes.pop()
-                await runtime.aclose()
+            for runtime in reversed(tuple(self._runtimes)):
+                try:
+                    await runtime.aclose()
+                except BaseException as error:
+                    failures.append(error)
+                else:
+                    self._remove_owned(self._runtimes, runtime)
 
-        asyncio.run(_close_all())
+        try:
+            asyncio.run(_close_all())
+            self._raise_cleanup_failures(failures)
+        except BaseException as error:
+            with self._close_lock:
+                self._sync_close_error = error
+                self._sync_close_complete = True
+            raise
+        else:
+            with self._close_lock:
+                self._sync_close_complete = True
+
+    async def aclose(self) -> None:
+        loop = asyncio.get_running_loop()
+        with self._close_lock:
+            if self._sync_close_started:
+                if not self._sync_close_complete:
+                    raise RuntimeError("release ceremony synchronous close is in progress")
+                if self._sync_close_error is not None:
+                    raise self._sync_close_error
+                return
+            close_task = self._async_close_task
+            if close_task is None:
+                self._registration_sealed = True
+                close_task = loop.create_task(self._aclose_owned())
+                self._async_close_task = close_task
+            elif close_task.get_loop() is not loop:
+                if not close_task.done():
+                    raise RuntimeError("release ceremony close belongs to another event loop")
+                close_task.result()
+                return
+        await drain(close_task)
+
+    async def _aclose_owned(self) -> None:
+        failures: list[BaseException] = []
+        for verification in reversed(tuple(self._async_evidence_verifications)):
+            try:
+                await drain(cast(Any, verification).aclose())
+            except BaseException as error:
+                failures.append(error)
+            else:
+                self._remove_owned(self._async_evidence_verifications, verification)
+        for verifier in reversed(tuple(self._verifiers)):
+            async_close = getattr(verifier, "aclose", None)
+            close = getattr(verifier, "close", None)
+            try:
+                if callable(async_close):
+                    await drain(async_close())
+                elif callable(close):
+                    await drain(asyncio.to_thread(close))
+            except BaseException as error:
+                failures.append(error)
+            else:
+                self._remove_owned(self._verifiers, verifier)
+        for runtime in reversed(tuple(self._runtimes)):
+            try:
+                await drain(runtime.aclose())
+            except BaseException as error:
+                failures.append(error)
+            else:
+                self._remove_owned(self._runtimes, runtime)
+        self._raise_cleanup_failures(failures)
+
+    @staticmethod
+    def _remove_owned(resources: list[Any], resource: object) -> None:
+        for index, candidate in enumerate(resources):
+            if candidate is resource:
+                resources.pop(index)
+                return
+
+    @staticmethod
+    def _raise_cleanup_failures(failures: list[BaseException]) -> None:
+        if not failures:
+            return
+        cancellation = next(
+            (error for error in failures if isinstance(error, asyncio.CancelledError)),
+            None,
+        )
+        primary = failures[0] if cancellation is None else cancellation
+        additional = [error for error in failures if error is not primary]
+        for error in additional:
+            primary.add_note(
+                f"additional release ceremony cleanup failure: {type(error).__name__}: {error}"
+            )
+        raise primary
 
     def signer(
         self,
@@ -407,11 +638,10 @@ class ReleaseCeremonyComposition:
         self,
         *,
         current_candidate: tuple[str, str],
-    ) -> object:
+    ) -> PersistedLatencyDeviationReceiptVerifier:
         from scripts.approve_latency_deviation import PersistedLatencyDeviationReceiptVerifier
 
         runtime = self._release_runtime("latency_approval")
-        self._runtimes.append(runtime)
         verifier = PersistedLatencyDeviationReceiptVerifier(
             uow_factory=runtime.factory,
             proposals=cast(Any, runtime.action_memory.action_proposals),
@@ -426,7 +656,7 @@ class ReleaseCeremonyComposition:
             action_policy_version=ActionRegistry.default().version,
             current_candidate=current_candidate,
         )
-        self._verifiers.append(verifier)
+        self._register_verifier(verifier)
         return verifier
 
     def latency_approval_service(
@@ -441,7 +671,6 @@ class ReleaseCeremonyComposition:
 
         flow_runtime = self._release_runtime("latency_approval")
         verifier_runtime = self._release_runtime("latency_approval")
-        self._runtimes.extend((flow_runtime, verifier_runtime))
         approval = self._mapping(self._raw, "latency_approval")
         context = ProposalContext(
             household_id=UUID(self._str(approval, "household_id")),
@@ -464,7 +693,7 @@ class ReleaseCeremonyComposition:
             action_policy_version=ActionRegistry.default().version,
             current_candidate=current_candidate,
         )
-        self._verifiers.append(verifier)
+        self._register_verifier(verifier)
         flow = _ProductionLatencyActionFlow(
             runtime=flow_runtime,
             context=context,
@@ -486,7 +715,7 @@ class ReleaseCeremonyComposition:
         self,
         *,
         current_candidate: tuple[str, str],
-    ) -> object:
+    ) -> PersistedReleaseActionReceiptVerifier:
         return self._release_receipt_verifier(
             section="family_review_approval",
             action_name="release.family_stage.review",
@@ -495,20 +724,20 @@ class ReleaseCeremonyComposition:
             current_candidate=current_candidate,
         )
 
-    def family_consent_receipt_verifier(self) -> object:
+    def family_consent_receipt_verifier(self) -> _PersistedFamilyConsentReceiptVerifier:
         runtime = self._release_runtime("family_review_approval")
-        self._runtimes.append(runtime)
-        return _PersistedFamilyConsentReceiptVerifier(runtime.consents, _SystemUtcClock())
+        verifier = _PersistedFamilyConsentReceiptVerifier(runtime, _SystemUtcClock())
+        self._register_verifier(verifier)
+        return verifier
 
     def family_review_approval_service(
         self,
         *,
         current_candidate: tuple[str, str],
-    ) -> object:
+    ) -> PersistedFamilyReviewApprovalService:
         from scripts.approve_family_review import PersistedFamilyReviewApprovalService
 
         flow_runtime = self._release_runtime("family_review_approval")
-        self._runtimes.append(flow_runtime)
         flow = _ProductionReleaseActionFlow(
             runtime=flow_runtime,
             owner=self._owner_action_context("family_review_approval"),
@@ -521,7 +750,7 @@ class ReleaseCeremonyComposition:
             ),
         )
 
-    def family_review_binding_context(self) -> object:
+    def family_review_binding_context(self) -> FamilyReviewBindingContext:
         from scripts.approve_family_review import FamilyReviewBindingContext
 
         owner = self._owner_action_context("family_review_approval")
@@ -543,11 +772,10 @@ class ReleaseCeremonyComposition:
         self,
         *,
         current_candidate: tuple[str, str],
-    ) -> object:
+    ) -> PersistedP1R0ApprovalService:
         from scripts.approve_p1r0 import PersistedP1R0ApprovalService
 
         flow_runtime = self._release_runtime("p1r0_approval")
-        self._runtimes.append(flow_runtime)
         verifier = self._release_receipt_verifier(
             section="p1r0_approval",
             action_name="release.p1r0",
@@ -562,7 +790,24 @@ class ReleaseCeremonyComposition:
         )
         return PersistedP1R0ApprovalService(action_flow=flow, receipt_verifier=verifier)
 
-    def p1r0_binding_context(self) -> object:
+    def p1r0_receipt_verifier(
+        self,
+        *,
+        current_candidate: tuple[str, str],
+    ) -> PersistedReleaseActionReceiptVerifier:
+        """Build only the persisted P1R0 reader, without approval credentials."""
+
+        with self._close_lock:
+            self._require_registration_open()
+            return self._release_receipt_verifier(
+                section="p1r0_approval",
+                action_name="release.p1r0",
+                draft_type=ReleaseP1R0ActionDraft,
+                commitment_purposes=frozenset({"release.p1r0", "release.p1r0.evidence"}),
+                current_candidate=current_candidate,
+            )
+
+    def p1r0_binding_context(self) -> P1R0BindingContext:
         from scripts.verify_p1r0 import P1R0BindingContext
 
         owner = self._owner_action_context("p1r0_approval")
@@ -601,7 +846,7 @@ class ReleaseCeremonyComposition:
         *,
         current_candidate: tuple[str, str],
         now: datetime,
-    ) -> object:
+    ) -> VerificationDependencies:
         from scripts.acceptance_evidence_signing import AcceptanceEvidenceVerifier
         from scripts.release_evidence_gate import VerificationDependencies
 
@@ -625,6 +870,39 @@ class ReleaseCeremonyComposition:
             family_consent_receipt_verifier=self.family_consent_receipt_verifier(),
             expected_qualification_manifest_sha256=artifacts.qualification_sha256,
         )
+
+    def async_release_verification_dependencies(
+        self,
+        *,
+        current_candidate: tuple[str, str],
+        now: datetime,
+    ) -> AsyncEvidenceVerification:
+        """Register a lazy worker-owned child graph for asynchronous callers."""
+
+        from scripts.release_evidence_async import AsyncEvidenceVerification
+
+        child: dict[str, ReleaseCeremonyComposition] = {}
+
+        def build_dependencies() -> VerificationDependencies:
+            subgroup = ReleaseCeremonyComposition(self._config_path, self._raw)
+            child["composition"] = subgroup
+            return subgroup.release_verification_dependencies(
+                current_candidate=current_candidate,
+                now=now,
+            )
+
+        def close_subgroup() -> None:
+            subgroup = child.get("composition")
+            if subgroup is not None:
+                subgroup.close()
+                if child.get("composition") is subgroup:
+                    child.pop("composition")
+
+        verification = AsyncEvidenceVerification(build_dependencies, close_subgroup)
+        with self._close_lock:
+            self._require_registration_open()
+            self._async_evidence_verifications.append(verification)
+        return verification
 
     def production_acceptance_inputs(
         self,
@@ -793,11 +1071,10 @@ class ReleaseCeremonyComposition:
         draft_type: type[FamilyStageReviewActionDraft] | type[ReleaseP1R0ActionDraft],
         commitment_purposes: frozenset[str],
         current_candidate: tuple[str, str],
-    ) -> object:
+    ) -> PersistedReleaseActionReceiptVerifier:
         from scripts.release_action_approval import PersistedReleaseActionReceiptVerifier
 
         runtime = self._release_runtime(section)
-        self._runtimes.append(runtime)
         verifier = PersistedReleaseActionReceiptVerifier(
             uow_factory=runtime.factory,
             proposals=cast(Any, runtime.action_memory.action_proposals),
@@ -815,7 +1092,7 @@ class ReleaseCeremonyComposition:
             draft_type=draft_type,
             current_candidate=current_candidate,
         )
-        self._verifiers.append(verifier)
+        self._register_verifier(verifier)
         return verifier
 
     def _owner_action_context(self, section: str) -> _OwnerActionContext:
@@ -853,8 +1130,18 @@ class ReleaseCeremonyComposition:
         return approved_at.astimezone(UTC) + timedelta(seconds=seconds)
 
     def _release_runtime(self, section: str) -> _ReleaseRuntime:
+        with self._close_lock:
+            self._require_registration_open()
+            runtime = self._build_release_runtime(section)
+            self._runtimes.append(runtime)
+            return runtime
+
+    def _build_release_runtime(self, section: str) -> _ReleaseRuntime:
         from tuntun_core.adapters.sqlcipher.engine import create_sqlcipher_engine
-        from tuntun_core.bootstrap.action_memory import build_sqlcipher_action_memory_runtime
+        from tuntun_core.bootstrap.action_memory import (
+            build_sqlcipher_action_evidence_authentication,
+            build_sqlcipher_action_evidence_runtime,
+        )
 
         approval = self._mapping(self._raw, section)
         if approval.get("kind") != "local_passkey_sqlite":
@@ -877,41 +1164,58 @@ class ReleaseCeremonyComposition:
             )
         else:
             raise PermissionError("production release approval database is not configured")
+        partial = _PartialReleaseRuntime(engine)
+        self._runtimes.append(partial)
         try:
             clock = _MutableClock()
             keys = SecretProviderTask1IdentityKeyProvider(self._secret_provider).current_keys()
             factory = build_task1_sqlcipher_uow_factory(engine, clock, keys)
-            identity = build_task1_identity_container(
+            partial.factory = factory
+            authentication = build_sqlcipher_action_evidence_authentication(
                 factory,
                 clock,
                 keys,
-                action_authorities_installed=True,
             )
-            action_memory = build_sqlcipher_action_memory_runtime(
+            consents = ConsentReadService(
+                cast(IdentityUnitOfWorkFactory, factory),
+                HmacReceiptSigner(keys.receipt.root_key, key_id=keys.receipt.key_id),
+            )
+            action_memory = build_sqlcipher_action_evidence_runtime(
                 factory,
                 clock,
                 keys,
-                identity_services=identity.identity_services,
+                authentication=authentication,
                 budget_evidence=BudgetEvidenceService(
                     keys.receipt.root_key,
                     keys.receipt.key_id,
                     clock,
                 ),
             )
-            return _ReleaseRuntime(
+            runtime = _ReleaseRuntime(
                 engine=engine,
                 factory=factory,
-                authentication=cast(
-                    LocalAuthenticationService, identity.identity_services.authentication
-                ),
+                authentication=authentication,
                 action_memory=action_memory,
-                consents=identity.identity_services.consents,
+                consents=consents,
                 keys=keys,
                 clock=clock,
             )
-        except Exception:
-            engine.dispose()
+        except BaseException as error:
+            # The synchronous builder may run inside an active caller loop. Its
+            # composition finalizer owns async cleanup on that loop (or worker).
+            partial.construction_error = error
             raise
+        self._remove_owned(self._runtimes, partial)
+        return runtime
+
+    def _register_verifier(self, verifier: object) -> None:
+        with self._close_lock:
+            self._require_registration_open()
+            self._verifiers.append(verifier)
+
+    def _require_registration_open(self) -> None:
+        if self._registration_sealed:
+            raise RuntimeError("release ceremony composition is closing")
 
     def _path(self, value: str) -> Path:
         if type(value) is not str or not value:
@@ -974,10 +1278,24 @@ class _ProductionLatencyActionFlow:
         if type(request) is not LatencyDeviationApprovalRequest:
             raise TypeError("latency deviation approval request required")
         try:
-            return self._runner.run(self._execute(request))
+            return self._runner.run(self._execute_and_close(request))
         finally:
-            self._runner.run(self._runtime.aclose())
             self._runner.close()
+
+    async def _execute_and_close(self, request: Any) -> UUID:
+        try:
+            result = await self._execute(request)
+        except BaseException as primary:
+            try:
+                await drain(self._runtime.aclose())
+            except BaseException as cleanup_error:
+                primary.add_note(
+                    "additional latency flow cleanup failure: "
+                    f"{type(cleanup_error).__name__}: {cleanup_error}"
+                )
+            raise
+        await drain(self._runtime.aclose())
+        return result
 
     async def _execute(self, request: Any) -> UUID:
         runtime = self._runtime
@@ -1114,7 +1432,7 @@ class _ProductionReleaseActionFlow:
         if type(request) is not FamilyReviewApprovalRequest:
             raise TypeError("family review approval request required")
         with asyncio.Runner() as runner:
-            return runner.run(self._execute(request, expected_binding))
+            return runner.run(self._execute_and_close(request, expected_binding))
 
     async def execute_p1r0(
         self,
@@ -1125,9 +1443,32 @@ class _ProductionReleaseActionFlow:
 
         if type(request) is not P1R0ApprovalRequest:
             raise TypeError("P1R0 approval request required")
-        return await self._execute(request, expected_binding)
+        return await self._execute_and_close(request, expected_binding)
 
-    async def _execute(self, request: object, expected_binding: ActionBinding) -> object:
+    async def _execute_and_close(
+        self,
+        request: FamilyReviewApprovalRequest | P1R0ApprovalRequest,
+        expected_binding: ActionBinding,
+    ) -> object:
+        try:
+            result = await self._execute(request, expected_binding)
+        except BaseException as primary:
+            try:
+                await drain(self._runtime.aclose())
+            except BaseException as cleanup_error:
+                primary.add_note(
+                    "additional release action flow cleanup failure: "
+                    f"{type(cleanup_error).__name__}: {cleanup_error}"
+                )
+            raise
+        await drain(self._runtime.aclose())
+        return result
+
+    async def _execute(
+        self,
+        request: FamilyReviewApprovalRequest | P1R0ApprovalRequest,
+        expected_binding: ActionBinding,
+    ) -> object:
         from scripts.release_action_approval import ReleaseActionExecution
 
         if self._executed:
@@ -1237,7 +1578,7 @@ class _ProductionReleaseActionFlow:
 
     def _draft_for_request(
         self,
-        request: object,
+        request: FamilyReviewApprovalRequest | P1R0ApprovalRequest,
         expected_binding: ActionBinding,
     ) -> FamilyStageReviewActionDraft | ReleaseP1R0ActionDraft:
         from scripts.approve_family_review import FamilyReviewApprovalRequest

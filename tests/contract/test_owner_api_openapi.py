@@ -210,6 +210,148 @@ def test_owner_openapi_pins_array_query_serialization() -> None:
             assert parameter["explode"] is True
 
 
+def test_approval_display_literals_are_generated_consistently() -> None:
+    schemas = _document()["components"]["schemas"]
+    approval_filter = schemas["tuntun_core.api.owner_admin_dtos.ApprovalFilter"]["$defs"]
+    approval_list = schemas["tuntun_core.api.owner_admin_dtos.ApprovalListView"]["$defs"]
+
+    assert approval_filter["ApprovalRisk"]["enum"] == [
+        "low",
+        "medium",
+        "high",
+        "critical",
+        "unavailable",
+    ]
+    assert approval_filter["ApprovalState"]["enum"] == [
+        "pending",
+        "approved",
+        "rejected",
+        "expired",
+        "closed",
+    ]
+    assert approval_list["ApprovalSensitivityBand"]["enum"][-1] == "unavailable"
+    assert approval_list["ApprovalStorageImpact"]["enum"][-1] == "unavailable"
+    assert approval_list["ApprovalCountImpact"]["enum"][-1] == "unavailable"
+
+
+def test_memory_list_schema_is_opaque_only_while_detail_keeps_both_projections() -> None:
+    document = _document()
+    schemas = document["components"]["schemas"]
+    list_schema = schemas["tuntun_core.api.identity_memory_dtos.MemoryListView"]
+    list_item = list_schema["properties"]["items"]["items"]
+
+    assert list_item["$ref"].endswith("MemoryListView/$defs/OpaqueAdminMemoryView")
+    assert list_schema["properties"]["items"]["maxItems"] == 100
+    assert "MemoryBodyView" not in list_schema["$defs"]
+
+    detail_schema = schemas["tuntun_core.api.identity_memory_dtos.MemoryView"]
+    assert {item["$ref"].rsplit(".", maxsplit=1)[-1] for item in detail_schema["oneOf"]} == {
+        "MemoryBodyView",
+        "OpaqueAdminMemoryView",
+    }
+
+    opaque_schema = schemas["tuntun_core.api.identity_memory_dtos.OpaqueAdminMemoryView"]
+    assert set(opaque_schema["$defs"]["MemoryConsentHealthState"]["enum"]) == {
+        "blocked",
+        "current",
+        "review_due",
+        "stale",
+        "unavailable",
+    }
+    assert "unavailable" in opaque_schema["$defs"]["MemoryStorageBand"]["enum"]
+    assert "unavailable" in opaque_schema["$defs"]["MemoryCountBand"]["enum"]
+
+
+def test_owner_backup_list_openapi_exposes_only_optional_cursor_query() -> None:
+    document = _document()
+    operation = document["paths"]["/api/v1/backups"]["get"]
+
+    assert "requestBody" not in operation
+    parameters = operation["parameters"]
+    assert len(parameters) == 1
+    assert parameters[0]["name"] == "cursor"
+    assert parameters[0]["in"] == "query"
+    assert parameters[0]["required"] is False
+    cursor_schema = parameters[0]["schema"]
+    assert cursor_schema["default"] is None
+    assert cursor_schema["anyOf"][1] == {"type": "null"}
+    assert _resolve(document, cursor_schema["anyOf"][0]["$ref"]) == {
+        "maxLength": 512,
+        "minLength": 16,
+        "pattern": "^curh_v1_[A-Za-z0-9_]+$",
+        "type": "string",
+    }
+
+    list_schema = document["components"]["schemas"]["tuntun_core.api.lifecycle_dtos.BackupListView"]
+    summary = list_schema["$defs"]["BackupSummaryView"]
+    assert {"confirmation_label", "size_band", "chunk_count_band"}.issubset(summary["required"])
+    for field_name in ("confirmation_label", "size_band", "chunk_count_band"):
+        assert summary["properties"][field_name]["anyOf"][1] == {"type": "null"}
+
+    detail = document["components"]["schemas"]["tuntun_core.api.lifecycle_dtos.BackupView"]
+    for field_name in ("confirmation_label", "size_band", "chunk_count_band"):
+        assert "anyOf" not in detail["properties"][field_name]
+
+    generated = (_ROOT / "apps/admin/src/api/generated/admin-v1.ts").read_text(encoding="utf-8")
+    assert "owner_get_backups: {\n        parameters: {\n            query?: {" in generated
+    assert "confirmation_label:" in generated
+    assert 'BackupConfirmationLabel"] | null;' in generated
+
+
+def test_profile_mutation_openapi_keeps_exact_schemas_header_and_step_up() -> None:
+    document = _document()
+    expected_requests = {
+        ("delete", "/api/v1/profiles/{profile_id}"): "ProfileDeleteRequest",
+        ("post", "/api/v1/profiles/{profile_id}/exports"): "ProfileExportRequest",
+    }
+
+    for (method, path), request_name in expected_requests.items():
+        operation = document["paths"][path][method]
+        request_schema = operation["requestBody"]["content"]["application/json"]["schema"]
+        assert request_schema["$ref"].endswith(f".{request_name}")
+        assert [item for item in operation["parameters"] if item["name"] == "Idempotency-Key"] == [
+            {
+                "name": "Idempotency-Key",
+                "in": "header",
+                "required": True,
+                "schema": {"type": "string", "format": "uuid"},
+            }
+        ]
+        assert operation["responses"]["428"]["content"]["application/json"]["schema"][
+            "$ref"
+        ].endswith(".StepUpRequiredView")
+
+
+def test_consent_projection_openapi_is_closed_without_widening_mutation_receipts() -> None:
+    document = _document()
+    schemas = document["components"]["schemas"]
+    consent_list = schemas["tuntun_core.api.profile_consent_dtos.ConsentListView"]
+    consent_view = schemas["tuntun_core.api.profile_consent_dtos.ConsentView"]
+    receipt = schemas["tuntun_core.api.profile_consent_dtos.ConsentReceiptView"]
+    expected_projection_states = {
+        "authority_changed",
+        "expired",
+        "granted",
+        "missing",
+        "not_yet_valid",
+        "revoked",
+    }
+    expected_receipt_states = {"expired", "granted", "missing", "revoked"}
+
+    assert set(consent_list["$defs"]["ConsentListState"]["enum"]) == expected_projection_states
+    assert set(consent_view["$defs"]["ConsentListState"]["enum"]) == expected_projection_states
+    assert set(receipt["$defs"]["ConsentState"]["enum"]) == expected_receipt_states
+    assert consent_list["$defs"]["ConsentView"]["required"] == [
+        "purpose",
+        "state",
+        "display_text",
+        "updated_at",
+    ]
+    assert consent_view["required"] == ["purpose", "state", "display_text", "updated_at"]
+    assert consent_view["properties"]["updated_at"]["anyOf"][1] == {"type": "null"}
+    assert "default" not in consent_view["properties"]["updated_at"]
+
+
 def test_every_owner_openapi_reference_resolves() -> None:
     document = _document()
     references = tuple(_walk_refs(document))

@@ -29,6 +29,7 @@ from tuntun_contracts.speech import (
     SpeechChunk,
     TranscriptResult,
 )
+from tuntun_core.services.privacy.operation_lifetime import OperationAttachments
 from tuntun_core.services.providers.attempts import RetryPolicy
 from tuntun_core.services.providers.output_pipeline import (
     OutputContext,
@@ -158,6 +159,7 @@ class LiveCloudVoiceTurnPipeline:
         converter: AudioConverterPort,
         tts_source_format: AudioFormat,
         clock: MonotonicClock,
+        operation_attachments: OperationAttachments | None = None,
     ) -> None:
         if (
             not isinstance(stt, SpeechToTextPort)
@@ -179,7 +181,7 @@ class LiveCloudVoiceTurnPipeline:
         self._output_context = output_context
         self._converter = converter
         self._tts_source_format = tts_source_format
-        self._deadlines = DeadlineGuard(clock)
+        self._deadlines = DeadlineGuard(clock, operation_attachments=operation_attachments)
 
     @property
     def clock(self) -> MonotonicClock:
