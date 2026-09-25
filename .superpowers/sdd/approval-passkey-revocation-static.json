@@ -1,0 +1,24 @@
+{
+  "red": {
+    "chunk_id": "b20989",
+    "wall_time_seconds": 0.34325,
+    "exit_code": 1,
+    "original_token_count": 93,
+    "output": "Traceback (most recent call last):\n  File \"/private/tmp/tuntun-passkey-revocation.sBLi8h/verify.py\", line 26, in <module>\n    assert [a.arg for a in new.args.args] == [\"lockout_case\"], \"target still uses unowned migrated_database fixture\"\n           ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^\nAssertionError: target still uses unowned migrated_database fixture\n"
+  },
+  "initial": {
+    "chunk_id": "c8780f",
+    "wall_time_seconds": 0.39595325,
+    "exit_code": 1,
+    "original_token_count": 325,
+    "output": "PASS: exact SQL (20), original assertions, raises, helpers, single-factory owned shape\nF401 [*] `tests.identity_support.build_test_task1_accounting_factory` imported but unused\n   --> tests/integration/storage/test_production_owner_passkeys.py:101:5\n    |\n 99 | from tests.identity_support import (\n100 |     build_test_budget_guard,\n101 |     build_test_task1_accounting_factory,\n    |     ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^\n102 |     task1_test_identity_keys,\n103 | )\n    |\nhelp: Remove unused import: `tests.identity_support.build_test_task1_accounting_factory`\n    |\n100 |     build_test_budget_guard,\n    -     build_test_task1_accounting_factory,\n101 |     task1_test_identity_keys,\n    |\n\nFound 1 error.\n[*] 1 fixable with the `--fix` option.\nunformatted: File would be reformatted\n    --> tests/integration/storage/test_production_owner_passkeys.py:1029:16\n     |\n1028 |         assert runtime.action_proposals._uow_factory is case.factory\n     -         assert (\n     -             runtime.memory_proposals._authentication\n     -             is identity.identity_services.authentication\n     -         )\n1029 +         assert runtime.memory_proposals._authentication is identity.identity_services.authentication\n1030 |         harness = SimpleNamespace(\n     |\n\n1 file would be reformatted\n"
+  },
+  "final": {
+    "chunk_id": "d1f252",
+    "wall_time_seconds": 0.333141875,
+    "exit_code": 0,
+    "original_token_count": 69,
+    "output": "1 file reformatted\nAll checks passed!\n1 file already formatted\nPASS: exact SQL (20), original assertions, raises, helpers, single-factory owned shape\n394cd9708eb5231de5764d5fbbc66e9126dc2949548a1e502ef676db77c10c70  tests/integration/storage/test_production_owner_passkeys.py\n"
+  },
+  "verifier": "/private/tmp/tuntun-passkey-revocation.sBLi8h/verify.py"
+}

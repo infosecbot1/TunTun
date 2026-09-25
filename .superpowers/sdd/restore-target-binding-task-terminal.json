@@ -1,0 +1,146 @@
+{
+  "task": "restore-target-binding-implementation",
+  "workdir": "/Users/smishra9/Applications/funProj/Projec_TunTun/Project_TunTun/.worktrees/live-cloud-production-composition",
+  "beforeimage": {
+    "production": ".superpowers/sdd/restore-target-binding-task-before/apps/core/src/tuntun_core/adapters/sqlcipher/restore_ownership.py",
+    "production_sha256": "138f09db0f9bd91f88c9fbdf1c20ff5524f31b471464bf23eb1f65b0959acd8f",
+    "new_test_beforeimage": "absent"
+  },
+  "bounded_wrapper": "bounded() {\n  .venv/bin/python -c '\nimport os, signal, subprocess, sys\ndef interrupted(signum, frame):\n    raise KeyboardInterrupt\nsignal.signal(signal.SIGTERM, interrupted)\nchild_env = dict(os.environ, TMPDIR=\"/private/tmp\")\nchild = subprocess.Popen(sys.argv[1:], start_new_session=True, env=child_env)\ntry:\n    result = child.wait(timeout=180)\nexcept BaseException:\n    try:\n        os.killpg(child.pid, signal.SIGKILL)\n    except ProcessLookupError:\n        pass\n    child.wait(timeout=10)\n    raise\nraise SystemExit(result)\n' \"$@\"\n}",
+  "commands": [
+    {
+      "phase": "RED",
+      "command": "bounded .venv/bin/python -m pytest -q -p no:cacheprovider 'tests/integration/data_lifecycle/test_restore_target_binding.py::test_projection_binds_requested_database_on_its_original[wrong]' --tb=short",
+      "result": {
+        "chunk_id": "ecb5e2",
+        "exit_code": 1,
+        "wall_time_seconds": 6.439334,
+        "original_token_count": 409,
+        "output": "F                                                                        [100%]\n=================================== FAILURES ===================================\n_______ test_projection_binds_requested_database_on_its_original[wrong] ________\ntests/integration/data_lifecycle/test_restore_target_binding.py:150: in test_projection_binds_requested_database_on_its_original\n    assert caught is not None, (\nE   AssertionError: restore returned 'publication-receipt'; requested row=('unavailable', 0, None, None); other row=('closed_restore', 2, 'e2cecbdcf3323a301d73f5c2a13352a233bd066c9e45d92503f0e175adc5791b', '73f7f144-af62-4f95-9627-692a160bd6c2')\nE   assert None is not None\n=============================== warnings summary ===============================\n.venv/lib/python3.12/site-packages/langgraph/checkpoint/base/__init__.py:17\n  /Users/smishra9/Applications/funProj/Projec_TunTun/Project_TunTun/.worktrees/live-cloud-production-composition/.venv/lib/python3.12/site-packages/langgraph/checkpoint/base/__init__.py:17\n    from langgraph.checkpoint.serde.jsonplus import JsonPlusSerializer\n\n-- Docs: https://docs.pytest.org/en/stable/how-to/capture-warnings.html\n\n1 failed, 1 warning in 0.55s"
+      }
+    },
+    {
+      "phase": "GREEN_exact_RED_node",
+      "command": "bounded .venv/bin/python -m pytest -q -p no:cacheprovider 'tests/integration/data_lifecycle/test_restore_target_binding.py::test_projection_binds_requested_database_on_its_original[wrong]' --tb=short",
+      "result": {
+        "chunk_id": "e4c5ea",
+        "exit_code": 0,
+        "wall_time_seconds": 6.609288,
+        "original_token_count": 205,
+        "output": ".                                                                        [100%]\n\n1 passed, 1 warning in 0.55s"
+      }
+    },
+    {
+      "phase": "GREEN_new_matrix",
+      "command": "bounded .venv/bin/python -m pytest -q -p no:cacheprovider tests/integration/data_lifecycle/test_restore_target_binding.py --tb=short",
+      "result": {
+        "chunk_id": "59796b",
+        "exit_code": 0,
+        "wall_time_seconds": 5.530104,
+        "original_token_count": 205,
+        "output": "...                                                                      [100%]\n\n3 passed, 1 warning in 1.61s"
+      }
+    },
+    {
+      "phase": "compatibility_managed",
+      "command": "bounded .venv/bin/python -m pytest -q -p no:cacheprovider tests/integration/data_lifecycle/test_restore_ownership_projection.py::test_managed_success_returns_only_after_sql_closure tests/integration/data_lifecycle/test_restore_ownership_projection.py::test_managed_projection_failure_preserves_completed_restore_and_original_error tests/integration/data_lifecycle/test_restore_ownership_projection.py::test_known_old_schema_stays_old_and_externally_closed tests/integration/data_lifecycle/test_restore_ownership_projection.py::test_managed_repeated_cancellation_keeps_flock_until_real_projection_terminal tests/integration/data_lifecycle/test_restore_ownership_projection.py::test_projection_snapshot_failure_retains_original_before_allocation --tb=short",
+      "result": {
+        "chunk_id": "ba33d0",
+        "exit_code": 0,
+        "wall_time_seconds": 7.393507,
+        "original_token_count": 205,
+        "output": "...........................                                              [100%]\n\n27 passed, 1 warning in 4.36s"
+      }
+    },
+    {
+      "phase": "compatibility_direct",
+      "command": "bounded .venv/bin/python -m pytest -q -p no:cacheprovider tests/integration/cli/test_direct_restore_continuity.py::test_storage_restore_cli_fences_projects_and_finishes_local_scope tests/integration/cli/test_direct_restore_continuity.py::test_storage_restore_projection_failure_keeps_published_data_and_fence tests/integration/cli/test_direct_restore_continuity.py::test_direct_scope_cleanup_preserves_factory_error_before_engine_error --tb=short",
+      "result": {
+        "chunk_id": "e20a85",
+        "exit_code": 0,
+        "wall_time_seconds": 4.729295,
+        "original_token_count": 205,
+        "output": "...                                                                      [100%]\n\n3 passed, 1 warning in 1.70s"
+      }
+    },
+    {
+      "phase": "compatibility_fresh",
+      "command": "bounded .venv/bin/python -m pytest -q -p no:cacheprovider tests/integration/data_lifecycle/test_fresh_mac_restore_continuity.py::test_fresh_restore_fences_before_publish_and_returns_after_closure tests/integration/data_lifecycle/test_fresh_mac_restore_continuity.py::test_fresh_completed_import_survives_projection_failure tests/integration/data_lifecycle/test_fresh_mac_restore_continuity.py::test_fresh_scope_cleanup_preserves_first_error --tb=short",
+      "result": {
+        "chunk_id": "35adb1",
+        "exit_code": 0,
+        "wall_time_seconds": 6.173128,
+        "original_token_count": 205,
+        "output": ".......                                                                  [100%]\n\n7 passed, 1 warning in 2.93s"
+      }
+    },
+    {
+      "phase": "ruff_check_and_format_combined",
+      "command": "bounded .venv/bin/python -m ruff check --no-cache apps/core/src/tuntun_core/adapters/sqlcipher/restore_ownership.py tests/integration/data_lifecycle/test_restore_target_binding.py",
+      "result": {
+        "chunk_id": "870855",
+        "exit_code": 0,
+        "wall_time_seconds": 0.494856,
+        "original_token_count": 12,
+        "output": "All checks passed!\n2 files already formatted"
+      }
+    },
+    {
+      "phase": "ruff_format_check_combined_with_previous",
+      "command": "bounded .venv/bin/python -m ruff format --check --no-cache apps/core/src/tuntun_core/adapters/sqlcipher/restore_ownership.py tests/integration/data_lifecycle/test_restore_target_binding.py",
+      "result": {
+        "chunk_id": "870855",
+        "exit_code": 0,
+        "wall_time_seconds": 0.494856,
+        "original_token_count": 12,
+        "output": "All checks passed!\n2 files already formatted",
+        "capture_note": "This is the single combined exec response for both Ruff commands; it is not a separate terminal response."
+      }
+    },
+    {
+      "phase": "mypy_strict",
+      "command": "bounded env MYPYPATH=apps/core/src:apps/edge/src:packages/contracts/src:packages/privacy_atomic/src:packages/testing/src .venv/bin/python -m mypy --strict --no-incremental --cache-dir=/dev/null apps/core/src/tuntun_core/adapters/sqlcipher/restore_ownership.py",
+      "result": {
+        "chunk_id": null,
+        "exit_code": 0,
+        "wall_time_seconds": null,
+        "original_token_count": null,
+        "output": "pyproject.toml: note: unused section(s): module = ['LocalAuthentication']\nSuccess: no issues found in 1 source file",
+        "capture_note": "Observed in the standalone mypy exec response, but its raw response object/chunk identifier was not retained in the task artifact; this is a normalized summary, not a raw object."
+      }
+    }
+  ],
+  "final_hashes": {
+    "apps/core/src/tuntun_core/adapters/sqlcipher/restore_ownership.py": "6470ad68414920a3311581922ca489e1338f7986565784170108c997f95bd21e",
+    "tests/integration/data_lifecycle/test_restore_target_binding.py": "2be6625197ec42d33d816b445da8072bf6f501b33a6521886ebfd5631ff557ee"
+  },
+  "handles": {
+    "active_terminal_handles": [],
+    "owned_children_reaped": true,
+    "held_fixture_locks": false,
+    "write_stdin_handles": []
+  },
+  "evidence_integrity": {
+    "v1_historical_entries": [
+      "RED",
+      "GREEN_exact_RED_node",
+      "GREEN_new_matrix",
+      "compatibility_managed",
+      "compatibility_direct",
+      "compatibility_fresh",
+      "ruff_check_and_format_combined"
+    ],
+    "raw_response_objects_retained": [],
+    "normalized_summaries": [
+      "RED",
+      "GREEN_exact_RED_node",
+      "GREEN_new_matrix",
+      "compatibility_managed",
+      "compatibility_direct",
+      "compatibility_fresh",
+      "ruff_check_and_format_combined",
+      "mypy_strict"
+    ],
+    "note": "All v1 entries are historical normalized observations; they are not complete raw response objects. Some pytest warning blocks were abbreviated. No command used write_stdin or left a live session. Exact I1 raw response objects are in restore-target-binding-i1-terminal.json."
+  }
+}

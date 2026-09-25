@@ -1,0 +1,256 @@
+# Overview client validation: exact before-image review packet
+
+HEAD unchanged f779ee813929fdcf142d4adc681d2704c83f3a09; no Git writes.
+
+
+## apps/admin/src/api/owner-console-client.ts
+
+diff --git a/.superpowers/sdd/overview-client-validation-before/apps/admin/src/api/owner-console-client.ts b/apps/admin/src/api/owner-console-client.ts
+index fe60314..76b5df7 100644
+--- a/.superpowers/sdd/overview-client-validation-before/apps/admin/src/api/owner-console-client.ts
++++ b/apps/admin/src/api/owner-console-client.ts
+@@ -1532,33 +1532,36 @@ function isValidAdminRead(key: AdminReadKey, value: unknown): boolean {
+       );
+     case "budget":
+       return isOwnerBudgetView(value);
+     case "offline":
+       return isOwnerOfflineStatusView(value);
+     case "overview":
+       return (
+         hasExactKeys(value, [
+           "active_profile_count",
+           "consent_health",
+           "generated_at",
+           "pending_operation_count",
+           "profile_count",
+         ]) &&
+-        Number.isSafeInteger(value.active_profile_count) &&
+-        typeof value.consent_health === "string" &&
+-        typeof value.generated_at === "string" &&
+-        Number.isSafeInteger(value.pending_operation_count) &&
+-        Number.isSafeInteger(value.profile_count)
++        isBoundedSafeInteger(value.active_profile_count, 0, 16) &&
++        isBoundedSafeInteger(value.profile_count, 0, 16) &&
++        Number(value.active_profile_count) <= Number(value.profile_count) &&
++        isBoundedSafeInteger(value.pending_operation_count, 0, 128) &&
++        ["ok", "needs_attention", "unavailable"].includes(
++          value.consent_health as string,
++        ) &&
++        isAwareRfc3339Timestamp(value.generated_at)
+       );
+     case "passkeys":
+       return (
+         hasExactKeys(value, ["passkeys"]) &&
+         Array.isArray(value.passkeys) &&
+         value.passkeys.length <= 32 &&
+         value.passkeys.every(isPasskeyView)
+       );
+     case "privacy":
+       return isPrivacyView(value);
+     case "providers":
+       return isOwnerProviderListView(value);
+     case "reachy":
+       return isOwnerReachyStatusView(value);
+
+## apps/admin/src/api/owner-console-client.test.ts
+
+diff --git a/.superpowers/sdd/overview-client-validation-before/apps/admin/src/api/owner-console-client.test.ts b/apps/admin/src/api/owner-console-client.test.ts
+index 8620d90..2e926fd 100644
+--- a/.superpowers/sdd/overview-client-validation-before/apps/admin/src/api/owner-console-client.test.ts
++++ b/apps/admin/src/api/owner-console-client.test.ts
+@@ -104,28 +104,39 @@ function canonicalJson(value: unknown): string {
+   }
+   if (Array.isArray(value)) {
+     return `[${value.map((item) => canonicalJson(item)).join(",")}]`;
+   }
+   if (typeof value === "object" && value !== null) {
+     const record = value as Record<string, unknown>;
+     return `{${Object.keys(record)
+       .sort()
+       .map((key) => `${JSON.stringify(key)}:${canonicalJson(record[key])}`)
+       .join(",")}}`;
+   }
+   throw new TypeError("test fixture must be JSON");
+ }
+ 
++function overviewFixture(overrides: Record<string, unknown> = {}) {
++  return {
++    active_profile_count: 1,
++    consent_health: "ok",
++    generated_at: "2026-09-21T08:00:00Z",
++    pending_operation_count: 0,
++    profile_count: 1,
++    ...overrides,
++  };
++}
++
+ function session(marker = "t"): LoopbackSessionView {
+   return {
+     absolute_expires_at: "2026-08-27T10:00:00Z",
+     access_mode: "loopback",
+     csrf_token: null,
+     idle_expires_at: "2026-08-27T09:30:00Z",
+     loopback_token: marker.repeat(43),
+     proof_nonce: initialNonce,
+   };
+ }
+ 
+ function searchStatusFixture() {
+   return {
+     actual_cost_micro_sgd: 1_000,
+@@ -940,28 +951,155 @@ describe("owner console browser client", () => {
+     const client = createAdminApiClient({
+       baseOrigin: "http://127.0.0.1:4173",
+       initialSession: session(),
+       signProof: async () => "proof.signature",
+     });
+ 
+     await expect(client.read("overview")).rejects.toThrow(
+       "browser JSON is not canonical",
+     );
+     await expect(client.read("overview")).rejects.toThrow(
+       "overview response is invalid",
+     );
+   });
+ 
++  it("rejects overview values outside the generated DTO bounds and invariants", async () => {
++    Object.defineProperty(window, "location", {
++      configurable: true,
++      value: new URL("http://127.0.0.1:4173/"),
++    });
++    const invalid = [
++      overviewFixture({active_profile_count: -1}),
++      overviewFixture({active_profile_count: 17, profile_count: 17}),
++      overviewFixture({profile_count: -1, active_profile_count: 0}),
++      overviewFixture({profile_count: 17}),
++      overviewFixture({active_profile_count: 2, profile_count: 1}),
++      overviewFixture({pending_operation_count: -1}),
++      overviewFixture({pending_operation_count: 129}),
++      overviewFixture({consent_health: "current"}),
++      overviewFixture({consent_health: ""}),
++      overviewFixture({generated_at: ""}),
++      overviewFixture({generated_at: "not-a-date"}),
++      overviewFixture({generated_at: "2026-09-21T08:00:00"}),
++      overviewFixture({generated_at: "2026-02-30T08:00:00Z"}),
++    ];
++
++    for (const payload of invalid) {
++      const client = createAdminApiClient({
++        baseOrigin: "http://127.0.0.1:4173",
++        fetch: vi.fn().mockResolvedValueOnce(jsonResponse(200, payload, secondNonce)),
++        initialSession: session(),
++        signProof: async () => "proof.signature",
++      });
++      await expect(client.read("overview")).rejects.toThrow(
++        "overview response is invalid",
++      );
++    }
++  });
++
++  it("rejects overview count types and exact-key violations", async () => {
++    Object.defineProperty(window, "location", {
++      configurable: true,
++      value: new URL("http://127.0.0.1:4173/"),
++    });
++    const invalid: Record<string, unknown>[] = [];
++    for (const field of [
++      "active_profile_count",
++      "profile_count",
++      "pending_operation_count",
++    ]) {
++      for (const value of ["1", true, null]) {
++        invalid.push(overviewFixture({[field]: value}));
++      }
++    }
++    invalid.push(overviewFixture({consent_health: null}));
++    invalid.push(overviewFixture({consent_health: true}));
++    const missing = overviewFixture();
++    Reflect.deleteProperty(missing, "profile_count");
++    invalid.push(missing);
++    invalid.push(overviewFixture({debug: true}));
++
++    for (const payload of invalid) {
++      const client = createAdminApiClient({
++        baseOrigin: "http://127.0.0.1:4173",
++        fetch: vi.fn().mockResolvedValueOnce(jsonResponse(200, payload, secondNonce)),
++        initialSession: session(),
++        signProof: async () => "proof.signature",
++      });
++      await expect(client.read("overview")).rejects.toThrow(
++        "overview response is invalid",
++      );
++    }
++  });
++
++  it("retains the canonical JSON rejection for fractional and unsafe overview counts", async () => {
++    Object.defineProperty(window, "location", {
++      configurable: true,
++      value: new URL("http://127.0.0.1:4173/"),
++    });
++    for (const field of [
++      "active_profile_count",
++      "profile_count",
++      "pending_operation_count",
++    ]) {
++      for (const value of [1.5, Number.MAX_SAFE_INTEGER + 1]) {
++        const client = createAdminApiClient({
++          baseOrigin: "http://127.0.0.1:4173",
++          fetch: vi
++            .fn()
++            .mockResolvedValueOnce(
++              jsonResponse(200, overviewFixture({[field]: value}), secondNonce),
++            ),
++          initialSession: session(),
++          signProof: async () => "proof.signature",
++        });
++        await expect(client.read("overview")).rejects.toThrow(
++          "browser JSON number invalid",
++        );
++      }
++    }
++  });
++
++  it("accepts every bounded overview health and aware timestamp form", async () => {
++    Object.defineProperty(window, "location", {
++      configurable: true,
++      value: new URL("http://127.0.0.1:4173/"),
++    });
++    const valid = [
++      overviewFixture({active_profile_count: 0, profile_count: 0}),
++      overviewFixture({
++        active_profile_count: 16,
++        pending_operation_count: 128,
++        profile_count: 16,
++      }),
++      overviewFixture({consent_health: "needs_attention"}),
++      overviewFixture({consent_health: "unavailable"}),
++      overviewFixture({generated_at: "2026-09-21T16:00:00+08:00"}),
++      overviewFixture({generated_at: "2026-09-21T02:30:00-05:30"}),
++      overviewFixture({generated_at: "2028-02-29T08:00:00.123456Z"}),
++    ];
++
++    for (const payload of valid) {
++      const client = createAdminApiClient({
++        baseOrigin: "http://127.0.0.1:4173",
++        fetch: vi.fn().mockResolvedValueOnce(jsonResponse(200, payload, secondNonce)),
++        initialSession: session(),
++        signProof: async () => "proof.signature",
++      });
++      await expect(client.read("overview")).resolves.toEqual(payload);
++    }
++  });
++
+   it("accepts the generated profile list DTO shape instead of a generic item list", async () => {
+     Object.defineProperty(window, "location", {
+       configurable: true,
+       value: new URL("http://127.0.0.1:4173/"),
+     });
+     const profileList = {
+       next_cursor: null,
+       profiles: [
+         {
+           active: true,
+           consent_health: "ok",
+           display_label: "Adult subject A",
+           profile_class: "adult",
+           profile_id: "018f6d41-7b0d-7bb7-8c2a-64e7cbf2588f",

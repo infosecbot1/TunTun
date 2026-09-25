@@ -1,0 +1,40 @@
+{
+  "command": ".venv/bin/python -m pytest -q tests/integration/test_installed_guest_ptt_timer_isolation.py tests/integration/test_installed_guest_ptt_offline.py tests/unit/poc/test_installed_live_cloud_production.py tests/unit/poc/test_installed_live_cloud_composer_state.py tests/integration/identity/test_production_container_wiring.py tests/integration/timers tests/unit/timers tests/unit/offline/test_prompts.py tests/unit/actions/test_timer_action_provider.py tests/integration/providers/test_gateway_runtime_wiring.py tests/integration/reachy/test_production_composition.py tests/integration/privacy/test_runtime_observation_composition.py tests/integration/test_operational_runtime_composition.py tests/unit/poc/test_installed_live_cloud_admission.py tests/unit/poc/test_installed_live_cloud_context.py tests/integration/test_installed_live_cloud_context_sql.py --tb=short -m 'not live_cloud and not reachy_hardware'",
+  "chunks": [
+    {
+      "chunk_id": "b37aa8",
+      "wall_time_seconds": 1.000849333,
+      "session_id": 39727,
+      "original_token_count": 0,
+      "output": ""
+    },
+    {
+      "chunk_id": "ae1d48",
+      "wall_time_seconds": 5.001185625,
+      "session_id": 39727,
+      "original_token_count": 8,
+      "output": ".............................."
+    },
+    {
+      "chunk_id": "bd0506",
+      "wall_time_seconds": 5.003229167,
+      "session_id": 39727,
+      "original_token_count": 18,
+      "output": ".......................................... [ 21%]\n......................"
+    },
+    {
+      "chunk_id": "2b67a9",
+      "wall_time_seconds": 5.002611125,
+      "session_id": 39727,
+      "original_token_count": 41,
+      "output": ".................................................. [ 43%]\n........................................................................ [ 64%]\n........................"
+    },
+    {
+      "chunk_id": "8e9486",
+      "wall_time_seconds": 0.000009041,
+      "exit_code": 0,
+      "original_token_count": 320,
+      "output": "................................................ [ 86%]\n..............................................                           [100%]\n=============================== warnings summary ===============================\n.venv/lib/python3.12/site-packages/langgraph/checkpoint/base/__init__.py:17\n  /Users/smishra9/Applications/funProj/Projec_TunTun/Project_TunTun/.worktrees/live-cloud-production-composition/.venv/lib/python3.12/site-packages/langgraph/checkpoint/base/__init__.py:17: LangChainPendingDeprecationWarning: The default value of `allowed_objects` will change in a future version. Pass an explicit value (e.g., allowed_objects='messages' or allowed_objects='core') to suppress this warning.\n    from langgraph.checkpoint.serde.jsonplus import JsonPlusSerializer\n\n.venv/lib/python3.12/site-packages/_pytest/config/__init__.py:833\n  /Users/smishra9/Applications/funProj/Projec_TunTun/Project_TunTun/.worktrees/live-cloud-production-composition/.venv/lib/python3.12/site-packages/_pytest/config/__init__.py:833: PytestAssertRewriteWarning: Module already imported so cannot be rewritten; tests.fixtures.provider_routes\n    self.import_plugin(import_spec)\n\n-- Docs: https://docs.pytest.org/en/stable/how-to/capture-warnings.html\n334 passed, 2 warnings in 78.06s (0:01:18)\n"
+    }
+  ]
+}

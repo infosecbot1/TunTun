@@ -1,0 +1,73 @@
+--- .superpowers/sdd/owner-approval-reader-test-v3-before/tests/integration/test_owner_approval_http.py	2026-09-22 04:05:00
++++ tests/integration/test_owner_approval_http.py	2026-09-22 04:06:06
+@@ -31,7 +31,7 @@
+ from tuntun_core.api.middleware import OwnerApiBoundaryConfig
+ from tuntun_core.api.owner_admin_dtos import ApprovalFilter
+ from tuntun_core.api.owner_app import OwnerAppDependencies, create_owner_app
+-from tuntun_core.api.owner_auth import OwnerRequestContext
++from tuntun_core.api.owner_auth import LoopbackProofRequest, OwnerRequestContext
+ from tuntun_core.bootstrap.owner_mutations import (
+     OwnerProfileMutationRuntime,
+     build_owner_profile_mutation_runtime,
+@@ -158,6 +158,33 @@
+     return proof_key, login.json()["loopback_token"], login.json()["proof_nonce"]
+ 
+ 
++async def _verify_login(
++    sessions: Any,
++    proof_key: ec.EllipticCurvePrivateKey,
++    token: str,
++    nonce: str,
++) -> tuple[Any, str]:
++    canonical_url = support._HTTP_ORIGIN + _PATH
++    verification = await sessions.verify_once(
++        LoopbackProofRequest(
++            token=token,
++            proof=_proof(
++                proof_key,
++                method="GET",
++                url=canonical_url,
++                body=b"",
++                token=token,
++                nonce=nonce,
++                jti=str(uuid4()),
++            ),
++            method="GET",
++            canonical_url=canonical_url,
++            body=b"",
++        )
++    )
++    return verification.principal, verification.next_nonce
++
++
+ @asynccontextmanager
+ async def _runtime(
+     migrated_database: Any,
+@@ -218,7 +245,12 @@
+             headers={"Origin": support._HTTP_ORIGIN},
+         ) as client:
+             proof_key, token, nonce = await _login(client, passkey, household_id, owner_id)
+-            principal = await owner.auth.sessions.require_current_loopback_principal(token)
++            principal, nonce = await _verify_login(
++                owner.auth.sessions,
++                proof_key,
++                token,
++                nonce,
++            )
+             context = OwnerRequestContext(principal=principal)
+             yield _Runtime(
+                 client,
+@@ -307,7 +339,12 @@
+                 principal.household_id,
+                 principal.subject_id,
+             )
+-            http_principal = await owner.auth.sessions.require_current_loopback_principal(token)
++            http_principal, nonce = await _verify_login(
++                owner.auth.sessions,
++                proof_key,
++                token,
++                nonce,
++            )
+             runtime = _Runtime(
+                 client,
+                 proof_key,

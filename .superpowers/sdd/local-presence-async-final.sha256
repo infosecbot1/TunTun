@@ -1,0 +1,4 @@
+495ef2fc1efd29d3f63738f98ef33f99d40a687a78a0ba17fc2dbaf6ad9b9edb  apps/core/src/tuntun_core/services/auth/local_presence.py
+0f9540ce5415ec7f9723b7a3568768832d65e545fcc20c7374e8c5e20c20aa1b  apps/core/src/tuntun_core/bootstrap/action_memory.py
+315b50d038bf555b67651df1973c57f2ff398c20150571d4f7d945a05baf8a72  tests/security/test_local_presence.py
+f249854edb32e461f54886258d91293b8594fbd4d596d61306167fbc7997d71e  tests/unit/auth/test_local_presence_async.py

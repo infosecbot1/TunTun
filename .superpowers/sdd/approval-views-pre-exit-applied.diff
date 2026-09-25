@@ -1,0 +1,189 @@
+--- /private/tmp/tuntun-views-concurrency.dzudZp/pre-exit-before.py	2026-09-25 11:38:21
++++ tests/integration/storage/test_owner_approval_views.py	2026-09-25 11:39:24
+@@ -650,13 +650,21 @@
+     return result
+ 
+ 
++@pytest.mark.parametrize(
++    "lockout_case",
++    ["guest_identity_services_only_inputs"],
++    indirect=True,
++)
+ @pytest.mark.parametrize("wrapper_shape", ("deadline", "contender", "cleanup_error"))
+ async def test_pre_exit_gate_cancellation_always_delegates_real_exit_in_owner_task(
+-    migrated_database: Any,
++    lockout_case: Any,
+     monkeypatch: pytest.MonkeyPatch,
+     wrapper_shape: str,
+ ) -> None:
+-    async with _owner_memory_runtime(migrated_database) as h:
++    case = lockout_case
++
++    async def exercise() -> None:
++        h = await _accepted_owner_memory_harness(case)
+         gate = asyncio.Event()
+         entered = asyncio.Event()
+         exit_attempted = asyncio.Event()
+@@ -704,38 +712,139 @@
+                         exit_done.set()
+ 
+         monkeypatch.setattr(AsyncUnitOfWork, "__aexit__", gated_exit)
+-        task = asyncio.create_task(_reader(h).approvals(h.context, ApprovalFilter()))
+-        handled: set[asyncio.Task[Any]] = set()
++        task: asyncio.Task[Any] | None = None
++        controller_error: BaseException | None = None
++        operation_error: BaseException | None = None
++        settlement_error: BaseException | None = None
+         try:
++            task = lockout_support._tracked_worker(
++                h.factory,
++                _reader(h).approvals(h.context, ApprovalFilter()),
++            )
+             await asyncio.wait_for(entered.wait(), 2)
+             task.cancel("forced approval pre-exit cancellation")
+-            try:
+-                with pytest.raises(asyncio.CancelledError) as caught:
+-                    await task
+-            finally:
+-                handled.add(task)
+-            assert caught.value.args == ("forced approval pre-exit cancellation",)
+-            if wrapper_shape == "cleanup_error":
+-                assert any(
+-                    "exit cleanup raised RuntimeError: forced real-exit cleanup error" in note
+-                    for note in getattr(caught.value, "__notes__", ())
+-                )
+-            assert exit_done.is_set()
++            # Observe the named cancellation without injecting another one.
++            # The outer canonical wait retains its ten-second bound.
++            await asyncio.wait((task,))
++        except BaseException as error:
++            controller_error = error
++        finally:
+             gate.set()
+             publication.set()
++            if task is not None:
++                try:
++                    await lockout_support._settle_worker(
++                        h.factory,
++                        task,
++                        gate,
++                        controller_error,
++                    )
++                except BaseException as error:
++                    settlement_error = error
++                if task.done():
++                    try:
++                        task.result()
++                    except BaseException as error:
++                        operation_error = error
+ 
+-            async def acquire_after_cancel() -> None:
+-                async with h.factory() as probe:
+-                    await probe.rollback()
+-
+-            await asyncio.wait_for(acquire_after_cancel(), 2)
+-            assert not skipped_before_rescue
++        primary = controller_error
++        for phase, error in (
++            ("controller", controller_error),
++            ("operation", operation_error),
++            ("settlement", settlement_error),
++        ):
++            if error is None:
++                continue
++            case.custody["diagnostics"].append(error)
++            if phase == "operation" and isinstance(error, asyncio.CancelledError):
++                continue
++            if primary is None:
++                primary = error
++            elif error is not primary:
++                lockout_support._cleanup_note(
++                    primary,
++                    f"pre_exit_reader_{phase}_secondary:{type(error).__name__}",
++                )
++        if primary is not None:
++            raise primary.with_traceback(primary.__traceback__)
++
++        assert task is not None and task.done()
++        with pytest.raises(asyncio.CancelledError) as caught:
++            if operation_error is not None:
++                raise operation_error.with_traceback(operation_error.__traceback__)
++        assert caught.value is operation_error
++        assert caught.value.args == ("forced approval pre-exit cancellation",)
++        if wrapper_shape == "cleanup_error":
++            assert any(
++                "exit cleanup raised RuntimeError: forced real-exit cleanup error" in note
++                for note in getattr(caught.value, "__notes__", ())
++            )
++        assert exit_done.is_set()
++
++        async def acquire_after_cancel() -> None:
++            async with owner_original(h.factory) as probe:
++                await probe.rollback()
++            outcome = probe.transaction_outcome
++            assert outcome is not None and outcome.state == "rolled_back"
++            assert outcome.exit_complete and probe.terminal_release_complete
++
++        probe_task: asyncio.Task[Any] | None = None
++        probe_release = asyncio.Event()
++        probe_controller_error: BaseException | None = None
++        probe_operation_error: BaseException | None = None
++        probe_settlement_error: BaseException | None = None
++        try:
++            probe_task = lockout_support._tracked_worker(
++                h.factory,
++                acquire_after_cancel(),
++            )
++            await asyncio.wait_for(probe_task, 2)
++        except BaseException as error:
++            probe_controller_error = error
+         finally:
+-            gate.set()
+-            publication.set()
+-            await _finish_pending_tasks(task, handled=handled)
++            probe_release.set()
++            if probe_task is not None:
++                try:
++                    await lockout_support._settle_worker(
++                        h.factory,
++                        probe_task,
++                        probe_release,
++                        probe_controller_error,
++                    )
++                except BaseException as error:
++                    probe_settlement_error = error
++                if probe_task.done():
++                    try:
++                        probe_task.result()
++                    except BaseException as error:
++                        probe_operation_error = error
+ 
++        probe_primary = probe_controller_error
++        for phase, error in (
++            ("controller", probe_controller_error),
++            ("operation", probe_operation_error),
++            ("settlement", probe_settlement_error),
++        ):
++            if error is None:
++                continue
++            case.custody["diagnostics"].append(error)
++            if probe_primary is None:
++                probe_primary = error
++            elif error is not probe_primary:
++                lockout_support._cleanup_note(
++                    probe_primary,
++                    f"pre_exit_probe_{phase}_secondary:{type(error).__name__}",
++                )
++        if probe_primary is not None:
++            raise probe_primary.with_traceback(probe_primary.__traceback__)
+ 
++        assert probe_task is not None and probe_task.done()
++        assert not skipped_before_rescue
++
++    await lockout_support._canonical_await(case.factory, exercise())
++    require_owner_observation(case.custody)
++
++
+ async def test_finish_pending_tasks_observes_done_and_secondary_failures() -> None:
+     async def fail(message: str) -> None:
+         raise RuntimeError(message)

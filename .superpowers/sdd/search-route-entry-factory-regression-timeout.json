@@ -1,0 +1,60 @@
+{
+  "command": "tuntun_entry_factory_regression=$(mktemp -d /private/tmp/tuntun-entry-factory-regression.XXXXXX) && PYTHONDONTWRITEBYTECODE=1 .venv/bin/python -c '\nimport os, signal, subprocess, sys\ndisk = os.statvfs(\".\")\nif disk.f_bavail * disk.f_frsize < 512 * 1024 * 1024:\n    raise SystemExit(\"insufficient scratch space: test not launched\")\ndef interrupted(signum, frame):\n    raise KeyboardInterrupt\nsignal.signal(signal.SIGTERM, interrupted)\nchild_env = dict(os.environ, TMPDIR=\"/private/tmp\", PYTHONDONTWRITEBYTECODE=\"1\")\nchild = subprocess.Popen(sys.argv[1:], start_new_session=True, env=child_env)\ntry:\n    result = child.wait(timeout=180)\nexcept BaseException:\n    try:\n        os.killpg(child.pid, signal.SIGKILL)\n    except ProcessLookupError:\n        pass\n    child.wait(timeout=10)\n    raise\nraise SystemExit(result)\n' .venv/bin/python -B -m pytest -q --tb=short -p no:cacheprovider --basetemp=\"$tuntun_entry_factory_regression\" 'tests/integration/search/test_search_status_route_policy.py' 'tests/integration/search/test_search_status_answer_path.py' 'tests/integration/search/test_search_status_answer_components.py'",
+  "nodes": [
+    "tests/integration/search/test_search_status_route_policy.py",
+    "tests/integration/search/test_search_status_answer_path.py",
+    "tests/integration/search/test_search_status_answer_components.py"
+  ],
+  "source_manifest": "6171896967c159cb0556c76c0da910ae26d6340f8f518389e4653fe277c03dc7",
+  "chunks": [
+    {
+      "chunk_id": "134db0",
+      "wall_time_seconds": 1.001820334,
+      "session_id": 60081,
+      "original_token_count": 0,
+      "output": ""
+    },
+    {
+      "chunk_id": "6cf5ea",
+      "wall_time_seconds": 5.001282541,
+      "session_id": 60081,
+      "original_token_count": 2,
+      "output": "........"
+    },
+    {
+      "chunk_id": "253103",
+      "wall_time_seconds": 5.0009455,
+      "session_id": 60081,
+      "original_token_count": 4,
+      "output": "................"
+    },
+    {
+      "chunk_id": "c9c318",
+      "wall_time_seconds": 5.005751292,
+      "session_id": 60081,
+      "original_token_count": 1,
+      "output": ".."
+    },
+    {
+      "chunk_id": "ef47cf",
+      "wall_time_seconds": 5.001545,
+      "session_id": 60081,
+      "original_token_count": 1,
+      "output": "..."
+    },
+    {
+      "chunk_id": "705033",
+      "wall_time_seconds": 5.001293042,
+      "session_id": 60081,
+      "original_token_count": 1,
+      "output": ".."
+    },
+    {
+      "chunk_id": "b575e8",
+      "wall_time_seconds": 0.000020042,
+      "exit_code": 1,
+      "original_token_count": 220,
+      "output": "..Traceback (most recent call last):\n  File \"<string>\", line 12, in <module>\n  File \"/Users/smishra9/.local/share/uv/python/cpython-3.12.14-macos-aarch64-none/lib/python3.12/subprocess.py\", line 1264, in wait\n    return self._wait(timeout=timeout)\n           ^^^^^^^^^^^^^^^^^^^^^^^^^^^\n  File \"/Users/smishra9/.local/share/uv/python/cpython-3.12.14-macos-aarch64-none/lib/python3.12/subprocess.py\", line 2045, in _wait\n    raise TimeoutExpired(self.args, timeout)\nsubprocess.TimeoutExpired: Command '['.venv/bin/python', '-B', '-m', 'pytest', '-q', '--tb=short', '-p', 'no:cacheprovider', '--basetemp=/private/tmp/tuntun-entry-factory-regression.2bmxnp', 'tests/integration/search/test_search_status_route_policy.py', 'tests/integration/search/test_search_status_answer_path.py', 'tests/integration/search/test_search_status_answer_components.py']' timed out after 180 seconds\n"
+    }
+  ]
+}

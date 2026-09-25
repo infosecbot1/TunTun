@@ -1,0 +1,69 @@
+{
+  "ast": {
+    "cmd": "PYTHONDONTWRITEBYTECODE=1 .venv/bin/python -c '\nimport os, signal, subprocess, sys\ndisk = os.statvfs(\".\")\nif disk.f_bavail * disk.f_frsize < 512 * 1024 * 1024:\n    raise SystemExit(\"insufficient scratch space: test not launched\")\ndef interrupted(signum, frame):\n    raise KeyboardInterrupt\nsignal.signal(signal.SIGTERM, interrupted)\nchild_env = dict(os.environ, TMPDIR=\"/private/tmp\", PYTHONDONTWRITEBYTECODE=\"1\")\nchild = subprocess.Popen(sys.argv[1:], start_new_session=True, env=child_env)\ntry:\n    result = child.wait(timeout=180)\nexcept BaseException:\n    try:\n        os.killpg(child.pid, signal.SIGKILL)\n    except ProcessLookupError:\n        pass\n    child.wait(timeout=10)\n    raise\nraise SystemExit(result)\n' .venv/bin/python -B /private/tmp/tuntun-enrollment-roundtrip.Ye5SeM/preservation_check.py",
+    "result": {
+      "chunk_id": "ca5666",
+      "wall_time_seconds": 0.464985834,
+      "exit_code": 0,
+      "original_token_count": 75,
+      "output": "14 unselected original definitions AST- and body-byte-identical\nOriginal receipt body and child/receipt SQL AST-identical; legacy UUID/order/signature/transaction and first3 SQL preserved\nBoth wrappers forward all6 row dependencies including consent_id; all8 original roundtrip assertions retained\n"
+    }
+  },
+  "ruffFinal": {
+    "cmd": "PYTHONDONTWRITEBYTECODE=1 .venv/bin/python -c '\nimport os, signal, subprocess, sys\ndisk = os.statvfs(\".\")\nif disk.f_bavail * disk.f_frsize < 512 * 1024 * 1024:\n    raise SystemExit(\"insufficient scratch space: test not launched\")\ndef interrupted(signum, frame):\n    raise KeyboardInterrupt\nsignal.signal(signal.SIGTERM, interrupted)\nchild_env = dict(os.environ, TMPDIR=\"/private/tmp\", PYTHONDONTWRITEBYTECODE=\"1\")\nchild = subprocess.Popen(sys.argv[1:], start_new_session=True, env=child_env)\ntry:\n    result = child.wait(timeout=180)\nexcept BaseException:\n    try:\n        os.killpg(child.pid, signal.SIGKILL)\n    except ProcessLookupError:\n        pass\n    child.wait(timeout=10)\n    raise\nraise SystemExit(result)\n' .venv/bin/python -B -m ruff check --no-cache tests/integration/identity/test_enrollment_sql.py",
+    "result": {
+      "chunk_id": "da7185",
+      "wall_time_seconds": 0.580546709,
+      "exit_code": 0,
+      "original_token_count": 5,
+      "output": "All checks passed!\n"
+    }
+  },
+  "formatFinal": {
+    "cmd": "PYTHONDONTWRITEBYTECODE=1 .venv/bin/python -c '\nimport os, signal, subprocess, sys\ndisk = os.statvfs(\".\")\nif disk.f_bavail * disk.f_frsize < 512 * 1024 * 1024:\n    raise SystemExit(\"insufficient scratch space: test not launched\")\ndef interrupted(signum, frame):\n    raise KeyboardInterrupt\nsignal.signal(signal.SIGTERM, interrupted)\nchild_env = dict(os.environ, TMPDIR=\"/private/tmp\", PYTHONDONTWRITEBYTECODE=\"1\")\nchild = subprocess.Popen(sys.argv[1:], start_new_session=True, env=child_env)\ntry:\n    result = child.wait(timeout=180)\nexcept BaseException:\n    try:\n        os.killpg(child.pid, signal.SIGKILL)\n    except ProcessLookupError:\n        pass\n    child.wait(timeout=10)\n    raise\nraise SystemExit(result)\n' .venv/bin/python -B -m ruff format --check --no-cache tests/integration/identity/test_enrollment_sql.py",
+    "result": {
+      "chunk_id": "81a263",
+      "wall_time_seconds": 0.368575416,
+      "exit_code": 0,
+      "original_token_count": 7,
+      "output": "1 file already formatted\n"
+    }
+  },
+  "initialRuff": {
+    "cmd": "PYTHONDONTWRITEBYTECODE=1 .venv/bin/python -c '\nimport os, signal, subprocess, sys\ndisk = os.statvfs(\".\")\nif disk.f_bavail * disk.f_frsize < 512 * 1024 * 1024:\n    raise SystemExit(\"insufficient scratch space: test not launched\")\ndef interrupted(signum, frame):\n    raise KeyboardInterrupt\nsignal.signal(signal.SIGTERM, interrupted)\nchild_env = dict(os.environ, TMPDIR=\"/private/tmp\", PYTHONDONTWRITEBYTECODE=\"1\")\nchild = subprocess.Popen(sys.argv[1:], start_new_session=True, env=child_env)\ntry:\n    result = child.wait(timeout=180)\nexcept BaseException:\n    try:\n        os.killpg(child.pid, signal.SIGKILL)\n    except ProcessLookupError:\n        pass\n    child.wait(timeout=10)\n    raise\nraise SystemExit(result)\n' .venv/bin/python -B -m ruff check --no-cache tests/integration/identity/test_enrollment_sql.py",
+    "result": {
+      "chunk_id": "16b438",
+      "wall_time_seconds": 1.0916943749999999,
+      "session_id": 64238,
+      "original_token_count": 0,
+      "output": ""
+    },
+    "terminal": {
+      "chunk_id": "7d3f61",
+      "wall_time_seconds": 0.000011667,
+      "exit_code": 0,
+      "original_token_count": 5,
+      "output": "All checks passed!\n"
+    }
+  },
+  "initialFormat": {
+    "cmd": "PYTHONDONTWRITEBYTECODE=1 .venv/bin/python -c '\nimport os, signal, subprocess, sys\ndisk = os.statvfs(\".\")\nif disk.f_bavail * disk.f_frsize < 512 * 1024 * 1024:\n    raise SystemExit(\"insufficient scratch space: test not launched\")\ndef interrupted(signum, frame):\n    raise KeyboardInterrupt\nsignal.signal(signal.SIGTERM, interrupted)\nchild_env = dict(os.environ, TMPDIR=\"/private/tmp\", PYTHONDONTWRITEBYTECODE=\"1\")\nchild = subprocess.Popen(sys.argv[1:], start_new_session=True, env=child_env)\ntry:\n    result = child.wait(timeout=180)\nexcept BaseException:\n    try:\n        os.killpg(child.pid, signal.SIGKILL)\n    except ProcessLookupError:\n        pass\n    child.wait(timeout=10)\n    raise\nraise SystemExit(result)\n' .venv/bin/python -B -m ruff format --check --no-cache tests/integration/identity/test_enrollment_sql.py",
+    "result": {
+      "chunk_id": "a927a4",
+      "wall_time_seconds": 0.510538083,
+      "exit_code": 1,
+      "original_token_count": 77,
+      "output": "unformatted: File would be reformatted\n   --> tests/integration/identity/test_enrollment_sql.py:317:1\n    |\n316 |\n317 +\n318 | def _enrollment_request(\n--------------------------------------------------------------------------------\n469 |\n470 +\n471 | @pytest.mark.asyncio\n    |\n\n1 file would be reformatted\n"
+    }
+  },
+  "formatApplication": {
+    "cmd": "PYTHONDONTWRITEBYTECODE=1 .venv/bin/python -c '\nimport os, signal, subprocess, sys\ndisk = os.statvfs(\".\")\nif disk.f_bavail * disk.f_frsize < 512 * 1024 * 1024:\n    raise SystemExit(\"insufficient scratch space: test not launched\")\ndef interrupted(signum, frame):\n    raise KeyboardInterrupt\nsignal.signal(signal.SIGTERM, interrupted)\nchild_env = dict(os.environ, TMPDIR=\"/private/tmp\", PYTHONDONTWRITEBYTECODE=\"1\")\nchild = subprocess.Popen(sys.argv[1:], start_new_session=True, env=child_env)\ntry:\n    result = child.wait(timeout=180)\nexcept BaseException:\n    try:\n        os.killpg(child.pid, signal.SIGKILL)\n    except ProcessLookupError:\n        pass\n    child.wait(timeout=10)\n    raise\nraise SystemExit(result)\n' .venv/bin/python -B -m ruff format --no-cache tests/integration/identity/test_enrollment_sql.py",
+    "result": {
+      "chunk_id": "7eddc1",
+      "wall_time_seconds": 0.470199292,
+      "exit_code": 0,
+      "original_token_count": 5,
+      "output": "1 file reformatted\n"
+    }
+  }
+}

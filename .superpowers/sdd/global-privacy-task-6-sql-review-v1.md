@@ -1,0 +1,49 @@
+# Task 6 SQL partition review v1
+
+## Spec compliance
+
+- **Issues found — not yet compliant.** The six intended SQL scenarios exist, but the late-producer drain witness does not distinguish producer coverage from writer-lock blocking, the worker cancellation witness does not reject a successful late budget receipt, and cleanup does not meet the mandated failure-path contract. These are test-witness defects, not demonstrated production defects.
+- Reviewed the new 733-line test file only as the change. Base/HEAD supplied by root: `f779ee813929fdcf142d4adc681d2704c83f3a09` (unchanged/uncommitted). No Git commands or writes were performed.
+- Verified packet SHA-256 `d4ebba2c1a8b50cf87d05064f91c9d1259f020c460901861bc74f960e0954d9e` and source SHA-256 `4bff71d62fdbb72500eb1087a0f8b6c043526b2d6056f607112317d9395182aa`. Read the full diff once; subsequent packet access extracted line-number metadata only.
+
+## Strengths
+
+- `tests/integration/privacy/test_global_reconciliation_sql_lifetime.py:152`: SQL tags retain actual UnitOfWork objects and distinguish reserve, snapshot, page, and unfiltered final-absence queries. Thread commit gates signal asyncio Events with `call_soon_threadsafe` and delegate the real commit.
+- `tests/integration/privacy/test_global_reconciliation_sql_lifetime.py:204`, `:236`, `:297`: fresh producers use the exact native Core Guard and tracker, retain the producing task beyond reserve completion, and share the reconciler's factory. The pre-lock and page-commit gates establish the intended fresh-writer ordering without sleep-based evidence.
+- `tests/integration/privacy/test_global_reconciliation_sql_lifetime.py:371`: page-one progress is read after commit; reopen/reclose causes the original attempt to fail, with exactly one page and no final-absence SELECT.
+- `tests/integration/privacy/test_global_reconciliation_sql_lifetime.py:104`, `:618`: adapter scopes use the loop clock and 15-second deadline; the actual worker retains default timeouts and delegates to concrete budget/transport adapters. The scope-free synthetic global audit is within the expressly authorized isolation scope and supplies no durable-audit evidence.
+- `tests/integration/privacy/test_global_reconciliation_sql_lifetime.py:676`, `:722`: expiry, turn-identity and all-open reconciliation retain separate exact tasks, account for one changed row across the three results, assert exactly one ledger entry for the seeded reservation, and verify final unfiltered absence.
+
+## Issues
+
+### Critical
+
+- None identified.
+
+### Important
+
+1. **Prove producer drain independently of SQL writer-lock contention.** `tests/integration/privacy/test_global_reconciliation_sql_lifetime.py:469`, `:501`: `proof_wait_entered` fires before delegating `budget_proof`, then the test only checks pending tasks and zero scan statements while the reserve commit holds the shared writer lock. Those assertions also pass if the tracker incorrectly omits the producer: proof could return immediately and reconciliation could simply block entering its SQL transaction. After release, that incorrect path can still scan the committed row and pass every final assertion. Retain an actual drain/proof waiter or instrument its delegated completion and scan-entry boundary; explicitly prove proof has not completed while the actual AttemptRunner/terminal SQL owner is live, then observe completion after it terminates. This is required by the brief's coverage and late-producer lifetime claims.
+
+2. **Assert the cancelled budget effect cannot return a receipt.** `tests/integration/privacy/test_global_reconciliation_sql_lifetime.py:661`: `_join(budget_task)` discards its result and exception, and the following assertion only proves `done()`. An incorrectly successful `PrivacyPostResponseEffectReceipt` would pass: the global parent has already exited with cancellation, so its counters/cache cannot reveal a late success in the detached child. Await/assert the expected cancellation (or the specifically permitted stale-scope failure) on the exact retained budget task and reject any normal return. Keep the existing old-scope, ownership, historical-row and counter assertions.
+
+3. **Preserve cleanup failures and finish all cleanup branches.** `tests/integration/privacy/test_global_reconciliation_sql_lifetime.py:228`, `:366`, `:519`: `_join` silently discards every gathered exception, including failures in producer lease retirement and session cancellation. Its timeout raises past the subsequent session-owner joins and `native.aclose()`; an ownership assertion before `native.aclose()` can also skip that cleanup. In addition, cleanup protection begins after native/setup work (for example `:600`/`:618` and the awaited proof at `:692`), contrary to the explicit setup-protection requirement. Use an outer cleanup guard, unconditional gate release, independent nested cleanup branches, final joins of every exact retained handle even after bounded-join failure, and preserve unexpected cleanup errors as notes/failures while allowing only explicitly expected task outcomes. The existing SQL-drain reference demonstrates this error-preserving pattern. Do not let these witness failures become unexplained leftovers in root's connected run.
+
+### Minor
+
+- `.superpowers/sdd/global-privacy-task-6-sql-report.md:121`: reported pytest output is not pristine: it contains the inherited LangChain pending-deprecation warning. No evidence here attributes it to the new tests. Root should keep it explicitly classified as baseline dependency noise; no dependency or warning-suppression change is requested in this partition.
+
+## Focused external-source checks and limits
+
+- **Risk: a standalone fixture Guard masquerading as the composed producer graph.** Checked `tests/integration/privacy/global_reconciliation_support.py:74` and `apps/core/src/tuntun_core/services/privacy/reconciliation_boundary.py:184`: the shared factory, Core Guard, tracker, coordinator, sessions, gateway and reconciler identities are concretely assembled and checked. Checked tracker admission/entry at `apps/core/src/tuntun_core/services/privacy/operation_lifetime.py:405` and `:437`; the fresh helper creates a real tracker entry. Checked `apps/core/src/tuntun_core/services/providers/attempts.py:198`, `:231`, `:655`: the late witness uses the actual AttemptRunner operation lease and reserve path.
+- **Risk: SQL gates identify the wrong operation or mistake lock blocking for drain.** Checked `apps/core/src/tuntun_core/adapters/sqlcipher/async_unit_of_work.py:147`, `:258`, `:302` and the BEGIN IMMEDIATE location in `unit_of_work.py:71`: terminal executor work is retained through cancellation, and writer acquisition precedes SQL entry. This confirms why finding 1 is a real false-positive path in the test oracle.
+- **Risk: native/scope checks or deadlines are replaced by the test harness.** Checked `apps/core/src/tuntun_core/services/budget/reconciler.py:208`, `:249`, `:285`, `:342`; `apps/core/src/tuntun_core/services/budget/privacy_reconciliation.py:97`, `:155`; and `apps/core/src/tuntun_core/services/privacy/reconciliation_boundary.py:224`, `:271`, `:290`, `:365`: the real source preserves original scopes/deadlines, checks current authority around transactions, checks the native word inside SQL callbacks, and requires unfiltered absence. The pre-lock witness does not independently isolate the native-in-SQL check from the earlier on-loop check; that broader component guarantee remains source/accepted-component evidence.
+- **Risk: parent cancellation hiding detached effect success or ownership loss.** Checked `apps/core/src/tuntun_core/workers/privacy_post_response_worker.py:266`, `:436`, `:913`, `:996`: effect ownership is removed by terminal callback; parent cancellation cancels children and exits before global credit. This supports finding 2's distinction between child success and parent counters.
+- **Risk: teardown claims stronger than actual owner/error handling.** Checked `tests/integration/privacy/global_reconciliation_support.py:32` and `tests/integration/budget/test_closed_operation_sql_drain.py:214`: native teardown cannot run if a preceding cleanup step raises; the existing reference retains cleanup errors and performs final exact joins. This supports finding 3.
+- **Cannot verify from this diff:** broader Task 1–5 guarantees, actual ProductionContainer qualification, runtime Qwen/search/PTT coverage, durable job marker/audit replay, the full connected/regression gates, and explanation or bounding of the historical search cancellation timeout. These remain root-owned; this SQL partition does not accept historical/full-global/Phase 1 claims.
+- **Root follow-up:** return the three witness defects to the SQL owner; review the corrected packet and focused evidence, then run the root-owned connected and producer/accounting gates. Do not treat the implementer's reported eight passing tests as proof against these missing assertions.
+
+## Assessment and verification
+
+- **Task quality: Needs fixes.** The test construction exercises real SQL and native composition with useful controlled interleavings, but two required negative outcomes can currently pass without being proved and cleanup failures can be hidden.
+- Checks performed: brief, root-qualified SQL preflight, runtime fixture/audit notes, implementer report, reviewer template, complete diff, hash verification, and the named focused source checks above. No test suite was rerun; reported final `8 passed, 1 warning` and Ruff results remain implementer evidence, not independently reproduced results.
+- All reviewer tool calls completed with terminal results; no reviewer process/session/task handle is live. No network, installs, process discovery/control, production/test edits or Git writes were performed. The sole write is this frozen review report.

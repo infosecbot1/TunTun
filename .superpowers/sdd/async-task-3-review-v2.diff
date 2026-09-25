@@ -1,0 +1,2729 @@
+Async Task3 v2 exact pre-task working tree baseline. HEAD f779ee813929fdcf142d4adc681d2704c83f3a09 unchanged. Includes private assembly publication after terminal cleanup repair.
+
+--- /private/tmp/tuntun-async-repair-before.YUrXuj/approve_p1r0.py	2026-09-11 23:38:16
++++ scripts/approve_p1r0.py	2026-09-20 10:25:23
+@@ -2,75 +2,76 @@
+ 
+ from __future__ import annotations
+ 
+ import argparse
+ import asyncio
+ import re
+ import sys
+ from collections.abc import Mapping
+ from dataclasses import dataclass
+ from datetime import UTC, datetime, timedelta
+ from pathlib import Path
+ from types import MappingProxyType
+ from typing import Any, Protocol
+ from uuid import UUID
+ 
+ from tuntun_contracts.actions import ActionBinding
+ from tuntun_contracts.policy import AssuranceLevel, AuthContext
+ 
+ if __package__ in {None, ""}:
+     sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+     sys.modules.setdefault("scripts.approve_p1r0", sys.modules[__name__])
+ 
+ import jsonschema  # type: ignore[import-untyped]
+ 
+ from scripts.evidence import (
+     MAX_SIGNED_EVIDENCE_BYTES,
+     EvidenceSigningService,
+     SignedEvidence,
+     SignerRegistry,
+     canonical,
+     parse_control_json,
+     write_new_private_file,
+ )
+ from scripts.evidence_schema_paths import load_evidence_schema_paths
+ from scripts.release_action_approval import ReleaseActionExecution
+-from scripts.release_evidence_gate import (
+-    VerificationDependencies,
+-    VerifiedEvidenceSet,
+-    verify_evidence_set,
++from scripts.release_async import drain
++from scripts.release_evidence_async import (
++    AsyncEvidenceVerification,
++    verify_evidence_set_async,
+ )
++from scripts.release_evidence_gate import VerifiedEvidenceSet
+ from scripts.verify_p1r0 import (
+     P1R0BindingContext,
+     P1R0PasskeyReceiptVerifier,
+     build_p1r0_binding,
+     verify_p1r0,
+ )
+ 
+ _EVIDENCE_KEYS = frozenset(
+     {
+         "acceptance_report_sha256",
+         "security_evidence_sha256",
+         "soak_evidence_sha256",
+         "family_trial_sha256",
+     }
+ )
+ _DIGEST_CHARS = frozenset("0123456789abcdef")
+ _VERSION = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._+-]{0,127}$")
+ _COMMIT = re.compile(r"^[0-9a-f]{40,64}$")
+ _CEREMONY_WINDOW = timedelta(minutes=5)
+ 
+ 
+ @dataclass(frozen=True, slots=True)
+ class P1R0ApprovalRequest:
+     candidate_version: str
+     candidate_commit: str
+     evidence_hashes: Mapping[str, str]
+     expires_at: datetime
+ 
+     def __post_init__(self) -> None:
+         if (
+             type(self.candidate_version) is not str
+             or _VERSION.fullmatch(self.candidate_version) is None
+             or type(self.candidate_commit) is not str
+             or _COMMIT.fullmatch(self.candidate_commit) is None
+             or not _aware(self.expires_at)
+@@ -129,92 +130,92 @@
+         expected_binding: ActionBinding,
+     ) -> P1R0ReceiptApproval:
+         if type(request) is not P1R0ApprovalRequest or type(expected_binding) is not ActionBinding:
+             raise TypeError("P1R0 approval request rejected")
+         execution = await self._action_flow.execute_p1r0(request, expected_binding)
+         if (
+             type(execution) is not ReleaseActionExecution
+             or execution.receipt_id in self._used_receipts
+         ):
+             raise PermissionError("P1R0 receipt rejected")
+         auth = await self.verify(execution.receipt_id, expected_binding, execution.consumed_at)
+         self._used_receipts.add(execution.receipt_id)
+         return P1R0ReceiptApproval(execution.receipt_id, expected_binding, auth)
+ 
+     async def verify(
+         self,
+         receipt_id: UUID,
+         expected_binding: ActionBinding,
+         approved_at: datetime,
+     ) -> AuthContext:
+         value = await self._receipt_verifier.verify(receipt_id, expected_binding, approved_at)
+         if type(value) is not AuthContext:
+             raise PermissionError("P1R0 receipt rejected")
+         return value
+ 
+ 
+ async def approve_p1r0(
+     paths: Mapping[str, Path],
+     schemas: Mapping[str, Mapping[str, Any]],
+     registry: SignerRegistry,
+     *,
+     version: str,
+     commit: str,
+     now: datetime,
+     expires_at: datetime,
+-    verification_dependencies: VerificationDependencies,
++    verification_dependencies: AsyncEvidenceVerification,
+     binding_context: P1R0BindingContext,
+     approval_service: P1R0ApprovalService,
+     signer: EvidenceSigningService,
+ ) -> SignedEvidence:
+     if signer.purpose != "p1r0_approval":
+         raise ValueError("p1r0_approval signer required")
+     if (
+         not callable(getattr(approval_service, "commitment", None))
+         or not callable(getattr(approval_service, "approve", None))
+         or not callable(getattr(approval_service, "verify", None))
+         or type(binding_context) is not P1R0BindingContext
+         or not _aware(now)
+         or not _aware(expires_at)
+         or not now < expires_at <= now + _CEREMONY_WINDOW
+     ):
+         raise ValueError("P1R0 ceremony context rejected")
+     try:
+         p1r0_schema = schemas["p1r0_approval"]
+     except (KeyError, TypeError) as error:
+         raise ValueError("P1R0 approval schema required") from error
+-    verified = verify_evidence_set(
++    verified = await verify_evidence_set_async(
+         paths,
+         schemas,
+         registry,
+         version,
+         commit,
+         now,
+         verification_dependencies,
+     )
+     if (
+         type(verified) is not VerifiedEvidenceSet
+         or verified.version != version
+         or verified.commit != commit
+     ):
+         raise PermissionError("P1R0 verified evidence set rejected")
+     request = P1R0ApprovalRequest(
+         candidate_version=verified.version,
+         candidate_commit=verified.commit,
+         evidence_hashes=verified.evidence_hashes,
+         expires_at=expires_at.astimezone(UTC),
+     )
+     expected_binding = build_p1r0_binding(
+         request.candidate_version,
+         request.candidate_commit,
+         request.evidence_hashes,
+         binding_context,
+         approval_service,
+         expires_at=request.expires_at,
+     )
+     approval = await approval_service.approve(request, expected_binding)
+     if type(approval) is not P1R0ReceiptApproval:
+         raise PermissionError("P1R0 receipt rejected")
+     auth = approval.auth
+     if (
+         type(approval.receipt_id) is not UUID
+         or approval.receipt_id.int == 0
+@@ -271,130 +272,136 @@
+         binding_context,
+     )
+     if not decision.allowed:
+         raise PermissionError("P1R0 signed decision rejected: " + ",".join(decision.failures))
+     return signed
+ 
+ 
+ def _aware(value: object) -> bool:
+     return (
+         isinstance(value, datetime) and value.tzinfo is not None and value.utcoffset() is not None
+     )
+ 
+ 
+ def _utc_z(value: datetime) -> str:
+     if not _aware(value):
+         raise ValueError("P1R0 timestamp rejected")
+     return value.astimezone(UTC).isoformat().replace("+00:00", "Z")
+ 
+ 
+ class _SystemUtcClock:
+     def now(self) -> datetime:
+         return datetime.now(UTC)
+ 
+ 
+ def _load_schemas(paths: Mapping[str, Path]) -> dict[str, dict[str, Any]]:
+     result: dict[str, dict[str, Any]] = {}
+     for role, path in paths.items():
+         value = parse_control_json(path, max_bytes=512 * 1024, require_canonical=False)
+         if type(value) is not dict:
+             raise ValueError("release evidence schema rejected")
+         jsonschema.Draft202012Validator.check_schema(value)
+         result[role] = value
+     return result
+ 
+ 
+-def _cmd_approve(args: argparse.Namespace) -> int:
++async def _run_p1r0_approval(args: argparse.Namespace) -> SignedEvidence:
+     from scripts.release_ceremony_composition import load_release_ceremony_composition
+ 
+     if args.decision != "approve":
+         raise ValueError("P1R0 decision rejected")
+     composition = load_release_ceremony_composition()
+     try:
+         now = datetime.now(UTC)
+         schema_paths = load_evidence_schema_paths(
+             args.evidence_schema_paths,
+             args.evidence_schema_paths_schema,
+         )
+         composition.require_release_schema_paths(schema_paths)
+         composition.require_signer_registry_paths(
+             args.signer_registry,
+             args.signer_registry_schema,
+         )
+         schemas = _load_schemas(schema_paths)
+         registry = composition.signer_registry()
+-        dependencies = composition.release_verification_dependencies(
++        dependencies = composition.async_release_verification_dependencies(
+             current_candidate=(args.version, args.commit),
+             now=now,
+         )
+-        service = composition.p1r0_approval_service(
+-            current_candidate=(args.version, args.commit)
+-        )
+-        envelope = asyncio.run(
+-            approve_p1r0(
+-                {
+-                    "security": args.security,
+-                    "acceptance": args.acceptance,
+-                    "soak_bundle": args.soak_bundle,
+-                    "family_trial": args.trial,
+-                },
+-                schemas,
+-                registry,
+-                version=args.version,
+-                commit=args.commit,
+-                now=now,
+-                expires_at=composition.p1r0_expires_at(now),
+-                verification_dependencies=dependencies,
+-                binding_context=composition.p1r0_binding_context(),
+-                approval_service=service,
+-                signer=composition.signer(
+-                    args.signer_service,
+-                    "p1r0_approval",
+-                    _SystemUtcClock(),
+-                ),
+-            )
++        service = composition.p1r0_approval_service(current_candidate=(args.version, args.commit))
++        envelope = await approve_p1r0(
++            {
++                "security": args.security,
++                "acceptance": args.acceptance,
++                "soak_bundle": args.soak_bundle,
++                "family_trial": args.trial,
++            },
++            schemas,
++            registry,
++            version=args.version,
++            commit=args.commit,
++            now=now,
++            expires_at=composition.p1r0_expires_at(now),
++            verification_dependencies=dependencies,
++            binding_context=composition.p1r0_binding_context(),
++            approval_service=service,
++            signer=composition.signer(
++                args.signer_service,
++                "p1r0_approval",
++                _SystemUtcClock(),
++            ),
+         )
+-        write_new_private_file(
+-            args.output,
+-            canonical(envelope.model_dump(mode="json")),
+-            max_bytes=MAX_SIGNED_EVIDENCE_BYTES,
+-        )
+-        return 0
+-    finally:
+-        composition.close()
++    except BaseException as primary:
++        try:
++            await drain(composition.aclose())
++        except BaseException as cleanup:
++            raise primary from cleanup
++        raise
++    await drain(composition.aclose())
++    return envelope
+ 
+ 
++def _cmd_approve(args: argparse.Namespace) -> int:
++    envelope = asyncio.run(_run_p1r0_approval(args))
++    write_new_private_file(
++        args.output,
++        canonical(envelope.model_dump(mode="json")),
++        max_bytes=MAX_SIGNED_EVIDENCE_BYTES,
++    )
++    return 0
++
++
+ def _parser() -> argparse.ArgumentParser:
+     parser = argparse.ArgumentParser(description="Approve one exact Phase 1 P1R0 candidate")
+     parser.add_argument("--version", required=True)
+     parser.add_argument("--commit", required=True)
+     parser.add_argument("--security", type=Path, required=True)
+     parser.add_argument("--acceptance", type=Path, required=True)
+     parser.add_argument("--soak-bundle", type=Path, required=True)
+     parser.add_argument("--trial", type=Path, required=True)
+     parser.add_argument("--evidence-schema-paths", type=Path, required=True)
+     parser.add_argument("--evidence-schema-paths-schema", type=Path, required=True)
+     parser.add_argument("--signer-registry", type=Path, required=True)
+     parser.add_argument("--signer-registry-schema", type=Path, required=True)
+     parser.add_argument("--signer-service", required=True)
+     parser.add_argument("--decision", choices=("approve",), required=True)
+     parser.add_argument("--output", type=Path, required=True)
+     return parser
+ 
+ 
+ def main(argv: list[str] | None = None) -> int:
+     args = _parser().parse_args(argv)
+     try:
+         return _cmd_approve(args)
+     except (
+         PermissionError,
+         RuntimeError,
+         TypeError,
+         ValueError,
+         jsonschema.ValidationError,
+     ) as error:
+         print(str(error), file=sys.stderr)
+         return 2
+     except OSError:
+         print("P1R0 ceremony file unavailable", file=sys.stderr)
+         return 2
+ 
+--- /private/tmp/tuntun-async-repair-before.YUrXuj/assemble_release.py	2026-09-12 00:07:29
++++ scripts/assemble_release.py	2026-09-20 10:37:04
+@@ -1,71 +1,72 @@
+ from __future__ import annotations
+ 
+ import argparse
+ import asyncio
+ import hashlib
+ import inspect
+ import json
+ import os
+ import re
+ import shutil
+ import stat
+ import sys
+ import tempfile
+-from collections.abc import Callable, Iterable, Mapping
++from collections.abc import Awaitable, Callable, Iterable, Mapping
+ from contextlib import ExitStack
+ from dataclasses import asdict, dataclass
+ from datetime import UTC, datetime
+ from pathlib import Path
+ from typing import Any, Protocol, cast
+ 
+ import jsonschema  # type: ignore[import-untyped]
+ 
+ ROOT = Path(__file__).resolve().parents[1]
+ if str(ROOT) not in sys.path:
+     sys.path.insert(0, str(ROOT))
+ 
+ from scripts.evidence import (  # noqa: E402
+     MAX_CONTROL_JSON_BYTES,
+     MAX_SIGNED_EVIDENCE_BYTES,
+     SignerRegistry,
+     open_signed_evidence,
+     parse_control_json,
+     parse_signed_evidence,
+     signed_envelope_sha256,
+ )
+ from scripts.qualify_release_artifacts import QUALIFIED_DISTRIBUTABLE_ROLES  # noqa: E402
++from scripts.release_async import drain  # noqa: E402
+ 
+ REACHY_PACKAGE_ROLES = frozenset(
+     {"reachy_package", "reachy_package_sha256", "reachy_package_manifest"}
+ )
+ REQUIRED_ROLES = frozenset(
+     {
+         "source_archive",
+         "python_wheels",
+         "admin_assets",
+         *REACHY_PACKAGE_ROLES,
+         "python_sbom",
+         "npm_sbom",
+         "license_inventory",
+         "model_manifest",
+         "qualification_manifest",
+         "security_evidence",
+         "acceptance_evidence",
+         "soak_evidence",
+         "family_trial_evidence",
+         "p1r0_approval",
+         "provenance",
+     }
+ )
+ SIGNED_BUILD_ROLES = frozenset(
+     {
+         "source_archive",
+         "python_wheels",
+         "admin_assets",
+         *REACHY_PACKAGE_ROLES,
+         "python_sbom",
+         "npm_sbom",
+         "license_inventory",
+         "model_manifest",
+         "qualification_manifest",
+         "provenance",
+@@ -148,71 +149,71 @@
+     now: datetime
+     dependencies: object
+     p1r0_path: Path
+     p1r0_receipt_verifier: object
+     p1r0_binding_context: object
+     role_paths: Mapping[str, Path]
+     evidence_verifier: EvidenceVerifier | None = None
+     p1r0_verifier: P1R0Verifier | None = None
+     qualification_verifier: QualificationVerifier | None = None
+     reachy_verifier: ReachyVerifier | None = None
+ 
+ 
+ @dataclass(frozen=True, slots=True)
+ class Artifact:
+     role: str
+     path: str
+     sha256: str
+     size: int
+ 
+ 
+ @dataclass(frozen=True, slots=True)
+ class ReleaseCandidate:
+     schema_version: str
+     version: str
+     commit: str
+     evidence_hashes: dict[str, str]
+     p1r0_approval_sha256: str
+     artifacts: tuple[Artifact, ...]
+ 
+ 
+ @dataclass(frozen=True, slots=True)
+ class CliVerificationContext:
+     dependencies: object
+     p1r0_receipt_verifier: object
+     p1r0_binding_context: object
+-    close: Callable[[], None]
++    close: Callable[[], Awaitable[None]]
+ 
+ 
+ class FrozenInput:
+     def __init__(self, path: Path) -> None:
+         self.path = Path(path)
+         try:
+             named = self.path.stat(follow_symlinks=False)
+         except OSError as error:
+             raise RuntimeError("source path invalid") from error
+         if not stat.S_ISREG(named.st_mode) or named.st_size > MAX_ARTIFACT_BYTES:
+             raise RuntimeError("source path invalid")
+         flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0)
+         try:
+             self.fd = os.open(self.path, flags)
+         except OSError as error:
+             raise RuntimeError("source path invalid") from error
+         opened = os.fstat(self.fd)
+         if (opened.st_dev, opened.st_ino) != (named.st_dev, named.st_ino):
+             os.close(self.fd)
+             raise RuntimeError("source changed")
+         self.identity = (
+             opened.st_dev,
+             opened.st_ino,
+             opened.st_size,
+             opened.st_mtime_ns,
+             opened.st_ctime_ns,
+         )
+ 
+     def __enter__(self) -> FrozenInput:
+         return self
+ 
+     def __exit__(self, *_args: object) -> None:
+         self.close()
+ 
+     def close(self) -> None:
+@@ -370,74 +371,74 @@
+ 
+ 
+ def _artifact_relative_path(role: str, basename: str) -> str:
+     if not SAFE_ARTIFACT_BASENAME.fullmatch(basename):
+         raise RuntimeError("artifact path invalid")
+     if role == "reachy_package" and not basename.endswith(".tar.gz"):
+         raise RuntimeError("artifact path invalid")
+     if role == "reachy_package_manifest" and not basename.endswith(".tar.gz.manifest.json"):
+         raise RuntimeError("artifact path invalid")
+     if role == "reachy_package_sha256" and not basename.endswith(".tar.gz.sha256"):
+         raise RuntimeError("artifact path invalid")
+     family = "reachy" if role in REACHY_PACKAGE_ROLES else role
+     return f"artifacts/{family}/{basename}"
+ 
+ 
+ def _release_candidate_payload(candidate: ReleaseCandidate) -> dict[str, Any]:
+     payload = asdict(candidate)
+     payload["artifacts"] = list(payload["artifacts"])
+     return payload
+ 
+ 
+ def _validate_release_candidate_manifest(payload: Mapping[str, Any]) -> None:
+     schema = json.loads(RELEASE_CANDIDATE_SCHEMA_PATH.read_text(encoding="utf-8"))
+     try:
+         jsonschema.Draft202012Validator.check_schema(schema)
+         validator = jsonschema.Draft202012Validator(schema)
+         validator.validate(payload)
+     except jsonschema.SchemaError as error:
+         raise RuntimeError("release candidate schema invalid") from error
+     except jsonschema.ValidationError as error:
+         raise RuntimeError("release candidate manifest invalid") from error
+ 
+ 
+ def _default_evidence_verifier() -> EvidenceVerifier:
+     try:
+-        from scripts.release_evidence_gate import verify_evidence_set
++        from scripts.release_evidence_async import verify_evidence_set_async
+     except ImportError as error:
+-        raise RuntimeError("Task 8 evidence verifier is unavailable") from error
+-    return cast(EvidenceVerifier, verify_evidence_set)
++        raise RuntimeError("async release evidence verifier is unavailable") from error
++    return cast(EvidenceVerifier, verify_evidence_set_async)
+ 
+ 
+ def _default_qualification_verifier(
+     *,
+     qualification_path: Path,
+     schemas: Mapping[str, dict[str, Any]],
+     registry: object,
+     version: str,
+     commit: str,
+     now: datetime,
+     dependencies: object,
+ ) -> object:
+     if "qualification_artifact" not in schemas:
+         raise RuntimeError("qualification schema missing")
+     envelope = parse_signed_evidence(
+         read_frozen_bytes(qualification_path, MAX_SIGNED_EVIDENCE_BYTES)
+     )
+     payload = open_signed_evidence(
+         envelope,
+         schemas["qualification_artifact"],
+         cast(SignerRegistry, registry),
+         "qualification",
+         now,
+     )
+     if payload.get("candidate_version") != version or payload.get("commit") != commit:
+         raise RuntimeError("qualification binding mismatch")
+     expected = getattr(dependencies, "qualification_manifest_sha256", None)
+     if expected is not None and signed_envelope_sha256(envelope) != expected:
+         raise RuntimeError("qualification binding mismatch")
+     return {"artifacts": payload["artifacts"]}
+ 
+ 
+ def _default_p1r0_verifier() -> P1R0Verifier:
+     try:
+         from scripts.verify_p1r0 import verify_p1r0
+@@ -748,135 +749,160 @@
+     return path if path.is_absolute() else Path.cwd() / path
+ 
+ 
+ def _load_cli_role_paths(path: Path) -> dict[str, Path]:
+     raw = parse_control_json(path, max_bytes=MAX_CONTROL_JSON_BYTES, require_canonical=False)
+     if isinstance(raw, Mapping) and isinstance(raw.get("role_paths"), Mapping):
+         raw = raw["role_paths"]
+     if not isinstance(raw, Mapping):
+         raise RuntimeError("role paths invalid")
+     result: dict[str, Path] = {}
+     for role, value in raw.items():
+         if type(role) is not str or type(value) is not str or not value:
+             raise RuntimeError("role paths invalid")
+         result[role] = _resolve_cli_path(Path(value))
+     return result
+ 
+ 
+ def _load_cli_schemas(document_path: Path, schema_path: Path) -> dict[str, dict[str, Any]]:
+     from scripts.evidence_schema_paths import load_evidence_schema_paths
+ 
+     paths = load_evidence_schema_paths(document_path, schema_path)
+     result: dict[str, dict[str, Any]] = {}
+     for role, path in paths.items():
+         value = parse_control_json(path, max_bytes=512 * 1024, require_canonical=False)
+         if type(value) is not dict:
+             raise RuntimeError("release evidence schema invalid")
+         jsonschema.Draft202012Validator.check_schema(value)
+         result[role] = value
+     return result
+ 
+ 
+ def _load_cli_registry(registry_path: Path, registry_schema_path: Path) -> SignerRegistry:
+     return SignerRegistry.load(registry_schema_path, registry_path)
+ 
+ 
+-def _build_cli_verification_context(
++async def _build_cli_verification_context(
+     *,
+     version: str,
+     commit: str,
+     now: datetime,
+     arguments: argparse.Namespace,
+ ) -> CliVerificationContext:
+     from scripts.evidence_schema_paths import load_evidence_schema_paths
+     from scripts.release_ceremony_composition import load_release_ceremony_composition
+ 
+     composition = load_release_ceremony_composition()
+     try:
+         schema_paths = load_evidence_schema_paths(
+             arguments.evidence_schema_paths,
+             arguments.evidence_schema_paths_schema,
+         )
+         composition.require_release_schema_paths(schema_paths)
+         composition.require_signer_registry_paths(
+             arguments.signer_registry,
+             arguments.signer_registry_schema,
+         )
+-        dependencies = composition.release_verification_dependencies(
++        dependencies = composition.async_release_verification_dependencies(
+             current_candidate=(version, commit),
+             now=now,
+         )
+-        receipt_verifier = composition.p1r0_approval_service(
++        receipt_verifier = composition.p1r0_receipt_verifier(
+             current_candidate=(version, commit),
+         )
+         binding_context = composition.p1r0_binding_context()
+-    except BaseException:
+-        composition.close()
++    except BaseException as primary:
++        try:
++            await drain(composition.aclose())
++        except BaseException as cleanup:
++            raise primary from cleanup
+         raise
+     return CliVerificationContext(
+         dependencies=dependencies,
+         p1r0_receipt_verifier=receipt_verifier,
+         p1r0_binding_context=binding_context,
+-        close=composition.close,
++        close=composition.aclose,
+     )
+ 
+ 
+ async def _cmd_assemble(arguments: argparse.Namespace) -> int:
+     now = datetime.now(UTC)
+     schemas = _load_cli_schemas(
+         arguments.evidence_schema_paths,
+         arguments.evidence_schema_paths_schema,
+     )
+     registry = _load_cli_registry(arguments.signer_registry, arguments.signer_registry_schema)
+-    context = _build_cli_verification_context(
++    context = await _build_cli_verification_context(
+         version=arguments.version,
+         commit=arguments.commit,
+         now=now,
+         arguments=arguments,
+     )
+-    try:
+-        role_paths = _load_cli_role_paths(arguments.role_paths)
+-        role_paths.update(
+-            {
+-                "qualification_manifest": _resolve_cli_path(arguments.qualification_manifest),
+-                "security_evidence": _resolve_cli_path(arguments.security),
+-                "acceptance_evidence": _resolve_cli_path(arguments.acceptance),
+-                "soak_evidence": _resolve_cli_path(arguments.soak_bundle),
+-                "family_trial_evidence": _resolve_cli_path(arguments.trial),
+-                "p1r0_approval": _resolve_cli_path(arguments.p1r0),
+-            }
+-        )
+-        inputs = ReleaseInputs(
+-            version=arguments.version,
+-            commit=arguments.commit,
+-            evidence_paths={
+-                "security": role_paths["security_evidence"],
+-                "acceptance": role_paths["acceptance_evidence"],
+-                "soak_bundle": role_paths["soak_evidence"],
+-                "family_trial": role_paths["family_trial_evidence"],
+-            },
+-            schemas=schemas,
+-            registry=registry,
+-            now=now,
+-            dependencies=context.dependencies,
+-            p1r0_path=role_paths["p1r0_approval"],
+-            p1r0_receipt_verifier=context.p1r0_receipt_verifier,
+-            p1r0_binding_context=context.p1r0_binding_context,
+-            role_paths=role_paths,
+-        )
+-        await assemble(inputs, arguments.output)
+-    finally:
+-        context.close()
++    with ExitStack() as staging:
++        try:
++            output = Path(arguments.output)
++            if output.exists() or output.is_symlink():
++                raise FileExistsError(output)
++            output.parent.mkdir(parents=True, exist_ok=True)
++            private_root = Path(
++                staging.enter_context(
++                    tempfile.TemporaryDirectory(prefix=".release-assembly-", dir=output.parent)
++                )
++            )
++            private_candidate = private_root / "candidate"
++            role_paths = _load_cli_role_paths(arguments.role_paths)
++            role_paths.update(
++                {
++                    "qualification_manifest": _resolve_cli_path(arguments.qualification_manifest),
++                    "security_evidence": _resolve_cli_path(arguments.security),
++                    "acceptance_evidence": _resolve_cli_path(arguments.acceptance),
++                    "soak_evidence": _resolve_cli_path(arguments.soak_bundle),
++                    "family_trial_evidence": _resolve_cli_path(arguments.trial),
++                    "p1r0_approval": _resolve_cli_path(arguments.p1r0),
++                }
++            )
++            inputs = ReleaseInputs(
++                version=arguments.version,
++                commit=arguments.commit,
++                evidence_paths={
++                    "security": role_paths["security_evidence"],
++                    "acceptance": role_paths["acceptance_evidence"],
++                    "soak_bundle": role_paths["soak_evidence"],
++                    "family_trial": role_paths["family_trial_evidence"],
++                },
++                schemas=schemas,
++                registry=registry,
++                now=now,
++                dependencies=context.dependencies,
++                p1r0_path=role_paths["p1r0_approval"],
++                p1r0_receipt_verifier=context.p1r0_receipt_verifier,
++                p1r0_binding_context=context.p1r0_binding_context,
++                role_paths=role_paths,
++            )
++            # The direct API still assembles atomically, but the CLI keeps its
++            # candidate private until owned verification resources finish closing.
++            await assemble(inputs, private_candidate)
++        except BaseException as primary:
++            try:
++                await drain(context.close())
++            except BaseException as cleanup:
++                raise primary from cleanup
++            raise
++        await drain(context.close())
++        if output.exists() or output.is_symlink():
++            raise FileExistsError(output)
++        os.replace(private_candidate, output)
++        _fsync_directory(output.parent)
+     return 0
+ 
+ 
+ def main(argv: Iterable[str] | None = None) -> int:
+     arguments = _build_parser().parse_args(tuple(argv) if argv is not None else None)
+     try:
+         return asyncio.run(_cmd_assemble(arguments))
+     except Exception as error:
+         print(f"release assembly: FAIL: {error}", file=sys.stderr)
+         return 2
+ 
+ 
+ if __name__ == "__main__":
+     raise SystemExit(main())
+--- /private/tmp/tuntun-async-repair-before.YUrXuj/release_gate.py	2026-09-11 23:40:32
++++ scripts/release_gate.py	2026-09-20 10:26:45
+@@ -14,70 +14,71 @@
+ from contextlib import ExitStack
+ from dataclasses import dataclass
+ from datetime import UTC, datetime
+ from pathlib import Path, PurePosixPath
+ from typing import Any, Protocol, cast
+ 
+ ROOT = Path(__file__).resolve().parents[1]
+ if str(ROOT) not in sys.path:
+     sys.path.insert(0, str(ROOT))
+ 
+ import jsonschema
+ 
+ from scripts.assemble_release import (
+     FrozenInput,
+     MAX_CONTROL_BYTES,
+     MAX_SIGNED_EVIDENCE_BYTES,
+     REACHY_PACKAGE_ROLES,
+     REQUIRED_ROLES,
+     SIGNED_BUILD_ROLES,
+     ReachyVerifier,
+     digest,
+     read_frozen_bytes,
+     verify_reachy_package_set,
+ )
+ from scripts.control_files import parse_control_json, parse_control_json_bytes
+ from scripts.evidence import (
+     EvidenceSigningService,
+     SignedEvidence,
+     SignerRegistry,
+     canonical,
+     open_signed_evidence,
+     parse_signed_evidence,
+     signed_envelope_sha256,
+ )
+ from scripts.verify_tag import SubprocessGitRunner, TagSignerRegistry, TagVerification, verify_tag
++from scripts.release_async import drain
+ 
+ EVIDENCE_PATH_ROLES = {
+     "security": "security_evidence",
+     "acceptance": "acceptance_evidence",
+     "soak_bundle": "soak_evidence",
+     "family_trial": "family_trial_evidence",
+ }
+ EVIDENCE_SCHEMA_ROLES = frozenset(
+     {
+         "qualification_artifact",
+         "security",
+         "acceptance",
+         "acceptance_measurements",
+         "soak_run",
+         "soak_bundle",
+         "latency_deviation",
+         "family_stage",
+         "family_review",
+         "family_trial",
+         "p1r0_approval",
+     }
+ )
+ _SHA256 = re.compile(r"^[0-9a-f]{64}$")
+ _MAX_JSON_BYTES = 8_388_608
+ 
+ 
+ class EvidenceVerifier(Protocol):
+     def __call__(
+         self,
+         evidence_paths: Mapping[str, Path],
+         schemas: Mapping[str, dict[str, Any]],
+         registry: object,
+         version: str,
+         commit: str,
+         now: datetime,
+@@ -547,74 +548,74 @@
+         != authorization_payload["candidate_manifest_sha256"]
+     ):
+         raise ValueError("draft candidate manifest mismatch")
+     return signer.sign(
+         {
+             "schema_version": "tuntun.publication-record.v1",
+             "decision": "draft_assets_verified",
+             "authorization_sha256": signed_envelope_sha256(authorization.envelope),
+             "candidate_manifest_sha256": authorization_payload["candidate_manifest_sha256"],
+             "version": authorization_payload["version"],
+             "commit": authorization_payload["commit"],
+             "draft_release_id": draft_release_id,
+             "draft_tag": draft_tag,
+             "assets": dict(sorted(normalized_assets.items())),
+             "artifact_hashes": dict(sorted(hashes.items())),
+             "verified_at": _iso(now),
+         }
+     )
+ 
+ 
+ def _record_mapping(record: object, name: str) -> Mapping[str, Any]:
+     value = record[name] if isinstance(record, Mapping) else getattr(record, name)
+     if not isinstance(value, Mapping):
+         raise ValueError(f"{name} invalid")
+     return cast(Mapping[str, Any], value)
+ 
+ 
+ async def _maybe_await(value: object) -> object:
+     if hasattr(value, "__await__"):
+         return await cast(Any, value)
+     return value
+ 
+ 
+ def _default_evidence_verifier() -> EvidenceVerifier:
+     try:
+-        from scripts.release_evidence_gate import verify_evidence_set
++        from scripts.release_evidence_async import verify_evidence_set_async
+     except ImportError as error:
+-        raise RuntimeError("Task 8 evidence verifier is unavailable") from error
+-    return cast(EvidenceVerifier, verify_evidence_set)
++        raise RuntimeError("async release evidence verifier is unavailable") from error
++    return cast(EvidenceVerifier, verify_evidence_set_async)
+ 
+ 
+ def _default_p1r0_verifier() -> P1R0Verifier:
+     try:
+         from scripts.verify_p1r0 import verify_p1r0
+     except ImportError as error:
+         raise RuntimeError("Task 8 P1R0 verifier is unavailable") from error
+ 
+     def verify(
+         *,
+         p1r0_path: Path,
+         schemas: Mapping[str, dict[str, Any]],
+         registry: object,
+         evidence_hashes: Mapping[str, str],
+         version: str,
+         commit: str,
+         now: datetime,
+         receipt_verifier: object,
+         binding_context: object,
+     ) -> object:
+         envelope = parse_signed_evidence(read_frozen_bytes(p1r0_path, MAX_SIGNED_EVIDENCE_BYTES))
+         return verify_p1r0(
+             envelope,
+             schemas["p1r0_approval"],
+             registry,
+             evidence_hashes,
+             version,
+             commit,
+             now,
+             receipt_verifier,
+             binding_context,
+         )
+ 
+     return verify
+ 
+@@ -694,122 +695,212 @@
+         _load_publication_schema(args.authorization_schema),
+         _load_publication_registry(args),
+         now,
+     )
+ 
+ 
+ def _authorization_payload(
+     candidate: VerifiedCandidate,
+     tag: TagVerification,
+     installed_commit: str,
+     now: datetime,
+ ) -> dict[str, Any]:
+     return {
+         "schema_version": "tuntun.publication-authorization.v1",
+         "decision": "authorized_for_manual_publication",
+         "version": candidate.version,
+         "commit": candidate.commit,
+         "tag": tag.tag,
+         "tag_signer_fingerprint": tag.signer_fingerprint,
+         "candidate_manifest_sha256": candidate.manifest_sha256,
+         "p1r0_approval_sha256": candidate.p1r0_approval_sha256,
+         "evidence_hashes": dict(sorted(candidate.evidence_hashes.items())),
+         "installed_commit": installed_commit,
+         "authorized_at": _iso(now),
+     }
+ 
+ 
+ def _load_json_file(path: Path) -> Any:
+     return parse_control_json(path, max_bytes=1_048_576, require_canonical=True)
+ 
+ 
+ def _load_composition() -> object:
+     from scripts.release_ceremony_composition import load_release_ceremony_composition
+ 
+     return load_release_ceremony_composition()
++
++
++def _candidate_identity(path: Path, schema: Mapping[str, Any]) -> tuple[str, str]:
++    candidate = parse_control_json(path, max_bytes=_MAX_JSON_BYTES, require_canonical=True)
++    jsonschema.Draft202012Validator(
++        schema,
++        format_checker=jsonschema.FormatChecker(),
++    ).validate(candidate)
++    if (
++        not isinstance(candidate, Mapping)
++        or type(candidate.get("version")) is not str
++        or type(candidate.get("commit")) is not str
++    ):
++        raise ValueError("candidate identity invalid")
++    return candidate["version"], candidate["commit"]
+ 
+ 
+ def _composition_signer(composition: object, service: str, purpose: str, now: datetime) -> Any:
+     class Clock:
+         def now(self) -> datetime:
+             return now
+ 
+     return cast(Any, composition).signer(service, purpose, Clock())
+ 
+ 
+-async def _run_release_gate(args: argparse.Namespace) -> int:
++async def _run_release_gate(args: argparse.Namespace) -> SignedEvidence:
+     now = datetime.now(UTC)
+     schema = parse_control_json(args.candidate_schema, max_bytes=262_144, require_canonical=False)
+     if not isinstance(schema, dict):
+         raise ValueError("candidate schema invalid")
++    jsonschema.Draft202012Validator.check_schema(schema)
++    current_candidate = _candidate_identity(args.candidate, schema)
+     evidence_schemas = load_evidence_schemas(
+         Path("."),
+         args.evidence_schema_paths,
+         args.evidence_schema_paths_schema,
+     )
+     from scripts.evidence import SignerRegistry
+ 
+     signer_registry = SignerRegistry.load(args.signer_registry_schema, args.signer_registry)
+     composition = _load_composition()
+-    candidate, p1r0 = await verify_candidate(
+-        args.candidate,
+-        schema,
+-        evidence_schemas,
+-        signer_registry,
+-        now,
+-        composition,
+-        getattr(composition, "p1r0_receipt_verifier", lambda: object())(),
+-        getattr(composition, "p1r0_binding_context", lambda: object())(),
+-    )
+-    tag_registry = TagSignerRegistry.load(args.tag_signers_schema, args.tag_signers)
+-    tag = verify_tag(
+-        args.tag,
+-        args.version,
+-        candidate.commit,
+-        tag_registry,
+-        now,
+-        SubprocessGitRunner(),
+-    )
+-    decision = decide(candidate, p1r0, tag, args.installed_commit)
+-    if not decision.allowed:
+-        raise PermissionError("release gate failed: " + ",".join(decision.failures))
+-    signer = _composition_signer(composition, args.publication_signer_service, "publication", now)
+-    authorization = signer.sign(_authorization_payload(candidate, tag, args.installed_commit, now))
+-    _write_signed_evidence(args.output, authorization)
+-    return 0
++    try:
++        from scripts.evidence_schema_paths import load_evidence_schema_paths
++
++        schema_paths = load_evidence_schema_paths(
++            args.evidence_schema_paths,
++            args.evidence_schema_paths_schema,
++        )
++        composition.require_release_schema_paths(schema_paths)
++        composition.require_signer_registry_paths(
++            args.signer_registry,
++            args.signer_registry_schema,
++        )
++        dependencies = composition.async_release_verification_dependencies(
++            current_candidate=current_candidate,
++            now=now,
++        )
++        receipt_verifier = composition.p1r0_receipt_verifier(
++            current_candidate=current_candidate,
++        )
++        binding_context = composition.p1r0_binding_context()
++        candidate, p1r0 = await verify_candidate(
++            args.candidate,
++            schema,
++            evidence_schemas,
++            signer_registry,
++            now,
++            dependencies,
++            receipt_verifier,
++            binding_context,
++        )
++        if (candidate.version, candidate.commit) != current_candidate:
++            raise ValueError("candidate identity changed during verification")
++        tag_registry = TagSignerRegistry.load(args.tag_signers_schema, args.tag_signers)
++        tag = verify_tag(
++            args.tag,
++            args.version,
++            candidate.commit,
++            tag_registry,
++            now,
++            SubprocessGitRunner(),
++        )
++        decision = decide(candidate, p1r0, tag, args.installed_commit)
++        if not decision.allowed:
++            raise PermissionError("release gate failed: " + ",".join(decision.failures))
++        await asyncio.sleep(0)
++        signer = _composition_signer(
++            composition,
++            args.publication_signer_service,
++            "publication",
++            now,
++        )
++        authorization = signer.sign(
++            _authorization_payload(candidate, tag, args.installed_commit, now)
++        )
++        await asyncio.sleep(0)
++    except BaseException as primary:
++        try:
++            await drain(composition.aclose())
++        except BaseException as cleanup:
++            raise primary from cleanup
++        raise
++    await drain(composition.aclose())
++    return authorization
+ 
+ 
++async def _run_record_verified_draft(
++    args: argparse.Namespace,
++    authorization: VerifiedPublicationAuthorization,
++    hashes: Mapping[str, Any],
++    assets: Mapping[str, Any],
++    now: datetime,
++) -> SignedEvidence:
++    composition = _load_composition()
++    try:
++        await asyncio.sleep(0)
++        signer = _composition_signer(
++            composition,
++            args.publication_signer_service,
++            "publication",
++            now,
++        )
++        receipt = record_verified_draft(
++            authorization,
++            args.draft_release_id,
++            args.draft_tag,
++            cast(Mapping[str, str], hashes),
++            cast(Mapping[str, Mapping[str, Any]], assets),
++            signer,
++            now,
++        )
++        await asyncio.sleep(0)
++    except BaseException as primary:
++        try:
++            await drain(cast(Any, composition).aclose())
++        except BaseException as cleanup:
++            raise primary from cleanup
++        raise
++    await drain(cast(Any, composition).aclose())
++    return receipt
++
++
+ def _build_parser() -> argparse.ArgumentParser:
+     parser = argparse.ArgumentParser(description="Authorize owner-controlled Tuntun publication")
+     subcommands = parser.add_subparsers(dest="command")
+ 
+     def add_publication_verifier_arguments(command: argparse.ArgumentParser) -> None:
+         command.add_argument("--authorization-schema", type=Path, required=True)
+         command.add_argument("--signer-registry", type=Path, required=True)
+         command.add_argument("--signer-registry-schema", type=Path, required=True)
+ 
+     publication_field = subcommands.add_parser("publication-field")
+     publication_field.add_argument("--authorization", type=Path, required=True)
+     publication_field.add_argument("--field", required=True)
+     add_publication_verifier_arguments(publication_field)
+ 
+     merge = subcommands.add_parser("merge-draft-assets")
+     merge.add_argument("--api-inventory", type=Path, required=True)
+     merge.add_argument("--verified-assets", type=Path, required=True)
+     merge.add_argument("--output", type=Path, required=True)
+ 
+     record = subcommands.add_parser("record-verified-draft")
+     record.add_argument("--authorization", type=Path, required=True)
+     record.add_argument("--draft-release-id", type=int, required=True)
+     record.add_argument("--draft-tag", required=True)
+     record.add_argument("--asset-inventory", type=Path, required=True)
+     record.add_argument("--verified-hashes", type=Path, required=True)
+     record.add_argument("--publication-signer-service", required=True)
+     record.add_argument("--output", type=Path, required=True)
+     add_publication_verifier_arguments(record)
+ 
+     verify_record = subcommands.add_parser("verify-publication-record")
+     verify_record.add_argument("--authorization", type=Path, required=True)
+     verify_record.add_argument("--record", type=Path, required=True)
+     verify_record.add_argument("--schema", type=Path, required=True)
+     add_publication_verifier_arguments(verify_record)
+ 
+@@ -840,73 +931,68 @@
+         "tag",
+         "tag_signers",
+         "tag_signers_schema",
+         "installed_commit",
+         "publication_signer_service",
+         "output",
+     )
+     missing = [name.replace("_", "-") for name in required if getattr(args, name) is None]
+     if missing:
+         raise SystemExit("missing required release-gate arguments: " + ", ".join(missing))
+ 
+ 
+ def main(argv: tuple[str, ...] | None = None) -> int:
+     args = _build_parser().parse_args(argv)
+     if args.command == "publication-field":
+         authorization = _read_verified_publication_authorization(args, datetime.now(UTC))
+         value = authorization.payload.get(args.field)
+         if type(value) not in {str, int, bool} or value is None:
+             raise ValueError("publication authorization field invalid")
+         print(value)
+         return 0
+     if args.command == "merge-draft-assets":
+         api = _load_json_file(args.api_inventory)
+         verified = _load_json_file(args.verified_assets)
+         if not isinstance(api, list) or not isinstance(verified, Mapping):
+             raise ValueError("draft asset inputs invalid")
+         _write_exclusive_json(args.output, merge_verified_draft_assets(api, cast(Any, verified)))
+         return 0
+     if args.command == "record-verified-draft":
+         hashes = _load_json_file(args.verified_hashes)
+         assets = _load_json_file(args.asset_inventory)
+         if not isinstance(hashes, Mapping) or not isinstance(assets, Mapping):
+             raise ValueError("draft receipt inputs invalid")
+         now = datetime.now(UTC)
+         authorization = _read_verified_publication_authorization(args, now)
+-        composition = _load_composition()
+-        signer = _composition_signer(
+-            composition,
+-            args.publication_signer_service,
+-            "publication",
+-            now,
++        receipt = asyncio.run(
++            _run_record_verified_draft(
++                args,
++                authorization,
++                hashes,
++                assets,
++                now,
++            )
+         )
+-        receipt = record_verified_draft(
+-            authorization,
+-            args.draft_release_id,
+-            args.draft_tag,
+-            cast(Mapping[str, str], hashes),
+-            cast(Mapping[str, Mapping[str, Any]], assets),
+-            signer,
+-            now,
+-        )
+         _write_signed_evidence(args.output, receipt)
+         return 0
+     if args.command == "verify-publication-record":
+         now = datetime.now(UTC)
+         authorization = _read_verified_publication_authorization(args, now)
+         record = _read_signed_evidence(args.record)
+         schema = _load_publication_schema(args.schema)
+         verify_publication_record(
+             authorization,
+             record,
+             schema,
+             _load_publication_registry(args),
+             now,
+         )
+         print("publication-record: PASS")
+         return 0
+     _require_default_args(args)
+-    return asyncio.run(_run_release_gate(args))
++    authorization = asyncio.run(_run_release_gate(args))
++    _write_signed_evidence(args.output, authorization)
++    return 0
+ 
+ 
+ if __name__ == "__main__":
+     raise SystemExit(main())
+--- /private/tmp/tuntun-async-repair-before.YUrXuj/test_p1r0_approval.py	2026-09-11 23:45:23
++++ tests/acceptance/test_p1r0_approval.py	2026-09-20 10:25:52
+@@ -457,201 +457,265 @@
+ 
+ 
+ def test_p1r0_schema_and_binding_include_explicit_action_expiry() -> None:
+     verifier = _ReceiptVerifier()
+     schema = _schema()
+     first = build_p1r0_binding(
+         VERSION,
+         COMMIT,
+         HASHES,
+         _context(),
+         verifier,
+         expires_at=EXPIRES_AT,
+     )
+     changed = build_p1r0_binding(
+         VERSION,
+         COMMIT,
+         HASHES,
+         _context(),
+         verifier,
+         expires_at=EXPIRES_AT + timedelta(seconds=1),
+     )
+ 
+     assert "expires_at" in schema["required"]
+     assert first.proposal_id != changed.proposal_id
+ 
+ 
+ @pytest.mark.asyncio
+ async def test_approval_verifies_exact_evidence_before_owner_passkey_and_round_trips(
+     monkeypatch: pytest.MonkeyPatch,
+ ) -> None:
+     from scripts import approve_p1r0 as module
+ 
+     verified = _verified_evidence()
+     gate_calls: list[tuple[object, ...]] = []
+ 
+-    def verified_gate(*args: object, **kwargs: object) -> VerifiedEvidenceSet:
++    async def verified_gate(*args: object, **kwargs: object) -> VerifiedEvidenceSet:
+         gate_calls.append((*args, kwargs))
+         return verified
+ 
+-    monkeypatch.setattr(module, "verify_evidence_set", verified_gate)
+-    service = _ApprovalService()
+-    signer = EvidenceSigner(
+-        "p1r0-approval-owner-v1",
+-        "p1r0_approval",
+-        Ed25519PrivateKey.from_private_bytes(bytes([7]) * 32),
+-        _Clock(),
++    monkeypatch.setattr(module, "verify_evidence_set_async", verified_gate, raising=False)
++    monkeypatch.setattr(
++        module,
++        "verify_evidence_set",
++        lambda *_args, **_kwargs: (_ for _ in ()).throw(
++            AssertionError("synchronous evidence gate must not be used")
++        ),
++        raising=False,
+     )
++    service = _ApprovalService()
++    signer = _CountingSigner()
+ 
+     envelope = await approve_p1r0(
+         {
+             role: Path(f"{role}.json")
+             for role in ("security", "acceptance", "soak_bundle", "family_trial")
+         },
+         {"p1r0_approval": _schema()},
+         _registry(),
+         version=VERSION,
+         commit=COMMIT,
+         now=STARTED_AT,
+         expires_at=EXPIRES_AT,
+         verification_dependencies=cast(VerificationDependencies, object()),
+         binding_context=_context(),
+         approval_service=service,
+         signer=signer,
+     )
+ 
+     assert len(gate_calls) == 1
+     assert len(service.approval_calls) == 1
+     assert len(service.calls) == 2
+     assert envelope.payload["approved_at"] == APPROVED_AT.isoformat().replace("+00:00", "Z")
+     assert envelope.payload["expires_at"] == EXPIRES_AT.isoformat().replace("+00:00", "Z")
+     assert envelope.payload["auth_receipt_id"] == str(RECEIPT)
+     decision = await verify_p1r0(
+         envelope,
+         _schema(),
+         _registry(),
+         HASHES,
+         VERSION,
+         COMMIT,
+         NOW,
+         service,
+         _context(),
+     )
+     assert decision.allowed
+ 
+ 
+ @pytest.mark.asyncio
+ async def test_failed_evidence_gate_never_offers_passkey_or_signs(
+     monkeypatch: pytest.MonkeyPatch,
+ ) -> None:
+     from scripts import approve_p1r0 as module
+ 
+-    def failed_gate(*args: object, **kwargs: object) -> VerifiedEvidenceSet:
++    async def failed_gate(*args: object, **kwargs: object) -> VerifiedEvidenceSet:
+         del args, kwargs
+         raise ReleaseEvidenceError("family_trial semantic gate rejected")
+ 
+-    monkeypatch.setattr(module, "verify_evidence_set", failed_gate)
+-    service = _ApprovalService()
+-    signer = EvidenceSigner(
+-        "p1r0-approval-owner-v1",
+-        "p1r0_approval",
+-        Ed25519PrivateKey.from_private_bytes(bytes([7]) * 32),
+-        _Clock(),
++    monkeypatch.setattr(module, "verify_evidence_set_async", failed_gate, raising=False)
++    monkeypatch.setattr(
++        module,
++        "verify_evidence_set",
++        lambda *_args, **_kwargs: (_ for _ in ()).throw(
++            AssertionError("synchronous evidence gate must not be used")
++        ),
++        raising=False,
+     )
++    service = _ApprovalService()
++    signer = _CountingSigner()
+ 
+     with pytest.raises(ReleaseEvidenceError, match="family_trial"):
++        await approve_p1r0(
++            {
++                role: Path(f"{role}.json")
++                for role in ("security", "acceptance", "soak_bundle", "family_trial")
++            },
++            {"p1r0_approval": _schema()},
++            _registry(),
++            version=VERSION,
++            commit=COMMIT,
++            now=STARTED_AT,
++            expires_at=EXPIRES_AT,
++            verification_dependencies=cast(VerificationDependencies, object()),
++            binding_context=_context(),
++            approval_service=service,
++            signer=signer,
++        )
++
++    assert service.approval_calls == []
++    assert signer.calls == 0
++
++
++@pytest.mark.asyncio
++async def test_cancelled_evidence_gate_never_offers_passkey_or_signs(
++    monkeypatch: pytest.MonkeyPatch,
++) -> None:
++    from scripts import approve_p1r0 as module
++
++    async def cancelled_gate(*_args: object, **_kwargs: object) -> VerifiedEvidenceSet:
++        raise asyncio.CancelledError
++
++    monkeypatch.setattr(module, "verify_evidence_set_async", cancelled_gate)
++    service = _ApprovalService()
++    signer = _CountingSigner()
++
++    with pytest.raises(asyncio.CancelledError):
+         await approve_p1r0(
+             {
+                 role: Path(f"{role}.json")
+                 for role in ("security", "acceptance", "soak_bundle", "family_trial")
+             },
+             {"p1r0_approval": _schema()},
+             _registry(),
+             version=VERSION,
+             commit=COMMIT,
+             now=STARTED_AT,
+             expires_at=EXPIRES_AT,
+             verification_dependencies=cast(VerificationDependencies, object()),
+             binding_context=_context(),
+             approval_service=service,
+             signer=signer,
+         )
+ 
+     assert service.approval_calls == []
++    assert signer.calls == 0
+ 
+ 
+ @pytest.mark.asyncio
+ async def test_unreopenable_persisted_receipt_blocks_before_signing(
+     monkeypatch: pytest.MonkeyPatch,
+ ) -> None:
+     from scripts import approve_p1r0 as module
+ 
+-    monkeypatch.setattr(module, "verify_evidence_set", lambda *args, **kwargs: _verified_evidence())
++    async def verified_gate(*_args: object, **_kwargs: object) -> VerifiedEvidenceSet:
++        return _verified_evidence()
++
++    monkeypatch.setattr(module, "verify_evidence_set_async", verified_gate, raising=False)
++    monkeypatch.setattr(
++        module,
++        "verify_evidence_set",
++        lambda *_args, **_kwargs: (_ for _ in ()).throw(
++            AssertionError("synchronous evidence gate must not be used")
++        ),
++        raising=False,
++    )
+     service = _ApprovalService()
+     service.reject = True
+     signer = _CountingSigner()
+ 
+     with pytest.raises(PermissionError, match="receipt"):
+         await approve_p1r0(
+             {
+                 role: Path(f"{role}.json")
+                 for role in ("security", "acceptance", "soak_bundle", "family_trial")
+             },
+             {"p1r0_approval": _schema()},
+             _registry(),
+             version=VERSION,
+             commit=COMMIT,
+             now=STARTED_AT,
+             expires_at=EXPIRES_AT,
+             verification_dependencies=cast(VerificationDependencies, object()),
+             binding_context=_context(),
+             approval_service=service,
+             signer=signer,
+         )
+ 
+     assert len(service.approval_calls) == 1
+     assert len(service.calls) == 1
+     assert signer.calls == 0
+ 
+ 
+ @pytest.mark.asyncio
+ async def test_approval_rejects_substituted_persisted_binding(
+     monkeypatch: pytest.MonkeyPatch,
+ ) -> None:
+     from scripts import approve_p1r0 as module
+ 
+-    monkeypatch.setattr(module, "verify_evidence_set", lambda *args, **kwargs: _verified_evidence())
++    async def verified_gate(*_args: object, **_kwargs: object) -> VerifiedEvidenceSet:
++        return _verified_evidence()
++
++    monkeypatch.setattr(module, "verify_evidence_set_async", verified_gate, raising=False)
++    monkeypatch.setattr(
++        module,
++        "verify_evidence_set",
++        lambda *_args, **_kwargs: (_ for _ in ()).throw(
++            AssertionError("synchronous evidence gate must not be used")
++        ),
++        raising=False,
++    )
+     service = _ApprovalService(substitute_binding=True)
+     signer = EvidenceSigner(
+         "p1r0-approval-owner-v1",
+         "p1r0_approval",
+         Ed25519PrivateKey.from_private_bytes(bytes([7]) * 32),
+         _Clock(),
+     )
+ 
+     with pytest.raises(PermissionError, match="receipt"):
+         await approve_p1r0(
+             {
+                 role: Path(f"{role}.json")
+                 for role in ("security", "acceptance", "soak_bundle", "family_trial")
+             },
+             {"p1r0_approval": _schema()},
+             _registry(),
+             version=VERSION,
+             commit=COMMIT,
+             now=STARTED_AT,
+             expires_at=EXPIRES_AT,
+             verification_dependencies=cast(VerificationDependencies, object()),
+             binding_context=_context(),
+             approval_service=service,
+             signer=signer,
+         )
+ 
+ 
+ def _verified_evidence() -> VerifiedEvidenceSet:
+     return VerifiedEvidenceSet(
+         version=VERSION,
+         commit=COMMIT,
+         evidence_hashes=HASHES,
+         security={},
+         acceptance={},
+         artifact_inventory={},
+--- /dev/null	2026-09-20 10:38:21
++++ tests/acceptance/test_release_async_callers.py	2026-09-20 10:27:24
+@@ -0,0 +1,700 @@
++from __future__ import annotations
++
++import asyncio
++from argparse import Namespace
++from datetime import UTC, datetime, timedelta
++from pathlib import Path
++from types import SimpleNamespace
++from typing import Any
++from unittest.mock import ANY
++
++import pytest
++
++from scripts.release_gate import VerifiedCandidate
++from scripts.verify_tag import TagVerification
++
++VERSION = "0.1.0-beta.1"
++COMMIT = "a" * 40
++NOW = datetime(2026, 9, 20, 1, 2, 3, tzinfo=UTC)
++
++
++class _Composition:
++    def __init__(self) -> None:
++        self.dependencies = object()
++        self.receipt_verifier = object()
++        self.binding_context = object()
++        self.calls: list[object] = []
++
++    def require_release_schema_paths(self, paths: object) -> None:
++        self.calls.append(("schemas", paths))
++
++    def require_signer_registry_paths(self, registry: Path, schema: Path) -> None:
++        self.calls.append(("registry", registry, schema))
++
++    def async_release_verification_dependencies(
++        self,
++        *,
++        current_candidate: tuple[str, str],
++        now: datetime,
++    ) -> object:
++        self.calls.append(("dependencies", current_candidate, now))
++        return self.dependencies
++
++    def p1r0_receipt_verifier(
++        self,
++        *,
++        current_candidate: tuple[str, str],
++    ) -> object:
++        self.calls.append(("receipt", current_candidate))
++        return self.receipt_verifier
++
++    def p1r0_binding_context(self) -> object:
++        self.calls.append("binding")
++        return self.binding_context
++
++    async def aclose(self) -> None:
++        self.calls.append("aclose")
++
++
++class _ApprovalComposition(_Composition):
++    def signer_registry(self) -> object:
++        return object()
++
++    def p1r0_approval_service(self, *, current_candidate: tuple[str, str]) -> object:
++        self.calls.append(("approval", current_candidate))
++        return object()
++
++    def p1r0_expires_at(self, now: datetime) -> datetime:
++        return now + timedelta(minutes=1)
++
++    def signer(self, *_args: object) -> object:
++        return object()
++
++
++def _approval_arguments(tmp_path: Path) -> Namespace:
++    return Namespace(
++        decision="approve",
++        version=VERSION,
++        commit=COMMIT,
++        security=tmp_path / "security.json",
++        acceptance=tmp_path / "acceptance.json",
++        soak_bundle=tmp_path / "soak.json",
++        trial=tmp_path / "trial.json",
++        evidence_schema_paths=tmp_path / "schema-paths.json",
++        evidence_schema_paths_schema=tmp_path / "schema-paths.schema.json",
++        signer_registry=tmp_path / "signers.json",
++        signer_registry_schema=tmp_path / "signers.schema.json",
++        signer_service="p1r0-owner-v1",
++        output=tmp_path / "p1r0.json",
++    )
++
++
++def _assembly_arguments(tmp_path: Path) -> Namespace:
++    return Namespace(
++        version=VERSION,
++        commit=COMMIT,
++        qualification_manifest=tmp_path / "qualification.json",
++        role_paths=tmp_path / "role-paths.json",
++        security=tmp_path / "security.json",
++        acceptance=tmp_path / "acceptance.json",
++        soak_bundle=tmp_path / "soak.json",
++        trial=tmp_path / "trial.json",
++        p1r0=tmp_path / "p1r0.json",
++        evidence_schema_paths=tmp_path / "schema-paths.json",
++        evidence_schema_paths_schema=tmp_path / "schema-paths.schema.json",
++        signer_registry=tmp_path / "signers.json",
++        signer_registry_schema=tmp_path / "signers.schema.json",
++        output=tmp_path / "candidate",
++    )
++
++
++def _publication_arguments(tmp_path: Path) -> Namespace:
++    return Namespace(
++        candidate=tmp_path / "candidate" / "release-candidate.json",
++        candidate_schema=tmp_path / "release-candidate.schema.json",
++        evidence_schema_paths=tmp_path / "schema-paths.json",
++        evidence_schema_paths_schema=tmp_path / "schema-paths.schema.json",
++        signer_registry=tmp_path / "signers.json",
++        signer_registry_schema=tmp_path / "signers.schema.json",
++        tag_signers=tmp_path / "tag-signers.json",
++        tag_signers_schema=tmp_path / "tag-signers.schema.json",
++        tag="v0.1.0-beta.1",
++        version=VERSION,
++        installed_commit=COMMIT,
++        publication_signer_service="publication-owner-v1",
++        output=tmp_path / "authorization.json",
++    )
++
++
++def _patch_publication_setup(
++    monkeypatch: pytest.MonkeyPatch,
++    release: Any,
++    composition: _Composition,
++    arguments: Namespace,
++) -> None:
++    import scripts.evidence_schema_paths as schema_paths_module
++
++    def parse(path: Path, **_kwargs: object) -> dict[str, Any]:
++        if path == arguments.candidate_schema:
++            return {"type": "object"}
++        if path == arguments.candidate:
++            return {"version": VERSION, "commit": COMMIT}
++        raise AssertionError(path)
++
++    monkeypatch.setattr(release, "parse_control_json", parse)
++    monkeypatch.setattr(release, "load_evidence_schemas", lambda *_args: {})
++    monkeypatch.setattr(release.SignerRegistry, "load", lambda *_args: object())
++    monkeypatch.setattr(release, "_load_composition", lambda: composition)
++    monkeypatch.setattr(
++        schema_paths_module,
++        "load_evidence_schema_paths",
++        lambda *_args, **_kwargs: {},
++    )
++
++
++@pytest.mark.asyncio
++async def test_approval_driver_repeated_cancellation_drains_cleanup(
++    monkeypatch: pytest.MonkeyPatch,
++    tmp_path: Path,
++) -> None:
++    import scripts.approve_p1r0 as release
++    import scripts.release_ceremony_composition as composition_module
++
++    operation_entered = asyncio.Event()
++    cleanup_entered = asyncio.Event()
++    release_cleanup = asyncio.Event()
++    composition = _ApprovalComposition()
++
++    async def approve(*_args: object, **_kwargs: object) -> object:
++        operation_entered.set()
++        await asyncio.Future()
++        raise AssertionError("unreachable")
++
++    async def close() -> None:
++        cleanup_entered.set()
++        await release_cleanup.wait()
++        composition.calls.append("aclose")
++
++    composition.aclose = close  # type: ignore[method-assign]
++    monkeypatch.setattr(
++        composition_module,
++        "load_release_ceremony_composition",
++        lambda: composition,
++    )
++    monkeypatch.setattr(release, "load_evidence_schema_paths", lambda *_args: {})
++    monkeypatch.setattr(release, "_load_schemas", lambda *_args: {"p1r0_approval": {}})
++    monkeypatch.setattr(release, "approve_p1r0", approve)
++
++    task = asyncio.create_task(release._run_p1r0_approval(_approval_arguments(tmp_path)))
++    await operation_entered.wait()
++    task.cancel()
++    await cleanup_entered.wait()
++    task.cancel()
++    await asyncio.sleep(0)
++    assert not task.done()
++
++    release_cleanup.set()
++    with pytest.raises(asyncio.CancelledError):
++        await task
++    assert composition.calls[-1] == "aclose"
++
++
++@pytest.mark.asyncio
++async def test_approval_driver_keeps_operation_failure_primary_when_cleanup_fails(
++    monkeypatch: pytest.MonkeyPatch,
++    tmp_path: Path,
++) -> None:
++    import scripts.approve_p1r0 as release
++    import scripts.release_ceremony_composition as composition_module
++
++    composition = _ApprovalComposition()
++
++    async def approve(*_args: object, **_kwargs: object) -> object:
++        raise PermissionError("evidence denied")
++
++    async def close() -> None:
++        raise RuntimeError("approval cleanup failed")
++
++    composition.aclose = close  # type: ignore[method-assign]
++    monkeypatch.setattr(
++        composition_module,
++        "load_release_ceremony_composition",
++        lambda: composition,
++    )
++    monkeypatch.setattr(release, "load_evidence_schema_paths", lambda *_args: {})
++    monkeypatch.setattr(release, "_load_schemas", lambda *_args: {"p1r0_approval": {}})
++    monkeypatch.setattr(release, "approve_p1r0", approve)
++
++    with pytest.raises(PermissionError, match="evidence denied") as caught:
++        await release._run_p1r0_approval(_approval_arguments(tmp_path))
++
++    assert isinstance(caught.value.__cause__, RuntimeError)
++    assert str(caught.value.__cause__) == "approval cleanup failed"
++
++
++@pytest.mark.asyncio
++async def test_approval_driver_setup_failure_closes_composition(
++    monkeypatch: pytest.MonkeyPatch,
++    tmp_path: Path,
++) -> None:
++    import scripts.approve_p1r0 as release
++    import scripts.release_ceremony_composition as composition_module
++
++    composition = _ApprovalComposition()
++
++    def reject(_paths: object) -> None:
++        raise ValueError("approval setup rejected")
++
++    composition.require_release_schema_paths = reject  # type: ignore[method-assign]
++    monkeypatch.setattr(
++        composition_module,
++        "load_release_ceremony_composition",
++        lambda: composition,
++    )
++    monkeypatch.setattr(release, "load_evidence_schema_paths", lambda *_args: {})
++
++    with pytest.raises(ValueError, match="approval setup rejected"):
++        await release._run_p1r0_approval(_approval_arguments(tmp_path))
++
++    assert composition.calls[-1] == "aclose"
++
++
++@pytest.mark.asyncio
++async def test_assembly_driver_repeated_cancellation_drains_cleanup(
++    monkeypatch: pytest.MonkeyPatch,
++    tmp_path: Path,
++) -> None:
++    import scripts.assemble_release as release
++
++    operation_entered = asyncio.Event()
++    cleanup_entered = asyncio.Event()
++    release_cleanup = asyncio.Event()
++
++    async def close() -> None:
++        cleanup_entered.set()
++        await release_cleanup.wait()
++
++    async def context(*_args: object, **_kwargs: object) -> object:
++        return release.CliVerificationContext(object(), object(), object(), close)
++
++    async def assemble(*_args: object, **_kwargs: object) -> object:
++        operation_entered.set()
++        await asyncio.Future()
++        raise AssertionError("unreachable")
++
++    monkeypatch.setattr(release, "_load_cli_schemas", lambda *_args: {})
++    monkeypatch.setattr(release, "_load_cli_registry", lambda *_args: object())
++    monkeypatch.setattr(release, "_build_cli_verification_context", context)
++    monkeypatch.setattr(release, "_load_cli_role_paths", lambda *_args: {})
++    monkeypatch.setattr(release, "assemble", assemble)
++
++    task = asyncio.create_task(release._cmd_assemble(_assembly_arguments(tmp_path)))
++    await operation_entered.wait()
++    task.cancel()
++    await cleanup_entered.wait()
++    task.cancel()
++    await asyncio.sleep(0)
++    assert not task.done()
++
++    release_cleanup.set()
++    with pytest.raises(asyncio.CancelledError):
++        await task
++
++
++@pytest.mark.asyncio
++async def test_assembly_driver_keeps_operation_failure_primary_when_cleanup_fails(
++    monkeypatch: pytest.MonkeyPatch,
++    tmp_path: Path,
++) -> None:
++    import scripts.assemble_release as release
++
++    async def close() -> None:
++        raise RuntimeError("assembly cleanup failed")
++
++    async def context(*_args: object, **_kwargs: object) -> object:
++        return release.CliVerificationContext(object(), object(), object(), close)
++
++    async def assemble(*_args: object, **_kwargs: object) -> object:
++        raise PermissionError("assembly verification denied")
++
++    monkeypatch.setattr(release, "_load_cli_schemas", lambda *_args: {})
++    monkeypatch.setattr(release, "_load_cli_registry", lambda *_args: object())
++    monkeypatch.setattr(release, "_build_cli_verification_context", context)
++    monkeypatch.setattr(release, "_load_cli_role_paths", lambda *_args: {})
++    monkeypatch.setattr(release, "assemble", assemble)
++
++    with pytest.raises(PermissionError, match="assembly verification denied") as caught:
++        await release._cmd_assemble(_assembly_arguments(tmp_path))
++
++    assert isinstance(caught.value.__cause__, RuntimeError)
++    assert str(caught.value.__cause__) == "assembly cleanup failed"
++
++
++@pytest.mark.asyncio
++async def test_assembly_context_setup_failure_closes_composition(
++    monkeypatch: pytest.MonkeyPatch,
++) -> None:
++    import scripts.assemble_release as release
++    import scripts.evidence_schema_paths as schema_paths_module
++    import scripts.release_ceremony_composition as composition_module
++
++    composition = _Composition()
++
++    def reject(_paths: object) -> None:
++        raise ValueError("assembly setup rejected")
++
++    composition.require_release_schema_paths = reject  # type: ignore[method-assign]
++    monkeypatch.setattr(
++        composition_module,
++        "load_release_ceremony_composition",
++        lambda: composition,
++    )
++    monkeypatch.setattr(
++        schema_paths_module,
++        "load_evidence_schema_paths",
++        lambda *_args, **_kwargs: {},
++    )
++    arguments = Namespace(
++        evidence_schema_paths=Path("schema-paths.json"),
++        evidence_schema_paths_schema=Path("schema-paths.schema.json"),
++        signer_registry=Path("signers.json"),
++        signer_registry_schema=Path("signers.schema.json"),
++    )
++
++    with pytest.raises(ValueError, match="assembly setup rejected"):
++        await release._build_cli_verification_context(
++            version=VERSION,
++            commit=COMMIT,
++            now=NOW,
++            arguments=arguments,
++        )
++
++    assert composition.calls[-1] == "aclose"
++
++
++@pytest.mark.asyncio
++async def test_publication_driver_repeated_cancellation_drains_cleanup(
++    monkeypatch: pytest.MonkeyPatch,
++    tmp_path: Path,
++) -> None:
++    import scripts.release_gate as release
++
++    operation_entered = asyncio.Event()
++    cleanup_entered = asyncio.Event()
++    release_cleanup = asyncio.Event()
++    composition = _Composition()
++    arguments = _publication_arguments(tmp_path)
++
++    async def verify(*_args: object, **_kwargs: object) -> tuple[object, object]:
++        operation_entered.set()
++        await asyncio.Future()
++        raise AssertionError("unreachable")
++
++    async def close() -> None:
++        cleanup_entered.set()
++        await release_cleanup.wait()
++        composition.calls.append("aclose")
++
++    composition.aclose = close  # type: ignore[method-assign]
++    _patch_publication_setup(monkeypatch, release, composition, arguments)
++    monkeypatch.setattr(release, "verify_candidate", verify)
++
++    task = asyncio.create_task(release._run_release_gate(arguments))
++    await operation_entered.wait()
++    task.cancel()
++    await cleanup_entered.wait()
++    task.cancel()
++    await asyncio.sleep(0)
++    assert not task.done()
++
++    release_cleanup.set()
++    with pytest.raises(asyncio.CancelledError):
++        await task
++    assert composition.calls[-1] == "aclose"
++
++
++@pytest.mark.asyncio
++async def test_publication_driver_keeps_operation_failure_primary_when_cleanup_fails(
++    monkeypatch: pytest.MonkeyPatch,
++    tmp_path: Path,
++) -> None:
++    import scripts.release_gate as release
++
++    composition = _Composition()
++    arguments = _publication_arguments(tmp_path)
++
++    async def verify(*_args: object, **_kwargs: object) -> tuple[object, object]:
++        raise PermissionError("publication verification denied")
++
++    async def close() -> None:
++        raise RuntimeError("publication cleanup failed")
++
++    composition.aclose = close  # type: ignore[method-assign]
++    _patch_publication_setup(monkeypatch, release, composition, arguments)
++    monkeypatch.setattr(release, "verify_candidate", verify)
++
++    with pytest.raises(PermissionError, match="publication verification denied") as caught:
++        await release._run_release_gate(arguments)
++
++    assert isinstance(caught.value.__cause__, RuntimeError)
++    assert str(caught.value.__cause__) == "publication cleanup failed"
++
++
++@pytest.mark.asyncio
++async def test_publication_driver_setup_failure_closes_composition(
++    monkeypatch: pytest.MonkeyPatch,
++    tmp_path: Path,
++) -> None:
++    import scripts.release_gate as release
++
++    composition = _Composition()
++    arguments = _publication_arguments(tmp_path)
++
++    def reject(_paths: object) -> None:
++        raise ValueError("publication setup rejected")
++
++    composition.require_release_schema_paths = reject  # type: ignore[method-assign]
++    _patch_publication_setup(monkeypatch, release, composition, arguments)
++
++    with pytest.raises(ValueError, match="publication setup rejected"):
++        await release._run_release_gate(arguments)
++
++    assert composition.calls[-1] == "aclose"
++
++
++@pytest.mark.asyncio
++async def test_publication_driver_rejects_candidate_identity_change_before_signing(
++    monkeypatch: pytest.MonkeyPatch,
++    tmp_path: Path,
++) -> None:
++    import scripts.release_gate as release
++
++    composition = _Composition()
++    arguments = _publication_arguments(tmp_path)
++    signed = False
++
++    async def verify(*_args: object, **_kwargs: object) -> tuple[object, object]:
++        return (
++            VerifiedCandidate(VERSION, "b" * 40, "c" * 64, {}, "d" * 64),
++            object(),
++        )
++
++    def signer(*_args: object) -> object:
++        nonlocal signed
++        signed = True
++        return object()
++
++    _patch_publication_setup(monkeypatch, release, composition, arguments)
++    monkeypatch.setattr(release, "verify_candidate", verify)
++    monkeypatch.setattr(release, "_composition_signer", signer)
++
++    with pytest.raises(ValueError, match="identity changed"):
++        await release._run_release_gate(arguments)
++
++    assert signed is False
++    assert composition.calls[-1] == "aclose"
++
++
++@pytest.mark.asyncio
++async def test_record_verified_draft_scope_closes_before_returning_receipt(
++    monkeypatch: pytest.MonkeyPatch,
++    tmp_path: Path,
++) -> None:
++    import scripts.release_gate as release
++
++    composition = _Composition()
++    receipt = object()
++    monkeypatch.setattr(release, "_load_composition", lambda: composition)
++    monkeypatch.setattr(release, "_composition_signer", lambda *_args: object())
++    monkeypatch.setattr(release, "record_verified_draft", lambda *_args: receipt)
++
++    result = await release._run_record_verified_draft(
++        Namespace(
++            publication_signer_service="publication-owner-v1",
++            draft_release_id=123,
++            draft_tag="v0.1.0-beta.1",
++        ),
++        SimpleNamespace(),
++        {},
++        {},
++        NOW,
++    )
++
++    assert result is receipt
++    assert composition.calls[-1] == "aclose"
++
++
++@pytest.mark.asyncio
++async def test_record_verified_draft_keeps_primary_failure_when_cleanup_fails(
++    monkeypatch: pytest.MonkeyPatch,
++) -> None:
++    import scripts.release_gate as release
++
++    composition = _Composition()
++
++    async def close() -> None:
++        raise RuntimeError("record cleanup failed")
++
++    def record(*_args: object) -> object:
++        raise PermissionError("record verification denied")
++
++    composition.aclose = close  # type: ignore[method-assign]
++    monkeypatch.setattr(release, "_load_composition", lambda: composition)
++    monkeypatch.setattr(release, "_composition_signer", lambda *_args: object())
++    monkeypatch.setattr(release, "record_verified_draft", record)
++
++    with pytest.raises(PermissionError, match="record verification denied") as caught:
++        await release._run_record_verified_draft(
++            Namespace(
++                publication_signer_service="publication-owner-v1",
++                draft_release_id=123,
++                draft_tag="v0.1.0-beta.1",
++            ),
++            SimpleNamespace(),
++            {},
++            {},
++            NOW,
++        )
++
++    assert isinstance(caught.value.__cause__, RuntimeError)
++    assert str(caught.value.__cause__) == "record cleanup failed"
++
++
++@pytest.mark.asyncio
++async def test_assembly_context_uses_owned_async_group_and_read_only_receipt(
++    monkeypatch: pytest.MonkeyPatch,
++) -> None:
++    import scripts.assemble_release as release
++    import scripts.evidence_schema_paths as schema_paths_module
++    import scripts.release_ceremony_composition as composition_module
++
++    composition = _Composition()
++    paths = {"security": Path("security.json")}
++    monkeypatch.setattr(
++        composition_module,
++        "load_release_ceremony_composition",
++        lambda: composition,
++    )
++    monkeypatch.setattr(
++        schema_paths_module,
++        "load_evidence_schema_paths",
++        lambda *_args, **_kwargs: paths,
++    )
++    arguments = Namespace(
++        evidence_schema_paths=Path("schema-paths.json"),
++        evidence_schema_paths_schema=Path("schema-paths.schema.json"),
++        signer_registry=Path("signers.json"),
++        signer_registry_schema=Path("signers.schema.json"),
++    )
++
++    context = await release._build_cli_verification_context(
++        version=VERSION,
++        commit=COMMIT,
++        now=NOW,
++        arguments=arguments,
++    )
++
++    assert context.dependencies is composition.dependencies
++    assert context.p1r0_receipt_verifier is composition.receipt_verifier
++    assert context.p1r0_binding_context is composition.binding_context
++    assert composition.calls == [
++        ("schemas", paths),
++        ("registry", arguments.signer_registry, arguments.signer_registry_schema),
++        ("dependencies", (VERSION, COMMIT), NOW),
++        ("receipt", (VERSION, COMMIT)),
++        "binding",
++    ]
++    await context.close()
++    assert composition.calls[-1] == "aclose"
++
++
++@pytest.mark.asyncio
++async def test_publication_driver_pins_candidate_identity_and_closes_composition(
++    monkeypatch: pytest.MonkeyPatch,
++    tmp_path: Path,
++) -> None:
++    import scripts.evidence_schema_paths as schema_paths_module
++    import scripts.release_gate as release
++
++    composition = _Composition()
++    candidate_path = tmp_path / "candidate" / "release-candidate.json"
++    candidate_schema = tmp_path / "release-candidate.schema.json"
++    schema_paths = {"security": tmp_path / "security.schema.json"}
++    registry = object()
++    seen: dict[str, object] = {}
++
++    def parse(path: Path, **_kwargs: object) -> dict[str, Any]:
++        if path == candidate_schema:
++            return {"type": "object"}
++        if path == candidate_path:
++            return {"version": VERSION, "commit": COMMIT}
++        raise AssertionError(path)
++
++    async def verify_candidate(*args: object, **_kwargs: object) -> tuple[object, object]:
++        seen["dependencies"] = args[5]
++        seen["receipt"] = args[6]
++        seen["binding"] = args[7]
++        return (
++            VerifiedCandidate(VERSION, COMMIT, "b" * 64, {}, "c" * 64),
++            SimpleNamespace(
++                allowed=True,
++                candidate_version=VERSION,
++                candidate_commit=COMMIT,
++                evidence_hashes={},
++            ),
++        )
++
++    class _Signer:
++        def sign(self, payload: object) -> object:
++            seen["signed"] = payload
++            return object()
++
++    monkeypatch.setattr(release, "parse_control_json", parse)
++    monkeypatch.setattr(release, "load_evidence_schemas", lambda *_args: {})
++    monkeypatch.setattr(release.SignerRegistry, "load", lambda *_args: registry)
++    monkeypatch.setattr(release, "_load_composition", lambda: composition)
++    monkeypatch.setattr(release, "verify_candidate", verify_candidate)
++    monkeypatch.setattr(
++        schema_paths_module,
++        "load_evidence_schema_paths",
++        lambda *_args, **_kwargs: schema_paths,
++    )
++    monkeypatch.setattr(
++        release.TagSignerRegistry,
++        "load",
++        lambda *_args: object(),
++    )
++    monkeypatch.setattr(
++        release,
++        "verify_tag",
++        lambda *_args: TagVerification(True, "v0.1.0-beta.1", COMMIT, "D" * 40, ()),
++    )
++    monkeypatch.setattr(release, "_composition_signer", lambda *_args: _Signer())
++    monkeypatch.setattr(release, "_write_signed_evidence", lambda *_args: None)
++    args = Namespace(
++        candidate=candidate_path,
++        candidate_schema=candidate_schema,
++        evidence_schema_paths=tmp_path / "schema-paths.json",
++        evidence_schema_paths_schema=tmp_path / "schema-paths.schema.json",
++        signer_registry=tmp_path / "signers.json",
++        signer_registry_schema=tmp_path / "signers.schema.json",
++        tag_signers=tmp_path / "tag-signers.json",
++        tag_signers_schema=tmp_path / "tag-signers.schema.json",
++        tag="v0.1.0-beta.1",
++        version=VERSION,
++        installed_commit=COMMIT,
++        publication_signer_service="publication-owner-v1",
++        output=tmp_path / "authorization.json",
++    )
++
++    await release._run_release_gate(args)
++
++    assert seen == {
++        "dependencies": composition.dependencies,
++        "receipt": composition.receipt_verifier,
++        "binding": composition.binding_context,
++        "signed": seen["signed"],
++    }
++    assert ("dependencies", (VERSION, COMMIT), ANY) in composition.calls
++    assert ("receipt", (VERSION, COMMIT)) in composition.calls
++    assert composition.calls[-1] == "aclose"
+--- /private/tmp/tuntun-async-repair-before.YUrXuj/test_candidate_assembly.py	2026-09-12 00:07:29
++++ tests/release/test_candidate_assembly.py	2026-09-20 10:36:14
+@@ -1,40 +1,43 @@
+ from __future__ import annotations
+ 
++import asyncio
+ import copy
+ import json
+-from collections.abc import Mapping
++import sys
++from argparse import Namespace
++from collections.abc import Awaitable, Callable, Mapping
+ from dataclasses import dataclass
+ from datetime import UTC, datetime
+ from hashlib import sha256
+ from pathlib import Path
+ from types import SimpleNamespace
+ from typing import Any
+ 
+ import jsonschema
+ import pytest
+ 
+ from scripts.assemble_release import (
+     EVIDENCE_ROLE_FIELDS,
+     REACHY_PACKAGE_ROLES,
+     REQUIRED_ROLES,
+     SIGNED_BUILD_ROLES,
+     FrozenInput,
+     ReleaseInputs,
+     assemble,
+     digest,
+ )
+ from scripts.assemble_release import main as assemble_release_main
+ from scripts.evidence import canonical
+ from scripts.qualify_release_artifacts import QUALIFIED_DISTRIBUTABLE_ROLES
+ 
+ VERSION = "0.1.0-beta.1"
+ COMMIT = "4a9af98b3851ac97f04c391454a0a2712f41cb4b"
+ 
+ 
+ def _file_sha256(path: Path) -> str:
+     return sha256(path.read_bytes()).hexdigest()
+ 
+ 
+ def _inventory(
+     paths: Mapping[str, Path],
+     roles: set[str] | frozenset[str],
+@@ -244,160 +247,333 @@
+         "family_trial_sha256",
+     }
+     assert candidate.p1r0_approval_sha256 == digest(assembly_fixture.role_paths["p1r0_approval"])
+     by_role = {item.role: item for item in candidate.artifacts}
+     reachy_paths = [output / by_role[role].path for role in REACHY_PACKAGE_ROLES]
+     release_schema = json.loads(
+         Path("release/schemas/release-candidate-v1.schema.json").read_text(encoding="utf-8")
+     )
+     release_manifest = json.loads((output / "release-candidate.json").read_text(encoding="utf-8"))
+     jsonschema.Draft202012Validator(release_schema).validate(release_manifest)
+     assert len({path.parent for path in reachy_paths}) == 1
+     assert (output / "SHA256SUMS").read_text(encoding="utf-8").splitlines() == [
+         f"{item.sha256}  {item.path}"
+         for item in sorted(candidate.artifacts, key=lambda row: row.path)
+     ]
+     assert all(
+         path.parent.parent.parent.parent == output.parent
+         and path.parent.parent.parent.name.startswith(".release-candidate-")
+         for path in assembly_fixture.verifier.seen_paths.values()
+     )
+     assert not any(
+         path in assembly_fixture.role_paths.values()
+         for path in assembly_fixture.verifier.seen_paths.values()
+     )
+     assert assembly_fixture.qualification_verifier.path is not None
+     p1r0_path = assembly_fixture.p1r0_verifier.seen["p1r0_path"]
+     assert p1r0_path.parent.parent.parent.parent == output.parent
+     assert p1r0_path.parent.parent.parent.name.startswith(".release-candidate-")
+ 
+ 
+ def test_assemble_release_cli_rejects_unknown_arguments() -> None:
+     with pytest.raises(SystemExit):
+         assemble_release_main(("--unknown-release-argument",))
+ 
+ 
++def test_default_assembly_evidence_verifier_is_async(
++    monkeypatch: pytest.MonkeyPatch,
++) -> None:
++    import scripts.assemble_release as release
++
++    async def verifier(*_args: object, **_kwargs: object) -> object:
++        return object()
++
++    monkeypatch.setitem(
++        sys.modules,
++        "scripts.release_evidence_async",
++        SimpleNamespace(verify_evidence_set_async=verifier),
++    )
++
++    assert release._default_evidence_verifier() is verifier
++
++
+ def test_assemble_release_cli_consumes_role_paths_and_writes_candidate(
+     assembly_fixture: AssemblyFixture,
+     tmp_path: Path,
+     monkeypatch: pytest.MonkeyPatch,
+ ) -> None:
+     import scripts.assemble_release as release
+ 
+     role_paths = tmp_path / "role-paths.json"
+     role_paths.write_text(
+         json.dumps(
+             {role: path.as_posix() for role, path in sorted(assembly_fixture.role_paths.items())},
+             sort_keys=True,
+             separators=(",", ":"),
+         )
+         + "\n",
+         encoding="utf-8",
+     )
+     output = tmp_path / "candidate"
+     registry = tmp_path / "evidence-signers-v1.json"
+     registry_schema = tmp_path / "evidence-signers-v1.schema.json"
+     registry.write_text("{}", encoding="utf-8")
+     registry_schema.write_text("{}", encoding="utf-8")
+ 
+     monkeypatch.setattr(
+         release,
+         "_load_cli_schemas",
+         lambda *_args, **_kwargs: {"p1r0_approval": {"type": "object"}},
+     )
+     monkeypatch.setattr(release, "_load_cli_registry", lambda *_args, **_kwargs: object())
+-    monkeypatch.setattr(
+-        release,
+-        "_build_cli_verification_context",
+-        lambda *_args, **_kwargs: release.CliVerificationContext(
++
++    async def close_context() -> None:
++        return None
++
++    async def build_context(*_args: object, **_kwargs: object) -> release.CliVerificationContext:
++        return release.CliVerificationContext(
+             dependencies=SimpleNamespace(
+                 artifact_inventory=assembly_fixture.artifact_inventory,
+                 qualified_artifacts=assembly_fixture.qualified_artifacts,
+             ),
+             p1r0_receipt_verifier=object(),
+             p1r0_binding_context=object(),
+-            close=lambda: None,
+-        ),
++            close=close_context,
++        )
++
++    monkeypatch.setattr(
++        release,
++        "_build_cli_verification_context",
++        build_context,
+     )
+     monkeypatch.setattr(release, "_default_evidence_verifier", lambda: assembly_fixture.verifier)
+     monkeypatch.setattr(release, "_default_p1r0_verifier", lambda: assembly_fixture.p1r0_verifier)
+     monkeypatch.setattr(
+         release,
+         "_default_qualification_verifier",
+         assembly_fixture.qualification_verifier,
+     )
+     monkeypatch.setattr(release, "verify_reachy_package_set", lambda *_args, **_kwargs: None)
+ 
+     result = assemble_release_main(
+         (
+             "--version",
+             VERSION,
+             "--commit",
+             COMMIT,
+             "--qualification-manifest",
+             str(assembly_fixture.role_paths["qualification_manifest"]),
+             "--role-paths",
+             str(role_paths),
+             "--security",
+             str(assembly_fixture.role_paths["security_evidence"]),
+             "--acceptance",
+             str(assembly_fixture.role_paths["acceptance_evidence"]),
+             "--soak-bundle",
+             str(assembly_fixture.role_paths["soak_evidence"]),
+             "--trial",
+             str(assembly_fixture.role_paths["family_trial_evidence"]),
+             "--p1r0",
+             str(assembly_fixture.role_paths["p1r0_approval"]),
+             "--evidence-schema-paths",
+             "release/evidence-schema-paths-v1.json",
+             "--evidence-schema-paths-schema",
+             "release/schemas/evidence-schema-paths-v1.schema.json",
+             "--signer-registry",
+             str(registry),
+             "--signer-registry-schema",
+             str(registry_schema),
+             "--output",
+             str(output),
+         )
+     )
+ 
+     assert result == 0
+     assert (output / "release-candidate.json").is_file()
+     assert (output / "SHA256SUMS").is_file()
++
++
++def _real_assembly_cli_arguments(
++    fixture: AssemblyFixture,
++    tmp_path: Path,
++    monkeypatch: pytest.MonkeyPatch,
++    close: Callable[[], Awaitable[None]],
++) -> Namespace:
++    import scripts.assemble_release as release
++
++    inputs = fixture.inputs()
++
++    async def context(**_kwargs: object) -> release.CliVerificationContext:
++        return release.CliVerificationContext(
++            inputs.dependencies, inputs.p1r0_receipt_verifier, inputs.p1r0_binding_context, close
++        )
++
++    monkeypatch.setattr(release, "_build_cli_verification_context", context)
++    monkeypatch.setattr(release, "_load_cli_schemas", lambda *_args: inputs.schemas)
++    monkeypatch.setattr(release, "_load_cli_registry", lambda *_args: inputs.registry)
++    monkeypatch.setattr(release, "_load_cli_role_paths", lambda *_args: dict(fixture.role_paths))
++    monkeypatch.setattr(release, "_default_evidence_verifier", lambda: fixture.verifier)
++    monkeypatch.setattr(release, "_default_p1r0_verifier", lambda: fixture.p1r0_verifier)
++    monkeypatch.setattr(release, "_default_qualification_verifier", fixture.qualification_verifier)
++    monkeypatch.setattr(release, "verify_reachy_package_set", lambda *_args: None)
++    return Namespace(
++        version=VERSION,
++        commit=COMMIT,
++        qualification_manifest=fixture.role_paths["qualification_manifest"],
++        role_paths=tmp_path / "role-paths.json",
++        security=fixture.role_paths["security_evidence"],
++        acceptance=fixture.role_paths["acceptance_evidence"],
++        soak_bundle=fixture.role_paths["soak_evidence"],
++        trial=fixture.role_paths["family_trial_evidence"],
++        p1r0=fixture.role_paths["p1r0_approval"],
++        evidence_schema_paths=tmp_path / "schema-paths.json",
++        evidence_schema_paths_schema=tmp_path / "schema-paths.schema.json",
++        signer_registry=tmp_path / "signers.json",
++        signer_registry_schema=tmp_path / "signers.schema.json",
++        output=tmp_path / "candidate",
++    )
++
++
++@pytest.mark.asyncio
++@pytest.mark.parametrize("outcome", ["success", "failure", "cancel", "cancel_and_failure"])
++async def test_real_assembly_cli_waits_for_terminal_cleanup_before_promotion(
++    assembly_fixture: AssemblyFixture,
++    tmp_path: Path,
++    monkeypatch: pytest.MonkeyPatch,
++    outcome: str,
++) -> None:
++    import scripts.assemble_release as release
++
++    cleanup_entered = asyncio.Event()
++    release_cleanup = asyncio.Event()
++    cleanup_finished = False
+ 
++    async def close() -> None:
++        nonlocal cleanup_finished
++        cleanup_entered.set()
++        await release_cleanup.wait()
++        cleanup_finished = True
++        if "failure" in outcome:
++            raise RuntimeError("terminal cleanup failed")
+ 
++    arguments = _real_assembly_cli_arguments(assembly_fixture, tmp_path, monkeypatch, close)
++    task = asyncio.create_task(release._cmd_assemble(arguments))
++    try:
++        await asyncio.wait_for(cleanup_entered.wait(), timeout=5)
++        visible_during_cleanup = arguments.output.exists()
++        assert not task.done()
++        if "cancel" in outcome:
++            task.cancel()
++            await asyncio.sleep(0)
++            task.cancel()
++            await asyncio.sleep(0)
++            assert not task.done()
++    finally:
++        release_cleanup.set()
++        results = await asyncio.gather(task, return_exceptions=True)
++
++    assert cleanup_finished
++    if "cancel" in outcome:
++        assert isinstance(results[0], asyncio.CancelledError)
++    elif outcome == "failure":
++        assert isinstance(results[0], RuntimeError)
++        assert str(results[0]) == "terminal cleanup failed"
++    else:
++        assert results == [0]
++        manifest = json.loads((arguments.output / "release-candidate.json").read_text())
++        schema = json.loads(release.RELEASE_CANDIDATE_SCHEMA_PATH.read_text())
++        jsonschema.Draft202012Validator(schema).validate(manifest)
++        for artifact in manifest["artifacts"]:
++            assert digest(arguments.output / artifact["path"]) == artifact["sha256"]
++    assert not visible_during_cleanup
++    if outcome != "success":
++        assert not arguments.output.exists()
++    assert {path.name for path in tmp_path.iterdir()} == (
++        {"inputs", "candidate"} if outcome == "success" else {"inputs"}
++    )
++
++
+ @pytest.mark.asyncio
++async def test_real_assembly_cli_preserves_operation_error_and_removes_private_staging(
++    assembly_fixture: AssemblyFixture,
++    tmp_path: Path,
++    monkeypatch: pytest.MonkeyPatch,
++) -> None:
++    import scripts.assemble_release as release
++
++    assembly_fixture.p1r0_verifier.allowed = False
++
++    async def close() -> None:
++        raise RuntimeError("terminal cleanup failed")
++
++    arguments = _real_assembly_cli_arguments(assembly_fixture, tmp_path, monkeypatch, close)
++    with pytest.raises(RuntimeError, match="P1R0 blocked") as caught:
++        await release._cmd_assemble(arguments)
++
++    assert isinstance(caught.value.__cause__, RuntimeError)
++    assert str(caught.value.__cause__) == "terminal cleanup failed"
++    assert {path.name for path in tmp_path.iterdir()} == {"inputs"}
++
++
++@pytest.mark.asyncio
++@pytest.mark.parametrize("created_during_cleanup", [False, True])
++async def test_real_assembly_cli_does_not_overwrite_existing_output(
++    assembly_fixture: AssemblyFixture,
++    tmp_path: Path,
++    monkeypatch: pytest.MonkeyPatch,
++    created_during_cleanup: bool,
++) -> None:
++    import scripts.assemble_release as release
++
++    output = tmp_path / "candidate"
++
++    async def close() -> None:
++        if created_during_cleanup:
++            output.mkdir()
++
++    arguments = _real_assembly_cli_arguments(assembly_fixture, tmp_path, monkeypatch, close)
++    if not created_during_cleanup:
++        output.mkdir()
++    with pytest.raises(FileExistsError):
++        await release._cmd_assemble(arguments)
++
++    assert output.is_dir()
++    assert not list(output.iterdir())
++    assert {path.name for path in tmp_path.iterdir()} == {"inputs", "candidate"}
++
++
++@pytest.mark.asyncio
+ async def test_unsafe_artifact_basename_blocks_publication(
+     assembly_fixture: AssemblyFixture, tmp_path: Path
+ ) -> None:
+     original = assembly_fixture.role_paths["python_wheels"]
+     unsafe = original.with_name("python wheels.json")
+     unsafe.write_bytes(original.read_bytes())
+     assembly_fixture.role_paths["python_wheels"] = unsafe
+     updated_row = {"sha256": _file_sha256(unsafe), "size": unsafe.stat().st_size}
+     assembly_fixture.artifact_inventory["python_wheels"] = updated_row
+     assembly_fixture.qualified_artifacts["python_wheels"] = updated_row
+ 
+     output = tmp_path / "candidate"
+ 
+     with pytest.raises(RuntimeError, match="artifact path invalid|release candidate manifest"):
+         await assemble(assembly_fixture.inputs(), output)
+     assert not output.exists()
+     assert tuple(tmp_path.glob(".release-candidate-*")) == ()
+ 
+ 
+ def test_release_candidate_schema_is_strict_and_has_no_publication_url(
+     assembly_fixture: AssemblyFixture,
+ ) -> None:
+     schema = json.loads(
+         Path("release/schemas/release-candidate-v1.schema.json").read_text(encoding="utf-8")
+     )
+     artifact_rows = [
+         {
+             "role": role,
+             "path": _schema_artifact_path(role),
+             "sha256": values["sha256"],
+             "size": values["size"],
+         }
+         for role, values in sorted(_inventory(assembly_fixture.role_paths, REQUIRED_ROLES).items())
+     ]
+     manifest = {
+--- /private/tmp/tuntun-async-repair-before.YUrXuj/test_release_gate.py	2026-09-11 23:45:24
++++ tests/release/test_release_gate.py	2026-09-20 10:25:23
+@@ -1,73 +1,92 @@
+ from __future__ import annotations
+ 
+ import base64
+ import json
++import sys
+ from datetime import UTC, datetime, timedelta
+ from hashlib import sha256
+ from pathlib import Path
+ from types import SimpleNamespace
+ from typing import Any
+ 
+ import pytest
+ from cryptography.hazmat.primitives import serialization
+ from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
+ 
+ from scripts.assemble_release import REQUIRED_ROLES, SIGNED_BUILD_ROLES
+ from scripts.evidence import EvidenceSigner, SignerRecord, SignerRegistry, canonical
+ from scripts.generate_evidence_schema_registry import (
+     SCHEMA_PATHS,
+     build_registry,
+ )
+ from scripts.generate_evidence_schema_registry import (
+     main as generate_schema_registry,
+ )
+ from scripts.release_gate import (
+     EVIDENCE_SCHEMA_ROLES,
+     VerifiedCandidate,
+     decide,
+     load_evidence_schemas,
+     merge_verified_draft_assets,
+     record_verified_draft,
+     verify_candidate,
+     verify_publication_authorization,
+     verify_publication_record,
+ )
+ from scripts.release_gate import (
+     main as release_gate_main,
+ )
+ 
++
++def test_default_publication_evidence_verifier_is_async(
++    monkeypatch: pytest.MonkeyPatch,
++) -> None:
++    import scripts.release_gate as release
++
++    async def verifier(*_args: object, **_kwargs: object) -> object:
++        return object()
++
++    monkeypatch.setitem(
++        sys.modules,
++        "scripts.release_evidence_async",
++        SimpleNamespace(verify_evidence_set_async=verifier),
++    )
++
++    assert release._default_evidence_verifier() is verifier
++
++
+ NOW = datetime(2026, 9, 11, 12, 0, tzinfo=UTC)
+ VERSION = "0.1.0-beta.1"
+ COMMIT = "d" * 40
+ 
+ 
+ class Clock:
+     def now(self) -> datetime:
+         return NOW
+ 
+ 
+ class RuntimeClock:
+     def __init__(self, now: datetime) -> None:
+         self._now = now
+ 
+     def now(self) -> datetime:
+         return self._now
+ 
+ 
+ def test_p1r0_and_all_evidence_hashes_must_match_candidate() -> None:
+     hashes = {
+         "acceptance_report_sha256": "a" * 64,
+         "security_evidence_sha256": "b" * 64,
+         "soak_evidence_sha256": "c" * 64,
+         "family_trial_sha256": "d" * 64,
+     }
+     candidate = VerifiedCandidate(VERSION, COMMIT, "9" * 64, hashes, "8" * 64)
+     p1r0 = SimpleNamespace(
+         allowed=True,
+         candidate_version=VERSION,
+         candidate_commit=COMMIT,
+         evidence_hashes={**hashes, "soak_evidence_sha256": "f" * 64},
+     )
+     tag = SimpleNamespace(valid=True, commit=COMMIT)
+ 
+     result = decide(candidate, p1r0, tag, COMMIT)

@@ -1,0 +1,857 @@
+[
+  {
+    "path": "Makefile",
+    "status": " M",
+    "sha256": "182fdd548dc17db5b230d5d9527a79404fa78ddca5f3fb101fbe96f568259849"
+  },
+  {
+    "path": "apps/admin/src/api/client.ts",
+    "status": " M",
+    "sha256": "ed0957d6b9a6d535f08cd32feaac7842fdba3dbac7b76c73cbf49117557cb61c"
+  },
+  {
+    "path": "apps/admin/src/api/generated/admin-v1.ts",
+    "status": " M",
+    "sha256": "9afa708c98249c7017e025e98cb1e0b70180c8d80256b61e73dedb0d2573cc4d"
+  },
+  {
+    "path": "apps/admin/src/api/owner-console-client.test.ts",
+    "status": " M",
+    "sha256": "b44b334c43fa5020d34b2a350a6be20f4396a6d79a438ebd4985094969306b51"
+  },
+  {
+    "path": "apps/admin/src/api/owner-console-client.ts",
+    "status": " M",
+    "sha256": "66b66f3148b41ba3535baecac0b6590a9e7ec77c744efb1501195cd92efd946e"
+  },
+  {
+    "path": "apps/core/pyproject.toml",
+    "status": " M",
+    "sha256": "ff60ab2201a7f90e07b3f8b3b5c28168751f65d8e0748d0f5f631e41b9485e2d"
+  },
+  {
+    "path": "apps/core/src/tuntun_core/adapters/identity/face_template_crypto.py",
+    "status": " M",
+    "sha256": "81a9571dba7b80b423b462f5685d471fa1255e6c481010de593c61d6b486e7ab"
+  },
+  {
+    "path": "apps/core/src/tuntun_core/adapters/reachy/current_session.py",
+    "status": " M",
+    "sha256": "c32f659a63067209f465055aae9b7d19f5d9c6d34aeb3226f7a247cd72087711"
+  },
+  {
+    "path": "apps/core/src/tuntun_core/adapters/reachy/production_ptt.py",
+    "status": " M",
+    "sha256": "1481562a4e601aec33e08069f84d46014ca38031ecacbfb122c012e59b29aef0"
+  },
+  {
+    "path": "apps/core/src/tuntun_core/adapters/sqlcipher/action_repositories.py",
+    "status": " M",
+    "sha256": "40b49fd918f4f8e8894b735031913831f6f4958134fc52618da20de70aa53e0a"
+  },
+  {
+    "path": "apps/core/src/tuntun_core/adapters/sqlcipher/crypto.py",
+    "status": " M",
+    "sha256": "ff43da965efaa27d53979d0c738b8d56ddca974062f339938e90dbecfceaf048"
+  },
+  {
+    "path": "apps/core/src/tuntun_core/adapters/sqlcipher/data_lifecycle.py",
+    "status": " M",
+    "sha256": "ff9ca9ed07aa37eaa7a14e326a9352660bc5e123827d7aff3acc0929493b1555"
+  },
+  {
+    "path": "apps/core/src/tuntun_core/adapters/sqlcipher/identity_repositories.py",
+    "status": " M",
+    "sha256": "bedebc06c89d88396fd1fded9a3e2b7cc5a90c357ba9ee9138aa205f8f66bcee"
+  },
+  {
+    "path": "apps/core/src/tuntun_core/adapters/sqlcipher/local_memory.py",
+    "status": " M",
+    "sha256": "ad1dad09e01de4ad481d5c386a6611da0d0486ed8e1a39c4d3115ba073cd4da3"
+  },
+  {
+    "path": "apps/core/src/tuntun_core/adapters/sqlcipher/owner_auth_repositories.py",
+    "status": " M",
+    "sha256": "17b2df81f33ab8ad39656ffa67dfc3972786fddabc407318b1f4248a5badc088"
+  },
+  {
+    "path": "apps/core/src/tuntun_core/adapters/sqlcipher/profile_crypto.py",
+    "status": " M",
+    "sha256": "87d5edfd9c25b131b3cdba3749342b1c9fb24eaa34dfabf2a4c6e1bf53149cf4"
+  },
+  {
+    "path": "apps/core/src/tuntun_core/api/dtos.py",
+    "status": " M",
+    "sha256": "1c238b8914fa3bdccb75df0345d9b0b5ed582a9d4f712a1e1417b7dee5f48566"
+  },
+  {
+    "path": "apps/core/src/tuntun_core/api/owner_app.py",
+    "status": " M",
+    "sha256": "3e480a153a5aea3d9de72c0f29d545a042f3b84a4a74d96d62747a1a7eb2f94f"
+  },
+  {
+    "path": "apps/core/src/tuntun_core/api/profile_consent_dtos.py",
+    "status": " M",
+    "sha256": "ac733db51bd2ece2fe4032102bba6e6319135f07c73f3e915c530c5a87e7eb69"
+  },
+  {
+    "path": "apps/core/src/tuntun_core/bootstrap/action_memory.py",
+    "status": " M",
+    "sha256": "5c1ec4a47234426c5e62c7b1886ec8c65bba8d3615b1bfb00308ebbed588d34c"
+  },
+  {
+    "path": "apps/core/src/tuntun_core/bootstrap/container.py",
+    "status": " M",
+    "sha256": "f29298a6dec6b4e95b715a13ec8a8a9aa1572fea0295572d635640abb19d68d0"
+  },
+  {
+    "path": "apps/core/src/tuntun_core/bootstrap/installed_live_cloud.py",
+    "status": " M",
+    "sha256": "0ffd0caeb1e100a8d96f557e15087da0b4c86bbda2f8fc2cffa8c5c579a2cf24"
+  },
+  {
+    "path": "apps/core/src/tuntun_core/bootstrap/installed_live_cloud_production.py",
+    "status": " M",
+    "sha256": "1ec684764c64e3a5bd209e5e4dbe8417af2468a777d558275a7871ed62ccdf5d"
+  },
+  {
+    "path": "apps/core/src/tuntun_core/bootstrap/lifecycle.py",
+    "status": " M",
+    "sha256": "60876c1737c1edf352ef1069a46f30af935277467aa0bb0954e55426892e8dfb"
+  },
+  {
+    "path": "apps/core/src/tuntun_core/bootstrap/live_voice.py",
+    "status": " M",
+    "sha256": "773fb56de59c2ee8bb8b947913c5dda3b802c7b0e0363a1d9fbfba76da96c580"
+  },
+  {
+    "path": "apps/core/src/tuntun_core/services/auth/local.py",
+    "status": " M",
+    "sha256": "1b16bbcc3784041f1c5b0642071a8782f552ed6e57a6f4ea2fb9c02e48cc66bc"
+  },
+  {
+    "path": "apps/core/src/tuntun_core/services/auth/owner_passkeys.py",
+    "status": " M",
+    "sha256": "cd25aab4bcf39c3e1ffdc5892fd5f4f64316d01e2dae41f63403639923742a8b"
+  },
+  {
+    "path": "apps/core/src/tuntun_core/services/auth/persistence.py",
+    "status": " M",
+    "sha256": "c01ab3baf180e4b809c019d748216240a8f7a545a7181aa7457e0914e0569442"
+  },
+  {
+    "path": "apps/core/src/tuntun_core/services/data_lifecycle/backup.py",
+    "status": " M",
+    "sha256": "cdc4d07d1e1865113142615923427ebc4c8db061f4c4fa5665b933bee8c41fd3"
+  },
+  {
+    "path": "apps/core/src/tuntun_core/services/data_lifecycle/export.py",
+    "status": " M",
+    "sha256": "51d19022522b2ea9418c30b1fbd390de7e062df113de70a681d1bcda410e7d14"
+  },
+  {
+    "path": "apps/core/src/tuntun_core/services/identity/consent.py",
+    "status": " M",
+    "sha256": "95d045c3afb7edc046ec96f3b8fa1d77714855c9ec8d938e0d9cc33e7c18cbf4"
+  },
+  {
+    "path": "apps/core/src/tuntun_core/services/identity/face_liveness.py",
+    "status": " M",
+    "sha256": "bdcdc4845260ef31e01e7d5dfa4413e17c434bd117c7a81ca087c6156646274d"
+  },
+  {
+    "path": "apps/core/src/tuntun_core/services/identity/profiles.py",
+    "status": " M",
+    "sha256": "0b26af23b20827b869e14854e1dde78e16735a640bd3e19d6df8ae1042923ff9"
+  },
+  {
+    "path": "apps/core/src/tuntun_core/services/identity/runtime.py",
+    "status": " M",
+    "sha256": "ebbd7501f21618c46acc19f39ca5d5ce864e906fe3b9ee83c2486b75c887bb8e"
+  },
+  {
+    "path": "apps/core/src/tuntun_core/services/persona_builder.py",
+    "status": " M",
+    "sha256": "6476e3687658d3619c56b20cfef295bd809e4cee860e3487ec16c13decca1d11"
+  },
+  {
+    "path": "apps/core/src/tuntun_core/services/providers/openai_speech_activation_commissioning.py",
+    "status": " M",
+    "sha256": "17be9fa20fc21fd86736480d3b755f40870f9191489d9f23faa0788e4809f918"
+  },
+  {
+    "path": "apps/core/src/tuntun_core/services/resilience/recovery.py",
+    "status": " M",
+    "sha256": "e5a16694def46a9b83a76167069df568ad132e6bc054f4b402fca04f53e922f3"
+  },
+  {
+    "path": "apps/core/src/tuntun_core/services/transactions/identity_uow.py",
+    "status": " M",
+    "sha256": "38ab3030edc3da2159b3ec37dbddc48d023c23c4f5c374ab1eb2231d6d6bf088"
+  },
+  {
+    "path": "docs/privacy/biometric-model-governance.md",
+    "status": " M",
+    "sha256": "6ccf283dfa082159b17209844b68fa17c71fa885f5a562574a4ac49c397762ab"
+  },
+  {
+    "path": "docs/privacy/data-lifecycle.md",
+    "status": " M",
+    "sha256": "af1ce934cb4c484afd383f5265d7952ce8099fb1fe5838f901c873d2ef880100"
+  },
+  {
+    "path": "packages/contracts/openapi/admin-v1.yaml",
+    "status": " M",
+    "sha256": "c6d25e24d8d7f6aef476f68db2d0099bc21945df570406e3cfe5d739f8fc926f"
+  },
+  {
+    "path": "scripts/approve_latency_deviation.py",
+    "status": " M",
+    "sha256": "c5d99db8b8611605157431c32b933505db486e2fe07fe4d54886948707affd16"
+  },
+  {
+    "path": "scripts/approve_p1r0.py",
+    "status": " M",
+    "sha256": "5e1dc1352771d2e656a22a9bc2fbf212ad7b6176a7575d09ffa952a874e79daf"
+  },
+  {
+    "path": "scripts/assemble_release.py",
+    "status": " M",
+    "sha256": "d693de54b1f74a2327a2d5c8765cae9dfad605e45cf45d573ecf8276955996e9"
+  },
+  {
+    "path": "scripts/release_action_approval.py",
+    "status": " M",
+    "sha256": "59c4a52b8105c3f05e74048b9a3bcfba7945f8fee3ee9c43e8783e68047396e1"
+  },
+  {
+    "path": "scripts/release_ceremony_composition.py",
+    "status": " M",
+    "sha256": "d123d249bb0c9b28e1a867b9add099488dd576301e482a07152d0e2ed5cbbc49"
+  },
+  {
+    "path": "scripts/release_gate.py",
+    "status": " M",
+    "sha256": "27245eb6770c82e3f381b8adcbf692a3916d97c93624a23171fd68e54b122d8a"
+  },
+  {
+    "path": "tests/acceptance/test_p1r0_approval.py",
+    "status": " M",
+    "sha256": "c9e30ba46dafa384bb662518b8a2ce5485f0854b015bd8b8cff40460860258c4"
+  },
+  {
+    "path": "tests/acceptance/test_release_ceremony_family_actions.py",
+    "status": " M",
+    "sha256": "941a5a662c52cc05d05780df7ef5afdbb36e4840f546729ed60ff06ba38c17a8"
+  },
+  {
+    "path": "tests/contract/test_owner_api_contract.py",
+    "status": " M",
+    "sha256": "e76db916d9d3ae35370327bcde81db18e5e55e89aeb33ae1037e8b0382933ec1"
+  },
+  {
+    "path": "tests/contract/test_owner_api_openapi.py",
+    "status": " M",
+    "sha256": "35ae8cda3eecc0514aa809b052dcf58ae22168cf8a9f02a84e2c2d15e9fabd0e"
+  },
+  {
+    "path": "tests/contract/test_owner_profile_consent_dtos.py",
+    "status": " M",
+    "sha256": "dacd4a78910d370f50568e99c746c3e1d34b3678c2682b48716fc5ce8a987fc2"
+  },
+  {
+    "path": "tests/contract/test_v1_types_and_ports.py",
+    "status": " M",
+    "sha256": "c4d8b4ef491bb0a0ab08cdc8740b3a2f7e6d39e5945b0f62a61406000ebd8e7b"
+  },
+  {
+    "path": "tests/identity_support.py",
+    "status": " M",
+    "sha256": "d2dc227633bff1697412923869fece1e9fbbae7150009b3b18e65bad7fbc9094"
+  },
+  {
+    "path": "tests/integration/api/test_owner_app_composition.py",
+    "status": " M",
+    "sha256": "8eb8c00975c7175eb0f67e1dce5acbe1397be4875795a6ea3cc1c4e72ac526b6"
+  },
+  {
+    "path": "tests/integration/data_lifecycle/test_export_delete.py",
+    "status": " M",
+    "sha256": "0ae4d83a2d250c4ec71cfc232037cc449e26bde8913db58414fa9884022c7cf0"
+  },
+  {
+    "path": "tests/integration/deploy/test_core_macos_lifecycle.py",
+    "status": " M",
+    "sha256": "c2979c9f6ca70b56ca56b24aa149c9c8799d47cfa4f0548d28e92987e40ed19a"
+  },
+  {
+    "path": "tests/integration/faults/test_disk_and_key_failures.py",
+    "status": " M",
+    "sha256": "3b0f714bf4b8626c5c7bdcdb2a0e24036832738eb1798508d87be6e31d6f623e"
+  },
+  {
+    "path": "tests/integration/identity/test_local_authentication.py",
+    "status": " M",
+    "sha256": "1b13dcef19974b752e6054a5dc84f6643c014a8f5af611b4e238faeb028aefc1"
+  },
+  {
+    "path": "tests/integration/identity/test_production_container_wiring.py",
+    "status": " M",
+    "sha256": "e942826795fcbe75e614f4b8e85bc6ab8a4769af0b80e877d2b67458dec986af"
+  },
+  {
+    "path": "tests/integration/identity/test_profile_consent_migration.py",
+    "status": " M",
+    "sha256": "db20fe5628bd9ee0fdc3b78a427f7f422e0cffec700b0fe4a70168714f8e6894"
+  },
+  {
+    "path": "tests/integration/memory/test_sql_memory.py",
+    "status": " M",
+    "sha256": "e93e595dfc3372d6dac740ce8fc873756fbcdc84215e6e532b76146ce6d57fd0"
+  },
+  {
+    "path": "tests/integration/reachy/test_production_composition.py",
+    "status": " M",
+    "sha256": "153a7138ebc2369167668dd22c44ced5e03ec69919dadddc25929be41c2177f7"
+  },
+  {
+    "path": "tests/integration/storage/test_migrations.py",
+    "status": " M",
+    "sha256": "5e9d4d7d24bd2e4a964238c59afc06624933cfdaa99e34a979aaafaf487910b3"
+  },
+  {
+    "path": "tests/integration/storage/test_production_owner_passkeys.py",
+    "status": " M",
+    "sha256": "4fa9820d20fa7b2c37fea7b930ef5b846c59b1617b472b5f9b8cf7b8da9cb6d8"
+  },
+  {
+    "path": "tests/release/test_candidate_assembly.py",
+    "status": " M",
+    "sha256": "0caf47267ecdbbfa17792b3e56a2695c4bc92c30b07cb536e7f07308f896df99"
+  },
+  {
+    "path": "tests/release/test_release_gate.py",
+    "status": " M",
+    "sha256": "d8e6d92e6e2c4a101ed5815705883ad5c38aecac6bd2f54255e320ed1df528a5"
+  },
+  {
+    "path": "tests/security/test_face_template_crypto.py",
+    "status": " M",
+    "sha256": "8150fee3ee06aa4aaa53c47056e0965a4c70e93192a5386ddbe9ee4ed7e2c444"
+  },
+  {
+    "path": "tests/security/test_scenario_guard.py",
+    "status": " M",
+    "sha256": "d277a885a2e502f96fed9c1bd4216128ee35c0468254034ba5f7a7d40b9eb881"
+  },
+  {
+    "path": "tests/unit/admin/client-types.ts",
+    "status": " M",
+    "sha256": "43dce9ff78899ac174f59926d990172ec000da5af1be9bbe26e478b3a48ddbb4"
+  },
+  {
+    "path": "tests/unit/admin/client.test.ts",
+    "status": " M",
+    "sha256": "53605af7ddb1471764feba1ff4c12a2db0d030adcd39b82a7b74f210b7a0cc23"
+  },
+  {
+    "path": "tests/unit/identity/test_consent.py",
+    "status": " M",
+    "sha256": "ee26e69ae6bb99556b6fb9bdea6c5ef181f86f1f2886d855e5bfc60cfa6c51ef"
+  },
+  {
+    "path": "tests/unit/identity/test_face_liveness.py",
+    "status": " M",
+    "sha256": "e7a586d8cca09175b07bcbd86ebb79b24b3d3d17aed8ed69b84df061b65901de"
+  },
+  {
+    "path": "tests/unit/identity/test_profiles.py",
+    "status": " M",
+    "sha256": "36f66f7ff0bdf7963a2c53883995cd4cc8f62cc8b78c1c96a70fa7f64c575909"
+  },
+  {
+    "path": "tests/unit/persona/test_persona_builder.py",
+    "status": " M",
+    "sha256": "3787018779ab252461136b7286a88c100143dcf711c0e6f95280c09f7d47828a"
+  },
+  {
+    "path": "tests/unit/poc/test_installed_live_cloud_admission.py",
+    "status": " M",
+    "sha256": "2fec21c84022be14e4a1008904bd0bd06befa02a2ab8388060127a30c8998fd2"
+  },
+  {
+    "path": "tests/unit/poc/test_installed_live_cloud_production.py",
+    "status": " M",
+    "sha256": "f2df1991b30731b78ffe2288db32534c916552c8024fbbc134b4380ad4d6688c"
+  },
+  {
+    "path": "tests/unit/poc/test_reachy_a05_cli.py",
+    "status": " M",
+    "sha256": "7dd6dc12bd7ad85f805d5c8c47c2c9ff8511173a49eb69717b96c2bdaf62c0e5"
+  },
+  {
+    "path": "tests/unit/test_package_smoke.py",
+    "status": " M",
+    "sha256": "f55dffa438b73f54efcae694c8ff1338294d4f74313683f14d523ebc361d2484"
+  },
+  {
+    "path": "apps/core/migrations/versions/0015_owner_action_sessions.py",
+    "status": "??",
+    "sha256": "ae2b16c3c6bab561f4fce10ce5f44705e8528192f59563092b40797989fc3ee4"
+  },
+  {
+    "path": "apps/core/migrations/versions/0016_private_beta_child_trial_consent.py",
+    "status": "??",
+    "sha256": "a211648808309feb6cc8ce3b92c84d74417f149076723851eaf1e75cc57f87e6"
+  },
+  {
+    "path": "apps/core/migrations/versions/0017_failed_backup_creation.py",
+    "status": "??",
+    "sha256": "923dae953527f0ae375a0105774fd03a0d2bcc3db068f19b614d3d2b1c171150"
+  },
+  {
+    "path": "apps/core/src/tuntun_core/adapters/sqlcipher/enrolled_face_templates.py",
+    "status": "??",
+    "sha256": "8e0e1adc85166be96043e9104f7340e3be43e9619c3c5d078767092f75cd3bae"
+  },
+  {
+    "path": "apps/core/src/tuntun_core/adapters/sqlcipher/face_liveness.py",
+    "status": "??",
+    "sha256": "b2abbc8ab486266421129c7380f2bdb11593cbf63ecc6d785742ce67a4d755f6"
+  },
+  {
+    "path": "apps/core/src/tuntun_core/adapters/sqlcipher/face_liveness_crypto.py",
+    "status": "??",
+    "sha256": "66f167801452305f3e615cd35120b9c776caa6a847e8ece8b17e9d845f272249"
+  },
+  {
+    "path": "apps/core/src/tuntun_core/adapters/sqlcipher/owner_metadata_snapshots.py",
+    "status": "??",
+    "sha256": "f2be8f44f2c4324c21a872997cfbebd2bc8bcde4e6e030730386b3cb47eb757f"
+  },
+  {
+    "path": "apps/core/src/tuntun_core/adapters/sqlcipher/owner_metadata_views.py",
+    "status": "??",
+    "sha256": "d5b51576b3aad44e3e1873ba0b63eb3d15d6299463564ee185e6f0d0ac9af300"
+  },
+  {
+    "path": "apps/core/src/tuntun_core/adapters/sqlcipher/owner_profile_cursor.py",
+    "status": "??",
+    "sha256": "ab0aada3b6111005e610c5ceafd3dc7da4154083bde03579cc2186b6d46edffb"
+  },
+  {
+    "path": "apps/core/src/tuntun_core/adapters/sqlcipher/prepared_display_crypto.py",
+    "status": "??",
+    "sha256": "90d62b04952e617937f93960cbc31ffd9c59958fd6b95bfd93ddd6dfe6dcd564"
+  },
+  {
+    "path": "apps/core/src/tuntun_core/api/profile_action_mapper.py",
+    "status": "??",
+    "sha256": "60cb8f98ab2d48699f57be25d1fbfdbb68e3952cfe746ba903a38d6b4c0b6722"
+  },
+  {
+    "path": "apps/core/src/tuntun_core/api/profile_mutations.py",
+    "status": "??",
+    "sha256": "bdc6035c8bd0ee460a12aab5d934b95d1b4b463d33c87f0d07fe99f44f062a8a"
+  },
+  {
+    "path": "apps/core/src/tuntun_core/api/profile_results.py",
+    "status": "??",
+    "sha256": "013bd6c7161029996fec24a1dea2473d0ac1d49f70c1f040ad5871415d65fc4f"
+  },
+  {
+    "path": "apps/core/src/tuntun_core/api/routes/profiles.py",
+    "status": "??",
+    "sha256": "99f142d5aca0edd468b76433ed07957479ca84c7b5ac86022e9adfd8c8e1987f"
+  },
+  {
+    "path": "apps/core/src/tuntun_core/bootstrap/enrolled_face_templates.py",
+    "status": "??",
+    "sha256": "7b2bfa976fa6679811c3563ab349a1e6e563e716faece670729c5c37c566a61c"
+  },
+  {
+    "path": "apps/core/src/tuntun_core/bootstrap/face_liveness.py",
+    "status": "??",
+    "sha256": "759789c3786c794c07bb41958ac6150bfdc3179e76e134e32826db2f870042d5"
+  },
+  {
+    "path": "apps/core/src/tuntun_core/bootstrap/local_presence.py",
+    "status": "??",
+    "sha256": "d4352aecf310764d0bcc618cf77db3e05d8fa36811f4a9402ffeaf18824e9b07"
+  },
+  {
+    "path": "apps/core/src/tuntun_core/bootstrap/owner_mutations.py",
+    "status": "??",
+    "sha256": "d6f874f6dc166d66cf5b8f44184230bf93b92eb2fb7e515006da152940b51198"
+  },
+  {
+    "path": "apps/core/src/tuntun_core/bootstrap/owner_read_views.py",
+    "status": "??",
+    "sha256": "6c7439913c0b77949d2036ac13574bb37008e7a70f92df089bcb87b7354d3349"
+  },
+  {
+    "path": "apps/core/src/tuntun_core/services/auth/prepared_expiry.py",
+    "status": "??",
+    "sha256": "775abb6e51d2aad15bf8952afc84619d8e1367a497cb7d9a453b2b09a2b87d88"
+  },
+  {
+    "path": "apps/core/src/tuntun_core/services/identity/enrolled_face_templates.py",
+    "status": "??",
+    "sha256": "60784089786ef03aa69e5e6f03907dbe8d050b5777f7ef4c228573cbe313325e"
+  },
+  {
+    "path": "docs/superpowers/plans/2026-09-20-async-release-lifecycle-repair.md",
+    "status": "??",
+    "sha256": "cce4154234282633e608f39442b37ad63605fd8fc180091b153635cc6b69fa26"
+  },
+  {
+    "path": "docs/superpowers/plans/2026-09-20-backup-failure-persistence.md",
+    "status": "??",
+    "sha256": "2309b2a475d84ede7ff83df684c24869008b0586a827693e2d641b2bf47a8e28"
+  },
+  {
+    "path": "docs/superpowers/plans/2026-09-20-child-trial-consent-repair.md",
+    "status": "??",
+    "sha256": "328594b2f35e22fe07b055b21b37b04e63c5f43406b65e67fdcaaa9c305ddff6"
+  },
+  {
+    "path": "docs/superpowers/plans/2026-09-20-current-reachy-session-snapshot.md",
+    "status": "??",
+    "sha256": "9613eaafd6390a98ff99bd1d5132c15c92a9cd8c9bd29a1705ddc7070ecd3560"
+  },
+  {
+    "path": "docs/superpowers/plans/2026-09-20-durable-face-liveness.md",
+    "status": "??",
+    "sha256": "fb739929c41946a449e699b62090ad995a0dfa3ec5f7d87075d9c014008ca3b4"
+  },
+  {
+    "path": "docs/superpowers/plans/2026-09-20-enrolled-face-templates.md",
+    "status": "??",
+    "sha256": "9de36f50051f46389493c7a2f5e4218abd0ed2a2e2e18b01874795364aa8d569"
+  },
+  {
+    "path": "docs/superpowers/plans/2026-09-20-guest-context-admission.md",
+    "status": "??",
+    "sha256": "880784163154012a7e4df7fc2bbd5f7deb69c900245cc7f376fa0f153008475a"
+  },
+  {
+    "path": "docs/superpowers/plans/2026-09-20-installed-ptt-rehearsal.md",
+    "status": "??",
+    "sha256": "5ba784c85b02da4ee032c336ff7c19f1a6c9cad3f63dd8fffa1a9e31c3559e1c"
+  },
+  {
+    "path": "docs/superpowers/plans/2026-09-20-owner-identity-reads.md",
+    "status": "??",
+    "sha256": "6694d00c05a762e538a173b2098c0c0377af841bdd17dc6f48c28fa28200fd1f"
+  },
+  {
+    "path": "docs/superpowers/plans/2026-09-20-owner-prepared-issuance-expiry.md",
+    "status": "??",
+    "sha256": "40e94fb8aef9996dcafb9b5e264dccb7497415d30675bbe5765d6bf19fe27e02"
+  },
+  {
+    "path": "docs/superpowers/plans/2026-09-20-owner-recovery-runtime.md",
+    "status": "??",
+    "sha256": "0ec29298b004ba5c4f799cd7d51a7a861d24eebc6077b1a6f45c80e8bee95c8c"
+  },
+  {
+    "path": "docs/superpowers/plans/2026-09-20-persona-profile-version-coherence.md",
+    "status": "??",
+    "sha256": "3da3bff3a3850f883d08ef4e03a019c88963a85e56a7ad018adf74c3ac977586"
+  },
+  {
+    "path": "docs/superpowers/plans/2026-09-20-ptt-activation-recheck.md",
+    "status": "??",
+    "sha256": "88095ecca597e520f9832b8c566b6309c1fb4abc7de7c10df77707e6754f22f5"
+  },
+  {
+    "path": "docs/superpowers/plans/2026-09-20-ptt-cleanup-ownership.md",
+    "status": "??",
+    "sha256": "8352b826e3f76e361c56968b27f85c989e332e33a5f0206e0df672d1ff071d27"
+  },
+  {
+    "path": "docs/superpowers/plans/2026-09-20-ptt-cli-fixture-repair.md",
+    "status": "??",
+    "sha256": "52d91c44e8684e017fc57a16c9d4921660774e06de9906f89cd13ad1716a2d5d"
+  },
+  {
+    "path": "docs/superpowers/plans/2026-09-20-restart-task-factory-fallback.md",
+    "status": "??",
+    "sha256": "e0e97ae88985129bb0df3048a146596b0aa69c0fd948ead36f89dcbb2aca9a45"
+  },
+  {
+    "path": "docs/superpowers/specs/2026-09-20-backup-failure-persistence-design.md",
+    "status": "??",
+    "sha256": "2d831a5dc5f9acba2665e5fef54763b9636dc957fe46f2f36e76a6d8b418751b"
+  },
+  {
+    "path": "docs/superpowers/specs/2026-09-20-guest-context-admission-design.md",
+    "status": "??",
+    "sha256": "0fcaaf607f59c0b4faa1a268f39d3b75caf0eee67200bbb7d961ce964cbee3d8"
+  },
+  {
+    "path": "docs/superpowers/specs/2026-09-20-installed-ptt-rehearsal-design.md",
+    "status": "??",
+    "sha256": "da978665219c62834197fc4cba816f3794d5c976eb27e81ce253b4ede975ad54"
+  },
+  {
+    "path": "docs/superpowers/specs/2026-09-20-owner-identity-reads-design.md",
+    "status": "??",
+    "sha256": "2613a2535ff9b79a9fede14f018b4f9f70a0344af8953687a553bc4825881fc6"
+  },
+  {
+    "path": "docs/superpowers/specs/2026-09-20-persona-profile-version-coherence-design.md",
+    "status": "??",
+    "sha256": "e0aca628840e651ad7bbebae78a7f5334d5ca03977c74e75805f11863dd16915"
+  },
+  {
+    "path": "docs/superpowers/specs/2026-09-20-ptt-activation-recheck-design.md",
+    "status": "??",
+    "sha256": "85b0b523b9a65905d7fddb2f4081c0e74555d63e364dea527ba6f05c4dabbb0d"
+  },
+  {
+    "path": "docs/superpowers/specs/2026-09-20-ptt-cleanup-ownership-design.md",
+    "status": "??",
+    "sha256": "1b68915c1f9e3f0c7494a9a1577393574bd54f6bd07fbb14a3db70713166ad72"
+  },
+  {
+    "path": "scripts/release_async.py",
+    "status": "??",
+    "sha256": "8f7d412630fed5c7a30246f48985c3d603f4fdff61b5a5d9ed2f48413512a067"
+  },
+  {
+    "path": "scripts/release_evidence_async.py",
+    "status": "??",
+    "sha256": "4475416917091fe0f57fb751572946eed86f5e0d43dedf1d0b72b4a382e3a9ad"
+  },
+  {
+    "path": "tests/acceptance/test_release_async_callers.py",
+    "status": "??",
+    "sha256": "472e4b983cf2708d35825062faedaab508c08ce73bab59e1f91a1379b14f8295"
+  },
+  {
+    "path": "tests/contract/test_owner_profile_read_label_fidelity.py",
+    "status": "??",
+    "sha256": "8a1c75bdd743358569a3a512a2fb2b27517e0947fef645725aaa0a2ff7c8e5e7"
+  },
+  {
+    "path": "tests/fixtures/offline_reachy_ptt.py",
+    "status": "??",
+    "sha256": "11027df94b6eb96d120c5b0c4f16c741e67625fb84bda85463362489da29055e"
+  },
+  {
+    "path": "tests/integration/api/test_owner_profile_routes.py",
+    "status": "??",
+    "sha256": "ff4619962a63a056187397a5282994cfce1ff7edafd05c8bf6e1dd6e68d76998"
+  },
+  {
+    "path": "tests/integration/data_lifecycle/test_backup_failure_persistence.py",
+    "status": "??",
+    "sha256": "cc756085ac466c53653ad18395fdb95f681dd366b6e81a3a5f480c9cc94770db"
+  },
+  {
+    "path": "tests/integration/data_lifecycle/test_profile_export_authority_gate.py",
+    "status": "??",
+    "sha256": "c8138398f69b4632e9f9fb820250d8a47e59617a8ca52b9c2275a4de30443164"
+  },
+  {
+    "path": "tests/integration/data_lifecycle/test_profile_export_source_bounds.py",
+    "status": "??",
+    "sha256": "abf2a84a7ce69f6dcadaf4411f18cc7cd5567c0535b54ff5063c37a2b47f15c1"
+  },
+  {
+    "path": "tests/integration/storage/test_async_p1r0_signed_family.py",
+    "status": "??",
+    "sha256": "ca09f4027c4cd27f543f3cd6573d414b68d1f9782642a0952e279280892af4a3"
+  },
+  {
+    "path": "tests/integration/storage/test_child_trial_consent.py",
+    "status": "??",
+    "sha256": "03234574e11dee3f78aba1a870048a34e4412da4271689d94a5321baba89ad8f"
+  },
+  {
+    "path": "tests/integration/storage/test_durable_face_liveness.py",
+    "status": "??",
+    "sha256": "802940c9b5e9fe905c965076e2dc2fe5b7c1eb58d683871c29d6a20f00d66002"
+  },
+  {
+    "path": "tests/integration/storage/test_enrolled_face_templates.py",
+    "status": "??",
+    "sha256": "bc4df76c36d2879af113d59216c417825d6f3976ffe1113cf5ddeec2479f9d9d"
+  },
+  {
+    "path": "tests/integration/storage/test_failed_backup_creation_migration.py",
+    "status": "??",
+    "sha256": "45f7493f9ad671103e3c93a1cc7069f431877107175be2789fd2f40661c88221"
+  },
+  {
+    "path": "tests/integration/storage/test_family_consent_release_runtime.py",
+    "status": "??",
+    "sha256": "a52b52ebbcb1e74c4229707a0e9c7b962d2ed8e0b521e4053009bcbb73de0cc0"
+  },
+  {
+    "path": "tests/integration/storage/test_openai_speech_policy_worker_boundary.py",
+    "status": "??",
+    "sha256": "2d292975f047478e2b82c7d3fbf6d238915a77b79e5eb10b5de346101d60f07d"
+  },
+  {
+    "path": "tests/integration/storage/test_owner_action_sessions.py",
+    "status": "??",
+    "sha256": "2040f6947edb7ce282cda4ba15d19ecff8a2f538a77f0939c4eb2145a64bcae9"
+  },
+  {
+    "path": "tests/integration/storage/test_owner_metadata_views.py",
+    "status": "??",
+    "sha256": "9a86f611db2cfebaf027e69d223b75c08976948ef64c525434fe18e1c8dcccdb"
+  },
+  {
+    "path": "tests/integration/storage/test_owner_profile_mutations.py",
+    "status": "??",
+    "sha256": "9e512c07fddd273bf6bcb750f0dc5ba13e65348ca0bfad6ea94c6c2a2bad34a0"
+  },
+  {
+    "path": "tests/integration/storage/test_owner_profile_results.py",
+    "status": "??",
+    "sha256": "14dd326f95f3d0dc6f7929f998ab6f4ae372efc92b2c0c8e985615a02426b70a"
+  },
+  {
+    "path": "tests/integration/storage/test_owner_read_runtime.py",
+    "status": "??",
+    "sha256": "164fd778cdfb1df735c377be8e1e56b14e3914e386214df95ef7d6de0e96d01d"
+  },
+  {
+    "path": "tests/integration/storage/test_owner_recovery_runtime.py",
+    "status": "??",
+    "sha256": "ab7eac3ea12a852ad6b2073fdacacf8f615fe3ef3a00b7e2f92dab9b1cab97da"
+  },
+  {
+    "path": "tests/integration/storage/test_prepared_expiry.py",
+    "status": "??",
+    "sha256": "fafbbbc38b86b1246973f8a5bbd613e06bcd7a0f580a53939a6e7992d4a1870f"
+  },
+  {
+    "path": "tests/integration/storage/test_prepared_expiry_runtime.py",
+    "status": "??",
+    "sha256": "8e8907d14501896b3b3ebf725cc3baf039aae75620d55ffb7d16eb5f444fb666"
+  },
+  {
+    "path": "tests/integration/storage/test_profile_persona_version_coherence.py",
+    "status": "??",
+    "sha256": "2f6df00efcecf6858053385ca87981d91b792d650223d207d164a8233022cc31"
+  },
+  {
+    "path": "tests/integration/storage/test_release_evidence_async_lifetime.py",
+    "status": "??",
+    "sha256": "6070c5af4ecc8c6d05fc6f2f40f0e7145184b36ae00d1ecde3498a4246508c18"
+  },
+  {
+    "path": "tests/integration/storage/test_release_mixed_evidence_runtime.py",
+    "status": "??",
+    "sha256": "1af19cd237b2b859cbaa1cc19f6e425fb040e5eef367cbb46842fd243a930cbd"
+  },
+  {
+    "path": "tests/integration/storage/test_release_partial_runtime_lifetime.py",
+    "status": "??",
+    "sha256": "f273a80d5145d323acab0e6134e524b589ee46cbdde512a5b3dc6b8f1b7397ae"
+  },
+  {
+    "path": "tests/integration/storage/test_release_receipt_async_lifetime.py",
+    "status": "??",
+    "sha256": "9237ed18638b4403c69113774b164576379e48154ba2816a30ed3c8251f23fb1"
+  },
+  {
+    "path": "tests/integration/test_guest_cancelled_context_cleanup.py",
+    "status": "??",
+    "sha256": "ac938ecc838968cdd538a96ee83e0bc0f91e4d635bce4cead33869f790a2bb14"
+  },
+  {
+    "path": "tests/integration/test_installed_guest_context_lifecycle.py",
+    "status": "??",
+    "sha256": "2a380446f1dadfb69a3efa7887f51ef6b634a35b9fc620b44ff46bf86ffdb760"
+  },
+  {
+    "path": "tests/integration/test_installed_guest_ptt_offline.py",
+    "status": "??",
+    "sha256": "7fe60b367c470ffe6ae0976d93e10b48c1076917c663eff5295b2991d5a08842"
+  },
+  {
+    "path": "tests/integration/test_managed_reachy_ptt_cleanup.py",
+    "status": "??",
+    "sha256": "a9239e4d62eb43125c406d1c0af31bd0af353840e66ecfb2baa04e125b3177de"
+  },
+  {
+    "path": "tests/integration/test_offline_reachy_ptt_boundary.py",
+    "status": "??",
+    "sha256": "dd34200b6ac5a6c989eed7110ccad94636ee76780c51ee4ee4959131ff5f9b62"
+  },
+  {
+    "path": "tests/security/test_identity_negative_reachability.py",
+    "status": "??",
+    "sha256": "a4e16868ae3c00732090086db6d069891ca77075ebed1539d32abf9cc4065647"
+  },
+  {
+    "path": "tests/unit/admin/owner-console-client-types.ts",
+    "status": "??",
+    "sha256": "0874c4c60c6f01f3806962928dcadfae9db977e18211b59373ab44c38c92f80f"
+  },
+  {
+    "path": "tests/unit/api/test_owner_profile_composition.py",
+    "status": "??",
+    "sha256": "cddfa5a31cf1ed055a44321530c189ff275bc4516713b66def8ed00e0ca4ad70"
+  },
+  {
+    "path": "tests/unit/api/test_owner_profile_cursor.py",
+    "status": "??",
+    "sha256": "bba9a3b247e777e6c4ded5fd7c4f4fb3eada5508de727d7812369b5e7a357c09"
+  },
+  {
+    "path": "tests/unit/api/test_owner_read_composition.py",
+    "status": "??",
+    "sha256": "e33736d4f0ef503190e01e253429bbc930344012cebd7226dd371aac85662257"
+  },
+  {
+    "path": "tests/unit/api/test_prepared_display_crypto.py",
+    "status": "??",
+    "sha256": "5126d7e758352dfdfc26c6bc92a6f761c92a444952020555405614f586327581"
+  },
+  {
+    "path": "tests/unit/api/test_profile_action_mapper.py",
+    "status": "??",
+    "sha256": "e0076efadb0c1aeb1d944233ac457d782447c52211580f9251e8ffd8c6367c45"
+  },
+  {
+    "path": "tests/unit/auth/test_prepared_expiry_lifecycle.py",
+    "status": "??",
+    "sha256": "a6ce366d0d82410a40f969ed6df7e78bcc0b10f1f53df3cd106350139c191113"
+  },
+  {
+    "path": "tests/unit/auth/test_prepared_expiry_service.py",
+    "status": "??",
+    "sha256": "5c47901cd1ceb800c91ae22e183a3d469afe50d3b0e3ea0e103554f691182284"
+  },
+  {
+    "path": "tests/unit/data_lifecycle/test_failed_backup_creation.py",
+    "status": "??",
+    "sha256": "0d486d4c6f50ef19de2e64ab87f081b2f5a63a98ffb9fb1150923e73c44e3e54"
+  },
+  {
+    "path": "tests/unit/data_lifecycle/test_profile_export_document.py",
+    "status": "??",
+    "sha256": "7b66ed640b0ddad0e2a9d683d04a53c968832bc9f2a50c006536b72745ffcb9c"
+  },
+  {
+    "path": "tests/unit/identity/test_enrolled_face_template_reader.py",
+    "status": "??",
+    "sha256": "2c4c42543df54eb34cad2523b64bc04f006b70e747094009c0629a9b1497bf64"
+  },
+  {
+    "path": "tests/unit/identity/test_persona_profile_lifecycle_compatibility.py",
+    "status": "??",
+    "sha256": "57479d4b946797e2e6cce1519eb9e588f9b1a203f69557d6da78253ee7202638"
+  },
+  {
+    "path": "tests/unit/test_release_async.py",
+    "status": "??",
+    "sha256": "466a553813ceb6d1534b15b49586b6a3a0ce0c5a44849cfbbe00affa6cad6661"
+  }
+]

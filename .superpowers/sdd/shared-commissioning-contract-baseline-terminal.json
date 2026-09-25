@@ -1,0 +1,17 @@
+{
+  "command": ".venv/bin/python -m pytest -q tests/contract/reachy -m 'not live_cloud and not reachy_hardware' --tb=short",
+  "initial": {
+    "chunk_id": "df0dea",
+    "wall_time_seconds": 1.001194125,
+    "session_id": 88499,
+    "original_token_count": 0,
+    "output": ""
+  },
+  "terminal": {
+    "chunk_id": "b26e0c",
+    "wall_time_seconds": 0.000006875,
+    "exit_code": 0,
+    "original_token_count": 343,
+    "output": "........................................................................ [ 29%]\n........................................................................ [ 59%]\n........................................................................ [ 88%]\n............................                                             [100%]\n=============================== warnings summary ===============================\n.venv/lib/python3.12/site-packages/langgraph/checkpoint/base/__init__.py:17\n  /Users/smishra9/Applications/funProj/Projec_TunTun/Project_TunTun/.worktrees/live-cloud-production-composition/.venv/lib/python3.12/site-packages/langgraph/checkpoint/base/__init__.py:17: LangChainPendingDeprecationWarning: The default value of `allowed_objects` will change in a future version. Pass an explicit value (e.g., allowed_objects='messages' or allowed_objects='core') to suppress this warning.\n    from langgraph.checkpoint.serde.jsonplus import JsonPlusSerializer\n\napps/edge/src/tuntun_edge/audio/converter.py:4\n  /Users/smishra9/Applications/funProj/Projec_TunTun/Project_TunTun/.worktrees/live-cloud-production-composition/apps/edge/src/tuntun_edge/audio/converter.py:4: DeprecationWarning: 'audioop' is deprecated and slated for removal in Python 3.13\n    import audioop\n\n-- Docs: https://docs.pytest.org/en/stable/how-to/capture-warnings.html\n244 passed, 2 warnings in 4.95s\n"
+  }
+}

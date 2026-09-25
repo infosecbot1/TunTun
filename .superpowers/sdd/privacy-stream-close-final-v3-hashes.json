@@ -1,0 +1,34 @@
+[
+  {
+    "path": "apps/core/src/tuntun_core/services/providers/attempts.py",
+    "sha256": "16b8f53384b417b50af6b1ad39dbbd9ba3bb6ec6203906424b33b68abfd2cb51"
+  },
+  {
+    "path": "apps/core/src/tuntun_core/services/providers/_stream_cleanup.py",
+    "sha256": "953f46158f15b8134c5610414b29dc0c40d596ed0e2f152c2db306f2ef5e94c4"
+  },
+  {
+    "path": "apps/core/src/tuntun_core/services/providers/output_pipeline.py",
+    "sha256": "d8ddec1df5b8e582157c2179ce2385b75b0afd23a921bc9e9a5b09a08f7eab5a"
+  },
+  {
+    "path": "tests/integration/providers/test_attempt_stream_cleanup.py",
+    "sha256": "8793936b418af0bc33db38c6d2b2f4eb90e250fe9ee8dd35a63163efb1960eb9"
+  },
+  {
+    "path": "tests/integration/providers/test_stream_protocol_cleanup.py",
+    "sha256": "406d2406147047d8651a9f9f1fa41c41a82d10d3ef196aa3b51322a16863d181"
+  },
+  {
+    "path": "tests/integration/providers/test_output_stream_cleanup.py",
+    "sha256": "17551a2b021707ea71e030ced4f359d5a8a94cd90f9e264f61786e7ccaf3b688"
+  },
+  {
+    "path": "docs/superpowers/specs/2026-09-21-provider-stream-close-design.md",
+    "sha256": "0de19dbec82e9f73e8cea1dc6ee8497c12a53ad469c78732d1a6f94edf63c828"
+  },
+  {
+    "path": "docs/superpowers/plans/2026-09-21-provider-stream-close.md",
+    "sha256": "4a64074e688d461dc4869c8c7b0e04c1a394c826fd8b3ce61945dab03568043f"
+  }
+]

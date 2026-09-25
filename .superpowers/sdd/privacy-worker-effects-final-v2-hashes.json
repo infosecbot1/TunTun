@@ -1,0 +1,30 @@
+[
+  {
+    "path": "apps/core/src/tuntun_core/services/audit/privacy_receipts.py",
+    "sha256": "09bae273e4ee7ddb118b7d07fb71c33bf6e438396c53bd94e0d7f47d3d4831c2"
+  },
+  {
+    "path": "apps/core/src/tuntun_core/services/audit/retention_view.py",
+    "sha256": "bb9f4f4a86d912f262952c77842a8c0be44267b3b8c156aeab15316d1d474215"
+  },
+  {
+    "path": "tests/unit/audit/test_privacy_receipts.py",
+    "sha256": "2f6c791cf6239736604ef9816df74c67efb26eda3daff471914b4031df4c9b84"
+  },
+  {
+    "path": "tests/integration/test_usage_view.py",
+    "sha256": "a0f1b6813a234df61f3344a5785ed7a63d56b9d5f6b7f334aa69ec06ddc0f7d2"
+  },
+  {
+    "path": "tests/integration/privacy/test_post_response_audit_replay.py",
+    "sha256": "66d4743926606ef18f6b6cf880d3748d8100fbe96e18e5603e16cc8b7b07415b"
+  },
+  {
+    "path": "docs/superpowers/specs/2026-09-21-privacy-worker-audit-replay-design.md",
+    "sha256": "d231ef301295ed95df7717d9da3f13e64b58a3d90fed39e4ffab51fa7bc20b0a"
+  },
+  {
+    "path": "docs/superpowers/plans/2026-09-21-privacy-worker-audit-replay.md",
+    "sha256": "24d92b84773b5c465856eb8d4ca128a2a909b6768a0e7d2265ab6d99ce11ae57"
+  }
+]

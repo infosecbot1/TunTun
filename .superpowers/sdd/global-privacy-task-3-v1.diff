@@ -1,0 +1,1474 @@
+# Global Privacy Task 3 — review package v1
+
+Uncommitted task-scoped diff; exact preserved before-copies for existing files and /dev/null for new all-open integration test. Base/HEAD f779ee813929fdcf142d4adc681d2704c83f3a09 unchanged; no commits, other dirty work excluded.
+
+
+## apps/core/src/tuntun_core/services/budget/reconciler.py
+
+diff --git a/.superpowers/sdd/global-privacy-before/apps/core/src/tuntun_core/services/budget/reconciler.py b/apps/core/src/tuntun_core/services/budget/reconciler.py
+index 17a3340..c5faf65 100644
+--- a/.superpowers/sdd/global-privacy-before/apps/core/src/tuntun_core/services/budget/reconciler.py
++++ b/apps/core/src/tuntun_core/services/budget/reconciler.py
+@@ -1,140 +1,377 @@
+ from __future__ import annotations
+ 
+ import asyncio
++import math
++from collections.abc import Callable
+ from contextlib import suppress
++from dataclasses import dataclass
+ from datetime import datetime
+-from typing import Any, cast
++from typing import TYPE_CHECKING, Any, TypeVar, cast
+ from uuid import UUID
+ 
++from tuntun_contracts.base import ContractParseError, parse_contract_json
+ from tuntun_contracts.budget import BudgetSettlementRequest
+ from tuntun_core.services.budget.evidence import BudgetEvidenceQuarantined
++from tuntun_core.services.budget.guard import BudgetTurnBindingV1
+ from tuntun_core.services.storage_time import utc_storage
+ 
++if TYPE_CHECKING:
++    from tuntun_core.services.privacy.reconciliation_boundary import (
++        ClosedGlobalQuiescenceProof,
++    )
++
++_T = TypeVar("_T")
++
+ 
+ class ReconciliationEvidenceQuarantined(Exception):
+     def __init__(self, request: BudgetSettlementRequest, reason_code: str) -> None:
+         super().__init__(reason_code)
+         self.request = request
+         self.reason_code = reason_code
+ 
+ 
++@dataclass(frozen=True, slots=True)
++class BudgetAllOpenCompletion:
++    quiescence: ClosedGlobalQuiescenceProof
++    selected: int
++    released: int
++    settled: int
++    remaining_open: int
++
++
+ class ExpiredBudgetReconciler:
+     def __init__(
+         self,
+         uow_factory: Any,
+         clock: Any,
+         guard: Any,
+         batch_size: int = 1000,
+         interval_seconds: float = 60.0,
+     ) -> None:
+         if (
+             isinstance(interval_seconds, bool)
+             or not isinstance(interval_seconds, (int, float))
+             or not 0.001 <= interval_seconds <= 60.0
+         ):
+             raise ValueError("budget_reconciliation_interval_invalid")
+         self._uow_factory = uow_factory
+         self._clock = clock
+         self._guard = guard
+         self._batch_size = batch_size
+         self._interval_seconds = float(interval_seconds)
+ 
++    def _reconcile_rows_locked(
++        self,
++        db: Any,
++        rows: Any,
++        now: datetime,
++    ) -> tuple[int, int]:
++        released = 0
++        settled = 0
++        for reservation_id, attempt_id, state, outcome, ordering, phase in rows:
++            calls = db.exec_driver_sql(
++                "SELECT gateway_ordering_version,transport_phase,outcome,"
++                "provider_usage_json,provider_usage_receipt_key_id,"
++                "provider_usage_receipt_hmac_b64 "
++                "FROM provider_calls WHERE budget_reservation_id=? AND attempt_id=?",
++                (reservation_id, attempt_id),
++            ).fetchall()
++            invalid_shape = (
++                outcome not in {"allow", "allow_soft_warning"} or ordering != 1 or len(calls) > 1
++            )
++            if invalid_shape:
++                raise PermissionError("budget_transport_proof_quarantined")
++            proven_unsent = state == "reserved" and (
++                (phase == "not_claimed" and calls == [])
++                or (
++                    phase == "claim_begun"
++                    and len(calls) == 1
++                    and tuple(calls[0][:3]) == (1, "claim_begun", "started")
++                    and all(value is None for value in calls[0][3:])
++                )
++            )
++            reservation_uuid = UUID(reservation_id)
++            attempt_uuid = UUID(attempt_id)
++            if proven_unsent:
++                self._guard._release_unsent_locked(
++                    db,
++                    reservation_uuid,
++                    attempt_uuid,
++                    now,
++                )
++                released += 1
++            else:
++                request = BudgetSettlementRequest(
++                    reservation_id=reservation_uuid,
++                    attempt_id=attempt_uuid,
++                )
++                try:
++                    self._guard._settle_locked(db, request, now)
++                except BudgetEvidenceQuarantined as error:
++                    raise ReconciliationEvidenceQuarantined(
++                        request,
++                        error.reason_code,
++                    ) from error
++                except OverflowError as error:
++                    raise ReconciliationEvidenceQuarantined(
++                        request,
++                        "budget_total_invalid_unknown_overage",
++                    ) from error
++                settled += 1
++        return released, settled
++
+     async def _reconcile_batch(self, *, restart_cutoff: datetime | None = None) -> int:
+         now = self._clock.now()
+         boundary_column = "expires_at" if restart_cutoff is None else "created_at"
+         boundary = now if restart_cutoff is None else restart_cutoff
+         try:
+             async with self._uow_factory() as uow:
+ 
+                 def reconcile_locked(db: Any) -> int:
+                     rows = db.exec_driver_sql(
+                         "SELECT id,attempt_id,state,outcome,"
+                         "gateway_ordering_version,transport_phase "
+                         "FROM budget_reservations WHERE state IN ('reserved','sent') "
+                         f"AND {boundary_column}<=? ORDER BY {boundary_column},id LIMIT ?",
+                         (utc_storage(boundary), self._batch_size),
+                     ).fetchall()
+-                    changed = 0
+-                    for reservation_id, attempt_id, state, outcome, ordering, phase in rows:
+-                        calls = db.exec_driver_sql(
+-                            "SELECT gateway_ordering_version,transport_phase,outcome,"
+-                            "provider_usage_json,provider_usage_receipt_key_id,"
+-                            "provider_usage_receipt_hmac_b64 "
+-                            "FROM provider_calls WHERE budget_reservation_id=? AND attempt_id=?",
+-                            (reservation_id, attempt_id),
+-                        ).fetchall()
+-                        invalid_shape = (
+-                            outcome not in {"allow", "allow_soft_warning"}
+-                            or ordering != 1
+-                            or len(calls) > 1
+-                        )
+-                        if invalid_shape:
+-                            raise PermissionError("budget_transport_proof_quarantined")
+-                        proven_unsent = state == "reserved" and (
+-                            (phase == "not_claimed" and calls == [])
+-                            or (
+-                                phase == "claim_begun"
+-                                and len(calls) == 1
+-                                and tuple(calls[0][:3]) == (1, "claim_begun", "started")
+-                                and all(value is None for value in calls[0][3:])
+-                            )
+-                        )
+-                        reservation_uuid = UUID(reservation_id)
+-                        attempt_uuid = UUID(attempt_id)
+-                        if proven_unsent:
+-                            self._guard._release_unsent_locked(
+-                                db,
+-                                reservation_uuid,
+-                                attempt_uuid,
+-                                now,
+-                            )
+-                        else:
+-                            request = BudgetSettlementRequest(
+-                                reservation_id=reservation_uuid,
+-                                attempt_id=attempt_uuid,
+-                            )
+-                            try:
+-                                self._guard._settle_locked(db, request, now)
+-                            except BudgetEvidenceQuarantined as error:
+-                                raise ReconciliationEvidenceQuarantined(
+-                                    request,
+-                                    error.reason_code,
+-                                ) from error
+-                            except OverflowError as error:
+-                                raise ReconciliationEvidenceQuarantined(
+-                                    request,
+-                                    "budget_total_invalid_unknown_overage",
+-                                ) from error
+-                        changed += 1
+-                    return changed
++                    released, settled = self._reconcile_rows_locked(db, rows, now)
++                    return released + settled
+ 
+                 changed = await uow.run_sync(reconcile_locked)
+                 await uow.commit()
+                 return cast(int, changed)
+         except ReconciliationEvidenceQuarantined as error:
+             await self._guard._freeze_evidence_quarantine(
+                 error.request,
+                 now,
+                 error.reason_code,
+             )
+             raise RuntimeError(error.reason_code) from error
+ 
+     async def reconcile_batch(self) -> int:
+         return await self._reconcile_batch()
+ 
+     async def reconcile_restart_batch(self, cutoff: datetime) -> int:
+         return await self._reconcile_batch(restart_cutoff=cutoff)
+ 
++    @staticmethod
++    def _canonical_uuid(value: object) -> UUID:
++        if type(value) is not str:
++            raise ValueError("uuid text must be exact str")
++        parsed = UUID(value)
++        if str(parsed) != value:
++            raise ValueError("uuid text must be canonical")
++        return parsed
++
++    def _validated_all_open_rows_locked(
++        self,
++        db: Any,
++        rows: Any,
++    ) -> tuple[tuple[object, ...], ...]:
++        validated: list[tuple[object, ...]] = []
++        for row in rows:
++            reservation_id, request_id, attempt_id, state, outcome, ordering, phase = row
++            try:
++                reservation_uuid = self._canonical_uuid(reservation_id)
++                attempt_uuid = self._canonical_uuid(attempt_id)
++            except (TypeError, ValueError):
++                raise PermissionError("budget_reservation_identity_corrupt") from None
++            request = BudgetSettlementRequest(
++                reservation_id=reservation_uuid,
++                attempt_id=attempt_uuid,
++            )
++            try:
++                request_uuid = self._canonical_uuid(request_id)
++                mapping = db.exec_driver_sql(
++                    "SELECT value_json FROM runtime_settings WHERE key=?",
++                    (f"budget.turn.{reservation_id}",),
++                ).fetchone()
++                if mapping is None or type(mapping[0]) is not str:
++                    raise ValueError("budget turn binding missing")
++                binding = parse_contract_json(
++                    BudgetTurnBindingV1,
++                    mapping[0].encode("utf-8", errors="strict"),
++                    max_bytes=1_024,
++                    require_canonical=True,
++                )
++                if binding.request_id != request_uuid or binding.attempt_id != attempt_uuid:
++                    raise ValueError("budget turn binding mismatch")
++            except (ContractParseError, TypeError, UnicodeError, ValueError) as error:
++                raise ReconciliationEvidenceQuarantined(
++                    request,
++                    "reservation_turn_binding_corrupt",
++                ) from error
++            validated.append((reservation_id, attempt_id, state, outcome, ordering, phase))
++        return tuple(validated)
++
++    async def _checked_all_open_transaction(
++        self,
++        *,
++        quiescence: ClosedGlobalQuiescenceProof,
++        operation: Callable[[Any], _T],
++    ) -> _T:
++        async with self._uow_factory() as uow:
++            result = cast(_T, await uow.run_sync(operation))
++            quiescence.require_current(reconciler=self)
++            await uow.commit()
++            quiescence.require_current(reconciler=self)
++        quiescence.require_current(reconciler=self)
++        return result
++
++    async def reconcile_all_open(
++        self,
++        *,
++        quiescence: ClosedGlobalQuiescenceProof,
++        deadline: float,
++    ) -> BudgetAllOpenCompletion:
++        from tuntun_core.services.privacy.reconciliation_boundary import (
++            ClosedGlobalQuiescenceProof,
++        )
++
++        if type(quiescence) is not ClosedGlobalQuiescenceProof:
++            raise TypeError("privacy_global_proof_invalid")
++        if (
++            type(deadline) not in (int, float)
++            or not math.isfinite(deadline)
++            or deadline != quiescence.scope.deadline
++        ):
++            raise ValueError("privacy_effect_deadline_invalid")
++        if type(self._batch_size) is not int or not 1 <= self._batch_size <= 1_000:
++            raise ValueError("budget_reconciliation_batch_size_invalid")
++        quiescence.require_current(reconciler=self)
++        now = self._clock.now()
++        selected = 0
++        released = 0
++        settled = 0
++
++        async with asyncio.timeout_at(deadline):
++
++            def snapshot_locked(db: Any) -> tuple[int, object]:
++                quiescence.require_native_current()
++                count, high_water = db.exec_driver_sql(
++                    "SELECT COUNT(*),MAX(id) FROM budget_reservations "
++                    "WHERE state IN ('reserved','sent')"
++                ).one()
++                quiescence.require_native_current()
++                return count, high_water
++
++            count, high_water = await self._checked_all_open_transaction(
++                quiescence=quiescence,
++                operation=snapshot_locked,
++            )
++            quiescence.require_current(reconciler=self)
++            if type(count) is not int or count < 0:
++                raise RuntimeError("privacy_budget_open_snapshot_invalid")
++            if count == 0:
++                if high_water is not None:
++                    raise RuntimeError("privacy_budget_open_snapshot_invalid")
++                snapshot_high_water = None
++            elif type(high_water) is not str:
++                raise RuntimeError("privacy_budget_open_snapshot_invalid")
++            else:
++                snapshot_high_water = high_water
++
++            cursor = ""
++            page_limit = (count + self._batch_size - 1) // self._batch_size + 1
++            page_calls = 0
++            try:
++                while snapshot_high_water is not None and cursor < snapshot_high_water:
++                    page_calls += 1
++                    if page_calls > page_limit:
++                        raise RuntimeError("privacy_budget_page_limit_exceeded")
++
++                    def page_locked(
++                        db: Any,
++                        *,
++                        page_cursor: str = cursor,
++                        page_high_water: str = cast(str, snapshot_high_water),
++                    ) -> tuple[int, int, int, str | None]:
++                        quiescence.require_native_current()
++                        rows = db.exec_driver_sql(
++                            "SELECT id,request_id,attempt_id,state,outcome,"
++                            "gateway_ordering_version,transport_phase "
++                            "FROM budget_reservations WHERE state IN ('reserved','sent') "
++                            "AND id>? AND id<=? ORDER BY id LIMIT ?",
++                            (page_cursor, page_high_water, self._batch_size),
++                        ).fetchall()
++                        validated = self._validated_all_open_rows_locked(db, rows)
++                        page_released, page_settled = self._reconcile_rows_locked(
++                            db,
++                            validated,
++                            now,
++                        )
++                        quiescence.require_native_current()
++                        last_id = None if not rows else rows[-1][0]
++                        return len(rows), page_released, page_settled, last_id
++
++                    (
++                        page_selected,
++                        page_released,
++                        page_settled,
++                        next_cursor,
++                    ) = await self._checked_all_open_transaction(
++                        quiescence=quiescence,
++                        operation=page_locked,
++                    )
++                    quiescence.require_current(reconciler=self)
++                    if page_selected == 0:
++                        break
++                    if (
++                        type(next_cursor) is not str
++                        or next_cursor <= cursor
++                        or next_cursor > snapshot_high_water
++                    ):
++                        raise RuntimeError("privacy_budget_page_nonprogress")
++                    selected += page_selected
++                    if selected > count:
++                        raise RuntimeError("privacy_budget_selected_above_snapshot")
++                    released += page_released
++                    settled += page_settled
++                    cursor = next_cursor
++            except ReconciliationEvidenceQuarantined as error:
++                await self._guard._freeze_evidence_quarantine(
++                    error.request,
++                    now,
++                    error.reason_code,
++                )
++                quiescence.require_current(reconciler=self)
++                raise RuntimeError(error.reason_code) from error
++
++            def final_absence_locked(db: Any) -> int:
++                quiescence.require_native_current()
++                remaining = db.exec_driver_sql(
++                    "SELECT COUNT(*) FROM budget_reservations WHERE state IN ('reserved','sent')"
++                ).scalar_one()
++                if remaining != 0:
++                    raise RuntimeError("privacy_budget_open_reservations_remain")
++                quiescence.require_native_current()
++                return cast(int, remaining)
++
++            remaining = await self._checked_all_open_transaction(
++                quiescence=quiescence,
++                operation=final_absence_locked,
++            )
++            quiescence.require_current(reconciler=self)
++            completion = BudgetAllOpenCompletion(
++                quiescence=quiescence,
++                selected=selected,
++                released=released,
++                settled=settled,
++                remaining_open=remaining,
++            )
++        return completion
++
+     async def drain_before_ready(self) -> None:
+         while await self.reconcile_batch() == self._batch_size:
+             pass
+ 
+     async def drain_restart_open_attempts(self, cutoff: datetime) -> None:
+         while await self.reconcile_restart_batch(cutoff) == self._batch_size:
+             pass
+ 
+     async def run_periodically(self, stop: Any) -> None:
+         while not stop.is_set():
+             await self.reconcile_batch()
+             with suppress(TimeoutError):
+                 await asyncio.wait_for(stop.wait(), timeout=self._interval_seconds)
+
+
+## apps/core/src/tuntun_core/services/budget/privacy_reconciliation.py
+
+diff --git a/.superpowers/sdd/global-privacy-before/apps/core/src/tuntun_core/services/budget/privacy_reconciliation.py b/apps/core/src/tuntun_core/services/budget/privacy_reconciliation.py
+index 97e82d8..b312e4f 100644
+--- a/.superpowers/sdd/global-privacy-before/apps/core/src/tuntun_core/services/budget/privacy_reconciliation.py
++++ b/apps/core/src/tuntun_core/services/budget/privacy_reconciliation.py
+@@ -1,56 +1,207 @@
+ from __future__ import annotations
+ 
+-from typing import Protocol
++import hmac
++from typing import TYPE_CHECKING, Protocol
+ from uuid import UUID, uuid5
+ 
+ from tuntun_contracts.budget import BudgetReconciliationRequest, BudgetSettlement
++from tuntun_core.services.budget.reconciler import BudgetAllOpenCompletion
+ from tuntun_core.services.privacy.post_response_jobs import (
+     PrivacyPostResponseEffectReceipt,
+     PrivacyPostResponseJobClaim,
++    PrivacyPostResponseJobRow,
++    privacy_effect_idempotency_key,
++    privacy_global_effect_idempotency_key,
+ )
+ 
++if TYPE_CHECKING:
++    from tuntun_core.services.budget.reconciler import ExpiredBudgetReconciler
++    from tuntun_core.services.privacy.reconciliation_boundary import (
++        PrivacyEffectScope,
++        PrivacyReconciliationBoundary,
++    )
++
+ 
+ class BudgetTurnReconciler(Protocol):
+     async def reconcile_turn(self, request: BudgetReconciliationRequest) -> object: ...
+ 
+ 
+ class PrivacyBudgetReconciliationAdapter:
+-    def __init__(self, budget: BudgetTurnReconciler) -> None:
++    def __init__(
++        self,
++        budget: BudgetTurnReconciler,
++        *,
++        reconciliation_boundary: PrivacyReconciliationBoundary | None = None,
++        reconciler: ExpiredBudgetReconciler | None = None,
++    ) -> None:
+         self._budget = budget
++        if (reconciliation_boundary is None) is not (reconciler is None):
++            raise ValueError("privacy_budget_global_configuration_incomplete")
++        if reconciliation_boundary is not None and reconciler is not None:
++            from tuntun_core.services.budget.reconciler import ExpiredBudgetReconciler
++            from tuntun_core.services.privacy.reconciliation_boundary import (
++                PrivacyReconciliationBoundary,
++            )
++
++            if (
++                type(reconciliation_boundary) is not PrivacyReconciliationBoundary
++                or type(reconciler) is not ExpiredBudgetReconciler
++            ):
++                raise TypeError("privacy_budget_global_configuration_invalid")
++            reconciliation_boundary._require_graph()
++            if (
++                reconciliation_boundary._reconciler is not reconciler
++                or reconciliation_boundary._guard is not reconciler._guard
++                or reconciliation_boundary._uow_factory is not reconciler._uow_factory
++                or budget is not reconciler._guard
++            ):
++                raise RuntimeError("privacy_budget_global_configuration_invalid")
++        self._reconciliation_boundary = reconciliation_boundary
++        self._reconciler = reconciler
+ 
+     async def reconcile_privacy_budget(
+         self,
+         claim: PrivacyPostResponseJobClaim,
+     ) -> PrivacyPostResponseEffectReceipt:
+         if type(claim) is not PrivacyPostResponseJobClaim:
+             raise TypeError("privacy post-response job claim must be exact")
+         turn_id = claim.job.activation.turn_id
+         if turn_id is not None:
+             settlements = await self._budget.reconcile_turn(
+                 BudgetReconciliationRequest(turn_id=turn_id, proofs=())
+             )
+             if type(settlements) is not tuple or any(
+                 type(settlement) is not BudgetSettlement for settlement in settlements
+             ):
+                 raise RuntimeError("privacy_budget_reconciliation_receipt_contract")
+         return PrivacyPostResponseEffectReceipt.for_job(
+             claim.job.job_id,
+             "budget",
+             authority_generation=claim.job.authority_generation,
+             downstream_receipt_id=_downstream_receipt_id(
+                 claim.job.job_id,
+                 claim.job.authority_generation,
+                 turn_id,
+             ),
+         )
+ 
++    def _global_configuration(
++        self,
++    ) -> tuple[PrivacyReconciliationBoundary, ExpiredBudgetReconciler]:
++        boundary = self._reconciliation_boundary
++        reconciler = self._reconciler
++        if boundary is None or reconciler is None:
++            raise RuntimeError("privacy_budget_global_reconciliation_not_configured")
++        return boundary, reconciler
++
++    async def _reconcile_scope(
++        self,
++        scope: PrivacyEffectScope,
++    ) -> BudgetAllOpenCompletion:
++        boundary, reconciler = self._global_configuration()
++        boundary.require_current(scope)
++        proof = await boundary.budget_proof(scope)
++        boundary.require_current(scope)
++        completion = await reconciler.reconcile_all_open(
++            quiescence=proof,
++            deadline=scope.deadline,
++        )
++        boundary.require_current(scope)
++        if (
++            type(completion) is not BudgetAllOpenCompletion
++            or completion.quiescence is not proof
++            or completion.remaining_open != 0
++        ):
++            raise RuntimeError("privacy_budget_reconciliation_receipt_contract")
++        return completion
++
++    async def reconcile_open_once(
++        self,
++        job: PrivacyPostResponseJobRow,
++        *,
++        idempotency_key: str,
++        scope: PrivacyEffectScope,
++    ) -> PrivacyPostResponseEffectReceipt:
++        boundary, _ = self._global_configuration()
++        from tuntun_core.services.privacy.reconciliation_boundary import PrivacyEffectScope
++
++        if type(job) is not PrivacyPostResponseJobRow:
++            raise TypeError("privacy post-response job row must be exact")
++        if (
++            type(job.job_id) is not UUID
++            or type(job.authority_generation) is not int
++            or job.authority_generation < 1
++            or job.local_authority_closed is not True
++            or type(scope) is not PrivacyEffectScope
++            or scope.target is not job
++        ):
++            raise RuntimeError("privacy_budget_reconciliation_scope_mismatch")
++        expected_key = privacy_effect_idempotency_key(job.job_id, "budget")
++        if type(idempotency_key) is not str or not hmac.compare_digest(
++            idempotency_key,
++            expected_key,
++        ):
++            raise RuntimeError("privacy_budget_reconciliation_scope_mismatch")
++        boundary.require_current(scope)
++        await self._reconcile_scope(scope)
++        boundary.require_current(scope)
++        return PrivacyPostResponseEffectReceipt.for_job(
++            job.job_id,
++            "budget",
++            authority_generation=job.authority_generation,
++            downstream_receipt_id=uuid5(job.job_id, idempotency_key),
++        )
++
++    async def reconcile_all_open_once(
++        self,
++        *,
++        authority_generation: int,
++        idempotency_key: str,
++        scope: PrivacyEffectScope,
++    ) -> PrivacyPostResponseEffectReceipt:
++        boundary, _ = self._global_configuration()
++        from tuntun_core.services.privacy.reconciliation_boundary import PrivacyEffectScope
++        from tuntun_core.workers.privacy_post_response_worker import PrivacyRecoveryReceipt
++
++        target = scope.target if type(scope) is PrivacyEffectScope else None
++        if type(target) is not PrivacyRecoveryReceipt:
++            raise RuntimeError("privacy_budget_reconciliation_scope_mismatch")
++        if (
++            type(target.receipt_id) is not UUID
++            or type(authority_generation) is not int
++            or type(target.authority_generation) is not int
++            or target.authority_generation < 1
++            or authority_generation != target.authority_generation
++            or target.local_authority_closed is not True
++        ):
++            raise RuntimeError("privacy_budget_reconciliation_scope_mismatch")
++        expected_key = privacy_global_effect_idempotency_key(
++            target.idempotency_key,
++            "budget",
++        )
++        if type(idempotency_key) is not str or not hmac.compare_digest(
++            idempotency_key,
++            expected_key,
++        ):
++            raise RuntimeError("privacy_budget_reconciliation_scope_mismatch")
++        boundary.require_current(scope)
++        await self._reconcile_scope(scope)
++        boundary.require_current(scope)
++        return PrivacyPostResponseEffectReceipt(
++            job_id=target.receipt_id,
++            effect_name="budget",
++            authority_generation=authority_generation,
++            idempotency_key=idempotency_key,
++            downstream_receipt_id=uuid5(target.receipt_id, idempotency_key),
++        )
++
+ 
+ def _downstream_receipt_id(
+     job_id: UUID,
+     authority_generation: int,
+     turn_id: UUID | None,
+ ) -> UUID:
+     return uuid5(
+         job_id,
+         f"privacy-budget-reconciliation:{authority_generation}:{turn_id}",
+     )
+
+
+## tests/integration/budget/test_expiry_reconciliation.py
+
+diff --git a/.superpowers/sdd/global-privacy-before/tests/integration/budget/test_expiry_reconciliation.py b/tests/integration/budget/test_expiry_reconciliation.py
+index 5043a7c..1f0fb77 100644
+--- a/.superpowers/sdd/global-privacy-before/tests/integration/budget/test_expiry_reconciliation.py
++++ b/tests/integration/budget/test_expiry_reconciliation.py
+@@ -366,50 +366,71 @@ async def test_expired_proven_unsent_shapes_release_without_ledger(
+     assert call is None if not claimed else call[:2] == ("cancelled", "finished")
+ 
+ 
+ @pytest.mark.asyncio
+ @pytest.mark.parametrize("phase", ("marked_sent", "network_invocation_starting"))
+ async def test_expired_sent_shapes_settle_conservatively_and_close_call(
+     production_provider_gateway_case,
+     phase,
+ ) -> None:
+     case = await production_provider_gateway_case()
+     if phase == "marked_sent":
+         await case.mark_sent()
+     else:
+         await case.mark_network_invocation_starting()
+     await case.expire()
+     assert await case.reconcile_expired() == 1
+     reservation, call, ledger_count = await case.proof_rows()
+     ledger = await case.ledger_row()
+     assert reservation[:2] == ("settled", "finished")
+     assert call == ("ambiguous", "finished", 1)
+     assert ledger_count == 1
+     assert ledger.conservative_estimate_used == 1
+     assert ledger.charged_micros_sgd == case.exact_snapshot_price
+ 
+ 
++@pytest.mark.asyncio
++async def test_expiry_shared_dispatch_counts_mixed_release_and_settlement(
++    production_provider_gateway_case,
++) -> None:
++    unsent = await production_provider_gateway_case()
++    ambiguous = await production_provider_gateway_case()
++    await ambiguous.mark_sent()
++    await unsent.expire()
++
++    reconciler = ExpiredBudgetReconciler(
++        unsent.factory,
++        unsent.clock,
++        unsent.budget_guard,
++    )
++    assert await reconciler.reconcile_batch() == 2
++    assert (await unsent.proof_rows())[0][:2] == ("released", "finished")
++    assert (await unsent.proof_rows())[2] == 0
++    assert (await ambiguous.proof_rows())[0][:2] == ("settled", "finished")
++    assert (await ambiguous.proof_rows())[2] == 1
++
++
+ @pytest.mark.asyncio
+ async def test_recovery_uses_persisted_exact_success_receipt_not_reservation(
+     production_provider_gateway_case,
+ ) -> None:
+     case = await production_provider_gateway_case(
+         usage_ceiling=LlmUsageUnits(category="llm", input_tokens=1, output_tokens=0),
+         reported_usage=LlmUsageUnits(category="llm", input_tokens=2, output_tokens=0),
+     )
+     await case.invoke()
+     await case.expire()
+     await case.reconcile_expired()
+     ledger = await case.ledger_row()
+     assert ledger.charged_micros_sgd > case.exact_snapshot_price
+     assert ledger.conservative_estimate_used == 0
+     assert ledger.estimate_overrun == 1
+ 
+ 
+ @pytest.mark.asyncio
+ async def test_direct_release_rejects_durable_sent_proof(
+     production_provider_gateway_case,
+ ) -> None:
+     case = await production_provider_gateway_case()
+     await case.mark_sent()
+     before = await case.proof_rows()
+     proof = TransportProof(
+
+
+## tests/integration/budget/test_privacy_all_open_reconciliation.py
+
+diff --git a/tests/integration/budget/test_privacy_all_open_reconciliation.py b/tests/integration/budget/test_privacy_all_open_reconciliation.py
+new file mode 100644
+index 0000000..07ccfb6
+--- /dev/null
++++ b/tests/integration/budget/test_privacy_all_open_reconciliation.py
+@@ -0,0 +1,614 @@
++from __future__ import annotations
++
++import asyncio
++import json
++from dataclasses import replace
++from datetime import UTC, datetime, timedelta
++from pathlib import Path
++from typing import Any
++from uuid import UUID, uuid4, uuid5
++
++import pytest
++from tuntun_contracts.base import canonical_bytes, parse_contract_json
++from tuntun_contracts.budget import LlmUsageUnits
++from tuntun_contracts.privacy import PrivacyActivation
++from tuntun_core.services.budget.guard import BudgetTurnBindingV1
++from tuntun_core.services.budget.privacy_reconciliation import (
++    PrivacyBudgetReconciliationAdapter,
++)
++from tuntun_core.services.privacy.post_response_jobs import (
++    PrivacyPostResponseEffectReceipt,
++    PrivacyPostResponseJobRow,
++    privacy_effect_idempotency_key,
++    privacy_global_effect_idempotency_key,
++)
++from tuntun_core.services.providers.defaults import load_provider_defaults
++from tuntun_core.services.providers.gateway import ProviderUsageUnknownError
++from tuntun_core.workers.privacy_post_response_worker import PrivacyRecoveryReceipt
++
++from tests.integration.privacy.global_reconciliation_support import (
++    NativeCase,
++    make_native_case,
++)
++
++pytest_plugins = (
++    "tests.fixtures.provider_routes",
++    "tests.fixtures.budget",
++    "tests.fixtures.provider_egress",
++)
++
++
++class _Reachy:
++    async def stop_all(self, turn_id: object) -> object:
++        del turn_id
++        return object()
++
++
++def _job(*, generation: int, turn_id: UUID | None = None) -> PrivacyPostResponseJobRow:
++    now = datetime(2026, 9, 21, tzinfo=UTC)
++    return PrivacyPostResponseJobRow(
++        job_id=uuid4(),
++        activation_receipt_id=uuid4(),
++        authority_generation=generation,
++        activation=PrivacyActivation(source="watchdog", turn_id=turn_id),
++        receipt_state="degraded_local_blocked",
++        local_authority_closed=True,
++        edge_acknowledged=False,
++        missing_ack_codes=("reachy",),
++        state="processing",
++        lease_owner=uuid4(),
++        lease_fence=1,
++        lease_heartbeat_at=now,
++        leased_until=now + timedelta(seconds=30),
++        attempt_count=1,
++        transport_reconciled=False,
++        transport_receipt_id=None,
++        budget_reconciled=False,
++        budget_receipt_id=None,
++        audit_appended=False,
++        audit_receipt_id=None,
++        recovery_state="queued_job",
++        created_at=now,
++        completed_at=None,
++        last_error=None,
++    )
++
++
++def _native(provider: Any, provider_route_request: Any) -> NativeCase:
++    return make_native_case(
++        factory=provider.factory,
++        clock=provider.clock,
++        catalog=provider.catalog,
++        provider_reviews=provider.provider_reviews,
++        budget_evidence=provider.evidence,
++        provider_defaults=load_provider_defaults(Path("config/providers/default.yaml")),
++        route_request=provider_route_request,
++        reachy=_Reachy(),
++    )
++
++
++async def _proof(native: NativeCase, target: object) -> Any:
++    scope = native.boundary.issue_scope(
++        target=target,
++        observation=native.authority.state_snapshot(),
++        deadline=asyncio.get_running_loop().time() + 5.0,
++    )
++    return await native.boundary.budget_proof(scope)
++
++
++async def _ledger_counts(factory: Any) -> dict[str, int]:
++    async with factory() as uow:
++
++        def read(db: Any) -> dict[str, int]:
++            rows = db.exec_driver_sql(
++                "SELECT reservation_id,COUNT(*) FROM cost_ledger GROUP BY reservation_id"
++            ).fetchall()
++            return {str(row[0]): int(row[1]) for row in rows}
++
++        result = await uow.run_sync(read)
++        await uow.rollback()
++    return result
++
++
++async def _mapping_values(factory: Any) -> dict[str, object]:
++    async with factory() as uow:
++
++        def read(db: Any) -> dict[str, object]:
++            rows = db.exec_driver_sql(
++                "SELECT key,value_json FROM runtime_settings "
++                "WHERE key LIKE 'budget.turn.%' ORDER BY key"
++            ).fetchall()
++            return {str(row[0]): row[1] for row in rows}
++
++        result = await uow.run_sync(read)
++        await uow.rollback()
++    return result
++
++
++async def _open_count(factory: Any) -> int:
++    async with factory() as uow:
++        result = await uow.run_sync(
++            lambda db: db.exec_driver_sql(
++                "SELECT COUNT(*) FROM budget_reservations WHERE state IN ('reserved','sent')"
++            ).scalar_one()
++        )
++        await uow.rollback()
++    return int(result)
++
++
++@pytest.mark.asyncio
++async def test_all_open_reconciles_three_unexpired_pages_and_repeats_empty(
++    production_provider_gateway_case: Any,
++    provider_route_request: Any,
++) -> None:
++    unclaimed = await production_provider_gateway_case()
++    claimed = await production_provider_gateway_case()
++    ambiguous = await production_provider_gateway_case()
++    await claimed.begin_claim()
++    await ambiguous.mark_network_invocation_starting()
++    native = _native(unclaimed, provider_route_request)
++    native.reconciler._batch_size = 1
++    mappings_before = await _mapping_values(unclaimed.factory)
++    try:
++        proof = await _proof(
++            native,
++            _job(generation=native.authority.current_generation, turn_id=None),
++        )
++        result = await native.reconciler.reconcile_all_open(
++            quiescence=proof,
++            deadline=proof.scope.deadline,
++        )
++
++        assert result.quiescence is proof
++        assert (
++            result.selected,
++            result.released,
++            result.settled,
++            result.remaining_open,
++        ) == (3, 2, 1, 0)
++        second = await native.reconciler.reconcile_all_open(
++            quiescence=proof,
++            deadline=proof.scope.deadline,
++        )
++        assert (second.selected, second.released, second.settled, second.remaining_open) == (
++            0,
++            0,
++            0,
++            0,
++        )
++        assert await _ledger_counts(unclaimed.factory) == {
++            str(ambiguous.route.budget_reservation_id): 1
++        }
++        assert await _mapping_values(unclaimed.factory) == mappings_before
++        assert (await unclaimed.proof_rows())[0][:2] == ("released", "finished")
++        assert (await claimed.proof_rows())[0][:2] == ("released", "finished")
++        assert (await ambiguous.proof_rows())[0][:2] == ("settled", "finished")
++    finally:
++        await native.aclose()
++
++
++@pytest.mark.asyncio
++async def test_all_open_settles_authenticated_success_from_real_gateway_evidence(
++    production_provider_gateway_case: Any,
++    provider_route_request: Any,
++) -> None:
++    provider = await production_provider_gateway_case(
++        usage_ceiling=LlmUsageUnits(category="llm", input_tokens=1, output_tokens=0),
++        reported_usage=LlmUsageUnits(category="llm", input_tokens=2, output_tokens=0),
++    )
++    assert (await provider.invoke()).value == "ok"
++    native = _native(provider, provider_route_request)
++    try:
++        proof = await _proof(native, _job(generation=native.authority.current_generation))
++        result = await native.reconciler.reconcile_all_open(
++            quiescence=proof,
++            deadline=proof.scope.deadline,
++        )
++
++        assert (result.selected, result.released, result.settled) == (1, 0, 1)
++        ledger = await provider.ledger_row()
++        assert ledger.charged_micros_sgd > provider.exact_snapshot_price
++        assert ledger.conservative_estimate_used == 0
++        assert ledger.estimate_overrun == 1
++        assert await provider.ledger_count() == 1
++    finally:
++        await native.aclose()
++
++
++@pytest.mark.asyncio
++async def test_all_open_quarantines_unknown_overage_after_rollback(
++    production_provider_gateway_case: Any,
++    provider_route_request: Any,
++) -> None:
++    provider = await production_provider_gateway_case(valid_usage=False)
++    with pytest.raises(ProviderUsageUnknownError, match="unknown_overage"):
++        await provider.invoke()
++    native = _native(provider, provider_route_request)
++    before = await provider.proof_rows()
++    try:
++        proof = await _proof(native, _job(generation=native.authority.current_generation))
++        with pytest.raises(RuntimeError, match="unknown_overage"):
++            await native.reconciler.reconcile_all_open(
++                quiescence=proof,
++                deadline=proof.scope.deadline,
++            )
++
++        assert await provider.proof_rows() == before
++        assert await provider.ledger_count() == 0
++        assert await provider.budget_marker_counts() == (1, 1)
++    finally:
++        await native.aclose()
++
++
++@pytest.mark.asyncio
++@pytest.mark.parametrize(
++    "fault",
++    ("missing", "non_text", "malformed", "oversized", "noncanonical", "mismatch"),
++)
++async def test_all_open_mapping_corruption_rolls_back_then_freezes_actual_month(
++    production_provider_gateway_case: Any,
++    provider_route_request: Any,
++    fault: str,
++) -> None:
++    provider = await production_provider_gateway_case()
++    key = f"budget.turn.{provider.route.budget_reservation_id}"
++    async with provider.factory() as uow:
++
++        def tamper(db: Any) -> None:
++            original = db.exec_driver_sql(
++                "SELECT value_json FROM runtime_settings WHERE key=?",
++                (key,),
++            ).scalar_one()
++            if fault == "missing":
++                db.exec_driver_sql("DELETE FROM runtime_settings WHERE key=?", (key,))
++                return
++            if fault == "non_text":
++                replacement: object = b"{}"
++            elif fault == "malformed":
++                replacement = "{}"
++            elif fault == "oversized":
++                replacement = json.dumps("x" * 1_025)
++            elif fault == "noncanonical":
++                replacement = f"{original} "
++            else:
++                binding = parse_contract_json(
++                    BudgetTurnBindingV1,
++                    original.encode("utf-8"),
++                    max_bytes=1_024,
++                    require_canonical=True,
++                )
++                replacement = canonical_bytes(
++                    binding.model_copy(update={"request_id": uuid4()})
++                ).decode("utf-8")
++            db.exec_driver_sql(
++                "UPDATE runtime_settings SET value_json=? WHERE key=?",
++                (replacement, key),
++            )
++
++        await uow.run_sync(tamper)
++        await uow.commit()
++
++    native = _native(provider, provider_route_request)
++    before = await provider.proof_rows()
++    try:
++        proof = await _proof(native, _job(generation=native.authority.current_generation))
++        with pytest.raises(RuntimeError, match="reservation_turn_binding_corrupt"):
++            await native.reconciler.reconcile_all_open(
++                quiescence=proof,
++                deadline=proof.scope.deadline,
++            )
++
++        assert await provider.proof_rows() == before
++        assert await provider.budget_marker_counts() == (1, 1)
++    finally:
++        await native.aclose()
++
++
++@pytest.mark.asyncio
++async def test_selected_request_corruption_freezes_actual_month(
++    production_provider_gateway_case: Any,
++    provider_route_request: Any,
++) -> None:
++    malformed_request = await production_provider_gateway_case()
++    async with malformed_request.factory() as uow:
++
++        def corrupt_request(db: Any) -> None:
++            db.exec_driver_sql(
++                "UPDATE budget_reservations SET request_id='not-a-uuid' WHERE id=?",
++                (str(malformed_request.route.budget_reservation_id),),
++            )
++
++        await uow.run_sync(corrupt_request)
++        await uow.commit()
++    native = _native(malformed_request, provider_route_request)
++    try:
++        proof = await _proof(native, _job(generation=native.authority.current_generation))
++        with pytest.raises(RuntimeError, match="reservation_turn_binding_corrupt"):
++            await native.reconciler.reconcile_all_open(
++                quiescence=proof,
++                deadline=proof.scope.deadline,
++            )
++        assert await malformed_request.budget_marker_counts() == (1, 1)
++    finally:
++        await native.aclose()
++
++
++@pytest.mark.asyncio
++async def test_unrepresentable_selected_attempt_rolls_back_without_surrogate_freeze(
++    production_provider_gateway_case: Any,
++    provider_route_request: Any,
++) -> None:
++    unrepresentable = await production_provider_gateway_case()
++    async with unrepresentable.factory() as uow:
++
++        def corrupt_attempt(db: Any) -> None:
++            db.exec_driver_sql(
++                "UPDATE budget_reservations SET attempt_id=UPPER(attempt_id) WHERE id=?",
++                (str(unrepresentable.route.budget_reservation_id),),
++            )
++
++        await uow.run_sync(corrupt_attempt)
++        await uow.commit()
++    native = _native(unrepresentable, provider_route_request)
++    try:
++        proof = await _proof(native, _job(generation=native.authority.current_generation))
++        with pytest.raises(PermissionError, match="budget_reservation_identity_corrupt"):
++            await native.reconciler.reconcile_all_open(
++                quiescence=proof,
++                deadline=proof.scope.deadline,
++            )
++        assert await unrepresentable.budget_marker_counts() == (0, 0)
++        assert await _open_count(unrepresentable.factory) == 1
++    finally:
++        await native.aclose()
++
++
++@pytest.mark.asyncio
++async def test_final_absence_check_rejects_row_inserted_above_snapshot(
++    production_provider_gateway_case: Any,
++    provider_route_request: Any,
++) -> None:
++    provider = await production_provider_gateway_case()
++    native = _native(provider, provider_route_request)
++    original = native.reconciler._checked_all_open_transaction
++    calls = 0
++
++    async def inject_after_page(*, quiescence: Any, operation: Any) -> Any:
++        nonlocal calls
++        result = await original(quiescence=quiescence, operation=operation)
++        calls += 1
++        if calls == 2:
++            await production_provider_gateway_case()
++        return result
++
++    native.reconciler._checked_all_open_transaction = inject_after_page
++    try:
++        proof = await _proof(native, _job(generation=native.authority.current_generation))
++        with pytest.raises(RuntimeError, match="privacy_budget_open_reservations_remain"):
++            await native.reconciler.reconcile_all_open(
++                quiescence=proof,
++                deadline=proof.scope.deadline,
++            )
++        assert await _open_count(provider.factory) == 1
++    finally:
++        await native.aclose()
++
++
++@pytest.mark.asyncio
++@pytest.mark.parametrize("reopen_point", ("before_page", "after_dispatch"))
++async def test_native_reopen_inside_checked_page_denies_completion_and_rolls_back(
++    production_provider_gateway_case: Any,
++    provider_route_request: Any,
++    reopen_point: str,
++) -> None:
++    provider = await production_provider_gateway_case()
++    native = _native(provider, provider_route_request)
++    before = await provider.proof_rows()
++    if reopen_point == "before_page":
++        original_transaction = native.reconciler._checked_all_open_transaction
++        calls = 0
++
++        async def reopen_before_page(*, quiescence: Any, operation: Any) -> Any:
++            nonlocal calls
++            calls += 1
++            if calls == 2:
++                native.authority.reopen_after_verified_owner(native.authority.state_snapshot())
++            return await original_transaction(quiescence=quiescence, operation=operation)
++
++        native.reconciler._checked_all_open_transaction = reopen_before_page
++    else:
++        original_dispatch = native.reconciler._reconcile_rows_locked
++
++        def reopen_after_dispatch(db: Any, rows: Any, now: datetime) -> tuple[int, int]:
++            result = original_dispatch(db, rows, now)
++            native.authority.reopen_after_verified_owner(native.authority.state_snapshot())
++            return result
++
++        native.reconciler._reconcile_rows_locked = reopen_after_dispatch
++    try:
++        proof = await _proof(native, _job(generation=native.authority.current_generation))
++        with pytest.raises(PermissionError, match="operation_closed_observation_stale"):
++            await native.reconciler.reconcile_all_open(
++                quiescence=proof,
++                deadline=proof.scope.deadline,
++            )
++        assert await provider.proof_rows() == before
++        assert await provider.ledger_count() == 0
++    finally:
++        await native.aclose()
++
++
++@pytest.mark.asyncio
++async def test_concurrent_expiry_and_all_open_terminalize_once(
++    production_provider_gateway_case: Any,
++    provider_route_request: Any,
++) -> None:
++    provider = await production_provider_gateway_case()
++    await provider.mark_network_invocation_starting()
++    await provider.expire()
++    native = _native(provider, provider_route_request)
++    try:
++        proof = await _proof(native, _job(generation=native.authority.current_generation))
++        completion, expiry_changed = await asyncio.gather(
++            native.reconciler.reconcile_all_open(
++                quiescence=proof,
++                deadline=proof.scope.deadline,
++            ),
++            provider.reconcile_expired(),
++        )
++        assert completion.remaining_open == 0
++        assert completion.selected + expiry_changed == 1
++        assert await provider.ledger_count() == 1
++        assert (await provider.proof_rows())[0][0] == "settled"
++    finally:
++        await native.aclose()
++
++
++@pytest.mark.asyncio
++async def test_adapter_uses_current_closure_for_old_null_turn_job_and_stable_identity(
++    production_provider_gateway_case: Any,
++    provider_route_request: Any,
++) -> None:
++    provider = await production_provider_gateway_case()
++    native = _native(provider, provider_route_request)
++    old_generation = native.authority.current_generation
++    native.authority.reopen_after_verified_owner(native.authority.state_snapshot())
++    native.authority.close_and_capture()
++    job = _job(generation=old_generation, turn_id=None)
++    adapter = PrivacyBudgetReconciliationAdapter(
++        native.core.budget_guard,
++        reconciliation_boundary=native.boundary,
++        reconciler=native.reconciler,
++    )
++    key = privacy_effect_idempotency_key(job.job_id, "budget")
++    try:
++        proof = await _proof(native, job)
++        malformed_job = replace(job, authority_generation=True)
++        malformed_job_proof = await _proof(native, malformed_job)
++        with pytest.raises(RuntimeError, match="privacy_budget_reconciliation_scope_mismatch"):
++            await adapter.reconcile_open_once(
++                malformed_job,
++                idempotency_key=privacy_effect_idempotency_key(
++                    malformed_job.job_id,
++                    "budget",
++                ),
++                scope=malformed_job_proof.scope,
++            )
++        with pytest.raises(RuntimeError, match="privacy_budget_reconciliation_scope_mismatch"):
++            await adapter.reconcile_open_once(
++                job,
++                idempotency_key="wrong-key",
++                scope=proof.scope,
++            )
++        assert await _open_count(provider.factory) == 1
++
++        malformed_recovery = PrivacyRecoveryReceipt(
++            receipt_id=uuid4(),
++            idempotency_key=f"privacy-global:{uuid4()}",
++            source="periodic_recovery",
++            authority_generation=True,
++            local_authority_closed=True,
++            created_at=datetime(2026, 9, 21, tzinfo=UTC),
++        )
++        malformed_recovery_proof = await _proof(native, malformed_recovery)
++        with pytest.raises(RuntimeError, match="privacy_budget_reconciliation_scope_mismatch"):
++            await adapter.reconcile_all_open_once(
++                authority_generation=True,
++                idempotency_key=privacy_global_effect_idempotency_key(
++                    malformed_recovery.idempotency_key,
++                    "budget",
++                ),
++                scope=malformed_recovery_proof.scope,
++            )
++        assert await _open_count(provider.factory) == 1
++
++        first = await adapter.reconcile_open_once(
++            job,
++            idempotency_key=key,
++            scope=proof.scope,
++        )
++        retry_proof = await _proof(native, job)
++        second = await adapter.reconcile_open_once(
++            job,
++            idempotency_key=key,
++            scope=retry_proof.scope,
++        )
++
++        assert (
++            first
++            == second
++            == PrivacyPostResponseEffectReceipt.for_job(
++                job.job_id,
++                "budget",
++                authority_generation=old_generation,
++                downstream_receipt_id=uuid5(job.job_id, key),
++            )
++        )
++        assert (await provider.proof_rows())[0][0] == "released"
++
++        observation = native.authority.state_snapshot()
++        recovery = PrivacyRecoveryReceipt(
++            receipt_id=uuid4(),
++            idempotency_key=f"privacy-global:{uuid4()}",
++            source="periodic_recovery",
++            authority_generation=observation.generation,
++            local_authority_closed=True,
++            created_at=datetime(2026, 9, 21, tzinfo=UTC),
++        )
++        global_key = privacy_global_effect_idempotency_key(
++            recovery.idempotency_key,
++            "budget",
++        )
++        global_proof = await _proof(native, recovery)
++        global_result = await adapter.reconcile_all_open_once(
++            authority_generation=recovery.authority_generation,
++            idempotency_key=global_key,
++            scope=global_proof.scope,
++        )
++        assert global_result == PrivacyPostResponseEffectReceipt(
++            job_id=recovery.receipt_id,
++            effect_name="budget",
++            authority_generation=recovery.authority_generation,
++            idempotency_key=global_key,
++            downstream_receipt_id=uuid5(recovery.receipt_id, global_key),
++        )
++    finally:
++        await native.aclose()
++
++
++@pytest.mark.asyncio
++async def test_proof_deadline_batch_and_composition_mismatches_fail_before_completion(
++    production_provider_gateway_case: Any,
++    provider_route_request: Any,
++) -> None:
++    provider = await production_provider_gateway_case()
++    native = _native(provider, provider_route_request)
++    foreign = _native(provider, provider_route_request)
++    try:
++        job = _job(generation=native.authority.current_generation)
++        proof = await _proof(native, job)
++        with pytest.raises(ValueError, match="privacy_effect_deadline_invalid"):
++            await native.reconciler.reconcile_all_open(
++                quiescence=proof,
++                deadline=proof.scope.deadline - 0.25,
++            )
++        with pytest.raises(RuntimeError, match="privacy_global_proof_invalid"):
++            await foreign.reconciler.reconcile_all_open(
++                quiescence=proof,
++                deadline=proof.scope.deadline,
++            )
++        native.reconciler._batch_size = True
++        with pytest.raises(ValueError, match="budget_reconciliation_batch_size_invalid"):
++            await native.reconciler.reconcile_all_open(
++                quiescence=proof,
++                deadline=proof.scope.deadline,
++            )
++        with pytest.raises(RuntimeError, match="privacy_budget_global_configuration_invalid"):
++            PrivacyBudgetReconciliationAdapter(
++                provider.budget_guard,
++                reconciliation_boundary=native.boundary,
++                reconciler=native.reconciler,
++            )
++    finally:
++        await foreign.aclose()
++        await native.aclose()
+
+
+## tests/unit/budget/test_privacy_reconciliation.py
+
+diff --git a/.superpowers/sdd/global-privacy-before/tests/unit/budget/test_privacy_reconciliation.py b/tests/unit/budget/test_privacy_reconciliation.py
+index 49e3fae..4e2e672 100644
+--- a/.superpowers/sdd/global-privacy-before/tests/unit/budget/test_privacy_reconciliation.py
++++ b/tests/unit/budget/test_privacy_reconciliation.py
+@@ -1,40 +1,41 @@
+ from __future__ import annotations
+ 
+ from datetime import UTC, datetime, timedelta
+ from uuid import UUID
+ 
+ import pytest
+ from tuntun_contracts.budget import BudgetReconciliationRequest, BudgetSettlement
+ from tuntun_contracts.privacy import PrivacyActivation
+ from tuntun_core.services.budget.privacy_reconciliation import (
+     PrivacyBudgetReconciliationAdapter,
+ )
+ from tuntun_core.services.privacy.post_response_jobs import (
+     PrivacyPostResponseEffectReceipt,
+     PrivacyPostResponseJobClaim,
+     PrivacyPostResponseJobRow,
++    privacy_effect_idempotency_key,
+ )
+ 
+ NOW = datetime(2026, 8, 29, 1, 2, 3, 4, tzinfo=UTC)
+ TURN_ID = UUID(int=82_000)
+ 
+ 
+ class _BudgetGuard:
+     def __init__(self, result: object) -> None:
+         self.result = result
+         self.requests: list[BudgetReconciliationRequest] = []
+ 
+     async def reconcile_turn(self, request: BudgetReconciliationRequest) -> object:
+         self.requests.append(request)
+         return self.result
+ 
+ 
+ def _settlement() -> BudgetSettlement:
+     return BudgetSettlement(
+         reservation_id=UUID(int=81_000),
+         charged_micros_sgd=123,
+         conservative_estimate_used=False,
+         estimate_overrun=False,
+         cloud_egress_frozen=False,
+     )
+ 
+@@ -96,25 +97,56 @@ async def test_budget_privacy_adapter_reconciles_turn_once_and_returns_effect_re
+     )
+     assert type(receipt.downstream_receipt_id) is UUID
+     assert await adapter.reconcile_privacy_budget(claim) == receipt
+ 
+ 
+ @pytest.mark.asyncio
+ async def test_budget_privacy_adapter_skips_missing_turn_and_stays_idempotent() -> None:
+     budget = _BudgetGuard(())
+     adapter = PrivacyBudgetReconciliationAdapter(budget)
+     claim = _claim(turn_id=None)
+ 
+     first = await adapter.reconcile_privacy_budget(claim)
+     second = await adapter.reconcile_privacy_budget(claim)
+ 
+     assert budget.requests == []
+     assert first == second
+     assert first.effect_name == "budget"
+ 
+ 
+ @pytest.mark.asyncio
+ async def test_budget_privacy_adapter_rejects_non_exact_settlement_result() -> None:
+     adapter = PrivacyBudgetReconciliationAdapter(_BudgetGuard([_settlement()]))
+ 
+     with pytest.raises(RuntimeError, match="privacy_budget_reconciliation_receipt_contract"):
+         await adapter.reconcile_privacy_budget(_claim())
++
++
++@pytest.mark.asyncio
++async def test_scoped_entrypoint_requires_concrete_global_configuration() -> None:
++    adapter = PrivacyBudgetReconciliationAdapter(_BudgetGuard(()))
++    job = _job()
++
++    with pytest.raises(
++        RuntimeError,
++        match="privacy_budget_global_reconciliation_not_configured",
++    ):
++        await adapter.reconcile_open_once(
++            job,
++            idempotency_key=privacy_effect_idempotency_key(job.job_id, "budget"),
++            scope=object(),
++        )
++
++
++def test_global_configuration_requires_both_exact_concrete_dependencies() -> None:
++    budget = _BudgetGuard(())
++
++    with pytest.raises(ValueError, match="privacy_budget_global_configuration_incomplete"):
++        PrivacyBudgetReconciliationAdapter(budget, reconciler=object())
++    with pytest.raises(ValueError, match="privacy_budget_global_configuration_incomplete"):
++        PrivacyBudgetReconciliationAdapter(budget, reconciliation_boundary=object())
++    with pytest.raises(TypeError, match="privacy_budget_global_configuration_invalid"):
++        PrivacyBudgetReconciliationAdapter(
++            budget,
++            reconciliation_boundary=object(),
++            reconciler=object(),
++        )
+
+

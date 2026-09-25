@@ -1,0 +1,4 @@
+d2ae2d30b8ebd5f0ff72a3d3bf76c9ff735042b9dc0a642b12bf579e30e3496e  apps/admin/src/api/owner-console-client.ts
+30cbb7d3451f05f23f40efac689646fa746d93ae1b018a7e227fa74fa17778e3  apps/admin/src/api/owner-console-client.test.ts
+e9cfdc8fede22eefe3fa98d31814e42199ecc56dee7e0ef933ed3a183d60b69d  docs/superpowers/specs/2026-09-21-overview-client-validation-design.md
+cfddd99f69c5299b61230f89b7f0baffda082ec0c960af13e818ac0a4722494e  docs/superpowers/plans/2026-09-21-overview-client-validation.md

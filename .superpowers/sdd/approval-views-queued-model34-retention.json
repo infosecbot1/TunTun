@@ -1,0 +1,18 @@
+{
+  "modelSHA256": "8e5e389d63f542f4d55eba88ccd618599534f1534df0f497865abb712f2d56e6",
+  "initial": {
+    "chunk_id": "30fce8",
+    "wall_time_seconds": 1.000739334,
+    "session_id": 54578,
+    "original_token_count": 11,
+    "output": "PASS normal completion before publication\n"
+  },
+  "terminal": {
+    "chunk_id": "4002b2",
+    "wall_time_seconds": 0.000007208,
+    "exit_code": 0,
+    "original_token_count": 313,
+    "output": "PASS entry failure before lock\nPASS entry failure after lock\nPASS missing allocation record\nPASS wrong allocation owner\nPASS contender body\nPASS contender exit\nPASS contender close\nPASS pre-retention close lookup\nPASS contender local release\nPASS body exit close and release precedence\nPASS controller before contender\nPASS controller at contender start\nPASS controller while queued\nPASS controller at actual exit\nPASS controller at acquisition\nPASS contender construction\nPASS premature acquisition\nPASS premature reader publication\nPASS empty reader success\nPASS reader operation\nPASS reader then contender operation precedence\nPASS reader settlement proof\nPASS reader settlement interrupt\nPASS reader settlement lookup\nPASS contender settlement proof\nPASS contender settlement interrupt\nPASS contender settlement lookup\nPASS both settlement proofs\nPASS blocked contender cancellation cleanup\nPASS late contender operation from settlement cancellation\nPASS late reader operation from settlement cancellation\nPASS reader finishes during second settlement after first lookup failure\nPASS operations precede both settlement failures\nPASS: 34 whole-exercise real-asyncio models; fake lock/UoW/reader/custody lookup, no native or outer-canonical coverage\n"
+  },
+  "change": "exact exittriple+Serror/diagnostic/secondarynote assertions; settlementinterrupt cases still ordinaryRuntimeError at this pin, correctednext"
+}

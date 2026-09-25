@@ -1,0 +1,1054 @@
+# Owner prepared issuance review packet
+
+HEAD unchanged: f779ee813929fdcf142d4adc681d2704c83f3a09.
+Base is the pre-turn dirty-source snapshot at /private/tmp/tuntun-owner-issuance-before.uzIsJa, NOT HEAD; earlier uncommitted work is excluded.
+Requirements: .superpowers/sdd/owner-prepared-issuance-brief.md and global constraints in docs/superpowers/plans/2026-09-20-owner-prepared-issuance-expiry.md.
+
+diff --git a/private/tmp/tuntun-owner-issuance-before.uzIsJa/local.py b/apps/core/src/tuntun_core/services/auth/local.py
+index 0a31bbc..b1e90d6 100644
+--- a/private/tmp/tuntun-owner-issuance-before.uzIsJa/local.py
++++ b/apps/core/src/tuntun_core/services/auth/local.py
+@@ -1,28 +1,29 @@
+ from __future__ import annotations
+ 
+ import asyncio
++import base64
+ import hashlib
+ import hmac
+ import json
+ import secrets
+ import threading
+ from collections.abc import Callable, Mapping
+ from concurrent.futures import Future, ThreadPoolExecutor
+ from dataclasses import dataclass
+ from datetime import datetime, timedelta
+ from functools import partial
+ from typing import Any, Literal, Protocol, TypeVar, cast
+ from uuid import UUID, uuid4
+ 
+ import rfc8785
+ from cryptography.hazmat.primitives.kdf.argon2 import Argon2id
+ from rfc8785._impl import _Value as Rfc8785Value
+ from tuntun_contracts.actions import ActionBinding
+ from tuntun_contracts.base import canonical_bytes, canonical_mapping_bytes, parse_contract_json
+ from tuntun_contracts.policy import (
+     AdminSessionPrincipal,
+     AssuranceLevel,
+     AuthContext,
+     AuthenticationChallenge,
+     AuthenticationRequest,
+     AuthenticationResponse,
+@@ -416,50 +417,139 @@ class LocalAuthenticationService:
+         snapshot = await self._verification_snapshot(response, preflight_now)
+         verification = await self._verification_outside_transaction(snapshot, response)
+         async with self._uow_factory() as uow:
+             final_now = self._clock.now()
+             await uow.admin_sessions.require_principal_in_uow(principal, final_now)
+             try:
+                 grant = await self._verify_snapshot_in_uow(
+                     uow,
+                     response,
+                     final_now,
+                     snapshot=snapshot,
+                     verification=verification,
+                 )
+             except PermissionError:
+                 await uow.commit()
+                 raise
+             if (
+                 grant.assurance is not AssuranceLevel.PIN_VERIFIED
+                 or grant.assurance_source != "pin"
+             ):
+                 raise PermissionError("owner_pin_assurance_required")
+             await uow.run_sync(lambda tx: _require_exact_owner_principal(tx, principal))
+             await uow.commit()
+         return grant
+ 
++    async def verify_owner_prepared_action(
++        self,
++        response: AuthenticationResponse,
++        principal: AdminSessionPrincipal,
++        prepared_mutation_id: UUID,
++        idempotency_key: UUID,
++    ) -> AuthGrant:
++        if type(response) is not AuthenticationResponse:
++            raise TypeError("authentication response must be exact")
++        if type(principal) is not AdminSessionPrincipal:
++            raise TypeError("owner principal must be exact")
++        if type(prepared_mutation_id) is not UUID or type(idempotency_key) is not UUID:
++            raise TypeError("prepared mutation scope must use exact UUIDs")
++        snapshot = await self._verification_snapshot(response, self._clock.now())
++        async with self._uow_factory() as preflight:
++            await self._require_owner_prepared_action_in_uow(
++                preflight,
++                principal,
++                prepared_mutation_id,
++                idempotency_key,
++                snapshot.challenge,
++                self._clock.now(),
++            )
++            await preflight.rollback()
++        verification = await self._verification_outside_transaction(snapshot, response)
++        async with self._uow_factory() as uow:
++            final_now = self._clock.now()
++            await self._require_owner_prepared_action_in_uow(
++                uow,
++                principal,
++                prepared_mutation_id,
++                idempotency_key,
++                snapshot.challenge,
++                final_now,
++            )
++            try:
++                grant = await self._verify_snapshot_in_uow(
++                    uow,
++                    response,
++                    final_now,
++                    snapshot=snapshot,
++                    verification=verification,
++                )
++            except PermissionError:
++                await uow.commit()
++                raise
++            await uow.commit()
++        return grant
++
++    async def _require_owner_prepared_action_in_uow(
++        self,
++        uow: IdentityUnitOfWork,
++        principal: AdminSessionPrincipal,
++        prepared_mutation_id: UUID,
++        idempotency_key: UUID,
++        challenge: _ChallengeState,
++        now: datetime,
++    ) -> None:
++        await uow.admin_sessions.require_principal_in_uow(principal, now)
++        await uow.run_sync(lambda tx: _require_exact_owner_principal(tx, principal))
++        try:
++            prepared = await uow.prepared_mutations.require_for_session(
++                prepared_mutation_id,
++                principal.admin_session_id,
++                idempotency_key,
++                now=now,
++            )
++        except KeyError as error:
++            raise PermissionError("prepared_mutation_required") from error
++        if prepared.state != "open":
++            raise PermissionError("prepared_mutation_required")
++        binding = challenge.binding
++        if (
++            prepared.proposal_id != binding.proposal_id
++            or prepared.owner_generation != principal.owner_generation
++            or prepared.profile_version != principal.profile_version
++            or prepared.session_version != principal.session_version
++            or prepared.access_mode != principal.access_mode
++            or prepared.lan_origin_generation is not None
++            or challenge.factor not in {"confirmation", "pin"}
++            or challenge.subject_id != principal.subject_id
++            or challenge.household_id != principal.household_id
++            or binding.subject_id != principal.subject_id
++            or binding.household_id != principal.household_id
++            or binding.idempotency_key != idempotency_key
++        ):
++            raise PermissionError("prepared_mutation_scope_conflict")
++        await uow.run_sync(lambda tx: _require_prepared_proposal_binding(tx, binding, principal))
++
+     async def replace_owner_credentials(
+         self,
+         principal: AdminSessionPrincipal,
+         grant_id: UUID,
+         binding: ActionBinding,
+         *,
+         factor: Literal["pin", "recovery"],
+         secrets_: tuple[str, ...],
+     ) -> None:
+         if type(principal) is not AdminSessionPrincipal:
+             raise TypeError("owner principal must be exact")
+         if type(grant_id) is not UUID:
+             raise TypeError("auth grant id must be an exact UUID")
+         binding = _require_action_binding(binding)
+         if type(secrets_) is not tuple or any(type(secret) is not str for secret in secrets_):
+             raise TypeError("local credential secrets must be an exact tuple of text")
+         expected_count = 1 if factor == "pin" else _RECOVERY_CODE_COUNT
+         if factor not in {"pin", "recovery"} or len(secrets_) != expected_count:
+             raise ValueError("local credential rotation shape is invalid")
+         if len(set(secrets_)) != len(secrets_):
+             raise ValueError("local credential secrets must be unique")
+         expected_action = (
+             "credential.pin.change" if factor == "pin" else "credential.recovery.rotate"
+         )
+         _require_owner_credential_binding(binding, principal, expected_action)
+@@ -1887,50 +1977,86 @@ def _require_owner_session_authority(
+     if row is None:
+         raise PermissionError("local_admin_owner_required")
+     return _OwnerSessionAuthority(
+         owner_generation=int(str(row["owner_generation"])),
+         profile_version=int(str(row["version"])),
+     )
+ 
+ 
+ def _require_exact_owner_principal(
+     tx: UnitOfWorkProtocol,
+     principal: AdminSessionPrincipal,
+ ) -> None:
+     authority = _require_owner_session_authority(
+         tx,
+         household_id=principal.household_id,
+         subject_id=principal.subject_id,
+     )
+     if (
+         authority.owner_generation != principal.owner_generation
+         or authority.profile_version != principal.profile_version
+         or principal.access_mode != "loopback"
+     ):
+         raise PermissionError("current_owner_authority_required")
+ 
+ 
++def _require_prepared_proposal_binding(
++    tx: UnitOfWorkProtocol,
++    binding: ActionBinding,
++    principal: AdminSessionPrincipal,
++) -> None:
++    row = (
++        tx.exec_driver_sql(
++            "SELECT household_id,subject_id,session_id,turn_id,idempotency_key,action_name,"
++            "resource_type,resource_id,policy_version,parameter_commitment_key_id,"
++            "parameter_commitment_hmac,admin_session_id FROM action_proposals WHERE id=?",
++            (str(binding.proposal_id),),
++        )
++        .mappings()
++        .one_or_none()
++    )
++    expected = {
++        "household_id": str(binding.household_id),
++        "subject_id": str(binding.subject_id),
++        "session_id": str(binding.session_id),
++        "turn_id": str(binding.turn_id),
++        "idempotency_key": str(binding.idempotency_key),
++        "action_name": binding.action_name,
++        "resource_type": binding.resource_type,
++        "resource_id": None if binding.resource_id is None else str(binding.resource_id),
++        "policy_version": binding.policy_version,
++        "parameter_commitment_key_id": binding.parameter_commitment.key_id,
++        "parameter_commitment_hmac": base64.b64decode(binding.parameter_commitment.value_b64),
++    }
++    if (
++        row is None
++        or any(row[key] != value for key, value in expected.items())
++        or row["admin_session_id"] not in {None, str(principal.admin_session_id)}
++    ):
++        raise PermissionError("prepared_mutation_scope_conflict")
++
++
+ def _require_owner_credential_binding(
+     binding: ActionBinding,
+     principal: AdminSessionPrincipal,
+     expected_action: str,
+ ) -> None:
+     if (
+         binding.household_id != principal.household_id
+         or binding.subject_id != principal.subject_id
+         or binding.action_name != expected_action
+         or binding.resource_type != "credential"
+         or binding.resource_id is not None
+     ):
+         raise PermissionError("auth_grant_binding_mismatch")
+ 
+ 
+ def _require_owner_rotation_context(
+     context: AuthContext,
+     principal: AdminSessionPrincipal,
+     expected_action: str,
+ ) -> None:
+     if (
+         context.assurance is not AssuranceLevel.PASSKEY_VERIFIED
+         or context.assurance_source != "passkey"
+         or context.subject_id != principal.subject_id
+     ):
+
+diff --git a/private/tmp/tuntun-owner-issuance-before.uzIsJa/owner_passkeys.py b/apps/core/src/tuntun_core/services/auth/owner_passkeys.py
+index 5cdef25..5686f05 100644
+--- a/private/tmp/tuntun-owner-issuance-before.uzIsJa/owner_passkeys.py
++++ b/apps/core/src/tuntun_core/services/auth/owner_passkeys.py
+@@ -564,114 +564,141 @@ class ProductionOwnerPasskeyAuthService:
+                     tx,
+                     challenge_id=auth_challenge_id,
+                     grant_id=grant_id,
+                     household_id=context.principal.household_id,
+                     subject_id=context.principal.subject_id,
+                     binding=binding,
+                     binding_key_id=self._binding_key_id,
+                     binding_hmac=_binding_hmac(self._binding_root, binding),
+                     now=now,
+                 )
+             )
+             await uow.commit()
+         return StepUpGrantView(
+             step_up_grant_id=grant_id,
+             expires_at=now + timedelta(seconds=_CEREMONY_SECONDS),
+         )
+ 
+     async def confirm(
+         self,
+         request: BoundActionRequest,
+         context: OwnerRequestContext,
+     ) -> StepUpGrantView:
+         if self._local_authentication is None:
+             raise PermissionError("confirmation_unavailable")
+         _require_context(context)
+-        now = _aware_now(self._clock)
+         async with self._uow_factory() as uow:
++            now = _aware_now(self._clock)
+             await uow.admin_sessions.require_principal_in_uow(context.principal, now)
++            try:
++                prepared = await uow.prepared_mutations.require_for_session(
++                    request.prepared_mutation_id,
++                    context.principal.admin_session_id,
++                    request.idempotency_key,
++                    now=now,
++                )
++            except KeyError as error:
++                raise PermissionError("prepared_mutation_required") from error
++            if prepared.state != "open":
++                raise PermissionError("prepared_mutation_required")
+             binding = await uow.run_sync(
+                 lambda tx: _binding_for_prepared(
+                     tx,
+                     request.prepared_mutation_id,
+                     context,
+                     request.idempotency_key,
+                 )
+             )
+             await uow.rollback()
+         challenge = await self._local_authentication.start(
+             AuthenticationRequest(
+                 subject_id=context.principal.subject_id,
+                 binding=binding,
+                 requested_assurance=AssuranceLevel.CONFIRMED,
+             )
+         )
+-        grant = await self._local_authentication.verify(
++        grant = await self._local_authentication.verify_owner_prepared_action(
+             AuthenticationResponse(
+                 challenge_id=challenge.challenge_id,
+                 response="CONFIRM",
+                 occurred_at=now,
+-            )
++            ),
++            context.principal,
++            request.prepared_mutation_id,
++            request.idempotency_key,
+         )
+         return StepUpGrantView(step_up_grant_id=grant.grant_id, expires_at=grant.expires_at)
+ 
+     async def verify_pin(
+         self,
+         request: PinChallengeRequest,
+         context: OwnerRequestContext,
+     ) -> StepUpGrantView:
+         if type(request) is not PinChallengeRequest:
+             raise TypeError("pin challenge request must be exact")
+         _require_context(context)
+         if self._local_authentication is None:
+             raise PermissionError("pin_step_up_unavailable")
+-        now = _aware_now(self._clock)
+         async with self._uow_factory() as uow:
++            now = _aware_now(self._clock)
+             await uow.admin_sessions.require_principal_in_uow(context.principal, now)
++            try:
++                prepared = await uow.prepared_mutations.require_for_session(
++                    request.prepared_mutation_id,
++                    context.principal.admin_session_id,
++                    request.idempotency_key,
++                    now=now,
++                )
++            except KeyError as error:
++                raise PermissionError("prepared_mutation_required") from error
++            if prepared.state != "open":
++                raise PermissionError("prepared_mutation_required")
+             binding = await uow.run_sync(
+                 lambda tx: _binding_for_prepared(
+                     tx,
+                     request.prepared_mutation_id,
+                     context,
+                     request.idempotency_key,
+                 )
+             )
+             await uow.rollback()
+         challenge = await self._local_authentication.start(
+             AuthenticationRequest(
+                 subject_id=context.principal.subject_id,
+                 binding=binding,
+                 requested_assurance=AssuranceLevel.PIN_VERIFIED,
+             )
+         )
+-        grant = await self._local_authentication.verify_owner_pin(
++        grant = await self._local_authentication.verify_owner_prepared_action(
+             AuthenticationResponse(
+                 challenge_id=challenge.challenge_id,
+                 response=request.pin,
+                 occurred_at=now,
+             ),
+             context.principal,
++            request.prepared_mutation_id,
++            request.idempotency_key,
+         )
+         return StepUpGrantView(step_up_grant_id=grant.grant_id, expires_at=grant.expires_at)
+ 
+     async def create_passkey_registration_options(
+         self,
+         request: PasskeyRegistrationOptionsRequest,
+         context: OwnerRequestContext,
+     ) -> PasskeyOptionsView:
+         if type(request) is not PasskeyRegistrationOptionsRequest:
+             raise TypeError("passkey registration options request must be exact")
+         _require_context(context)
+         if request.step_up_grant_id is None:
+             raise PermissionError("passkey_registration_step_up_required")
+         now = _aware_now(self._clock)
+         await self._admit_loopback_auth_request(now)
+         async with self._uow_factory() as uow:
+             await uow.admin_sessions.require_principal_in_uow(context.principal, now)
+             existing = await uow.webauthn_credentials.list_active_for_subject_in_uow(
+                 context.principal.household_id,
+                 context.principal.subject_id,
+                 now=now,
+             )
+             if len(existing) >= _MAX_PASSKEYS_PER_SUBJECT:
+                 raise PermissionError("passkey_limit_reached")
+             await uow.rollback()
+
+
+
+diff --git a/private/tmp/tuntun-owner-issuance-before.uzIsJa/test_production_owner_passkeys.py b/tests/integration/storage/test_production_owner_passkeys.py
+index 57590a5..d01ff28 100644
+--- a/private/tmp/tuntun-owner-issuance-before.uzIsJa/test_production_owner_passkeys.py
++++ b/tests/integration/storage/test_production_owner_passkeys.py
+@@ -1,130 +1,136 @@
+ from __future__ import annotations
+ 
+ import asyncio
+ import base64
+ import hashlib
+ import hmac
+ import json
++from collections.abc import AsyncIterator
+ from datetime import UTC, datetime, timedelta, timezone
+ from typing import Any, cast
+ from uuid import UUID
+ 
+ import cbor2
+ import pytest
++import pytest_asyncio
+ import rfc8785
+ import sqlalchemy as sa
+ from cryptography.hazmat.primitives import hashes
+ from cryptography.hazmat.primitives.asymmetric import ec
+ from tuntun_contracts.actions import ActionBinding
+ from tuntun_contracts.base import Commitment, canonical_bytes
+ from tuntun_contracts.commitments import commit_private
+ from tuntun_contracts.policy import AdminSessionPrincipal, AssuranceLevel
+ from tuntun_core.adapters.sqlcipher.async_unit_of_work import AsyncUnitOfWorkFactory
+ from tuntun_core.adapters.sqlcipher.owner_auth_repositories import owner_auth_repository_facades
+ from tuntun_core.api.auth_dtos import (
+     BoundActionRequest,
+     BoundPasskeyAssertionRequest,
+     CredentialStatusView,
+     LoopbackOrLanSessionView,
+     OneTimeRecoveryCodesView,
+     PasskeyAssertionApi,
+     PasskeyAssertionRequest,
+     PasskeyOptionsRequest,
+     PasskeyOptionsView,
+     PasskeyRegistrationApi,
+     PasskeyRegistrationOptionsRequest,
+     PasskeyRegistrationRequest,
+     PinChallengeRequest,
+     PinSetRequest,
++    PreparedMutationConfirmationRequest,
+ )
+-from tuntun_core.api.dtos import BoundMutationRequest
++from tuntun_core.api.dtos import BoundMutationRequest, StepUpGrantView
+ from tuntun_core.api.owner_auth import OwnerRequestContext
+ from tuntun_core.services.actions.parameter_binding import (
+     ActionBindingVerifier,
+     ActionParameterBindingVerifier,
+ )
+ from tuntun_core.services.auth.local import (
+     ActionAuthoritySubjectRevocationHandler,
+     LocalAuthenticationService,
+     LocalCredentialBootstrapService,
+ )
+ from tuntun_core.services.auth.owner_passkeys import ProductionOwnerPasskeyAuthService
+ from tuntun_core.services.auth.webauthn import WebAuthnRelyingParty
+ from tuntun_core.services.storage_time import utc_storage
+ 
+ pytestmark = pytest.mark.asyncio
+ 
+ _NOW = datetime(2026, 9, 5, 12, 0, tzinfo=UTC)
+ _RP_ID = "localhost"
+ _ORIGIN = "http://localhost:8787"
+ _CHANGED_RP_ID = "tuntun.home.arpa"
+ _CHANGED_ORIGIN = "https://tuntun.home.arpa:8443"
+ _CREDENTIAL_ID = bytes(range(1, 33))
+ _BINDING_ROOT = bytes(range(32))
+ _BINDING_KEY_ID = "test-passkey-binding"
+ _AUTH_CHALLENGE_ID = UUID("00000000-0000-4000-8000-000000009413")
+ _REGISTRATION_CREDENTIAL_ID = UUID("00000000-0000-4000-8000-000000009480")
+ _REGISTRATION_CEREMONY_ID = UUID("00000000-0000-4000-8000-000000009481")
+ 
+ 
+ class _Clock:
+     def now(self) -> datetime:
+         return _NOW
+ 
+ 
+ class _MutableClock:
+     def __init__(self, now: datetime = _NOW) -> None:
+         self.current = now
+ 
+     def now(self) -> datetime:
+         return self.current
+ 
+     def advance(self, delta: timedelta) -> None:
+         self.current += delta
+ 
+ 
+-def _local_auth(factory: AsyncUnitOfWorkFactory) -> LocalAuthenticationService:
++def _local_auth(
++    factory: AsyncUnitOfWorkFactory, clock: _Clock | _MutableClock | None = None
++) -> LocalAuthenticationService:
+     return LocalAuthenticationService(
+         cast(Any, factory),
+-        _Clock(),
++        clock or _Clock(),
+         ActionBindingVerifier(),
+         ActionParameterBindingVerifier(b"a" * 32, key_id="test-action-commitment"),
+         secret_root=b"s" * 32,
+         secret_key_id="test-local-auth-secret",
+         binding_root=_BINDING_ROOT,
+         binding_key_id=_BINDING_KEY_ID,
+     )
+ 
+ 
+ def _owner_service(
+     factory: AsyncUnitOfWorkFactory,
+     local_authentication: LocalAuthenticationService | None,
++    clock: _Clock | _MutableClock | None = None,
+ ) -> ProductionOwnerPasskeyAuthService:
+     return ProductionOwnerPasskeyAuthService(
+         uow_factory=factory,
+-        clock=_Clock(),
++        clock=clock or _Clock(),
+         relying_party=WebAuthnRelyingParty(
+             rp_id=_RP_ID,
+             origin=_ORIGIN,
+             rp_name="Tuntun Owner Console",
+         ),
+         local_authentication=local_authentication,
+         binding_root=_BINDING_ROOT,
+         binding_key_id=_BINDING_KEY_ID,
+     )
+ 
+ 
+ def _uuid(value: int) -> UUID:
+     return UUID(f"00000000-0000-4000-8000-{value:012d}")
+ 
+ 
+ def _b64(raw: bytes) -> str:
+     return base64.b64encode(raw).decode("ascii")
+ 
+ 
+ def _b64url(raw: bytes) -> str:
+     return base64.urlsafe_b64encode(raw).rstrip(b"=").decode("ascii")
+ 
+ 
+ def _unb64url(value: str) -> bytes:
+     padding = "=" * ((4 - (len(value) % 4)) % 4)
+@@ -888,143 +894,147 @@ class _RegistrationOptionsRace:
+ 
+     def __getattr__(self, name: str) -> Any:
+         return getattr(self._delegate, name)
+ 
+ 
+ class _RegistrationVerificationClockAdvance:
+     def __init__(self, delegate: Any, clock: _MutableClock) -> None:
+         self._delegate = delegate
+         self._clock = clock
+ 
+     def verify_registration(self, *args: Any, **kwargs: Any) -> Any:
+         verified = self._delegate.verify_registration(*args, **kwargs)
+         self._clock.advance(timedelta(seconds=121))
+         return verified
+ 
+     def __getattr__(self, name: str) -> Any:
+         return getattr(self._delegate, name)
+ 
+ 
+ def _seed_prepared_action(
+     engine: sa.Engine,
+     principal: AdminSessionPrincipal,
+     binding: ActionBinding,
+     *,
+     prepared_mutation_id: UUID,
++    admin_session_proposal: bool = False,
+ ) -> None:
+     now_text = utc_storage(_NOW)
+     expires_text = utc_storage(_NOW + timedelta(seconds=120))
+     with engine.begin() as connection:
+         connection.exec_driver_sql(
+             "INSERT INTO devices "
+             "(id,household_id,kind,certificate_fingerprint,signing_public_key,"
+             "signing_key_id,last_sequence,paired_at,revoked_at) "
+             "VALUES (?,?,?,?,?,?,0,?,NULL)",
+             (
+                 str(_uuid(9464)),
+                 str(principal.household_id),
+                 "reachy-mini",
+                 "production-passkey-step-up-device",
+                 b"p" * 32,
+                 "production-passkey-step-up-signing",
+                 now_text,
+             ),
+         )
+-        connection.exec_driver_sql(
+-            "INSERT INTO sessions "
+-            "(id,household_id,device_id,state,speaker_subject_id,opened_at,"
+-            "last_activity_at,closed_at) VALUES (?,?,?,?,?,?,?,NULL)",
+-            (
+-                str(binding.session_id),
+-                str(principal.household_id),
+-                str(_uuid(9464)),
+-                "active",
+-                str(principal.subject_id),
+-                now_text,
+-                now_text,
+-            ),
+-        )
++        if not admin_session_proposal:
++            connection.exec_driver_sql(
++                "INSERT INTO sessions "
++                "(id,household_id,device_id,state,speaker_subject_id,opened_at,"
++                "last_activity_at,closed_at) VALUES (?,?,?,?,?,?,?,NULL)",
++                (
++                    str(binding.session_id),
++                    str(principal.household_id),
++                    str(_uuid(9464)),
++                    "active",
++                    str(principal.subject_id),
++                    now_text,
++                    now_text,
++                ),
++            )
+         connection.exec_driver_sql(
+             "INSERT INTO admin_sessions "
+             "(id,household_id,subject_id,auth_grant_id,owner_generation,profile_version,"
+             "session_version,access_mode,authenticated_at,idle_expires_at,"
+             "absolute_expires_at,revoked_at) VALUES (?,?,?,?,?,?,?,?,?,?,?,NULL)",
+             (
+                 str(principal.admin_session_id),
+                 str(principal.household_id),
+                 str(principal.subject_id),
+                 None,
+                 principal.owner_generation,
+                 principal.profile_version,
+                 principal.session_version,
+                 principal.access_mode,
+                 now_text,
+                 utc_storage(principal.idle_expires_at),
+                 utc_storage(principal.absolute_expires_at),
+             ),
+         )
+         connection.exec_driver_sql(
+             "INSERT INTO action_proposals "
+             "(id,household_id,subject_id,subject_authority_generation,session_id,"
+             "turn_id,origin,schema_version,action_name,resource_type,resource_id,"
+             "resource_scope,draft_ciphertext,draft_nonce,wrapped_dek,root_key_id,"
+             "parameter_commitment_key_id,parameter_commitment_hmac,draft_commitment_key_id,"
+             "draft_commitment_hmac,provenance_receipt_id,provenance_commitment_key_id,"
+             "provenance_commitment_hmac,uncertainty_micros,idempotency_key,policy_version,"
+-            "required_assurance,status,execution_receipt_id,created_at,expires_at) "
+-            "VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,NULL,?,?)",
++            "required_assurance,status,execution_receipt_id,created_at,expires_at,"
++            "admin_session_id) "
++            "VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,NULL,?,?,?)",
+             (
+                 str(binding.proposal_id),
+                 str(principal.household_id),
+                 str(principal.subject_id),
+                 1,
+                 str(binding.session_id),
+                 str(binding.turn_id),
+                 "admin",
+                 "1.0",
+                 binding.action_name,
+                 binding.resource_type,
+                 str(binding.resource_id),
+                 f"{binding.resource_type}:{binding.resource_id}",
+                 b"draft",
+                 b"n" * 24,
+                 b"w" * 48,
+                 "test-action-root",
+                 binding.parameter_commitment.key_id,
+                 base64.b64decode(binding.parameter_commitment.value_b64),
+                 "test-draft-commitment",
+                 b"d" * 32,
+                 str(_uuid(9465)),
+                 "test-provenance-commitment",
+                 b"v" * 32,
+                 0,
+                 str(binding.idempotency_key),
+                 binding.policy_version,
+                 AssuranceLevel.PASSKEY_VERIFIED.value,
+                 "pending",
+                 now_text,
+                 expires_text,
++                str(principal.admin_session_id) if admin_session_proposal else None,
+             ),
+         )
+         connection.exec_driver_sql(
+             "INSERT INTO prepared_mutations "
+             "(id,admin_session_id,proposal_id,idempotency_key,owner_generation,"
+             "profile_version,session_version,access_mode,lan_origin_generation,"
+             "intent_commitment_key_id,intent_commitment_hmac,display_ciphertext,"
+             "display_nonce,wrapped_dek,root_key_id,state,grant_id,claim_id,provider_name,"
+             "receipt_id,created_at,expires_at,executed_at) "
+             "VALUES (?,?,?,?,?,?,?,?,NULL,?,?,?,?,?,?,'open',NULL,NULL,NULL,NULL,?,?,NULL)",
+             (
+                 str(prepared_mutation_id),
+                 str(principal.admin_session_id),
+                 str(binding.proposal_id),
+                 str(binding.idempotency_key),
+                 principal.owner_generation,
+                 principal.profile_version,
+                 principal.session_version,
+                 principal.access_mode,
+                 "test-intent-commitment",
+                 b"i" * 32,
+                 b"display",
+                 b"m" * 24,
+                 b"e" * 48,
+                 "test-display-root",
+@@ -2834,50 +2844,319 @@ async def test_owner_pin_step_up_uses_current_action_binding_and_memory_hard_pin
+                 idempotency_key=binding.idempotency_key,
+                 pin="correct horse 9417",
+             ),
+             OwnerRequestContext(principal=principal),
+         )
+ 
+         with migrated_database.engine.connect() as connection:
+             row = (
+                 connection.exec_driver_sql(
+                     "SELECT assurance,assurance_source,binding_json,consumed_at "
+                     "FROM authentication_grants WHERE id=?",
+                     (str(result.step_up_grant_id),),
+                 )
+                 .mappings()
+                 .one()
+             )
+         assert row["assurance"] == "pin_verified"
+         assert row["assurance_source"] == "pin"
+         assert row["binding_json"] == canonical_bytes(binding)
+         assert row["consumed_at"] is None
+         assert result.expires_at == _NOW + timedelta(seconds=120)
+     finally:
+         await factory.aclose()
+ 
+ 
++@pytest_asyncio.fixture
++async def owner_prepared_issuance(
++    migrated_database: Any,
++    request: pytest.FixtureRequest,
++) -> AsyncIterator[tuple[Any, ...]]:
++    household_id, subject_id = _seed_owner_and_passkey(
++        migrated_database.engine, ec.generate_private_key(ec.SECP256R1())
++    )
++    principal = _principal(household_id, subject_id)
++    prepared_id = _uuid(9691)
++    admin_session_proposal = getattr(request, "param", "conversation") == "admin"
++    binding = _prepared_action_binding(
++        principal,
++        session_id=principal.admin_session_id if admin_session_proposal else _uuid(9692),
++        idempotency_key=_uuid(9693),
++    )
++    _seed_prepared_action(
++        migrated_database.engine,
++        principal,
++        binding,
++        prepared_mutation_id=prepared_id,
++        admin_session_proposal=admin_session_proposal,
++    )
++    factory = AsyncUnitOfWorkFactory(migrated_database.engine, owner_auth_repository_facades())
++    clock = _MutableClock()
++    local_auth = _local_auth(factory, clock)
++    try:
++        await LocalCredentialBootstrapService(local_auth).provision_credential(
++            household_id=household_id,
++            subject_id=subject_id,
++            factor="pin",
++            capability="owner_admin",
++            secret="synthetic prepared action PIN",
++        )
++        yield factory, clock, local_auth, principal, prepared_id, binding
++    finally:
++        await factory.aclose()
++
++
++async def _issue_owner_prepared_step_up(
++    service: ProductionOwnerPasskeyAuthService,
++    factor: str,
++    principal: AdminSessionPrincipal,
++    prepared_id: UUID,
++    binding: ActionBinding,
++) -> StepUpGrantView:
++    if factor == "confirmation":
++        return await service.confirm(
++            PreparedMutationConfirmationRequest(
++                prepared_mutation_id=prepared_id,
++                idempotency_key=binding.idempotency_key,
++                response="confirm",
++            ),
++            OwnerRequestContext(principal=principal),
++        )
++    return await service.verify_pin(
++        PinChallengeRequest(
++            prepared_mutation_id=prepared_id,
++            idempotency_key=binding.idempotency_key,
++            pin="synthetic prepared action PIN",
++        ),
++        OwnerRequestContext(principal=principal),
++    )
++
++
++def _owner_local_auth_counts(engine: sa.Engine) -> tuple[int, int]:
++    with engine.connect() as connection:
++        return (
++            connection.exec_driver_sql("SELECT COUNT(*) FROM authentication_grants").scalar_one(),
++            connection.exec_driver_sql(
++                "SELECT COUNT(*) FROM authentication_challenges"
++            ).scalar_one(),
++        )
++
++
++@pytest.mark.parametrize("factor", ["confirmation", "pin"])
++@pytest.mark.parametrize(
++    ("created_offset", "expires_offset", "expected_error"),
++    [
++        (1, 120, "prepared_mutation_not_yet_active"),
++        (-120, -1, "prepared_mutation_expired"),
++        (-120, 0, "prepared_mutation_expired"),
++    ],
++    ids=["future", "expired-open", "exact-expiry"],
++)
++async def test_owner_prepared_issuance_rejects_inactive_preparation_at_entry(
++    migrated_database: Any,
++    owner_prepared_issuance: tuple[Any, ...],
++    factor: str,
++    created_offset: int,
++    expires_offset: int,
++    expected_error: str,
++) -> None:
++    factory, clock, auth, principal, prepared_id, binding = owner_prepared_issuance
++    with migrated_database.engine.begin() as connection:
++        connection.exec_driver_sql(
++            "UPDATE prepared_mutations SET created_at=?,expires_at=? WHERE id=?",
++            (
++                utc_storage(_NOW + timedelta(seconds=created_offset)),
++                utc_storage(_NOW + timedelta(seconds=expires_offset)),
++                str(prepared_id),
++            ),
++        )
++    before = _owner_local_auth_counts(migrated_database.engine)
++    with pytest.raises(PermissionError, match=expected_error):
++        await _issue_owner_prepared_step_up(
++            _owner_service(factory, auth, clock), factor, principal, prepared_id, binding
++        )
++    assert _owner_local_auth_counts(migrated_database.engine) == before
++
++
++@pytest.mark.parametrize("factor", ["confirmation", "pin"])
++@pytest.mark.parametrize("owner_prepared_issuance", ["conversation", "admin"], indirect=True)
++async def test_owner_prepared_issuance_accepts_current_exact_preparation(
++    migrated_database: Any,
++    owner_prepared_issuance: tuple[Any, ...],
++    factor: str,
++) -> None:
++    factory, clock, auth, principal, prepared_id, binding = owner_prepared_issuance
++    result = await _issue_owner_prepared_step_up(
++        _owner_service(factory, auth, clock), factor, principal, prepared_id, binding
++    )
++    with migrated_database.engine.connect() as connection:
++        row = (
++            connection.exec_driver_sql(
++                "SELECT assurance,assurance_source,binding_json,consumed_at "
++                "FROM authentication_grants WHERE id=?",
++                (str(result.step_up_grant_id),),
++            )
++            .mappings()
++            .one()
++        )
++    assert row["assurance"] == ("confirmed" if factor == "confirmation" else "pin_verified")
++    assert row["assurance_source"] == (
++        "explicit_confirmation" if factor == "confirmation" else "pin"
++    )
++    assert row["binding_json"] == canonical_bytes(binding)
++    assert row["consumed_at"] is None
++    assert _owner_local_auth_counts(migrated_database.engine) == (1, 1)
++
++
++@pytest.mark.parametrize("factor", ["confirmation", "pin"])
++@pytest.mark.parametrize(
++    ("change", "expected_error"),
++    [
++        ("expiry", "prepared_mutation_expired"),
++        ("state", "prepared_mutation_required"),
++        ("proposal", "prepared_mutation_scope_conflict"),
++        ("authority", "prepared_mutation_scope_conflict"),
++        ("binding", "prepared_mutation_scope_conflict"),
++        ("session", "current_owner_authority_required"),
++    ],
++)
++async def test_owner_prepared_issuance_revalidates_after_final_uow_lock(
++    migrated_database: Any,
++    owner_prepared_issuance: tuple[Any, ...],
++    monkeypatch: pytest.MonkeyPatch,
++    factor: str,
++    change: str,
++    expected_error: str,
++) -> None:
++    factory, clock, auth, principal, prepared_id, binding = owner_prepared_issuance
++    # Keep the local challenge valid when only the shorter preparation expires.
++    with migrated_database.engine.begin() as connection:
++        connection.exec_driver_sql(
++            "UPDATE prepared_mutations SET expires_at=? WHERE id=?",
++            (utc_storage(_NOW + timedelta(seconds=30)), str(prepared_id)),
++        )
++    original_verification = auth._verification_outside_transaction
++    final_lock_held = asyncio.Event()
++    held = False
++
++    async def verify_then_hold_lock(snapshot: Any, response: Any) -> Any:
++        nonlocal held
++        verification = await original_verification(snapshot, response)
++        await factory._transaction_lock.acquire()
++        held = True
++        final_lock_held.set()
++        return verification
++
++    monkeypatch.setattr(auth, "_verification_outside_transaction", verify_then_hold_lock)
++    task = asyncio.create_task(
++        _issue_owner_prepared_step_up(
++            _owner_service(factory, auth, clock), factor, principal, prepared_id, binding
++        )
++    )
++    try:
++        await asyncio.wait_for(final_lock_held.wait(), timeout=5)
++        if change == "expiry":
++            clock.advance(timedelta(seconds=30))
++        else:
++            with migrated_database.engine.begin() as connection:
++                if change == "state":
++                    connection.exec_driver_sql(
++                        "UPDATE prepared_mutations SET state='expired' WHERE id=?",
++                        (str(prepared_id),),
++                    )
++                elif change == "session":
++                    connection.exec_driver_sql(
++                        "UPDATE admin_sessions SET revoked_at=? WHERE id=?",
++                        (utc_storage(_NOW), str(principal.admin_session_id)),
++                    )
++                elif change == "authority":
++                    connection.exec_driver_sql(
++                        "UPDATE prepared_mutations SET owner_generation=2 WHERE id=?",
++                        (str(prepared_id),),
++                    )
++                elif change == "binding":
++                    connection.exec_driver_sql(
++                        "UPDATE action_proposals SET policy_version='changed' WHERE id=?",
++                        (str(binding.proposal_id),),
++                    )
++                else:
++                    columns = [
++                        row[1]
++                        for row in connection.exec_driver_sql("PRAGMA table_info(action_proposals)")
++                    ]
++                    selected = [
++                        "?" if name in {"id", "idempotency_key"} else name for name in columns
++                    ]
++                    connection.exec_driver_sql(
++                        f"INSERT INTO action_proposals ({','.join(columns)}) "
++                        f"SELECT {','.join(selected)} FROM action_proposals WHERE id=?",
++                        (str(_uuid(9694)), str(_uuid(9695)), str(binding.proposal_id)),
++                    )
++                    connection.exec_driver_sql(
++                        "UPDATE prepared_mutations SET proposal_id=? WHERE id=?",
++                        (str(_uuid(9694)), str(prepared_id)),
++                    )
++        factory._transaction_lock.release()
++        held = False
++        with pytest.raises(PermissionError, match=expected_error):
++            await task
++        assert _owner_local_auth_counts(migrated_database.engine) == (0, 1)
++    finally:
++        if held:
++            factory._transaction_lock.release()
++        if not task.done():
++            task.cancel()
++            await asyncio.gather(task, return_exceptions=True)
++
++
++async def test_owner_prepared_issuance_revalidates_expiry_after_pin_kdf(
++    migrated_database: Any,
++    owner_prepared_issuance: tuple[Any, ...],
++    monkeypatch: pytest.MonkeyPatch,
++) -> None:
++    factory, clock, auth, principal, prepared_id, binding = owner_prepared_issuance
++    with migrated_database.engine.begin() as connection:
++        connection.exec_driver_sql(
++            "UPDATE prepared_mutations SET expires_at=? WHERE id=?",
++            (utc_storage(_NOW + timedelta(seconds=30)), str(prepared_id)),
++        )
++    original_verify = auth._verify_credential_response
++
++    def verify_and_advance(credential: Any, response: str) -> Any:
++        assert not factory._transaction_lock.locked()
++        result = original_verify(credential, response)
++        clock.advance(timedelta(seconds=30))
++        return result
++
++    monkeypatch.setattr(auth, "_verify_credential_response", verify_and_advance)
++    with pytest.raises(PermissionError, match="prepared_mutation_expired"):
++        await _issue_owner_prepared_step_up(
++            _owner_service(factory, auth, clock), "pin", principal, prepared_id, binding
++        )
++    assert _owner_local_auth_counts(migrated_database.engine) == (0, 1)
++
++
+ async def test_owner_can_set_and_rotate_pin_only_with_exact_passkey_grant(
+     migrated_database: Any,
+ ) -> None:
+     private_key = ec.generate_private_key(ec.SECP256R1())
+     household_id, subject_id = _seed_owner_and_passkey(migrated_database.engine, private_key)
+     principal = _principal(household_id, subject_id)
+     idempotency_key = _uuid(9610)
+     grant_id = _uuid(9611)
+     binding = _credential_binding(
+         principal,
+         idempotency_key=idempotency_key,
+         action_name="credential.pin.change",
+     )
+     _seed_admin_session_and_grant(
+         migrated_database.engine,
+         principal,
+         binding,
+         grant_id=grant_id,
+     )
+     factory = AsyncUnitOfWorkFactory(
+         migrated_database.engine,
+         owner_auth_repository_facades(),
+     )
+     local_auth = _local_auth(factory)
+     service = _owner_service(factory, local_auth)
+
+
+

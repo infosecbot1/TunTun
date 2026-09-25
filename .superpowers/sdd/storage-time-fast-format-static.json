@@ -1,0 +1,21 @@
+{
+  "ruff_format": {
+    "chunk_id": "6e630e",
+    "wall_time_seconds": 0.255503959,
+    "exit_code": 0,
+    "original_token_count": 97,
+    "output": "All checks passed!\n2 files already formatted\nfe62adafd2ac0d75e2a1eaccd2ad49437573266dbaf45ef000a1b584722ce049  apps/core/src/tuntun_core/services/storage_time.py\n4dde4c7b60b500be64b7349b73b28927686a01eac84288535d9bd010a7b6ed98  tests/unit/test_storage_time.py\n4321e8255f9972d683a14a68c31e8ac7d816cbd75de068f9fbb459f916524a6b  tests/integration/storage/test_owner_approval_snapshots.py\n"
+  },
+  "preservation": {
+    "chunk_id": "cc4e5f",
+    "exit_code": 0,
+    "output": "Exact guard/signature/parser/imports preserved; only reviewed hybrid formatter changed"
+  },
+  "probe": {
+    "chunk_id": "16f1b8",
+    "wall_time_seconds": 0.000007542,
+    "exit_code": 0,
+    "original_token_count": 137,
+    "output": "1 '0001-01-02T03:04:05.000006Z' '0001-01-02T03:04:05.000006Z' True\n9 '0009-01-02T03:04:05.000006Z' '0009-01-02T03:04:05.000006Z' True\n99 '0099-01-02T03:04:05.000006Z' '0099-01-02T03:04:05.000006Z' True\n999 '0999-01-02T03:04:05.000006Z' '0999-01-02T03:04:05.000006Z' True\n1000 '1000-01-02T03:04:05.000006Z' '1000-01-02T03:04:05.000006Z' True\n2026 '2026-01-02T03:04:05.000006Z' '2026-01-02T03:04:05.000006Z' True\n9999 '9999-01-02T03:04:05.000006Z' '9999-01-02T03:04:05.000006Z' True\nformat_only_10000_seconds 3.869598084012978 0.01006845899973996\n"
+  }
+}

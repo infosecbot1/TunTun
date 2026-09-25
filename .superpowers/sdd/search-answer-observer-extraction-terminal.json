@@ -1,0 +1,43 @@
+{
+  "nodes": [
+    "tests/integration/search/test_search_answer_receipt_capture_faults.py tests/integration/search/test_search_answer_capture_fixture.py tests/integration/search/test_search_answer_capture_fixture_faults.py",
+    "tests/integration/search/test_search_receipts.py::test_receipt_reopens_real_settlement_and_persists_only_commitments tests/integration/search/test_search_receipts.py::test_receipt_retry_is_idempotent_but_changed_result_conflicts tests/integration/search/test_search_receipts.py::test_receipt_rejects_forged_unknown_and_unsettled_routes tests/integration/search/test_search_receipts.py::test_receipt_rejects_expired_transient_excerpts tests/integration/search/test_search_receipts.py::test_receipt_enforces_decision_source_and_usage_evidence_bindings tests/integration/search/test_search_receipts.py::test_receipt_rejects_matching_forged_terminal_usage_evidence tests/integration/search/test_search_receipts.py::test_receipt_records_zero_source_limitation_without_private_bodies tests/integration/search/test_search_receipts.py::test_receipt_writer_has_no_caller_supplied_settlement_or_cost_seam tests/integration/search/test_search_status_answer_path.py::test_genuine_policy_review_crosses_native_read_boundary tests/integration/search/test_search_status_answer_path.py::test_genuine_subject_projection_crosses_native_read_boundary tests/integration/search/test_search_status_answer_components.py::test_canonical_no_tool_body_produces_real_bound_redaction_row tests/integration/search/test_search_status_answer_components.py::test_redaction_commitment_mismatch_writes_no_receipt tests/integration/search/test_search_status_answer_components.py::test_native_privacy_id_does_not_supply_redaction_authority tests/integration/search/test_search_status_answer_components.py::test_real_attempt_rejects_missing_privacy_receipt_and_releases_unsent_reservation"
+  ],
+  "raw": [
+    [
+      {
+        "chunk_id": "53cd3a",
+        "wall_time_seconds": 1.000570125,
+        "session_id": 16516,
+        "original_token_count": 0,
+        "output": ""
+      },
+      {
+        "chunk_id": "5c002b",
+        "wall_time_seconds": 0.000008,
+        "exit_code": 0,
+        "original_token_count": 205,
+        "output": "...........                                                              [100%]\n=============================== warnings summary ===============================\n.venv/lib/python3.12/site-packages/langgraph/checkpoint/base/__init__.py:17\n  /Users/smishra9/Applications/funProj/Projec_TunTun/Project_TunTun/.worktrees/live-cloud-production-composition/.venv/lib/python3.12/site-packages/langgraph/checkpoint/base/__init__.py:17: LangChainPendingDeprecationWarning: The default value of `allowed_objects` will change in a future version. Pass an explicit value (e.g., allowed_objects='messages' or allowed_objects='core') to suppress this warning.\n    from langgraph.checkpoint.serde.jsonplus import JsonPlusSerializer\n\n-- Docs: https://docs.pytest.org/en/stable/how-to/capture-warnings.html\n11 passed, 1 warning in 30.55s\n"
+      }
+    ],
+    [
+      {
+        "chunk_id": "e78cc9",
+        "wall_time_seconds": 1.001467542,
+        "session_id": 33720,
+        "original_token_count": 0,
+        "output": ""
+      },
+      {
+        "chunk_id": "23b5bf",
+        "wall_time_seconds": 0.000007917,
+        "exit_code": 0,
+        "original_token_count": 303,
+        "output": "..............                                                           [100%]\n=============================== warnings summary ===============================\n.venv/lib/python3.12/site-packages/langgraph/checkpoint/base/__init__.py:17\n  /Users/smishra9/Applications/funProj/Projec_TunTun/Project_TunTun/.worktrees/live-cloud-production-composition/.venv/lib/python3.12/site-packages/langgraph/checkpoint/base/__init__.py:17: LangChainPendingDeprecationWarning: The default value of `allowed_objects` will change in a future version. Pass an explicit value (e.g., allowed_objects='messages' or allowed_objects='core') to suppress this warning.\n    from langgraph.checkpoint.serde.jsonplus import JsonPlusSerializer\n\n.venv/lib/python3.12/site-packages/_pytest/config/__init__.py:833\n  /Users/smishra9/Applications/funProj/Projec_TunTun/Project_TunTun/.worktrees/live-cloud-production-composition/.venv/lib/python3.12/site-packages/_pytest/config/__init__.py:833: PytestAssertRewriteWarning: Module already imported so cannot be rewritten; tests.fixtures.provider_routes\n    self.import_plugin(import_spec)\n\n-- Docs: https://docs.pytest.org/en/stable/how-to/capture-warnings.html\n14 passed, 2 warnings in 18.10s\n"
+      }
+    ]
+  ],
+  "manifest": "search-answer-extraction-source.sha256",
+  "source_review": "3b5ee0fed53494cfe2fc459fe8c6288dad7713d12e78926b160bfb0eb6f8fdea",
+  "mechanical_text_check": "Allfourfunctions matched apart from requiredorchestrators/forward; shellentire_caseandtesttail matched apart from forwardlambda;37oldmanifestpathsunchanged."
+}

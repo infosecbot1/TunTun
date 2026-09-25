@@ -1,0 +1,278 @@
+{
+  "scope": "All nine top-level receipt codec selectors, with every parameter and no deselections; independent bounded subprocesses, at most two concurrently.",
+  "nodes": [
+    "tests/integration/search/test_search_status_receipt_codec.py::test_genuine_canonical_round_trip_and_private_value_representations",
+    "tests/integration/search/test_search_status_receipt_codec.py::test_closed_envelope_fields_version_and_obsolete_shape_reject",
+    "tests/integration/search/test_search_status_receipt_codec.py::test_exact_bytes_duplicate_keys_and_noncanonical_json_reject",
+    "tests/integration/search/test_search_status_receipt_codec.py::test_strict_nested_scalar_time_uuid_and_supported_modes_reject",
+    "tests/integration/search/test_search_status_receipt_codec.py::test_independently_valid_nested_models_fail_whole_envelope_coherence",
+    "tests/integration/search/test_search_status_receipt_codec.py::test_pure_codec_preserves_order_and_does_not_claim_cryptographic_authority",
+    "tests/integration/search/test_search_status_receipt_codec.py::test_exact_generic_byte_limit_controls",
+    "tests/integration/search/test_search_status_receipt_codec.py::test_exact_generic_json_shape_limit_controls",
+    "tests/integration/search/test_search_status_receipt_codec.py::test_codec_rejects_hostile_bounds_without_claiming_guard_precedence"
+  ],
+  "finished": [
+    {
+      "nodeIndex": 0,
+      "exitCode": 0
+    },
+    {
+      "nodeIndex": 1,
+      "exitCode": 0
+    },
+    {
+      "nodeIndex": 2,
+      "exitCode": 0
+    },
+    {
+      "nodeIndex": 3,
+      "exitCode": 0
+    },
+    {
+      "nodeIndex": 4,
+      "exitCode": 0
+    },
+    {
+      "nodeIndex": 6,
+      "exitCode": 0
+    },
+    {
+      "nodeIndex": 7,
+      "exitCode": 0
+    },
+    {
+      "nodeIndex": 5,
+      "exitCode": 0
+    },
+    {
+      "nodeIndex": 8,
+      "exitCode": 0
+    }
+  ],
+  "chunks": [
+    {
+      "nodeIndex": 0,
+      "chunk_id": "1c896d",
+      "wall_time_seconds": 1.001415625,
+      "session_id": 80097,
+      "original_token_count": 0,
+      "output": ""
+    },
+    {
+      "nodeIndex": 1,
+      "chunk_id": "2d6f9d",
+      "wall_time_seconds": 1.001030708,
+      "session_id": 68317,
+      "original_token_count": 0,
+      "output": ""
+    },
+    {
+      "nodeIndex": 0,
+      "chunk_id": "85e8e3",
+      "wall_time_seconds": 4.8613187920000005,
+      "exit_code": 0,
+      "original_token_count": 205,
+      "output": "..                                                                       [100%]\n=============================== warnings summary ===============================\n.venv/lib/python3.12/site-packages/langgraph/checkpoint/base/__init__.py:17\n  /Users/smishra9/Applications/funProj/Projec_TunTun/Project_TunTun/.worktrees/live-cloud-production-composition/.venv/lib/python3.12/site-packages/langgraph/checkpoint/base/__init__.py:17: LangChainPendingDeprecationWarning: The default value of `allowed_objects` will change in a future version. Pass an explicit value (e.g., allowed_objects='messages' or allowed_objects='core') to suppress this warning.\n    from langgraph.checkpoint.serde.jsonplus import JsonPlusSerializer\n\n-- Docs: https://docs.pytest.org/en/stable/how-to/capture-warnings.html\n2 passed, 1 warning in 2.44s\n"
+    },
+    {
+      "nodeIndex": 1,
+      "chunk_id": "6164a4",
+      "wall_time_seconds": 5.000855667,
+      "session_id": 68317,
+      "original_token_count": 1,
+      "output": "..."
+    },
+    {
+      "nodeIndex": 2,
+      "chunk_id": "187d84",
+      "wall_time_seconds": 1.001829667,
+      "session_id": 56280,
+      "original_token_count": 0,
+      "output": ""
+    },
+    {
+      "nodeIndex": 1,
+      "chunk_id": "9298ae",
+      "wall_time_seconds": 5.003280083,
+      "session_id": 68317,
+      "original_token_count": 2,
+      "output": "......"
+    },
+    {
+      "nodeIndex": 2,
+      "chunk_id": "f1c942",
+      "wall_time_seconds": 5.00059425,
+      "session_id": 56280,
+      "original_token_count": 1,
+      "output": "...."
+    },
+    {
+      "nodeIndex": 1,
+      "chunk_id": "6532e8",
+      "wall_time_seconds": 1.6248875,
+      "exit_code": 0,
+      "original_token_count": 203,
+      "output": ".                                                               [100%]\n=============================== warnings summary ===============================\n.venv/lib/python3.12/site-packages/langgraph/checkpoint/base/__init__.py:17\n  /Users/smishra9/Applications/funProj/Projec_TunTun/Project_TunTun/.worktrees/live-cloud-production-composition/.venv/lib/python3.12/site-packages/langgraph/checkpoint/base/__init__.py:17: LangChainPendingDeprecationWarning: The default value of `allowed_objects` will change in a future version. Pass an explicit value (e.g., allowed_objects='messages' or allowed_objects='core') to suppress this warning.\n    from langgraph.checkpoint.serde.jsonplus import JsonPlusSerializer\n\n-- Docs: https://docs.pytest.org/en/stable/how-to/capture-warnings.html\n10 passed, 1 warning in 9.29s\n"
+    },
+    {
+      "nodeIndex": 3,
+      "chunk_id": "4051c1",
+      "wall_time_seconds": 1.002513833,
+      "session_id": 38168,
+      "original_token_count": 0,
+      "output": ""
+    },
+    {
+      "nodeIndex": 2,
+      "chunk_id": "c36f1b",
+      "wall_time_seconds": 5.001526209,
+      "session_id": 56280,
+      "original_token_count": 2,
+      "output": "......"
+    },
+    {
+      "nodeIndex": 3,
+      "chunk_id": "a0e673",
+      "wall_time_seconds": 5.001643959,
+      "session_id": 38168,
+      "original_token_count": 1,
+      "output": "...."
+    },
+    {
+      "nodeIndex": 2,
+      "chunk_id": "6de873",
+      "wall_time_seconds": 4.404901083,
+      "exit_code": 0,
+      "original_token_count": 203,
+      "output": "....                                                           [100%]\n=============================== warnings summary ===============================\n.venv/lib/python3.12/site-packages/langgraph/checkpoint/base/__init__.py:17\n  /Users/smishra9/Applications/funProj/Projec_TunTun/Project_TunTun/.worktrees/live-cloud-production-composition/.venv/lib/python3.12/site-packages/langgraph/checkpoint/base/__init__.py:17: LangChainPendingDeprecationWarning: The default value of `allowed_objects` will change in a future version. Pass an explicit value (e.g., allowed_objects='messages' or allowed_objects='core') to suppress this warning.\n    from langgraph.checkpoint.serde.jsonplus import JsonPlusSerializer\n\n-- Docs: https://docs.pytest.org/en/stable/how-to/capture-warnings.html\n14 passed, 1 warning in 12.32s\n"
+    },
+    {
+      "nodeIndex": 4,
+      "chunk_id": "08efe4",
+      "wall_time_seconds": 1.00064575,
+      "session_id": 8840,
+      "original_token_count": 0,
+      "output": ""
+    },
+    {
+      "nodeIndex": 3,
+      "chunk_id": "79f199",
+      "wall_time_seconds": 5.003159958,
+      "session_id": 38168,
+      "original_token_count": 2,
+      "output": "....."
+    },
+    {
+      "nodeIndex": 4,
+      "chunk_id": "c4be1f",
+      "wall_time_seconds": 5.00155925,
+      "session_id": 8840,
+      "original_token_count": 1,
+      "output": "..."
+    },
+    {
+      "nodeIndex": 3,
+      "chunk_id": "2fea51",
+      "wall_time_seconds": 5.001788625,
+      "session_id": 38168,
+      "original_token_count": 203,
+      "output": "......                                                          [100%]\n=============================== warnings summary ===============================\n.venv/lib/python3.12/site-packages/langgraph/checkpoint/base/__init__.py:17\n  /Users/smishra9/Applications/funProj/Projec_TunTun/Project_TunTun/.worktrees/live-cloud-production-composition/.venv/lib/python3.12/site-packages/langgraph/checkpoint/base/__init__.py:17: LangChainPendingDeprecationWarning: The default value of `allowed_objects` will change in a future version. Pass an explicit value (e.g., allowed_objects='messages' or allowed_objects='core') to suppress this warning.\n    from langgraph.checkpoint.serde.jsonplus import JsonPlusSerializer\n\n-- Docs: https://docs.pytest.org/en/stable/how-to/capture-warnings.html\n15 passed, 1 warning in 13.24s\n"
+    },
+    {
+      "nodeIndex": 3,
+      "chunk_id": "bff51e",
+      "wall_time_seconds": 0.000016708,
+      "exit_code": 0,
+      "original_token_count": 0,
+      "output": ""
+    },
+    {
+      "nodeIndex": 4,
+      "chunk_id": "630344",
+      "wall_time_seconds": 0.000006333,
+      "exit_code": 0,
+      "original_token_count": 205,
+      "output": "..................                                                    [100%]\n=============================== warnings summary ===============================\n.venv/lib/python3.12/site-packages/langgraph/checkpoint/base/__init__.py:17\n  /Users/smishra9/Applications/funProj/Projec_TunTun/Project_TunTun/.worktrees/live-cloud-production-composition/.venv/lib/python3.12/site-packages/langgraph/checkpoint/base/__init__.py:17: LangChainPendingDeprecationWarning: The default value of `allowed_objects` will change in a future version. Pass an explicit value (e.g., allowed_objects='messages' or allowed_objects='core') to suppress this warning.\n    from langgraph.checkpoint.serde.jsonplus import JsonPlusSerializer\n\n-- Docs: https://docs.pytest.org/en/stable/how-to/capture-warnings.html\n21 passed, 1 warning in 18.00s\n"
+    },
+    {
+      "nodeIndex": 5,
+      "chunk_id": "c54ad9",
+      "wall_time_seconds": 1.002452417,
+      "session_id": 56230,
+      "original_token_count": 0,
+      "output": ""
+    },
+    {
+      "nodeIndex": 6,
+      "chunk_id": "06083e",
+      "wall_time_seconds": 1.000849333,
+      "session_id": 12658,
+      "original_token_count": 0,
+      "output": ""
+    },
+    {
+      "nodeIndex": 6,
+      "chunk_id": "afd2a2",
+      "wall_time_seconds": 3.235117833,
+      "exit_code": 0,
+      "original_token_count": 205,
+      "output": "..                                                                       [100%]\n=============================== warnings summary ===============================\n.venv/lib/python3.12/site-packages/langgraph/checkpoint/base/__init__.py:17\n  /Users/smishra9/Applications/funProj/Projec_TunTun/Project_TunTun/.worktrees/live-cloud-production-composition/.venv/lib/python3.12/site-packages/langgraph/checkpoint/base/__init__.py:17: LangChainPendingDeprecationWarning: The default value of `allowed_objects` will change in a future version. Pass an explicit value (e.g., allowed_objects='messages' or allowed_objects='core') to suppress this warning.\n    from langgraph.checkpoint.serde.jsonplus import JsonPlusSerializer\n\n-- Docs: https://docs.pytest.org/en/stable/how-to/capture-warnings.html\n2 passed, 1 warning in 0.57s\n"
+    },
+    {
+      "nodeIndex": 7,
+      "chunk_id": "450878",
+      "wall_time_seconds": 1.001900375,
+      "session_id": 69530,
+      "original_token_count": 0,
+      "output": ""
+    },
+    {
+      "nodeIndex": 5,
+      "chunk_id": "ff5fe8",
+      "wall_time_seconds": 5.000777625,
+      "session_id": 56230,
+      "original_token_count": 1,
+      "output": ".."
+    },
+    {
+      "nodeIndex": 7,
+      "chunk_id": "a6f661",
+      "wall_time_seconds": 2.528930042,
+      "exit_code": 0,
+      "original_token_count": 205,
+      "output": "...                                                                      [100%]\n=============================== warnings summary ===============================\n.venv/lib/python3.12/site-packages/langgraph/checkpoint/base/__init__.py:17\n  /Users/smishra9/Applications/funProj/Projec_TunTun/Project_TunTun/.worktrees/live-cloud-production-composition/.venv/lib/python3.12/site-packages/langgraph/checkpoint/base/__init__.py:17: LangChainPendingDeprecationWarning: The default value of `allowed_objects` will change in a future version. Pass an explicit value (e.g., allowed_objects='messages' or allowed_objects='core') to suppress this warning.\n    from langgraph.checkpoint.serde.jsonplus import JsonPlusSerializer\n\n-- Docs: https://docs.pytest.org/en/stable/how-to/capture-warnings.html\n3 passed, 1 warning in 0.50s\n"
+    },
+    {
+      "nodeIndex": 5,
+      "chunk_id": "8e9c87",
+      "wall_time_seconds": 2.89344325,
+      "exit_code": 0,
+      "original_token_count": 204,
+      "output": "...                                                                    [100%]\n=============================== warnings summary ===============================\n.venv/lib/python3.12/site-packages/langgraph/checkpoint/base/__init__.py:17\n  /Users/smishra9/Applications/funProj/Projec_TunTun/Project_TunTun/.worktrees/live-cloud-production-composition/.venv/lib/python3.12/site-packages/langgraph/checkpoint/base/__init__.py:17: LangChainPendingDeprecationWarning: The default value of `allowed_objects` will change in a future version. Pass an explicit value (e.g., allowed_objects='messages' or allowed_objects='core') to suppress this warning.\n    from langgraph.checkpoint.serde.jsonplus import JsonPlusSerializer\n\n-- Docs: https://docs.pytest.org/en/stable/how-to/capture-warnings.html\n5 passed, 1 warning in 5.13s\n"
+    },
+    {
+      "nodeIndex": 8,
+      "chunk_id": "87dd67",
+      "wall_time_seconds": 1.0019310830000001,
+      "session_id": 27564,
+      "original_token_count": 0,
+      "output": ""
+    },
+    {
+      "nodeIndex": 8,
+      "chunk_id": "26a586",
+      "wall_time_seconds": 5.001491625,
+      "session_id": 27564,
+      "original_token_count": 1,
+      "output": "..."
+    },
+    {
+      "nodeIndex": 8,
+      "chunk_id": "b6f0f1",
+      "wall_time_seconds": 3.537383333,
+      "exit_code": 0,
+      "original_token_count": 204,
+      "output": "....                                                                  [100%]\n=============================== warnings summary ===============================\n.venv/lib/python3.12/site-packages/langgraph/checkpoint/base/__init__.py:17\n  /Users/smishra9/Applications/funProj/Projec_TunTun/Project_TunTun/.worktrees/live-cloud-production-composition/.venv/lib/python3.12/site-packages/langgraph/checkpoint/base/__init__.py:17: LangChainPendingDeprecationWarning: The default value of `allowed_objects` will change in a future version. Pass an explicit value (e.g., allowed_objects='messages' or allowed_objects='core') to suppress this warning.\n    from langgraph.checkpoint.serde.jsonplus import JsonPlusSerializer\n\n-- Docs: https://docs.pytest.org/en/stable/how-to/capture-warnings.html\n7 passed, 1 warning in 6.41s\n"
+    }
+  ]
+}

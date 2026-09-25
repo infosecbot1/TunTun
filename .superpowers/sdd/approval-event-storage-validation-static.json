@@ -1,0 +1,16 @@
+{
+  "ast": {
+    "chunk_id": "f866f3",
+    "wall_time_seconds": 0.403435125,
+    "exit_code": 0,
+    "original_token_count": 42,
+    "output": "PASS:4 exact normalized original bodies/matrices;9asserts;4raises;4explicit originals;22other tests and 37 existing helpers/tests unchanged; imports/helpers unchanged\n"
+  },
+  "ruff": {
+    "chunk_id": "827e25",
+    "wall_time_seconds": 0.446465083,
+    "exit_code": 0,
+    "original_token_count": 48,
+    "output": "1 file reformatted\nAll checks passed!\n1 file already formatted\n38ff34743592f3cd6f7d5b4a1b167a6d9c3867b7fc42d03ad136a802ed1a635d  tests/integration/storage/test_owner_approval_event_storage.py\n"
+  }
+}

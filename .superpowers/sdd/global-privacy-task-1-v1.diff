@@ -1,0 +1,1035 @@
+# Global privacy Task 1 review package v1
+
+Base and HEAD: f779ee813929fdcf142d4adc681d2704c83f3a09 (uncommitted).
+Three new files only; no tracked/previous files changed. Requirements: task-1-brief.
+
+diff --git a/apps/core/src/tuntun_core/services/privacy/reconciliation_boundary.py b/apps/core/src/tuntun_core/services/privacy/reconciliation_boundary.py
+new file mode 100644
+index 0000000..fe8b31b
+--- /dev/null
++++ b/apps/core/src/tuntun_core/services/privacy/reconciliation_boundary.py
+@@ -0,0 +1,384 @@
++"""Composition-owned proof boundary for native privacy reconciliation."""
++
++from __future__ import annotations
++
++import asyncio
++import math
++from dataclasses import dataclass
++from typing import TYPE_CHECKING
++from uuid import UUID
++
++from tuntun_core.adapters.sqlcipher.async_unit_of_work import AsyncUnitOfWorkFactory
++from tuntun_core.services.budget.guard import BudgetGuard
++from tuntun_core.services.budget.reconciler import ExpiredBudgetReconciler
++from tuntun_core.services.privacy.authority_store import (
++    PrivacyAuthorityObservation,
++    PrivacyAuthorityStore,
++)
++from tuntun_core.services.privacy.operation_lifetime import (
++    ClosedOperationProof,
++    PrivacyOperationTracker,
++    _require_exact_closed_observation,
++)
++from tuntun_core.services.providers.call_repository import ProviderCallRepository
++from tuntun_core.services.providers.gateway import ProviderGateway
++from tuntun_core.services.providers.route_authorization import RouteAuthorizationService
++from tuntun_core.services.sessions.manager import SessionManager
++from tuntun_core.services.sessions.turn_coordinator import TurnCoordinator
++from tuntun_privacy_atomic import GENERATION_MAX, decode_word
++
++if TYPE_CHECKING:
++    from tuntun_core.bootstrap.container import CoreContainer
++    from tuntun_core.services.privacy.post_response_jobs import PrivacyPostResponseJobRow
++    from tuntun_core.workers.privacy_post_response_worker import PrivacyRecoveryReceipt
++
++_BOUNDARY_KEY = object()
++_SCOPE_KEY = object()
++_PROOF_KEY = object()
++
++
++def _require_observation_shape(observation: PrivacyAuthorityObservation) -> None:
++    if type(observation) is not PrivacyAuthorityObservation:
++        raise TypeError("privacy_effect_observation_invalid")
++    if type(observation.process_epoch) is not UUID or type(observation.closed) is not bool:
++        raise TypeError("privacy_effect_observation_invalid")
++    if type(observation.generation) is not int or type(observation.raw_word) is not int:
++        raise TypeError("privacy_effect_observation_invalid")
++    closed, exhausted, generation = decode_word(observation.raw_word)
++    if generation < 1 or generation != observation.generation or closed is not observation.closed:
++        raise ValueError("privacy_effect_observation_invalid")
++    if exhausted and (not closed or generation != GENERATION_MAX):
++        raise ValueError("privacy_effect_observation_invalid")
++
++
++def _require_deadline(deadline: float, loop: asyncio.AbstractEventLoop) -> None:
++    if type(deadline) not in (int, float) or not math.isfinite(deadline):
++        raise ValueError("privacy_effect_deadline_invalid")
++    if deadline <= loop.time():
++        raise TimeoutError("privacy_effect_scope_expired")
++
++
++def _target_types() -> tuple[type[object], type[object]]:
++    from tuntun_core.services.privacy.post_response_jobs import PrivacyPostResponseJobRow
++    from tuntun_core.workers.privacy_post_response_worker import PrivacyRecoveryReceipt
++
++    return PrivacyPostResponseJobRow, PrivacyRecoveryReceipt
++
++
++@dataclass(frozen=True, slots=True, init=False)
++class PrivacyEffectScope:
++    """An immutable, issuer-bound attempt scope."""
++
++    target: PrivacyPostResponseJobRow | PrivacyRecoveryReceipt
++    observation: PrivacyAuthorityObservation | None
++    deadline: float
++    _issuer: PrivacyReconciliationBoundary
++    _loop: asyncio.AbstractEventLoop
++    _identity: PrivacyEffectScope
++
++    def __init__(
++        self,
++        key: object,
++        *,
++        issuer: PrivacyReconciliationBoundary,
++        loop: asyncio.AbstractEventLoop,
++        target: PrivacyPostResponseJobRow | PrivacyRecoveryReceipt,
++        observation: PrivacyAuthorityObservation | None,
++        deadline: float,
++    ) -> None:
++        if key is not _SCOPE_KEY:
++            raise TypeError("privacy_effect_scope_private")
++        object.__setattr__(self, "target", target)
++        object.__setattr__(self, "observation", observation)
++        object.__setattr__(self, "deadline", deadline)
++        object.__setattr__(self, "_issuer", issuer)
++        object.__setattr__(self, "_loop", loop)
++        object.__setattr__(self, "_identity", self)
++
++
++class PrivacyReconciliationBoundary:
++    __slots__ = (
++        "_authority",
++        "_coordinator",
++        "_core",
++        "_guard",
++        "_identity",
++        "_reconciler",
++        "_sessions",
++        "_tracker",
++        "_uow_factory",
++    )
++
++    def __init__(
++        self,
++        key: object,
++        *,
++        core: CoreContainer,
++        sessions: SessionManager,
++        coordinator: TurnCoordinator,
++        reconciler: ExpiredBudgetReconciler,
++        authority: PrivacyAuthorityStore,
++        tracker: PrivacyOperationTracker,
++        guard: BudgetGuard,
++        uow_factory: AsyncUnitOfWorkFactory,
++    ) -> None:
++        if key is not _BOUNDARY_KEY:
++            raise TypeError("privacy_reconciliation_boundary_private")
++        self._core = core
++        self._sessions = sessions
++        self._coordinator = coordinator
++        self._reconciler = reconciler
++        self._authority = authority
++        self._tracker = tracker
++        self._guard = guard
++        self._uow_factory = uow_factory
++        self._identity = self
++
++    @classmethod
++    def from_production_core(
++        cls,
++        *,
++        core: CoreContainer,
++        sessions: SessionManager,
++        coordinator: TurnCoordinator,
++        reconciler: ExpiredBudgetReconciler,
++    ) -> PrivacyReconciliationBoundary:
++        from tuntun_core.bootstrap.container import CoreContainer
++
++        if (
++            type(core) is not CoreContainer
++            or type(sessions) is not SessionManager
++            or type(coordinator) is not TurnCoordinator
++            or type(reconciler) is not ExpiredBudgetReconciler
++        ):
++            raise TypeError("privacy_reconciliation_composition_invalid")
++        tracker = core.operations
++        if type(tracker) is not PrivacyOperationTracker:
++            raise TypeError("privacy_reconciliation_native_authority_required")
++        authority = tracker.authority
++        if type(authority) is not PrivacyAuthorityStore:
++            raise TypeError("privacy_reconciliation_native_authority_required")
++        boundary = cls(
++            _BOUNDARY_KEY,
++            core=core,
++            sessions=sessions,
++            coordinator=coordinator,
++            reconciler=reconciler,
++            authority=authority,
++            tracker=tracker,
++            guard=core.budget_guard,
++            uow_factory=core.sqlcipher_uow_factory,
++        )
++        boundary._require_graph()
++        return boundary
++
++    @property
++    def authority(self) -> PrivacyAuthorityStore:
++        self._sealed()
++        return self._authority
++
++    def _sealed(self) -> None:
++        if self._identity is not self:
++            raise RuntimeError("privacy_reconciliation_boundary_invalid")
++
++    def _require_graph(self) -> None:
++        self._sealed()
++        core = self._core
++        tracker = self._tracker
++        authority = self._authority
++        if (
++            type(tracker) is not PrivacyOperationTracker
++            or core.operations is not tracker
++            or tracker.authority is not authority
++            or type(authority) is not PrivacyAuthorityStore
++            or type(core.route_authorizer) is not RouteAuthorizationService
++            or core.route_authorizer._privacy_authority is not authority
++            or type(self._coordinator) is not TurnCoordinator
++            or self._coordinator.privacy_authority is not authority
++            or self._coordinator.operations is not tracker
++            or type(self._sessions) is not SessionManager
++            or self._sessions._coordinator is not self._coordinator
++            or type(self._guard) is not BudgetGuard
++            or core.budget_guard is not self._guard
++            or self._coordinator._budget is not self._guard
++            or self._reconciler._guard is not self._guard
++            or type(core.provider_gateway) is not ProviderGateway
++            or core.provider_gateway._budget is not self._guard
++            or type(core.provider_call_repository) is not ProviderCallRepository
++            or core.provider_gateway.calls is not core.provider_call_repository
++            or type(self._uow_factory) is not AsyncUnitOfWorkFactory
++            or core.sqlcipher_uow_factory is not self._uow_factory
++            or self._guard._uow_factory is not self._uow_factory
++            or core.provider_call_repository.uow_factory is not self._uow_factory
++            or self._reconciler._uow_factory is not self._uow_factory
++        ):
++            raise RuntimeError("privacy_reconciliation_composition_invalid")
++
++    def require_caller_not_producing(
++        self,
++        requester: asyncio.Task[object] | None,
++    ) -> None:
++        self._require_graph()
++        self._tracker._require_not_joining_any(requester)
++
++    def issue_scope(
++        self,
++        *,
++        target: PrivacyPostResponseJobRow | PrivacyRecoveryReceipt,
++        observation: PrivacyAuthorityObservation | None,
++        deadline: float,
++    ) -> PrivacyEffectScope:
++        self._require_graph()
++        self._tracker._affinity()
++        loop = asyncio.get_running_loop()
++        _require_deadline(deadline, loop)
++        job_type, recovery_type = _target_types()
++        if type(target) not in (job_type, recovery_type):
++            raise TypeError("privacy_effect_target_invalid")
++        if observation is not None:
++            _require_observation_shape(observation)
++        if type(target) is recovery_type and (
++            observation is None or observation.closed is not True
++        ):
++            raise PermissionError("privacy_effect_observation_closed_required")
++        retained_observation = (
++            None
++            if observation is None
++            else PrivacyAuthorityObservation(
++                process_epoch=observation.process_epoch,
++                closed=observation.closed,
++                generation=observation.generation,
++                raw_word=observation.raw_word,
++            )
++        )
++        return PrivacyEffectScope(
++            _SCOPE_KEY,
++            issuer=self,
++            loop=loop,
++            target=target,
++            observation=retained_observation,
++            deadline=deadline,
++        )
++
++    def _require_scope_seal(self, scope: PrivacyEffectScope) -> None:
++        if (
++            type(scope) is not PrivacyEffectScope
++            or scope._identity is not scope
++            or scope._issuer is not self
++        ):
++            raise RuntimeError("privacy_effect_scope_invalid")
++
++    def require_current(self, scope: PrivacyEffectScope) -> None:
++        self._require_graph()
++        self._require_scope_seal(scope)
++        self._tracker._affinity()
++        loop = asyncio.get_running_loop()
++        if scope._loop is not loop:
++            raise RuntimeError("privacy_effect_scope_loop_invalid")
++        _require_deadline(scope.deadline, loop)
++        job_type, recovery_type = _target_types()
++        if type(scope.target) not in (job_type, recovery_type):
++            raise RuntimeError("privacy_effect_scope_invalid")
++        observation = scope.observation
++        if observation is None:
++            raise PermissionError("privacy_effect_observation_closed_required")
++        _require_observation_shape(observation)
++        if observation.closed is not True:
++            raise PermissionError("privacy_effect_observation_closed_required")
++        self._tracker._require_closed_observation(self._authority, observation)
++
++    async def drain(self, scope: PrivacyEffectScope) -> ClosedOperationProof:
++        self.require_current(scope)
++        observation = scope.observation
++        if observation is None:
++            raise PermissionError("privacy_effect_observation_closed_required")
++        proof = await self._tracker.observe_closed(observation).wait(
++            deadline=scope.deadline,
++        )
++        self.require_current(scope)
++        proof.require_current(tracker=self._tracker)
++        return proof
++
++    async def budget_proof(
++        self,
++        scope: PrivacyEffectScope,
++    ) -> ClosedGlobalQuiescenceProof:
++        operation_proof = await self.drain(scope)
++        proof = ClosedGlobalQuiescenceProof(
++            _PROOF_KEY,
++            boundary=self,
++            scope=scope,
++            operation_proof=operation_proof,
++            authority=self._authority,
++            tracker=self._tracker,
++            reconciler=self._reconciler,
++            guard=self._guard,
++            uow_factory=self._uow_factory,
++        )
++        proof.require_current(reconciler=self._reconciler)
++        return proof
++
++
++@dataclass(frozen=True, slots=True, init=False)
++class ClosedGlobalQuiescenceProof:
++    """Opaque evidence that the composed native producers are quiescent."""
++
++    scope: PrivacyEffectScope
++    _boundary: PrivacyReconciliationBoundary
++    _operation_proof: ClosedOperationProof
++    _authority: PrivacyAuthorityStore
++    _tracker: PrivacyOperationTracker
++    _reconciler: ExpiredBudgetReconciler
++    _guard: BudgetGuard
++    _uow_factory: AsyncUnitOfWorkFactory
++    _identity: ClosedGlobalQuiescenceProof
++
++    def __init__(
++        self,
++        key: object,
++        *,
++        boundary: PrivacyReconciliationBoundary,
++        scope: PrivacyEffectScope,
++        operation_proof: ClosedOperationProof,
++        authority: PrivacyAuthorityStore,
++        tracker: PrivacyOperationTracker,
++        reconciler: ExpiredBudgetReconciler,
++        guard: BudgetGuard,
++        uow_factory: AsyncUnitOfWorkFactory,
++    ) -> None:
++        if key is not _PROOF_KEY:
++            raise TypeError("privacy_global_proof_private")
++        object.__setattr__(self, "scope", scope)
++        object.__setattr__(self, "_boundary", boundary)
++        object.__setattr__(self, "_operation_proof", operation_proof)
++        object.__setattr__(self, "_authority", authority)
++        object.__setattr__(self, "_tracker", tracker)
++        object.__setattr__(self, "_reconciler", reconciler)
++        object.__setattr__(self, "_guard", guard)
++        object.__setattr__(self, "_uow_factory", uow_factory)
++        object.__setattr__(self, "_identity", self)
++
++    def _sealed(self) -> None:
++        if self._identity is not self:
++            raise RuntimeError("privacy_global_proof_invalid")
++
++    def require_current(self, *, reconciler: ExpiredBudgetReconciler) -> None:
++        self._sealed()
++        self._boundary.require_current(self.scope)
++        self._operation_proof.require_current(tracker=self._tracker)
++        if (
++            type(reconciler) is not ExpiredBudgetReconciler
++            or reconciler is not self._reconciler
++            or reconciler._guard is not self._guard
++            or reconciler._uow_factory is not self._uow_factory
++        ):
++            raise RuntimeError("privacy_global_proof_invalid")
++        self._operation_proof.require_current(tracker=self._tracker)
++        self._boundary.require_current(self.scope)
++
++    def require_native_current(self) -> None:
++        self._sealed()
++        observation = self.scope.observation
++        if observation is None:
++            raise RuntimeError("privacy_global_proof_invalid")
++        _require_exact_closed_observation(self._authority, observation)
+
+diff --git a/tests/unit/privacy/test_reconciliation_boundary.py b/tests/unit/privacy/test_reconciliation_boundary.py
+new file mode 100644
+index 0000000..9621814
+--- /dev/null
++++ b/tests/unit/privacy/test_reconciliation_boundary.py
+@@ -0,0 +1,509 @@
++from __future__ import annotations
++
++import asyncio
++import copy
++from dataclasses import replace
++from datetime import UTC, datetime
++from pathlib import Path
++from typing import Any
++from uuid import UUID, uuid4
++
++import pytest
++import pytest_asyncio
++from tuntun_contracts.privacy import PrivacyActivation
++from tuntun_core.services.privacy.authority_store import (
++    PrivacyAuthorityObservation,
++    PrivacyAuthorityStore,
++)
++from tuntun_core.services.privacy.operation_lifetime import (
++    CoverageFaultCode,
++    PrivacyOperationTracker,
++)
++from tuntun_core.services.privacy.post_response_jobs import PrivacyPostResponseJobRow
++from tuntun_core.services.providers.defaults import load_provider_defaults
++from tuntun_core.services.providers.privacy_admission import capture_privacy_permit
++from tuntun_core.workers.privacy_post_response_worker import PrivacyRecoveryReceipt
++
++from tests.integration.privacy.global_reconciliation_support import NativeCase, make_native_case
++
++pytest_plugins = ("tests.fixtures.provider_routes", "tests.fixtures.budget")
++
++NOW = datetime(2026, 8, 27, 1, 2, 3, 4, tzinfo=UTC)
++
++
++class _Reachy:
++    async def stop_all(self, turn_id: UUID | None) -> object:
++        del turn_id
++        return object()
++
++
++@pytest_asyncio.fixture
++async def case(
++    route_uow_factory: Any,
++    route_clock: Any,
++    catalog: Any,
++    provider_reviews: Any,
++    budget_evidence: Any,
++    provider_route_request: Any,
++) -> Any:
++    native = make_native_case(
++        factory=route_uow_factory,
++        clock=route_clock,
++        catalog=catalog,
++        provider_reviews=provider_reviews,
++        budget_evidence=budget_evidence,
++        provider_defaults=load_provider_defaults(Path("config/providers/default.yaml")),
++        route_request=provider_route_request,
++        reachy=_Reachy(),
++    )
++    try:
++        yield native
++    finally:
++        await native.aclose()
++
++
++def _job(*, generation: int = 1) -> PrivacyPostResponseJobRow:
++    return PrivacyPostResponseJobRow(
++        job_id=uuid4(),
++        activation_receipt_id=uuid4(),
++        authority_generation=generation,
++        activation=PrivacyActivation(source="watchdog", turn_id=uuid4()),
++        receipt_state="degraded_local_blocked",
++        local_authority_closed=True,
++        edge_acknowledged=False,
++        missing_ack_codes=("reachy",),
++        state="processing",
++        lease_owner=uuid4(),
++        lease_fence=1,
++        lease_heartbeat_at=NOW,
++        leased_until=NOW,
++        attempt_count=1,
++        transport_reconciled=False,
++        transport_receipt_id=None,
++        budget_reconciled=False,
++        budget_receipt_id=None,
++        audit_appended=False,
++        audit_receipt_id=None,
++        recovery_state="queued_job",
++        created_at=NOW,
++        completed_at=None,
++        last_error=None,
++    )
++
++
++def _receipt(observation: PrivacyAuthorityObservation) -> PrivacyRecoveryReceipt:
++    return PrivacyRecoveryReceipt(
++        receipt_id=uuid4(),
++        idempotency_key=f"privacy-global:{uuid4()}",
++        source="periodic_recovery",
++        authority_generation=observation.generation,
++        local_authority_closed=True,
++        created_at=NOW,
++    )
++
++
++def _open(case: NativeCase) -> None:
++    case.authority.reopen_after_verified_owner(case.authority.state_snapshot())
++
++
++def _admit(case: NativeCase):
++    return case.tracker.admit_turn(
++        household_id=uuid4(),
++        turn_id=uuid4(),
++        permit=capture_privacy_permit(case.authority),
++    )
++
++
++async def _wait_for_tracker_waiter(
++    case: NativeCase,
++    *,
++    excluding: frozenset[int] = frozenset(),
++) -> frozenset[int]:
++    async def observe() -> frozenset[int]:
++        while True:
++            identities = frozenset(case.tracker._waiters)
++            if identities and identities.isdisjoint(excluding):
++                return identities
++            await asyncio.sleep(0)
++
++    return await asyncio.wait_for(observe(), timeout=1.0)
++
++
++@pytest.mark.asyncio
++async def test_open_producing_caller_is_denied_and_unusable_job_scope_can_be_issued(
++    case: NativeCase,
++) -> None:
++    _open(case)
++    binding = _admit(case)
++    lease = case.tracker.enter(binding)
++    try:
++        with pytest.raises(RuntimeError, match="operation_self_join"):
++            case.boundary.require_caller_not_producing(asyncio.current_task())
++    finally:
++        lease.finish_body()
++
++    case.tracker.coverage_failed(code=CoverageFaultCode.SOURCE_CLOSE_UNPROVEN)
++    scope = case.boundary.issue_scope(
++        target=_job(),
++        observation=None,
++        deadline=asyncio.get_running_loop().time() + 1.0,
++    )
++    open_scope = case.boundary.issue_scope(
++        target=_job(),
++        observation=case.authority.state_snapshot(),
++        deadline=asyncio.get_running_loop().time() + 1.0,
++    )
++    assert open_scope.observation is not None and not open_scope.observation.closed
++    for unusable in (scope, open_scope):
++        with pytest.raises((RuntimeError, PermissionError, TypeError)):
++            await case.boundary.drain(unusable)
++
++
++@pytest.mark.asyncio
++async def test_budget_proof_waits_for_suspended_body_and_retained_child(
++    case: NativeCase,
++) -> None:
++    _open(case)
++    binding = _admit(case)
++    lease = case.tracker.enter(binding)
++    retained = asyncio.get_running_loop().create_future()
++    lease.attachments.retain(retained)
++    lease.suspend_body()
++    case.authority.close_and_capture()
++    observed = case.authority.state_snapshot()
++    scope = case.boundary.issue_scope(
++        target=_job(generation=observed.generation),
++        observation=observed,
++        deadline=asyncio.get_running_loop().time() + 1.0,
++    )
++
++    waiter = asyncio.create_task(case.boundary.budget_proof(scope))
++    try:
++        first_waiters = await _wait_for_tracker_waiter(case)
++        assert not waiter.done()
++        lease.resume_body()
++        lease.finish_body()
++        await _wait_for_tracker_waiter(case, excluding=first_waiters)
++        assert not waiter.done()
++        retained.set_result(None)
++        proof = await waiter
++        assert proof.scope is scope
++        proof.require_current(reconciler=case.reconciler)
++        await asyncio.to_thread(proof.require_native_current)
++    finally:
++        if not retained.done():
++            retained.cancel()
++        if not waiter.done():
++            waiter.cancel()
++        await asyncio.gather(waiter, return_exceptions=True)
++
++
++@pytest.mark.asyncio
++async def test_scope_rejects_foreign_boundary_and_copy(case: NativeCase) -> None:
++    observed = case.authority.state_snapshot()
++    scope = case.boundary.issue_scope(
++        target=_job(generation=observed.generation),
++        observation=observed,
++        deadline=asyncio.get_running_loop().time() + 1.0,
++    )
++    copied = copy.copy(scope)
++    assert copied is not scope
++    with pytest.raises(RuntimeError, match="privacy_effect_scope_invalid"):
++        case.boundary.require_current(copied)
++
++    foreign = object.__new__(type(case.boundary))
++    with pytest.raises((AttributeError, RuntimeError, TypeError)):
++        foreign.require_current(scope)
++
++
++@pytest.mark.asyncio
++async def test_issuance_validates_target_observation_shape_and_deadline(case: NativeCase) -> None:
++    loop = asyncio.get_running_loop()
++    closed = case.authority.state_snapshot()
++    _open(case)
++    opened = case.authority.state_snapshot()
++
++    open_scope = case.boundary.issue_scope(
++        target=_job(generation=opened.generation),
++        observation=opened,
++        deadline=loop.time() + 1.0,
++    )
++    assert type(open_scope).__name__ == "PrivacyEffectScope"
++    with pytest.raises((PermissionError, RuntimeError)):
++        case.boundary.require_current(open_scope)
++
++    for malformed in (
++        replace(opened, generation=opened.generation + 1),
++        replace(opened, closed=True),
++    ):
++        with pytest.raises((TypeError, ValueError)):
++            case.boundary.issue_scope(
++                target=_job(),
++                observation=malformed,
++                deadline=loop.time() + 1.0,
++            )
++    with pytest.raises(TypeError, match="privacy_effect_observation_invalid"):
++        case.boundary.issue_scope(
++            target=_job(),
++            observation=PrivacyAuthorityObservation(
++                opened.process_epoch,
++                opened.closed,
++                True,
++                opened.raw_word,
++            ),
++            deadline=loop.time() + 1.0,
++        )
++    for invalid in (True, float("inf"), float("nan")):
++        with pytest.raises(ValueError, match="privacy_effect_deadline_invalid"):
++            case.boundary.issue_scope(
++                target=_job(),
++                observation=None,
++                deadline=invalid,
++            )
++    with pytest.raises(TimeoutError, match="privacy_effect_scope_expired"):
++        case.boundary.issue_scope(
++            target=_job(),
++            observation=None,
++            deadline=loop.time() - 1.0,
++        )
++    expiring = case.boundary.issue_scope(
++        target=_job(generation=opened.generation),
++        observation=opened,
++        deadline=loop.time() + 0.02,
++    )
++    await asyncio.sleep(0.03)
++    with pytest.raises(TimeoutError, match="privacy_effect_scope_expired"):
++        await case.boundary.drain(expiring)
++    with pytest.raises(TypeError, match="privacy_effect_target_invalid"):
++        case.boundary.issue_scope(
++            target=object(),  # type: ignore[arg-type]
++            observation=closed,
++            deadline=loop.time() + 1.0,
++        )
++    with pytest.raises(PermissionError, match="privacy_effect_observation_closed_required"):
++        case.boundary.issue_scope(
++            target=_receipt(opened),
++            observation=opened,
++            deadline=loop.time() + 1.0,
++        )
++    with pytest.raises(PermissionError, match="privacy_effect_observation_closed_required"):
++        case.boundary.issue_scope(
++            target=_receipt(closed),
++            observation=None,
++            deadline=loop.time() + 1.0,
++        )
++
++
++@pytest.mark.asyncio
++async def test_proof_rejects_foreign_reconciler_copy_and_reclosed_generation(
++    case: NativeCase,
++    route_uow_factory: Any,
++    route_clock: Any,
++    catalog: Any,
++    provider_reviews: Any,
++    budget_evidence: Any,
++    provider_route_request: Any,
++) -> None:
++    observed = case.authority.state_snapshot()
++    scope = case.boundary.issue_scope(
++        target=_job(generation=observed.generation),
++        observation=observed,
++        deadline=asyncio.get_running_loop().time() + 1.0,
++    )
++    proof = await case.boundary.budget_proof(scope)
++    with pytest.raises(RuntimeError, match="operation_affinity"):
++        await asyncio.to_thread(case.boundary.require_current, scope)
++    await asyncio.to_thread(proof.require_native_current)
++
++    owner_loop = scope._loop
++    foreign_loop = asyncio.new_event_loop()
++    object.__setattr__(scope, "_loop", foreign_loop)
++    try:
++        with pytest.raises(RuntimeError, match="privacy_effect_scope_loop_invalid"):
++            case.boundary.require_current(scope)
++    finally:
++        object.__setattr__(scope, "_loop", owner_loop)
++        foreign_loop.close()
++
++    foreign = make_native_case(
++        factory=route_uow_factory,
++        clock=route_clock,
++        catalog=catalog,
++        provider_reviews=provider_reviews,
++        budget_evidence=budget_evidence,
++        provider_defaults=load_provider_defaults(Path("config/providers/default.yaml")),
++        route_request=provider_route_request,
++        reachy=_Reachy(),
++    )
++    try:
++        with pytest.raises(RuntimeError, match="privacy_effect_scope_invalid"):
++            foreign.boundary.require_current(scope)
++        with pytest.raises(RuntimeError, match="privacy_global_proof_invalid"):
++            proof.require_current(reconciler=foreign.reconciler)
++        copied = copy.copy(proof)
++        assert copied is not proof
++        with pytest.raises(RuntimeError, match="privacy_global_proof_invalid"):
++            copied.require_current(reconciler=case.reconciler)
++    finally:
++        await foreign.aclose()
++
++    case.authority.reopen_after_verified_owner(observed)
++    case.authority.close_and_capture()
++    assert case.authority.is_closed
++    with pytest.raises((PermissionError, RuntimeError)):
++        case.boundary.require_current(scope)
++    with pytest.raises((PermissionError, RuntimeError)):
++        proof.require_current(reconciler=case.reconciler)
++    with pytest.raises((PermissionError, RuntimeError)):
++        await asyncio.to_thread(proof.require_native_current)
++
++
++@pytest.mark.asyncio
++async def test_boundary_retains_exact_accounting_owners_and_rejects_graph_drift(
++    case: NativeCase,
++) -> None:
++    observed = case.authority.state_snapshot()
++    scope = case.boundary.issue_scope(
++        target=_job(generation=observed.generation),
++        observation=observed,
++        deadline=asyncio.get_running_loop().time() + 1.0,
++    )
++    assert case.boundary._guard is case.core.budget_guard
++    assert case.boundary._uow_factory is case.core.sqlcipher_uow_factory
++
++    original_tracker = case.core.operations
++    case.core.operations = PrivacyOperationTracker(case.authority)
++    try:
++        with pytest.raises(RuntimeError, match="privacy_reconciliation_composition_invalid"):
++            case.boundary.require_current(scope)
++    finally:
++        case.core.operations = original_tracker
++
++    original_guard = case.core.budget_guard
++    case.core.budget_guard = object()
++    try:
++        with pytest.raises(RuntimeError, match="privacy_reconciliation_composition_invalid"):
++            case.boundary.require_current(scope)
++    finally:
++        case.core.budget_guard = original_guard
++
++    original_uow = case.core.sqlcipher_uow_factory
++    case.core.sqlcipher_uow_factory = object()
++    try:
++        with pytest.raises(RuntimeError, match="privacy_reconciliation_composition_invalid"):
++            case.boundary.require_current(scope)
++    finally:
++        case.core.sqlcipher_uow_factory = original_uow
++
++
++@pytest.mark.asyncio
++async def test_composition_rejects_foreign_graph_owners(
++    case: NativeCase,
++    route_uow_factory: Any,
++    route_clock: Any,
++    catalog: Any,
++    provider_reviews: Any,
++    budget_evidence: Any,
++    provider_route_request: Any,
++) -> None:
++    foreign = make_native_case(
++        factory=route_uow_factory,
++        clock=route_clock,
++        catalog=catalog,
++        provider_reviews=provider_reviews,
++        budget_evidence=budget_evidence,
++        provider_defaults=load_provider_defaults(Path("config/providers/default.yaml")),
++        route_request=provider_route_request,
++        reachy=_Reachy(),
++    )
++    boundary_type = type(case.boundary)
++    try:
++        attempts = (
++            {
++                "core": foreign.core,
++                "sessions": case.sessions,
++                "coordinator": case.coordinator,
++                "reconciler": case.reconciler,
++            },
++            {
++                "core": case.core,
++                "sessions": foreign.sessions,
++                "coordinator": case.coordinator,
++                "reconciler": case.reconciler,
++            },
++            {
++                "core": case.core,
++                "sessions": case.sessions,
++                "coordinator": foreign.coordinator,
++                "reconciler": case.reconciler,
++            },
++            {
++                "core": case.core,
++                "sessions": case.sessions,
++                "coordinator": case.coordinator,
++                "reconciler": foreign.reconciler,
++            },
++        )
++        for attempt in attempts:
++            with pytest.raises((TypeError, RuntimeError)):
++                boundary_type.from_production_core(**attempt)
++    finally:
++        await foreign.aclose()
++
++
++def test_composition_rejects_foreign_guard_uow_authority_and_unbound_tracker(
++    case: NativeCase,
++) -> None:
++    boundary_type = type(case.boundary)
++
++    original_guard = case.reconciler._guard
++    case.reconciler._guard = object()
++    try:
++        with pytest.raises((TypeError, RuntimeError)):
++            boundary_type.from_production_core(
++                core=case.core,
++                sessions=case.sessions,
++                coordinator=case.coordinator,
++                reconciler=case.reconciler,
++            )
++    finally:
++        case.reconciler._guard = original_guard
++
++    original_uow = case.reconciler._uow_factory
++    case.reconciler._uow_factory = object()
++    try:
++        with pytest.raises((TypeError, RuntimeError)):
++            boundary_type.from_production_core(
++                core=case.core,
++                sessions=case.sessions,
++                coordinator=case.coordinator,
++                reconciler=case.reconciler,
++            )
++    finally:
++        case.reconciler._uow_factory = original_uow
++
++    original_authority = case.coordinator._privacy_authority
++    case.coordinator._privacy_authority = PrivacyAuthorityStore(uuid4())
++    try:
++        with pytest.raises((TypeError, RuntimeError)):
++            boundary_type.from_production_core(
++                core=case.core,
++                sessions=case.sessions,
++                coordinator=case.coordinator,
++                reconciler=case.reconciler,
++            )
++    finally:
++        case.coordinator._privacy_authority = original_authority
++
++    original_tracker = case.core.operations
++    case.core.operations = PrivacyOperationTracker(None)
++    try:
++        with pytest.raises((TypeError, RuntimeError)):
++            boundary_type.from_production_core(
++                core=case.core,
++                sessions=case.sessions,
++                coordinator=case.coordinator,
++                reconciler=case.reconciler,
++            )
++    finally:
++        case.core.operations = original_tracker
+
+diff --git a/tests/integration/privacy/global_reconciliation_support.py b/tests/integration/privacy/global_reconciliation_support.py
+new file mode 100644
+index 0000000..ec5cc0e
+--- /dev/null
++++ b/tests/integration/privacy/global_reconciliation_support.py
+@@ -0,0 +1,115 @@
++from __future__ import annotations
++
++import asyncio
++from dataclasses import dataclass
++from typing import TYPE_CHECKING, Any
++from uuid import uuid4
++
++from tuntun_core.bootstrap.container import CoreContainer
++from tuntun_core.services.budget.reconciler import ExpiredBudgetReconciler
++from tuntun_core.services.privacy.authority_store import PrivacyAuthorityStore
++from tuntun_core.services.privacy.operation_lifetime import PrivacyOperationTracker
++from tuntun_core.services.providers.route_authorization import RouteAuthorizationService
++from tuntun_core.services.sessions.manager import SessionManager
++from tuntun_core.services.sessions.turn_coordinator import TurnCoordinator
++
++if TYPE_CHECKING:
++    from tuntun_core.services.privacy.reconciliation_boundary import (
++        PrivacyReconciliationBoundary,
++    )
++
++
++@dataclass(frozen=True, slots=True)
++class NativeCase:
++    core: CoreContainer
++    authority: PrivacyAuthorityStore
++    tracker: PrivacyOperationTracker
++    sessions: SessionManager
++    coordinator: TurnCoordinator
++    reconciler: ExpiredBudgetReconciler
++    boundary: PrivacyReconciliationBoundary
++
++    async def aclose(self) -> None:
++        current = asyncio.current_task()
++        for _ in range(4):
++            owned = {
++                *self.sessions._operations.values(),
++                *self.coordinator._background,
++                *self.coordinator._cancelling.values(),
++                *(task for tasks in self.coordinator._tasks.values() for task in tasks),
++                *(
++                    task
++                    for tasks in self.coordinator._reconciliation_tasks.values()
++                    for task in tasks
++                ),
++            }
++            live = tuple(
++                task for task in owned if task is not current and not asyncio.Future.done(task)
++            )
++            if not live:
++                return
++            for task in live:
++                task.cancel()
++            await asyncio.gather(*live, return_exceptions=True)
++        raise RuntimeError("native_case_owned_work_live")
++
++
++def make_native_case(
++    *,
++    factory: Any,
++    clock: Any,
++    catalog: Any,
++    provider_reviews: Any,
++    budget_evidence: Any,
++    provider_defaults: Any,
++    route_request: Any,
++    reachy: Any,
++) -> NativeCase:
++    from tuntun_core.services.privacy.reconciliation_boundary import (
++        PrivacyReconciliationBoundary,
++    )
++
++    from tests.fixtures.provider_routes import PrerequisitesFake
++
++    authority = PrivacyAuthorityStore(uuid4())
++    tracker = PrivacyOperationTracker(authority)
++    authorizer = RouteAuthorizationService(
++        factory,
++        PrerequisitesFake(route_request),
++        clock,
++        privacy_authority=authority,
++    )
++    core = CoreContainer(
++        sqlcipher_uow_factory=factory,
++        clock=clock,
++        route_authorizer=authorizer,
++        price_catalog=catalog,
++        provider_reviews=provider_reviews,
++        budget_evidence=budget_evidence,
++        provider_defaults=provider_defaults,
++        operations=tracker,
++    )
++    reconciler = ExpiredBudgetReconciler(factory, clock, core.budget_guard)
++    coordinator = TurnCoordinator(
++        core.budget_guard,
++        reachy,
++        clock,
++        privacy_authority=authority,
++        operations=tracker,
++    )
++    sessions = SessionManager(coordinator)
++    boundary = PrivacyReconciliationBoundary.from_production_core(
++        core=core,
++        sessions=sessions,
++        coordinator=coordinator,
++        reconciler=reconciler,
++    )
++    return NativeCase(
++        core=core,
++        authority=authority,
++        tracker=tracker,
++        sessions=sessions,
++        coordinator=coordinator,
++        reconciler=reconciler,
++        boundary=boundary,
++    )
+
+

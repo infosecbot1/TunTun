@@ -1,0 +1,868 @@
+--- /private/tmp/tuntun-overview-lifecycle-boundaries.mg3EeB/before.py	2026-09-25 05:59:47
++++ tests/integration/storage/test_owner_overview_snapshots.py	2026-09-25 06:02:43
+@@ -2,6 +2,8 @@
+ 
+ import asyncio
+ import base64
++from collections.abc import AsyncIterator
++from contextlib import asynccontextmanager
+ from dataclasses import replace
+ from datetime import timedelta
+ from types import SimpleNamespace
+@@ -17,8 +19,14 @@
+     AuthenticationResponse,
+ )
+ from tuntun_core.adapters.sqlcipher import owner_overview_snapshots as snapshots
++from tuntun_core.adapters.sqlcipher.action_claim_repositories import (
++    action_claim_repository_facades,
++)
+ from tuntun_core.adapters.sqlcipher.action_proposal_crypto import ActionProposalCrypto
+-from tuntun_core.adapters.sqlcipher.action_repositories import action_repository_facades
++from tuntun_core.adapters.sqlcipher.action_repositories import (
++    action_receipt_repository_facades,
++    action_repository_facades,
++)
+ from tuntun_core.adapters.sqlcipher.approval_evidence import ApprovalEvidenceRepository
+ from tuntun_core.adapters.sqlcipher.data_lifecycle import (
+     _close_profile_deletion_inventories,
+@@ -47,10 +55,9 @@
+ from tuntun_core.services.transactions.mutation_scope import AtomicMutationScope
+ 
+ from tests.fixtures.owner_lockout_custody import owner_original, owner_sync_connection
++from tests.integration.actions import test_action_repository as repository_support
+ from tests.integration.actions import test_external_execution as external_support
+ from tests.integration.actions.test_action_repository import (
+-    _claim_factory,
+-    _confirmed_consumed_grant,
+     _persisted,
+     _proposal_authority_service,
+     _receipt,
+@@ -78,6 +85,23 @@
+     )
+ 
+ 
++class _AcceptedProposalMutationScope:
++    """Bind a real proposal facade inside the real atomic scope's own original."""
++
++    def __init__(self, factory: Any) -> None:
++        self._delegate = AtomicMutationScope(factory)
++        self._proposal_descriptor = action_repository_facades()["action_proposals"]
++
++    @asynccontextmanager
++    async def open(self) -> AsyncIterator[Any]:
++        async with self._delegate.open() as uow:
++            uow.action_proposals = self._proposal_descriptor.bind(uow)
++            yield uow
++
++    def require_active_uow(self) -> Any:
++        return self._delegate.require_active_uow()
++
++
+ class _ChronologyMapper:
+     def __init__(self, mapped: MappedOwnerMutation) -> None:
+         self.mapped = mapped
+@@ -712,191 +736,232 @@
+     await _canonical_await(rt.factory, exercise())
+ 
+ 
+-async def test_open_preparation_counts_until_exact_expiry(metadata_runtime) -> None:
+-    rt = metadata_runtime
+-    rt.factory.register_repository_facades(action_repository_facades())
+-    async with rt.factory() as uow:
+-        _, prepared = await _prepared_pair(rt, uow, 1)
+-        await uow.commit()
+-    async with rt.factory() as uow:
+-        before = await uow.run_sync(
+-            lambda tx: select_owner_overview(tx, rt.household, rt.clock.now())
+-        )
+-        exact = await uow.run_sync(
+-            lambda tx: select_owner_overview(tx, rt.household, prepared.expires_at)
+-        )
+-        await uow.rollback()
+-    before_snapshot = overview_snapshot_from_data(before)
+-    exact_snapshot = overview_snapshot_from_data(exact)
+-    assert before_snapshot.pending_operation_count == 1
+-    assert before_snapshot.next_operation_change_at == prepared.expires_at
+-    assert exact_snapshot.pending_operation_count == 0
+-    assert exact_snapshot.next_operation_change_at is None
++@pytest.mark.parametrize("lockout_case", ["identity_base"], indirect=True)
++async def test_open_preparation_counts_until_exact_expiry(persona_metadata_runtime) -> None:
++    rt = persona_metadata_runtime
+ 
++    async def exercise() -> None:
++        async with owner_original(rt.factory) as uow:
++            uow.action_proposals = action_repository_facades()["action_proposals"].bind(uow)
++            _, prepared = await _prepared_pair(rt, uow, 1)
++            await uow.commit()
++        async with owner_original(rt.factory) as uow:
++            before = await uow.run_sync(
++                lambda tx: select_owner_overview(tx, rt.household, rt.clock.now())
++            )
++            exact = await uow.run_sync(
++                lambda tx: select_owner_overview(tx, rt.household, prepared.expires_at)
++            )
++            await uow.rollback()
++        before_snapshot = overview_snapshot_from_data(before)
++        exact_snapshot = overview_snapshot_from_data(exact)
++        assert before_snapshot.pending_operation_count == 1
++        assert before_snapshot.next_operation_change_at == prepared.expires_at
++        assert exact_snapshot.pending_operation_count == 0
++        assert exact_snapshot.next_operation_change_at is None
+ 
+-async def test_terminal_preparation_is_excluded(metadata_runtime) -> None:
+-    rt = metadata_runtime
+-    rt.factory.register_repository_facades(action_repository_facades())
+-    async with rt.factory() as uow:
+-        _, prepared = await _prepared_pair(rt, uow, 1)
+-        await uow.commit()
+-    async with rt.factory() as uow:
+-        assert (
+-            await uow.prepared_mutations.expire_stale_in_uow(now=prepared.expires_at, limit=10) == 1
+-        )
+-        await uow.commit()
+-    async with rt.factory() as uow:
+-        data = await uow.run_sync(
+-            lambda tx: select_owner_overview(tx, rt.household, prepared.expires_at)
+-        )
+-        await uow.rollback()
+-    assert overview_snapshot_from_data(data).pending_operation_count == 0
++    await _canonical_await(rt.factory, exercise())
+ 
+ 
+-async def test_old_revoked_session_operation_remains_visible(metadata_runtime) -> None:
+-    rt = metadata_runtime
+-    rt.factory.register_repository_facades(action_repository_facades())
+-    async with rt.factory() as uow:
+-        await _prepared_pair(rt, uow, 1)
+-        await uow.commit()
+-    with rt.engine.begin() as connection:
+-        connection.exec_driver_sql(
+-            "UPDATE admin_sessions SET revoked_at=? WHERE id=?",
+-            (
+-                utc_storage(rt.clock.now()),
+-                str(rt.context.principal.admin_session_id),
+-            ),
+-        )
+-    async with rt.factory() as uow:
+-        data = await uow.run_sync(
+-            lambda tx: select_owner_overview(tx, rt.household, rt.clock.now())
+-        )
+-        await uow.rollback()
+-    assert overview_snapshot_from_data(data).pending_operation_count == 1
++@pytest.mark.parametrize("lockout_case", ["identity_base"], indirect=True)
++async def test_terminal_preparation_is_excluded(persona_metadata_runtime) -> None:
++    rt = persona_metadata_runtime
+ 
++    async def exercise() -> None:
++        async with owner_original(rt.factory) as uow:
++            uow.action_proposals = action_repository_facades()["action_proposals"].bind(uow)
++            _, prepared = await _prepared_pair(rt, uow, 1)
++            await uow.commit()
++        async with owner_original(rt.factory) as uow:
++            assert (
++                await uow.prepared_mutations.expire_stale_in_uow(now=prepared.expires_at, limit=10)
++                == 1
++            )
++            await uow.commit()
++        async with owner_original(rt.factory) as uow:
++            data = await uow.run_sync(
++                lambda tx: select_owner_overview(tx, rt.household, prepared.expires_at)
++            )
++            await uow.rollback()
++        assert overview_snapshot_from_data(data).pending_operation_count == 0
+ 
+-@pytest.mark.parametrize("count", [128, 129])
+-async def test_pending_operation_public_bound(metadata_runtime, count: int) -> None:
+-    rt = metadata_runtime
+-    rt.factory.register_repository_facades(action_repository_facades())
+-    async with rt.factory() as uow:
+-        for sequence in range(count):
+-            await _prepared_pair(rt, uow, sequence)
+-        await uow.commit()
+-    async with rt.factory() as uow:
+-        if count == 129:
+-            with pytest.raises(ValueError, match="pending_limit"):
+-                await uow.run_sync(
+-                    lambda tx: select_owner_overview(tx, rt.household, rt.clock.now())
+-                )
+-        else:
++    await _canonical_await(rt.factory, exercise())
++
++
++@pytest.mark.parametrize("lockout_case", ["identity_base"], indirect=True)
++async def test_old_revoked_session_operation_remains_visible(persona_metadata_runtime) -> None:
++    rt = persona_metadata_runtime
++
++    async def exercise() -> None:
++        async with owner_original(rt.factory) as uow:
++            uow.action_proposals = action_repository_facades()["action_proposals"].bind(uow)
++            await _prepared_pair(rt, uow, 1)
++            await uow.commit()
++
++        def revoke_session(connection: Any) -> None:
++            connection.exec_driver_sql(
++                "UPDATE admin_sessions SET revoked_at=? WHERE id=?",
++                (
++                    utc_storage(rt.clock.now()),
++                    str(rt.context.principal.admin_session_id),
++                ),
++            )
++
++        await _canonical_sql(rt.factory, revoke_session, commit=True)
++        async with owner_original(rt.factory) as uow:
+             data = await uow.run_sync(
+                 lambda tx: select_owner_overview(tx, rt.household, rt.clock.now())
+             )
+-            assert overview_snapshot_from_data(data).pending_operation_count == 128
+-        await uow.rollback()
++            await uow.rollback()
++        assert overview_snapshot_from_data(data).pending_operation_count == 1
+ 
++    await _canonical_await(rt.factory, exercise())
+ 
+-async def test_elapsed_open_rows_are_validated_but_not_counted(metadata_runtime) -> None:
+-    rt = metadata_runtime
+-    rt.factory.register_repository_facades(action_repository_facades())
+-    async with rt.factory() as uow:
+-        for sequence in range(129):
+-            await _prepared_pair(rt, uow, sequence)
+-        await uow.commit()
+-    observed = rt.clock.now() + timedelta(minutes=5)
+-    async with rt.factory() as uow:
+-        data = await uow.run_sync(lambda tx: select_owner_overview(tx, rt.household, observed))
+-        await uow.rollback()
+-    result = overview_snapshot_from_data(data)
+-    assert result.pending_operation_count == 0
+-    assert result.next_operation_change_at is None
+ 
++@pytest.mark.parametrize("lockout_case", ["identity_base"], indirect=True)
++@pytest.mark.parametrize("count", [128, 129])
++async def test_pending_operation_public_bound(persona_metadata_runtime, count: int) -> None:
++    rt = persona_metadata_runtime
+ 
++    async def exercise() -> None:
++        async with owner_original(rt.factory) as uow:
++            uow.action_proposals = action_repository_facades()["action_proposals"].bind(uow)
++            for sequence in range(count):
++                await _prepared_pair(rt, uow, sequence)
++            await uow.commit()
++        async with owner_original(rt.factory) as uow:
++            if count == 129:
++                with pytest.raises(ValueError, match="pending_limit"):
++                    await uow.run_sync(
++                        lambda tx: select_owner_overview(tx, rt.household, rt.clock.now())
++                    )
++            else:
++                data = await uow.run_sync(
++                    lambda tx: select_owner_overview(tx, rt.household, rt.clock.now())
++                )
++                assert overview_snapshot_from_data(data).pending_operation_count == 128
++            await uow.rollback()
++
++    await _canonical_await(rt.factory, exercise())
++
++
++@pytest.mark.parametrize("lockout_case", ["identity_base"], indirect=True)
++async def test_elapsed_open_rows_are_validated_but_not_counted(persona_metadata_runtime) -> None:
++    rt = persona_metadata_runtime
++
++    async def exercise() -> None:
++        async with owner_original(rt.factory) as uow:
++            uow.action_proposals = action_repository_facades()["action_proposals"].bind(uow)
++            for sequence in range(129):
++                await _prepared_pair(rt, uow, sequence)
++            await uow.commit()
++        observed = rt.clock.now() + timedelta(minutes=5)
++        async with owner_original(rt.factory) as uow:
++            data = await uow.run_sync(lambda tx: select_owner_overview(tx, rt.household, observed))
++            await uow.rollback()
++        result = overview_snapshot_from_data(data)
++        assert result.pending_operation_count == 0
++        assert result.next_operation_change_at is None
++
++    await _canonical_await(rt.factory, exercise())
++
++
++@pytest.mark.parametrize("lockout_case", ["identity_base"], indirect=True)
+ async def test_internal_inspection_boundary_is_4096_not_public_pending_bound(
+-    metadata_runtime,
++    persona_metadata_runtime,
+ ) -> None:
+-    rt = metadata_runtime
+-    rt.factory.register_repository_facades(action_repository_facades())
+-    async with rt.factory() as uow:
+-        proposal, prepared = await _prepared_pair(rt, uow, 1)
+-        await uow.commit()
++    rt = persona_metadata_runtime
+ 
+-    def clone_rows(count: int) -> None:
+-        with rt.engine.begin() as connection:
+-            proposal_row = dict(
+-                connection.exec_driver_sql(
+-                    "SELECT * FROM action_proposals WHERE id=?",
+-                    (str(proposal.proposal_id),),
++    async def exercise() -> None:
++        async with owner_original(rt.factory) as uow:
++            uow.action_proposals = action_repository_facades()["action_proposals"].bind(uow)
++            proposal, prepared = await _prepared_pair(rt, uow, 1)
++            await uow.commit()
++
++        async def clone_rows(count: int) -> None:
++            def insert_clones(connection: Any) -> None:
++                proposal_row = dict(
++                    connection.exec_driver_sql(
++                        "SELECT * FROM action_proposals WHERE id=?",
++                        (str(proposal.proposal_id),),
++                    )
++                    .mappings()
++                    .one()
+                 )
+-                .mappings()
+-                .one()
+-            )
+-            prepared_row = dict(
+-                connection.exec_driver_sql(
+-                    "SELECT * FROM prepared_mutations WHERE id=?", (str(prepared.id),)
++                prepared_row = dict(
++                    connection.exec_driver_sql(
++                        "SELECT * FROM prepared_mutations WHERE id=?", (str(prepared.id),)
++                    )
++                    .mappings()
++                    .one()
+                 )
+-                .mappings()
+-                .one()
+-            )
+-            proposal_writable = {
+-                row[1]
+-                for row in connection.exec_driver_sql("PRAGMA table_xinfo(action_proposals)")
+-                if row[6] == 0
+-            }
+-            prepared_writable = {
+-                row[1]
+-                for row in connection.exec_driver_sql("PRAGMA table_xinfo(prepared_mutations)")
+-                if row[6] == 0
+-            }
+-            proposal_columns = tuple(
+-                column for column in proposal_row if column in proposal_writable
+-            )
+-            prepared_columns = tuple(
+-                column for column in prepared_row if column in prepared_writable
+-            )
+-            proposal_values: list[tuple[object, ...]] = []
+-            prepared_values: list[tuple[object, ...]] = []
+-            for _ in range(count):
+-                proposal_id, prepared_id, idempotency_key = uuid4(), uuid4(), uuid4()
+-                proposal_copy = proposal_row | {
+-                    "id": str(proposal_id),
+-                    "idempotency_key": str(idempotency_key),
++                proposal_writable = {
++                    row[1]
++                    for row in connection.exec_driver_sql("PRAGMA table_xinfo(action_proposals)")
++                    if row[6] == 0
+                 }
+-                prepared_copy = prepared_row | {
+-                    "id": str(prepared_id),
+-                    "proposal_id": str(proposal_id),
+-                    "idempotency_key": str(idempotency_key),
++                prepared_writable = {
++                    row[1]
++                    for row in connection.exec_driver_sql("PRAGMA table_xinfo(prepared_mutations)")
++                    if row[6] == 0
+                 }
+-                proposal_values.append(tuple(proposal_copy[column] for column in proposal_columns))
+-                prepared_values.append(tuple(prepared_copy[column] for column in prepared_columns))
+-            connection.exec_driver_sql(
+-                f"INSERT INTO action_proposals ({','.join(proposal_columns)}) "
+-                f"VALUES ({','.join('?' for _ in proposal_columns)})",
+-                proposal_values,
+-            )
+-            connection.exec_driver_sql(
+-                f"INSERT INTO prepared_mutations ({','.join(prepared_columns)}) "
+-                f"VALUES ({','.join('?' for _ in prepared_columns)})",
+-                prepared_values,
+-            )
++                proposal_columns = tuple(
++                    column for column in proposal_row if column in proposal_writable
++                )
++                prepared_columns = tuple(
++                    column for column in prepared_row if column in prepared_writable
++                )
++                proposal_values: list[tuple[object, ...]] = []
++                prepared_values: list[tuple[object, ...]] = []
++                for _ in range(count):
++                    proposal_id, prepared_id, idempotency_key = uuid4(), uuid4(), uuid4()
++                    proposal_copy = proposal_row | {
++                        "id": str(proposal_id),
++                        "idempotency_key": str(idempotency_key),
++                    }
++                    prepared_copy = prepared_row | {
++                        "id": str(prepared_id),
++                        "proposal_id": str(proposal_id),
++                        "idempotency_key": str(idempotency_key),
++                    }
++                    proposal_values.append(
++                        tuple(proposal_copy[column] for column in proposal_columns)
++                    )
++                    prepared_values.append(
++                        tuple(prepared_copy[column] for column in prepared_columns)
++                    )
++                connection.exec_driver_sql(
++                    f"INSERT INTO action_proposals ({','.join(proposal_columns)}) "
++                    f"VALUES ({','.join('?' for _ in proposal_columns)})",
++                    proposal_values,
++                )
++                connection.exec_driver_sql(
++                    f"INSERT INTO prepared_mutations ({','.join(prepared_columns)}) "
++                    f"VALUES ({','.join('?' for _ in prepared_columns)})",
++                    prepared_values,
++                )
+ 
+-    clone_rows(4095)
+-    async with rt.factory() as uow:
+-        bounded = await uow.run_sync(
+-            lambda tx: select_owner_overview(tx, rt.household, prepared.expires_at)
+-        )
+-        await uow.rollback()
+-    assert overview_snapshot_from_data(bounded).pending_operation_count == 0
+-    clone_rows(1)
+-    async with rt.factory() as uow:
+-        with pytest.raises(ValueError, match="inspection_limit"):
+-            await uow.run_sync(
++            await _canonical_sql(rt.factory, insert_clones, commit=True)
++
++        await clone_rows(4095)
++        async with owner_original(rt.factory) as uow:
++            bounded = await uow.run_sync(
+                 lambda tx: select_owner_overview(tx, rt.household, prepared.expires_at)
+             )
+-        await uow.rollback()
++            await uow.rollback()
++        assert overview_snapshot_from_data(bounded).pending_operation_count == 0
++        await clone_rows(1)
++        async with owner_original(rt.factory) as uow:
++            with pytest.raises(ValueError, match="inspection_limit"):
++                await uow.run_sync(
++                    lambda tx: select_owner_overview(tx, rt.household, prepared.expires_at)
++                )
++            await uow.rollback()
+ 
++    await _canonical_await(rt.factory, exercise())
+ 
++
++@pytest.mark.parametrize("lockout_case", ["identity_base"], indirect=True)
+ @pytest.mark.parametrize(
+     "terminal_graph",
+     [
+@@ -908,16 +973,59 @@
+     ],
+ )
+ async def test_external_pending_is_retained_after_preparation_expiry(
+-    metadata_runtime, terminal_graph: str
++    persona_metadata_runtime, terminal_graph: str
+ ) -> None:
+-    rt = metadata_runtime
+-    factory, authentication = _claim_factory(rt.engine)
+-    try:
+-        async with factory() as uow:
++    rt = persona_metadata_runtime
++    authentication = rt.base.services.authentication
++    authority = _proposal_authority_service(rt.factory, rt.clock, authentication)
++    facades = dict(action_repository_facades())
++    facades.update(action_receipt_repository_facades(repository_support._receipt_authenticator()))
++    facades.update(
++        action_claim_repository_facades(repository_support._claim_authenticator(), authority)
++    )
++
++    def bind_repositories(uow: Any) -> None:
++        for name, descriptor in facades.items():
++            setattr(uow, name, descriptor.bind(uow))
++
++    async def exercise() -> None:
++        async with owner_original(rt.factory) as uow:
++            bind_repositories(uow)
+             proposal, prepared = await _prepared_pair(rt, uow, 1)
+             await uow.commit()
+-        grant_id = await _confirmed_consumed_grant(factory, authentication, proposal)
+-        async with factory() as uow:
++        if proposal.subject_id is None:
++            raise AssertionError("claim tests require a subject-bound proposal")
++        binding = proposal.binding_projection()
++        challenge = await authentication.start(
++            AuthenticationRequest(
++                subject_id=proposal.subject_id,
++                binding=binding,
++                requested_assurance=AssuranceLevel.CONFIRMED,
++            )
++        )
++        grant = await authentication.verify(
++            AuthenticationResponse(
++                challenge_id=challenge.challenge_id,
++                response="CONFIRM",
++                occurred_at=rt.clock.now(),
++            )
++        )
++        async with owner_original(rt.factory) as uow:
++            bind_repositories(uow)
++            context = await authentication.consume_in_uow(
++                uow,
++                grant.grant_id,
++                proposal.binding_projection(),
++            )
++            await uow.commit()
++        if context.grant_id is None:
++            raise AssertionError("confirmed grant must be grant-backed")
++        grant_id = context.grant_id
++        assert context.consumed_at < grant.expires_at < prepared.expires_at
++        rt.clock.advance(grant.expires_at - rt.clock.now() + timedelta(seconds=1))
++        assert grant.expires_at < rt.clock.now() < prepared.expires_at
++        async with owner_original(rt.factory) as uow:
++            bind_repositories(uow)
+             claim, created = await uow.action_execution_claims.claim(
+                 proposal_id=proposal.proposal_id,
+                 grant_id=grant_id,
+@@ -934,7 +1042,8 @@
+             )
+             await uow.commit()
+         observed = prepared.expires_at + timedelta(seconds=1)
+-        async with factory() as uow:
++        async with owner_original(rt.factory) as uow:
++            bind_repositories(uow)
+             data = await uow.run_sync(lambda tx: select_owner_overview(tx, rt.household, observed))
+             await uow.rollback()
+         result = overview_snapshot_from_data(data)
+@@ -942,7 +1051,8 @@
+         assert result.next_operation_change_at is None
+ 
+         if terminal_graph != "executed":
+-            async with factory() as uow:
++            async with owner_original(rt.factory) as uow:
++                bind_repositories(uow)
+                 if terminal_graph.startswith("settled"):
+                     await uow.action_execution_claims.mark_sent(
+                         claim.claim_id, rt.clock.now() + timedelta(milliseconds=500)
+@@ -971,24 +1081,30 @@
+                     )
+                 await uow.commit()
+             if terminal_graph.endswith("expired"):
+-                with rt.engine.connect() as connection:
++
++                def read_expired(connection: Any) -> tuple[Any, ...]:
+                     expired_status = connection.exec_driver_sql(
+                         "SELECT status FROM action_proposals WHERE id=?",
+                         (str(proposal.proposal_id),),
+                     ).scalar_one()
+                     legacy_event_rows = tuple(
+-                        connection.exec_driver_sql(
++                        tuple(row)
++                        for row in connection.exec_driver_sql(
+                             "SELECT record_kind,payload,key_id,mac "
+                             "FROM action_approval_event_evidence WHERE request_id=?",
+                             (str(proposal.proposal_id),),
+                         )
+                     )
++                    return expired_status, legacy_event_rows
++
++                expired_status, legacy_event_rows = await _canonical_sql(rt.factory, read_expired)
+                 assert expired_status == "expired"
+                 # `_prepared_pair` is intentionally a canonical format-0 fixture. The profile
+                 # selector still expires its externally claimed action, while closure history
+                 # must not fabricate a request or backfill an event for it.
+                 assert legacy_event_rows == ()
+-            async with factory() as uow:
++            async with owner_original(rt.factory) as uow:
++                bind_repositories(uow)
+                 revoked_data = await uow.run_sync(
+                     lambda tx: select_owner_overview(tx, rt.household, observed)
+                 )
+@@ -1000,7 +1116,8 @@
+ 
+         sent_at = rt.clock.now() + timedelta(seconds=1)
+         receipt = _receipt(proposal, occurred_at=sent_at + timedelta(seconds=1))
+-        async with factory() as uow:
++        async with owner_original(rt.factory) as uow:
++            bind_repositories(uow)
+             await uow.action_execution_claims.mark_sent(claim.claim_id, sent_at)
+             await uow.action_receipts.add_or_get_exact(receipt)
+             await uow.action_execution_claims.mark_succeeded(
+@@ -1010,7 +1127,8 @@
+             )
+             await uow.action_proposals.mark_executed(proposal.proposal_id, receipt.receipt_id)
+             await uow.commit()
+-        async with factory() as uow:
++        async with owner_original(rt.factory) as uow:
++            bind_repositories(uow)
+             completed_data = await uow.run_sync(
+                 lambda tx: select_owner_overview(tx, rt.household, observed)
+             )
+@@ -1019,17 +1137,27 @@
+         assert completed.pending_operation_count == 1
+         assert completed.next_operation_change_at is None
+ 
+-        async with factory() as uow:
+-            other_proposal, _ = await _prepared_pair(rt, uow, 2)
++        async with owner_original(rt.factory) as uow:
++            bind_repositories(uow)
++            other_proposal, other_prepared = await _prepared_pair(
++                rt,
++                uow,
++                2,
++                expires_delta=prepared.expires_at - rt.clock.now(),
++            )
++            assert other_prepared.expires_at == prepared.expires_at
+             await uow.commit()
+-        async with factory() as uow:
++        async with owner_original(rt.factory) as uow:
++            bind_repositories(uow)
+             assert await uow.prepared_mutations.expire_stale_in_uow(now=observed, limit=10) == 1
+             await uow.commit()
+-        async with factory() as uow:
++        async with owner_original(rt.factory) as uow:
++            bind_repositories(uow)
+             other_receipt = _receipt(other_proposal, occurred_at=sent_at + timedelta(seconds=2))
+             await uow.action_receipts.add_or_get_exact(other_receipt)
+             await uow.commit()
+-        with rt.engine.begin() as connection:
++
++        def corrupt_completion(connection: Any) -> None:
+             connection.exec_driver_sql(
+                 "UPDATE action_execution_claims SET receipt_id=? WHERE id=?",
+                 (str(other_receipt.receipt_id), str(claim.claim_id)),
+@@ -1038,121 +1166,135 @@
+                 "UPDATE action_proposals SET execution_receipt_id=? WHERE id=?",
+                 (str(other_receipt.receipt_id), str(proposal.proposal_id)),
+             )
+-        async with factory() as uow:
++
++        await _canonical_sql(rt.factory, corrupt_completion, commit=True)
++        async with owner_original(rt.factory) as uow:
++            bind_repositories(uow)
+             with pytest.raises(ValueError, match="external_completion_invalid"):
+                 await uow.run_sync(lambda tx: select_owner_overview(tx, rt.household, observed))
+             await uow.rollback()
+-    finally:
+-        await factory.aclose()
+ 
++    await _canonical_await(rt.factory, exercise())
+ 
++
++@pytest.mark.parametrize("lockout_case", ["identity_base"], indirect=True)
+ async def test_actual_writer_allows_later_proposal_creation_and_longer_expiry(
+-    metadata_runtime,
++    persona_metadata_runtime,
+ ) -> None:
+-    rt = metadata_runtime
+-    rt.factory.register_repository_facades(action_repository_facades())
+-    idempotency_key = uuid4()
+-    persisted = _persisted(
+-        rt.household,
+-        rt.owner,
+-        rt.context.principal.admin_session_id,
+-        idempotency_key=idempotency_key,
+-        timer_id=uuid4(),
+-        created_at=rt.clock.now(),
+-        expires_at=rt.clock.now() + timedelta(minutes=10),
+-    )
+-    crypto = ActionProposalCrypto(bytes(range(32)), source_key_id="action-parameters-root-test-v1")
+-    validated = crypto.open(
+-        persisted.encrypted_draft,
+-        household_id=rt.household,
+-        proposal_id=persisted.proposal_id,
+-    )
+-    proposal_context = ProposalContext(
+-        household_id=rt.household,
+-        subject_id=rt.owner,
+-        actor_subject_id=rt.owner,
+-        session_id=rt.context.principal.admin_session_id,
+-        turn_id=validated.binding.turn_id,
+-    )
+-    claim_authority = _proposal_authority_service(rt.factory, rt.clock, object())
+-    proposals = claim_authority._proposals
+-    proposals._audit = _RecordingAudit()
+-    proposals._audit_mapper = _ProposalAuditMapper()
+-    source_receipts = AuditActionSourceReceiptService(
+-        chain_key_id=rt.keys.audit_chain.key_id,
+-        chain_root=rt.keys.audit_chain.root_key,
+-        payload_key_id=rt.keys.audit_payload.key_id,
+-        payload_root=rt.keys.audit_payload.root_key,
+-        clock=rt.clock,
+-    )
+-    proposals._source_evidence = ActionSourceEvidenceService(
+-        _UnusedProviderSource(), source_receipts
+-    )
+-    async with rt.factory() as uow:
+-        source_receipt_id = await source_receipts.issue_in_uow(
+-            uow, proposal_context, origin="admin"
++    rt = persona_metadata_runtime
++
++    async def exercise() -> None:
++        idempotency_key = uuid4()
++        persisted = _persisted(
++            rt.household,
++            rt.owner,
++            rt.context.principal.admin_session_id,
++            idempotency_key=idempotency_key,
++            timer_id=uuid4(),
++            created_at=rt.clock.now(),
++            expires_at=rt.clock.now() + timedelta(minutes=10),
+         )
+-        await uow.commit()
+-    proposals._provenance.attach_local(
+-        validated.draft,
+-        proposal_context,
+-        source_receipt_id=source_receipt_id,
+-        origin="admin",
+-    )
+-    commitment = Commitment(
+-        algorithm="HMAC-SHA-256",
+-        key_id="overview-writer-intent-v1",
+-        value_b64="AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=",
+-    )
+-    mapped = MappedOwnerMutation(
+-        draft=validated.draft,
+-        context=proposal_context,
+-        resource_scope=validated.resource_scope,
+-        intent_commitment=commitment,
+-        display_text="Create overview chronology timer",
+-    )
+-    coordinator = MutationCoordinator(
+-        proposals=_AdvancingProposals(proposals, rt.clock),
+-        prepared_display=PreparedMutationDisplayCipher(
+-            bytes(range(32)),
+-            source_key_id="overview-writer-display-v1",
++        crypto = ActionProposalCrypto(
++            bytes(range(32)), source_key_id="action-parameters-root-test-v1"
++        )
++        validated = crypto.open(
++            persisted.encrypted_draft,
+             household_id=rt.household,
+-        ),
+-        mapper=_ChronologyMapper(mapped),
+-        authority=rt.service,
+-        clock=rt.clock,
+-        ids=_Ids(),
+-        uow_factory=AtomicMutationScope(rt.factory),
+-        actions=object(),
+-    )
+-    await coordinator.prepare(rt.context, object(), idempotency_key)
+-    with rt.engine.connect() as connection:
+-        row = connection.exec_driver_sql(
+-            "SELECT pm.created_at,pm.expires_at,p.created_at,p.expires_at "
+-            "FROM prepared_mutations pm JOIN action_proposals p ON p.id=pm.proposal_id"
+-        ).one()
+-    # Parse through production storage helpers without assuming equal writer samples.
+-    prepared_created = parse_utc_storage(row[0])
+-    prepared_expires = parse_utc_storage(row[1])
+-    proposal_created = parse_utc_storage(row[2])
+-    proposal_expires = parse_utc_storage(row[3])
+-    assert prepared_created < proposal_created
+-    assert prepared_expires < proposal_expires
+-    async with rt.factory() as uow:
+-        live = await uow.run_sync(
+-            lambda tx: select_owner_overview(tx, rt.household, rt.clock.now())
++            proposal_id=persisted.proposal_id,
+         )
+-        await uow.rollback()
+-    assert overview_snapshot_from_data(live).pending_operation_count == 1
+-    rt.clock.advance(prepared_expires - rt.clock.now())
+-    async with rt.factory() as uow:
+-        elapsed = await uow.run_sync(
+-            lambda tx: select_owner_overview(tx, rt.household, rt.clock.now())
++        proposal_context = ProposalContext(
++            household_id=rt.household,
++            subject_id=rt.owner,
++            actor_subject_id=rt.owner,
++            session_id=rt.context.principal.admin_session_id,
++            turn_id=validated.binding.turn_id,
+         )
+-        await uow.rollback()
+-    assert overview_snapshot_from_data(elapsed).pending_operation_count == 0
++        claim_authority = _proposal_authority_service(rt.factory, rt.clock, object())
++        proposals = claim_authority._proposals
++        proposals._audit = _RecordingAudit()
++        proposals._audit_mapper = _ProposalAuditMapper()
++        source_receipts = AuditActionSourceReceiptService(
++            chain_key_id=rt.keys.audit_chain.key_id,
++            chain_root=rt.keys.audit_chain.root_key,
++            payload_key_id=rt.keys.audit_payload.key_id,
++            payload_root=rt.keys.audit_payload.root_key,
++            clock=rt.clock,
++        )
++        proposals._source_evidence = ActionSourceEvidenceService(
++            _UnusedProviderSource(), source_receipts
++        )
++        async with owner_original(rt.factory) as uow:
++            source_receipt_id = await source_receipts.issue_in_uow(
++                uow, proposal_context, origin="admin"
++            )
++            await uow.commit()
++        proposals._provenance.attach_local(
++            validated.draft,
++            proposal_context,
++            source_receipt_id=source_receipt_id,
++            origin="admin",
++        )
++        commitment = Commitment(
++            algorithm="HMAC-SHA-256",
++            key_id="overview-writer-intent-v1",
++            value_b64="AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=",
++        )
++        mapped = MappedOwnerMutation(
++            draft=validated.draft,
++            context=proposal_context,
++            resource_scope=validated.resource_scope,
++            intent_commitment=commitment,
++            display_text="Create overview chronology timer",
++        )
++        coordinator = MutationCoordinator(
++            proposals=_AdvancingProposals(proposals, rt.clock),
++            prepared_display=PreparedMutationDisplayCipher(
++                bytes(range(32)),
++                source_key_id="overview-writer-display-v1",
++                household_id=rt.household,
++            ),
++            mapper=_ChronologyMapper(mapped),
++            authority=rt.service,
++            clock=rt.clock,
++            ids=_Ids(),
++            uow_factory=_AcceptedProposalMutationScope(rt.factory),
++            actions=object(),
++        )
++        await coordinator.prepare(rt.context, object(), idempotency_key)
+ 
++        def read_chronology(connection: Any) -> tuple[Any, ...]:
++            return tuple(
++                connection.exec_driver_sql(
++                    "SELECT pm.created_at,pm.expires_at,p.created_at,p.expires_at "
++                    "FROM prepared_mutations pm JOIN action_proposals p ON p.id=pm.proposal_id"
++                ).one()
++            )
+ 
++        row = await _canonical_sql(rt.factory, read_chronology)
++        # Parse through production storage helpers without assuming equal writer samples.
++        prepared_created = parse_utc_storage(row[0])
++        prepared_expires = parse_utc_storage(row[1])
++        proposal_created = parse_utc_storage(row[2])
++        proposal_expires = parse_utc_storage(row[3])
++        assert prepared_created < proposal_created
++        assert prepared_expires < proposal_expires
++        async with owner_original(rt.factory) as uow:
++            live = await uow.run_sync(
++                lambda tx: select_owner_overview(tx, rt.household, rt.clock.now())
++            )
++            await uow.rollback()
++        assert overview_snapshot_from_data(live).pending_operation_count == 1
++        rt.clock.advance(prepared_expires - rt.clock.now())
++        async with owner_original(rt.factory) as uow:
++            elapsed = await uow.run_sync(
++                lambda tx: select_owner_overview(tx, rt.household, rt.clock.now())
++            )
++            await uow.rollback()
++        assert overview_snapshot_from_data(elapsed).pending_operation_count == 0
++
++    await _canonical_await(rt.factory, exercise())
++
++
+ @pytest.mark.parametrize("lockout_case", ["identity_base"], indirect=True)
+ async def test_corrupt_subject_metadata_fails_closed_and_restores_constraints(
+     persona_metadata_runtime: Any,

@@ -1,0 +1,10 @@
+[
+  {
+    "path": "apps/core/src/tuntun_core/services/budget/accounting.py",
+    "sha256": "40167a9c19792e24db957356e693588e23fcf25fbe4446ed6d90125322e837db"
+  },
+  {
+    "path": "tests/unit/budget/test_accounting.py",
+    "sha256": "ab7004020b7052907de7e6be420aee8b7bb5ee7bfa46880f5dd68a4d2f477319"
+  }
+]

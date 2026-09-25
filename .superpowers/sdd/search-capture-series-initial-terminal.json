@@ -1,0 +1,121 @@
+[
+  {
+    "label": "series first five-turn RED",
+    "cmd": "PYTHONDONTWRITEBYTECODE=1 .venv/bin/python -c '\nimport os, signal, subprocess, sys\ndisk = os.statvfs(\".\")\nif disk.f_bavail * disk.f_frsize < 512 * 1024 * 1024:\n    raise SystemExit(\"insufficient scratch space: test not launched\")\ndef interrupted(signum, frame):\n    raise KeyboardInterrupt\nsignal.signal(signal.SIGTERM, interrupted)\nchild_env = dict(os.environ, TMPDIR=\"/private/tmp\", PYTHONDONTWRITEBYTECODE=\"1\")\nchild = subprocess.Popen(sys.argv[1:], start_new_session=True, env=child_env)\ntry:\n    result = child.wait(timeout=180)\nexcept BaseException:\n    try:\n        os.killpg(child.pid, signal.SIGKILL)\n    except ProcessLookupError:\n        pass\n    child.wait(timeout=10)\n    raise\nraise SystemExit(result)\n' .venv/bin/pytest -p no:cacheprovider -q -x --basetemp=/private/tmp/tuntun-series-first-red-ii2ZtP tests/integration/search/test_search_capture_series_fixture.py",
+    "result": {
+      "chunk_id": "e03432",
+      "wall_time_seconds": 1.00246225,
+      "session_id": 34333,
+      "original_token_count": 0,
+      "output": ""
+    }
+  },
+  {
+    "label": "series first RED terminal",
+    "result": {
+      "chunk_id": "0bcd42",
+      "wall_time_seconds": 0.000006833,
+      "exit_code": 1,
+      "original_token_count": 507,
+      "output": "F\n=================================== FAILURES ===================================\n_ test_series_five_actual_capture_turns_share_roots_and_reject_sixth_before_sql _\n\ndatabase = _Database(engine=Engine(sqlite://), factory=<tuntun_core.adapters.sqlcipher.async_unit_of_work.AsyncUnitOfWorkFactory ...7c7b-4214-4b34-960a-b79d3f3a5b6b'), additional_factories=[], additional_cleanup_tasks=[], additional_cleanup_errors=[])\nroute_clock = <tuntun_testing.fake_clock.FakeClock object at 0x10fff5df0>\n\n    async def test_series_five_actual_capture_turns_share_roots_and_reject_sixth_before_sql(\n        database, route_clock\n    ):\n        series_api = getattr(capture_fixture, \"SearchCaptureSeries\", None)\n>       assert callable(series_api), \"SearchCaptureSeries API is required\"\nE       AssertionError: SearchCaptureSeries API is required\nE       assert False\nE        +  where False = callable(None)\n\ntests/integration/search/test_search_capture_series_fixture.py:34: AssertionError\n=============================== warnings summary ===============================\n.venv/lib/python3.12/site-packages/langgraph/checkpoint/base/__init__.py:17\n  /Users/smishra9/Applications/funProj/Projec_TunTun/Project_TunTun/.worktrees/live-cloud-production-composition/.venv/lib/python3.12/site-packages/langgraph/checkpoint/base/__init__.py:17: LangChainPendingDeprecationWarning: The default value of `allowed_objects` will change in a future version. Pass an explicit value (e.g., allowed_objects='messages' or allowed_objects='core') to suppress this warning.\n    from langgraph.checkpoint.serde.jsonplus import JsonPlusSerializer\n\n-- Docs: https://docs.pytest.org/en/stable/how-to/capture-warnings.html\n=========================== short test summary info ============================\nFAILED tests/integration/search/test_search_capture_series_fixture.py::test_series_five_actual_capture_turns_share_roots_and_reject_sixth_before_sql\n!!!!!!!!!!!!!!!!!!!!!!!!!! stopping after 1 failures !!!!!!!!!!!!!!!!!!!!!!!!!!!\n1 failed, 1 warning in 0.55s\n"
+    }
+  },
+  {
+    "label": "series first five-turn GREEN",
+    "cmd": "PYTHONDONTWRITEBYTECODE=1 .venv/bin/python -c '\nimport os, signal, subprocess, sys\ndisk = os.statvfs(\".\")\nif disk.f_bavail * disk.f_frsize < 512 * 1024 * 1024:\n    raise SystemExit(\"insufficient scratch space: test not launched\")\ndef interrupted(signum, frame):\n    raise KeyboardInterrupt\nsignal.signal(signal.SIGTERM, interrupted)\nchild_env = dict(os.environ, TMPDIR=\"/private/tmp\", PYTHONDONTWRITEBYTECODE=\"1\")\nchild = subprocess.Popen(sys.argv[1:], start_new_session=True, env=child_env)\ntry:\n    result = child.wait(timeout=180)\nexcept BaseException:\n    try:\n        os.killpg(child.pid, signal.SIGKILL)\n    except ProcessLookupError:\n        pass\n    child.wait(timeout=10)\n    raise\nraise SystemExit(result)\n' .venv/bin/pytest -p no:cacheprovider -q -x --basetemp=/private/tmp/tuntun-series-first-green-hwd2mY tests/integration/search/test_search_capture_series_fixture.py",
+    "result": {
+      "chunk_id": "13d998",
+      "wall_time_seconds": 1.000927708,
+      "session_id": 38529,
+      "original_token_count": 0,
+      "output": ""
+    }
+  },
+  {
+    "label": "series first GREEN terminal poll",
+    "result": {
+      "chunk_id": "10ff29",
+      "wall_time_seconds": 0.000010542,
+      "exit_code": 0,
+      "original_token_count": 205,
+      "output": ".                                                                        [100%]\n=============================== warnings summary ===============================\n.venv/lib/python3.12/site-packages/langgraph/checkpoint/base/__init__.py:17\n  /Users/smishra9/Applications/funProj/Projec_TunTun/Project_TunTun/.worktrees/live-cloud-production-composition/.venv/lib/python3.12/site-packages/langgraph/checkpoint/base/__init__.py:17: LangChainPendingDeprecationWarning: The default value of `allowed_objects` will change in a future version. Pass an explicit value (e.g., allowed_objects='messages' or allowed_objects='core') to suppress this warning.\n    from langgraph.checkpoint.serde.jsonplus import JsonPlusSerializer\n\n-- Docs: https://docs.pytest.org/en/stable/how-to/capture-warnings.html\n1 passed, 1 warning in 0.80s\n"
+    }
+  },
+  {
+    "label": "series two format",
+    "cmd": "PYTHONDONTWRITEBYTECODE=1 .venv/bin/python -c '\nimport os, signal, subprocess, sys\ndisk = os.statvfs(\".\")\nif disk.f_bavail * disk.f_frsize < 512 * 1024 * 1024:\n    raise SystemExit(\"insufficient scratch space: test not launched\")\ndef interrupted(signum, frame):\n    raise KeyboardInterrupt\nsignal.signal(signal.SIGTERM, interrupted)\nchild_env = dict(os.environ, TMPDIR=\"/private/tmp\", PYTHONDONTWRITEBYTECODE=\"1\")\nchild = subprocess.Popen(sys.argv[1:], start_new_session=True, env=child_env)\ntry:\n    result = child.wait(timeout=180)\nexcept BaseException:\n    try:\n        os.killpg(child.pid, signal.SIGKILL)\n    except ProcessLookupError:\n        pass\n    child.wait(timeout=10)\n    raise\nraise SystemExit(result)\n' .venv/bin/ruff format --no-cache tests/fixtures/search_subject_capture.py tests/integration/search/test_search_capture_series_fixture.py",
+    "result": {
+      "chunk_id": "d068d7",
+      "wall_time_seconds": 0.366117333,
+      "exit_code": 0,
+      "original_token_count": 5,
+      "output": "2 files reformatted\n"
+    }
+  },
+  {
+    "label": "series two lint",
+    "cmd": "PYTHONDONTWRITEBYTECODE=1 .venv/bin/python -c '\nimport os, signal, subprocess, sys\ndisk = os.statvfs(\".\")\nif disk.f_bavail * disk.f_frsize < 512 * 1024 * 1024:\n    raise SystemExit(\"insufficient scratch space: test not launched\")\ndef interrupted(signum, frame):\n    raise KeyboardInterrupt\nsignal.signal(signal.SIGTERM, interrupted)\nchild_env = dict(os.environ, TMPDIR=\"/private/tmp\", PYTHONDONTWRITEBYTECODE=\"1\")\nchild = subprocess.Popen(sys.argv[1:], start_new_session=True, env=child_env)\ntry:\n    result = child.wait(timeout=180)\nexcept BaseException:\n    try:\n        os.killpg(child.pid, signal.SIGKILL)\n    except ProcessLookupError:\n        pass\n    child.wait(timeout=10)\n    raise\nraise SystemExit(result)\n' .venv/bin/ruff check --no-cache tests/fixtures/search_subject_capture.py tests/integration/search/test_search_capture_series_fixture.py",
+    "result": {
+      "chunk_id": "fa0b3f",
+      "wall_time_seconds": 0.347483708,
+      "exit_code": 1,
+      "original_token_count": 133,
+      "output": "E501 Line too long (103 > 100)\n   --> tests/fixtures/search_subject_capture.py:767:101\n    |\n765 | …                     tx.exec_driver_sql(\n766 | …                         \"INSERT INTO households(\"\n767 | …                         \"id,display_label_ciphertext,timezone,created_at) VALUES(?,?,?,?)\",\n    |                                                                                           ^^^\n768 | …                         (\n769 | …                             str(admission.household_id),\n    |\n\nFound 1 error.\n"
+    }
+  },
+  {
+    "label": "series lint after string-wrap",
+    "cmd": "PYTHONDONTWRITEBYTECODE=1 .venv/bin/python -c '\nimport os, signal, subprocess, sys\ndisk = os.statvfs(\".\")\nif disk.f_bavail * disk.f_frsize < 512 * 1024 * 1024:\n    raise SystemExit(\"insufficient scratch space: test not launched\")\ndef interrupted(signum, frame):\n    raise KeyboardInterrupt\nsignal.signal(signal.SIGTERM, interrupted)\nchild_env = dict(os.environ, TMPDIR=\"/private/tmp\", PYTHONDONTWRITEBYTECODE=\"1\")\nchild = subprocess.Popen(sys.argv[1:], start_new_session=True, env=child_env)\ntry:\n    result = child.wait(timeout=180)\nexcept BaseException:\n    try:\n        os.killpg(child.pid, signal.SIGKILL)\n    except ProcessLookupError:\n        pass\n    child.wait(timeout=10)\n    raise\nraise SystemExit(result)\n' .venv/bin/ruff check --no-cache tests/fixtures/search_subject_capture.py tests/integration/search/test_search_capture_series_fixture.py",
+    "result": {
+      "chunk_id": "7599ea",
+      "wall_time_seconds": 0.317645291,
+      "exit_code": 0,
+      "original_token_count": 5,
+      "output": "All checks passed!\n"
+    }
+  },
+  {
+    "label": "series formatcheck",
+    "cmd": "PYTHONDONTWRITEBYTECODE=1 .venv/bin/python -c '\nimport os, signal, subprocess, sys\ndisk = os.statvfs(\".\")\nif disk.f_bavail * disk.f_frsize < 512 * 1024 * 1024:\n    raise SystemExit(\"insufficient scratch space: test not launched\")\ndef interrupted(signum, frame):\n    raise KeyboardInterrupt\nsignal.signal(signal.SIGTERM, interrupted)\nchild_env = dict(os.environ, TMPDIR=\"/private/tmp\", PYTHONDONTWRITEBYTECODE=\"1\")\nchild = subprocess.Popen(sys.argv[1:], start_new_session=True, env=child_env)\ntry:\n    result = child.wait(timeout=180)\nexcept BaseException:\n    try:\n        os.killpg(child.pid, signal.SIGKILL)\n    except ProcessLookupError:\n        pass\n    child.wait(timeout=10)\n    raise\nraise SystemExit(result)\n' .venv/bin/ruff format --check --no-cache tests/fixtures/search_subject_capture.py tests/integration/search/test_search_capture_series_fixture.py",
+    "result": {
+      "chunk_id": "d8db36",
+      "wall_time_seconds": 0.258604041,
+      "exit_code": 1,
+      "original_token_count": 144,
+      "output": "unformatted: File would be reformatted\n   --> tests/fixtures/search_subject_capture.py:767:33\n    |\n766 |                                     \"INSERT INTO households(\"\n    -                                 \"id,display_label_ciphertext,timezone,created_at)\"\n    -                                 \" VALUES(?,?,?,?)\",\n767 +                                     \"id,display_label_ciphertext,timezone,created_at)\"\n768 +                                     \" VALUES(?,?,?,?)\",\n769 |                                     (\n    |\n\n1 file would be reformatted, 1 file already formatted\n"
+    }
+  },
+  {
+    "label": "series reformat after wrap",
+    "cmd": "PYTHONDONTWRITEBYTECODE=1 .venv/bin/python -c '\nimport os, signal, subprocess, sys\ndisk = os.statvfs(\".\")\nif disk.f_bavail * disk.f_frsize < 512 * 1024 * 1024:\n    raise SystemExit(\"insufficient scratch space: test not launched\")\ndef interrupted(signum, frame):\n    raise KeyboardInterrupt\nsignal.signal(signal.SIGTERM, interrupted)\nchild_env = dict(os.environ, TMPDIR=\"/private/tmp\", PYTHONDONTWRITEBYTECODE=\"1\")\nchild = subprocess.Popen(sys.argv[1:], start_new_session=True, env=child_env)\ntry:\n    result = child.wait(timeout=180)\nexcept BaseException:\n    try:\n        os.killpg(child.pid, signal.SIGKILL)\n    except ProcessLookupError:\n        pass\n    child.wait(timeout=10)\n    raise\nraise SystemExit(result)\n' .venv/bin/ruff format --no-cache tests/fixtures/search_subject_capture.py tests/integration/search/test_search_capture_series_fixture.py",
+    "result": {
+      "chunk_id": "43bcc1",
+      "wall_time_seconds": 0.287704458,
+      "exit_code": 0,
+      "original_token_count": 11,
+      "output": "1 file reformatted, 1 file left unchanged\n"
+    }
+  },
+  {
+    "label": "series final lint",
+    "cmd": "PYTHONDONTWRITEBYTECODE=1 .venv/bin/python -c '\nimport os, signal, subprocess, sys\ndisk = os.statvfs(\".\")\nif disk.f_bavail * disk.f_frsize < 512 * 1024 * 1024:\n    raise SystemExit(\"insufficient scratch space: test not launched\")\ndef interrupted(signum, frame):\n    raise KeyboardInterrupt\nsignal.signal(signal.SIGTERM, interrupted)\nchild_env = dict(os.environ, TMPDIR=\"/private/tmp\", PYTHONDONTWRITEBYTECODE=\"1\")\nchild = subprocess.Popen(sys.argv[1:], start_new_session=True, env=child_env)\ntry:\n    result = child.wait(timeout=180)\nexcept BaseException:\n    try:\n        os.killpg(child.pid, signal.SIGKILL)\n    except ProcessLookupError:\n        pass\n    child.wait(timeout=10)\n    raise\nraise SystemExit(result)\n' .venv/bin/ruff check --no-cache tests/fixtures/search_subject_capture.py tests/integration/search/test_search_capture_series_fixture.py",
+    "result": {
+      "chunk_id": "7bfcb4",
+      "wall_time_seconds": 0.264863209,
+      "exit_code": 0,
+      "original_token_count": 5,
+      "output": "All checks passed!\n"
+    }
+  },
+  {
+    "label": "series final formatcheck",
+    "cmd": "PYTHONDONTWRITEBYTECODE=1 .venv/bin/python -c '\nimport os, signal, subprocess, sys\ndisk = os.statvfs(\".\")\nif disk.f_bavail * disk.f_frsize < 512 * 1024 * 1024:\n    raise SystemExit(\"insufficient scratch space: test not launched\")\ndef interrupted(signum, frame):\n    raise KeyboardInterrupt\nsignal.signal(signal.SIGTERM, interrupted)\nchild_env = dict(os.environ, TMPDIR=\"/private/tmp\", PYTHONDONTWRITEBYTECODE=\"1\")\nchild = subprocess.Popen(sys.argv[1:], start_new_session=True, env=child_env)\ntry:\n    result = child.wait(timeout=180)\nexcept BaseException:\n    try:\n        os.killpg(child.pid, signal.SIGKILL)\n    except ProcessLookupError:\n        pass\n    child.wait(timeout=10)\n    raise\nraise SystemExit(result)\n' .venv/bin/ruff format --check --no-cache tests/fixtures/search_subject_capture.py tests/integration/search/test_search_capture_series_fixture.py",
+    "result": {
+      "chunk_id": "a9b3e5",
+      "wall_time_seconds": 0.31737675,
+      "exit_code": 0,
+      "original_token_count": 7,
+      "output": "2 files already formatted\n"
+    }
+  }
+]

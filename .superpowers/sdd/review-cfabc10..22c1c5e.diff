@@ -1,0 +1,2511 @@
+# Review package: 22c1c5e^..22c1c5e
+
+## Commits
+22c1c5e feat: add wake playback forced dispatch
+
+## Files changed
+ .superpowers/sdd/wake-playback-dispatch-report.md  | 126 +++++++
+ .../src/tuntun_core/adapters/reachy/ssh_forced.py  |  45 ++-
+ apps/edge/src/tuntun_edge/bootstrap/ptt.py         | 129 +++++++-
+ apps/edge/src/tuntun_edge/cli/main.py              |   8 +
+ apps/edge/src/tuntun_edge/cli/wake_playback.py     | 113 +++++++
+ scripts/build_reachy_a05_bundle.py                 |   3 +
+ scripts/reachy_a05_forced_dispatcher.py            | 129 ++++++--
+ tests/ci/test_reachy_a05_bundle.py                 |  27 +-
+ .../edge/test_reachy_wake_playback_entrypoint.py   | 259 +++++++++++++++
+ tests/unit/poc/test_reachy_a05_dispatcher.py       | 367 +++++++++++++++++++++
+ tests/unit/poc/test_ssh_wake_playback_dispatch.py  | 234 +++++++++++++
+ 11 files changed, 1405 insertions(+), 35 deletions(-)
+
+## Diff
+diff --git a/.superpowers/sdd/wake-playback-dispatch-report.md b/.superpowers/sdd/wake-playback-dispatch-report.md
+new file mode 100644
+index 0000000..d1ba600
+--- /dev/null
++++ b/.superpowers/sdd/wake-playback-dispatch-report.md
+@@ -0,0 +1,126 @@
++# Wake Playback Forced-Command and Entrypoint Slice Report
++
++## Result
++
++Implemented the approved `run_wake_playback` forced-command/entrypoint slice with strict legacy compatibility:
++
++- Core now exposes `DispatchVerb.RUN_WAKE_PLAYBACK = "run_wake_playback"`.
++- Core validates request payloads as exactly `{"turn_id": "<canonical-lowercase-UUID>"}` before accepting an exact ready response payload.
++- Core leaves stdin open for `RUN_PTT` and `RUN_WAKE_PLAYBACK`, while `RUN_WAKE` still half-closes stdin and still rejects trailing bytes.
++- Dispatcher accepts queued post-frame bytes only for `stage`, `run_ptt`, and `run_wake_playback`.
++- Dispatcher validates the new wake-playback payload, requires active `reachy_local`, binds the dedicated `wake_playback_entrypoint`, and passes `--turn-id` before the existing private binding args.
++- Bundle builder emits `wake_playback_entrypoint = ["bin/python", "-m", "tuntun_edge.cli.wake_playback"]`.
++- Edge bootstrap adds typed wake-playback invocation parsing and binding validation.
++- Edge CLI adds `tuntun_edge.cli.wake_playback` with `main()` and `wake_playback()`, generic stderr, post-validation ACK ordering, runtime injection for tests, and fail-closed production runtime construction until the next slice.
++- Legacy manifests without `wake_playback_entrypoint` remain valid for existing verbs and fail closed only for `run_wake_playback`.
++
++## TDD RED evidence
++
++Initial tests were added before production implementation and run against the missing verb/entrypoint path.
++
++Command:
++
++```bash
++./.venv/bin/pytest tests/unit/poc/test_ssh_wake_playback_dispatch.py tests/unit/edge/test_reachy_wake_playback_entrypoint.py tests/unit/poc/test_reachy_a05_dispatcher.py::test_run_wake_playback_returns_ready_frame_then_execs_bound_duplex_entrypoint tests/unit/poc/test_reachy_a05_dispatcher.py::test_run_wake_playback_rejects_invalid_payload_before_handoff tests/unit/poc/test_reachy_a05_dispatcher.py::test_run_wake_playback_rejects_terminal_toggle_deployment_before_handoff tests/unit/poc/test_reachy_a05_dispatcher.py::test_legacy_manifest_existing_verbs_pass_but_wake_playback_fails_closed tests/unit/poc/test_reachy_a05_dispatcher.py::test_main_run_wake_playback_pipe_stdin_preserves_queued_child_input_after_ready tests/ci/test_reachy_a05_bundle.py::test_build_bundle_accepts_exact_contracts_and_edge_project_wheels
++```
++
++Expected RED signatures observed:
++
++- `AttributeError: RUN_WAKE_PLAYBACK` from Core tests.
++- Missing `parse_private_wake_playback_invocation` / `tuntun_edge.cli.wake_playback` from Edge tests.
++- Dispatcher rejected unknown `run_wake_playback` and bundles lacking the new manifest field/import chain.
++- Bundle output lacked `wake_playback_entrypoint`.
++
++After initial implementation, focused tests were driven through intermediate failures before GREEN:
++
++- Edge bootstrap indentation regression produced `IndentationError`, then was fixed.
++- Core request validation was tightened from `.get("turn_id")` to exact keys plus canonical lowercase UUID after review feedback.
++- UUID fixtures were changed to include lowercase `a-f` characters so uppercase/noncanonical tests are meaningful.
++- Dispatcher test helper regression in wheel member generation was fixed before final GREEN.
++
++## Final verification
++
++Commands run successfully:
++
++```bash
++./.venv/bin/pytest tests/unit/poc/test_ssh_wake_playback_dispatch.py tests/unit/edge/test_reachy_wake_playback_entrypoint.py tests/unit/poc/test_reachy_a05_dispatcher.py tests/unit/poc/test_ssh_ptt.py tests/unit/poc/test_ssh_wake.py tests/unit/edge/test_reachy_ptt_entrypoint.py tests/ci/test_reachy_a05_bundle.py
++```
++
++Result:
++
++```text
++238 passed, 1 skipped, 2 warnings in 465.39s (0:07:45)
++```
++
++Additional focused checks:
++
++```bash
++./.venv/bin/pytest tests/unit/edge/test_reachy_wake_playback_entrypoint.py tests/unit/poc/test_reachy_a05_dispatcher.py::test_run_wake_playback_returns_ready_frame_then_execs_bound_duplex_entrypoint tests/unit/poc/test_reachy_a05_dispatcher.py::test_run_wake_playback_rejects_invalid_payload_before_handoff tests/unit/poc/test_reachy_a05_dispatcher.py::test_run_wake_playback_rejects_terminal_toggle_deployment_before_handoff tests/unit/poc/test_reachy_a05_dispatcher.py::test_run_wake_playback_rejects_inactive_deployment_before_handoff tests/unit/poc/test_reachy_a05_dispatcher.py::test_run_wake_playback_rejects_stale_generation_before_handoff tests/unit/poc/test_reachy_a05_dispatcher.py::test_legacy_manifest_existing_verbs_pass_but_wake_playback_fails_closed tests/unit/poc/test_reachy_a05_dispatcher.py::test_main_run_wake_playback_pipe_stdin_preserves_queued_child_input_after_ready
++```
++
++Result:
++
++```text
++27 passed, 2 warnings
++```
++
++Static gates:
++
++```bash
++./.venv/bin/ruff format --check apps/core/src/tuntun_core/adapters/reachy/ssh_forced.py apps/edge/src/tuntun_edge/bootstrap/ptt.py apps/edge/src/tuntun_edge/cli/main.py apps/edge/src/tuntun_edge/cli/wake_playback.py scripts/build_reachy_a05_bundle.py scripts/reachy_a05_forced_dispatcher.py tests/unit/poc/test_ssh_wake_playback_dispatch.py tests/unit/edge/test_reachy_wake_playback_entrypoint.py tests/unit/poc/test_reachy_a05_dispatcher.py tests/ci/test_reachy_a05_bundle.py
++./.venv/bin/ruff check apps/core/src/tuntun_core/adapters/reachy/ssh_forced.py apps/edge/src/tuntun_edge/bootstrap/ptt.py apps/edge/src/tuntun_edge/cli/main.py apps/edge/src/tuntun_edge/cli/wake_playback.py scripts/build_reachy_a05_bundle.py scripts/reachy_a05_forced_dispatcher.py tests/unit/poc/test_ssh_wake_playback_dispatch.py tests/unit/edge/test_reachy_wake_playback_entrypoint.py tests/unit/poc/test_reachy_a05_dispatcher.py tests/ci/test_reachy_a05_bundle.py
++./.venv/bin/mypy apps/core/src/tuntun_core/adapters/reachy/ssh_forced.py apps/edge/src/tuntun_edge/bootstrap/ptt.py apps/edge/src/tuntun_edge/cli/main.py apps/edge/src/tuntun_edge/cli/wake_playback.py scripts/build_reachy_a05_bundle.py scripts/reachy_a05_forced_dispatcher.py
++./.venv/bin/python -m py_compile apps/core/src/tuntun_core/adapters/reachy/ssh_forced.py apps/edge/src/tuntun_edge/bootstrap/ptt.py apps/edge/src/tuntun_edge/cli/main.py apps/edge/src/tuntun_edge/cli/wake_playback.py scripts/build_reachy_a05_bundle.py scripts/reachy_a05_forced_dispatcher.py
++git diff --check
++```
++
++Results:
++
++- Ruff format: `10 files already formatted`.
++- Ruff lint: `All checks passed!`
++- Mypy: `Success: no issues found in 6 source files`.
++- Python compile: clean under project venv Python 3.12.14.
++- `git diff --check`: clean.
++
++Root also independently ran a post-edit focused check:
++
++```text
++23 passed, 117 deselected (132.47s)
++```
++
++## Scoped files
++
++Production:
++
++- `apps/core/src/tuntun_core/adapters/reachy/ssh_forced.py`
++- `apps/edge/src/tuntun_edge/bootstrap/ptt.py`
++- `apps/edge/src/tuntun_edge/cli/main.py`
++- `apps/edge/src/tuntun_edge/cli/wake_playback.py`
++- `scripts/build_reachy_a05_bundle.py`
++- `scripts/reachy_a05_forced_dispatcher.py`
++
++Tests:
++
++- `tests/unit/poc/test_ssh_wake_playback_dispatch.py`
++- `tests/unit/edge/test_reachy_wake_playback_entrypoint.py`
++- `tests/unit/poc/test_reachy_a05_dispatcher.py`
++- `tests/ci/test_reachy_a05_bundle.py`
++
++Report:
++
++- `.superpowers/sdd/wake-playback-dispatch-report.md`
++
++## Explicit non-changes
++
++- Did not modify playback guard files from commits `6ca3dc9` / `76dcc54`:
++  - `packages/contracts/src/tuntun_contracts/poc/framing.py`
++  - `tests/unit/poc/test_framing.py`
++- Did not access hardware, network, Keychain, providers, or `/opt`.
++- Did not widen `RUN_WAKE` stdin semantics.
++- Did not add duplicate state-generation payload fields.
++- Did not include unrelated untracked wake-playback supervisor/session files in this slice.
++
++## Concerns
++
++- `python3.11` was not available in this shell, so the requested 3.11 compile check could not be run directly. The project declares `requires-python = "==3.12.*"` and all compile/type/test gates were run with the project venv Python 3.12.14.
++- The shell prints `pyenv: cannot rehash: /Users/smishra9/.pyenv/shims isn't writable` before commands. It did not affect command exit status or test/lint/type outcomes.
+diff --git a/apps/core/src/tuntun_core/adapters/reachy/ssh_forced.py b/apps/core/src/tuntun_core/adapters/reachy/ssh_forced.py
+index 37372ce..07c2c3a 100644
+--- a/apps/core/src/tuntun_core/adapters/reachy/ssh_forced.py
++++ b/apps/core/src/tuntun_core/adapters/reachy/ssh_forced.py
+@@ -122,30 +122,32 @@ class SshBridgeError(PermissionError):
+     def __repr__(self) -> str:
+         return f"SshBridgeError(code={self.code.value!r})"
+ 
+ 
+ class DispatchVerb(StrEnum):
+     STATUS = "status"
+     STAGE = "stage"
+     ACTIVATE = "activate"
+     RUN_PTT = "run_ptt"
+     RUN_WAKE = "run_wake"
++    RUN_WAKE_PLAYBACK = "run_wake_playback"
+     REMOVE = "remove"
+     VERIFY_ABSENT = "verify_absent"
+ 
+ 
+ MUTATING_DISPATCH_VERBS: Final = frozenset(
+     {
+         DispatchVerb.STAGE,
+         DispatchVerb.ACTIVATE,
+         DispatchVerb.RUN_PTT,
+         DispatchVerb.RUN_WAKE,
++        DispatchVerb.RUN_WAKE_PLAYBACK,
+         DispatchVerb.REMOVE,
+     }
+ )
+ 
+ 
+ class _ProcessProtocol(Protocol):
+     stdin: Any
+     stdout: Any
+     stderr: Any
+     pid: int
+@@ -629,20 +631,33 @@ def _response_matches_requested_dispatch(
+         return (
+             response.state_generation == expected_generation
+             and response.status == ReachyA05StateStatus.ACTIVE.value
+             and not request_payload
+             and response.payload
+             == {
+                 "input_mode": PttInputMode.REACHY_LOCAL.value,
+                 "ready": True,
+             }
+         )
++    if verb is DispatchVerb.RUN_WAKE_PLAYBACK:
++        turn_id = _payload_canonical_uuid(request_payload, "turn_id")
++        return (
++            response.state_generation == expected_generation
++            and response.status == ReachyA05StateStatus.ACTIVE.value
++            and turn_id is not None
++            and response.payload
++            == {
++                "input_mode": PttInputMode.REACHY_LOCAL.value,
++                "ready": True,
++                "turn_id": turn_id,
++            }
++        )
+     if verb is DispatchVerb.VERIFY_ABSENT:
+         return response.state_generation == expected_generation and _response_verifies_absent(
+             response,
+             _payload_sha256(
+                 request_payload,
+                 preferred="bundle_sha256",
+                 fallback="bundle_sha256",
+             ),
+         )
+     if response.state_generation not in {expected_generation, expected_generation + 1}:
+@@ -1009,25 +1024,30 @@ class SshForcedCommandProcess:
+         self,
+         verb: DispatchVerb,
+         wire_request: bytes,
+         *,
+         operation_id: UUID,
+         expected_generation: int,
+         request_payload: Mapping[str, Any],
+         accepted_generations: frozenset[int] | None = None,
+     ) -> SshDispatcherResponse:
+         await self.write(wire_request)
+-        if verb is not DispatchVerb.RUN_PTT:
++        if verb not in {DispatchVerb.RUN_PTT, DispatchVerb.RUN_WAKE_PLAYBACK}:
+             await self._half_close_stdin_after_dispatch()
+         response_header_timeout_seconds = (
+             SSH_RUN_PTT_READY_HEADER_TIMEOUT_SECONDS
+-            if verb in {DispatchVerb.RUN_PTT, DispatchVerb.RUN_WAKE}
++            if verb
++            in {
++                DispatchVerb.RUN_PTT,
++                DispatchVerb.RUN_WAKE,
++                DispatchVerb.RUN_WAKE_PLAYBACK,
++            }
+             else SSH_IO_TIMEOUT_SECONDS
+         )
+         raw = await self.read_dispatcher_response(
+             header_timeout_seconds=response_header_timeout_seconds,
+         )
+         return decode_dispatcher_response(
+             raw,
+             operation_id=operation_id,
+             expected_generation=expected_generation,
+             verb=verb,
+@@ -1212,21 +1232,21 @@ class SshForcedCommandProcess:
+         *,
+         target: ValidatedSshTarget,
+         process_factory: ProcessFactory | None,
+         spawn_lease: ReachyA05SpawnLease | None,
+         verb: DispatchVerb,
+         operation_id: UUID,
+         expected_generation: int,
+         payload: Mapping[str, Any],
+     ) -> SshDispatchReconciliation:
+         status_operation_id = derive_status_reconciliation_operation_id(operation_id, verb)
+-        if verb in {DispatchVerb.RUN_PTT, DispatchVerb.RUN_WAKE}:
++        if verb in {DispatchVerb.RUN_PTT, DispatchVerb.RUN_WAKE, DispatchVerb.RUN_WAKE_PLAYBACK}:
+             fallback_result = SshDispatchReconciliationResult.NOT_RESUMABLE
+         else:
+             fallback_result = SshDispatchReconciliationResult.INDETERMINATE
+         status_process: SshForcedCommandProcess | None = None
+         try:
+             if spawn_lease is not None:
+                 _target_from_spawn_lease(spawn_lease)
+             status_process = await cls._spawn_validated_target(
+                 target,
+                 process_factory=process_factory,
+@@ -1481,33 +1501,33 @@ def _reconcile_status_response(
+     *,
+     target: ValidatedSshTarget,
+     verb: DispatchVerb,
+     expected_generation: int,
+     mutating_payload: Mapping[str, Any],
+     status_operation_id: UUID,
+     response: SshDispatcherResponse,
+ ) -> SshDispatchReconciliation:
+     fallback = (
+         SshDispatchReconciliationResult.NOT_RESUMABLE
+-        if verb in {DispatchVerb.RUN_PTT, DispatchVerb.RUN_WAKE}
++        if verb in {DispatchVerb.RUN_PTT, DispatchVerb.RUN_WAKE, DispatchVerb.RUN_WAKE_PLAYBACK}
+         else SshDispatchReconciliationResult.INDETERMINATE
+     )
+     try:
+         status = ReachyA05StateStatus(response.status)
+         status_payload = SshDispatcherStatusPayload.model_validate(response.payload)
+     except (TypeError, ValueError, ValidationError):
+         return SshDispatchReconciliation(status_operation_id, fallback)
+     if not _status_payload_is_self_consistent(status, status_payload):
+         return SshDispatchReconciliation(status_operation_id, fallback)
+     if not _status_payload_matches_target_identity(target, status_payload):
+         return SshDispatchReconciliation(status_operation_id, fallback)
+-    if verb in {DispatchVerb.RUN_PTT, DispatchVerb.RUN_WAKE}:
++    if verb in {DispatchVerb.RUN_PTT, DispatchVerb.RUN_WAKE, DispatchVerb.RUN_WAKE_PLAYBACK}:
+         return SshDispatchReconciliation(
+             status_operation_id,
+             SshDispatchReconciliationResult.NOT_RESUMABLE,
+             state_generation=response.state_generation,
+             status=status,
+         )
+     if _status_observes_original_target(
+         target=target,
+         response=response,
+         status=status,
+@@ -1667,20 +1687,35 @@ def _payload_sha256(
+         value = payload.get(key)
+         if (
+             type(value) is str
+             and len(value) == 64
+             and all(character in "0123456789abcdef" for character in value)
+         ):
+             return value
+     return None
+ 
+ 
++def _payload_canonical_uuid(payload: Mapping[str, Any], key: str) -> str | None:
++    if set(payload) != {key}:
++        return None
++    value = payload.get(key)
++    if type(value) is not str:
++        return None
++    try:
++        parsed = UUID(value)
++    except ValueError:
++        return None
++    if str(parsed) != value:
++        return None
++    return value
++
++
+ def _absolute_lexical_path(path: Path) -> Path:
+     try:
+         raw = os.fspath(path)
+     except TypeError as error:
+         raise SshBridgeError(SshBridgeErrorCode.UNSAFE_STATE) from error
+     if (
+         type(raw) is not str
+         or not raw
+         or "\x00" in raw
+         or not os.path.isabs(raw)
+diff --git a/apps/edge/src/tuntun_edge/bootstrap/ptt.py b/apps/edge/src/tuntun_edge/bootstrap/ptt.py
+index 361a1b6..acbd081 100644
+--- a/apps/edge/src/tuntun_edge/bootstrap/ptt.py
++++ b/apps/edge/src/tuntun_edge/bootstrap/ptt.py
+@@ -144,20 +144,43 @@ class ReachyWakeInvocation:
+         ):
+             raise ReachyProductionPttError
+         _require_sha256(self.active_bundle_sha256)
+         _require_sha256(self.executable_sha256)
+         try:
+             _require_canonical_absolute_posix_path(self.executable_path)
+         except ValueError:
+             raise ReachyProductionPttError from None
+ 
+ 
++@dataclass(frozen=True, slots=True)
++class ReachyWakePlaybackInvocation:
++    turn_id: UUID
++    state_generation: int
++    active_bundle_sha256: str
++    executable_path: str
++    executable_sha256: str
++
++    def __post_init__(self) -> None:
++        if (
++            type(self.turn_id) is not UUID
++            or type(self.state_generation) is not int
++            or not 1 <= self.state_generation <= JCS_MAX_SAFE_INTEGER
++        ):
++            raise ReachyProductionPttError
++        _require_sha256(self.active_bundle_sha256)
++        _require_sha256(self.executable_sha256)
++        try:
++            _require_canonical_absolute_posix_path(self.executable_path)
++        except ValueError:
++            raise ReachyProductionPttError from None
++
++
+ @dataclass(frozen=True, slots=True)
+ class ActiveReachyPttDeployment:
+     state_generation: int
+     active_bundle_sha256: str
+     input_mode: PttInputMode
+     runtime: object
+     expires_at: datetime
+     remote_root: str
+     executable_path: str
+     executable_sha256: str
+@@ -437,20 +460,39 @@ class _ReachyPttBundleManifest(ContractModel):
+         return self
+ 
+     def executable_record(self) -> _ReachyPttManifestArtifact:
+         executable_path = self.entrypoint[0]
+         for artifact in self.artifacts:
+             if artifact.path == executable_path and artifact.executable is True:
+                 return artifact
+         raise ReachyProductionPttError
+ 
+ 
++class _ReachyPttBundleManifestWithPlayback(_ReachyPttBundleManifest):
++    wake_playback_entrypoint: tuple[str, Literal["-m"], Literal["tuntun_edge.cli.wake_playback"]]
++
++    @field_validator("wake_playback_entrypoint")
++    @classmethod
++    def canonical_wake_playback_entrypoint(
++        cls,
++        value: tuple[str, Literal["-m"], Literal["tuntun_edge.cli.wake_playback"]],
++    ) -> tuple[str, Literal["-m"], Literal["tuntun_edge.cli.wake_playback"]]:
++        _validate_relative_artifact_path(value[0])
++        return value
++
++    @model_validator(mode="after")
++    def exact_wake_playback_executable_record(self) -> _ReachyPttBundleManifestWithPlayback:
++        if self.wake_playback_entrypoint[0] != self.entrypoint[0]:
++            raise ValueError("Reachy PTT wake playback executable artifact binding invalid")
++        return self
++
++
+ class ActiveReachyPttStateReader:
+     def __init__(
+         self,
+         *,
+         root: Path | None = None,
+         now: Callable[[], datetime] | None = None,
+     ) -> None:
+         self._root = _fixed_remote_root() if root is None else _absolute_lexical_path(root)
+         self._now = _utc_now if now is None else now
+ 
+@@ -818,20 +860,43 @@ def parse_private_wake_invocation(args: Sequence[str]) -> ReachyWakeInvocation:
+         return ReachyWakeInvocation(
+             state_generation=_parse_private_generation(args[1]),
+             active_bundle_sha256=args[3],
+             executable_path=args[5],
+             executable_sha256=args[7],
+         )
+     except (ValueError, IndexError, TypeError):
+         raise ReachyProductionPttError from None
+ 
+ 
++def parse_private_wake_playback_invocation(args: Sequence[str]) -> ReachyWakePlaybackInvocation:
++    try:
++        if type(args) is not list:
++            args = list(args)
++        if len(args) != 10 or args[0::2] != [
++            "--turn-id",
++            "--state-generation",
++            "--active-bundle-sha256",
++            "--executable-path",
++            "--executable-sha256",
++        ]:
++            raise ReachyProductionPttError
++        return ReachyWakePlaybackInvocation(
++            turn_id=_parse_private_uuid(args[1]),
++            state_generation=_parse_private_generation(args[3]),
++            active_bundle_sha256=args[5],
++            executable_path=args[7],
++            executable_sha256=args[9],
++        )
++    except (ValueError, IndexError, TypeError):
++        raise ReachyProductionPttError from None
++
++
+ def _require_invocation(invocation: ReachyPttInvocation) -> None:
+     if type(invocation) is not ReachyPttInvocation:
+         raise ReachyProductionPttError
+ 
+ 
+ def require_bound_wake_deployment(
+     deployment: ActiveReachyPttDeployment,
+     invocation: ReachyWakeInvocation,
+ ) -> None:
+     if type(invocation) is not ReachyWakeInvocation:
+@@ -842,20 +907,48 @@ def require_bound_wake_deployment(
+         deployment.state_generation != invocation.state_generation
+         or deployment.input_mode is not PttInputMode.REACHY_LOCAL
+         or not hmac.compare_digest(deployment.active_bundle_sha256, invocation.active_bundle_sha256)
+         or deployment.executable_path != invocation.executable_path
+         or not hmac.compare_digest(deployment.executable_sha256, invocation.executable_sha256)
+     ):
+         raise ReachyProductionPttError
+     _seconds_until_expiry(deployment.expires_at)
+ 
+ 
++def require_bound_wake_playback_deployment(
++    deployment: ActiveReachyPttDeployment,
++    invocation: ReachyWakePlaybackInvocation,
++) -> None:
++    if type(invocation) is not ReachyWakePlaybackInvocation:
++        raise ReachyProductionPttError
++    _require_active_deployment(deployment)
++    _require_deployment_executable_member(deployment)
++    if (
++        deployment.state_generation != invocation.state_generation
++        or deployment.input_mode is not PttInputMode.REACHY_LOCAL
++        or not hmac.compare_digest(deployment.active_bundle_sha256, invocation.active_bundle_sha256)
++        or deployment.executable_path != invocation.executable_path
++        or not hmac.compare_digest(deployment.executable_sha256, invocation.executable_sha256)
++    ):
++        raise ReachyProductionPttError
++    _seconds_until_expiry(deployment.expires_at)
++
++
++def build_production_wake_playback_runtime(
++    *,
++    deployment: ActiveReachyPttDeployment,
++    invocation: ReachyWakePlaybackInvocation,
++) -> object:
++    del deployment, invocation
++    raise ReachyProductionPttError
++
++
+ def _require_active_deployment(deployment: ActiveReachyPttDeployment) -> None:
+     if type(deployment) is not ActiveReachyPttDeployment:
+         raise ReachyProductionPttError
+ 
+ 
+ def _read_bound_deployment(
+     state_reader: Callable[[], ActiveReachyPttDeployment],
+     invocation: ReachyPttInvocation,
+ ) -> ActiveReachyPttDeployment:
+     deployment = state_reader()
+@@ -909,20 +1002,45 @@ def _seconds_until_expiry(expires_at: datetime) -> float:
+ 
+ def _parse_private_generation(value: str) -> int:
+     if type(value) is not str or not value or (value != "0" and value.startswith("0")):
+         raise ReachyProductionPttError
+     generation = int(value)
+     if str(generation) != value or not 1 <= generation <= JCS_MAX_SAFE_INTEGER:
+         raise ReachyProductionPttError
+     return generation
+ 
+ 
++def _parse_private_uuid(value: str) -> UUID:
++    if type(value) is not str:
++        raise ReachyProductionPttError
++    parsed = UUID(value)
++    if str(parsed) != value:
++        raise ReachyProductionPttError
++    return parsed
++
++
++def _parse_bundle_manifest(
++    raw: bytes,
++) -> _ReachyPttBundleManifest | _ReachyPttBundleManifestWithPlayback:
++    for model in (_ReachyPttBundleManifestWithPlayback, _ReachyPttBundleManifest):
++        try:
++            return parse_contract_json(
++                model,
++                raw,
++                max_bytes=MAX_REMOTE_STATE_BYTES,
++                require_canonical=True,
++            )
++        except ContractParseError:
++            continue
++    raise ReachyProductionPttError
++
++
+ def _require_sha256(value: object) -> str:
+     if (
+         type(value) is not str
+         or len(value) != 64
+         or any(character not in "0123456789abcdef" for character in value)
+     ):
+         raise ReachyProductionPttError
+     return value
+ 
+ 
+@@ -1196,26 +1314,21 @@ def _read_active_executable_binding(
+         _require_owner_directory(generation_opened, generation_named)
+         if generation_opened.st_dev != root_opened.st_dev:
+             raise ReachyProductionPttError
+         manifest_raw = _read_owner_generation_member(
+             generation_fd,
+             "manifest.json",
+             expected_mode=0o600,
+             max_bytes=MAX_REMOTE_STATE_BYTES,
+             allow_empty=False,
+         )
+-        manifest = parse_contract_json(
+-            _ReachyPttBundleManifest,
+-            manifest_raw,
+-            max_bytes=MAX_REMOTE_STATE_BYTES,
+-            require_canonical=True,
+-        )
++        manifest = _parse_bundle_manifest(manifest_raw)
+         if manifest.runtime_python_executable != expected_runtime_python:
+             raise ReachyProductionPttError
+         if not hmac.compare_digest(
+             manifest.runtime_inventory_sha256,
+             expected_runtime_inventory_sha256,
+         ):
+             raise ReachyProductionPttError
+         executable_record = manifest.executable_record()
+         executable_raw = _read_owner_generation_member(
+             generation_fd,
+@@ -1447,14 +1560,18 @@ __all__ = [
+     "GENERIC_PTT_ERROR",
+     "OwnedAudioBuffer",
+     "ProductionReachyPttEntrypoint",
+     "ProductionMonotonicClock",
+     "ProductionStdioPttTransport",
+     "ReachyInputPorts",
+     "ReachyProductionPttError",
+     "ReachyPttInvocation",
+     "ReachyPttRuntimeBinding",
+     "ReachyWakeInvocation",
++    "ReachyWakePlaybackInvocation",
++    "build_production_wake_playback_runtime",
+     "parse_private_invocation",
+     "parse_private_wake_invocation",
++    "parse_private_wake_playback_invocation",
+     "require_bound_wake_deployment",
++    "require_bound_wake_playback_deployment",
+ ]
+diff --git a/apps/edge/src/tuntun_edge/cli/main.py b/apps/edge/src/tuntun_edge/cli/main.py
+index 0573065..5e3fe16 100644
+--- a/apps/edge/src/tuntun_edge/cli/main.py
++++ b/apps/edge/src/tuntun_edge/cli/main.py
+@@ -50,20 +50,28 @@ def verify_install(
+ 
+ 
+ @app.command("wake")
+ def wake() -> None:
+     """Run the production local wake/stop/VAD operator process."""
+     from tuntun_edge.cli.wake import wake as run_wake
+ 
+     run_wake()
+ 
+ 
++@app.command("wake-playback")
++def wake_playback() -> None:
++    """Run the production local wake playback operator process."""
++    from tuntun_edge.cli.wake_playback import wake_playback as run_wake_playback
++
++    run_wake_playback()
++
++
+ @reachy_app.command("commission")
+ def commission() -> None:
+     from tuntun_edge.cli.reachy_commission import commission as run_commission
+ 
+     run_commission()
+ 
+ 
+ @reachy_app.command("recommission")
+ def recommission() -> None:
+     from tuntun_edge.cli.reachy_commission import recommission as run_recommission
+diff --git a/apps/edge/src/tuntun_edge/cli/wake_playback.py b/apps/edge/src/tuntun_edge/cli/wake_playback.py
+new file mode 100644
+index 0000000..bb02176
+--- /dev/null
++++ b/apps/edge/src/tuntun_edge/cli/wake_playback.py
+@@ -0,0 +1,113 @@
++from __future__ import annotations
++
++import asyncio
++import contextlib
++import inspect
++import os
++import sys
++from collections.abc import Callable, Sequence
++from typing import TYPE_CHECKING, Final, Protocol, TextIO, cast
++
++if TYPE_CHECKING:
++    from tuntun_edge.bootstrap.ptt import ActiveReachyPttDeployment, ReachyWakePlaybackInvocation
++
++GENERIC_WAKE_PLAYBACK_ERROR: Final = "wake-playback-runtime-rejected"
++WAKE_PLAYBACK_LAUNCH_ACK_FD_ENV: Final = "TUNTUN_REACHY_PTT_LAUNCH_ACK_FD"
++WAKE_PLAYBACK_LAUNCH_ACK_BYTE: Final = b"\x00"
++
++
++class _WakePlaybackRuntimePort(Protocol):
++    async def run_until_idle(self) -> None: ...
++
++
++class _WakePlaybackRuntimeFactory(Protocol):
++    def __call__(
++        self,
++        *,
++        deployment: ActiveReachyPttDeployment,
++        invocation: ReachyWakePlaybackInvocation,
++    ) -> _WakePlaybackRuntimePort: ...
++
++
++def main(
++    argv: Sequence[str] | None = None,
++    *,
++    stderr: TextIO | None = None,
++    state_reader: Callable[[], ActiveReachyPttDeployment] | None = None,
++    runtime_factory: _WakePlaybackRuntimeFactory | None = None,
++) -> int:
++    args = list(sys.argv[1:] if argv is None else argv)
++    error_stream = sys.stderr if stderr is None else stderr
++    try:
++        from tuntun_edge.bootstrap.ptt import (
++            ActiveReachyPttStateReader,
++            build_production_wake_playback_runtime,
++            parse_private_wake_playback_invocation,
++            require_bound_wake_playback_deployment,
++        )
++
++        invocation = parse_private_wake_playback_invocation(args)
++        deployment = ActiveReachyPttStateReader().read() if state_reader is None else state_reader()
++        require_bound_wake_playback_deployment(deployment, invocation)
++        runtime = _require_runtime(
++            build_production_wake_playback_runtime(
++                deployment=deployment,
++                invocation=invocation,
++            )
++            if runtime_factory is None
++            else runtime_factory(deployment=deployment, invocation=invocation)
++        )
++        _acknowledge_private_dispatcher_launch()
++        asyncio.run(runtime.run_until_idle())
++    except KeyboardInterrupt:
++        _emit_generic_error(error_stream)
++        return 130
++    except asyncio.CancelledError:
++        _emit_generic_error(error_stream)
++        return 70
++    except Exception:
++        _emit_generic_error(error_stream)
++        return 70
++    return 0
++
++
++def wake_playback() -> None:
++    """Run the private robot-local wake-playback runtime with no public parameters."""
++    import typer
++
++    raise typer.Exit(code=main(argv=[]))
++
++
++def _require_runtime(runtime: object) -> _WakePlaybackRuntimePort:
++    if not inspect.iscoroutinefunction(getattr(runtime, "run_until_idle", None)):
++        raise RuntimeError("invalid wake playback runtime")
++    return cast(_WakePlaybackRuntimePort, runtime)
++
++
++def _emit_generic_error(error_stream: TextIO) -> None:
++    error_stream.write(f"{GENERIC_WAKE_PLAYBACK_ERROR}\n")
++    error_stream.flush()
++
++
++def _acknowledge_private_dispatcher_launch() -> None:
++    raw_fd = os.environ.pop(WAKE_PLAYBACK_LAUNCH_ACK_FD_ENV, None)
++    if raw_fd is None:
++        return
++    if not raw_fd.isascii() or not raw_fd.isdecimal():
++        raise SystemExit(70)
++    ack_fd = int(raw_fd)
++    if ack_fd <= 2:
++        raise SystemExit(70)
++    try:
++        written = os.write(ack_fd, WAKE_PLAYBACK_LAUNCH_ACK_BYTE)
++    except OSError:
++        raise SystemExit(70) from None
++    finally:
++        with contextlib.suppress(OSError):
++            os.close(ack_fd)
++    if written != len(WAKE_PLAYBACK_LAUNCH_ACK_BYTE):
++        raise SystemExit(70)
++
++
++if __name__ == "__main__":
++    raise SystemExit(main())
+diff --git a/scripts/build_reachy_a05_bundle.py b/scripts/build_reachy_a05_bundle.py
+index aa2f2fe..957174b 100644
+--- a/scripts/build_reachy_a05_bundle.py
++++ b/scripts/build_reachy_a05_bundle.py
+@@ -19,31 +19,33 @@ from tuntun_core.adapters.reachy.deploy_a05 import ReachyA05BundleDescriptor
+ 
+ SCHEMA_VERSION: Final = "tuntun.reachy-a05-bundle-manifest.v1"
+ DESCRIPTOR_SCHEMA_VERSION: Final = "tuntun.reachy-a05-bundle.v1"
+ PROJECT_DISTRIBUTIONS: Final = ("tuntun_contracts", "tuntun_edge")
+ REQUIRED_DISTRIBUTIONS: Final = PROJECT_DISTRIBUTIONS
+ EDGE_ENTRYPOINT_CHAIN: Final = {
+     "tuntun_edge/__init__.py": (),
+     "tuntun_edge/cli/__init__.py": (),
+     "tuntun_edge/cli/ptt.py": ("main", "ptt"),
+     "tuntun_edge/cli/wake.py": ("main", "wake"),
++    "tuntun_edge/cli/wake_playback.py": ("main", "wake_playback"),
+ }
+ RUNTIME_PACKAGE_NAMES: Final = ("python", "reachy-mini", "websockets")
+ RUNTIME_VERSION_INITIAL_CHARS: Final = frozenset(
+     "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789"
+ )
+ RUNTIME_VERSION_CHARS: Final = RUNTIME_VERSION_INITIAL_CHARS | frozenset("._+!-")
+ NATIVE_SUFFIXES: Final = (".so", ".dylib", ".pyd", ".dll")
+ VERSIONED_NATIVE_MARKERS: Final = (".so.", ".dylib.")
+ FIXED_ZIP_DATE: Final = (1980, 1, 1, 0, 0, 0)
+ ENTRYPOINT: Final = ("bin/python", "-m", "tuntun_edge.cli.ptt")
+ WAKE_ENTRYPOINT: Final = ("bin/python", "-m", "tuntun_edge.cli.wake")
++WAKE_PLAYBACK_ENTRYPOINT: Final = ("bin/python", "-m", "tuntun_edge.cli.wake_playback")
+ RUNTIME_PYTHON_EXECUTABLE: Final = "/venvs/apps_venv/bin/python3"
+ LAUNCHER_TEMPLATE: Final = """#!{runtime_python_executable}
+ from __future__ import annotations
+ 
+ import runpy
+ import sys
+ 
+ 
+ def main() -> None:
+     if len(sys.argv) < 3 or sys.argv[1] != "-m":
+@@ -138,20 +140,21 @@ def build_reachy_a05_bundle(
+     ]
+     launcher_bytes = LAUNCHER_TEMPLATE.format(runtime_python_executable=runtime_python).encode(
+         "utf-8"
+     )
+     launcher_record = _artifact_record(ENTRYPOINT[0], launcher_bytes, executable=True)
+     manifest: dict[str, object] = {
+         "schema_version": SCHEMA_VERSION,
+         "runtime_python_executable": runtime_python,
+         "entrypoint": list(ENTRYPOINT),
+         "wake_entrypoint": list(WAKE_ENTRYPOINT),
++        "wake_playback_entrypoint": list(WAKE_PLAYBACK_ENTRYPOINT),
+         "runtime_inventory_sha256": runtime_inventory_sha256,
+         "runtime_packages": runtime_package_records,
+         "artifacts": [launcher_record, *wheel_records],
+     }
+     try:
+         manifest_bytes = canonical_mapping_bytes(manifest)
+     except Exception:
+         raise ReachyA05BundleBuildError from None
+     dispatch_artifacts = [
+         _artifact_record("manifest.json", manifest_bytes),
+diff --git a/scripts/reachy_a05_forced_dispatcher.py b/scripts/reachy_a05_forced_dispatcher.py
+index 6c4466d..5dc4106 100644
+--- a/scripts/reachy_a05_forced_dispatcher.py
++++ b/scripts/reachy_a05_forced_dispatcher.py
+@@ -1,19 +1,20 @@
+ #!/usr/bin/env python3
+ """Software-only Reachy A0.5 OpenSSH forced-command dispatcher.
+ 
+ The dispatcher is deliberately small and standard-library-only.  It consumes one
+ canonical length-prefixed JSON command, validates the canonical Task-0 remote
+ state record under the fixed owner-local root, and stages artifact bytes only
+-from the same forced-command stdin stream in manifest order.  ``run_ptt`` and
+-``run_wake`` prepare the validated active generation, launch it behind an exec
+-acknowledgement pipe, and only then emit the core bridge's ready response.
++from the same forced-command stdin stream in manifest order.  ``run_ptt``,
++``run_wake``, and ``run_wake_playback`` prepare the validated active generation,
++launch it behind an exec acknowledgement pipe, and only then emit the core
++bridge's ready response.
+ """
+ 
+ from __future__ import annotations
+ 
+ import ast
+ import contextlib
+ import ctypes
+ import errno
+ import fcntl
+ import hashlib
+@@ -138,61 +139,80 @@ STATUS_PAYLOAD_KEYS: Final = frozenset(
+         "boot_identity_sha256",
+         "capability_report_sha256",
+         "dispatcher_protocol_version",
+         "dispatcher_sha256",
+         "runtime_inventory_sha256",
+         "staged_bundle_sha256",
+     }
+ )
+ STAGE_PAYLOAD_KEYS: Final = frozenset({"bundle_sha256", "artifacts"})
+ ARTIFACT_RECORD_KEYS: Final = frozenset({"path", "size", "sha256", "executable"})
+-MANIFEST_KEYS: Final = frozenset(
++LEGACY_MANIFEST_KEYS: Final = frozenset(
+     {
+         "schema_version",
+         "runtime_python_executable",
+         "entrypoint",
+         "wake_entrypoint",
+         "runtime_inventory_sha256",
+         "runtime_packages",
+         "artifacts",
+     }
+ )
++MANIFEST_KEYS: Final = LEGACY_MANIFEST_KEYS | frozenset({"wake_playback_entrypoint"})
+ RUNTIME_PACKAGE_KEYS: Final = frozenset({"name", "version"})
+ RUNTIME_PACKAGE_NAMES: Final = ("python", "reachy-mini", "websockets")
+ PROJECT_WHEEL_DISTRIBUTIONS: Final = ("tuntun_contracts", "tuntun_edge")
+ PROJECT_WHEEL_TAG_SUFFIX: Final = "-py3-none-any.whl"
+ PROJECT_NATIVE_SUFFIXES: Final = (".so", ".dylib", ".pyd", ".dll")
+ PROJECT_VERSIONED_NATIVE_MARKERS: Final = (".so.", ".dylib.")
+ EDGE_ENTRYPOINT_CHAIN: Final = {
+     "tuntun_edge/__init__.py": (),
+     "tuntun_edge/cli/__init__.py": (),
+     "tuntun_edge/cli/ptt.py": ("main", "ptt"),
+     "tuntun_edge/cli/wake.py": ("main", "wake"),
++    "tuntun_edge/cli/wake_playback.py": ("main", "wake_playback"),
++}
++LEGACY_EDGE_ENTRYPOINT_CHAIN: Final = {
++    path: required
++    for path, required in EDGE_ENTRYPOINT_CHAIN.items()
++    if path != "tuntun_edge/cli/wake_playback.py"
+ }
+ RUNTIME_VERSION_INITIAL_CHARS: Final = frozenset(
+     "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789"
+ )
+ RUNTIME_VERSION_CHARS: Final = RUNTIME_VERSION_INITIAL_CHARS | frozenset("._+!-")
+ BUNDLE_SHA_PAYLOAD_KEYS: Final = frozenset({"bundle_sha256"})
+ RUN_PTT_PAYLOAD_KEYS: Final = frozenset({"turn_id", "input_mode"})
+ RUN_WAKE_PAYLOAD_KEYS: Final[frozenset[str]] = frozenset()
++RUN_WAKE_PLAYBACK_PAYLOAD_KEYS: Final = frozenset({"turn_id"})
+ 
+ VERBS: Final = frozenset(
+-    {"status", "stage", "activate", "run_ptt", "run_wake", "remove", "verify_absent"}
++    {
++        "status",
++        "stage",
++        "activate",
++        "run_ptt",
++        "run_wake",
++        "run_wake_playback",
++        "remove",
++        "verify_absent",
++    }
+ )
+ STATUSES: Final = frozenset({"commissioned", "staged", "active", "removed", "revoked"})
+ PTT_INPUT_MODES: Final = frozenset({"reachy_local", "core_terminal_toggle"})
+ PYTHON_ABIS: Final = frozenset({"cp311", "cp312"})
+ PTT_ENTRYPOINT_FIELD: Final = "entrypoint"
+ WAKE_ENTRYPOINT_FIELD: Final = "wake_entrypoint"
++WAKE_PLAYBACK_ENTRYPOINT_FIELD: Final = "wake_playback_entrypoint"
+ PTT_ENTRYPOINT_MODULE: Final = "tuntun_edge.cli.ptt"
+ WAKE_ENTRYPOINT_MODULE: Final = "tuntun_edge.cli.wake"
++WAKE_PLAYBACK_ENTRYPOINT_MODULE: Final = "tuntun_edge.cli.wake_playback"
+ FORBIDDEN_ARGV_ITEMS: Final = frozenset(
+     {"sh", "bash", "zsh", "fish", "curl", "wget", "pip", "pip3", "ensurepip"}
+ )
+ 
+ _SHA256_HEX: Final = frozenset("0123456789abcdef")
+ _LOWER_ASCII: Final = frozenset("abcdefghijklmnopqrstuvwxyz")
+ _UPPER_ASCII: Final = frozenset("ABCDEFGHIJKLMNOPQRSTUVWXYZ")
+ _ASCII_DIGITS: Final = frozenset("0123456789")
+ _PORTABLE_PATH_CHARS: Final = _LOWER_ASCII | _UPPER_ASCII | _ASCII_DIGITS | frozenset("._+-")
+ _PRINCIPAL_FIRST_CHARS: Final = _LOWER_ASCII | frozenset("_")
+@@ -667,32 +687,32 @@ def _parse_request_from_closed_bytes(raw_exchange: bytes) -> tuple[_Request, Bin
+         _reject("frame")
+     declared_length = FRAME_PREFIX.unpack(raw_exchange[: FRAME_PREFIX.size])[0]
+     if not 1 <= declared_length <= MAX_REQUEST_BYTES:
+         _reject("frame-size")
+     body_start = FRAME_PREFIX.size
+     body_end = body_start + declared_length
+     if len(raw_exchange) < body_end:
+         _reject("frame-eof")
+     request = _parse_request_body(raw_exchange[body_start:body_end])
+     tail = raw_exchange[body_end:]
+-    if request.verb != "stage" and tail:
++    if request.verb not in {"stage", "run_ptt", "run_wake_playback"} and tail:
+         _reject("frame-extra")
+     return request, io.BytesIO(tail)
+ 
+ 
+ def _read_request_from_stdin(stdin: BinaryIO) -> _Request:
+     header = _read_exact(stdin, FRAME_PREFIX.size)
+     declared_length = FRAME_PREFIX.unpack(header)[0]
+     if not 1 <= declared_length <= MAX_REQUEST_BYTES:
+         _reject("frame-size")
+     request = _parse_request_body(_read_exact(stdin, declared_length))
+-    if request.verb not in {"stage", "run_ptt"}:
++    if request.verb not in {"stage", "run_ptt", "run_wake_playback"}:
+         _require_stream_eof(stdin)
+     return request
+ 
+ 
+ def _dispatch_request(
+     request: _Request,
+     *,
+     remote_root: Path,
+     environ: Mapping[str, str],
+     artifact_stream: BinaryIO,
+@@ -736,20 +756,22 @@ def _dispatch_locked(
+             state,
+             artifact_stream=artifact_stream,
+             closed_artifact_stream=closed_artifact_stream,
+         )
+     if request.verb == "activate":
+         return _handle_activate(locked, request, state)
+     if request.verb == "run_ptt":
+         return _handle_run_ptt(locked.root, request, state)
+     if request.verb == "run_wake":
+         return _handle_run_wake(locked.root, request, state)
++    if request.verb == "run_wake_playback":
++        return _handle_run_wake_playback(locked.root, request, state)
+     if request.verb == "remove":
+         return _handle_remove(locked, request, state)
+     if request.verb == "verify_absent":
+         return _handle_verify_absent(locked, request, state)
+     _reject("verb")
+ 
+ 
+ def _handle_status(request: _Request, state: JsonObject) -> _DispatchOutcome:
+     _require_exact_keys(request.payload, frozenset())
+     return _DispatchOutcome(_response(request, state, _status_payload(state)))
+@@ -884,20 +906,46 @@ def _handle_run_wake(root: Path, request: _Request, state: JsonObject) -> _Dispa
+         request,
+         state,
+         entrypoint_field=WAKE_ENTRYPOINT_FIELD,
+         expected_entrypoint_module=WAKE_ENTRYPOINT_MODULE,
+         argv_tail=(),
+         ready={"ready": True, "input_mode": input_mode},
+         rejection_prefix="wake",
+     )
+ 
+ 
++def _handle_run_wake_playback(
++    root: Path,
++    request: _Request,
++    state: JsonObject,
++) -> _DispatchOutcome:
++    _require_exact_keys(request.payload, RUN_WAKE_PLAYBACK_PAYLOAD_KEYS)
++    deployment = _deployment(state)
++    input_mode = _require_str(deployment["ptt_input_mode"])
++    if input_mode != "reachy_local":
++        _reject("wake-playback-mode")
++    turn_id = _canonical_uuid(_require_str(request.payload["turn_id"]))
++    return _prepare_active_entrypoint_handoff(
++        root,
++        request,
++        state,
++        entrypoint_field=WAKE_PLAYBACK_ENTRYPOINT_FIELD,
++        expected_entrypoint_module=WAKE_PLAYBACK_ENTRYPOINT_MODULE,
++        argv_tail=(
++            "--turn-id",
++            turn_id,
++        ),
++        ready={"ready": True, "input_mode": input_mode, "turn_id": turn_id},
++        rejection_prefix="wake-playback",
++    )
++
++
+ def _prepare_active_entrypoint_handoff(
+     root: Path,
+     request: _Request,
+     state: JsonObject,
+     *,
+     entrypoint_field: str,
+     expected_entrypoint_module: str,
+     argv_tail: tuple[str, ...],
+     ready: JsonObject,
+     rejection_prefix: str,
+@@ -1425,43 +1473,54 @@ def _validate_bundle_directory(
+     expected_runtime_inventory_sha256: str | None = None,
+ ) -> JsonObject:
+     _require_owner_directory_path(path)
+     manifest_raw = _read_generation_member(
+         path,
+         "manifest.json",
+         expected_mode=0o600,
+         allow_empty=False,
+     )
+     manifest = _parse_json_object(manifest_raw, max_bytes=MAX_ARTIFACT_BYTES)
+-    _require_exact_keys(manifest, MANIFEST_KEYS)
++    manifest_keys = frozenset(manifest)
++    if manifest_keys not in {LEGACY_MANIFEST_KEYS, MANIFEST_KEYS}:
++        _reject("keys")
++    has_wake_playback_entrypoint = WAKE_PLAYBACK_ENTRYPOINT_FIELD in manifest
+     if _require_str(manifest["schema_version"]) != BUNDLE_MANIFEST_SCHEMA_VERSION:
+         _reject("manifest-schema")
+     runtime_inventory_sha256 = _manifest_runtime_inventory_sha256(manifest)
+     if expected_runtime_inventory_sha256 is not None and not hmac.compare_digest(
+         runtime_inventory_sha256,
+         _require_sha256(expected_runtime_inventory_sha256),
+     ):
+         _reject("manifest-runtime")
+     runtime_python_executable = _manifest_runtime_python_executable(manifest)
+     records = _require_artifact_records(manifest["artifacts"])
+-    entrypoints = (
++    entrypoints = [
+         _entrypoint_from_manifest(
+             manifest,
+             field=PTT_ENTRYPOINT_FIELD,
+             expected_module=PTT_ENTRYPOINT_MODULE,
+         ),
+         _entrypoint_from_manifest(
+             manifest,
+             field=WAKE_ENTRYPOINT_FIELD,
+             expected_module=WAKE_ENTRYPOINT_MODULE,
+         ),
+-    )
++    ]
++    if has_wake_playback_entrypoint:
++        entrypoints.append(
++            _entrypoint_from_manifest(
++                manifest,
++                field=WAKE_PLAYBACK_ENTRYPOINT_FIELD,
++                expected_module=WAKE_PLAYBACK_ENTRYPOINT_MODULE,
++            )
++        )
+     entrypoint_executables = {entrypoint[0] for entrypoint in entrypoints}
+     if len(entrypoint_executables) != 1 or entrypoints[0][0] != "bin/python":
+         _reject("entrypoint-executable")
+     _require_project_bundle_artifacts(records, executable_path=entrypoints[0][0])
+ 
+     declared_records: list[JsonObject] = []
+     artifact_bodies: dict[str, bytes] = {}
+     allowed_paths = {"manifest.json"}
+     for record in records:
+         relative = _require_str(record["path"])
+@@ -1475,21 +1534,24 @@ def _validate_bundle_directory(
+         size = _require_int(record["size"], minimum=0, maximum=MAX_ARTIFACT_BYTES)
+         sha256 = _require_sha256(record["sha256"])
+         if len(raw) != size or not hmac.compare_digest(hashlib.sha256(raw).hexdigest(), sha256):
+             _reject("generation-digest")
+         if relative in entrypoint_executables:
+             _require_launcher_bound_to_runtime(raw, runtime_python_executable)
+         artifact_bodies[relative] = raw
+         declared_records.append(record)
+         allowed_paths.add(relative)
+ 
+-    _require_edge_entrypoint_chain(artifact_bodies)
++    _require_edge_entrypoint_chain(
++        artifact_bodies,
++        require_wake_playback=has_wake_playback_entrypoint,
++    )
+     _require_project_wheel_isolation(artifact_bodies)
+     _reject_unmanifested_generation_entries(path, allowed_paths)
+     manifest_artifact: JsonObject = {
+         "path": "manifest.json",
+         "size": len(manifest_raw),
+         "sha256": hashlib.sha256(manifest_raw).hexdigest(),
+         "executable": False,
+     }
+     descriptor: JsonObject = {
+         "schema_version": BUNDLE_DESCRIPTOR_SCHEMA_VERSION,
+@@ -1671,24 +1733,34 @@ def _require_artifact_records(value: JsonValue) -> list[JsonObject]:
+         result.append(record)
+     return result
+ 
+ 
+ def _entrypoint_from_manifest(
+     manifest: JsonObject,
+     *,
+     field: str,
+     expected_module: str,
+ ) -> tuple[str, ...]:
+-    if field not in {PTT_ENTRYPOINT_FIELD, WAKE_ENTRYPOINT_FIELD}:
++    if field not in {
++        PTT_ENTRYPOINT_FIELD,
++        WAKE_ENTRYPOINT_FIELD,
++        WAKE_PLAYBACK_ENTRYPOINT_FIELD,
++    }:
+         _reject("entrypoint")
+-    if expected_module not in {PTT_ENTRYPOINT_MODULE, WAKE_ENTRYPOINT_MODULE}:
++    if expected_module not in {
++        PTT_ENTRYPOINT_MODULE,
++        WAKE_ENTRYPOINT_MODULE,
++        WAKE_PLAYBACK_ENTRYPOINT_MODULE,
++    }:
+         _reject("entrypoint-module")
++    if field not in manifest:
++        _reject("entrypoint")
+     entrypoint_value = _require_list(manifest[field])
+     entrypoint = tuple(_require_str(item) for item in entrypoint_value)
+     if len(entrypoint) != 3:
+         _reject("entrypoint")
+     executable, module_flag, module = entrypoint
+     _relative_path_parts(executable)
+     if module_flag != "-m" or module != expected_module:
+         _reject("entrypoint-module")
+     _validate_exec_argv(entrypoint)
+     records = _require_artifact_records(manifest["artifacts"])
+@@ -1700,47 +1772,58 @@ def _entrypoint_from_manifest(
+     if len(executable_records) != 1:
+         _reject("entrypoint-executable")
+     return entrypoint
+ 
+ 
+ def _entrypoint_field_for_module(module: str) -> str:
+     if module == PTT_ENTRYPOINT_MODULE:
+         return PTT_ENTRYPOINT_FIELD
+     if module == WAKE_ENTRYPOINT_MODULE:
+         return WAKE_ENTRYPOINT_FIELD
++    if module == WAKE_PLAYBACK_ENTRYPOINT_MODULE:
++        return WAKE_PLAYBACK_ENTRYPOINT_FIELD
+     _reject("entrypoint-module")
+ 
+ 
+-def _require_edge_entrypoint_chain(artifact_bodies: Mapping[str, bytes]) -> None:
+-    direct = {
+-        path: artifact_bodies[path] for path in EDGE_ENTRYPOINT_CHAIN if path in artifact_bodies
+-    }
++def _require_edge_entrypoint_chain(
++    artifact_bodies: Mapping[str, bytes],
++    *,
++    require_wake_playback: bool,
++) -> None:
++    required_chain = (
++        EDGE_ENTRYPOINT_CHAIN if require_wake_playback else LEGACY_EDGE_ENTRYPOINT_CHAIN
++    )
++    direct = {path: artifact_bodies[path] for path in required_chain if path in artifact_bodies}
+     if direct:
+-        if set(direct) != set(EDGE_ENTRYPOINT_CHAIN):
++        if set(direct) != set(required_chain):
+             _reject("entrypoint-import")
+-        _require_edge_entrypoint_sources(direct)
++        _require_edge_entrypoint_sources(direct, required_chain=required_chain)
+         return
+     for path, raw in artifact_bodies.items():
+         if _is_edge_wheel_artifact(path):
+             wheel_entries = dict(_capture_wheel_entries(raw))
+-            if all(required_path in wheel_entries for required_path in EDGE_ENTRYPOINT_CHAIN):
+-                _require_edge_entrypoint_sources(wheel_entries)
++            if all(required_path in wheel_entries for required_path in required_chain):
++                _require_edge_entrypoint_sources(wheel_entries, required_chain=required_chain)
+                 return
+     _reject("entrypoint-import")
+ 
+ 
+ def _is_edge_wheel_artifact(path: str) -> bool:
+     return path.startswith("wheels/tuntun_edge-") and path.endswith(".whl")
+ 
+ 
+-def _require_edge_entrypoint_sources(members: Mapping[str, bytes]) -> None:
+-    for path, required_callables in EDGE_ENTRYPOINT_CHAIN.items():
++def _require_edge_entrypoint_sources(
++    members: Mapping[str, bytes],
++    *,
++    required_chain: Mapping[str, tuple[str, ...]],
++) -> None:
++    for path, required_callables in required_chain.items():
+         raw = members.get(path)
+         if raw is None:
+             _reject("entrypoint-import")
+         if required_callables:
+             _require_entrypoint_module_source(raw, required_callables=required_callables)
+ 
+ 
+ def _require_entrypoint_module_source(
+     raw: bytes,
+     *,
+diff --git a/tests/ci/test_reachy_a05_bundle.py b/tests/ci/test_reachy_a05_bundle.py
+index f264d7b..1041208 100644
+--- a/tests/ci/test_reachy_a05_bundle.py
++++ b/tests/ci/test_reachy_a05_bundle.py
+@@ -44,20 +44,28 @@ EDGE_PTT_MODULE = (
+     b"    raise SystemExit(main())\n"
+ )
+ EDGE_WAKE_MODULE = (
+     b"def main():\n"
+     b"    return 0\n\n"
+     b"def wake():\n"
+     b"    raise SystemExit(main())\n\n"
+     b'if __name__ == "__main__":\n'
+     b"    raise SystemExit(main())\n"
+ )
++EDGE_WAKE_PLAYBACK_MODULE = (
++    b"def main():\n"
++    b"    return 0\n\n"
++    b"def wake_playback():\n"
++    b"    raise SystemExit(main())\n\n"
++    b'if __name__ == "__main__":\n'
++    b"    raise SystemExit(main())\n"
++)
+ 
+ 
+ def _wheel_bytes(
+     *,
+     distribution: str,
+     filename: str,
+     extra_members: dict[str, bytes] | None = None,
+     root_is_purelib: bool = True,
+     tag: str = "py3-none-any",
+     dist_info: str | None = None,
+@@ -123,20 +131,21 @@ def _write_project_wheels(tmp_path: Path) -> tuple[Path, Path]:
+     edge = tmp_path / "tuntun_edge-0.1.0.dev0-py3-none-any.whl"
+     contracts.write_bytes(_wheel_bytes(distribution="tuntun_contracts", filename=contracts.name))
+     edge.write_bytes(
+         _wheel_bytes(
+             distribution="tuntun_edge",
+             filename=edge.name,
+             extra_members={
+                 "tuntun_edge/cli/__init__.py": b"",
+                 "tuntun_edge/cli/ptt.py": EDGE_PTT_MODULE,
+                 "tuntun_edge/cli/wake.py": EDGE_WAKE_MODULE,
++                "tuntun_edge/cli/wake_playback.py": EDGE_WAKE_PLAYBACK_MODULE,
+             },
+         )
+     )
+     return contracts, edge
+ 
+ 
+ def _write_native_runtime_wheels(tmp_path: Path) -> tuple[Path, Path]:
+     numpy = tmp_path / f"numpy-2.4.0-{NATIVE_WHEEL_TAG}.whl"
+     onnxruntime = tmp_path / f"onnxruntime-1.23.2-{NATIVE_WHEEL_TAG}.whl"
+     numpy.write_bytes(
+@@ -179,20 +188,25 @@ def test_build_bundle_accepts_exact_contracts_and_edge_project_wheels(
+     with zipfile.ZipFile(BytesIO(built.archive_bytes)) as archive:
+         manifest = cast(dict[str, object], json.loads(archive.read("manifest.json")))
+         assert archive.namelist() == [
+             "manifest.json",
+             "bin/python",
+             "wheels/tuntun_contracts-0.1.0.dev0-py3-none-any.whl",
+             "wheels/tuntun_edge-0.1.0.dev0-py3-none-any.whl",
+         ]
+ 
+     assert "native_runtime_packages" not in manifest
++    assert manifest["wake_playback_entrypoint"] == [
++        "bin/python",
++        "-m",
++        "tuntun_edge.cli.wake_playback",
++    ]
+     assert [artifact["path"] for artifact in built.stage_payload["artifacts"]] == [
+         "manifest.json",
+         "bin/python",
+         "wheels/tuntun_contracts-0.1.0.dev0-py3-none-any.whl",
+         "wheels/tuntun_edge-0.1.0.dev0-py3-none-any.whl",
+     ]
+ 
+ 
+ def test_build_bundle_rejects_edge_wheel_without_wake_entrypoint_chain(
+     tmp_path: Path,
+@@ -208,30 +222,35 @@ def test_build_bundle_rejects_edge_wheel_without_wake_entrypoint_chain(
+             capability_report_sha256=CAPABILITY_SHA256,
+             commissioning_state_sha256=COMMISSIONING_SHA256,
+             runtime_inventory_sha256=RUNTIME_SHA256,
+             runtime_packages=RUNTIME_PACKAGES,
+             dispatcher_sha256=DISPATCHER_SHA256,
+         )
+ 
+ 
+ @pytest.mark.parametrize(
+     "entrypoint_module",
+-    ("tuntun_edge/cli/ptt.py", "tuntun_edge/cli/wake.py"),
++    (
++        "tuntun_edge/cli/ptt.py",
++        "tuntun_edge/cli/wake.py",
++        "tuntun_edge/cli/wake_playback.py",
++    ),
+ )
+ def test_build_bundle_rejects_edge_wheel_without_callable_entrypoint(
+     tmp_path: Path,
+     entrypoint_module: str,
+ ) -> None:
+     contracts, edge = _write_project_wheels(tmp_path)
+     entrypoint_modules = {
+         "tuntun_edge/cli/ptt.py": EDGE_PTT_MODULE,
+         "tuntun_edge/cli/wake.py": EDGE_WAKE_MODULE,
++        "tuntun_edge/cli/wake_playback.py": EDGE_WAKE_PLAYBACK_MODULE,
+     }
+     entrypoint_modules[entrypoint_module] = b"VALUE = 1\n"
+     edge.write_bytes(
+         _wheel_bytes(
+             distribution="tuntun_edge",
+             filename=edge.name,
+             extra_members={
+                 "tuntun_edge/cli/__init__.py": b"",
+                 **entrypoint_modules,
+             },
+@@ -321,20 +340,23 @@ def test_real_edge_package_wheel_satisfies_declared_wake_entrypoint_chain(
+             str(install_venv / "bin" / "python"),
+             "-c",
+             (
+                 "from importlib.metadata import requires, version; "
+                 "from pathlib import Path; "
+                 "from tuntun_edge.cli import wake; "
+                 "assert version('tuntun-contracts') == '0.1.0b1'; "
+                 "assert version('tuntun-edge') == '0.1.0b1'; "
+                 "assert 'tuntun-contracts==0.1.0-beta.1' in (requires('tuntun-edge') or []); "
+                 "assert callable(wake.main); "
++                "from tuntun_edge.cli import wake_playback; "
++                "assert callable(wake_playback.main); "
++                "assert callable(wake_playback.wake_playback); "
+                 "assert callable(wake.wake); "
+                 "assert Path(wake.__file__).resolve().is_relative_to("
+                 f"{str(install_venv / 'lib').__repr__()}"
+                 ")"
+             ),
+         ],
+         cwd=REPO_ROOT,
+         check=False,
+         capture_output=True,
+         text=True,
+@@ -390,20 +412,21 @@ def test_build_bundle_is_deterministic_and_contains_only_project_wheels(
+     stage_artifacts = cast(list[dict[str, object]], first.stage_payload["artifacts"])
+     assert manifest["artifacts"] == stage_artifacts[1:]
+     assert manifest == {
+         "artifacts": manifest["artifacts"],
+         "entrypoint": ["bin/python", "-m", "tuntun_edge.cli.ptt"],
+         "runtime_python_executable": RUNTIME_PYTHON_EXECUTABLE,
+         "runtime_inventory_sha256": RUNTIME_SHA256,
+         "runtime_packages": [dict(package) for package in RUNTIME_PACKAGES],
+         "schema_version": "tuntun.reachy-a05-bundle-manifest.v1",
+         "wake_entrypoint": ["bin/python", "-m", "tuntun_edge.cli.wake"],
++        "wake_playback_entrypoint": ["bin/python", "-m", "tuntun_edge.cli.wake_playback"],
+     }
+     assert launcher == LAUNCHER_BYTES
+     assert launcher.startswith(f"#!{RUNTIME_PYTHON_EXECUTABLE}\n".encode())
+     assert b"/usr/bin/env" not in launcher
+     assert b"env python" not in launcher
+     assert [artifact["path"] for artifact in stage_artifacts] == [
+         "manifest.json",
+         "bin/python",
+         "wheels/tuntun_contracts-0.1.0.dev0-py3-none-any.whl",
+         "wheels/tuntun_edge-0.1.0.dev0-py3-none-any.whl",
+@@ -529,20 +552,21 @@ def test_bundle_rejects_native_or_support_wheel_members_before_archive(
+ ) -> None:
+     contracts, edge = _write_project_wheels(tmp_path)
+     edge.write_bytes(
+         _wheel_bytes(
+             distribution="tuntun_edge",
+             filename=edge.name,
+             extra_members={
+                 "tuntun_edge/cli/__init__.py": b"",
+                 "tuntun_edge/cli/ptt.py": EDGE_PTT_MODULE,
+                 "tuntun_edge/cli/wake.py": EDGE_WAKE_MODULE,
++                "tuntun_edge/cli/wake_playback.py": EDGE_WAKE_PLAYBACK_MODULE,
+                 member: b"compiled",
+             },
+         )
+     )
+ 
+     with pytest.raises(ReachyA05BundleBuildError, match="^reachy-a05-bundle-rejected$"):
+         build_reachy_a05_bundle(
+             wheel_paths=(contracts, edge),
+             runtime_python_executable=RUNTIME_PYTHON_EXECUTABLE,
+             source_commit=SOURCE_COMMIT,
+@@ -596,20 +620,21 @@ def test_bundle_rejects_mismatched_or_malformed_project_wheel_metadata(
+     edge.write_bytes(
+         _wheel_bytes(
+             distribution="tuntun_edge",
+             filename=edge.name,
+             dist_info=dist_info,
+             wheel_metadata=wheel_metadata,
+             extra_members={
+                 "tuntun_edge/cli/__init__.py": b"",
+                 "tuntun_edge/cli/ptt.py": EDGE_PTT_MODULE,
+                 "tuntun_edge/cli/wake.py": EDGE_WAKE_MODULE,
++                "tuntun_edge/cli/wake_playback.py": EDGE_WAKE_PLAYBACK_MODULE,
+             },
+         )
+     )
+ 
+     with pytest.raises(ReachyA05BundleBuildError, match="^reachy-a05-bundle-rejected$"):
+         build_reachy_a05_bundle(
+             wheel_paths=(contracts, edge),
+             runtime_python_executable=RUNTIME_PYTHON_EXECUTABLE,
+             source_commit=SOURCE_COMMIT,
+             capability_report_sha256=CAPABILITY_SHA256,
+diff --git a/tests/unit/edge/test_reachy_wake_playback_entrypoint.py b/tests/unit/edge/test_reachy_wake_playback_entrypoint.py
+new file mode 100644
+index 0000000..2d2a69c
+--- /dev/null
++++ b/tests/unit/edge/test_reachy_wake_playback_entrypoint.py
+@@ -0,0 +1,259 @@
++from __future__ import annotations
++
++import io
++import os
++from collections.abc import Iterator
++from contextlib import contextmanager, suppress
++from datetime import UTC, datetime
++from typing import Any
++from uuid import UUID
++
++import pytest
++from tuntun_contracts.poc.framing import PttInputMode
++
++from tests.fixtures.reachy_a05_commissioning import valid_runtime
++
++TURN_ID = UUID("65000000-0000-4000-8000-abcdef000001")
++ACTIVE_BUNDLE_SHA256 = "b" * 64
++EXECUTABLE_PATH = (
++    f"/home/owner/.local/share/tuntun/reachy-a05/generations/{ACTIVE_BUNDLE_SHA256}/bin/python"
++)
++EXECUTABLE_SHA256 = "c" * 64
++FUTURE_EXPIRY = datetime(2099, 1, 1, tzinfo=UTC)
++
++
++def _private_args(
++    *,
++    turn_id: str = str(TURN_ID),
++    state_generation: str = "3",
++    active_bundle_sha256: str = ACTIVE_BUNDLE_SHA256,
++    executable_path: str = EXECUTABLE_PATH,
++    executable_sha256: str = EXECUTABLE_SHA256,
++) -> list[str]:
++    return [
++        "--turn-id",
++        turn_id,
++        "--state-generation",
++        state_generation,
++        "--active-bundle-sha256",
++        active_bundle_sha256,
++        "--executable-path",
++        executable_path,
++        "--executable-sha256",
++        executable_sha256,
++    ]
++
++
++def _active_deployment(
++    *,
++    state_generation: int = 3,
++    input_mode: PttInputMode = PttInputMode.REACHY_LOCAL,
++    active_bundle_sha256: str = ACTIVE_BUNDLE_SHA256,
++    executable_path: str = EXECUTABLE_PATH,
++    executable_sha256: str = EXECUTABLE_SHA256,
++) -> Any:
++    from tuntun_edge.bootstrap.ptt import ActiveReachyPttDeployment
++
++    return ActiveReachyPttDeployment(
++        state_generation=state_generation,
++        active_bundle_sha256=active_bundle_sha256,
++        input_mode=input_mode,
++        runtime=valid_runtime(),
++        expires_at=FUTURE_EXPIRY,
++        remote_root="/home/owner/.local/share/tuntun/reachy-a05",
++        executable_path=executable_path,
++        executable_sha256=executable_sha256,
++    )
++
++
++@contextmanager
++def _ack_pipe(monkeypatch: pytest.MonkeyPatch) -> Iterator[int]:
++    read_fd, write_fd = os.pipe()
++    os.set_blocking(read_fd, False)
++    monkeypatch.setenv("TUNTUN_REACHY_PTT_LAUNCH_ACK_FD", str(write_fd))
++    try:
++        yield read_fd
++    finally:
++        for descriptor in (read_fd, write_fd):
++            with suppress(OSError):
++                os.close(descriptor)
++
++
++class _Runtime:
++    def __init__(self, events: list[str], *, fail: bool = False) -> None:
++        self.events = events
++        self.fail = fail
++
++    async def run_until_idle(self) -> None:
++        self.events.append("run")
++        if self.fail:
++            raise RuntimeError("secret runtime failure")
++
++
++def test_parse_private_wake_playback_invocation_accepts_exact_canonical_argv() -> None:
++    from tuntun_edge.bootstrap.ptt import parse_private_wake_playback_invocation
++
++    invocation = parse_private_wake_playback_invocation(_private_args())
++
++    assert invocation.turn_id == TURN_ID
++    assert invocation.state_generation == 3
++    assert invocation.active_bundle_sha256 == ACTIVE_BUNDLE_SHA256
++    assert invocation.executable_path == EXECUTABLE_PATH
++    assert invocation.executable_sha256 == EXECUTABLE_SHA256
++
++
++@pytest.mark.parametrize(
++    "argv",
++    (
++        _private_args()[:-2],
++        [*_private_args(), "--extra", "1"],
++        [
++            "--turn-id",
++            str(TURN_ID),
++            "--turn-id",
++            "3",
++            "--active-bundle-sha256",
++            ACTIVE_BUNDLE_SHA256,
++            "--executable-path",
++            EXECUTABLE_PATH,
++            "--executable-sha256",
++            EXECUTABLE_SHA256,
++        ],
++        [
++            "--turn-id",
++            str(TURN_ID),
++            "--input-mode",
++            "reachy_local",
++            *_private_args()[2:],
++        ],
++        _private_args(turn_id=str(TURN_ID).upper()),
++        _private_args(state_generation="0"),
++        _private_args(state_generation="01"),
++        _private_args(state_generation=str(2**53)),
++    ),
++)
++def test_parse_private_wake_playback_invocation_rejects_invalid_argv(argv: list[str]) -> None:
++    from tuntun_edge.bootstrap.ptt import (
++        ReachyProductionPttError,
++        parse_private_wake_playback_invocation,
++    )
++
++    with pytest.raises(ReachyProductionPttError, match="^reachy-ptt-rejected$"):
++        parse_private_wake_playback_invocation(argv)
++
++
++def test_wake_playback_main_validates_bound_deployment_before_runtime_construction(
++    monkeypatch: pytest.MonkeyPatch,
++) -> None:
++    from tuntun_edge.cli import wake_playback
++
++    events: list[str] = []
++
++    def runtime_factory(**_kwargs: object) -> _Runtime:
++        events.append("factory")
++        return _Runtime(events)
++
++    stderr = io.StringIO()
++    code = wake_playback.main(
++        argv=_private_args(),
++        stderr=stderr,
++        state_reader=lambda: _active_deployment(input_mode=PttInputMode.CORE_TERMINAL_TOGGLE),
++        runtime_factory=runtime_factory,
++    )
++
++    assert code == 70
++    assert stderr.getvalue() == "wake-playback-runtime-rejected\n"
++    assert events == []
++
++
++@pytest.mark.parametrize(
++    "deployment_overrides",
++    (
++        {"state_generation": 4},
++        {"active_bundle_sha256": "d" * 64},
++        {
++            "executable_path": (
++                f"/home/owner/.local/share/tuntun/reachy-a05/generations/{'d' * 64}/bin/python"
++            )
++        },
++        {"executable_sha256": "e" * 64},
++    ),
++)
++def test_wake_playback_main_rejects_deployment_drift_before_runtime_construction(
++    deployment_overrides: dict[str, Any],
++) -> None:
++    from tuntun_edge.cli import wake_playback
++
++    events: list[str] = []
++
++    def runtime_factory(**_kwargs: object) -> _Runtime:
++        events.append("factory")
++        return _Runtime(events)
++
++    stderr = io.StringIO()
++    code = wake_playback.main(
++        argv=_private_args(),
++        stderr=stderr,
++        state_reader=lambda: _active_deployment(**deployment_overrides),
++        runtime_factory=runtime_factory,
++    )
++
++    assert code == 70
++    assert stderr.getvalue() == "wake-playback-runtime-rejected\n"
++    assert events == []
++
++
++def test_wake_playback_main_acknowledges_after_runtime_construction_before_run(
++    monkeypatch: pytest.MonkeyPatch,
++) -> None:
++    from tuntun_edge.cli import wake_playback
++
++    events: list[str] = []
++
++    def runtime_factory(**kwargs: object) -> _Runtime:
++        assert set(kwargs) == {"deployment", "invocation"}
++        events.append("factory")
++        return _Runtime(events)
++
++    with _ack_pipe(monkeypatch) as read_fd:
++        stderr = io.StringIO()
++        code = wake_playback.main(
++            argv=_private_args(),
++            stderr=stderr,
++            state_reader=lambda: _active_deployment(),
++            runtime_factory=runtime_factory,
++        )
++        ack = os.read(read_fd, 1)
++
++    assert code == 0
++    assert stderr.getvalue() == ""
++    assert ack == b"\x00"
++    assert events == ["factory", "run"]
++
++
++@pytest.mark.parametrize("failure", ("construct", "run"))
++def test_wake_playback_main_reports_generic_stderr_on_construction_and_run_errors(
++    failure: str,
++) -> None:
++    from tuntun_edge.cli import wake_playback
++
++    events: list[str] = []
++
++    def runtime_factory(**_kwargs: object) -> _Runtime:
++        events.append("factory")
++        if failure == "construct":
++            raise RuntimeError("secret constructor failure")
++        return _Runtime(events, fail=True)
++
++    stderr = io.StringIO()
++    code = wake_playback.main(
++        argv=_private_args(),
++        stderr=stderr,
++        state_reader=lambda: _active_deployment(),
++        runtime_factory=runtime_factory,
++    )
++
++    assert code == 70
++    assert stderr.getvalue() == "wake-playback-runtime-rejected\n"
++    expected_events = ["factory"] if failure == "construct" else ["factory", "run"]
++    assert events == expected_events
+diff --git a/tests/unit/poc/test_reachy_a05_dispatcher.py b/tests/unit/poc/test_reachy_a05_dispatcher.py
+index 2ac561d..6ece5ec 100644
+--- a/tests/unit/poc/test_reachy_a05_dispatcher.py
++++ b/tests/unit/poc/test_reachy_a05_dispatcher.py
+@@ -59,20 +59,28 @@ EDGE_PTT_MODULE = (
+     b"    raise SystemExit(main())\n"
+ )
+ EDGE_WAKE_MODULE = (
+     b"def main():\n"
+     b"    return 0\n\n"
+     b"def wake():\n"
+     b"    raise SystemExit(main())\n\n"
+     b'if __name__ == "__main__":\n'
+     b"    raise SystemExit(main())\n"
+ )
++EDGE_WAKE_PLAYBACK_MODULE = (
++    b"def main():\n"
++    b"    return 0\n\n"
++    b"def wake_playback():\n"
++    b"    raise SystemExit(main())\n\n"
++    b'if __name__ == "__main__":\n'
++    b"    raise SystemExit(main())\n"
++)
+ 
+ 
+ def _digest(raw: bytes | str) -> str:
+     payload = raw if isinstance(raw, bytes) else raw.encode("utf-8")
+     return hashlib.sha256(payload).hexdigest()
+ 
+ 
+ def _canonical(value: Any) -> bytes:
+     return json.dumps(
+         value,
+@@ -359,20 +367,22 @@ def _launcher_bytes(runtime_python_executable: str = EXPECTED_RUNTIME_PYTHON) ->
+         'if __name__ == "__main__":\n'
+         "    main()\n"
+     ).encode()
+ 
+ 
+ def _builder_wheel_bytes(
+     distribution: str,
+     *,
+     include_wake_module: bool = True,
+     wake_module_raw: bytes = EDGE_WAKE_MODULE,
++    include_wake_playback_module: bool = True,
++    wake_playback_module_raw: bytes = EDGE_WAKE_PLAYBACK_MODULE,
+     root_is_purelib: bool = True,
+     tag: str = "py3-none-any",
+     dist_info: str | None = None,
+     wheel_metadata: bytes | None = None,
+     extra_members: Mapping[str, bytes] | None = None,
+ ) -> bytes:
+     output = io.BytesIO()
+     dist_info = f"{distribution}-0.1.0.dev0.dist-info" if dist_info is None else dist_info
+     if wheel_metadata is None:
+         wheel_metadata = (
+@@ -382,20 +392,25 @@ def _builder_wheel_bytes(
+             f"Tag: {tag}\n"
+         ).encode()
+     with zipfile.ZipFile(output, "w") as archive:
+         archive.writestr(f"{dist_info}/WHEEL", wheel_metadata)
+         archive.writestr(f"{distribution}/__init__.py", b"")
+         if distribution == "tuntun_edge":
+             archive.writestr("tuntun_edge/cli/__init__.py", b"")
+             archive.writestr("tuntun_edge/cli/ptt.py", EDGE_PTT_MODULE)
+             if include_wake_module:
+                 archive.writestr("tuntun_edge/cli/wake.py", wake_module_raw)
++            if include_wake_playback_module:
++                archive.writestr(
++                    "tuntun_edge/cli/wake_playback.py",
++                    wake_playback_module_raw,
++                )
+         for name, body in (extra_members or {}).items():
+             archive.writestr(name, body)
+     return output.getvalue()
+ 
+ 
+ def _builder_prefixed_project_wheel_bytes(
+     distribution: str,
+     *,
+     package_prefix: str | None,
+     dist_info_prefix: str | None,
+@@ -409,20 +424,24 @@ def _builder_prefixed_project_wheel_bytes(
+     def prefixed(prefix: str | None, name: str) -> str:
+         return name if prefix is None else f"{prefix.rstrip('/')}/{name}"
+ 
+     with zipfile.ZipFile(output, "w") as archive:
+         archive.writestr(prefixed(dist_info_prefix, f"{dist_info}/WHEEL"), wheel_metadata)
+         archive.writestr(prefixed(package_prefix, f"{distribution}/__init__.py"), b"")
+         if distribution == "tuntun_edge":
+             archive.writestr(prefixed(package_prefix, "tuntun_edge/cli/__init__.py"), b"")
+             archive.writestr(prefixed(package_prefix, "tuntun_edge/cli/ptt.py"), EDGE_PTT_MODULE)
+             archive.writestr(prefixed(package_prefix, "tuntun_edge/cli/wake.py"), EDGE_WAKE_MODULE)
++            archive.writestr(
++                prefixed(package_prefix, "tuntun_edge/cli/wake_playback.py"),
++                EDGE_WAKE_PLAYBACK_MODULE,
++            )
+     return output.getvalue()
+ 
+ 
+ def _builder_native_wheel_bytes(distribution: str, tag: str, native_member: str) -> bytes:
+     output = io.BytesIO()
+     wheel_metadata = (
+         f"Wheel-Version: 1.0\nGenerator: tuntun-test\nRoot-Is-Purelib: false\nTag: {tag}\n"
+     ).encode()
+     with zipfile.ZipFile(output, "w") as archive:
+         archive.writestr(f"{distribution}-0.1.0.dev0.dist-info/WHEEL", wheel_metadata)
+@@ -436,36 +455,45 @@ def _write_builder_wheels(tmp_path: Path) -> tuple[Path, Path]:
+     edge = tmp_path / "tuntun_edge-0.1.0.dev0-py3-none-any.whl"
+     contracts.write_bytes(_builder_wheel_bytes("tuntun_contracts"))
+     edge.write_bytes(_builder_wheel_bytes("tuntun_edge"))
+     return contracts, edge
+ 
+ 
+ def _bundle_payload(
+     *,
+     entrypoint: tuple[str, ...] = ("bin/python", "-m", "tuntun_edge.cli.ptt"),
+     wake_entrypoint: tuple[str, ...] = ("bin/python", "-m", "tuntun_edge.cli.wake"),
++    wake_playback_entrypoint: tuple[str, ...] | None = (
++        "bin/python",
++        "-m",
++        "tuntun_edge.cli.wake_playback",
++    ),
+     runtime_python_executable: str = EXPECTED_RUNTIME_PYTHON,
+     include_runtime_inventory: bool = True,
+     include_wake_module: bool = True,
+     wake_module_raw: bytes = EDGE_WAKE_MODULE,
++    include_wake_playback_module: bool = True,
++    wake_playback_module_raw: bytes = EDGE_WAKE_PLAYBACK_MODULE,
+     runtime_inventory_sha256: str = RUNTIME_INVENTORY_SHA256,
+     runtime_packages: tuple[dict[str, str], ...] = RUNTIME_PACKAGES,
+     edge_wheel_raw: bytes | None = None,
+     extra_artifacts: list[tuple[dict[str, object], bytes]] | None = None,
+ ) -> tuple[dict[str, object], str, bytes]:
+     launcher = _launcher_bytes(runtime_python_executable)
+     contracts_wheel = _builder_wheel_bytes("tuntun_contracts")
+     edge_wheel = (
+         _builder_wheel_bytes(
+             "tuntun_edge",
+             include_wake_module=include_wake_module,
+             wake_module_raw=wake_module_raw,
++            include_wake_playback_module=include_wake_playback_module,
++            wake_playback_module_raw=wake_playback_module_raw,
+         )
+         if edge_wheel_raw is None
+         else edge_wheel_raw
+     )
+     runtime_artifacts = [
+         _artifact("bin/python", launcher, executable=True),
+         _artifact(
+             "wheels/tuntun_contracts-0.1.0.dev0-py3-none-any.whl",
+             contracts_wheel,
+         ),
+@@ -477,20 +505,22 @@ def _bundle_payload(
+     if extra_artifacts is not None:
+         runtime_artifacts.extend(extra_artifacts)
+     runtime_records = [record for record, _raw in runtime_artifacts]
+     manifest = {
+         "schema_version": "tuntun.reachy-a05-bundle-manifest.v1",
+         "runtime_python_executable": runtime_python_executable,
+         "entrypoint": list(entrypoint),
+         "wake_entrypoint": list(wake_entrypoint),
+         "artifacts": runtime_records,
+     }
++    if wake_playback_entrypoint is not None:
++        manifest["wake_playback_entrypoint"] = list(wake_playback_entrypoint)
+     if include_runtime_inventory:
+         manifest["runtime_inventory_sha256"] = runtime_inventory_sha256
+         manifest["runtime_packages"] = [dict(package) for package in runtime_packages]
+     manifest_raw = _canonical(manifest)
+     manifest_artifact = _artifact("manifest.json", manifest_raw)
+     artifacts = [manifest_artifact, *runtime_artifacts]
+     records = [record for record, _raw in artifacts]
+     bundle_descriptor = {
+         "schema_version": "tuntun.reachy-a05-bundle.v1",
+         "manifest_sha256": _digest(manifest_raw),
+@@ -1765,20 +1795,234 @@ def test_run_wake_returns_ready_frame_then_execs_parameter_free_validated_wake_e
+             "--active-bundle-sha256",
+             bundle_sha256,
+             "--executable-path",
+             str(root / "generations" / bundle_sha256 / "bin" / "python"),
+             "--executable-sha256",
+             hashlib.sha256(_launcher_bytes()).hexdigest(),
+         )
+     ]
+ 
+ 
++def test_run_wake_playback_returns_ready_frame_then_execs_bound_duplex_entrypoint(
++    tmp_path: Path,
++) -> None:
++    root = _fresh_root(tmp_path)
++    stage_payload, bundle_sha256, artifact_bytes = _bundle_payload()
++    _send(
++        root,
++        _request("stage", expected_generation=1, payload=stage_payload),
++        artifact_bytes=artifact_bytes,
++    )
++    _send(
++        root,
++        _request("activate", expected_generation=2, payload={"bundle_sha256": bundle_sha256}),
++    )
++    handoffs: list[tuple[str, ...]] = []
++
++    ready = _send(
++        root,
++        _request(
++            "run_wake_playback",
++            expected_generation=3,
++            payload={"turn_id": str(TURN_ID)},
++        ),
++        exec_handoff=lambda argv, _executable_fd: handoffs.append(argv),
++    )
++
++    assert ready["state_generation"] == 3
++    assert ready["status"] == "active"
++    assert ready["payload"] == {
++        "input_mode": "reachy_local",
++        "ready": True,
++        "turn_id": str(TURN_ID),
++    }
++    assert handoffs == [
++        (
++            str(root / "generations" / bundle_sha256 / "bin" / "python"),
++            "-m",
++            "tuntun_edge.cli.wake_playback",
++            "--turn-id",
++            str(TURN_ID),
++            "--state-generation",
++            "3",
++            "--active-bundle-sha256",
++            bundle_sha256,
++            "--executable-path",
++            str(root / "generations" / bundle_sha256 / "bin" / "python"),
++            "--executable-sha256",
++            hashlib.sha256(_launcher_bytes()).hexdigest(),
++        )
++    ]
++
++
++@pytest.mark.parametrize(
++    "payload",
++    (
++        {},
++        {"turn_id": str(TURN_ID), "extra": True},
++        {"turn_id": "62000000-0000-4000-8000-abcdef000001".upper()},
++        {"turn_id": str(TURN_ID), "input_mode": "reachy_local"},
++    ),
++)
++def test_run_wake_playback_rejects_invalid_payload_before_handoff(
++    tmp_path: Path,
++    payload: dict[str, object],
++) -> None:
++    root = _fresh_root(tmp_path)
++    stage_payload, bundle_sha256, artifact_bytes = _bundle_payload()
++    _send(
++        root,
++        _request("stage", expected_generation=1, payload=stage_payload),
++        artifact_bytes=artifact_bytes,
++    )
++    _send(
++        root,
++        _request("activate", expected_generation=2, payload={"bundle_sha256": bundle_sha256}),
++    )
++
++    with pytest.raises(dispatcher.DispatcherRejected):
++        _send(
++            root,
++            _request("run_wake_playback", expected_generation=3, payload=payload),
++            exec_handoff=lambda _argv, _fd: pytest.fail("handoff must not run"),
++        )
++
++
++def test_run_wake_playback_rejects_terminal_toggle_deployment_before_handoff(
++    tmp_path: Path,
++) -> None:
++    root = _fresh_root(tmp_path)
++    state = _read_state(root)
++    state["deployment"]["ptt_input_mode"] = PttInputMode.CORE_TERMINAL_TOGGLE.value
++    _owner_write(root / "remote-state.json", _canonical(state))
++    stage_payload, bundle_sha256, artifact_bytes = _bundle_payload()
++    _send(
++        root,
++        _request("stage", expected_generation=1, payload=stage_payload),
++        artifact_bytes=artifact_bytes,
++    )
++    _send(
++        root,
++        _request("activate", expected_generation=2, payload={"bundle_sha256": bundle_sha256}),
++    )
++
++    with pytest.raises(dispatcher.DispatcherRejected):
++        _send(
++            root,
++            _request(
++                "run_wake_playback",
++                expected_generation=3,
++                payload={"turn_id": str(TURN_ID)},
++            ),
++            exec_handoff=lambda _argv, _fd: pytest.fail("handoff must not run"),
++        )
++
++
++def test_run_wake_playback_rejects_inactive_deployment_before_handoff(
++    tmp_path: Path,
++) -> None:
++    root = _fresh_root(tmp_path)
++    stage_payload, _bundle_sha256, artifact_bytes = _bundle_payload()
++    _send(
++        root,
++        _request("stage", expected_generation=1, payload=stage_payload),
++        artifact_bytes=artifact_bytes,
++    )
++
++    with pytest.raises(dispatcher.DispatcherRejected):
++        _send(
++            root,
++            _request(
++                "run_wake_playback",
++                expected_generation=2,
++                payload={"turn_id": str(TURN_ID)},
++            ),
++            exec_handoff=lambda _argv, _fd: pytest.fail("handoff must not run"),
++        )
++
++
++def test_run_wake_playback_rejects_stale_generation_before_handoff(
++    tmp_path: Path,
++) -> None:
++    root = _fresh_root(tmp_path)
++    stage_payload, bundle_sha256, artifact_bytes = _bundle_payload()
++    _send(
++        root,
++        _request("stage", expected_generation=1, payload=stage_payload),
++        artifact_bytes=artifact_bytes,
++    )
++    _send(
++        root,
++        _request("activate", expected_generation=2, payload={"bundle_sha256": bundle_sha256}),
++    )
++
++    with pytest.raises(dispatcher.DispatcherRejected):
++        _send(
++            root,
++            _request(
++                "run_wake_playback",
++                expected_generation=2,
++                payload={"turn_id": str(TURN_ID)},
++            ),
++            exec_handoff=lambda _argv, _fd: pytest.fail("handoff must not run"),
++        )
++
++
++def test_legacy_manifest_existing_verbs_pass_but_wake_playback_fails_closed(
++    tmp_path: Path,
++) -> None:
++    root = _fresh_root(tmp_path)
++    stage_payload, bundle_sha256, artifact_bytes = _bundle_payload(
++        wake_playback_entrypoint=None,
++        include_wake_playback_module=False,
++    )
++    _send(
++        root,
++        _request("stage", expected_generation=1, payload=stage_payload),
++        artifact_bytes=artifact_bytes,
++    )
++    _send(
++        root,
++        _request("activate", expected_generation=2, payload={"bundle_sha256": bundle_sha256}),
++    )
++
++    ptt_handoffs: list[tuple[str, ...]] = []
++    wake_handoffs: list[tuple[str, ...]] = []
++    _send(
++        root,
++        _request(
++            "run_ptt",
++            expected_generation=3,
++            payload={"turn_id": str(TURN_ID), "input_mode": "reachy_local"},
++        ),
++        exec_handoff=lambda argv, _fd: ptt_handoffs.append(argv),
++    )
++    _send(
++        root,
++        _request("run_wake", expected_generation=3, payload={}),
++        exec_handoff=lambda argv, _fd: wake_handoffs.append(argv),
++    )
++
++    assert ptt_handoffs
++    assert wake_handoffs
++    with pytest.raises(dispatcher.DispatcherRejected):
++        _send(
++            root,
++            _request(
++                "run_wake_playback",
++                expected_generation=3,
++                payload={"turn_id": str(TURN_ID)},
++            ),
++            exec_handoff=lambda _argv, _fd: pytest.fail("handoff must not run"),
++        )
++
++
+ def test_prepare_wake_handoff_seals_project_imports_and_binds_runtime_site(
+     tmp_path: Path,
+     monkeypatch: pytest.MonkeyPatch,
+ ) -> None:
+     root = _fresh_root(tmp_path)
+     stage_payload, bundle_sha256, artifact_bytes = _bundle_payload()
+     _send(
+         root,
+         _request("stage", expected_generation=1, payload=stage_payload),
+         artifact_bytes=artifact_bytes,
+@@ -2468,20 +2712,143 @@ def test_main_run_ptt_pipe_stdin_preserves_queued_child_input_after_ready(
+     assert code == 0
+     assert stderr.getvalue() == ""
+     assert interrupted is True
+     assert requested_stdin_read_sizes
+     declared_length = PREFIX.unpack(raw_stdout[: PREFIX.size])[0]
+     ready = _decode_frame(raw_stdout[: PREFIX.size + declared_length])
+     assert ready["payload"] == {"input_mode": "reachy_local", "ready": True}
+     assert raw_stdout[PREFIX.size + declared_length :] == b"child-stdin:" + sentinel
+ 
+ 
++def test_main_run_wake_playback_pipe_stdin_preserves_queued_child_input_after_ready(
++    tmp_path: Path,
++    monkeypatch: pytest.MonkeyPatch,
++) -> None:
++    root = _fresh_root(tmp_path)
++    stage_payload, bundle_sha256, artifact_bytes = _bundle_payload()
++    _send(
++        root,
++        _request("stage", expected_generation=1, payload=stage_payload),
++        artifact_bytes=artifact_bytes,
++    )
++    _send(
++        root,
++        _request("activate", expected_generation=2, payload={"bundle_sha256": bundle_sha256}),
++    )
++    request_frame = _frame(
++        _request(
++            "run_wake_playback",
++            expected_generation=3,
++            payload={"turn_id": str(TURN_ID)},
++        )
++    )
++    sentinel = b"wake-playback-binary-protocol"
++    original_os_read = os.read
++    original_seal = dispatcher._seal_import_snapshot
++    interrupted = False
++    requested_stdin_read_sizes: list[int] = []
++
++    def fake_seal(
++        entries: tuple[tuple[str, bytes], ...],
++        snapshot_parent: Path,
++    ) -> dispatcher._ImportSnapshotBinding:
++        return original_seal(entries, snapshot_parent)
++
++    def child_reads_queued_stdin(prepared: dispatcher._PreparedExecutableHandoff) -> None:
++        _acknowledge_launch_from_prepared(prepared)
++        observed = b""
++        while len(observed) < len(sentinel):
++            chunk = original_os_read(0, len(sentinel) - len(observed))
++            if chunk == b"":
++                break
++            observed += chunk
++        os.write(1, b"child-stdin:" + observed)
++        os._exit(0)
++
++    read_fd, write_fd = os.pipe()
++    saved_stdin_fd = os.dup(0)
++    text_stdin: io.TextIOWrapper | None = None
++    try:
++        os.write(write_fd, request_frame + sentinel)
++        os.close(write_fd)
++        write_fd = -1
++        os.dup2(read_fd, 0)
++        os.close(read_fd)
++        read_fd = -1
++        text_stdin = io.TextIOWrapper(
++            io.BufferedReader(os.fdopen(os.dup(0), "rb", buffering=0), buffer_size=8192),
++            encoding="utf-8",
++        )
++        stdin_buffer_fd = text_stdin.buffer.fileno()
++
++        def short_eintr_os_read(descriptor: int, length: int) -> bytes:
++            nonlocal interrupted
++            if descriptor == stdin_buffer_fd:
++                if not interrupted:
++                    interrupted = True
++                    raise InterruptedError
++                requested_stdin_read_sizes.append(length)
++                return original_os_read(descriptor, min(length, 3))
++            return original_os_read(descriptor, length)
++
++        monkeypatch.setattr(sys, "stdin", text_stdin)
++        monkeypatch.setattr(os, "read", short_eintr_os_read)
++        monkeypatch.setattr(dispatcher, "_resolve_remote_root", lambda _value: root)
++        monkeypatch.setattr(
++            dispatcher,
++            "_require_process_identity",
++            lambda _deployment, _root: None,
++        )
++        monkeypatch.setattr(dispatcher, "_execve_supports_fd", lambda: True)
++        monkeypatch.setattr(dispatcher, "_seal_import_snapshot", fake_seal)
++        monkeypatch.setattr(dispatcher, "_exec_prepared_handoff", child_reads_queued_stdin)
++        monkeypatch.setattr(
++            dispatcher,
++            "_require_child_exec_observable",
++            lambda _pid, _prepared: None,
++            raising=False,
++        )
++        _patch_valid_runtime_interpreter_handoff(monkeypatch, tmp_path)
++        stdout = io.BytesIO()
++        stderr = io.StringIO()
++
++        code = dispatcher.main(
++            argv=["reachy_a05_forced_dispatcher.py"],
++            stdin=None,
++            stdout=stdout,
++            stderr=stderr,
++        )
++        raw_stdout = stdout.getvalue()
++    finally:
++        if text_stdin is not None:
++            text_stdin.close()
++        os.dup2(saved_stdin_fd, 0)
++        os.close(saved_stdin_fd)
++        for descriptor in (read_fd, write_fd):
++            with contextlib.suppress(OSError):
++                if descriptor >= 0:
++                    os.close(descriptor)
++
++    assert code == 0
++    assert stderr.getvalue() == ""
++    assert interrupted is True
++    assert requested_stdin_read_sizes
++    declared_length = PREFIX.unpack(raw_stdout[: PREFIX.size])[0]
++    ready = _decode_frame(raw_stdout[: PREFIX.size + declared_length])
++    assert ready["payload"] == {
++        "input_mode": "reachy_local",
++        "ready": True,
++        "turn_id": str(TURN_ID),
++    }
++    assert raw_stdout[PREFIX.size + declared_length :] == b"child-stdin:" + sentinel
++
++
+ def test_main_run_ptt_child_pre_exec_death_does_not_emit_ready_response(
+     tmp_path: Path,
+     monkeypatch: pytest.MonkeyPatch,
+ ) -> None:
+     root = _fresh_root(tmp_path)
+     stage_payload, bundle_sha256, artifact_bytes = _bundle_payload()
+     _send(
+         root,
+         _request("stage", expected_generation=1, payload=stage_payload),
+         artifact_bytes=artifact_bytes,
+diff --git a/tests/unit/poc/test_ssh_wake_playback_dispatch.py b/tests/unit/poc/test_ssh_wake_playback_dispatch.py
+new file mode 100644
+index 0000000..15a54c2
+--- /dev/null
++++ b/tests/unit/poc/test_ssh_wake_playback_dispatch.py
+@@ -0,0 +1,234 @@
++from __future__ import annotations
++
++import asyncio
++from pathlib import Path
++from uuid import UUID
++
++import pytest
++import tuntun_core.adapters.reachy.ssh_forced as ssh_forced
++from tuntun_contracts.poc.framing import PttInputMode
++from tuntun_core.adapters.reachy.commissioning import ReachyA05StateStatus
++from tuntun_core.adapters.reachy.ssh_forced import (
++    SSH_RUN_PTT_READY_HEADER_TIMEOUT_SECONDS,
++    DispatchVerb,
++    SshBridgeError,
++    SshBridgeErrorCode,
++    SshDispatcherResponse,
++    SshDispatchReconciliationResult,
++    SshForcedCommandProcess,
++    ValidatedSshTarget,
++)
++
++OPERATION_ID = UUID("66000000-0000-4000-8000-000000000001")
++TURN_ID = UUID("67000000-0000-4000-8000-abcdef000001")
++
++
++class _FakeStdin:
++    def __init__(self) -> None:
++        self.writes: list[bytes] = []
++        self.events: list[str] = []
++
++    def write(self, data: bytes) -> None:
++        self.events.append("write")
++        self.writes.append(data)
++
++    async def drain(self) -> None:
++        self.events.append("drain")
++
++    def close(self) -> None:
++        self.events.append("stdin.close")
++
++    async def wait_closed(self) -> None:
++        self.events.append("stdin.wait_closed")
++
++
++class _BytesStdout:
++    async def readexactly(self, _count: int) -> bytes:
++        raise asyncio.IncompleteReadError(partial=b"", expected=1)
++
++    async def read(self, _count: int = -1) -> bytes:
++        return b""
++
++
++class _FakeProcess:
++    def __init__(self) -> None:
++        self.stdin = _FakeStdin()
++        self.stdout = _BytesStdout()
++        self.stderr = _BytesStdout()
++        self.pid = 99681
++        self.returncode: int | None = None
++
++    async def wait(self) -> int:
++        if self.returncode is None:
++            raise TimeoutError
++        return self.returncode
++
++
++def _target() -> ValidatedSshTarget:
++    return ValidatedSshTarget(
++        host="127.0.0.1",
++        user="owner",
++        port=2222,
++        identity_file=Path(__file__),
++        known_hosts_file=Path(__file__),
++        identity_config_option="IdentityFile=/tmp/id",
++        known_hosts_config_option="UserKnownHostsFile=/tmp/known_hosts",
++        commissioning_id=UUID("68000000-0000-4000-8000-000000000001"),
++        state_generation=3,
++        status=ReachyA05StateStatus.ACTIVE,
++        ptt_input_mode=PttInputMode.REACHY_LOCAL,
++        boot_identity_sha256="1" * 64,
++        capability_report_sha256="2" * 64,
++        runtime_inventory_sha256="3" * 64,
++        dispatcher_sha256="4" * 64,
++        dispatcher_protocol_version="tuntun.reachy-a05-dispatcher.v1",
++        authorized_key_line_sha256="5" * 64,
++        staged_bundle_sha256=None,
++        active_bundle_sha256="6" * 64,
++        identity_file_sha256="7" * 64,
++        known_hosts_file_sha256="8" * 64,
++    )
++
++
++def _response(payload: dict[str, object]) -> bytes:
++    return SshDispatcherResponse(
++        version=1,
++        operation_id=OPERATION_ID,
++        ok=True,
++        state_generation=3,
++        status="active",
++        payload=payload,
++    ).to_wire_bytes()
++
++
++@pytest.mark.asyncio
++async def test_run_wake_playback_keeps_stdin_open_and_uses_ready_timeout(
++    monkeypatch: pytest.MonkeyPatch,
++) -> None:
++    fake_process = _FakeProcess()
++    bridge = SshForcedCommandProcess(target=_target(), process=fake_process)
++    observed_timeouts: list[float] = []
++
++    async def fake_read_dispatcher_response(
++        *,
++        header_timeout_seconds: float,
++    ) -> bytes:
++        observed_timeouts.append(header_timeout_seconds)
++        return _response(
++            {
++                "input_mode": PttInputMode.REACHY_LOCAL.value,
++                "ready": True,
++                "turn_id": str(TURN_ID),
++            }
++        )
++
++    monkeypatch.setattr(bridge, "read_dispatcher_response", fake_read_dispatcher_response)
++
++    response = await bridge.dispatch(
++        DispatchVerb.RUN_WAKE_PLAYBACK,
++        operation_id=OPERATION_ID,
++        expected_generation=3,
++        payload={"turn_id": str(TURN_ID)},
++    )
++
++    assert response.payload == {
++        "input_mode": "reachy_local",
++        "ready": True,
++        "turn_id": str(TURN_ID),
++    }
++    assert b'"verb":"run_wake_playback"' in fake_process.stdin.writes[0]
++    assert fake_process.stdin.events == ["write", "drain"]
++    assert observed_timeouts == [SSH_RUN_PTT_READY_HEADER_TIMEOUT_SECONDS]
++
++
++@pytest.mark.parametrize(
++    "payload",
++    (
++        {"input_mode": "reachy_local", "ready": True},
++        {"input_mode": "core_terminal_toggle", "ready": True, "turn_id": str(TURN_ID)},
++        {"input_mode": "reachy_local", "ready": True, "turn_id": str(TURN_ID).upper()},
++        {
++            "input_mode": "reachy_local",
++            "ready": True,
++            "turn_id": str(TURN_ID),
++            "extra": True,
++        },
++    ),
++)
++def test_run_wake_playback_response_mismatch_rejects_turn_mode_and_extra_keys(
++    payload: dict[str, object],
++) -> None:
++    with pytest.raises(SshBridgeError) as error:
++        ssh_forced.decode_dispatcher_response(
++            _response(payload),
++            operation_id=OPERATION_ID,
++            expected_generation=3,
++            verb=DispatchVerb.RUN_WAKE_PLAYBACK,
++            request_payload={"turn_id": str(TURN_ID)},
++        )
++
++    assert error.value.code is SshBridgeErrorCode.DISPATCH_PROTOCOL
++
++
++@pytest.mark.parametrize(
++    "request_payload",
++    (
++        {"turn_id": str(TURN_ID), "extra": True},
++        {"turn_id": str(TURN_ID).upper()},
++    ),
++)
++def test_run_wake_playback_rejects_extra_and_noncanonical_request_payload(
++    request_payload: dict[str, object],
++) -> None:
++    response_turn_id = request_payload["turn_id"]
++    assert isinstance(response_turn_id, str)
++
++    with pytest.raises(SshBridgeError) as error:
++        ssh_forced.decode_dispatcher_response(
++            _response(
++                {
++                    "input_mode": "reachy_local",
++                    "ready": True,
++                    "turn_id": response_turn_id,
++                }
++            ),
++            operation_id=OPERATION_ID,
++            expected_generation=3,
++            verb=DispatchVerb.RUN_WAKE_PLAYBACK,
++            request_payload=request_payload,
++        )
++
++    assert error.value.code is SshBridgeErrorCode.DISPATCH_PROTOCOL
++
++
++def test_run_wake_playback_uncertain_reconciliation_is_non_resumable() -> None:
++    status_response = SshDispatcherResponse(
++        version=1,
++        operation_id=OPERATION_ID,
++        ok=True,
++        state_generation=3,
++        status="active",
++        payload={
++            "active_bundle_sha256": "6" * 64,
++            "authorized_key_line_sha256": "5" * 64,
++            "boot_identity_sha256": "1" * 64,
++            "capability_report_sha256": "2" * 64,
++            "dispatcher_protocol_version": "tuntun.reachy-a05-dispatcher.v1",
++            "dispatcher_sha256": "4" * 64,
++            "runtime_inventory_sha256": "3" * 64,
++            "staged_bundle_sha256": None,
++        },
++    )
++
++    reconciliation = ssh_forced._reconcile_status_response(
++        target=_target(),
++        verb=DispatchVerb.RUN_WAKE_PLAYBACK,
++        expected_generation=3,
++        mutating_payload={"turn_id": str(TURN_ID)},
++        status_operation_id=OPERATION_ID,
++        response=status_response,
++    )
++
++    assert reconciliation.result is SshDispatchReconciliationResult.NOT_RESUMABLE
++    assert reconciliation.state_generation == 3
++    assert reconciliation.status is ReachyA05StateStatus.ACTIVE

@@ -1,0 +1,226 @@
+# Review package: e7a1309..b7a89b4
+
+## Commits
+b7a89b4 fix: close post-dispatch read race
+
+## Files changed
+ .../src/tuntun_core/adapters/reachy/ssh_forced.py  | 18 ++++-
+ tests/unit/poc/test_ssh_forced.py                  | 86 ++++++++++++++++++++++
+ 2 files changed, 100 insertions(+), 4 deletions(-)
+
+## Diff
+diff --git a/apps/core/src/tuntun_core/adapters/reachy/ssh_forced.py b/apps/core/src/tuntun_core/adapters/reachy/ssh_forced.py
+index 8b21d1b..37372ce 100644
+--- a/apps/core/src/tuntun_core/adapters/reachy/ssh_forced.py
++++ b/apps/core/src/tuntun_core/adapters/reachy/ssh_forced.py
+@@ -1075,22 +1075,21 @@ class SshForcedCommandProcess:
+             raise SshBridgeError(SshBridgeErrorCode.PROCESS_FAILED)
+         try:
+             raw = await asyncio.wait_for(stdout.read(max_bytes), timeout=SSH_IO_TIMEOUT_SECONDS)
+             if type(raw) is not bytes:
+                 raise SshBridgeError(SshBridgeErrorCode.DISPATCH_PROTOCOL)
+             return raw
+         except (TimeoutError, OSError, RuntimeError):
+             raise SshBridgeError(SshBridgeErrorCode.IO_TIMEOUT) from None
+ 
+     async def read_post_dispatch_stdout_at_most(self, max_bytes: int) -> bytes:
+-        if self._closed:
+-            raise SshBridgeError(SshBridgeErrorCode.CLOSED)
++        self._require_not_closed_or_closing()
+         if not self._stdin_closed:
+             raise SshBridgeError(SshBridgeErrorCode.DISPATCH_PROTOCOL)
+         if type(max_bytes) is not int or not 1 <= max_bytes <= _READ_CHUNK_BYTES:
+             raise SshBridgeError(SshBridgeErrorCode.DISPATCH_PROTOCOL)
+         stdout = self._process.stdout
+         if stdout is None:
+             raise SshBridgeError(SshBridgeErrorCode.PROCESS_FAILED)
+         try:
+             raw = await asyncio.wait_for(stdout.read(max_bytes), timeout=SSH_IO_TIMEOUT_SECONDS)
+             if type(raw) is not bytes or len(raw) > max_bytes:
+@@ -1148,41 +1147,52 @@ class SshForcedCommandProcess:
+         await asyncio.shield(task)
+ 
+     async def _close_once(self) -> None:
+         self._closed = True
+         close_error: BaseException | None = None
+         try:
+             await self._close_stdin_then_process()
+         except BaseException as error:
+             close_error = error
+         finally:
+-            await self._finish_stderr_drain()
++            try:
++                await self._finish_stderr_drain()
++            except BaseException as error:
++                if close_error is None:
++                    close_error = error
++                else:
++                    close_error.add_note("additional SSH stderr drain failure")
+             if self._spawn_lease_context is not None:
+                 try:
+                     _exit_spawn_lease_context(
+                         self._spawn_lease_context,
+                         primary_error=close_error,
+                     )
+                 except SshBridgeError as error:
+                     if close_error is None:
+                         close_error = error
+                     else:
+                         close_error.add_note("additional spawn authority cleanup failure")
+                 finally:
+                     self._spawn_lease_context = None
+                     self._spawn_lease = None
+             self._close_task = None
+         if close_error is not None:
+             raise close_error
+ 
+     def _require_open(self) -> None:
+-        if self._closed or self._close_task is not None or self._process.returncode is not None:
++        self._require_not_closed_or_closing()
++        if self._process.returncode is not None:
++            raise SshBridgeError(SshBridgeErrorCode.CLOSED)
++
++    def _require_not_closed_or_closing(self) -> None:
++        if self._closed or self._close_task is not None:
+             raise SshBridgeError(SshBridgeErrorCode.CLOSED)
+ 
+     async def _attempt_status_reconciliation(
+         self,
+         *,
+         verb: DispatchVerb,
+         operation_id: UUID,
+         expected_generation: int,
+         payload: Mapping[str, Any],
+     ) -> SshDispatchReconciliation:
+diff --git a/tests/unit/poc/test_ssh_forced.py b/tests/unit/poc/test_ssh_forced.py
+index 9c52277..915e7d6 100644
+--- a/tests/unit/poc/test_ssh_forced.py
++++ b/tests/unit/poc/test_ssh_forced.py
+@@ -850,20 +850,70 @@ async def test_post_dispatch_stdout_read_drains_buffer_after_process_exit(
+ 
+     with pytest.raises(SshBridgeError) as normal_read_error:
+         await process.read(4)
+     drained = await process.read_post_dispatch_stdout_at_most(4)
+ 
+     assert normal_read_error.value.code is SshBridgeErrorCode.CLOSED
+     assert drained == b"tail"
+     await process.close()
+ 
+ 
++@pytest.mark.asyncio
++async def test_post_dispatch_stdout_read_rejects_published_close_task_window(
++    tmp_path: Path,
++) -> None:
++    repository = private_repository(tmp_path)
++    state = publish_state_with_status(repository, ReachyA05StateStatus.ACTIVE)
++    generation = state.deployment.state_generation
++    fake_process = _FakeProcess(
++        _BytesStdout(
++            _status_response(
++                operation_id=OPERATION_ID,
++                status=ReachyA05StateStatus.ACTIVE,
++                generation=generation,
++                active_bundle_sha256=state.deployment.active_bundle_sha256,
++            )
++            + b"tail",
++        ),
++    )
++
++    async def factory(*_argv: str, **_kwargs: object) -> _FakeProcess:
++        return fake_process
++
++    process = await SshForcedCommandProcess.spawn(
++        repository,
++        expectation=valid_expectation(state),
++        process_factory=factory,
++    )
++    await process.dispatch(
++        DispatchVerb.STATUS,
++        operation_id=OPERATION_ID,
++        expected_generation=generation,
++        payload={},
++    )
++    pending_close_task = asyncio.create_task(asyncio.sleep(60.0))
++    process._close_task = pending_close_task
++
++    try:
++        with pytest.raises(SshBridgeError) as error:
++            await process.read_post_dispatch_stdout_at_most(4)
++    finally:
++        pending_close_task.cancel()
++        with pytest.raises(asyncio.CancelledError):
++            await pending_close_task
++        process._close_task = None
++        fake_process.returncode = 0
++        await process.close()
++
++    assert error.value.code is SshBridgeErrorCode.CLOSED
++
++
+ @pytest.mark.asyncio
+ async def test_cancelled_close_keeps_forced_cleanup_retryable_and_observed(
+     tmp_path: Path,
+ ) -> None:
+     repository = private_repository(tmp_path)
+     state = publish_state_with_status(repository, ReachyA05StateStatus.ACTIVE)
+     fake_process = _BlockingWaitProcess()
+ 
+     async def factory(*_argv: str, **_kwargs: object) -> _BlockingWaitProcess:
+         return fake_process
+@@ -886,20 +936,56 @@ async def test_cancelled_close_keeps_forced_cleanup_retryable_and_observed(
+     assert fake_process.wait_cancelled is False
+     assert process._closed is True
+ 
+     fake_process.wait_release.set()
+     await process.close()
+ 
+     assert fake_process.returncode == 0
+     assert process._closed is True
+ 
+ 
++@pytest.mark.asyncio
++async def test_close_releases_lease_state_when_stderr_drain_raises_base_exception(
++    tmp_path: Path,
++    monkeypatch: pytest.MonkeyPatch,
++) -> None:
++    class PrivateCloseBaseError(BaseException):
++        pass
++
++    repository = private_repository(tmp_path)
++    state = publish_state_with_status(repository, ReachyA05StateStatus.ACTIVE)
++    fake_process = _FakeProcess()
++
++    async def factory(*_argv: str, **_kwargs: object) -> _FakeProcess:
++        return fake_process
++
++    process = await SshForcedCommandProcess.spawn(
++        repository,
++        expectation=valid_expectation(state),
++        process_factory=factory,
++    )
++    fake_process.returncode = 0
++
++    async def failed_stderr_drain() -> None:
++        raise PrivateCloseBaseError("private stderr drain detail")
++
++    monkeypatch.setattr(process, "_finish_stderr_drain", failed_stderr_drain)
++
++    with pytest.raises(PrivateCloseBaseError):
++        await process.close()
++
++    assert process._closed is True
++    assert process._close_task is None
++    assert process._spawn_lease_context is None
++    assert process._spawn_lease is None
++
++
+ @pytest.mark.asyncio
+ async def test_non_run_ptt_dispatch_half_closes_stdin_before_response_and_rejects_tail(
+     tmp_path: Path,
+ ) -> None:
+     repository = private_repository(tmp_path)
+     state = publish_state_with_status(repository, ReachyA05StateStatus.ACTIVE)
+     generation = state.deployment.state_generation
+     fake_process = _FakeProcess()
+     fake_process.stdout = _CloseAwareStdout(
+         _status_response(

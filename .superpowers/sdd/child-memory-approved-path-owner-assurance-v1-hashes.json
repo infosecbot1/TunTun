@@ -1,0 +1,10 @@
+[
+  {
+    "path": "apps/core/src/tuntun_core/services/auth/owner_passkeys.py",
+    "sha256": "4fd5973833cfa7e48924502547be2f4899e9fe48144b99119223f07c6c30d5f0"
+  },
+  {
+    "path": "tests/integration/storage/test_production_owner_passkeys.py",
+    "sha256": "57cd2e3423b416b7bf21365d448bd3751f551dbea9345186d9bd2b7b49aa9fe3"
+  }
+]

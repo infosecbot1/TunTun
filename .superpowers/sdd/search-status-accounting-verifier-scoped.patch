@@ -1,0 +1,1967 @@
+--- before/apps/core/src/tuntun_core/services/search/receipts.py
++++ after/apps/core/src/tuntun_core/services/search/receipts.py
+@@ -5,9 +5,10 @@
+ from dataclasses import dataclass
+ from datetime import UTC, datetime
+ from types import TracebackType
+-from typing import Literal, Protocol, Self, cast
++from typing import Literal, Protocol, Self, cast, get_args
+ from uuid import UUID, uuid5
+ 
++from sqlalchemy.exc import SQLAlchemyError
+ from tuntun_contracts.base import (
+     Commitment,
+     ContractParseError,
+@@ -15,7 +16,13 @@
+     canonical_mapping_bytes,
+     parse_contract_json,
+ )
+-from tuntun_contracts.budget import ProviderUsageReceiptV1, UsageUnits
++from tuntun_contracts.budget import (
++    MAX_CHARGE_MICROS_SGD,
++    BudgetSettlementRequest,
++    ProviderUsageReceiptV1,
++    UsageUnits,
++    WebSearchUsageUnits,
++)
+ from tuntun_contracts.commitments import commit_private
+ from tuntun_contracts.search import (
+     NormalizedSearchExcerpt,
+@@ -23,8 +30,16 @@
+     SearchReceipt,
+     SearchRouteAuthorization,
+ )
+-from tuntun_core.services.budget.evidence import BudgetEvidenceQuarantined
++from tuntun_core.services.budget.evidence import BudgetEvidenceQuarantined, parse_usage_units_json
++from tuntun_core.services.budget.guard import (
++    BudgetTurnBindingV1,
++    require_recorded_budget_settlement,
++)
++from tuntun_core.services.budget.month import singapore_month_key
+ from tuntun_core.services.budget.pricing import PriceQuote, Pricing
++from tuntun_core.services.search.route_authorization import (
++    parse_persisted_search_route_authorization,
++)
+ from tuntun_core.services.storage_time import parse_utc_storage, utc_storage
+ from tuntun_core.services.transactions.protocols import (
+     AsyncUnitOfWorkProtocol,
+@@ -37,7 +52,605 @@
+ _RESULT_PURPOSE = "search.receipt.result.v1"
+ _RECEIPT_ID_NAME = "tuntun.search-receipt.v1"
+ 
++SearchReservationState = Literal["denied", "reserved", "sent", "settled", "released"]
++SearchReservationOutcome = Literal[
++    "allow",
++    "allow_soft_warning",
++    "deny_hard_limit",
++    "deny_unknown_price",
++    "deny_cloud_egress_frozen",
++]
++SearchTransportPhase = Literal[
++    "not_claimed",
++    "claim_begun",
++    "marked_sent",
++    "network_invocation_starting",
++    "finished",
++]
++SearchProviderCallOutcome = Literal["started", "succeeded", "failed", "cancelled", "ambiguous"]
++SearchReceiptOutcome = Literal["answered_with_citations", "no_accepted_public_sources"]
++SearchSourceFailureReason = Literal[
++    "source_missing",
++    "source_corrupt",
++    "source_binding",
++    "accounting_unavailable",
++    "unsupported_source_contract",
++]
+ 
++
++class SearchSourceVerificationError(PermissionError):
++    def __init__(self, reason: SearchSourceFailureReason) -> None:
++        if type(reason) is not str or reason not in {
++            "source_missing",
++            "source_corrupt",
++            "source_binding",
++            "accounting_unavailable",
++            "unsupported_source_contract",
++        }:
++            raise ValueError("invalid search source failure reason")
++        self.reason = reason
++        super().__init__(reason)
++
++
++@dataclass(frozen=True, slots=True)
++class VerifiedSearchAccounting:
++    reservation_id: UUID
++    provider_call_id: UUID | None
++    cost_ledger_id: UUID | None
++    reservation_state: SearchReservationState
++    reservation_outcome: SearchReservationOutcome
++    transport_phase: SearchTransportPhase
++    provider_call_outcome: SearchProviderCallOutcome | None
++    reservation_created_at: datetime
++    provider_call_finished_at: datetime | None
++    settled_at: datetime | None
++    reserved_micros_sgd: int
++    charged_micros_sgd: int | None
++
++
++@dataclass(frozen=True, slots=True)
++class VerifiedSearchReceipt:
++    receipt_id: UUID
++    route_authorization_id: UUID
++    turn_id: UUID
++    reservation_id: UUID
++    provider_call_id: UUID
++    cost_ledger_id: UUID
++    outcome: SearchReceiptOutcome
++    occurred_at: datetime
++
++
++def _value_literal(value: object, choices: tuple[object, ...]) -> None:
++    if type(value) is not str or value not in choices:
++        raise ValueError("search evidence state is invalid")
++
++
++def verify_search_accounting_in_uow(
++    uow: UnitOfWorkProtocol,
++    *,
++    reservation_id: UUID,
++    household_id: UUID,
++    turn_id: UUID,
++    route: SearchRouteAuthorization | None,
++    budget_evidence: _BudgetEvidence,
++    now: datetime,
++) -> VerifiedSearchAccounting:
++    """Verify retained financial sources using only the caller's transaction."""
++    try:
++        return _verify_search_accounting(
++            uow,
++            reservation_id=reservation_id,
++            household_id=household_id,
++            turn_id=turn_id,
++            route=route,
++            budget_evidence=budget_evidence,
++            now=now,
++        )
++    except SearchSourceVerificationError:
++        raise
++    except (BudgetEvidenceQuarantined, SQLAlchemyError):
++        raise SearchSourceVerificationError("accounting_unavailable") from None
++    except (PermissionError, TypeError, ValueError, KeyError, OverflowError):
++        raise SearchSourceVerificationError("source_corrupt") from None
++
++
++def verify_persisted_search_receipt_in_uow(
++    uow: UnitOfWorkProtocol,
++    *,
++    route: SearchRouteAuthorization,
++    budget_evidence: _BudgetEvidence,
++    now: datetime,
++) -> VerifiedSearchReceipt | None:
++    """Reopen success-only receipt proof; absence never bypasses accounting."""
++    try:
++        if type(route) is not SearchRouteAuthorization:
++            raise SearchSourceVerificationError("source_corrupt")
++        accounting = verify_search_accounting_in_uow(
++            uow,
++            reservation_id=route.budget_reservation_id,
++            household_id=route.household_id,
++            turn_id=route.turn_id,
++            route=route,
++            budget_evidence=budget_evidence,
++            now=now,
++        )
++        if (
++            accounting.reservation_state != "settled"
++            or accounting.provider_call_outcome != "succeeded"
++        ):
++            raise SearchSourceVerificationError("accounting_unavailable")
++        raw = _select_setting(uow, search_receipt_key_for_turn(route.turn_id))
++        if raw is None:
++            return None
++        receipt = parse_persisted_search_receipt(raw)
++        if receipt.mode != "controlled" or receipt.pass_count != 1:
++            raise SearchSourceVerificationError("unsupported_source_contract")
++        if (
++            receipt.receipt_id != uuid5(route.route_authorization_id, _RECEIPT_ID_NAME)
++            or receipt.route_authorization_ids != (route.route_authorization_id,)
++            or receipt.turn_id != route.turn_id
++            or receipt.budget_reservation_ids != (route.budget_reservation_id,)
++            or receipt.budget_settlement_ids != (accounting.cost_ledger_id,)
++            or receipt.request_commitment != route.request_commitment
++            or receipt.provider_id != route.provider
++            or receipt.provider_review_version != route.provider_review_version
++            or receipt.actual_cost_micro_sgd != accounting.charged_micros_sgd
++            or receipt.occurred_at != accounting.settled_at
++        ):
++            raise SearchSourceVerificationError("source_binding")
++        if receipt.decision_code == "answered_with_citations":
++            if not 1 <= receipt.citation_count <= receipt.source_count <= route.source_cap:
++                raise SearchSourceVerificationError("source_corrupt")
++        elif receipt.decision_code == "no_accepted_public_sources":
++            if receipt.source_count != 0 or receipt.citation_count != 0:
++                raise SearchSourceVerificationError("source_corrupt")
++        else:
++            raise SearchSourceVerificationError("unsupported_source_contract")
++        assert accounting.provider_call_id is not None
++        assert accounting.cost_ledger_id is not None
++        assert accounting.settled_at is not None
++        return VerifiedSearchReceipt(
++            receipt.receipt_id,
++            route.route_authorization_id,
++            route.turn_id,
++            route.budget_reservation_id,
++            accounting.provider_call_id,
++            accounting.cost_ledger_id,
++            cast(SearchReceiptOutcome, receipt.decision_code),
++            accounting.settled_at,
++        )
++    except SearchSourceVerificationError:
++        raise
++    except SQLAlchemyError:
++        raise SearchSourceVerificationError("accounting_unavailable") from None
++    except (PermissionError, TypeError, ValueError, KeyError, OverflowError):
++        raise SearchSourceVerificationError("source_corrupt") from None
++
++
++def _source_uuid(value: object) -> UUID:
++    if type(value) is not UUID or value.int == 0:
++        raise SearchSourceVerificationError("source_corrupt")
++    return value
++
++
++def _stored_uuid(value: object) -> UUID:
++    if type(value) is not str:
++        raise SearchSourceVerificationError("source_corrupt")
++    parsed = _source_uuid(UUID(value))
++    if str(parsed) != value:
++        raise SearchSourceVerificationError("source_corrupt")
++    return parsed
++
++
++def _source_time(value: object, now: datetime) -> datetime:
++    if type(value) is not str:
++        raise SearchSourceVerificationError("source_corrupt")
++    parsed = parse_utc_storage(value)
++    if parsed > now:
++        raise SearchSourceVerificationError("source_corrupt")
++    return parsed
++
++
++def _source_amount(row: Mapping[str, object], name: str) -> int:
++    value = _terminal_int(row, name)
++    if not 0 <= value <= MAX_CHARGE_MICROS_SGD:
++        raise SearchSourceVerificationError("source_corrupt")
++    return value
++
++
++def _source_flag(row: Mapping[str, object], name: str) -> int:
++    value = _terminal_int(row, name)
++    if value not in {0, 1}:
++        raise SearchSourceVerificationError("source_corrupt")
++    return value
++
++
++def _verify_search_accounting(
++    uow: UnitOfWorkProtocol,
++    *,
++    reservation_id: UUID,
++    household_id: UUID,
++    turn_id: UUID,
++    route: SearchRouteAuthorization | None,
++    budget_evidence: _BudgetEvidence,
++    now: datetime,
++) -> VerifiedSearchAccounting:
++    for identifier in (reservation_id, household_id, turn_id):
++        _source_uuid(identifier)
++    if type(now) is not datetime or now.tzinfo is None or now.utcoffset() is None:
++        raise SearchSourceVerificationError("source_corrupt")
++    now = now.astimezone(UTC)
++    row = (
++        uow.exec_driver_sql(
++            "SELECT * FROM budget_reservations WHERE id=?",
++            (str(reservation_id),),
++        )
++        .mappings()
++        .one_or_none()
++    )
++    if row is None:
++        raise SearchSourceVerificationError("source_missing")
++    budget = cast(Mapping[str, object], row)
++    request_id = _stored_uuid(budget["request_id"])
++    attempt_id = _stored_uuid(budget["attempt_id"])
++    if _stored_uuid(budget["id"]) != reservation_id:
++        raise SearchSourceVerificationError("source_binding")
++    binding_raw = _select_setting(uow, f"budget.turn.{reservation_id}")
++    if binding_raw is None:
++        raise SearchSourceVerificationError("source_missing")
++    binding = parse_contract_json(
++        BudgetTurnBindingV1,
++        binding_raw.encode("utf-8"),
++        max_bytes=8192,
++        require_canonical=True,
++    )
++    if (binding.household_id, binding.turn_id, binding.request_id, binding.attempt_id) != (
++        household_id,
++        turn_id,
++        request_id,
++        attempt_id,
++    ):
++        raise SearchSourceVerificationError("source_binding")
++    created_at = _source_time(budget["created_at"], now)
++    expires_at = parse_utc_storage(_terminal_str(budget, "expires_at"))
++    if expires_at <= created_at or budget["month_key"] != singapore_month_key(created_at):
++        raise SearchSourceVerificationError("source_corrupt")
++    if budget["category"] != "web_search" or _terminal_int(budget, "gateway_ordering_version") != 1:
++        raise SearchSourceVerificationError("unsupported_source_contract")
++    ceiling = parse_usage_units_json(_terminal_str(budget, "usage_ceiling_json"))
++    if type(ceiling) is not WebSearchUsageUnits or ceiling.web_search_calls != 1:
++        raise SearchSourceVerificationError("unsupported_source_contract")
++    if route is not None:
++        if type(route) is not SearchRouteAuthorization:
++            raise SearchSourceVerificationError("source_corrupt")
++        for identifier in (
++            route.route_authorization_id,
++            route.subject_id,
++            route.session_id,
++            route.consent_receipt_id,
++            route.idempotency_key,
++        ):
++            _source_uuid(identifier)
++        route_raw = _select_setting(
++            uow, f"search.route.authorization.{route.route_authorization_id}"
++        )
++        if route_raw is None:
++            raise SearchSourceVerificationError("source_missing")
++        persisted = parse_persisted_search_route_authorization(route_raw)
++        if not _same_contract(route, persisted) or (
++            route.household_id,
++            route.turn_id,
++            route.request_id,
++            route.attempt_id,
++            route.budget_reservation_id,
++            route.purpose,
++            route.provider,
++            route.model,
++            route.pricing_version,
++        ) != (
++            household_id,
++            turn_id,
++            request_id,
++            attempt_id,
++            reservation_id,
++            "web_search",
++            budget["provider"],
++            budget["model"],
++            budget["pricing_version"],
++        ):
++            raise SearchSourceVerificationError("source_binding")
++        if (
++            route.pass_number != 1
++            or route.pass_cap != 1
++            or route.experimental_parent_capability_id is not None
++        ):
++            raise SearchSourceVerificationError("unsupported_source_contract")
++        if not created_at <= route.issued_at <= now:
++            raise SearchSourceVerificationError("source_corrupt")
++    calls = (
++        uow.exec_driver_sql(
++            "SELECT * FROM provider_calls WHERE budget_reservation_id=? OR attempt_id=? "
++            "OR authorization_id=?",
++            (
++                str(reservation_id),
++                str(attempt_id),
++                None if route is None else str(route.route_authorization_id),
++            ),
++        )
++        .mappings()
++        .all()
++    )
++    ledgers = (
++        uow.exec_driver_sql(
++            "SELECT * FROM cost_ledger WHERE reservation_id=?",
++            (str(reservation_id),),
++        )
++        .mappings()
++        .all()
++    )
++    reserved = _source_amount(budget, "reserved_micros_sgd")
++    overrun = _source_flag(budget, "estimate_overrun")
++    state = _terminal_str(budget, "state")
++    outcome = _terminal_str(budget, "outcome")
++    phase = _terminal_str(budget, "transport_phase")
++    _value_literal(state, get_args(SearchReservationState))
++    _value_literal(outcome, get_args(SearchReservationOutcome))
++    _value_literal(phase, get_args(SearchTransportPhase))
++    if (
++        _terminal_str(budget, "provider") not in {"openai", "qwen"}
++        or not 1 <= len(_terminal_str(budget, "model")) <= 128
++        or len(calls) > 1
++        or len(ledgers) > 1
++    ):
++        raise SearchSourceVerificationError("source_corrupt")
++    call = None if not calls else cast(Mapping[str, object], calls[0])
++    call_id: UUID | None = None
++    call_outcome: SearchProviderCallOutcome | None = None
++    finished_at: datetime | None = None
++    if call is not None:
++        call_id, call_outcome, finished_at = _verify_search_call(
++            call,
++            budget,
++            route,
++            budget_evidence,
++            now,
++            created_at,
++        )
++
++    if state == "denied":
++        if (
++            outcome not in {"deny_hard_limit", "deny_unknown_price", "deny_cloud_egress_frozen"}
++            or reserved != 0
++            or phase != "not_claimed"
++            or call is not None
++            or ledgers
++            or overrun != 0
++            or any(
++                budget[name] is not None
++                for name in (
++                    "charged_micros_sgd",
++                    "settled_at",
++                    "reconciled_at",
++                )
++            )
++        ):
++            raise SearchSourceVerificationError("accounting_unavailable")
++        if outcome == "deny_hard_limit":
++            snapshot = budget_evidence.require_denied_hard_limit_pricing_snapshot(budget)
++            if snapshot.fx_effective_date_value() > created_at.date():
++                raise SearchSourceVerificationError("source_corrupt")
++        elif any(
++            budget[name] is not None
++            for name in (
++                "price_snapshot_json",
++                "primary_accounting_basis",
++                "missing_evidence_policy",
++                "pricing_version",
++                "price_source_sha256",
++                "fx_version",
++                "fx_source_sha256",
++                "pricing_commitment_key_id",
++                "pricing_commitment_hmac_b64",
++            )
++        ):
++            raise SearchSourceVerificationError("source_corrupt")
++    else:
++        if outcome not in {"allow", "allow_soft_warning"} or reserved <= 0:
++            raise SearchSourceVerificationError("accounting_unavailable")
++        snapshot = budget_evidence.require_pricing_snapshot(budget)
++        if (
++            type(snapshot.amount_micros_sgd) is not int
++            or snapshot.amount_micros_sgd != Pricing.amount_from_snapshot(snapshot, ceiling)
++            or snapshot.fx_effective_date_value() > created_at.date()
++            or budget["primary_accounting_basis"] != "provider_reported_exact"
++            or budget["missing_evidence_policy"] != "conservative_full_reservation"
++        ):
++            raise SearchSourceVerificationError("accounting_unavailable")
++
++    if route is not None:
++        markers = uow.exec_driver_sql(
++            "SELECT id,idempotency_key,state,expires_at FROM idempotency_receipts "
++            "WHERE operation='search.route.consume' AND scope=?",
++            (str(route.route_authorization_id),),
++        ).fetchall()
++        if call is None:
++            if markers:
++                raise SearchSourceVerificationError("source_binding")
++        elif (
++            len(markers) != 1
++            or _stored_uuid(markers[0][0]).int == 0
++            or markers[0][1] != str(attempt_id)
++            or markers[0][2] != "consumed"
++            or parse_utc_storage(markers[0][3]) != route.expires_at
++        ):
++            raise SearchSourceVerificationError("source_binding")
++
++    charged: int | None = None
++    settled_at: datetime | None = None
++    ledger_id: UUID | None = None
++    if state == "settled":
++        if call is None or finished_at is None or len(ledgers) != 1 or phase != "finished":
++            raise SearchSourceVerificationError("accounting_unavailable")
++        ledger = cast(Mapping[str, object], ledgers[0])
++        ledger_id = _stored_uuid(ledger["id"])
++        settled_at = _source_time(budget["settled_at"], now)
++        if finished_at > settled_at:
++            raise SearchSourceVerificationError("source_corrupt")
++        _source_time(budget["reconciled_at"], now)
++        _source_time(ledger["settled_at"], now)
++        charged = _source_amount(budget, "charged_micros_sgd")
++        _source_amount(ledger, "reserved_micros_sgd")
++        _source_amount(ledger, "charged_micros_sgd")
++        for name in ("estimate_overrun", "hard_cap_exceeded", "conservative_estimate_used"):
++            _source_flag(ledger, name)
++        require_recorded_budget_settlement(
++            uow,
++            BudgetSettlementRequest(reservation_id=reservation_id, attempt_id=attempt_id),
++            budget_evidence,
++        )
++    elif state != "denied":
++        if (
++            ledgers
++            or budget["charged_micros_sgd"] is not None
++            or budget["settled_at"] is not None
++            or overrun
++        ):
++            raise SearchSourceVerificationError("accounting_unavailable")
++        if state == "released":
++            reconciled_at = _source_time(budget["reconciled_at"], now)
++            if (
++                phase != "finished"
++                or reconciled_at < created_at
++                or (
++                    call is not None
++                    and (call_outcome != "cancelled" or finished_at != reconciled_at)
++                )
++            ):
++                raise SearchSourceVerificationError("accounting_unavailable")
++        elif (
++            budget["reconciled_at"] is not None
++            or (
++                state == "reserved"
++                and not (
++                    (phase == "not_claimed" and call is None)
++                    or (phase == "claim_begun" and call is not None and call_outcome == "started")
++                )
++            )
++            or (
++                state == "sent"
++                and not (
++                    call is not None
++                    and phase in {"marked_sent", "network_invocation_starting", "finished"}
++                )
++            )
++        ):
++            raise SearchSourceVerificationError("accounting_unavailable")
++    return VerifiedSearchAccounting(
++        reservation_id,
++        call_id,
++        ledger_id,
++        cast(SearchReservationState, state),
++        cast(SearchReservationOutcome, outcome),
++        cast(SearchTransportPhase, phase),
++        call_outcome,
++        created_at,
++        finished_at,
++        settled_at,
++        reserved,
++        charged,
++    )
++
++
++def _verify_search_call(
++    call: Mapping[str, object],
++    budget: Mapping[str, object],
++    route: SearchRouteAuthorization | None,
++    budget_evidence: _BudgetEvidence,
++    now: datetime,
++    created_at: datetime,
++) -> tuple[UUID, SearchProviderCallOutcome, datetime | None]:
++    call_id = _stored_uuid(call["id"])
++    _stored_uuid(call["authorization_id"])
++    for name in ("request_id", "attempt_id", "budget_reservation_id"):
++        _stored_uuid(call[name])
++    if (
++        tuple(
++            call[name]
++            for name in (
++                "request_id",
++                "attempt_id",
++                "budget_reservation_id",
++                "provider",
++                "model",
++                "category",
++            )
++        )
++        != (
++            budget["request_id"],
++            budget["attempt_id"],
++            budget["id"],
++            budget["provider"],
++            budget["model"],
++            "web_search",
++        )
++        or call["purpose"] != "web_search"
++        or call["redaction_receipt_id"] is not None
++        or _terminal_int(call, "gateway_ordering_version") != 1
++        or call["transport_phase"] != budget["transport_phase"]
++    ):
++        raise SearchSourceVerificationError("source_binding")
++    request_commitment = Commitment(
++        algorithm="HMAC-SHA-256",
++        key_id=_terminal_str(call, "request_hmac_key_id"),
++        value_b64=_terminal_str(call, "request_hmac_b64"),
++    )
++    if route is not None and (
++        call["authorization_id"] != str(route.route_authorization_id)
++        or request_commitment != route.request_commitment
++    ):
++        raise SearchSourceVerificationError("source_binding")
++    if call["response_hmac_key_id"] is not None or call["response_hmac_b64"] is not None:
++        Commitment(
++            algorithm="HMAC-SHA-256",
++            key_id=_terminal_str(call, "response_hmac_key_id"),
++            value_b64=_terminal_str(call, "response_hmac_b64"),
++        )
++    started_at = _source_time(call["started_at"], now)
++    if started_at < created_at or (route is not None and started_at < route.issued_at):
++        raise SearchSourceVerificationError("source_corrupt")
++    outcome = _terminal_str(call, "outcome")
++    _value_literal(outcome, get_args(SearchProviderCallOutcome))
++    phase = _terminal_str(call, "transport_phase")
++    finished_at = None
++    if outcome == "started":
++        if (
++            phase not in {"claim_begun", "marked_sent", "network_invocation_starting"}
++            or call["finished_at"] is not None
++        ):
++            raise SearchSourceVerificationError("source_corrupt")
++    else:
++        if phase != "finished":
++            raise SearchSourceVerificationError("source_corrupt")
++        finished_at = _source_time(call["finished_at"], now)
++        if finished_at < started_at:
++            raise SearchSourceVerificationError("source_corrupt")
++    if outcome == "succeeded":
++        assert finished_at is not None
++        receipt = budget_evidence.require_provider_usage_receipt(call, budget, finished_at)
++        if receipt.observed_at < started_at:
++            raise SearchSourceVerificationError("source_corrupt")
++    elif any(
++        call[name] is not None
++        for name in (
++            "provider_usage_json",
++            "provider_usage_receipt_key_id",
++            "provider_usage_receipt_hmac_b64",
++        )
++    ):
++        raise SearchSourceVerificationError("source_corrupt")
++    return call_id, cast(SearchProviderCallOutcome, outcome), finished_at
++
++
+ class _AsyncUnitOfWorkContext(AsyncUnitOfWorkProtocol, Protocol):
+     async def __aenter__(self) -> Self: ...
+ 
+@@ -75,6 +688,11 @@
+ 
+     def require_pricing_snapshot(self, reservation: Mapping[str, object]) -> PriceQuote: ...
+ 
++    def require_denied_hard_limit_pricing_snapshot(
++        self,
++        reservation: Mapping[str, object],
++    ) -> PriceQuote: ...
++
+     def canonical_receipt(self, receipt: ProviderUsageReceiptV1) -> str: ...
+ 
+     def canonical_usage(self, billable_usage: UsageUnits) -> str: ...
+@@ -302,146 +920,35 @@
+     budget_evidence: _BudgetEvidence,
+     now: datetime,
+ ) -> _TerminalSettlement:
+-    budget_row = (
+-        db.exec_driver_sql(
+-            "SELECT * FROM budget_reservations WHERE id=?",
+-            (str(route.budget_reservation_id),),
+-        )
+-        .mappings()
+-        .one_or_none()
+-    )
+-    if budget_row is None:
+-        raise PermissionError("search_receipt_terminal_settlement")
+-    budget = cast(Mapping[str, object], budget_row)
+-    charged = _terminal_int(budget, "charged_micros_sgd")
+-    settled_at_raw = _terminal_str(budget, "settled_at")
+-    if (
+-        _terminal_str(budget, "request_id") != str(route.request_id)
+-        or _terminal_str(budget, "attempt_id") != str(route.attempt_id)
+-        or _terminal_str(budget, "category") != "web_search"
+-        or _terminal_str(budget, "provider") != route.provider
+-        or _terminal_str(budget, "model") != route.model
+-        or _terminal_str(budget, "outcome") not in {"allow", "allow_soft_warning"}
+-        or _terminal_str(budget, "state") != "settled"
+-        or _terminal_int(budget, "gateway_ordering_version") != 1
+-        or _terminal_str(budget, "transport_phase") != "finished"
+-        or charged < 0
+-        or _terminal_str(budget, "pricing_version") != route.pricing_version
+-    ):
+-        raise PermissionError("search_receipt_terminal_settlement")
+-
+-    calls = (
+-        db.exec_driver_sql(
+-            "SELECT * FROM provider_calls WHERE budget_reservation_id=?",
+-            (str(route.budget_reservation_id),),
+-        )
+-        .mappings()
+-        .all()
+-    )
+-    if len(calls) != 1:
+-        raise PermissionError("search_receipt_terminal_settlement")
+-    call = cast(Mapping[str, object], calls[0])
+-    if (
+-        _terminal_str(call, "request_id") != str(route.request_id)
+-        or _terminal_str(call, "attempt_id") != str(route.attempt_id)
+-        or _terminal_str(call, "authorization_id") != str(route.route_authorization_id)
+-        or _terminal_str(call, "budget_reservation_id") != str(route.budget_reservation_id)
+-        or _terminal_str(call, "purpose") != "web_search"
+-        or _terminal_str(call, "provider") != route.provider
+-        or _terminal_str(call, "model") != route.model
+-        or _terminal_str(call, "category") != "web_search"
+-        or _terminal_str(call, "outcome") != "succeeded"
+-        or _terminal_int(call, "gateway_ordering_version") != 1
+-        or _terminal_str(call, "transport_phase") != "finished"
+-        or _terminal_str(call, "request_hmac_key_id") != route.request_commitment.key_id
+-        or _terminal_str(call, "request_hmac_b64") != route.request_commitment.value_b64
+-    ):
+-        raise PermissionError("search_receipt_terminal_settlement")
+-    _terminal_str(call, "finished_at")
+-
+-    ledger_rows = (
+-        db.exec_driver_sql(
+-            "SELECT * FROM cost_ledger WHERE reservation_id=?",
+-            (str(route.budget_reservation_id),),
+-        )
+-        .mappings()
+-        .all()
+-    )
+-    if len(ledger_rows) != 1:
+-        raise PermissionError("search_receipt_terminal_settlement")
+-    ledger = cast(Mapping[str, object], ledger_rows[0])
++    # Receipt creation remains success-only even though the shared accounting
++    # verifier also recognizes genuine conservative non-success settlements.
+     try:
+-        receipt = budget_evidence.require_provider_usage_receipt(call, budget, now)
+-        snapshot = budget_evidence.require_pricing_snapshot(budget)
+-        canonical_receipt = budget_evidence.canonical_receipt(receipt)
+-        canonical_usage = budget_evidence.canonical_usage(receipt.billable_usage)
+-        expected_charge = _expected_charge_from_verified_receipt(snapshot, receipt, budget)
+-    except (
+-        BudgetEvidenceQuarantined,
+-        PermissionError,
+-        TypeError,
+-        ValueError,
+-        OverflowError,
+-    ):
+-        raise PermissionError("search_receipt_terminal_settlement") from None
+-
+-    if (
+-        _terminal_str(ledger, "reservation_id") != str(route.budget_reservation_id)
+-        or _terminal_int(ledger, "charged_micros_sgd") != charged
+-        or _terminal_str(ledger, "pricing_version") != route.pricing_version
+-        or _terminal_str(ledger, "price_source_sha256")
+-        != _terminal_str(budget, "price_source_sha256")
+-        or _terminal_str(ledger, "fx_version") != _terminal_str(budget, "fx_version")
+-        or _terminal_str(ledger, "fx_source_sha256") != _terminal_str(budget, "fx_source_sha256")
+-        or _terminal_str(ledger, "settled_at") != settled_at_raw
+-        or _terminal_str(ledger, "usage_json") != canonical_usage
+-        or _terminal_str(call, "provider_usage_json") != canonical_receipt
+-        or _terminal_str(ledger, "provider_usage_receipt_json") != canonical_receipt
+-        or _terminal_str(call, "provider_usage_receipt_key_id") != receipt.receipt_commitment.key_id
+-        or _terminal_str(ledger, "provider_usage_receipt_key_id")
+-        != receipt.receipt_commitment.key_id
+-        or not hmac.compare_digest(
+-            _terminal_str(call, "provider_usage_receipt_hmac_b64"),
+-            receipt.receipt_commitment.value_b64,
++        verified = verify_search_accounting_in_uow(
++            db,
++            reservation_id=route.budget_reservation_id,
++            household_id=route.household_id,
++            turn_id=route.turn_id,
++            route=route,
++            budget_evidence=budget_evidence,
++            now=now,
+         )
+-        or not hmac.compare_digest(
+-            _terminal_str(ledger, "provider_usage_receipt_hmac_b64"),
+-            receipt.receipt_commitment.value_b64,
+-        )
+-        or _terminal_str(ledger, "accounting_basis") != receipt.accounting_basis
+-        or _terminal_str(ledger, "reservation_primary_accounting_basis")
+-        != _terminal_str(budget, "primary_accounting_basis")
+-        or _terminal_str(ledger, "reservation_missing_evidence_policy")
+-        != _terminal_str(budget, "missing_evidence_policy")
+-        or _terminal_int(ledger, "conservative_estimate_used")
+-        != int(receipt.accounting_basis == "conservative_full_reservation")
+-        or _terminal_int(ledger, "estimate_overrun")
+-        != int(expected_charge > _terminal_int(budget, "reserved_micros_sgd"))
+-        or expected_charge != charged
+-    ):
+-        raise PermissionError("search_receipt_terminal_settlement")
+-    try:
+-        ledger_id = UUID(_terminal_str(ledger, "id"))
+-        settled_at = parse_utc_storage(settled_at_raw)
+-    except (TypeError, ValueError):
++        if (
++            verified.reservation_state != "settled"
++            or verified.provider_call_outcome != "succeeded"
++            or verified.cost_ledger_id is None
++            or verified.charged_micros_sgd is None
++            or verified.settled_at is None
++        ):
++            raise SearchSourceVerificationError("accounting_unavailable")
++    except SearchSourceVerificationError:
+         raise PermissionError("search_receipt_terminal_settlement") from None
+     return _TerminalSettlement(
+-        ledger_id=ledger_id,
+-        charged_micros_sgd=charged,
+-        settled_at=settled_at,
++        verified.cost_ledger_id,
++        verified.charged_micros_sgd,
++        verified.settled_at,
+     )
+ 
+ 
+-def _expected_charge_from_verified_receipt(
+-    snapshot: PriceQuote,
+-    receipt: ProviderUsageReceiptV1,
+-    reservation: Mapping[str, object],
+-) -> int:
+-    if receipt.accounting_basis == "conservative_full_reservation":
+-        return _terminal_int(reservation, "reserved_micros_sgd")
+-    return Pricing.amount_from_snapshot(snapshot, receipt.billable_usage)
+-
+-
+ def _terminal_int(row: Mapping[str, object], name: str) -> int:
+     try:
+         value = row[name]
+--- before/apps/core/src/tuntun_core/services/budget/evidence.py
++++ after/apps/core/src/tuntun_core/services/budget/evidence.py
+@@ -16,9 +16,14 @@
+     parse_bounded_json_value,
+     parse_contract_json,
+ )
+-from tuntun_contracts.budget import ProviderUsageReceiptV1, UsageUnits, usage_total
++from tuntun_contracts.budget import (
++    MAX_CHARGE_MICROS_SGD,
++    ProviderUsageReceiptV1,
++    UsageUnits,
++    usage_total,
++)
+ from tuntun_contracts.commitments import commit_private
+-from tuntun_core.services.budget.pricing import PriceQuote
++from tuntun_core.services.budget.pricing import PriceQuote, Pricing
+ from tuntun_core.services.storage_time import utc_storage
+ 
+ UsageAdapter: TypeAdapter[Any] = TypeAdapter(UsageUnits)
+@@ -144,6 +149,40 @@
+         return SignedPricingSnapshot(canonical.decode("utf-8"), commitment)
+ 
+     def require_pricing_snapshot(self, reservation: Any) -> PriceQuote:
++        quote = self._require_authenticated_pricing_snapshot(reservation)
++        try:
++            if quote.amount_micros_sgd != reservation["reserved_micros_sgd"]:
++                raise ValueError("pricing binding mismatch")
++        except (KeyError, TypeError, ValueError, OverflowError) as error:
++            raise BudgetEvidenceQuarantined("budget_pricing_snapshot_invalid") from error
++        return quote
++
++    def require_denied_hard_limit_pricing_snapshot(self, reservation: Any) -> PriceQuote:
++        """Verify the retained positive quote of a real zero-reserved hard denial."""
++        try:
++            if (
++                reservation["state"] != "denied"
++                or reservation["outcome"] != "deny_hard_limit"
++                or type(reservation["reserved_micros_sgd"]) is not int
++                or reservation["reserved_micros_sgd"] != 0
++            ):
++                raise ValueError("hard-limit denial shape invalid")
++            quote = self._require_authenticated_pricing_snapshot(reservation)
++            if (
++                type(quote.amount_micros_sgd) is not int
++                or not 0 < quote.amount_micros_sgd <= MAX_CHARGE_MICROS_SGD
++                or quote.amount_micros_sgd
++                != Pricing.amount_from_snapshot(
++                    quote,
++                    parse_usage_units_json(reservation["usage_ceiling_json"]),
++                )
++            ):
++                raise ValueError("denied quote amount invalid")
++            return quote
++        except (KeyError, TypeError, ValueError, OverflowError, PermissionError) as error:
++            raise BudgetEvidenceQuarantined("budget_pricing_snapshot_invalid") from error
++
++    def _require_authenticated_pricing_snapshot(self, reservation: Any) -> PriceQuote:
+         try:
+             raw = reservation["price_snapshot_json"]
+             if not isinstance(raw, str):
+@@ -202,7 +241,6 @@
+                 or str(payload.attempt_id) != reservation["attempt_id"]
+                 or payload.usage_ceiling
+                 != parse_usage_units_json(reservation["usage_ceiling_json"])
+-                or quote.amount_micros_sgd != reservation["reserved_micros_sgd"]
+             ):
+                 raise ValueError("pricing binding mismatch")
+             return quote
+--- before/apps/core/src/tuntun_core/services/budget/guard.py
++++ after/apps/core/src/tuntun_core/services/budget/guard.py
+@@ -64,6 +64,149 @@
+     attempt_id: UUID
+ 
+ 
++def require_recorded_budget_settlement(
++    db: Any,
++    request: BudgetSettlementRequest,
++    evidence: Any,
++) -> BudgetSettlement:
++    """Read the existing settlement proof without policy reevaluation or mutation."""
++    reservation = (
++        db.exec_driver_sql(
++            "SELECT * FROM budget_reservations WHERE id=? AND attempt_id=?",
++            (str(request.reservation_id), str(request.attempt_id)),
++        )
++        .mappings()
++        .one_or_none()
++    )
++    calls = (
++        db.exec_driver_sql(
++            "SELECT * FROM provider_calls WHERE budget_reservation_id=? AND attempt_id=?",
++            (str(request.reservation_id), str(request.attempt_id)),
++        )
++        .mappings()
++        .all()
++    )
++    ledger_rows = (
++        db.exec_driver_sql(
++            "SELECT * FROM cost_ledger WHERE reservation_id=?",
++            (str(request.reservation_id),),
++        )
++        .mappings()
++        .all()
++    )
++    if (
++        reservation is None
++        or reservation["state"] != "settled"
++        or reservation["transport_phase"] != "finished"
++        or reservation["outcome"] not in {"allow", "allow_soft_warning"}
++        or reservation["gateway_ordering_version"] != 1
++        or len(calls) != 1
++        or len(ledger_rows) != 1
++    ):
++        raise PermissionError("budget_terminal_settlement_unproven")
++    call = calls[0]
++    ledger = ledger_rows[0]
++    if (
++        call["gateway_ordering_version"] != 1
++        or call["transport_phase"] != "finished"
++        or call["outcome"] not in {"succeeded", "failed", "cancelled", "ambiguous"}
++        or call["finished_at"] is None
++        or call["request_id"] != reservation["request_id"]
++        or call["attempt_id"] != reservation["attempt_id"]
++        or call["budget_reservation_id"] != reservation["id"]
++        or call["provider"] != reservation["provider"]
++        or call["model"] != reservation["model"]
++        or call["category"] != reservation["category"]
++    ):
++        raise PermissionError("budget_terminal_settlement_unproven")
++    snapshot = evidence.require_pricing_snapshot(reservation)
++    try:
++        settled_at = parse_utc_storage(str(reservation["settled_at"]))
++        reconciled_at = parse_utc_storage(str(reservation["reconciled_at"]))
++        ledger_settled_at = parse_utc_storage(str(ledger["settled_at"]))
++        reserved = int(reservation["reserved_micros_sgd"])
++        charged = int(reservation["charged_micros_sgd"])
++        ledger_reserved = int(ledger["reserved_micros_sgd"])
++        ledger_charged = int(ledger["charged_micros_sgd"])
++        reservation_overrun = int(reservation["estimate_overrun"])
++        ledger_overrun = int(ledger["estimate_overrun"])
++        ledger_conservative = int(ledger["conservative_estimate_used"])
++        ledger_hard_cap = int(ledger["hard_cap_exceeded"])
++    except (TypeError, ValueError):
++        raise PermissionError("budget_terminal_settlement_unproven") from None
++    if (
++        settled_at != ledger_settled_at
++        or reconciled_at != settled_at
++        or ledger["reservation_id"] != reservation["id"]
++        or ledger["month_key"] != reservation["month_key"]
++        or ledger_reserved != reserved
++        or ledger_charged != charged
++        or ledger["reservation_primary_accounting_basis"] != reservation["primary_accounting_basis"]
++        or ledger["reservation_missing_evidence_policy"] != reservation["missing_evidence_policy"]
++        or ledger["pricing_version"] != reservation["pricing_version"]
++        or ledger["price_source_sha256"] != reservation["price_source_sha256"]
++        or ledger["fx_version"] != reservation["fx_version"]
++        or ledger["fx_source_sha256"] != reservation["fx_source_sha256"]
++        or reservation_overrun not in {0, 1}
++        or ledger_overrun not in {0, 1}
++        or ledger_conservative not in {0, 1}
++        or ledger_hard_cap not in {0, 1}
++    ):
++        raise PermissionError("budget_terminal_settlement_unproven")
++
++    receipt_columns = (
++        "provider_usage_json",
++        "provider_usage_receipt_key_id",
++        "provider_usage_receipt_hmac_b64",
++    )
++    if call["outcome"] == "succeeded":
++        if any(call[name] is None for name in receipt_columns):
++            raise PermissionError("budget_terminal_settlement_unproven")
++        receipt = evidence.require_provider_usage_receipt(call, reservation, settled_at)
++        actual = (
++            reserved
++            if receipt.accounting_basis == "conservative_full_reservation"
++            else Pricing.amount_from_snapshot(snapshot, receipt.billable_usage)
++        )
++        conservative = receipt.accounting_basis == "conservative_full_reservation"
++        expected_charged = max(reserved, actual) if conservative else actual
++        expected_usage_json = evidence.canonical_usage(receipt.billable_usage)
++        expected_receipt_json = evidence.canonical_receipt(receipt)
++        expected_receipt_key = receipt.receipt_commitment.key_id
++        expected_receipt_hmac = receipt.receipt_commitment.value_b64
++        expected_accounting_basis = receipt.accounting_basis
++    else:
++        if any(call[name] is not None for name in receipt_columns):
++            raise PermissionError("budget_terminal_settlement_unproven")
++        conservative = True
++        expected_charged = reserved
++        expected_usage_json = "null"
++        expected_receipt_json = None
++        expected_receipt_key = None
++        expected_receipt_hmac = None
++        expected_accounting_basis = None
++    expected_overrun = expected_charged > reserved
++    if (
++        charged != expected_charged
++        or bool(ledger_conservative) is not conservative
++        or bool(reservation_overrun) is not expected_overrun
++        or bool(ledger_overrun) is not expected_overrun
++        or ledger["usage_json"] != expected_usage_json
++        or ledger["provider_usage_receipt_json"] != expected_receipt_json
++        or ledger["provider_usage_receipt_key_id"] != expected_receipt_key
++        or ledger["provider_usage_receipt_hmac_b64"] != expected_receipt_hmac
++        or ledger["accounting_basis"] != expected_accounting_basis
++    ):
++        raise PermissionError("budget_terminal_settlement_unproven")
++    return BudgetSettlement(
++        reservation_id=request.reservation_id,
++        charged_micros_sgd=charged,
++        conservative_estimate_used=conservative,
++        estimate_overrun=expected_overrun,
++        cloud_egress_frozen=bool(ledger_hard_cap or ledger_overrun),
++    )
++
++
+ class BudgetGuard:
+     def __init__(
+         self,
+@@ -717,144 +860,8 @@
+         db: Any,
+         request: BudgetSettlementRequest,
+     ) -> BudgetSettlement:
+-        reservation = (
+-            db.exec_driver_sql(
+-                "SELECT * FROM budget_reservations WHERE id=? AND attempt_id=?",
+-                (str(request.reservation_id), str(request.attempt_id)),
+-            )
+-            .mappings()
+-            .one_or_none()
+-        )
+-        calls = (
+-            db.exec_driver_sql(
+-                "SELECT * FROM provider_calls WHERE budget_reservation_id=? AND attempt_id=?",
+-                (str(request.reservation_id), str(request.attempt_id)),
+-            )
+-            .mappings()
+-            .all()
+-        )
+-        ledger_rows = (
+-            db.exec_driver_sql(
+-                "SELECT * FROM cost_ledger WHERE reservation_id=?",
+-                (str(request.reservation_id),),
+-            )
+-            .mappings()
+-            .all()
+-        )
+-        if (
+-            reservation is None
+-            or reservation["state"] != "settled"
+-            or reservation["transport_phase"] != "finished"
+-            or reservation["outcome"] not in {"allow", "allow_soft_warning"}
+-            or reservation["gateway_ordering_version"] != 1
+-            or len(calls) != 1
+-            or len(ledger_rows) != 1
+-        ):
+-            raise PermissionError("budget_terminal_settlement_unproven")
+-        call = calls[0]
+-        ledger = ledger_rows[0]
+-        if (
+-            call["gateway_ordering_version"] != 1
+-            or call["transport_phase"] != "finished"
+-            or call["outcome"] not in {"succeeded", "failed", "cancelled", "ambiguous"}
+-            or call["finished_at"] is None
+-            or call["request_id"] != reservation["request_id"]
+-            or call["attempt_id"] != reservation["attempt_id"]
+-            or call["budget_reservation_id"] != reservation["id"]
+-            or call["provider"] != reservation["provider"]
+-            or call["model"] != reservation["model"]
+-            or call["category"] != reservation["category"]
+-        ):
+-            raise PermissionError("budget_terminal_settlement_unproven")
+-        snapshot = self._evidence.require_pricing_snapshot(reservation)
+-        try:
+-            settled_at = parse_utc_storage(str(reservation["settled_at"]))
+-            reconciled_at = parse_utc_storage(str(reservation["reconciled_at"]))
+-            ledger_settled_at = parse_utc_storage(str(ledger["settled_at"]))
+-            reserved = int(reservation["reserved_micros_sgd"])
+-            charged = int(reservation["charged_micros_sgd"])
+-            ledger_reserved = int(ledger["reserved_micros_sgd"])
+-            ledger_charged = int(ledger["charged_micros_sgd"])
+-            reservation_overrun = int(reservation["estimate_overrun"])
+-            ledger_overrun = int(ledger["estimate_overrun"])
+-            ledger_conservative = int(ledger["conservative_estimate_used"])
+-            ledger_hard_cap = int(ledger["hard_cap_exceeded"])
+-        except (TypeError, ValueError):
+-            raise PermissionError("budget_terminal_settlement_unproven") from None
+-        if (
+-            settled_at != ledger_settled_at
+-            or reconciled_at != settled_at
+-            or ledger["reservation_id"] != reservation["id"]
+-            or ledger["month_key"] != reservation["month_key"]
+-            or ledger_reserved != reserved
+-            or ledger_charged != charged
+-            or ledger["reservation_primary_accounting_basis"]
+-            != reservation["primary_accounting_basis"]
+-            or ledger["reservation_missing_evidence_policy"]
+-            != reservation["missing_evidence_policy"]
+-            or ledger["pricing_version"] != reservation["pricing_version"]
+-            or ledger["price_source_sha256"] != reservation["price_source_sha256"]
+-            or ledger["fx_version"] != reservation["fx_version"]
+-            or ledger["fx_source_sha256"] != reservation["fx_source_sha256"]
+-            or reservation_overrun not in {0, 1}
+-            or ledger_overrun not in {0, 1}
+-            or ledger_conservative not in {0, 1}
+-            or ledger_hard_cap not in {0, 1}
+-        ):
+-            raise PermissionError("budget_terminal_settlement_unproven")
++        return require_recorded_budget_settlement(db, request, self._evidence)
+ 
+-        receipt_columns = (
+-            "provider_usage_json",
+-            "provider_usage_receipt_key_id",
+-            "provider_usage_receipt_hmac_b64",
+-        )
+-        if call["outcome"] == "succeeded":
+-            if any(call[name] is None for name in receipt_columns):
+-                raise PermissionError("budget_terminal_settlement_unproven")
+-            receipt = self._evidence.require_provider_usage_receipt(call, reservation, settled_at)
+-            actual = (
+-                reserved
+-                if receipt.accounting_basis == "conservative_full_reservation"
+-                else self._pricing.amount_from_snapshot(snapshot, receipt.billable_usage)
+-            )
+-            conservative = receipt.accounting_basis == "conservative_full_reservation"
+-            expected_charged = max(reserved, actual) if conservative else actual
+-            expected_usage_json = self._evidence.canonical_usage(receipt.billable_usage)
+-            expected_receipt_json = self._evidence.canonical_receipt(receipt)
+-            expected_receipt_key = receipt.receipt_commitment.key_id
+-            expected_receipt_hmac = receipt.receipt_commitment.value_b64
+-            expected_accounting_basis = receipt.accounting_basis
+-        else:
+-            if any(call[name] is not None for name in receipt_columns):
+-                raise PermissionError("budget_terminal_settlement_unproven")
+-            conservative = True
+-            expected_charged = reserved
+-            expected_usage_json = "null"
+-            expected_receipt_json = None
+-            expected_receipt_key = None
+-            expected_receipt_hmac = None
+-            expected_accounting_basis = None
+-        expected_overrun = expected_charged > reserved
+-        if (
+-            charged != expected_charged
+-            or bool(ledger_conservative) is not conservative
+-            or bool(reservation_overrun) is not expected_overrun
+-            or bool(ledger_overrun) is not expected_overrun
+-            or ledger["usage_json"] != expected_usage_json
+-            or ledger["provider_usage_receipt_json"] != expected_receipt_json
+-            or ledger["provider_usage_receipt_key_id"] != expected_receipt_key
+-            or ledger["provider_usage_receipt_hmac_b64"] != expected_receipt_hmac
+-            or ledger["accounting_basis"] != expected_accounting_basis
+-        ):
+-            raise PermissionError("budget_terminal_settlement_unproven")
+-        return BudgetSettlement(
+-            reservation_id=request.reservation_id,
+-            charged_micros_sgd=charged,
+-            conservative_estimate_used=conservative,
+-            estimate_overrun=expected_overrun,
+-            cloud_egress_frozen=bool(ledger_hard_cap or ledger_overrun),
+-        )
+-
+     def require_released_in_transaction(
+         self,
+         db: Any,
+--- before/tests/integration/search/test_search_accounting_verification.py
++++ after/tests/integration/search/test_search_accounting_verification.py
+@@ -0,0 +1,764 @@
++from __future__ import annotations
++
++from dataclasses import FrozenInstanceError, fields, replace
++from datetime import UTC, datetime, timedelta
++from types import SimpleNamespace
++from uuid import UUID, uuid4
++
++import pytest
++import pytest_asyncio
++from tuntun_contracts.base import canonical_bytes
++from tuntun_contracts.budget import (
++    BudgetReservationRequest,
++    BudgetSettlementRequest,
++    WebSearchUsageUnits,
++)
++from tuntun_contracts.search import SearchRouteAuthorization
++from tuntun_core.services.budget.evidence import BudgetEvidenceQuarantined
++from tuntun_core.services.budget.guard import BudgetGuard
++from tuntun_core.services.budget.month import singapore_month_key
++from tuntun_core.services.providers.call_repository import ProviderCallRepository
++from tuntun_core.services.providers.redaction_repository import RedactionReceiptRepository
++from tuntun_core.services.search.receipts import (
++    SearchSourceVerificationError,
++    VerifiedSearchAccounting,
++    VerifiedSearchReceipt,
++    verify_persisted_search_receipt_in_uow,
++    verify_search_accounting_in_uow,
++)
++from tuntun_core.services.search.route_authorization import SqlSearchRouteAuthorizations
++
++from tests.integration.search.test_search_receipts import (
++    _accounting_snapshot,
++    _draft,
++    _settled_route,
++    _store,
++)
++from tests.integration.search.test_search_route_persistence import route as route_fixture
++
++pytest_plugins = ("tests.fixtures.provider_egress",)
++
++
++@pytest.mark.asyncio
++@pytest.mark.parametrize("record_receipt", [False, True])
++async def test_real_success_reopens_in_caller_uow_without_writes(
++    async_uow_factory, route_clock, catalog, provider_reviews, budget_evidence, record_receipt
++):
++    route, ledger = await _settled_route(
++        async_uow_factory=async_uow_factory,
++        route_clock=route_clock,
++        catalog=catalog,
++        provider_reviews=provider_reviews,
++        budget_evidence=budget_evidence,
++    )
++    receipt = None
++    if record_receipt:
++        receipt = await _store(async_uow_factory, route_clock, budget_evidence).record(
++            _draft(route)
++        )
++    before = await _accounting_snapshot(async_uow_factory=async_uow_factory, route=route)
++    async with async_uow_factory() as uow:
++
++        def verify(db):
++            accounting = verify_search_accounting_in_uow(
++                db,
++                reservation_id=route.budget_reservation_id,
++                household_id=route.household_id,
++                turn_id=route.turn_id,
++                route=route,
++                budget_evidence=budget_evidence,
++                now=route_clock.now(),
++            )
++            assert type(accounting) is VerifiedSearchAccounting
++            with pytest.raises(FrozenInstanceError):
++                accounting.reservation_state = "released"
++            return accounting
++
++        accounting = await uow.run_sync(verify)
++
++        def reopen(db):
++            result = verify_persisted_search_receipt_in_uow(
++                db,
++                route=route,
++                budget_evidence=budget_evidence,
++                now=route_clock.now(),
++            )
++            if result is not None:
++                assert type(result) is VerifiedSearchReceipt
++                assert tuple(field.name for field in fields(result)) == (
++                    "receipt_id",
++                    "route_authorization_id",
++                    "turn_id",
++                    "reservation_id",
++                    "provider_call_id",
++                    "cost_ledger_id",
++                    "outcome",
++                    "occurred_at",
++                )
++                for field in fields(result)[:6]:
++                    assert type(getattr(result, field.name)) is UUID
++                    assert getattr(result, field.name).int != 0
++                assert type(result.occurred_at) is datetime and result.occurred_at.tzinfo is UTC
++                with pytest.raises(FrozenInstanceError):
++                    result.outcome = "no_accepted_public_sources"
++            return result
++
++        reopened = await uow.run_sync(reopen)
++        await uow.rollback()
++    assert accounting.cost_ledger_id == ledger.id
++    assert accounting.charged_micros_sgd == ledger.charged_micros_sgd
++    assert accounting.reservation_state == "settled"
++    assert accounting.provider_call_outcome == "succeeded"
++    if receipt is None:
++        assert reopened is None
++    else:
++        assert reopened.receipt_id == receipt.receipt_id
++        assert reopened.outcome == "answered_with_citations"
++        assert reopened.occurred_at == accounting.settled_at
++    assert before == await _accounting_snapshot(async_uow_factory=async_uow_factory, route=route)
++
++
++@pytest_asyncio.fixture
++async def source_case(async_uow_factory, route_clock, catalog, provider_reviews, budget_evidence):
++    async def create(stage="settled", outcome="succeeded", *, route_present=True, request_id=None):
++        now = route_clock.now()
++        active_catalog = catalog
++        if stage == "deny_unknown_price":
++            active_catalog = replace(
++                catalog, prices=tuple(p for p in catalog.prices if p.category != "web_search")
++            )
++        guard = BudgetGuard(
++            async_uow_factory,
++            route_clock,
++            active_catalog,
++            provider_reviews,
++            budget_evidence,
++            hard_limit=0 if stage == "deny_hard_limit" else 150_000_000,
++        )
++        request = BudgetReservationRequest(
++            household_id=uuid4(),
++            turn_id=uuid4(),
++            request_id=request_id or uuid4(),
++            attempt_id=uuid4(),
++            provider="openai",
++            model="gpt-5.6-sol",
++            category="web_search",
++            usage_ceiling=WebSearchUsageUnits(
++                category="web_search", input_tokens=2000, output_tokens=1000, web_search_calls=1
++            ),
++            month_key=singapore_month_key(now),
++        )
++        if stage == "deny_cloud_egress_frozen":
++            async with async_uow_factory() as uow:
++                await uow.run_sync(
++                    lambda db: guard._record_freeze(
++                        db,
++                        month_key=request.month_key,
++                        reason="synthetic_prior_quarantine",
++                        total=None,
++                        hard_limit=150_000_000,
++                        reservation_id=uuid4(),
++                        now=now,
++                    )
++                )
++                await uow.commit()
++        reservation = await guard.reserve(request)
++        case = SimpleNamespace(
++            request=request,
++            reservation=reservation,
++            route=None,
++            guard=guard,
++            call_id=None,
++            factory=async_uow_factory,
++            clock=route_clock,
++            evidence=budget_evidence,
++        )
++        if stage.startswith("deny_"):
++            assert reservation.outcome == stage
++            return case
++        assert reservation.outcome in {"allow", "allow_soft_warning"}
++        values = route_fixture().model_dump(mode="python")
++        values.update(
++            route_authorization_id=uuid4(),
++            request_id=request.request_id,
++            attempt_id=request.attempt_id,
++            household_id=request.household_id,
++            turn_id=request.turn_id,
++            budget_reservation_id=reservation.reservation_id,
++            pricing_version=reservation.pricing_version,
++            issued_at=now,
++            expires_at=now + timedelta(seconds=30),
++            idempotency_key=uuid4(),
++        )
++        route = SearchRouteAuthorization.model_validate(values)
++        routes = SqlSearchRouteAuthorizations()
++        if route_present:
++            async with async_uow_factory() as uow:
++                await routes.persist_issued_in_uow(uow, route)
++                await uow.commit()
++            case.route = route
++        if stage == "not_claimed":
++            return case
++        if stage == "released_zero":
++            await guard._release_proven_unsent(reservation.reservation_id, request.attempt_id)
++            return case
++        assert route_present
++        async with async_uow_factory() as uow:
++            _, claim = await routes.consume_for_adapter_in_uow(
++                uow, route.route_authorization_id, now
++            )
++            await uow.commit()
++        case.call_id = claim.provider_call_id
++        if stage == "claim_begun":
++            return case
++        if stage == "released_one":
++            await guard._release_proven_unsent(reservation.reservation_id, request.attempt_id)
++            return case
++        await guard.mark_sent(reservation.reservation_id, request.attempt_id)
++        if stage == "marked_sent":
++            return case
++        calls = ProviderCallRepository(
++            async_uow_factory,
++            route_clock,
++            RedactionReceiptRepository(async_uow_factory, route_clock),
++            evidence=budget_evidence,
++        )
++        await calls.mark_network_invocation_starting(case.call_id)
++        if stage == "network_invocation_starting":
++            return case
++        usage = None
++        if outcome == "succeeded":
++            usage = budget_evidence.attest_provider_usage(
++                call_id=case.call_id,
++                route=route,
++                category="web_search",
++                accounting_basis="provider_reported_exact",
++                billable_usage=WebSearchUsageUnits(
++                    category="web_search", input_tokens=11, output_tokens=7, web_search_calls=1
++                ),
++                provider_response_identifier="synthetic-source-verification",
++            )
++        await calls.finish(case.call_id, outcome, route, usage)
++        if stage == "settled":
++            await guard.settle(
++                BudgetSettlementRequest(
++                    reservation_id=reservation.reservation_id, attempt_id=request.attempt_id
++                )
++            )
++        return case
++
++    return create
++
++
++def _verify(db, case, **overrides):
++    arguments = dict(
++        reservation_id=case.reservation.reservation_id,
++        household_id=case.request.household_id,
++        turn_id=case.request.turn_id,
++        route=case.route,
++        budget_evidence=case.evidence,
++        now=case.clock.now(),
++    )
++    arguments.update(overrides)
++    return verify_search_accounting_in_uow(db, **arguments)
++
++
++def _snapshot(db):
++    return tuple(
++        tuple(
++            tuple(row) for row in db.exec_driver_sql(f"SELECT * FROM {table} ORDER BY 1").fetchall()
++        )
++        for table in (
++            "budget_reservations",
++            "provider_calls",
++            "cost_ledger",
++            "runtime_settings",
++            "idempotency_receipts",
++        )
++    )
++
++
++def _corruptible_source_copy(db, table):
++    # Copy genuine writer output in this same private synthetic SQLCipher UoW.
++    # TEMP shadowing permits corruption that current CHECK/UNIQUE/FK constraints
++    # would prevent, without inventing positive accounting evidence or touching
++    # the main sources. The fixture disposes this connection after each test.
++    db.exec_driver_sql(f"CREATE TEMP TABLE {table} AS SELECT * FROM main.{table}")
++
++
++@pytest.mark.asyncio
++@pytest.mark.parametrize(
++    "stage,outcome,state,phase",
++    [
++        ("not_claimed", "started", "reserved", "not_claimed"),
++        ("claim_begun", "started", "reserved", "claim_begun"),
++        ("marked_sent", "started", "sent", "marked_sent"),
++        ("network_invocation_starting", "started", "sent", "network_invocation_starting"),
++        *[
++            ("finished", outcome, "sent", "finished")
++            for outcome in ("succeeded", "failed", "cancelled", "ambiguous")
++        ],
++        *[
++            ("settled", outcome, "settled", "finished")
++            for outcome in ("failed", "cancelled", "ambiguous")
++        ],
++        ("released_zero", "cancelled", "released", "finished"),
++        ("released_one", "cancelled", "released", "finished"),
++        *[
++            (denial, "started", "denied", "not_claimed")
++            for denial in ("deny_hard_limit", "deny_unknown_price", "deny_cloud_egress_frozen")
++        ],
++    ],
++)
++async def test_real_state_chains_stay_read_only(source_case, stage, outcome, state, phase):
++    case = await source_case(stage, outcome)
++    async with case.factory() as uow:
++
++        def check(db):
++            before = _snapshot(db)
++            result = _verify(db, case)
++            assert _snapshot(db) == before
++            assert result.reservation_state == state
++            assert result.transport_phase == phase
++            assert result.provider_call_id == case.call_id
++            assert result.provider_call_outcome == (outcome if case.call_id else None)
++            if state == "settled":
++                assert result.charged_micros_sgd == result.reserved_micros_sgd > 0
++                assert result.cost_ledger_id is not None
++            else:
++                assert result.charged_micros_sgd is None
++                assert result.cost_ledger_id is None
++                assert result.settled_at is None
++            if state == "denied":
++                assert result.reserved_micros_sgd == 0
++                if stage == "deny_hard_limit":
++                    row = (
++                        db.exec_driver_sql(
++                            "SELECT * FROM budget_reservations WHERE id=?",
++                            (str(case.reservation.reservation_id),),
++                        )
++                        .mappings()
++                        .one()
++                    )
++                    # The normal allowed-reservation verifier must remain strict.
++                    with pytest.raises(BudgetEvidenceQuarantined):
++                        case.evidence.require_pricing_snapshot(row)
++            else:
++                assert result.reserved_micros_sgd > 0
++
++        await uow.run_sync(check)
++        await uow.rollback()
++
++
++@pytest.mark.asyncio
++@pytest.mark.parametrize("stage", ["not_claimed", "released_zero"])
++async def test_genuine_route_less_states(source_case, stage):
++    case = await source_case(stage, route_present=False)
++    async with case.factory() as uow:
++        result = await uow.run_sync(lambda db: _verify(db, case))
++        assert result.provider_call_id is None
++        await uow.rollback()
++
++
++@pytest.mark.asyncio
++@pytest.mark.parametrize("outcome", ["failed", "cancelled", "ambiguous"])
++async def test_receipt_stays_success_only(source_case, outcome):
++    case = await source_case("settled", outcome)
++    with pytest.raises(PermissionError):
++        await _store(case.factory, case.clock, case.evidence).record(_draft(case.route))
++    async with case.factory() as uow:
++        with pytest.raises(SearchSourceVerificationError, match="accounting_unavailable"):
++            await uow.run_sync(
++                lambda db: verify_persisted_search_receipt_in_uow(
++                    db, route=case.route, budget_evidence=case.evidence, now=case.clock.now()
++                )
++            )
++        await uow.rollback()
++
++
++@pytest.mark.asyncio
++@pytest.mark.parametrize(
++    "table,column,value",
++    [
++        ("budget_reservations", "request_id", str(uuid4())),
++        ("budget_reservations", "attempt_id", str(uuid4())),
++        ("budget_reservations", "created_at", "2026-08-27T01:02:03Z"),
++        ("budget_reservations", "created_at", "2099-08-27T01:02:03.000000Z"),
++        ("budget_reservations", "reconciled_at", "2026-08-27T01:02:04.000000Z"),
++        ("budget_reservations", "usage_ceiling_json", '{ "category":"web_search" }'),
++        ("budget_reservations", "pricing_commitment_key_id", None),
++        ("budget_reservations", "pricing_commitment_hmac_b64", "A" * 43 + "="),
++        ("budget_reservations", "reserved_micros_sgd", -1),
++        ("budget_reservations", "charged_micros_sgd", 0),
++        ("budget_reservations", "estimate_overrun", 2),
++        ("provider_calls", "id", "00000000-0000-0000-0000-000000000000"),
++        ("provider_calls", "attempt_id", str(uuid4())),
++        ("provider_calls", "authorization_id", str(uuid4())),
++        ("provider_calls", "budget_reservation_id", str(uuid4())),
++        ("provider_calls", "redaction_receipt_id", str(uuid4())),
++        ("provider_calls", "request_hmac_key_id", "wrong-key"),
++        ("provider_calls", "provider_usage_receipt_key_id", None),
++        ("provider_calls", "provider_usage_receipt_hmac_b64", "A" * 43 + "="),
++        ("provider_calls", "response_hmac_key_id", "partial-key"),
++        ("provider_calls", "started_at", "2099-08-27T01:02:03.000000Z"),
++        ("provider_calls", "finished_at", "2026-08-27T01:02:03Z"),
++        ("cost_ledger", "id", str(uuid4()).upper()),
++        ("cost_ledger", "charged_micros_sgd", 0),
++        ("cost_ledger", "reserved_micros_sgd", 0),
++        ("cost_ledger", "month_key", "2026-09"),
++        ("cost_ledger", "pricing_version", "wrong-version"),
++        ("cost_ledger", "fx_source_sha256", "a" * 64),
++        ("cost_ledger", "reservation_missing_evidence_policy", "freeze_unknown_overage"),
++        ("cost_ledger", "hard_cap_exceeded", 2),
++        ("cost_ledger", "provider_usage_receipt_key_id", None),
++        ("cost_ledger", "settled_at", "2099-08-27T01:02:03.000000Z"),
++    ],
++)
++async def test_corrupt_genuine_success_is_closed_and_does_not_write(
++    source_case, table, column, value
++):
++    case = await source_case()
++    async with case.factory() as uow:
++
++        def check(db):
++            _corruptible_source_copy(db, table)
++            db.exec_driver_sql(f"UPDATE {table} SET {column}=?", (value,))
++            before = _snapshot(db)
++            with pytest.raises(SearchSourceVerificationError) as caught:
++                _verify(db, case)
++            assert str(caught.value) == caught.value.reason
++            assert _snapshot(db) == before
++
++        await uow.run_sync(check)
++        await uow.rollback()
++
++
++@pytest.mark.asyncio
++@pytest.mark.parametrize("table", ["provider_calls", "cost_ledger"])
++async def test_extra_wrong_attempt_call_or_ledger_is_not_filtered_away(source_case, table):
++    case = await source_case()
++    async with case.factory() as uow:
++
++        def check(db):
++            _corruptible_source_copy(db, table)
++            row = dict(db.exec_driver_sql(f"SELECT * FROM {table}").mappings().one())
++            row["id"] = str(uuid4())
++            if table == "provider_calls":
++                row["attempt_id"] = str(uuid4())
++            names = ",".join(row)
++            placeholders = ",".join("?" for _ in row)
++            db.exec_driver_sql(
++                f"INSERT INTO {table} ({names}) VALUES ({placeholders})", tuple(row.values())
++            )
++            before = _snapshot(db)
++            with pytest.raises(SearchSourceVerificationError):
++                _verify(db, case)
++            assert _snapshot(db) == before
++
++        await uow.run_sync(check)
++        await uow.rollback()
++
++
++@pytest.mark.asyncio
++@pytest.mark.parametrize(
++    "change",
++    ["household", "turn", "route", "route_json", "turn_json", "route_missing", "turn_missing"],
++)
++async def test_canonical_full_route_and_turn_binding(source_case, change):
++    case = await source_case()
++    async with case.factory() as uow:
++
++        def check(db):
++            overrides = {}
++            if change in {"household", "turn"}:
++                overrides[f"{change}_id"] = uuid4()
++            elif change == "route":
++                overrides["route"] = case.route.model_copy(
++                    update={"source_cap": case.route.source_cap + 1}
++                )
++            else:
++                key = (
++                    f"search.route.authorization.{case.route.route_authorization_id}"
++                    if change.startswith("route")
++                    else f"budget.turn.{case.reservation.reservation_id}"
++                )
++                if change.endswith("missing"):
++                    db.exec_driver_sql("DELETE FROM runtime_settings WHERE key=?", (key,))
++                else:
++                    db.exec_driver_sql(
++                        "UPDATE runtime_settings SET value_json=' ' || value_json WHERE key=?",
++                        (key,),
++                    )
++            before = _snapshot(db)
++            with pytest.raises(SearchSourceVerificationError):
++                _verify(db, case, **overrides)
++            assert _snapshot(db) == before
++
++        await uow.run_sync(check)
++        await uow.rollback()
++
++
++@pytest.mark.asyncio
++@pytest.mark.parametrize(
++    "field,value",
++    [
++        ("receipt_id", uuid4()),
++        ("route_authorization_ids", (uuid4(),)),
++        ("budget_reservation_ids", (uuid4(),)),
++        ("budget_settlement_ids", (uuid4(),)),
++        ("turn_id", uuid4()),
++        ("provider_id", "qwen"),
++        ("provider_review_version", "wrong-review"),
++        ("actual_cost_micro_sgd", 0),
++        ("decision_code", "invented-outcome"),
++        ("citation_count", 0),
++        ("source_count", 0),
++        ("occurred_at", None),
++    ],
++)
++async def test_receipt_reopening_checks_all_retained_bindings(source_case, field, value):
++    case = await source_case()
++    receipt = await _store(case.factory, case.clock, case.evidence).record(_draft(case.route))
++    if field == "occurred_at":
++        value = receipt.occurred_at + timedelta(seconds=1)
++    changed = receipt.model_copy(update={field: value})
++    async with case.factory() as uow:
++
++        def check(db):
++            db.exec_driver_sql(
++                "UPDATE runtime_settings SET value_json=? WHERE key=?",
++                (canonical_bytes(changed).decode(), f"search.receipt.{case.route.turn_id}"),
++            )
++            before = _snapshot(db)
++            with pytest.raises(SearchSourceVerificationError):
++                verify_persisted_search_receipt_in_uow(
++                    db, route=case.route, budget_evidence=case.evidence, now=case.clock.now()
++                )
++            assert _snapshot(db) == before
++
++        await uow.run_sync(check)
++        await uow.rollback()
++
++
++@pytest.mark.asyncio
++async def test_historical_success_ignores_current_policy_month_and_expiry(source_case):
++    case = await source_case()
++    receipt = await _store(case.factory, case.clock, case.evidence).record(_draft(case.route))
++    case.clock.advance(timedelta(days=120))
++    async with case.factory() as uow:
++
++        def check(db):
++            # Prior consent/review need not survive for historical source verification.
++            db.exec_driver_sql(
++                "DELETE FROM runtime_settings WHERE key NOT LIKE 'search.route.authorization.%' "
++                "AND key NOT LIKE 'search.receipt.%' AND key NOT LIKE 'budget.turn.%'"
++            )
++            before = _snapshot(db)
++            result = verify_persisted_search_receipt_in_uow(
++                db, route=case.route, budget_evidence=case.evidence, now=case.clock.now()
++            )
++            assert result.receipt_id == receipt.receipt_id
++            assert _snapshot(db) == before
++
++        await uow.run_sync(check)
++        await uow.rollback()
++
++
++@pytest.mark.asyncio
++async def test_no_accepted_sources_receipt_is_verified(source_case):
++    case = await source_case()
++    draft = _draft(case.route)
++    draft = replace(
++        draft,
++        excerpts=(),
++        answer=draft.answer.model_copy(update={"citation_ids": ()}),
++        decision_code="no_accepted_public_sources",
++    )
++    receipt = await _store(case.factory, case.clock, case.evidence).record(draft)
++    async with case.factory() as uow:
++        result = await uow.run_sync(
++            lambda db: verify_persisted_search_receipt_in_uow(
++                db, route=case.route, budget_evidence=case.evidence, now=case.clock.now()
++            )
++        )
++        assert result.receipt_id == receipt.receipt_id
++        assert result.outcome == "no_accepted_public_sources"
++        await uow.rollback()
++
++
++@pytest.mark.asyncio
++async def test_unsupported_multipass_receipt_is_explicit(source_case):
++    case = await source_case()
++    receipt = await _store(case.factory, case.clock, case.evidence).record(_draft(case.route))
++    changed = receipt.model_copy(
++        update={
++            "mode": "experimental_multi_pass",
++            "pass_count": 2,
++            "route_authorization_ids": receipt.route_authorization_ids + (uuid4(),),
++            "budget_reservation_ids": receipt.budget_reservation_ids + (uuid4(),),
++            "budget_settlement_ids": receipt.budget_settlement_ids + (uuid4(),),
++        }
++    )
++    async with case.factory() as uow:
++
++        def check(db):
++            db.exec_driver_sql(
++                "UPDATE runtime_settings SET value_json=? WHERE key=?",
++                (canonical_bytes(changed).decode(), f"search.receipt.{case.route.turn_id}"),
++            )
++            with pytest.raises(SearchSourceVerificationError, match="unsupported_source_contract"):
++                verify_persisted_search_receipt_in_uow(
++                    db, route=case.route, budget_evidence=case.evidence, now=case.clock.now()
++                )
++
++        await uow.run_sync(check)
++        await uow.rollback()
++
++
++@pytest.mark.asyncio
++@pytest.mark.parametrize(
++    "field,value",
++    [
++        ("reservation_id", UUID(int=0)),
++        ("reservation_id", "not-a-uuid"),
++        ("household_id", UUID(int=0)),
++        ("household_id", True),
++        ("turn_id", UUID(int=0)),
++        ("turn_id", 1),
++        ("now", "not-a-time"),
++        ("now", None),
++        ("now", True),
++    ],
++)
++async def test_evidence_values_reject_non_exact_primitives(source_case, field, value):
++    case = await source_case()
++    async with case.factory() as uow:
++
++        def check(db):
++            with pytest.raises(SearchSourceVerificationError):
++                _verify(db, case, **{field: value})
++
++        await uow.run_sync(check)
++        await uow.rollback()
++
++
++def test_source_error_reason_is_closed():
++    with pytest.raises(ValueError):
++        SearchSourceVerificationError("private raw SQL or source content")
++
++
++@pytest.mark.asyncio
++async def test_another_attempt_for_same_request_is_not_this_reservations_call(source_case):
++    first = await source_case()
++    await source_case(request_id=first.request.request_id)
++    async with first.factory() as uow:
++        result = await uow.run_sync(lambda db: _verify(db, first))
++        assert result.provider_call_id == first.call_id
++        await uow.rollback()
++
++
++@pytest.mark.asyncio
++async def test_normal_pricing_missing_reserved_field_stays_quarantined(source_case):
++    case = await source_case()
++    async with case.factory() as uow:
++
++        def check(db):
++            row = dict(db.exec_driver_sql("SELECT * FROM budget_reservations").mappings().one())
++            del row["reserved_micros_sgd"]
++            with pytest.raises(BudgetEvidenceQuarantined):
++                case.evidence.require_pricing_snapshot(row)
++
++        await uow.run_sync(check)
++        await uow.rollback()
++
++
++@pytest.mark.asyncio
++@pytest.mark.parametrize(
++    "stage,outcome,table,column,value",
++    [
++        ("not_claimed", "started", "budget_reservations", "transport_phase", "claim_begun"),
++        ("claim_begun", "started", "provider_calls", "outcome", "succeeded"),
++        ("marked_sent", "started", "budget_reservations", "state", "reserved"),
++        ("finished", "succeeded", "provider_calls", "provider_usage_json", None),
++        ("released_zero", "cancelled", "budget_reservations", "reconciled_at", None),
++        ("released_one", "cancelled", "provider_calls", "outcome", "ambiguous"),
++        ("deny_hard_limit", "started", "budget_reservations", "pricing_commitment_hmac_b64", None),
++        (
++            "deny_unknown_price",
++            "started",
++            "budget_reservations",
++            "pricing_commitment_key_id",
++            "partial-key",
++        ),
++        (
++            "deny_cloud_egress_frozen",
++            "started",
++            "budget_reservations",
++            "reconciled_at",
++            "2026-08-27T01:02:03.000004Z",
++        ),
++        ("settled", "failed", "cost_ledger", "usage_json", "{}"),
++        ("settled", "cancelled", "cost_ledger", "conservative_estimate_used", 0),
++        ("settled", "ambiguous", "cost_ledger", "provider_usage_receipt_key_id", "fabricated-key"),
++    ],
++)
++async def test_other_state_contradictions_are_closed(
++    source_case, stage, outcome, table, column, value
++):
++    case = await source_case(stage, outcome)
++    async with case.factory() as uow:
++
++        def check(db):
++            _corruptible_source_copy(db, table)
++            db.exec_driver_sql(f"UPDATE {table} SET {column}=?", (value,))
++            before = _snapshot(db)
++            with pytest.raises(SearchSourceVerificationError):
++                _verify(db, case)
++            assert _snapshot(db) == before
++
++        await uow.run_sync(check)
++        await uow.rollback()
++
++
++@pytest.mark.asyncio
++@pytest.mark.parametrize("amount", [0, -1, 1_000_000_000_001, True, 57_001])
++async def test_denied_quote_recomputes_signed_amount_and_bounds(source_case, amount):
++    case = await source_case("deny_hard_limit")
++    async with case.factory() as uow:
++
++        def check(db):
++            _corruptible_source_copy(db, "budget_reservations")
++            row = db.exec_driver_sql("SELECT * FROM budget_reservations").mappings().one()
++            quote = case.evidence.require_denied_hard_limit_pricing_snapshot(row)
++            signed = case.evidence.issue_pricing_snapshot(
++                case.request, replace(quote, amount_micros_sgd=amount)
++            )
++            db.exec_driver_sql(
++                "UPDATE budget_reservations SET price_snapshot_json=?, "
++                "pricing_commitment_key_id=?, pricing_commitment_hmac_b64=?",
++                (signed.canonical_json, signed.commitment.key_id, signed.commitment.value_b64),
++            )
++            before = _snapshot(db)
++            with pytest.raises(SearchSourceVerificationError):
++                _verify(db, case)
++            assert _snapshot(db) == before
++
++        await uow.run_sync(check)
++        await uow.rollback()
++
++
++@pytest.mark.asyncio
++async def test_recorded_hard_cap_flag_is_not_recomputed(source_case):
++    case = await source_case()
++    async with case.factory() as uow:
++
++        def check(db):
++            _corruptible_source_copy(db, "cost_ledger")
++            db.exec_driver_sql("UPDATE cost_ledger SET hard_cap_exceeded=1")
++            before = _snapshot(db)
++            result = _verify(db, case)
++            assert result.reservation_state == "settled"
++            assert _snapshot(db) == before
++
++        await uow.run_sync(check)
++        await uow.rollback()

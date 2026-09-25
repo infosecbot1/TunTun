@@ -1,0 +1,5 @@
+# SOURCE ONLY; 20 source-counted cases in 9 functions; ALL UNEXECUTED.
+# Root must review then explicitly transfer exact source ownership to runtime writer.
+434943497aaa914337b78c6427706a1fb917c7b773697e3190c849e533e11f85  tests/integration/search/test_search_status_route_policy.py
+0185cbe4532b27e3504c827e283651832e46b8be2287436d1ebf4bca766429ee  .superpowers/sdd/search-status-route-policy-preparation-report.md
+7046a6c094b2074c34af368a0c03b9822a5efbdf71523a692cd273d4ebdb3e6b  .superpowers/sdd/search-status-route-policy-preparation-new-file.patch

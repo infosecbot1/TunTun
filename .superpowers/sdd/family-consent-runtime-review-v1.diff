@@ -1,0 +1,1017 @@
+# Family consent runtime task-only review
+
+No commits. HEAD unchanged f779ee813929fdcf142d4adc681d2704c83f3a09. Existing files compared to exact pre-task copies at /private/tmp/tuntun-child-consent-before.N0HFvI. New test compared against /dev/null. Other dirty work excluded.
+
+--- a/scripts/release_ceremony_composition.py
++++ b/scripts/release_ceremony_composition.py
+@@ -1,20 +1,21 @@
+ from __future__ import annotations
+ 
+ import asyncio
+ import base64
+ import os
+ from collections.abc import Mapping
++from contextlib import suppress
+ from dataclasses import dataclass
+ from datetime import UTC, datetime, timedelta
+ from pathlib import Path
+-from typing import TYPE_CHECKING, Any, cast
++from typing import TYPE_CHECKING, Any, Protocol, cast
+ from uuid import UUID, uuid4
+ 
+ import rfc8785
+ import sqlalchemy as sa
+ from sqlalchemy.engine import Engine
+ from tuntun_contracts.actions import (
+     ActionBinding,
+     ActionReceipt,
+     FamilyStageReviewActionDraft,
+     LatencyDeviationActionDraft,
+@@ -31,27 +32,29 @@
+     SecretProvider,
+     validate_secret_identifier,
+     validate_secret_value,
+ )
+ from tuntun_core.adapters.sqlcipher.async_unit_of_work import AsyncUnitOfWorkFactory
+ from tuntun_core.bootstrap.action_memory import ActionMemoryRuntime
+ from tuntun_core.bootstrap.container import (
+     build_task1_identity_container,
+     build_task1_sqlcipher_uow_factory,
+ )
++from tuntun_core.domain.profile import ConsentPurpose, ConsentReceipt
+ from tuntun_core.services.actions.parameter_binding import (
+     ActionBindingVerifier,
+     ActionParameterBindingVerifier,
+ )
+ from tuntun_core.services.actions.receipts import ActionReceiptValidator
+ from tuntun_core.services.auth.local import LocalAuthenticationService
+ from tuntun_core.services.budget.evidence import BudgetEvidenceService
++from tuntun_core.services.identity.consent import ConsentService
+ from tuntun_core.services.identity.runtime import (
+     SecretProviderTask1IdentityKeyProvider,
+     Task1IdentityKeyBundle,
+ )
+ from tuntun_core.services.policy.action_registry import ActionRegistry
+ 
+ from scripts.evidence import (
+     Clock,
+     EvidenceSigningService,
+     KeychainEvidenceSigner,
+@@ -88,20 +91,36 @@
+         if type(value) is not datetime or value.tzinfo is None:
+             raise ValueError("release ceremony clock must be timezone-aware")
+         self._now = value.astimezone(UTC)
+ 
+ 
+ class _SystemUtcClock:
+     def now(self) -> datetime:
+         return datetime.now(UTC)
+ 
+ 
++class _FamilyConsentLookup(Protocol):
++    async def require_current(
++        self,
++        subject_id: UUID,
++        purpose: ConsentPurpose,
++        at: datetime,
++    ) -> ConsentReceipt: ...
++
++
++class _FamilyConsentRuntime(Protocol):
++    @property
++    def consents(self) -> _FamilyConsentLookup: ...
++
++    async def aclose(self) -> None: ...
++
++
+ @dataclass(frozen=True, slots=True)
+ class _OwnerActionContext:
+     household_id: UUID
+     subject_id: UUID
+     session_id: UUID
+ 
+     def __post_init__(self) -> None:
+         if any(
+             type(value) is not UUID or value.int == 0
+             for value in (self.household_id, self.subject_id, self.session_id)
+@@ -120,21 +139,21 @@
+     qualification_sha256: str
+     signer_service: str
+ 
+ 
+ @dataclass(slots=True)
+ class _ReleaseRuntime:
+     engine: Engine
+     factory: AsyncUnitOfWorkFactory
+     authentication: LocalAuthenticationService
+     action_memory: ActionMemoryRuntime
+-    consents: object
++    consents: ConsentService
+     keys: Task1IdentityKeyBundle
+     clock: _MutableClock
+     closed: bool = False
+ 
+     async def aclose(self) -> None:
+         if self.closed:
+             return
+         try:
+             try:
+                 await self.factory.aclose()
+@@ -142,71 +161,83 @@
+                 if "belongs to another event loop" not in str(error):
+                     raise
+         finally:
+             self.engine.dispose()
+             self.closed = True
+ 
+ 
+ class _PersistedFamilyConsentReceiptVerifier:
+     """Reopen the same current guardian receipt at stage start and verification time."""
+ 
+-    def __init__(self, consents: object, clock: Clock) -> None:
+-        if not callable(getattr(consents, "require_current", None)) or not callable(
+-            getattr(clock, "now", None)
++    def __init__(self, runtime: _FamilyConsentRuntime, clock: Clock) -> None:
++        consents = getattr(runtime, "consents", None)
++        if (
++            not callable(getattr(runtime, "aclose", None))
++            or not callable(getattr(consents, "require_current", None))
++            or not callable(getattr(clock, "now", None))
+         ):
+             raise TypeError("production family consent verifier dependencies required")
+-        self._consents = consents
++        self._runtime = runtime
++        self._consents: _FamilyConsentLookup = runtime.consents
+         self._clock = clock
++        self._runner: asyncio.Runner | None = None
++        self._closed = False
+ 
+     def verify(
+         self,
+         receipt_id: UUID,
+         child_subject_id: UUID,
+         guardian_subject_id: UUID,
+         purpose: str,
+         at: datetime,
+     ) -> None:
+-        from tuntun_core.domain.profile import ConsentPurpose, ConsentReceipt
+-
++        if self._closed:
++            raise PermissionError("family consent receipt rejected")
++        try:
++            asyncio.get_running_loop()
++        except RuntimeError:
++            pass
++        else:
++            raise PermissionError("family consent receipt rejected")
+         if (
+             type(receipt_id) is not UUID
+             or receipt_id.int == 0
+             or type(child_subject_id) is not UUID
+             or child_subject_id.int == 0
+             or type(guardian_subject_id) is not UUID
+             or guardian_subject_id.int == 0
+             or child_subject_id == guardian_subject_id
+             or purpose != ConsentPurpose.PRIVATE_BETA_CHILD_TRIAL.value
+             or type(at) is not datetime
+             or at.tzinfo is None
+         ):
+             raise PermissionError("family consent receipt rejected")
+         stage_start = at.astimezone(UTC)
+         now = self._clock.now()
+         if type(now) is not datetime or now.tzinfo is None or now.astimezone(UTC) < stage_start:
+             raise PermissionError("family consent receipt rejected")
++        runner = self._require_runner()
+         try:
+-            with asyncio.Runner() as runner:
+-                at_start = runner.run(
+-                    self._consents.require_current(
+-                        child_subject_id,
+-                        ConsentPurpose.PRIVATE_BETA_CHILD_TRIAL,
+-                        stage_start,
+-                    )
++            at_start = runner.run(
++                self._consents.require_current(
++                    child_subject_id,
++                    ConsentPurpose.PRIVATE_BETA_CHILD_TRIAL,
++                    stage_start,
+                 )
+-                current = runner.run(
+-                    self._consents.require_current(
+-                        child_subject_id,
+-                        ConsentPurpose.PRIVATE_BETA_CHILD_TRIAL,
+-                        now.astimezone(UTC),
+-                    )
++            )
++            current = runner.run(
++                self._consents.require_current(
++                    child_subject_id,
++                    ConsentPurpose.PRIVATE_BETA_CHILD_TRIAL,
++                    now.astimezone(UTC),
+                 )
++            )
+         except (KeyError, PermissionError, RuntimeError, TypeError, ValueError):
+             raise PermissionError("family consent receipt rejected") from None
+         if (
+             type(at_start) is not ConsentReceipt
+             or type(current) is not ConsentReceipt
+             or at_start != current
+             or current.id != receipt_id
+             or current.subject_id != child_subject_id
+             or current.actor_id != guardian_subject_id
+             or current.guardian_id != guardian_subject_id
+@@ -214,21 +245,56 @@
+             or current.guardian_generation < 1
+             or current.purpose is not ConsentPurpose.PRIVATE_BETA_CHILD_TRIAL
+             or current.granted is not True
+             or current.policy_version != ActionRegistry.default().version
+             or current.created_at.astimezone(UTC) > stage_start
+             or (
+                 current.expires_at is not None
+                 and current.expires_at.astimezone(UTC) <= now.astimezone(UTC)
+             )
+         ):
++            raise PermissionError("family consent receipt rejected")
++
++    def close(self) -> None:
++        if self._closed:
++            return
++        try:
++            asyncio.get_running_loop()
++        except RuntimeError:
++            pass
++        else:
++            raise RuntimeError("family consent verifier close requires a synchronous context")
++        runner = self._require_runner()
++        shutdown_failed = False
++        try:
++            runner.run(self._runtime.aclose())
++        except BaseException:
++            shutdown_failed = True
++            raise
++        finally:
++            self._closed = True
++            if self._runner is runner:
++                self._runner = None
++            if shutdown_failed:
++                with suppress(BaseException):
++                    runner.close()
++            else:
++                runner.close()
++
++    def _require_runner(self) -> asyncio.Runner:
++        if self._closed:
+             raise PermissionError("family consent receipt rejected")
++        runner = self._runner
++        if runner is None:
++            runner = asyncio.Runner()
++            self._runner = runner
++        return runner
+ 
+ 
+ class _StaticFileSecretProvider:
+     def __init__(self, path: Path) -> None:
+         raw = parse_control_json(path, max_bytes=262_144, require_canonical=True)
+         if (
+             not isinstance(raw, Mapping)
+             or raw.get("schema_version") != "tuntun.release-secret-provider.v1"
+             or not isinstance(raw.get("secrets"), list)
+         ):
+@@ -291,20 +357,26 @@
+         self._registry_path = self._path(self._str(raw, "signer_registry"))
+         self._registry: SignerRegistry | None = None
+         self._runtimes: list[_ReleaseRuntime] = []
+         self._verifiers: list[object] = []
+ 
+     @property
+     def raw(self) -> Mapping[str, Any]:
+         return self._raw
+ 
+     def close(self) -> None:
++        try:
++            asyncio.get_running_loop()
++        except RuntimeError:
++            pass
++        else:
++            raise RuntimeError("release ceremony composition close requires a synchronous context")
+         while self._verifiers:
+             verifier = self._verifiers.pop()
+             close = getattr(verifier, "close", None)
+             if callable(close):
+                 close()
+ 
+         async def _close_all() -> None:
+             while self._runtimes:
+                 runtime = self._runtimes.pop()
+                 await runtime.aclose()
+@@ -488,24 +560,26 @@
+         current_candidate: tuple[str, str],
+     ) -> object:
+         return self._release_receipt_verifier(
+             section="family_review_approval",
+             action_name="release.family_stage.review",
+             draft_type=FamilyStageReviewActionDraft,
+             commitment_purposes=frozenset({"release.family_stage.review"}),
+             current_candidate=current_candidate,
+         )
+ 
+-    def family_consent_receipt_verifier(self) -> object:
++    def family_consent_receipt_verifier(self) -> _PersistedFamilyConsentReceiptVerifier:
+         runtime = self._release_runtime("family_review_approval")
+         self._runtimes.append(runtime)
+-        return _PersistedFamilyConsentReceiptVerifier(runtime.consents, _SystemUtcClock())
++        verifier = _PersistedFamilyConsentReceiptVerifier(runtime, _SystemUtcClock())
++        self._verifiers.append(verifier)
++        return verifier
+ 
+     def family_review_approval_service(
+         self,
+         *,
+         current_candidate: tuple[str, str],
+     ) -> object:
+         from scripts.approve_family_review import PersistedFamilyReviewApprovalService
+ 
+         flow_runtime = self._release_runtime("family_review_approval")
+         self._runtimes.append(flow_runtime)
+
+--- a/tests/acceptance/test_release_ceremony_family_actions.py
++++ b/tests/acceptance/test_release_ceremony_family_actions.py
+@@ -57,55 +57,77 @@
+     async def require_current(
+         self,
+         subject_id: UUID,
+         purpose: ConsentPurpose,
+         at: datetime,
+     ) -> ConsentReceipt:
+         self.calls.append((subject_id, purpose, at))
+         return self.receipt
+ 
+ 
++class _CurrentConsentRuntime:
++    def __init__(self, receipt: ConsentReceipt) -> None:
++        self.consents = _CurrentConsentService(receipt)
++        self.close_calls = 0
++
++    async def aclose(self) -> None:
++        self.close_calls += 1
++
++
++class _FailingCloseConsentRuntime(_CurrentConsentRuntime):
++    def __init__(self, receipt: ConsentReceipt) -> None:
++        super().__init__(receipt)
++        self.error = RuntimeError("synthetic family runtime shutdown failed")
++
++    async def aclose(self) -> None:
++        self.close_calls += 1
++        raise self.error
++
++
+ def test_family_consent_verifier_rechecks_exact_receipt_at_stage_start_and_now() -> None:
+     stage_start = datetime.now(UTC) - timedelta(minutes=1)
+     now = stage_start + timedelta(minutes=2)
+     child_id = UUID("10000000-0000-4000-8000-000000000001")
+     guardian_id = UUID("20000000-0000-4000-8000-000000000001")
+     receipt = ConsentReceipt(
+         id=UUID("30000000-0000-4000-8000-000000000001"),
+         household_id=UUID("40000000-0000-4000-8000-000000000001"),
+         subject_id=child_id,
+         actor_id=guardian_id,
+         guardian_id=guardian_id,
+         guardian_generation=1,
+         purpose=ConsentPurpose.PRIVATE_BETA_CHILD_TRIAL,
+         granted=True,
+         policy_version="phase1-v1",
+         disclosure_version="phase1-disclosure-v1",
+         commitment_key_id="receipt-key-v1",
+         receipt_hmac=b"h" * 32,
+         created_at=stage_start - timedelta(minutes=1),
+     )
+-    service = _CurrentConsentService(receipt)
+-    verifier = _PersistedFamilyConsentReceiptVerifier(service, _Clock(now))
++    runtime = _CurrentConsentRuntime(receipt)
++    verifier = _PersistedFamilyConsentReceiptVerifier(runtime, _Clock(now))
++    try:
++        verifier.verify(
++            receipt.id,
++            child_id,
++            guardian_id,
++            "private_beta_child_trial",
++            stage_start,
++        )
++    finally:
++        verifier.close()
+ 
+-    verifier.verify(
+-        receipt.id,
+-        child_id,
+-        guardian_id,
+-        "private_beta_child_trial",
+-        stage_start,
+-    )
+-
+-    assert service.calls == [
++    assert runtime.consents.calls == [
+         (child_id, ConsentPurpose.PRIVATE_BETA_CHILD_TRIAL, stage_start),
+         (child_id, ConsentPurpose.PRIVATE_BETA_CHILD_TRIAL, now),
+     ]
++    assert runtime.close_calls == 1
+ 
+ 
+ def test_family_consent_verifier_rejects_replacement_or_wrong_guardian() -> None:
+     stage_start = datetime.now(UTC) - timedelta(minutes=1)
+     child_id = UUID("10000000-0000-4000-8000-000000000001")
+     guardian_id = UUID("20000000-0000-4000-8000-000000000001")
+     replacement = ConsentReceipt(
+         id=UUID("30000000-0000-4000-8000-000000000002"),
+         household_id=UUID("40000000-0000-4000-8000-000000000001"),
+         subject_id=child_id,
+@@ -113,43 +135,138 @@
+         guardian_id=guardian_id,
+         guardian_generation=2,
+         purpose=ConsentPurpose.PRIVATE_BETA_CHILD_TRIAL,
+         granted=True,
+         policy_version="phase1-v1",
+         disclosure_version="phase1-disclosure-v1",
+         commitment_key_id="receipt-key-v1",
+         receipt_hmac=b"h" * 32,
+         created_at=stage_start - timedelta(minutes=1),
+     )
++    runtime = _CurrentConsentRuntime(replacement)
+     verifier = _PersistedFamilyConsentReceiptVerifier(
+-        _CurrentConsentService(replacement),
++        runtime,
+         _Clock(stage_start + timedelta(minutes=1)),
+     )
++    try:
++        for receipt_id, expected_guardian in (
++            (UUID("30000000-0000-4000-8000-000000000001"), guardian_id),
++            (replacement.id, UUID("20000000-0000-4000-8000-000000000002")),
++        ):
++            try:
++                verifier.verify(
++                    receipt_id,
++                    child_id,
++                    expected_guardian,
++                    "private_beta_child_trial",
++                    stage_start,
++                )
++            except PermissionError:
++                pass
++            else:
++                raise AssertionError("invalid guardian consent was accepted")
++    finally:
++        verifier.close()
++    assert runtime.close_calls == 1
+ 
+-    for receipt_id, expected_guardian in (
+-        (UUID("30000000-0000-4000-8000-000000000001"), guardian_id),
+-        (replacement.id, UUID("20000000-0000-4000-8000-000000000002")),
+-    ):
+-        try:
+-            verifier.verify(
+-                receipt_id,
+-                child_id,
+-                expected_guardian,
+-                "private_beta_child_trial",
+-                stage_start,
+-            )
+-        except PermissionError:
+-            pass
+-        else:
+-            raise AssertionError("invalid guardian consent was accepted")
+ 
++def test_family_consent_verifier_closes_runner_when_runtime_shutdown_fails() -> None:
++    stage_start = datetime.now(UTC) - timedelta(minutes=1)
++    child_id = UUID("10000000-0000-4000-8000-000000000001")
++    guardian_id = UUID("20000000-0000-4000-8000-000000000001")
++    receipt = ConsentReceipt(
++        id=UUID("30000000-0000-4000-8000-000000000001"),
++        household_id=UUID("40000000-0000-4000-8000-000000000001"),
++        subject_id=child_id,
++        actor_id=guardian_id,
++        guardian_id=guardian_id,
++        guardian_generation=1,
++        purpose=ConsentPurpose.PRIVATE_BETA_CHILD_TRIAL,
++        granted=True,
++        policy_version="phase1-v1",
++        disclosure_version="phase1-disclosure-v1",
++        commitment_key_id="receipt-key-v1",
++        receipt_hmac=b"h" * 32,
++        created_at=stage_start - timedelta(minutes=1),
++    )
++    runtime = _FailingCloseConsentRuntime(receipt)
++    verifier = _PersistedFamilyConsentReceiptVerifier(runtime, _Clock(stage_start))
++    verifier.verify(
++        receipt.id,
++        child_id,
++        guardian_id,
++        ConsentPurpose.PRIVATE_BETA_CHILD_TRIAL.value,
++        receipt.created_at,
++    )
++    runner = verifier._runner
++    assert runner is not None
++    owner_loop = runner.get_loop()
++
++    with pytest.raises(RuntimeError, match="runtime shutdown failed") as raised:
++        verifier.close()
++
++    assert raised.value is runtime.error
++    assert runtime.close_calls == 1
++    assert verifier._closed
++    assert verifier._runner is None
++    assert owner_loop.is_closed()
++    verifier.close()
++
++
++def test_family_consent_verifier_preserves_shutdown_error_when_runner_cleanup_fails(
++    monkeypatch: pytest.MonkeyPatch,
++) -> None:
++    stage_start = datetime.now(UTC) - timedelta(minutes=1)
++    child_id = UUID("10000000-0000-4000-8000-000000000001")
++    guardian_id = UUID("20000000-0000-4000-8000-000000000001")
++    receipt = ConsentReceipt(
++        id=UUID("30000000-0000-4000-8000-000000000001"),
++        household_id=UUID("40000000-0000-4000-8000-000000000001"),
++        subject_id=child_id,
++        actor_id=guardian_id,
++        guardian_id=guardian_id,
++        guardian_generation=1,
++        purpose=ConsentPurpose.PRIVATE_BETA_CHILD_TRIAL,
++        granted=True,
++        policy_version="phase1-v1",
++        disclosure_version="phase1-disclosure-v1",
++        commitment_key_id="receipt-key-v1",
++        receipt_hmac=b"h" * 32,
++        created_at=stage_start - timedelta(minutes=1),
++    )
++    runtime = _FailingCloseConsentRuntime(receipt)
++    verifier = _PersistedFamilyConsentReceiptVerifier(runtime, _Clock(stage_start))
++    verifier.verify(
++        receipt.id,
++        child_id,
++        guardian_id,
++        ConsentPurpose.PRIVATE_BETA_CHILD_TRIAL.value,
++        receipt.created_at,
++    )
++    runner = verifier._runner
++    assert runner is not None
++    original_close = asyncio.Runner.close
++
++    def fail_runner_close(_runner: asyncio.Runner) -> None:
++        raise RuntimeError("synthetic runner cleanup failed")
++
++    with monkeypatch.context() as patch:
++        patch.setattr(asyncio.Runner, "close", fail_runner_close)
++        with pytest.raises(RuntimeError, match="runtime shutdown failed") as raised:
++            verifier.close()
+ 
++    assert raised.value is runtime.error
++    assert verifier._closed
++    assert verifier._runner is None
++    original_close(runner)
++
++
+ def test_production_composition_executes_and_reopens_family_and_p1r0_actions(
+     tmp_path: Path,
+     migrated_sqlcipher_engine: object,
+ ) -> None:
+     engine = migrated_sqlcipher_engine.engine
+     household_id, subject_id, session_id = _seed_owner_authority(engine)
+     environment = _build_environment(engine, action_authorities_installed=True)
+     asyncio.run(_provision_owner_passkey(environment, household_id, subject_id))
+ 
+     keys = {
+
+--- a/tests/integration/storage/test_family_consent_release_runtime.py
++++ b/tests/integration/storage/test_family_consent_release_runtime.py
+@@ -0,0 +1,430 @@
++from __future__ import annotations
++
++import asyncio
++import base64
++import gc
++import json
++import warnings
++from dataclasses import dataclass
++from datetime import datetime, timedelta
++from pathlib import Path
++from uuid import UUID, uuid4
++
++import pytest
++from tuntun_core.bootstrap.container import (
++    build_task1_identity_container,
++    build_task1_sqlcipher_uow_factory,
++)
++from tuntun_core.domain.profile import ConsentPurpose, ConsentReceipt
++from tuntun_core.services.identity.consent import _subject_consent_receipt_fields
++from tuntun_core.services.identity.runtime import HmacReceiptSigner
++from tuntun_core.services.storage_time import utc_storage
++
++from scripts.evidence import Clock, canonical
++from scripts.release_ceremony_composition import (
++    _PersistedFamilyConsentReceiptVerifier,
++    load_release_ceremony_composition,
++)
++from tests.acceptance.test_soak_thresholds import (
++    _production_composition_config_for_keys,
++    _registry_for_keys,
++)
++from tests.identity_support import task1_test_identity_keys
++from tests.integration.storage.conftest import MigratedDatabase
++from tests.integration.storage.test_child_trial_consent import (
++    _runtime_auth,
++    _runtime_grant_command,
++    _runtime_revoke_command,
++    _seed_runtime_identity,
++)
++
++
++@dataclass(frozen=True, slots=True)
++class _GrantedTrials:
++    first: ConsentReceipt
++    second: ConsentReceipt
++    first_other_actor_id: UUID
++    second_other_actor_id: UUID
++
++
++def _production_consent_config(
++    tmp_path: Path,
++    database: MigratedDatabase,
++) -> Path:
++    registry_path = _registry_for_keys(tmp_path, {})
++    config_path = _production_composition_config_for_keys(
++        tmp_path,
++        {},
++        registry_path=registry_path,
++    )
++    config = json.loads(config_path.read_bytes())
++    secret_path = Path(config["secret_provider"]["path"])
++    secrets = json.loads(secret_path.read_bytes())
++    secrets["secrets"].append(
++        {
++            "service": "tuntun.database",
++            "account": "root-v1",
++            "value_b64": base64.b64encode(database.key).decode("ascii"),
++        }
++    )
++    secret_path.write_bytes(canonical(secrets))
++    config["family_review_approval"] = {
++        "kind": "local_passkey_sqlite",
++        "database": {
++            "kind": "sqlcipher",
++            "path": str(database.path),
++            "key_service": "tuntun.database",
++            "key_account": "root-v1",
++        },
++    }
++    config_path.write_bytes(canonical(config))
++    return config_path
++
++
++async def _grant_trial_receipts(
++    database: MigratedDatabase,
++    clock: Clock,
++) -> _GrantedTrials:
++    keys = task1_test_identity_keys()
++    first_household, first_guardian, first_child, first_other_actor = _seed_runtime_identity(
++        database,
++        clock.now(),
++    )
++    second_household, second_guardian, second_child, second_other_actor = _seed_runtime_identity(
++        database,
++        clock.now(),
++    )
++    factory = build_task1_sqlcipher_uow_factory(database.engine, clock, keys)
++    service = build_task1_identity_container(factory, clock, keys).identity_services.consents
++    receipts: list[ConsentReceipt] = []
++    try:
++        for household_id, guardian_id, child_id in (
++            (first_household, first_guardian, first_child),
++            (second_household, second_guardian, second_child),
++        ):
++            command = _runtime_grant_command(
++                keys,
++                household_id=household_id,
++                guardian_id=guardian_id,
++                child_id=child_id,
++                purpose=ConsentPurpose.PRIVATE_BETA_CHILD_TRIAL,
++            )
++            receipts.append(await service.grant(command, _runtime_auth(command, clock.now())))
++    finally:
++        await factory.aclose()
++    return _GrantedTrials(
++        receipts[0],
++        receipts[1],
++        first_other_actor,
++        second_other_actor,
++    )
++
++
++async def _replace_or_revoke_trial_receipt(
++    database: MigratedDatabase,
++    clock: Clock,
++    receipt: ConsentReceipt,
++    *,
++    mutation: str,
++) -> None:
++    keys = task1_test_identity_keys()
++    factory = build_task1_sqlcipher_uow_factory(database.engine, clock, keys)
++    service = build_task1_identity_container(factory, clock, keys).identity_services.consents
++    try:
++        if mutation == "replacement":
++            command = _runtime_grant_command(
++                keys,
++                household_id=receipt.household_id,
++                guardian_id=receipt.actor_id,
++                child_id=receipt.subject_id,
++                purpose=receipt.purpose,
++                expected_latest_receipt_id=receipt.id,
++            )
++            await service.grant(command, _runtime_auth(command, clock.now()))
++        else:
++            command = _runtime_revoke_command(
++                keys,
++                household_id=receipt.household_id,
++                guardian_id=receipt.actor_id,
++                child_id=receipt.subject_id,
++                current=receipt,
++            )
++            await service.revoke(command, _runtime_auth(command, clock.now()))
++    finally:
++        await factory.aclose()
++
++
++def _resign_receipt(
++    receipt: ConsentReceipt,
++    *,
++    policy_version: str,
++    expires_at: datetime | None,
++) -> tuple[str, bytes]:
++    keys = task1_test_identity_keys()
++    return HmacReceiptSigner(
++        keys.receipt.root_key,
++        key_id=keys.receipt.key_id,
++    ).sign_fields(
++        "subject_consent_receipt",
++        _subject_consent_receipt_fields(
++            household_id=receipt.household_id,
++            subject_id=receipt.subject_id,
++            purpose=receipt.purpose,
++            actor_id=receipt.actor_id,
++            guardian_id=receipt.guardian_id,
++            guardian_generation=receipt.guardian_generation,
++            granted=receipt.granted,
++            policy_version=policy_version,
++            disclosure_version=receipt.disclosure_version,
++            created_at=receipt.created_at,
++            expires_at=expires_at,
++        ),
++    )
++
++
++def _verify(
++    verifier: _PersistedFamilyConsentReceiptVerifier,
++    receipt: ConsentReceipt,
++    *,
++    receipt_id: UUID | None = None,
++) -> None:
++    assert receipt.guardian_id is not None
++    verifier.verify(
++        receipt.id if receipt_id is None else receipt_id,
++        receipt.subject_id,
++        receipt.guardian_id,
++        ConsentPurpose.PRIVATE_BETA_CHILD_TRIAL.value,
++        receipt.created_at,
++    )
++
++
++def test_production_family_consent_verifier_reuses_one_real_sqlcipher_runtime(
++    tmp_path: Path,
++    migrated_database: MigratedDatabase,
++    clock: Clock,
++) -> None:
++    with asyncio.Runner() as writer:
++        granted = writer.run(_grant_trial_receipts(migrated_database, clock))
++    composition = load_release_ceremony_composition(
++        _production_consent_config(tmp_path, migrated_database)
++    )
++    verifier = composition.family_consent_receipt_verifier()
++    try:
++        for _verification_pass in range(2):
++            for receipt in (granted.first, granted.second):
++                _verify(verifier, receipt)
++    finally:
++        composition.close()
++
++
++@pytest.mark.parametrize(
++    "mutation",
++    (
++        "replacement",
++        "revocation",
++        "guardian_generation",
++        "guardian_reassignment",
++        "wrong_receipt_id",
++        "expiry",
++        "policy",
++        "hmac",
++    ),
++)
++def test_production_verifier_rereads_sql_after_success_and_denies_stale_authority(
++    tmp_path: Path,
++    migrated_database: MigratedDatabase,
++    clock: Clock,
++    mutation: str,
++) -> None:
++    with asyncio.Runner() as writer:
++        granted = writer.run(_grant_trial_receipts(migrated_database, clock))
++    receipt = granted.first
++    composition = load_release_ceremony_composition(
++        _production_consent_config(tmp_path, migrated_database)
++    )
++    verifier = composition.family_consent_receipt_verifier()
++    runtime = composition._runtimes[-1]
++    try:
++        _verify(verifier, receipt)
++        if mutation in {"replacement", "revocation"}:
++            with asyncio.Runner() as writer:
++                writer.run(
++                    _replace_or_revoke_trial_receipt(
++                        migrated_database,
++                        clock,
++                        receipt,
++                        mutation=mutation,
++                    )
++                )
++        elif mutation == "guardian_generation":
++            with migrated_database.engine.begin() as connection:
++                connection.exec_driver_sql(
++                    "UPDATE subjects SET guardian_generation=2 WHERE id=?",
++                    (str(receipt.subject_id),),
++                )
++        elif mutation == "guardian_reassignment":
++            with migrated_database.engine.begin() as connection:
++                connection.exec_driver_sql(
++                    "UPDATE subjects SET guardian_id=? WHERE id=?",
++                    (str(granted.first_other_actor_id), str(receipt.subject_id)),
++                )
++        elif mutation in {"expiry", "policy"}:
++            policy_version = (
++                "obsolete-policy-v0" if mutation == "policy" else receipt.policy_version
++            )
++            expires_at = (
++                receipt.created_at + timedelta(seconds=1)
++                if mutation == "expiry"
++                else receipt.expires_at
++            )
++            key_id, receipt_hmac = _resign_receipt(
++                receipt,
++                policy_version=policy_version,
++                expires_at=expires_at,
++            )
++            with migrated_database.engine.begin() as connection:
++                connection.exec_driver_sql(
++                    "UPDATE consent_receipts SET policy_version=?,expires_at=?,"
++                    "commitment_key_id=?,receipt_hmac=? WHERE id=?",
++                    (
++                        policy_version,
++                        None if expires_at is None else utc_storage(expires_at),
++                        key_id,
++                        receipt_hmac,
++                        str(receipt.id),
++                    ),
++                )
++        elif mutation == "hmac":
++            with migrated_database.engine.begin() as connection:
++                connection.exec_driver_sql(
++                    "UPDATE consent_receipts SET receipt_hmac=? WHERE id=?",
++                    (b"x" * 32, str(receipt.id)),
++                )
++
++        with pytest.raises(PermissionError, match="family consent receipt rejected"):
++            _verify(
++                verifier,
++                receipt,
++                receipt_id=uuid4() if mutation == "wrong_receipt_id" else None,
++            )
++    finally:
++        composition.close()
++    assert runtime.closed
++    assert runtime.factory._closed
++    assert runtime.factory._active_owner is None
++
++
++def test_denied_verification_keeps_runtime_usable_until_explicit_close(
++    tmp_path: Path,
++    migrated_database: MigratedDatabase,
++    clock: Clock,
++) -> None:
++    with asyncio.Runner() as writer:
++        granted = writer.run(_grant_trial_receipts(migrated_database, clock))
++    composition = load_release_ceremony_composition(
++        _production_consent_config(tmp_path, migrated_database)
++    )
++    verifier = composition.family_consent_receipt_verifier()
++    try:
++        with pytest.raises(PermissionError, match="family consent receipt rejected"):
++            _verify(verifier, granted.first, receipt_id=uuid4())
++        _verify(verifier, granted.first)
++    finally:
++        composition.close()
++
++
++def test_composition_closes_successful_family_runtime_on_its_owner_loop(
++    tmp_path: Path,
++    migrated_database: MigratedDatabase,
++    clock: Clock,
++    monkeypatch: pytest.MonkeyPatch,
++) -> None:
++    with asyncio.Runner() as writer:
++        granted = writer.run(_grant_trial_receipts(migrated_database, clock))
++    composition = load_release_ceremony_composition(
++        _production_consent_config(tmp_path, migrated_database)
++    )
++    verifier = composition.family_consent_receipt_verifier()
++    runtime = composition._runtimes[-1]
++    _verify(verifier, granted.first)
++    runner = verifier._runner
++    assert runner is not None
++    owner_loop = runner.get_loop()
++    disposed_after_factory_close: list[bool] = []
++    dispose = runtime.engine.dispose
++
++    def observe_dispose() -> None:
++        disposed_after_factory_close.append(runtime.factory._closed)
++        dispose()
++
++    monkeypatch.setattr(runtime.engine, "dispose", observe_dispose)
++
++    composition.close()
++    composition.close()
++
++    assert runtime.closed
++    assert runtime.factory._closed
++    assert runtime.factory._active_owner is None
++    assert disposed_after_factory_close == [True]
++    assert verifier._closed
++    assert verifier._runner is None
++    assert owner_loop.is_closed()
++    assert composition._verifiers == []
++    assert composition._runtimes == []
++    with pytest.raises(PermissionError, match="family consent receipt rejected"):
++        _verify(verifier, granted.first)
++
++
++def test_composition_closes_unused_family_runtime_and_executor(
++    tmp_path: Path,
++    migrated_database: MigratedDatabase,
++) -> None:
++    composition = load_release_ceremony_composition(
++        _production_consent_config(tmp_path, migrated_database)
++    )
++    verifier = composition.family_consent_receipt_verifier()
++    runtime = composition._runtimes[-1]
++
++    composition.close()
++
++    owner_loop = runtime.factory._loop
++    assert owner_loop is not None and owner_loop.is_closed()
++    assert runtime.closed
++    assert runtime.factory._closed
++    assert runtime.factory._active_owner is None
++    assert verifier._closed
++
++
++def test_active_loop_guards_preserve_composition_ownership_for_later_close(
++    tmp_path: Path,
++    migrated_database: MigratedDatabase,
++    clock: Clock,
++) -> None:
++    with asyncio.Runner() as writer:
++        granted = writer.run(_grant_trial_receipts(migrated_database, clock))
++    composition = load_release_ceremony_composition(
++        _production_consent_config(tmp_path, migrated_database)
++    )
++    verifier = composition.family_consent_receipt_verifier()
++    runtime = composition._runtimes[-1]
++
++    async def reject_sync_entries() -> None:
++        with pytest.raises(PermissionError, match="family consent receipt rejected"):
++            _verify(verifier, granted.first)
++        with pytest.raises(RuntimeError, match="requires a synchronous context"):
++            verifier.close()
++        with pytest.raises(RuntimeError, match="requires a synchronous context"):
++            composition.close()
++
++    with warnings.catch_warnings(record=True) as caught:
++        warnings.simplefilter("always")
++        asyncio.run(reject_sync_entries())
++        gc.collect()
++    assert not [warning for warning in caught if "was never awaited" in str(warning.message)]
++    assert composition._verifiers == [verifier]
++    assert composition._runtimes == [runtime]
++    assert not runtime.closed
++
++    composition.close()
++    assert runtime.closed
++    assert runtime.factory._closed

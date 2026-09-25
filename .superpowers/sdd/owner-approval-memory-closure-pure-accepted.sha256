@@ -1,0 +1,3 @@
+813b4ed9528719bd4b4fd67a5007ff8f88337582ede8f1a1a87d6458b14af4ab  apps/core/src/tuntun_core/services/actions/approval_closure_port.py
+a9a72bcf1b6402d8742204fd4778719b00da3a57256e42c8f1e442870b870681  apps/core/src/tuntun_core/services/actions/approval_closures.py
+3eeff183da462c5eee8b795b187a7e85a2548a8b78388eea44af6361833412c2  tests/unit/actions/test_approval_closures.py

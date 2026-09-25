@@ -1,0 +1,18 @@
+[
+  {
+    "path": "apps/core/src/tuntun_core/services/sessions/turn_coordinator.py",
+    "sha256": "9e3e6f0b3b48165df2a1fec3d5d48f461a54177abfec157f619b93d901212d90"
+  },
+  {
+    "path": "apps/core/src/tuntun_core/services/sessions/manager.py",
+    "sha256": "aed5b82815f3b468fac86bfc64c9fafb326d2acfb26a08ae31d09e78e3c66c46"
+  },
+  {
+    "path": "tests/integration/test_native_session_admission.py",
+    "sha256": "ba1fa59bf809ecd842bb52a799e124122690ee1e93b06ae82244e30eab7a35d9"
+  },
+  {
+    "path": "tests/integration/test_native_session_admission_queue.py",
+    "sha256": "d8835d80af2d9902c9b5c9bc7612ecbdd9357ab9ad39c390dec7d624e4f1b772"
+  }
+]

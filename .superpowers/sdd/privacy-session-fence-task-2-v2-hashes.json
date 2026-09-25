@@ -1,0 +1,14 @@
+[
+  {
+    "path": "apps/core/src/tuntun_core/bootstrap/container.py",
+    "sha256": "48f0ab9fcd4be12742e6cb0d6e5834a5b87c87d726ed0bf591c14275a44a49d8"
+  },
+  {
+    "path": "tests/integration/identity/test_production_container_wiring.py",
+    "sha256": "177e3e86b818ac43ea5e748dc2453caf11c7b519cb20ad1dd910a47af1c193be"
+  },
+  {
+    "path": "tests/integration/test_live_voice_sql_sessions.py",
+    "sha256": "4a7f471faf8a81308be3b6a5f0fa8c9abe83b37cc3488487067e38cfac2df530"
+  }
+]

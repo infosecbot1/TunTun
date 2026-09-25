@@ -1,0 +1,999 @@
+--- .superpowers/sdd/direct-restore-continuity-task-before/apps/core/src/tuntun_core/adapters/sqlcipher/restore_ownership.py	2026-09-24 02:33:16
++++ apps/core/src/tuntun_core/adapters/sqlcipher/restore_ownership.py	2026-09-24 02:39:26
+@@ -4,20 +4,22 @@
+ from collections.abc import Awaitable, Callable
+ from contextlib import AbstractContextManager
+ from dataclasses import dataclass
+ from pathlib import Path
+ from threading import Lock
+ from typing import Any
+ from uuid import UUID
+ 
++from sqlalchemy import Engine
+ from tuntun_core.adapters.sqlcipher.async_unit_of_work import (
+     AsyncUnitOfWork,
+     AsyncUnitOfWorkFactory,
+ )
++from tuntun_core.adapters.sqlcipher.engine import create_sqlcipher_engine
+ from tuntun_core.adapters.sqlcipher.installation_ownership import _present, close_ownership_in_tx
+ from tuntun_core.adapters.sqlcipher.native_terminal import NativeTerminal, PublisherInvocation
+ from tuntun_core.deploy.ownership_store import LockedOwnershipStore, OwnershipStore
+ from tuntun_core.services.data_lifecycle.restore_reconciliation import (
+     RestoreReconciliationState,
+     mark_restore_failure,
+     register_restore_state,
+     retire_restore_state,
+@@ -125,20 +127,25 @@
+ 
+ 
+ async def run_fenced_restore[ResultT](
+     *,
+     database: Path,
+     factory: AsyncUnitOfWorkFactory,
+     operation_id: UUID,
+     publish: Callable[[PublicationCompletion, PublisherLease], Awaitable[ResultT]],
++    finish_scope: Callable[[], Awaitable[None]] | None = None,
+ ) -> ResultT:
+     if type(factory) is not AsyncUnitOfWorkFactory or type(operation_id) is not UUID:
+         raise TypeError("exact restore factory and operation required")
+-    if not isinstance(database, Path) or not callable(publish):
++    if (
++        not isinstance(database, Path)
++        or not callable(publish)
++        or (finish_scope is not None and not callable(finish_scope))
++    ):
+         raise TypeError("restore database and publisher required")
+     if factory.terminal_cleanup_quarantined:
+         raise RuntimeError("sqlcipher_terminal_cleanup_quarantined")
+     caller = asyncio.current_task()
+     if caller is None:
+         raise RuntimeError("restore caller task required")
+     context: AbstractContextManager[LockedOwnershipStore] | None = None
+     ownership: LockedOwnershipStore | None = None
+@@ -211,16 +218,24 @@
+                 if (
+                     original is None
+                     or not original.terminal_release_complete
+                     or outcome is None
+                     or outcome.state != "committed"
+                     or outcome.exit_complete is not True
+                 ):
+                     primary = RuntimeError("restore_projection_commit_not_acknowledged")
++            # Direct/fresh locally owned scopes finish while the ownership lease and
++            # negative-classification state are still registered. Shared managed
++            # callers omit this callback and retain their long-lived factory.
++            if finish_scope is not None:
++                try:
++                    await finish_scope()
++                except BaseException as error:
++                    primary = _preserve(primary, error)
+             if ownership is not None and context is not None:
+                 try:
+                     context.__exit__(
+                         None if primary is None else type(primary),
+                         primary,
+                         None if primary is None else primary.__traceback__,
+                     )
+                 except BaseException as error:
+@@ -237,18 +252,81 @@
+         if state_registered:
+             retire_restore_state(state)
+         if holder_registered:
+             assert holder is not None
+             _PUBLISHER_LEASES.remove(holder)
+     if primary is not None:
+         raise primary.with_traceback(primary.__traceback__)
+     return result
++
++
++def restore_with_sql_closure(
++    *,
++    database: Path,
++    key: bytes,
++    operation_id: UUID,
++    publish: Callable[[], None],
++) -> None:
++    async def scoped() -> None:
++        engine = create_sqlcipher_engine(database, key)
++        try:
++            factory = AsyncUnitOfWorkFactory(engine)
++        except BaseException as error:
++            primary = error
++            try:
++                engine.dispose()
++            except BaseException as dispose_error:
++                primary = _preserve(primary, dispose_error)
++            # Preserve the exact constructor error if disposal also fails.
++            raise primary.with_traceback(primary.__traceback__)  # noqa: B904
++
++        async def publication(
++            completion: PublicationCompletion,
++            publisher_lease: PublisherLease,
++        ) -> None:
++            def invoke(worker_engine: Engine) -> None:
++                del worker_engine
++                publish()
++                completion.mark_completed()
+ 
++            await factory.run_exclusive_sync(
++                invoke,
++                _publisher_lease=publisher_lease,
++            )
+ 
++        async def finish_scope() -> None:
++            primary: BaseException | None = None
++            try:
++                await factory.aclose()
++            except BaseException as error:
++                primary = error
++            try:
++                engine.dispose()
++            except BaseException as error:
++                primary = _preserve(primary, error)
++            if primary is not None:
++                raise primary.with_traceback(primary.__traceback__)
++
++        await run_fenced_restore(
++            database=database,
++            factory=factory,
++            operation_id=operation_id,
++            publish=publication,
++            finish_scope=finish_scope,
++        )
++
++    try:
++        asyncio.get_running_loop()
++    except RuntimeError:
++        asyncio.run(scoped())
++    else:
++        raise RuntimeError("synchronous restore boundary cannot run inside an event loop")
++
++
+ _KNOWN_LEGACY_OWNERSHIP_HEADS = frozenset(
+     {
+         "0001_foundation",
+         "0002_profiles_consent_enrollment",
+         "0003_biometric_template_enrollment_binding",
+         "0004_authentication",
+         "0005_memory",
+         "0006_timers",
+--- .superpowers/sdd/direct-restore-continuity-task-before/apps/core/src/tuntun_core/adapters/sqlcipher/probe.py	2026-09-24 02:33:17
++++ apps/core/src/tuntun_core/adapters/sqlcipher/probe.py	2026-09-24 02:35:42
+@@ -1,23 +1,18 @@
+ from __future__ import annotations
+ 
+ import platform
+ from dataclasses import asdict, dataclass
+ from pathlib import Path
+-from typing import cast
+ 
+ from sqlcipher3 import dbapi2 as sqlcipher3  # type: ignore[import-untyped]
+ 
+-from .connection import (
+-    SQLCIPHER_OPEN_FLAGS,
+-    QualifiedSQLCipherConnection,
+-    open_sqlcipher,
+-    qualified_database_identity,
+-)
++from .connection import SQLCIPHER_OPEN_FLAGS, qualified_database_identity
++from .native_terminal import owned_connection
+ 
+ 
+ @dataclass(frozen=True, slots=True)
+ class StorageProbe:
+     operating_system: str
+     architecture: str
+     python: str
+     driver: str
+@@ -27,27 +22,24 @@
+     integrity_ok: bool
+     mode: str
+ 
+     def as_dict(self) -> dict[str, object]:
+         return asdict(self)
+ 
+ 
+ def probe_storage(path: Path, key: bytes) -> StorageProbe:
+-    db = cast(QualifiedSQLCipherConnection, open_sqlcipher(path, key))
+-    try:
++    with owned_connection(path=path, key=key) as db:
+         db.revalidate_storage_path()
+         qualified_database_identity(path)
+         cipher = str(db.execute("PRAGMA cipher_version").fetchone()[0])
+         integrity = not db.execute("PRAGMA cipher_integrity_check").fetchall()
+         return StorageProbe(
+             platform.platform(),
+             platform.machine(),
+             platform.python_version(),
+             "sqlcipher3==0.6.2",
+             sqlcipher3.sqlite_version,
+             cipher,
+             SQLCIPHER_OPEN_FLAGS,
+             integrity,
+             "0o600",
+         )
+-    finally:
+-        db.close()
+--- .superpowers/sdd/direct-restore-continuity-task-before/apps/core/src/tuntun_core/cli/commands/storage_probe.py	2026-09-24 02:33:18
++++ apps/core/src/tuntun_core/cli/commands/storage_probe.py	2026-09-24 02:35:50
+@@ -5,21 +5,23 @@
+ import os
+ import secrets
+ import shutil
+ import stat
+ from contextlib import suppress
+ from dataclasses import dataclass
+ from pathlib import Path
+ from typing import Annotated
++from uuid import uuid4
+ 
+ import typer
+ from tuntun_core.adapters.keychain.macos import MacOSKeychainSecretProvider
+ from tuntun_core.adapters.sqlcipher.connection import open_sqlcipher
+ from tuntun_core.adapters.sqlcipher.migrations import encrypted_backup, upgrade_encrypted
++from tuntun_core.adapters.sqlcipher.native_terminal import publisher_cleanup_pending
+ from tuntun_core.adapters.sqlcipher.probe import probe_storage
+ from tuntun_core.config.secure_paths import absolute_lexical_path
+ from tuntun_core.deploy.installation_ownership import initialize_installed_ownership
+ from tuntun_core.deploy.lifecycle import InstallationError, ReleaseLayout
+ from tuntun_core.services.identity.capability_state import (
+     SEARCH_FEATURE_HEAD as _SEARCH_FEATURE_HEAD,
+ )
+ from tuntun_core.services.identity.capability_state import (
+@@ -242,16 +244,35 @@
+     inode: int
+     mode: int
+     size: int
+     links: int
+     uid: int
+ 
+ 
+ def _restore_verified_sqlcipher_backup(backup_path: Path, database: Path, key: bytes) -> None:
++    from tuntun_core.adapters.sqlcipher.restore_ownership import restore_with_sql_closure
++
++    restore_with_sql_closure(
++        database=database,
++        key=key,
++        operation_id=uuid4(),
++        publish=lambda: _restore_verified_sqlcipher_backup_locked(
++            backup_path,
++            database,
++            key,
++        ),
++    )
++
++
++def _restore_verified_sqlcipher_backup_locked(
++    backup_path: Path,
++    database: Path,
++    key: bytes,
++) -> None:
+     parent = database.parent
+     parent.mkdir(parents=True, mode=0o700, exist_ok=True)
+     parent_fd = _open_restore_directory(parent)
+     backup_fd = -1
+     prior_fd = -1
+     staging_fd = -1
+     rollback_fd = -1
+     staging_name: str | None = None
+@@ -291,16 +312,18 @@
+         os.fsync(parent_fd)
+         if rollback_name is not None and rollback_identity is not None:
+             with suppress(OSError):
+                 _unlink_named_if_identity(parent_fd, rollback_name, rollback_identity)
+                 rollback_name = None
+                 rollback_identity = None
+                 os.fsync(parent_fd)
+     except BaseException:
++        if publisher_cleanup_pending():
++            raise
+         if staging_fd >= 0:
+             _close_fd(staging_fd)
+         if rollback_fd >= 0:
+             _close_fd(rollback_fd)
+         if staging_name is not None and staging_identity is not None:
+             with suppress(OSError):
+                 _unlink_named_if_identity(parent_fd, staging_name, staging_identity)
+         if published and staging_identity is not None:
+--- /dev/null	2026-09-24 02:42:32
++++ tests/integration/cli/test_direct_restore_continuity.py	2026-09-24 02:39:27
+@@ -0,0 +1,442 @@
++from __future__ import annotations
++
++import asyncio
++from dataclasses import dataclass
++from pathlib import Path
++from threading import get_ident
++from uuid import uuid4
++
++import pytest
++from sqlalchemy import Engine
++from tuntun_core.adapters.sqlcipher import connection as connection_module
++from tuntun_core.adapters.sqlcipher import native_terminal, restore_ownership
++from tuntun_core.adapters.sqlcipher.async_unit_of_work import AsyncUnitOfWorkFactory
++from tuntun_core.adapters.sqlcipher.connection import (
++    QualifiedSQLCipherConnection,
++    open_sqlcipher,
++)
++from tuntun_core.adapters.sqlcipher.migrations import upgrade_encrypted
++from tuntun_core.adapters.sqlcipher.probe import probe_storage
++from tuntun_core.cli.commands import storage_probe as storage_commands
++from tuntun_core.cli.main import app
++from tuntun_core.deploy.lifecycle import ReleaseLayout
++from tuntun_core.deploy.ownership_store import OwnershipStore
++from tuntun_core.services.data_lifecycle.restore_reconciliation import (
++    restore_requires_reconciliation,
++)
++from typer.testing import CliRunner
++
++KEY = bytes(range(32))
++
++
++@dataclass(frozen=True, slots=True)
++class _RealRestore:
++    layout: ReleaseLayout
++    backup: Path
++
++
++def _write_probe(path: Path, value: str) -> None:
++    database = open_sqlcipher(path, KEY)
++    try:
++        database.execute("CREATE TABLE direct_restore_probe(value TEXT NOT NULL)")
++        database.execute("INSERT INTO direct_restore_probe(value) VALUES (?)", (value,))
++    finally:
++        database.close()
++
++
++def _read_database(path: Path) -> tuple[str, str, str | None]:
++    database = open_sqlcipher(path, KEY)
++    try:
++        probe = str(database.execute("SELECT value FROM direct_restore_probe").fetchone()[0])
++        state, closure_id = database.execute(
++            "SELECT state,closure_id FROM installation_ownership WHERE singleton=1"
++        ).fetchone()
++        return probe, str(state), None if closure_id is None else str(closure_id)
++    finally:
++        database.close()
++
++
++def _restore_temps(target: Path, suffix: str) -> list[Path]:
++    return list(target.parent.glob(f".{target.name}.*.{suffix}"))
++
++
++def _finish_retained_publisher(holder: restore_ownership.PublisherLease) -> None:
++    invocation = holder.invocation
++    assert invocation is not None
++    original = invocation.pending
++    assert original is not None
++    factory = holder.factory
++
++    async def finish_on_creator() -> None:
++        loop = asyncio.get_running_loop()
++
++        def close_original() -> None:
++            assert get_ident() == invocation.worker
++            original.close_once()
++
++        await loop.run_in_executor(factory._executor, close_original)
++        assert original.complete
++        await loop.run_in_executor(factory._executor, factory._engine.dispose)
++
++    asyncio.run(finish_on_creator())
++    factory._executor.shutdown(wait=True, cancel_futures=False)
++    holder.context.__exit__(None, None, None)
++    assert factory._publisher_quarantine is invocation
++    assert holder in restore_ownership._PUBLISHER_LEASES
++
++
++@pytest.fixture
++def real_restore(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> _RealRestore:
++    layout = ReleaseLayout.for_home(tmp_path.resolve() / "account")
++    layout.ensure_owner_only_roots()
++    backup = tmp_path.resolve() / "verified-source.db"
++    upgrade_encrypted(backup, KEY, backup=None)
++    _write_probe(backup, "restored")
++    upgrade_encrypted(layout.database, KEY, backup=None)
++    _write_probe(layout.database, "prior")
++    monkeypatch.setattr(storage_commands, "layout", lambda: layout)
++    monkeypatch.setattr(storage_commands, "_read_lifecycle_database_key", lambda: KEY)
++    return _RealRestore(layout, backup)
++
++
++def test_storage_restore_cli_fences_projects_and_finishes_local_scope(
++    real_restore: _RealRestore,
++    monkeypatch: pytest.MonkeyPatch,
++) -> None:
++    events: list[str] = []
++    factories: list[AsyncUnitOfWorkFactory] = []
++    before = len(restore_ownership._PUBLISHER_LEASES)
++    real_factory_close = AsyncUnitOfWorkFactory.aclose
++    real_engine_dispose = Engine.dispose
++
++    async def observe_factory_close(factory: AsyncUnitOfWorkFactory) -> None:
++        active = [
++            holder
++            for holder in restore_ownership._PUBLISHER_LEASES[before:]
++            if holder.factory is factory
++        ]
++        assert len(active) == 1
++        with (
++            pytest.raises(PermissionError, match="ownership_busy"),
++            OwnershipStore(real_restore.layout.database).locked(),
++        ):
++            raise AssertionError("direct finish_scope lost ownership lease")
++        events.append("factory:close")
++        factories.append(factory)
++        await real_factory_close(factory)
++
++    def observe_engine_dispose(engine: Engine, close: bool = True) -> None:
++        assert factories and engine is factories[-1]._engine
++        events.append("engine:dispose")
++        real_engine_dispose(engine, close=close)
++
++    monkeypatch.setattr(AsyncUnitOfWorkFactory, "aclose", observe_factory_close)
++    monkeypatch.setattr(Engine, "dispose", observe_engine_dispose)
++    result = CliRunner().invoke(
++        app,
++        ["storage", "restore", "--backup", str(real_restore.backup), "--json"],
++    )
++
++    assert result.exit_code == 0, result.output
++    assert events == ["factory:close", "engine:dispose"]
++    assert len(factories) == 1 and factories[0]._closed
++    assert len(restore_ownership._PUBLISHER_LEASES) == before
++    with OwnershipStore(real_restore.layout.database).locked() as ownership:
++        fence = ownership.require_fenced()
++    assert fence.reason == "restore"
++    assert _read_database(real_restore.layout.database) == (
++        "restored",
++        "closed_restore",
++        fence.first_operation_id,
++    )
++    assert _read_database(real_restore.backup) == ("restored", "unavailable", None)
++
++
++def test_storage_restore_projection_failure_keeps_published_data_and_fence(
++    real_restore: _RealRestore,
++    monkeypatch: pytest.MonkeyPatch,
++) -> None:
++    failure = RuntimeError("synthetic direct projection failure")
++    before = len(restore_ownership._PUBLISHER_LEASES)
++
++    def fail_projection(tx: object, *, fence: object) -> bool:
++        del tx, fence
++        raise failure
++
++    monkeypatch.setattr(
++        restore_ownership,
++        "project_restore_closure_in_tx",
++        fail_projection,
++    )
++    result = CliRunner().invoke(
++        app,
++        ["storage", "restore", "--backup", str(real_restore.backup), "--json"],
++    )
++
++    assert result.exit_code == 70, result.output
++    assert "synthetic direct projection failure" in result.output
++    assert restore_requires_reconciliation(failure)
++    assert len(restore_ownership._PUBLISHER_LEASES) == before
++    assert connection_module._registry_snapshot(real_restore.layout.database) is None
++    with OwnershipStore(real_restore.layout.database).locked() as ownership:
++        ownership.require_fenced()
++    assert _read_database(real_restore.layout.database) == ("restored", "unavailable", None)
++    assert _restore_temps(real_restore.layout.database, "restore.tmp") == []
++    assert _restore_temps(real_restore.layout.database, "rollback") == []
++
++
++@pytest.mark.parametrize("failure_point", ["source", "staging"])
++def test_storage_restore_probe_close_pending_suppresses_destructive_cleanup(
++    real_restore: _RealRestore,
++    monkeypatch: pytest.MonkeyPatch,
++    failure_point: str,
++) -> None:
++    target = real_restore.layout.database
++    prior_bytes = target.read_bytes()
++    real_close = QualifiedSQLCipherConnection._close_sqlcipher_base
++    failure = RuntimeError(f"synthetic direct {failure_point} probe close failure")
++    attempts: list[QualifiedSQLCipherConnection] = []
++    captured: list[QualifiedSQLCipherConnection] = []
++    before = len(restore_ownership._PUBLISHER_LEASES)
++
++    def selected(native: QualifiedSQLCipherConnection) -> bool:
++        guard = native._path_guard
++        if guard is None:
++            return False
++        if failure_point == "source":
++            return guard.path == real_restore.backup
++        return (
++            guard.path.parent == target.parent
++            and guard.path.name.startswith(f".{target.name}.")
++            and guard.path.name.endswith(".restore.tmp")
++        )
++
++    def fail_selected(native: QualifiedSQLCipherConnection) -> None:
++        if selected(native):
++            if not captured:
++                captured.append(native)
++            assert captured[0] is native
++            attempts.append(native)
++            raise failure
++        real_close(native)
++
++    monkeypatch.setattr(
++        QualifiedSQLCipherConnection,
++        "_close_sqlcipher_base",
++        fail_selected,
++    )
++    try:
++        result = CliRunner().invoke(
++            app,
++            ["storage", "restore", "--backup", str(real_restore.backup), "--json"],
++        )
++        retained = restore_ownership._PUBLISHER_LEASES[before:]
++        assert result.exit_code == 70, result.output
++        assert str(failure) in result.output
++        assert len(retained) == 1
++        holder = retained[0]
++        invocation = holder.invocation
++        assert invocation is not None and invocation.pending is invocation.original
++        assert invocation.pending is not None
++        assert invocation.pending.native is captured[0]
++        assert invocation.pending.guard is not None
++        assert invocation.pending.thread == invocation.worker
++        assert len(attempts) == 3 and all(item is captured[0] for item in attempts)
++        assert holder.reconciliation.terminal_quarantined
++        assert holder.factory._publisher_quarantine is invocation
++        assert not holder.factory._closed
++        assert holder.ownership.require_fenced().reason == "restore"
++        assert restore_requires_reconciliation(failure)
++        assert target.read_bytes() == prior_bytes
++        staging = _restore_temps(target, "restore.tmp")
++        if failure_point == "source":
++            assert staging == []
++        else:
++            assert staging == [invocation.pending.guard.path]
++        assert _restore_temps(target, "rollback") == []
++    finally:
++        monkeypatch.setattr(
++            QualifiedSQLCipherConnection,
++            "_close_sqlcipher_base",
++            real_close,
++        )
++        for holder in restore_ownership._PUBLISHER_LEASES[before:]:
++            _finish_retained_publisher(holder)
++
++
++def test_standalone_probe_retains_failed_original_and_cleans_on_creator_thread(
++    real_restore: _RealRestore,
++    monkeypatch: pytest.MonkeyPatch,
++) -> None:
++    real_close = QualifiedSQLCipherConnection._close_sqlcipher_base
++    failure = RuntimeError("synthetic standalone probe close failure")
++    attempts: list[QualifiedSQLCipherConnection] = []
++    before = len(native_terminal._unscoped_originals)
++
++    def fail_backup(native: QualifiedSQLCipherConnection) -> None:
++        guard = native._path_guard
++        if guard is not None and guard.path == real_restore.backup:
++            attempts.append(native)
++            raise failure
++        real_close(native)
++
++    monkeypatch.setattr(
++        QualifiedSQLCipherConnection,
++        "_close_sqlcipher_base",
++        fail_backup,
++    )
++    original: native_terminal.NativeTerminal | None = None
++    try:
++        with pytest.raises(RuntimeError) as caught:
++            probe_storage(real_restore.backup, KEY)
++        assert caught.value is failure
++        retained = native_terminal._unscoped_originals[before:]
++        assert len(retained) == 1
++        original = retained[0]
++        assert original.thread == get_ident()
++        assert len(attempts) == 3
++        assert original.native is attempts[0]
++        assert all(item is attempts[0] for item in attempts)
++        assert not original.complete
++    finally:
++        monkeypatch.setattr(
++            QualifiedSQLCipherConnection,
++            "_close_sqlcipher_base",
++            real_close,
++        )
++        retained = native_terminal._unscoped_originals[before:]
++        if retained:
++            # Recover the exact fixture-owned original even if an assertion
++            # failed before the local `original` assignment above.
++            for terminal in retained:
++                assert terminal.thread == get_ident()
++                terminal.close_once()
++        elif attempts:
++            # Baseline-only failure cleanup: this synchronous fixture observed
++            # the original on the current creator thread before any retention.
++            attempts[0].close()
++    assert original is not None and original.complete
++    assert original in native_terminal._unscoped_originals
++    assert connection_module._registry_snapshot(real_restore.backup) is None
++
++
++def test_direct_scope_cleanup_preserves_factory_error_before_engine_error(
++    real_restore: _RealRestore,
++    monkeypatch: pytest.MonkeyPatch,
++) -> None:
++    factory_error = RuntimeError("synthetic direct factory cleanup failure")
++    engine_error = RuntimeError("synthetic direct engine cleanup failure")
++    factories: list[AsyncUnitOfWorkFactory] = []
++    events: list[str] = []
++    before = len(restore_ownership._PUBLISHER_LEASES)
++    real_factory_close = AsyncUnitOfWorkFactory.aclose
++    real_engine_dispose = Engine.dispose
++
++    async def fail_after_factory_close(factory: AsyncUnitOfWorkFactory) -> None:
++        await real_factory_close(factory)
++        factories.append(factory)
++        events.append("factory:close")
++        raise factory_error
++
++    def fail_after_engine_dispose(engine: Engine, close: bool = True) -> None:
++        real_engine_dispose(engine, close=close)
++        if factories and engine is factories[-1]._engine:
++            events.append("engine:dispose")
++            raise engine_error
++
++    monkeypatch.setattr(AsyncUnitOfWorkFactory, "aclose", fail_after_factory_close)
++    monkeypatch.setattr(Engine, "dispose", fail_after_engine_dispose)
++    operation_id = uuid4()
++    with pytest.raises(RuntimeError) as caught:
++        restore_ownership.restore_with_sql_closure(
++            database=real_restore.layout.database,
++            key=KEY,
++            operation_id=operation_id,
++            publish=lambda: storage_commands._restore_verified_sqlcipher_backup_locked(
++                real_restore.backup,
++                real_restore.layout.database,
++                KEY,
++            ),
++        )
++
++    assert caught.value is factory_error
++    assert events == ["factory:close", "engine:dispose"]
++    assert "additional restore terminal cleanup failure" in " ".join(
++        getattr(factory_error, "__notes__", ())
++    )
++    assert restore_requires_reconciliation(factory_error)
++    assert len(factories) == 1 and factories[0]._closed
++    assert len(restore_ownership._PUBLISHER_LEASES) == before
++    with OwnershipStore(real_restore.layout.database).locked() as ownership:
++        fence = ownership.require_fenced()
++    assert fence.first_operation_id == str(operation_id)
++    assert _read_database(real_restore.layout.database) == (
++        "restored",
++        "closed_restore",
++        str(operation_id),
++    )
++
++
++def test_direct_factory_constructor_failure_disposes_engine_and_preserves_first_error(
++    tmp_path: Path,
++    monkeypatch: pytest.MonkeyPatch,
++) -> None:
++    database = tmp_path.resolve() / "unused.db"
++    factory_error = RuntimeError("synthetic direct factory constructor failure")
++    engine_error = RuntimeError("synthetic constructor engine disposal failure")
++    events: list[str] = []
++    before = len(restore_ownership._PUBLISHER_LEASES)
++
++    class _Engine:
++        def dispose(self) -> None:
++            events.append("engine:dispose")
++            raise engine_error
++
++    engine = _Engine()
++
++    def create_engine(path: Path, key: bytes) -> _Engine:
++        assert path == database and key == KEY
++        return engine
++
++    def create_factory(value: object) -> None:
++        assert value is engine
++        events.append("factory:construct")
++        raise factory_error
++
++    monkeypatch.setattr(restore_ownership, "create_sqlcipher_engine", create_engine)
++    monkeypatch.setattr(restore_ownership, "AsyncUnitOfWorkFactory", create_factory)
++    with pytest.raises(RuntimeError) as caught:
++        restore_ownership.restore_with_sql_closure(
++            database=database,
++            key=KEY,
++            operation_id=uuid4(),
++            publish=lambda: pytest.fail("publication ran after factory construction failure"),
++        )
++
++    assert caught.value is factory_error
++    assert events == ["factory:construct", "engine:dispose"]
++    assert "additional restore terminal cleanup failure" in " ".join(
++        getattr(factory_error, "__notes__", ())
++    )
++    assert not restore_requires_reconciliation(factory_error)
++    assert len(restore_ownership._PUBLISHER_LEASES) == before
++    assert not (database.parent / "ownership-continuity").exists()
++
++
++@pytest.mark.asyncio
++async def test_direct_restore_boundary_rejects_an_existing_event_loop(
++    tmp_path: Path,
++    monkeypatch: pytest.MonkeyPatch,
++) -> None:
++    def forbidden_engine(path: Path, key: bytes) -> None:
++        del path, key
++        raise AssertionError("engine created inside caller event loop")
++
++    monkeypatch.setattr(restore_ownership, "create_sqlcipher_engine", forbidden_engine)
++    with pytest.raises(RuntimeError, match="cannot run inside an event loop"):
++        restore_ownership.restore_with_sql_closure(
++            database=tmp_path.resolve() / "unused.db",
++            key=KEY,
++            operation_id=uuid4(),
++            publish=lambda: pytest.fail("publication ran inside caller event loop"),
++        )
+--- .superpowers/sdd/direct-restore-continuity-task-before/tests/integration/cli/test_installed_storage_cli.py	2026-09-24 02:33:20
++++ tests/integration/cli/test_installed_storage_cli.py	2026-09-24 02:38:25
+@@ -1,19 +1,22 @@
+ from __future__ import annotations
+ 
+ import json
+ import os
+ import subprocess
+ import sys
+ import textwrap
++from collections.abc import Callable
+ from pathlib import Path
+ from types import SimpleNamespace
++from uuid import UUID
+ 
+ import pytest
++from tuntun_core.adapters.sqlcipher import restore_ownership
+ from tuntun_core.adapters.sqlcipher.migrations import upgrade_encrypted
+ from tuntun_core.cli.commands import storage_probe as storage_commands
+ from tuntun_core.cli.main import app
+ from tuntun_core.deploy.lifecycle import ReleaseLayout
+ from typer.testing import CliRunner
+ 
+ KEY = bytes(range(32))
+ FREE_BYTES = 1_073_741_824
+@@ -110,16 +113,33 @@
+     assert result.exit_code == 0, result.output
+     assert json.loads(result.output) == {
+         "database_access": True,
+         "free_bytes": FREE_BYTES,
+         "owner_roots": True,
+     }
+ 
+ 
++@pytest.fixture
++def file_only_restore_scope(monkeypatch: pytest.MonkeyPatch) -> None:
++    def publish_only(
++        *,
++        database: Path,
++        key: bytes,
++        operation_id: UUID,
++        publish: Callable[[], None],
++    ) -> None:
++        assert database.is_absolute()
++        assert key == KEY
++        assert type(operation_id) is UUID and operation_id.int != 0
++        publish()
++
++    monkeypatch.setattr(restore_ownership, "restore_with_sql_closure", publish_only)
++
++
+ def _patch_storage_restore_key_and_verifier(
+     monkeypatch: pytest.MonkeyPatch,
+     *,
+     accepted_bytes: bytes,
+ ) -> None:
+     monkeypatch.setattr(storage_commands, "_read_lifecycle_database_key", lambda: KEY)
+ 
+     def verify_sqlcipher_file(path: Path, key: bytes) -> None:
+@@ -128,16 +148,17 @@
+             raise RuntimeError("unexpected restored database bytes")
+ 
+     monkeypatch.setattr(storage_commands, "_verify_sqlcipher_file", verify_sqlcipher_file)
+ 
+ 
+ def test_storage_restore_ignores_precreated_predictable_symlink_without_clobbering_external_file(
+     tmp_path: Path,
+     monkeypatch: pytest.MonkeyPatch,
++    file_only_restore_scope: None,
+ ) -> None:
+     layout = _storage_layout(monkeypatch, tmp_path)
+     restored = b"restored database bytes\n"
+     prior = b"prior database bytes\n"
+     external_original = b"external sentinel must survive\n"
+     backup = tmp_path / "verified-backup.db"
+     backup.write_bytes(restored)
+     backup.chmod(0o600)
+@@ -157,16 +178,17 @@
+     assert not layout.database.is_symlink()
+     assert external.read_bytes() == external_original
+     assert predictable.is_symlink()
+ 
+ 
+ def test_storage_restore_rejects_backup_symlink_and_preserves_prior_database(
+     tmp_path: Path,
+     monkeypatch: pytest.MonkeyPatch,
++    file_only_restore_scope: None,
+ ) -> None:
+     layout = _storage_layout(monkeypatch, tmp_path)
+     restored = b"restored database bytes\n"
+     prior = b"prior database bytes\n"
+     external = tmp_path / "external-backup.db"
+     external.write_bytes(restored)
+     external.chmod(0o600)
+     backup = tmp_path / "backup-link.db"
+@@ -181,16 +203,17 @@
+     assert layout.database.read_bytes() == prior
+     assert external.read_bytes() == restored
+     assert list(layout.database.parent.glob(f".{layout.database.name}.*.restore.tmp")) == []
+ 
+ 
+ def test_storage_restore_rejects_backup_hardlink_and_preserves_prior_database(
+     tmp_path: Path,
+     monkeypatch: pytest.MonkeyPatch,
++    file_only_restore_scope: None,
+ ) -> None:
+     layout = _storage_layout(monkeypatch, tmp_path)
+     restored = b"restored database bytes\n"
+     prior = b"prior database bytes\n"
+     backup = tmp_path / "backup.db"
+     backup.write_bytes(restored)
+     backup.chmod(0o600)
+     os.link(backup, tmp_path / "backup-hardlink.db")
+@@ -203,16 +226,17 @@
+     assert result.exit_code == 70, result.output
+     assert layout.database.read_bytes() == prior
+     assert list(layout.database.parent.glob(f".{layout.database.name}.*.restore.tmp")) == []
+ 
+ 
+ def test_storage_restore_rejects_backup_path_swap_after_secure_open_and_cleans_staging(
+     tmp_path: Path,
+     monkeypatch: pytest.MonkeyPatch,
++    file_only_restore_scope: None,
+ ) -> None:
+     layout = _storage_layout(monkeypatch, tmp_path)
+     original = b"original verified database bytes\n"
+     replacement_bytes = b"replacement database bytes\n"
+     prior = b"prior database bytes\n"
+     backup = tmp_path / "backup.db"
+     replacement = tmp_path / "replacement.db"
+     backup.write_bytes(original)
+@@ -245,16 +269,17 @@
+     assert layout.database.read_bytes() == prior
+     assert backup.read_bytes() == replacement_bytes
+     assert list(layout.database.parent.glob(f".{layout.database.name}.*.restore.tmp")) == []
+ 
+ 
+ def test_storage_restore_rejects_existing_database_symlink_without_touching_external_target(
+     tmp_path: Path,
+     monkeypatch: pytest.MonkeyPatch,
++    file_only_restore_scope: None,
+ ) -> None:
+     layout = _storage_layout(monkeypatch, tmp_path)
+     restored = b"restored database bytes\n"
+     external_original = b"external database sentinel\n"
+     backup = tmp_path / "verified-backup.db"
+     backup.write_bytes(restored)
+     backup.chmod(0o600)
+     external = tmp_path / "external-database.db"
+@@ -270,16 +295,17 @@
+     assert layout.database.is_symlink()
+     assert external.read_bytes() == external_original
+     assert list(layout.database.parent.glob(f".{layout.database.name}.*.restore.tmp")) == []
+ 
+ 
+ def test_storage_restore_rejects_existing_database_nonregular_without_publish(
+     tmp_path: Path,
+     monkeypatch: pytest.MonkeyPatch,
++    file_only_restore_scope: None,
+ ) -> None:
+     layout = _storage_layout(monkeypatch, tmp_path)
+     restored = b"restored database bytes\n"
+     backup = tmp_path / "verified-backup.db"
+     backup.write_bytes(restored)
+     backup.chmod(0o600)
+     layout.database.unlink(missing_ok=True)
+     layout.database.mkdir()
+@@ -290,16 +316,17 @@
+     assert result.exit_code == 70, result.output
+     assert layout.database.is_dir()
+     assert list(layout.database.parent.glob(f".{layout.database.name}.*.restore.tmp")) == []
+ 
+ 
+ def test_storage_restore_rejects_existing_database_hardlink_before_publish(
+     tmp_path: Path,
+     monkeypatch: pytest.MonkeyPatch,
++    file_only_restore_scope: None,
+ ) -> None:
+     layout = _storage_layout(monkeypatch, tmp_path)
+     restored = b"restored database bytes\n"
+     prior = b"prior database bytes\n"
+     backup = tmp_path / "verified-backup.db"
+     backup.write_bytes(restored)
+     backup.chmod(0o600)
+     layout.database.write_bytes(prior)
+@@ -314,16 +341,17 @@
+     assert layout.database.read_bytes() == prior
+     assert peer.read_bytes() == prior
+     assert list(layout.database.parent.glob(f".{layout.database.name}.*.restore.tmp")) == []
+ 
+ 
+ def test_storage_restore_fsyncs_staged_regular_file_before_rename_and_parent_after_rename(
+     tmp_path: Path,
+     monkeypatch: pytest.MonkeyPatch,
++    file_only_restore_scope: None,
+ ) -> None:
+     layout = _storage_layout(monkeypatch, tmp_path)
+     restored = b"restored database bytes\n"
+     backup = tmp_path / "verified-backup.db"
+     backup.write_bytes(restored)
+     backup.chmod(0o600)
+     _patch_storage_restore_key_and_verifier(monkeypatch, accepted_bytes=restored)
+     events: list[str] = []
+@@ -386,16 +414,17 @@
+         max(index for index, event in enumerate(events) if event == "fsync:parent") > rename_index
+     )
+     assert layout.database.read_bytes() == restored
+ 
+ 
+ def test_storage_restore_replace_failure_preserves_prior_database_and_removes_staging(
+     tmp_path: Path,
+     monkeypatch: pytest.MonkeyPatch,
++    file_only_restore_scope: None,
+ ) -> None:
+     layout = _storage_layout(monkeypatch, tmp_path)
+     restored = b"restored database bytes\n"
+     prior = b"prior database bytes\n"
+     backup = tmp_path / "verified-backup.db"
+     backup.write_bytes(restored)
+     backup.chmod(0o600)
+     layout.database.write_bytes(prior)
+@@ -425,16 +454,17 @@
+     assert layout.database.read_bytes() == prior
+     assert list(layout.database.parent.glob(f".{layout.database.name}.*.restore.tmp")) == []
+     assert list(layout.database.parent.glob(f".{layout.database.name}.*.rollback")) == []
+ 
+ 
+ def test_storage_restore_publish_fsync_failure_rolls_back_prior_database(
+     tmp_path: Path,
+     monkeypatch: pytest.MonkeyPatch,
++    file_only_restore_scope: None,
+ ) -> None:
+     layout = _storage_layout(monkeypatch, tmp_path)
+     restored = b"restored database bytes\n"
+     prior = b"prior database bytes\n"
+     backup = tmp_path / "verified-backup.db"
+     backup.write_bytes(restored)
+     backup.chmod(0o600)
+     layout.database.write_bytes(prior)
+@@ -481,16 +511,17 @@
+     assert layout.database.read_bytes() == prior
+     assert list(layout.database.parent.glob(f".{layout.database.name}.*.restore.tmp")) == []
+     assert list(layout.database.parent.glob(f".{layout.database.name}.*.rollback")) == []
+ 
+ 
+ def test_storage_restore_cleans_staging_and_preserves_prior_database_when_verification_fails(
+     tmp_path: Path,
+     monkeypatch: pytest.MonkeyPatch,
++    file_only_restore_scope: None,
+ ) -> None:
+     layout = _storage_layout(monkeypatch, tmp_path)
+     restored = b"restored database bytes\n"
+     prior = b"prior database bytes\n"
+     backup = tmp_path / "verified-backup.db"
+     backup.write_bytes(restored)
+     backup.chmod(0o600)
+     layout.database.write_bytes(prior)

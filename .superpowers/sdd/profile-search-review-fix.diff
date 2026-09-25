@@ -1,0 +1,355 @@
+--- a/apps/core/src/tuntun_core/services/search/route_authorization.py
++++ b/apps/core/src/tuntun_core/services/search/route_authorization.py
+@@ -1103,10 +1103,20 @@
+             _require_exact_search_route_consume_marker(
+                 route, _search_route_consume_markers(db, route)
+             )
+-            _require_profile_search_call(route, _search_route_provider_calls(db, route))
+         except PermissionError:
+             raise _profile_search_pending("profile_search_receipt_integrity") from None
+         consumed.add(route_id)
++    # A surviving call binds a current route even when both discovery artifacts
++    # are missing. Never classify that consumed authority as an unused route.
++    for route_id, route in routes.items():
++        calls = _search_route_provider_calls(db, route)
++        if calls or route_id in consumed:
++            if route_id not in consumed:
++                raise _profile_search_pending("profile_search_receipt_integrity")
++            try:
++                _require_profile_search_call(route, calls)
++            except PermissionError:
++                raise _profile_search_pending("profile_search_receipt_integrity") from None
+     if not referenced.issubset(consumed):
+         raise _profile_search_pending("profile_search_receipt_integrity")
+     return routes, receipts
+@@ -1144,6 +1154,11 @@
+     except (ValueError, TypeError, AttributeError):
+         raise _search_route_consumption_integrity() from None
+     return values
++
++
++def require_profile_search_graph_integrity_in_transaction(db: UnitOfWorkProtocol) -> None:
++    """Diagnose source corruption without rejecting healthy retained target routes."""
++    _profile_search_graph(db)
+ 
+ 
+ def require_profile_search_cleanup_complete_in_transaction(
+--- a/apps/core/src/tuntun_core/adapters/sqlcipher/data_lifecycle.py
++++ b/apps/core/src/tuntun_core/adapters/sqlcipher/data_lifecycle.py
+@@ -80,6 +80,7 @@
+ from tuntun_core.services.search.route_authorization import (
+     destroy_profile_search_evidence_in_transaction,
+     require_profile_search_cleanup_complete_in_transaction,
++    require_profile_search_graph_integrity_in_transaction,
+ )
+ from tuntun_core.services.storage_time import parse_utc_storage, utc_storage
+ from tuntun_core.services.transactions.identity_uow import IdentityUnitOfWork
+@@ -2856,9 +2857,19 @@
+         profile_id: UUID,
+         now: datetime,
+     ) -> tuple[UUID, ...]:
+-        finalize_revoked_subject_provider_calls_in_transaction(
+-            tx, profile_id, now, self._budget_guard
+-        )
++        try:
++            finalize_revoked_subject_provider_calls_in_transaction(
++                tx, profile_id, now, self._budget_guard
++            )
++        except RuntimeError as error:
++            if type(error) is not RuntimeError or error.args != (
++                "provider_route_authority_metadata_corrupt",
++            ):
++                raise
++            # Preserve the authentic finalizer's ordering and accounting errors.
++            # Only demonstrated search corruption changes this generic diagnosis.
++            require_profile_search_graph_integrity_in_transaction(tx)
++            raise
+         deleted = destroy_profile_search_evidence_in_transaction(tx, subject_id=profile_id, now=now)
+         require_profile_search_cleanup_complete_in_transaction(tx, profile_id=profile_id)
+         return deleted
+--- a/tests/integration/data_lifecycle/test_export_delete.py
++++ b/tests/integration/data_lifecycle/test_export_delete.py
+@@ -7798,4 +7798,240 @@
+                 )
+     finally:
+         await other_factory.aclose()
++        await case.factory.aclose()
++
++
++@pytest.mark.asyncio
++@pytest.mark.parametrize("cascade", (True, False))
++@pytest.mark.parametrize("owner", ("target", "unrelated"))
++@pytest.mark.parametrize(
++    ("corruption", "sources"),
++    (
++        ("malformed_route", "complete"),
++        ("malformed_route", "no_marker_or_receipt"),
++        ("call_mismatch", "complete"),
++        ("call_mismatch", "no_marker"),
++        ("call_mismatch", "no_marker_or_receipt"),
++        ("missing_marker", "no_marker_or_receipt"),
++    ),
++)
++async def test_profile_search_metadata_failure_uses_pending_contract(
++    lifecycle_database,
++    cascade,
++    owner,
++    corruption,
++    sources,
++):
++    from tests.integration.data_lifecycle.test_profile_search_transaction import (
++        _full_snapshot,
++        _profile_case,
++        _profile_state,
++    )
++
++    case = await _profile_case(
++        migrated_database=lifecycle_database,
++        decision_code="answered_with_citations",
++        transport_phase="network_invocation_starting",
++    )
++    try:
++        if not cascade:
++            case.destroyer = SqlProfileDataDestroyer(
++                case.factory,
++                case.guard._clock,
++                budget_guard=case.guard,
++                closures=_profile_approval_closures(_task1_test_keys()),
++            )
++        chain = case.target if owner == "target" else case.unrelated
++        with lifecycle_database.engine.begin() as db:
++            if sources != "complete":
++                assert (
++                    db.exec_driver_sql(
++                        "DELETE FROM idempotency_receipts WHERE operation='search.route.consume' "
++                        "AND scope=? AND idempotency_key=?",
++                        (str(chain.route.route_authorization_id), str(chain.route.attempt_id)),
++                    ).rowcount
++                    == 1
++                )
++            if sources == "no_marker_or_receipt":
++                assert (
++                    db.exec_driver_sql(
++                        "DELETE FROM runtime_settings WHERE key=?",
++                        (chain.receipt_key,),
++                    ).rowcount
++                    == 1
++                )
++            if corruption == "malformed_route":
++                assert (
++                    db.exec_driver_sql(
++                        "UPDATE runtime_settings SET value_json='{}' WHERE key=?",
++                        (f"search.route.authorization.{chain.route.route_authorization_id}",),
++                    ).rowcount
++                    == 1
++                )
++            elif corruption == "call_mismatch":
++                values = chain.route.model_dump(mode="python")
++                values["request_id"] = uuid4()
++                mismatched_route = type(chain.route).model_validate(values)
++                assert (
++                    db.exec_driver_sql(
++                        "UPDATE runtime_settings SET value_json=? WHERE key=?",
++                        (
++                            canonical_bytes(mismatched_route).decode(),
++                            f"search.route.authorization.{chain.route.route_authorization_id}",
++                        ),
++                    ).rowcount
++                    == 1
++                )
++        before = await _full_snapshot(case.factory)
++        with pytest.raises(ManagedBackupReconciliationPending) as caught:
++            await _search_case_deletion_service(case).delete(case.command, case.auth)
++        assert type(caught.value) is ManagedBackupReconciliationPending
++        assert caught.value.args == ("profile_search_receipt_integrity",)
++        after = await _full_snapshot(case.factory)
++        assert all(dict(row)["speaker_subject_id"] is None for row in after["sessions"])
++        assert {name: rows for name, rows in after.items() if name != "sessions"} == {
++            name: rows for name, rows in before.items() if name != "sessions"
++        }
++        assert (await _profile_state(case))[1] == ("open",)
++    finally:
++        await case.factory.aclose()
++
++
++async def _genuine_non_search_call_for_profile_case(case):
++    from tuntun_contracts.budget import BudgetReservationRequest, LlmUsageUnits
++    from tuntun_contracts.provider import RouteConsumption
++    from tuntun_core.services.budget.month import singapore_month_key
++    from tuntun_core.services.providers.call_repository import ProviderCallRepository
++    from tuntun_core.services.providers.redaction_repository import RedactionReceiptRepository
++
++    from tests.fixtures.provider_egress import _artifact
++    from tests.integration.identity.test_subject_revocation_handlers import _route_envelope
++
++    clock = case.guard._clock
++    receipt, body, units = _artifact("cloud_reasoning")
++    assert receipt is not None
++    redactions = RedactionReceiptRepository(case.factory, clock)
++    await redactions.record(receipt)
++    request_id, attempt_id, turn_id = uuid4(), uuid4(), uuid4()
++    reservation = await case.guard.reserve(
++        BudgetReservationRequest(
++            household_id=case.household_id,
++            turn_id=turn_id,
++            request_id=request_id,
++            attempt_id=attempt_id,
++            provider="openai",
++            model="gpt-5.6-sol",
++            category="llm",
++            usage_ceiling=LlmUsageUnits(category="llm", input_tokens=2_000, output_tokens=1_000),
++            month_key=singapore_month_key(clock.now()),
++        )
++    )
++    assert reservation.outcome in {"allow", "allow_soft_warning"}
++    envelope = _route_envelope(
++        authorization_id=uuid4(),
++        household_id=case.household_id,
++        subject_id=case.profile_id,
++        consent_id=uuid4(),
++        expires_at=clock.now() + timedelta(seconds=30),
++        request_id=request_id,
++        attempt_id=attempt_id,
++        reservation_id=reservation.reservation_id,
++    )
++    values = envelope.route.model_dump(mode="python")
++    values.update(
++        turn_id=turn_id,
++        request_commitment=receipt.output_commitment,
++        maximum_sensitivity=receipt.maximum_sensitivity,
++    )
++    route = type(envelope.route).model_validate(values)
++    envelope = type(envelope)(route=route, subject_authority_generation=1)
++    consumption = RouteConsumption(
++        request_id=request_id,
++        attempt_id=attempt_id,
++        purpose=route.purpose,
++        household_id=route.household_id,
++        subject_id=route.subject_id,
++        session_id=route.session_id,
++        turn_id=turn_id,
++        provider=route.provider,
++        model=route.model,
++        request_commitment=route.request_commitment,
++        input_bytes=len(body),
++        input_units=units,
++        consumed_at=clock.now(),
++    )
++    async with case.factory() as uow:
++        changed = await uow.run_sync(
++            lambda db: int(
++                db.exec_driver_sql(
++                    "INSERT INTO runtime_settings(key,value_json,version,updated_at) "
++                    "VALUES(?,?,1,?)",
++                    (
++                        f"route.authorization.{route.authorization_id}",
++                        canonical_bytes(envelope).decode(),
++                        utc_storage(clock.now()),
++                    ),
++                ).rowcount
++            )
++        )
++        assert changed == 1
++        await uow.commit()
++    calls = ProviderCallRepository(case.factory, clock, redactions, evidence=case.guard._evidence)
++    call_id = await calls.begin(route, consumption, receipt.receipt_id)
++    return route, call_id
++
++
++@pytest.mark.asyncio
++@pytest.mark.parametrize("cascade", (True, False))
++async def test_profile_search_diagnosis_preserves_real_non_search_metadata_failure(
++    lifecycle_database,
++    cascade,
++):
++    from tests.integration.data_lifecycle.test_profile_search_transaction import (
++        _full_snapshot,
++        _profile_case,
++        _profile_state,
++    )
++
++    case = await _profile_case(
++        migrated_database=lifecycle_database,
++        decision_code="answered_with_citations",
++        transport_phase="network_invocation_starting",
++    )
++    try:
++        if not cascade:
++            case.destroyer = SqlProfileDataDestroyer(
++                case.factory,
++                case.guard._clock,
++                budget_guard=case.guard,
++                closures=_profile_approval_closures(_task1_test_keys()),
++            )
++        route, call_id = await _genuine_non_search_call_for_profile_case(case)
++        with lifecycle_database.engine.begin() as db:
++            assert (
++                db.exec_driver_sql(
++                    "UPDATE runtime_settings SET value_json='{}' WHERE key=?",
++                    (f"route.authorization.{route.authorization_id}",),
++                ).rowcount
++                == 1
++            )
++            assert (
++                db.exec_driver_sql(
++                    "SELECT purpose FROM provider_calls WHERE id=?",
++                    (str(call_id),),
++                ).scalar_one()
++                == "cloud_reasoning"
++            )
++        before = await _full_snapshot(case.factory)
++        with pytest.raises(RuntimeError) as caught:
++            await _search_case_deletion_service(case).delete(case.command, case.auth)
++        assert type(caught.value) is RuntimeError
++        assert caught.value.args == ("provider_route_authority_metadata_corrupt",)
++        after = await _full_snapshot(case.factory)
++        assert all(dict(row)["speaker_subject_id"] is None for row in after["sessions"])
++        assert {name: rows for name, rows in after.items() if name != "sessions"} == {
++            name: rows for name, rows in before.items() if name != "sessions"
++        }
++        assert (await _profile_state(case))[1] == ("open",)
++    finally:
+         await case.factory.aclose()
+--- a/tests/integration/data_lifecycle/test_profile_search_integrity.py
++++ b/tests/integration/data_lifecycle/test_profile_search_integrity.py
+@@ -514,3 +514,40 @@
+     )
+ 
+     assert await _source_snapshot(async_uow_factory) == before
++
++
++@pytest.mark.asyncio
++@pytest.mark.parametrize("call_mismatch", (False, True))
++async def test_bound_search_call_without_marker_or_receipt_still_requires_integrity(
++    async_uow_factory: Any,
++    route_database: Any,
++    route_clock: Any,
++    catalog: Any,
++    provider_reviews: Any,
++    budget_evidence: Any,
++    call_mismatch: bool,
++) -> None:
++    route, _ledger, _receipt, store = await _settled_receipt(
++        async_uow_factory=async_uow_factory,
++        route_clock=route_clock,
++        catalog=catalog,
++        provider_reviews=provider_reviews,
++        budget_evidence=budget_evidence,
++    )
++    await _delete_marker(async_uow_factory, route)
++    await _delete_receipt(async_uow_factory, store, route)
++    if call_mismatch:
++        values = route.model_dump(mode="python")
++        values["request_id"] = uuid4()
++        mismatched_route = type(route).model_validate(values)
++        await _mutate_one(
++            async_uow_factory,
++            "UPDATE runtime_settings SET value_json=? WHERE key=?",
++            (canonical_bytes(mismatched_route).decode(), _route_key(route)),
++        )
++    await _assert_pending_without_mutation(
++        async_uow_factory=async_uow_factory,
++        route_database=route_database,
++        profile_id=UNRELATED_PROFILE_ID,
++        reason="profile_search_receipt_integrity",
++    )

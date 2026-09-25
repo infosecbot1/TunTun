@@ -1,0 +1,809 @@
+# Closed operation observation Task1 review package
+
+Base: immutable pre-increment source snapshot; current Git HEAD remains f779ee813929fdcf142d4adc681d2704c83f3a09. No commits. Two-path scoped worktree increment only, not the entire preexisting dirty branch.
+
+--- .superpowers/sdd/closed-operation-observation-before.py	2026-09-21 12:20:11
++++ apps/core/src/tuntun_core/services/privacy/operation_lifetime.py	2026-09-21 12:32:12
+@@ -1,39 +1,42 @@
+ """Bounded, passive coverage of operation bodies and their actual descendants."""
+ 
+ from __future__ import annotations
+ 
+ import asyncio
+ import math
+ import threading
+ from collections.abc import Callable
+ from dataclasses import dataclass, field
+ from enum import StrEnum
+ from typing import TypeVar, cast
+ from uuid import UUID
+ 
+-from tuntun_core.services.privacy.authority_store import PrivacyAuthorityStore
++from tuntun_core.services.privacy.authority_store import (
++    PrivacyAuthorityObservation,
++    PrivacyAuthorityStore,
++)
+ from tuntun_core.services.providers.privacy_admission import RoutePrivacyPermit
+ 
+ _HANDLE_KEY = object()
+ _T = TypeVar("_T")
+ 
+ 
+ class CoverageFaultCode(StrEnum):
+     OWNER_EXIT_WITH_OPEN_BODY = "owner_exit_with_open_body"
+     CALLBACK_REGISTRATION = "callback_registration"
+     SOURCE_CLOSE_UNPROVEN = "source_close_unproven"
+     RETAINED_CAPACITY = "retained_capacity"
+     ATTACHMENT_FAILED = "attachment_failed"
+     COMPLETION_PROCESSING_FAILED = "completion_processing_failed"
+     CLEANUP_REQUEST_FAILED = "cleanup_request_failed"
+ 
+ 
+ class TurnBinding:
+     """Opaque process-local identity; only the admitting tracker can use it."""
+ 
+     __slots__ = ("_tracker", "_household", "_turn", "_permit")
+ 
+     def __init__(
+         self,
+         key: object,
+         tracker: PrivacyOperationTracker,
+@@ -124,105 +127,201 @@
+ 
+     def coverage_failed(self, *, code: CoverageFaultCode) -> None:
+         tracker = self._lease._tracker
+         tracker._affinity()
+         if self._scope_active is False:
+             raise RuntimeError("operation_attachment_owner")
+         tracker.coverage_failed(code=code)
+ 
+ 
+ class CompletionTicket:
+     """One synchronous terminal processor reserved against one actual Future."""
+ 
+     __slots__ = ("_lease", "_record", "_started")
+ 
+     def __init__(self, key: object, lease: OperationLease, record: _RetainedRecord) -> None:
+         if key is not _HANDLE_KEY:
+             raise TypeError("operation_private_handle")
+         self._lease = lease
+         self._record = record
+         self._started = False
+ 
+     def finish(self, process: Callable[[OperationAttachments], None]) -> None:
+         self._lease._tracker._finish_ticket(self, process)
+ 
+ 
++async def _wait_for_tracker_event(
++    tracker: PrivacyOperationTracker,
++    *,
++    deadline: float,
++    recheck: Callable[[], None],
++) -> None:
++    if len(tracker._waiters) >= tracker._max_waiters:
++        raise RuntimeError("operation_waiter_capacity")
++    waiter = asyncio.get_running_loop().create_future()
++    tracker._waiters[id(waiter)] = waiter
++    try:
++        async with asyncio.timeout_at(deadline):
++            await waiter
++    except BaseException:
++        recheck()
++        raise
++    finally:
++        tracker._waiters.pop(id(waiter), None)
++        if not waiter.done():
++            waiter.cancel()
++
++
+ class TurnDrain:
+     __slots__ = ("_tracker", "_binding")
+ 
+     def __init__(self, key: object, tracker: PrivacyOperationTracker, binding: TurnBinding):
+         if key is not _HANDLE_KEY:
+             raise TypeError("operation_private_handle")
+         self._tracker = tracker
+         self._binding = binding
+ 
+     def require_not_joining(self, requester: asyncio.Task[object] | None) -> None:
+         self._sealed()
+         self._tracker.require_not_joining(self._binding, requester)
+ 
+     def _sealed(self) -> None:
+         state = self._tracker._state(self._binding)
+         if state.drain is not self:
+             raise RuntimeError("operation_invalid_drain")
+         self._tracker._healthy()
+ 
+     def _empty(self) -> bool:
+         return not any(
+             entry.lease._binding is self._binding for entry in self._tracker._entries.values()
+         )
+ 
+     def require_drained(self) -> None:
+         self._sealed()
+         if not self._empty():
+             raise RuntimeError("operation_pending")
+ 
+     async def wait(self, *, deadline: float) -> None:
+         if type(deadline) not in (int, float) or not math.isfinite(deadline):
+             raise ValueError("operation_finite_deadline_required")
+         while True:
+             self._sealed()
+             self.require_not_joining(asyncio.current_task())
+             if self._empty():
+                 self.require_drained()
+                 return
+-            tracker = self._tracker
+-            if len(tracker._waiters) >= tracker._max_waiters:
+-                raise RuntimeError("operation_waiter_capacity")
+-            waiter = asyncio.get_running_loop().create_future()
+-            tracker._waiters[id(waiter)] = waiter
+-            try:
+-                async with asyncio.timeout_at(deadline):
+-                    await waiter
+-            except BaseException:
+-                self._sealed()
+-                raise
+-            finally:
+-                tracker._waiters.pop(id(waiter), None)
+-                if not waiter.done():
+-                    waiter.cancel()
++            await _wait_for_tracker_event(self._tracker, deadline=deadline, recheck=self._sealed)
+ 
+ 
++def _require_exact_closed_observation(
++    authority: PrivacyAuthorityStore,
++    observed: PrivacyAuthorityObservation,
++) -> None:
++    if (
++        type(observed) is not PrivacyAuthorityObservation
++        or type(observed.process_epoch) is not UUID
++        or type(observed.closed) is not bool
++        or observed.closed is not True
++        or type(observed.generation) is not int
++        or type(observed.raw_word) is not int
++    ):
++        raise TypeError("operation_exact_closed_observation_required")
++    current = authority.state_snapshot()
++    if (
++        current.process_epoch != observed.process_epoch
++        or current.closed is not observed.closed
++        or current.generation != observed.generation
++        or current.raw_word != observed.raw_word
++    ):
++        raise PermissionError("operation_closed_observation_stale")
++
++
++class ClosedOperationDrain:
++    __slots__ = ("_tracker", "_authority", "_observation")
++
++    def __init__(
++        self,
++        key: object,
++        tracker: PrivacyOperationTracker,
++        authority: PrivacyAuthorityStore,
++        observation: PrivacyAuthorityObservation,
++    ) -> None:
++        if key is not _HANDLE_KEY:
++            raise TypeError("operation_private_handle")
++        self._tracker = tracker
++        self._authority = authority
++        self._observation = observation
++
++    def require_current(self) -> None:
++        self._tracker._require_closed_observation(self._authority, self._observation)
++
++    def require_not_joining(self, requester: asyncio.Task[object] | None) -> None:
++        self.require_current()
++        self._tracker._require_not_joining_any(requester)
++
++    async def wait(self, *, deadline: float) -> ClosedOperationProof:
++        if type(deadline) not in (int, float) or not math.isfinite(deadline):
++            raise ValueError("operation_finite_deadline_required")
++        while True:
++            self.require_current()
++            self.require_not_joining(asyncio.current_task())
++            if not self._tracker._entries:
++                proof = ClosedOperationProof(
++                    _HANDLE_KEY, self._tracker, self._authority, self._observation
++                )
++                proof.require_current(tracker=self._tracker)
++                return proof
++            await _wait_for_tracker_event(
++                self._tracker, deadline=deadline, recheck=self.require_current
++            )
++
++
++class ClosedOperationProof:
++    __slots__ = ("_tracker", "_authority", "_observation")
++
++    def __init__(
++        self,
++        key: object,
++        tracker: PrivacyOperationTracker,
++        authority: PrivacyAuthorityStore,
++        observation: PrivacyAuthorityObservation,
++    ) -> None:
++        if key is not _HANDLE_KEY:
++            raise TypeError("operation_private_handle")
++        self._tracker = tracker
++        self._authority = authority
++        self._observation = observation
++
++    def require_current(self, *, tracker: PrivacyOperationTracker) -> None:
++        if type(tracker) is not PrivacyOperationTracker or tracker is not self._tracker:
++            raise RuntimeError("operation_invalid_closed_proof")
++        tracker._require_closed_observation(self._authority, self._observation)
++        if tracker._entries:
++            raise RuntimeError("operation_pending")
++        tracker._require_closed_observation(self._authority, self._observation)
++
++
+ @dataclass(slots=True)
+ class _TurnState:
+     binding: TurnBinding
+     drain: TurnDrain | None = None
+ 
+ 
+ @dataclass(slots=True)
+ class _Entry:
+     lease: OperationLease
+     body_open: bool = True
+     retained: dict[int, _RetainedRecord] = field(default_factory=dict)
+     task: asyncio.Task[object] | None = None
+     token: object | None = None
+     callback: Callable[[asyncio.Future[object]], None] | None = None
+ 
+ 
+ @dataclass(slots=True)
+ class _RetainedRecord:
+     future: asyncio.Future[object]
+     tickets: dict[int, CompletionTicket] = field(default_factory=dict)
+     callback: Callable[[asyncio.Future[object]], None] | None = None
+ 
+ 
+ class PrivacyOperationTracker:
+     def __init__(
+@@ -346,50 +445,88 @@
+             self._permit(binding._permit)
+             self._bind(entry)
+         except BaseException:
+             self._unbind(entry)
+             del self._entries[id(lease)]
+             raise
+         return lease
+ 
+     def require_not_joining(
+         self, binding: TurnBinding, requester: asyncio.Task[object] | None
+     ) -> None:
+         self._state(binding)
+         if requester is not None and any(
+             entry.lease._binding is binding
+             and (
+                 entry.task is requester
+                 or any(
+                     record.future is requester and not asyncio.Future.done(record.future)
+                     for record in entry.retained.values()
+                 )
+             )
+             for entry in self._entries.values()
+         ):
+             raise RuntimeError("operation_self_join")
+ 
++    def _require_not_joining_any(self, requester: asyncio.Task[object] | None) -> None:
++        self._affinity()
++        if requester is not None and any(
++            entry.task is requester
++            or any(
++                record.future is requester and not asyncio.Future.done(record.future)
++                for record in entry.retained.values()
++            )
++            for entry in self._entries.values()
++        ):
++            raise RuntimeError("operation_self_join")
++
++    def _require_closed_observation(
++        self,
++        authority: PrivacyAuthorityStore,
++        observed: PrivacyAuthorityObservation,
++    ) -> None:
++        self._affinity()
++        self._healthy()
++        if self._authority is not authority:
++            raise RuntimeError("operation_invalid_closed_issuer")
++        _require_exact_closed_observation(authority, observed)
++
++    def observe_closed(self, observed: PrivacyAuthorityObservation) -> ClosedOperationDrain:
++        authority = self._authority
++        if authority is None:
++            self._affinity()
++            self._healthy()
++            raise RuntimeError("operation_bound_authority_required")
++        self._require_closed_observation(authority, observed)
++        copied = PrivacyAuthorityObservation(
++            process_epoch=observed.process_epoch,
++            closed=observed.closed,
++            generation=observed.generation,
++            raw_word=observed.raw_word,
++        )
++        return ClosedOperationDrain(_HANDLE_KEY, self, authority, copied)
++
+     def seal_turn(self, binding: TurnBinding) -> TurnDrain:
+         state = self._state(binding)
+         if state.drain is None:
+             state.drain = TurnDrain(_HANDLE_KEY, self, binding)
+         return state.drain
+ 
+     def retire_turn(self, binding: TurnBinding) -> None:
+         state = self._state(binding)
+         self._healthy()
+         if state.drain is None:
+             raise RuntimeError("operation_turn_not_sealed")
+         state.drain.require_drained()
+         del self._turns[binding._turn]
+ 
+     def coverage_failed(self, *, code: CoverageFaultCode) -> None:
+         self._affinity()
+         if type(code) is not CoverageFaultCode:
+             raise TypeError("operation_closed_fault_code_required")
+         if self._fault is None:
+             self._fault = code
+         self._fault_count = min(255, self._fault_count + 1)
+         self._notify()
+ 
+     def _entry(self, lease: OperationLease) -> _Entry:
+         self._affinity()
+
+--- /dev/null	2026-09-21 12:34:06
++++ tests/unit/privacy/test_closed_operation_observation.py	2026-09-21 12:31:01
+@@ -0,0 +1,449 @@
++from __future__ import annotations
++
++import asyncio
++from uuid import uuid4
++
++import pytest
++from tuntun_core.services.privacy.authority_store import (
++    PrivacyAuthorityObservation,
++    PrivacyAuthorityStore,
++)
++from tuntun_core.services.privacy.operation_lifetime import PrivacyOperationTracker
++from tuntun_core.services.providers.privacy_admission import capture_privacy_permit
++from tuntun_privacy_atomic import GENERATION_MAX
++
++
++def _admit(tracker: PrivacyOperationTracker):
++    return tracker.admit_turn(
++        household_id=uuid4(),
++        turn_id=uuid4(),
++        permit=capture_privacy_permit(tracker.authority),
++    )
++
++
++def _open_tracker(*, max_waiters: int = 4) -> tuple[PrivacyAuthorityStore, PrivacyOperationTracker]:
++    authority = PrivacyAuthorityStore(uuid4())
++    authority.reopen_after_verified_owner(authority.state_snapshot())
++    return authority, PrivacyOperationTracker(authority, max_waiters=max_waiters)
++
++
++@pytest.mark.asyncio
++async def test_closed_empty_registry_returns_issuer_checked_proof() -> None:
++    authority = PrivacyAuthorityStore(uuid4())
++    tracker = PrivacyOperationTracker(authority)
++    observed = authority.state_snapshot()
++    drain = tracker.observe_closed(observed)
++    proof = await drain.wait(deadline=asyncio.get_running_loop().time() + 1)
++    proof.require_current(tracker=tracker)
++    authority.reopen_after_verified_owner(observed)
++    with pytest.raises((PermissionError, RuntimeError)):
++        proof.require_current(tracker=tracker)
++
++
++@pytest.mark.asyncio
++async def test_admitted_empty_registry_can_prove_unchanged_closure() -> None:
++    authority, tracker = _open_tracker()
++    _admit(tracker)
++    authority.close_and_capture()
++
++    proof = await tracker.observe_closed(authority.state_snapshot()).wait(
++        deadline=asyncio.get_running_loop().time() + 1
++    )
++
++    proof.require_current(tracker=tracker)
++    assert len(tracker._turns) == 1
++
++
++@pytest.mark.asyncio
++@pytest.mark.parametrize("suspended", [False, True])
++async def test_body_keeps_global_drain_pending_until_body_finishes(suspended: bool) -> None:
++    authority, tracker = _open_tracker()
++    binding = _admit(tracker)
++    lease = tracker.enter(binding)
++    if suspended:
++        lease.suspend_body()
++    authority.close_and_capture()
++    drain = tracker.observe_closed(authority.state_snapshot())
++    started = asyncio.Event()
++
++    async def wait_for_proof() -> None:
++        started.set()
++        await drain.wait(deadline=asyncio.get_running_loop().time() + 1)
++
++    waiter = asyncio.create_task(wait_for_proof())
++    await started.wait()
++    assert not waiter.done()
++    if suspended:
++        lease.resume_body()
++    lease.finish_body()
++    await waiter
++    assert not tracker._waiters
++
++
++@pytest.mark.asyncio
++async def test_completion_can_attach_late_child_before_global_proof() -> None:
++    authority, tracker = _open_tracker()
++    binding = _admit(tracker)
++    lease = tracker.enter(binding)
++    future = asyncio.get_running_loop().create_future()
++    ticket = lease.attachments.retain(future, completion=True)
++    lease.finish_body()
++    authority.close_and_capture()
++    drain = tracker.observe_closed(authority.state_snapshot())
++    started = asyncio.Event()
++
++    async def wait_for_proof() -> None:
++        started.set()
++        await drain.wait(deadline=asyncio.get_running_loop().time() + 1)
++
++    waiter = asyncio.create_task(wait_for_proof())
++    await started.wait()
++    assert not waiter.done()
++    future.set_result(None)
++    late_child = asyncio.get_running_loop().create_future()
++    assert ticket is not None
++    ticket.finish(lambda scoped: scoped.retain(late_child))
++    assert not waiter.done()
++    late_child.set_result(None)
++    await waiter
++    assert not tracker._entries
++
++
++@pytest.mark.asyncio
++async def test_retirement_while_global_waits_does_not_invalidate_scope() -> None:
++    authority, tracker = _open_tracker()
++    binding = _admit(tracker)
++    lease = tracker.enter(binding)
++    lease.suspend_body()
++    turn_drain = tracker.seal_turn(binding)
++    authority.close_and_capture()
++    global_drain = tracker.observe_closed(authority.state_snapshot())
++    started = asyncio.Event()
++
++    async def wait_for_proof() -> None:
++        started.set()
++        await global_drain.wait(deadline=asyncio.get_running_loop().time() + 1)
++
++    waiter = asyncio.create_task(wait_for_proof())
++    await started.wait()
++    lease.resume_body()
++    lease.finish_body()
++    turn_drain.require_drained()
++    tracker.retire_turn(binding)
++    await waiter
++    assert not tracker._turns
++
++
++@pytest.mark.asyncio
++async def test_open_stale_foreign_malformed_and_unbound_observations_reject() -> None:
++    authority, tracker = _open_tracker()
++    open_observation = authority.state_snapshot()
++    with pytest.raises((TypeError, PermissionError)):
++        tracker.observe_closed(open_observation)
++    authority.close_and_capture()
++    closed = authority.state_snapshot()
++
++    foreign = PrivacyAuthorityStore(uuid4())
++    with pytest.raises((TypeError, PermissionError)):
++        tracker.observe_closed(foreign.state_snapshot())
++    with pytest.raises(TypeError, match="exact_closed_observation"):
++        tracker.observe_closed(object())  # type: ignore[arg-type]
++    with pytest.raises((TypeError, PermissionError)):
++        tracker.observe_closed(
++            PrivacyAuthorityObservation(closed.process_epoch, closed.closed, True, closed.raw_word)
++        )
++    for forged in (
++        PrivacyAuthorityObservation(uuid4(), closed.closed, closed.generation, closed.raw_word),
++        PrivacyAuthorityObservation(
++            closed.process_epoch,
++            closed.closed,
++            closed.generation,
++            closed.raw_word + 4,
++        ),
++    ):
++        with pytest.raises(PermissionError, match="observation_stale"):
++            tracker.observe_closed(forged)
++    with pytest.raises((TypeError, PermissionError, RuntimeError)):
++        PrivacyOperationTracker(None).observe_closed(closed)
++
++    authority.close_and_capture()
++    with pytest.raises((TypeError, PermissionError)):
++        tracker.observe_closed(closed)
++
++
++@pytest.mark.asyncio
++async def test_observation_subclass_is_rejected_and_internal_copy_is_frozen() -> None:
++    class ObservationSubclass(PrivacyAuthorityObservation):
++        pass
++
++    authority = PrivacyAuthorityStore(uuid4())
++    observed = authority.state_snapshot()
++    tracker = PrivacyOperationTracker(authority)
++    with pytest.raises(TypeError, match="exact_closed_observation"):
++        tracker.observe_closed(
++            ObservationSubclass(
++                observed.process_epoch,
++                observed.closed,
++                observed.generation,
++                observed.raw_word,
++            )
++        )
++
++    drain = tracker.observe_closed(observed)
++    assert drain._observation is not observed
++    with pytest.raises((AttributeError, TypeError)):
++        drain._observation.generation = 10  # type: ignore[misc]
++
++
++@pytest.mark.asyncio
++async def test_global_self_join_rejects_body_and_retained_future_without_waiter() -> None:
++    class HookedFuture(asyncio.Future[None]):
++        def done(self) -> bool:
++            raise AssertionError("subclass terminal hook")
++
++    authority, tracker = _open_tracker()
++    binding = _admit(tracker)
++    lease = tracker.enter(binding)
++    retained = HookedFuture()
++    lease.attachments.retain(retained)
++    authority.close_and_capture()
++    drain = tracker.observe_closed(authority.state_snapshot())
++
++    with pytest.raises(RuntimeError, match="operation_self_join"):
++        await drain.wait(deadline=asyncio.get_running_loop().time() + 1)
++    assert not tracker._waiters
++    lease.suspend_body()
++    with pytest.raises(RuntimeError, match="operation_self_join"):
++        drain.require_not_joining(retained)  # type: ignore[arg-type]
++    assert not tracker._waiters
++    retained.set_result(None)
++    lease.resume_body()
++    lease.finish_body()
++
++
++@pytest.mark.asyncio
++async def test_mixed_turn_and_global_waiters_share_capacity_and_release_slots() -> None:
++    authority, tracker = _open_tracker(max_waiters=2)
++    binding = _admit(tracker)
++    lease = tracker.enter(binding)
++    lease.suspend_body()
++    turn_drain = tracker.seal_turn(binding)
++    authority.close_and_capture()
++    global_drain = tracker.observe_closed(authority.state_snapshot())
++    ready = [asyncio.Event(), asyncio.Event()]
++
++    async def wait_turn() -> None:
++        ready[0].set()
++        await turn_drain.wait(deadline=asyncio.get_running_loop().time() + 30)
++
++    async def wait_global() -> None:
++        ready[1].set()
++        await global_drain.wait(deadline=asyncio.get_running_loop().time() + 30)
++
++    turn_waiter = asyncio.create_task(wait_turn())
++    global_waiter = asyncio.create_task(wait_global())
++    for event in ready:
++        await event.wait()
++    assert len(tracker._waiters) == 2
++    with pytest.raises(RuntimeError, match="operation_waiter_capacity"):
++        await global_drain.wait(deadline=asyncio.get_running_loop().time() + 1)
++    global_waiter.cancel()
++    with pytest.raises(asyncio.CancelledError):
++        await global_waiter
++    assert len(tracker._waiters) == 1
++    lease.resume_body()
++    lease.finish_body()
++    await turn_waiter
++    assert not tracker._waiters
++
++
++@pytest.mark.asyncio
++async def test_global_timeout_and_cancel_preserve_obligation() -> None:
++    authority, tracker = _open_tracker()
++    binding = _admit(tracker)
++    lease = tracker.enter(binding)
++    lease.suspend_body()
++    authority.close_and_capture()
++    drain = tracker.observe_closed(authority.state_snapshot())
++    loop = asyncio.get_running_loop()
++
++    with pytest.raises(TimeoutError):
++        await drain.wait(deadline=loop.time() - 1)
++    started = asyncio.Event()
++
++    async def wait() -> None:
++        started.set()
++        await drain.wait(deadline=loop.time() + 30)
++
++    waiter = asyncio.create_task(wait())
++    await started.wait()
++    waiter.cancel()
++    with pytest.raises(asyncio.CancelledError):
++        await waiter
++    assert tracker._entries and not tracker._waiters
++    lease.resume_body()
++    lease.finish_body()
++
++
++@pytest.mark.asyncio
++async def test_fault_at_zero_invalidates_drain_and_proof() -> None:
++    from tuntun_core.services.privacy.operation_lifetime import CoverageFaultCode
++
++    authority = PrivacyAuthorityStore(uuid4())
++    tracker = PrivacyOperationTracker(authority)
++    drain = tracker.observe_closed(authority.state_snapshot())
++    proof = await drain.wait(deadline=asyncio.get_running_loop().time() + 1)
++    tracker.coverage_failed(code=CoverageFaultCode.SOURCE_CLOSE_UNPROVEN)
++    with pytest.raises(RuntimeError, match="operation_coverage_unproven"):
++        drain.require_current()
++    with pytest.raises(RuntimeError, match="operation_coverage_unproven"):
++        proof.require_current(tracker=tracker)
++
++
++@pytest.mark.asyncio
++async def test_ordinary_close_while_waiting_and_after_proof_invalidates_scope() -> None:
++    authority = PrivacyAuthorityStore(uuid4())
++    tracker = PrivacyOperationTracker(authority)
++    first = authority.state_snapshot()
++    first_proof = await tracker.observe_closed(first).wait(
++        deadline=asyncio.get_running_loop().time() + 1
++    )
++    authority.close_and_capture()
++    with pytest.raises(PermissionError, match="observation_stale"):
++        first_proof.require_current(tracker=tracker)
++
++    binding = _admit_after_reopen(authority, tracker)
++    lease = tracker.enter(binding)
++    lease.suspend_body()
++    authority.close_and_capture()
++    observed = authority.state_snapshot()
++    drain = tracker.observe_closed(observed)
++    started = asyncio.Event()
++
++    async def wait() -> None:
++        started.set()
++        await drain.wait(deadline=asyncio.get_running_loop().time() + 1)
++
++    waiter = asyncio.create_task(wait())
++    await started.wait()
++    authority.close_and_capture()
++    lease.resume_body()
++    lease.finish_body()
++    with pytest.raises(PermissionError, match="observation_stale"):
++        await waiter
++    assert not tracker._waiters
++
++
++def _admit_after_reopen(authority: PrivacyAuthorityStore, tracker: PrivacyOperationTracker):
++    authority.reopen_after_verified_owner(authority.state_snapshot())
++    return _admit(tracker)
++
++
++@pytest.mark.asyncio
++async def test_threaded_reopen_reclose_invalidates_wait_on_next_tracker_wake() -> None:
++    authority, tracker = _open_tracker()
++    binding = _admit(tracker)
++    lease = tracker.enter(binding)
++    lease.suspend_body()
++    authority.close_and_capture()
++    observed = authority.state_snapshot()
++    drain = tracker.observe_closed(observed)
++    started = asyncio.Event()
++
++    async def wait() -> None:
++        started.set()
++        await drain.wait(deadline=asyncio.get_running_loop().time() + 1)
++
++    waiter = asyncio.create_task(wait())
++    await started.wait()
++
++    def transition() -> None:
++        authority.reopen_after_verified_owner(observed)
++        authority.close_and_capture()
++
++    await asyncio.to_thread(transition)
++    assert not waiter.done()
++    lease.resume_body()
++    lease.finish_body()
++    with pytest.raises(PermissionError, match="observation_stale"):
++        await waiter
++
++
++@pytest.mark.asyncio
++async def test_same_epoch_store_replacement_and_foreign_tracker_reject_proof() -> None:
++    process_epoch = uuid4()
++    authority = PrivacyAuthorityStore(process_epoch)
++    tracker = PrivacyOperationTracker(authority)
++    proof = await tracker.observe_closed(authority.state_snapshot()).wait(
++        deadline=asyncio.get_running_loop().time() + 1
++    )
++    with pytest.raises(RuntimeError, match="invalid_closed_proof"):
++        proof.require_current(tracker=PrivacyOperationTracker(authority))
++
++    tracker._authority = PrivacyAuthorityStore(process_epoch)
++    with pytest.raises((PermissionError, RuntimeError)):
++        proof.require_current(tracker=tracker)
++
++
++@pytest.mark.asyncio
++async def test_exhausted_authority_remains_observable_across_repeated_close() -> None:
++    authority = PrivacyAuthorityStore(uuid4(), initial_generation=GENERATION_MAX - 1)
++    authority.close_and_capture()
++    tracker = PrivacyOperationTracker(authority)
++    observed = authority.state_snapshot()
++    proof = await tracker.observe_closed(observed).wait(
++        deadline=asyncio.get_running_loop().time() + 1
++    )
++    authority.close_and_capture()
++    assert authority.state_snapshot() == observed
++    proof.require_current(tracker=tracker)
++
++
++@pytest.mark.asyncio
++@pytest.mark.parametrize("deadline", [True, None, "later", float("nan"), float("inf")])
++async def test_global_deadline_requires_finite_exact_numeric(deadline: object) -> None:
++    authority = PrivacyAuthorityStore(uuid4())
++    drain = PrivacyOperationTracker(authority).observe_closed(authority.state_snapshot())
++    with pytest.raises((TypeError, ValueError)):
++        await drain.wait(deadline=deadline)  # type: ignore[arg-type]
++
++
++def test_foreign_loop_and_thread_reject_handles() -> None:
++    authority = PrivacyAuthorityStore(uuid4())
++    tracker = PrivacyOperationTracker(authority)
++    handles = {}
++
++    async def create() -> None:
++        drain = tracker.observe_closed(authority.state_snapshot())
++        handles["drain"] = drain
++        handles["proof"] = await drain.wait(deadline=asyncio.get_running_loop().time() + 1)
++
++    asyncio.run(create())
++
++    async def foreign_loop() -> None:
++        with pytest.raises(RuntimeError, match="operation_affinity"):
++            handles["drain"].require_current()
++        with pytest.raises(RuntimeError, match="operation_affinity"):
++            handles["proof"].require_current(tracker=tracker)
++
++    asyncio.run(foreign_loop())
++
++    async def foreign_thread() -> None:
++        with pytest.raises(RuntimeError, match="operation_affinity"):
++            handles["drain"].require_current()
++
++    asyncio.run(asyncio.to_thread(lambda: asyncio.run(foreign_thread())))
++
++
++@pytest.mark.asyncio
++async def test_repeated_closed_scopes_leave_no_registry_or_waiter_history() -> None:
++    authority = PrivacyAuthorityStore(uuid4())
++    tracker = PrivacyOperationTracker(authority)
++    observed = authority.state_snapshot()
++    for _ in range(1000):
++        drain = tracker.observe_closed(observed)
++        proof = await drain.wait(deadline=asyncio.get_running_loop().time() + 1)
++        proof.require_current(tracker=tracker)
++    assert not tracker._entries
++    assert not tracker._waiters
++    assert not tracker._turns

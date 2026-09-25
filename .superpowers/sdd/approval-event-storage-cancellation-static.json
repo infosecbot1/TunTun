@@ -1,0 +1,18 @@
+{
+  "command": "PYTHONDONTWRITEBYTECODE=1 .venv/bin/python -B '/private/tmp/tuntun-event-storage-final.cAuKKW/verify-cancellation.py' && .venv/bin/ruff check tests/integration/storage/test_owner_approval_event_storage.py && .venv/bin/ruff format --check tests/integration/storage/test_owner_approval_event_storage.py",
+  "initial": {
+    "chunk_id": "acf033",
+    "wall_time_seconds": 0.340435666,
+    "exit_code": 1,
+    "original_token_count": 186,
+    "output": "PASS:exact revision2 AST;original setup/insert/pause/10s budgets/operationrollback/two byteoracles/matrix preserved;1settle/1gather;25other tests/allhelpers/imports unchanged;all26defs149cases use lockout fixture\nAll checks passed!\nunformatted: File would be reformatted\n   --> tests/integration/storage/test_owner_approval_event_storage.py:909:58\n    |\n908 |                 try:\n    -                     await lockout_support._settle_worker(\n    -                         production.factory, task, release, primary\n    -                     )\n909 +                     await lockout_support._settle_worker(production.factory, task, release, primary)\n910 |                 except BaseException as error:\n    |\n\n1 file would be reformatted\n"
+  },
+  "terminal": {
+    "chunk_id": "b1775a",
+    "wall_time_seconds": 0.513341791,
+    "exit_code": 0,
+    "original_token_count": 65,
+    "output": "PASS:exact revision2 AST;original setup/insert/pause/10s budgets/operationrollback/two byteoracles/matrix preserved;1settle/1gather;25other tests/allhelpers/imports unchanged;all26defs149cases use lockout fixture\nAll checks passed!\n1 file already formatted\n"
+  },
+  "note": "Only formatter wrapping changed after initial format mismatch; exact design AST and all preservation gates passed before and after format."
+}

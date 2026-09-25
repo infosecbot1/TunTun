@@ -1,0 +1,26 @@
+{
+  "ordinary": [
+    "tests/integration/storage/test_owner_overview_views.py::test_review_health_does_not_require_optional_grants",
+    "tests/integration/storage/test_owner_overview_views.py::test_signed_consent_states",
+    "tests/integration/storage/test_owner_overview_views.py::test_complete_applicability_and_inactive_total_without_decryption",
+    "tests/integration/storage/test_owner_overview_views.py::test_corruption_after_attention_is_not_hidden",
+    "tests/integration/storage/test_owner_overview_views.py::test_actual_authority_denies_before_overview",
+    "tests/integration/storage/test_owner_overview_views.py::test_exact_constructor_dependencies",
+    "tests/integration/storage/test_owner_overview_views.py::test_real_factory_identity_is_required",
+    "tests/integration/storage/test_owner_overview_views.py::test_original_context_is_not_replaced_by_mutated_request",
+    "tests/integration/storage/test_owner_overview_views.py::test_terminal_authorization_exact_result_and_factory",
+    "tests/integration/storage/test_owner_overview_views.py::test_real_terminal_authority_checks_current_sql",
+    "tests/integration/storage/test_owner_overview_views.py::test_source_inconsistency_fails_without_success",
+    "tests/integration/storage/test_owner_overview_views.py::test_invalid_context_precedes_sql",
+    "tests/integration/storage/test_owner_overview_views.py::test_assessment_scope_and_shape"
+  ],
+  "preparation": [
+    "tests/integration/storage/test_owner_overview_views.py::test_earliest_real_preparation_or_consent_boundary"
+  ],
+  "faults": [
+    "tests/integration/storage/test_owner_overview_views.py::test_rollback_cleanup_fault_never_returns_model",
+    "tests/integration/storage/test_owner_overview_views.py::test_checks_after_awaited_boundaries",
+    "tests/integration/storage/test_owner_overview_views.py::test_clock_is_sampled_after_actual_lock_wait",
+    "tests/integration/storage/test_owner_overview_views.py::test_actual_worker_exit_finishes_before_publication"
+  ]
+}

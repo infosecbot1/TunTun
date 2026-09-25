@@ -1,0 +1,475 @@
+# Foundation durability correction delta (v1 reviewed source -> v2)
+
+Original HEAD unchanged; no commits. Exact three-file correction against stored pre-fix copies. Original 15-file v1 review remains background; this package contains all later source changes.
+
+
+## apps/core/src/tuntun_core/deploy/ownership_store.py
+
+```diff
+--- .superpowers/sdd/installation-ownership-task-1-fix-before/ownership_store.py	2026-09-24 00:01:15
++++ apps/core/src/tuntun_core/deploy/ownership_store.py	2026-09-24 00:15:32
+@@ -92,40 +92,41 @@
+                 before.st_ino,
+                 before.st_size,
+                 before.st_mtime_ns,
+                 before.st_ctime_ns,
+             ) != (after.st_dev, after.st_ino, after.st_size, after.st_mtime_ns, after.st_ctime_ns):
+                 raise PermissionError("ownership_storage_changed")
+             return raw
+         except BaseException as error:
+             primary = error
+             raise
+         finally:
+             _finish_cleanup((("record descriptor", lambda: os.close(fd)),), primary)
+ 
+     def publish(self, name: str, raw: bytes) -> None:
+         if name not in _NAMES or type(raw) is not bytes or not 0 < len(raw) <= _MAX_BYTES:
+             raise ValueError("ownership_record_invalid")
+         existing = self.read(name)
+         if existing is not None:
+             if existing != raw:
+                 raise PermissionError("ownership_record_conflict")
++            os.fsync(self._parent_fd)
+             return
+         temporary = f".{name}.{uuid4().hex}.tmp"
+         fd = os.open(
+             temporary,
+             os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW | os.O_CLOEXEC,
+             0o600,
+             dir_fd=self._parent_fd,
+         )
+         published = False
+         identity = os.fstat(fd)
+         primary: BaseException | None = None
+ 
+         def unlink_owned_temporary() -> None:
+             try:
+                 current = os.stat(temporary, dir_fd=self._parent_fd, follow_symlinks=False)
+             except FileNotFoundError:
+                 return
+             if (current.st_dev, current.st_ino) != (identity.st_dev, identity.st_ino):
+                 raise PermissionError("ownership_temporary_changed")
+             os.unlink(temporary, dir_fd=self._parent_fd)
+@@ -159,105 +160,112 @@
+                 ),
+                 primary,
+             )
+         if not published or self.read(name) != raw:
+             raise PermissionError("ownership_publication_unconfirmed")
+ 
+     def require_open(self) -> None:
+         try:
+             os.stat("closed.json", dir_fd=self._parent_fd, follow_symlinks=False)
+         except FileNotFoundError:
+             return
+         raise PermissionError("ownership_closed")
+ 
+     def require_fenced(self) -> OwnershipFence:
+         raw = self.read("closed.json")
+         if raw is None:
+             raise PermissionError("ownership_closure_unconfirmed")
+         fence = OwnershipFence.model_validate_json(raw)
+         if fence.canonical() != raw:
+             raise PermissionError("ownership_closure_unconfirmed")
++        os.fsync(self._parent_fd)
+         return fence
+ 
+     def fence(self, reason: str, operation_id: UUID) -> OwnershipFence:
+         existing = self.read("closed.json")
+         if existing is not None:
+             return self.require_fenced()
+         fence = OwnershipFence.model_validate(
+             {
+                 "schema_version": "tuntun.installation-ownership.closed.v1",
+                 "first_operation_id": str(operation_id),
+                 "reason": reason,
+             }
+         )
+         self.publish("closed.json", fence.canonical())
+         return self.require_fenced()
+ 
+ 
+ class OwnershipStore:
+     def __init__(self, database: Path) -> None:
+         self.database = absolute_lexical_path(database)
+         self.root = self.database.parent / "ownership-continuity"
+ 
+     @contextmanager
+     def locked(self) -> Iterator[LockedOwnershipStore]:
+-        ensure_private_directory(self.root)
+-        with open_trusted_directory(self.root) as parent:
+-            parent.revalidate()
+-            fd = os.open(
+-                "lock",
+-                os.O_RDWR | os.O_CREAT | os.O_NOFOLLOW | os.O_CLOEXEC,
+-                0o600,
+-                dir_fd=parent.fd,
+-            )
+-            acquired = False
+-            primary: BaseException | None = None
+-            try:
+-                _private(fd)
+-                named = os.stat("lock", dir_fd=parent.fd, follow_symlinks=False)
+-                opened = os.fstat(fd)
+-                if (named.st_dev, named.st_ino) != (opened.st_dev, opened.st_ino):
+-                    raise PermissionError("ownership_storage_changed")
+-                try:
+-                    fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+-                except BlockingIOError:
+-                    raise PermissionError("ownership_busy") from None
+-                acquired = True
+-                after = os.stat("lock", dir_fd=parent.fd, follow_symlinks=False)
+-                _private(fd)
+-                if (after.st_dev, after.st_ino) != (opened.st_dev, opened.st_ino):
+-                    raise PermissionError("ownership_storage_changed")
+-                os.fsync(fd)
+-                os.fsync(parent.fd)
+-                parent.revalidate()
+-                yield LockedOwnershipStore(parent.fd)
+-                parent.revalidate()
+-            except BaseException as error:
+-                primary = error
+-                raise
+-            finally:
+-                release = (
+-                    ()
+-                    if not acquired
+-                    else (("lock release", lambda: fcntl.flock(fd, fcntl.LOCK_UN)),)
++        with open_trusted_directory(self.database.parent) as database_parent:
++            database_parent.revalidate()
++            ensure_private_directory(self.root)
++            database_parent.revalidate()
++            with open_trusted_directory(self.root) as parent:
++                parent.revalidate()
++                fd = os.open(
++                    "lock",
++                    os.O_RDWR | os.O_CREAT | os.O_NOFOLLOW | os.O_CLOEXEC,
++                    0o600,
++                    dir_fd=parent.fd,
+                 )
+-                _finish_cleanup((*release, ("lock descriptor", lambda: os.close(fd))), primary)
++                acquired = False
++                primary: BaseException | None = None
++                try:
++                    _private(fd)
++                    named = os.stat("lock", dir_fd=parent.fd, follow_symlinks=False)
++                    opened = os.fstat(fd)
++                    if (named.st_dev, named.st_ino) != (opened.st_dev, opened.st_ino):
++                        raise PermissionError("ownership_storage_changed")
++                    try:
++                        fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
++                    except BlockingIOError:
++                        raise PermissionError("ownership_busy") from None
++                    acquired = True
++                    after = os.stat("lock", dir_fd=parent.fd, follow_symlinks=False)
++                    _private(fd)
++                    if (after.st_dev, after.st_ino) != (opened.st_dev, opened.st_ino):
++                        raise PermissionError("ownership_storage_changed")
++                    os.fsync(fd)
++                    os.fsync(parent.fd)
++                    os.fsync(database_parent.fd)
++                    parent.revalidate()
++                    database_parent.revalidate()
++                    yield LockedOwnershipStore(parent.fd)
++                    parent.revalidate()
++                    database_parent.revalidate()
++                except BaseException as error:
++                    primary = error
++                    raise
++                finally:
++                    release = (
++                        ()
++                        if not acquired
++                        else (("lock release", lambda: fcntl.flock(fd, fcntl.LOCK_UN)),)
++                    )
++                    _finish_cleanup((*release, ("lock descriptor", lambda: os.close(fd))), primary)
+ 
+ 
+ def sign_record(payload: bytes, domain: bytes, signer: MacOSLocalPresenceSigner) -> bytes:
+     if domain not in {INTENT_DOMAIN, READY_DOMAIN}:
+         raise ValueError("ownership_domain_invalid")
+     signature = signer.sign(TARGET_KEY_ID, domain + payload)
+     return SignedOwnershipRecord(
+         payload_b64=base64.b64encode(payload).decode("ascii"),
+         signature_b64=base64.b64encode(signature).decode("ascii"),
+     ).canonical()
+ 
+ 
+ def verify_record(raw: bytes, domain: bytes, public_der: bytes) -> bytes:
+     if domain not in {INTENT_DOMAIN, READY_DOMAIN}:
+         raise ValueError("ownership_domain_invalid")
+     record = SignedOwnershipRecord.model_validate_json(raw)
+     if record.canonical() != raw:
+         raise PermissionError("ownership_signature_invalid")
+     payload = base64.b64decode(record.payload_b64, validate=True)
+     signature = base64.b64decode(record.signature_b64, validate=True)
+
+```
+
+## tests/unit/deploy/test_ownership_store.py
+
+```diff
+--- .superpowers/sdd/installation-ownership-task-1-fix-before/test_ownership_store.py	2026-09-23 23:59:01
++++ tests/unit/deploy/test_ownership_store.py	2026-09-24 00:15:32
+@@ -10,40 +10,109 @@
+ from cryptography.hazmat.primitives.asymmetric import ec
+ from tuntun_core.deploy import ownership_store as storage
+ from tuntun_core.deploy.installed_authority import TARGET_KEY_ID
+ 
+ 
+ class SyntheticSigner:
+     def __init__(self) -> None:
+         self.key = ec.generate_private_key(ec.SECP256R1())
+ 
+     def sign(self, key_id: str, payload: bytes) -> bytes:
+         assert key_id == TARGET_KEY_ID
+         return self.key.sign(payload, ec.ECDSA(hashes.SHA256()))
+ 
+     def public_der(self) -> bytes:
+         return self.key.public_key().public_bytes(
+             serialization.Encoding.DER,
+             serialization.PublicFormat.SubjectPublicKeyInfo,
+         )
+ 
+ 
++def _identity(path: Path) -> tuple[int, int]:
++    value = path.stat()
++    return value.st_dev, value.st_ino
++
++
++def test_store_requires_existing_database_directory(tmp_path: Path) -> None:
++    database = tmp_path.resolve() / "missing" / "tuntun.db"
++
++    with (
++        pytest.raises(PermissionError, match="unsafe application path"),
++        storage.OwnershipStore(database).locked(),
++    ):
++        raise AssertionError("missing database directory was admitted")
++
++    assert not database.parent.exists()
++
++
++def test_first_fence_syncs_containing_database_directory(
++    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
++) -> None:
++    database = tmp_path.resolve() / "tuntun.db"
++    containing_identity = _identity(database.parent)
++    synced: list[tuple[int, int]] = []
++    original_fsync = storage.os.fsync
++
++    def capture_fsync(fd: int) -> None:
++        value = storage.os.fstat(fd)
++        synced.append((value.st_dev, value.st_ino))
++        original_fsync(fd)
++
++    with monkeypatch.context() as injection:
++        injection.setattr(storage.os, "fsync", capture_fsync)
++        with storage.OwnershipStore(database).locked() as owned:
++            owned.fence("restore", UUID(int=1))
++            assert _identity(database.parent / "ownership-continuity") in synced
++            assert containing_identity in synced
++
++
++def test_containing_directory_fsync_failure_prevents_admission_and_publication(
++    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
++) -> None:
++    database = tmp_path.resolve() / "tuntun.db"
++    containing_identity = _identity(database.parent)
++    original_fsync = storage.os.fsync
++    failure = OSError("synthetic containing directory fsync failure")
++    entered = False
++
++    def fail_containing_fsync(fd: int) -> None:
++        value = storage.os.fstat(fd)
++        if (value.st_dev, value.st_ino) == containing_identity:
++            raise failure
++        original_fsync(fd)
++
++    with monkeypatch.context() as injection:
++        injection.setattr(storage.os, "fsync", fail_containing_fsync)
++        with (
++            pytest.raises(OSError) as caught,
++            storage.OwnershipStore(database).locked() as owned,
++        ):
++            entered = True
++            owned.fence("restore", UUID(int=2))
++        assert caught.value is failure
++
++    assert not entered
++    assert not (database.parent / "ownership-continuity" / "closed.json").exists()
++    with storage.OwnershipStore(database).locked() as owned:
++        assert owned.fence("restore", UUID(int=2)).first_operation_id == str(UUID(int=2))
++
++
+ def test_restore_fence_survives_store_reopening(tmp_path: Path) -> None:
+     database = tmp_path.resolve() / "tuntun.db"
+     operation = uuid4()
+     with storage.OwnershipStore(database).locked() as store:
+         first = store.fence("restore", operation)
+         assert store.require_fenced() == first
+     with storage.OwnershipStore(database).locked() as store:
+         assert store.fence("rollback", uuid4()) == first
+         with pytest.raises(PermissionError, match="ownership_closed"):
+             store.require_open()
+ 
+ 
+ def test_second_store_cannot_enter_the_same_lock(tmp_path: Path) -> None:
+     database = tmp_path.resolve() / "tuntun.db"
+     with (
+         storage.OwnershipStore(database).locked(),
+         pytest.raises(PermissionError, match="ownership_busy"),
+         storage.OwnershipStore(database).locked(),
+     ):
+         raise AssertionError("second lock was admitted")
+@@ -142,20 +211,97 @@
+ 
+ 
+ def test_publication_failure_is_not_a_success_receipt(tmp_path: Path, monkeypatch) -> None:
+     database = tmp_path.resolve() / "db"
+     with storage.OwnershipStore(database).locked() as owned:
+         failure = OSError("synthetic fsync failure")
+ 
+         def fail_fsync(fd: int) -> None:
+             raise failure
+ 
+         with monkeypatch.context() as injection:
+             injection.setattr(storage.os, "fsync", fail_fsync)
+             with pytest.raises(OSError) as caught:
+                 owned.fence("restore", uuid4())
+             assert caught.value is failure
+         assert owned.read("closed.json") is None
+         assert list((database.parent / "ownership-continuity").glob("*.tmp")) == []
+     with storage.OwnershipStore(database).locked() as owned:
+         owned.fence("restore", uuid4())
+         owned.require_fenced()
++
++
++def test_post_link_fsync_failure_requires_same_context_fence_retry(
++    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
++) -> None:
++    database = tmp_path.resolve() / "db"
++    first_id = UUID(int=50)
++    second_id = UUID(int=51)
++    marker = database.parent / "ownership-continuity" / "closed.json"
++    original_fsync = storage.os.fsync
++    failure = OSError("synthetic ownership directory fsync failure")
++
++    with storage.OwnershipStore(database).locked() as owned:
++        ownership_identity = _identity(marker.parent)
++
++        def fail_ownership_fsync(fd: int) -> None:
++            value = storage.os.fstat(fd)
++            if (value.st_dev, value.st_ino) == ownership_identity:
++                raise failure
++            original_fsync(fd)
++
++        with monkeypatch.context() as injection:
++            injection.setattr(storage.os, "fsync", fail_ownership_fsync)
++            with pytest.raises(OSError) as caught:
++                owned.fence("restore", first_id)
++            assert caught.value is failure
++            original = marker.read_bytes()
++            assert marker.stat().st_nlink == 1
++            assert list(marker.parent.glob("*.tmp")) == []
++
++            with pytest.raises(OSError) as caught:
++                owned.fence("failed_install", second_id)
++            assert caught.value is failure
++            with pytest.raises(OSError) as caught:
++                owned.require_fenced()
++            assert caught.value is failure
++
++        assert owned.fence("failed_install", second_id).first_operation_id == str(first_id)
++        assert owned.require_fenced().first_operation_id == str(first_id)
++        assert marker.read_bytes() == original
++
++
++def test_identical_record_retries_directory_barrier_after_post_link_failure(
++    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
++) -> None:
++    database = tmp_path.resolve() / "db"
++    record = database.parent / "ownership-continuity" / "intent.json"
++    raw = b"synthetic intent"
++    original_fsync = storage.os.fsync
++    failure = OSError("synthetic ownership directory fsync failure")
++
++    with storage.OwnershipStore(database).locked() as owned:
++        ownership_identity = _identity(record.parent)
++
++        def fail_ownership_fsync(fd: int) -> None:
++            value = storage.os.fstat(fd)
++            if (value.st_dev, value.st_ino) == ownership_identity:
++                raise failure
++            original_fsync(fd)
++
++        with monkeypatch.context() as injection:
++            injection.setattr(storage.os, "fsync", fail_ownership_fsync)
++            with pytest.raises(OSError) as caught:
++                owned.publish("intent.json", raw)
++            assert caught.value is failure
++            identity = _identity(record)
++            assert record.read_bytes() == raw
++            assert record.stat().st_nlink == 1
++            assert list(record.parent.glob("*.tmp")) == []
++
++            with pytest.raises(OSError) as caught:
++                owned.publish("intent.json", raw)
++            assert caught.value is failure
++
++        owned.publish("intent.json", raw)
++        assert _identity(record) == identity
++        assert record.read_bytes() == raw
+
+```
+
+## tests/integration/storage/test_migrations.py
+
+```diff
+--- .superpowers/sdd/installation-ownership-task-1-fix-before/test_migrations.py	2026-09-24 00:00:43
++++ tests/integration/storage/test_migrations.py	2026-09-24 00:13:21
+@@ -289,40 +289,43 @@
+     return root / name
+ 
+ 
+ def _config(path: Path, key: bytes = KEY) -> Config:
+     config = Config("apps/core/alembic.ini")
+     config.attributes["sqlcipher_path"] = path
+     config.attributes["sqlcipher_key"] = key
+     return config
+ 
+ 
+ def test_release_migration_graph_has_single_search_status_lifecycle_head(
+     tmp_path: Path,
+ ) -> None:
+     config = _config(_private_path(tmp_path, "single-head.db"))
+     script = ScriptDirectory.from_config(config)
+ 
+     assert script.get_heads() == ["0024_installation_ownership"]
+     assert script.get_revision("0024_installation_ownership").down_revision == (
+         "0023_search_status_lifecycle"
+     )
++    assert script.get_revision("0023_search_status_lifecycle").down_revision == (
++        "0022_owner_approval_evidence"
++    )
+     assert script.get_revision("0022_owner_approval_evidence").down_revision == (
+         "0021_child_memory_locators"
+     )
+     assert script.get_revision("0021_child_memory_locators").down_revision == (
+         "0020_child_memory_record_auth"
+     )
+     assert script.get_revision("0020_child_memory_record_auth").down_revision == (
+         "0019_child_memory_proposal_auth"
+     )
+     assert script.get_revision("0019_child_memory_proposal_auth").down_revision == (
+         "0018_owner_backup_page_index"
+     )
+     assert script.get_revision("0018_owner_backup_page_index").down_revision == (
+         "0017_failed_backup_creation"
+     )
+     assert script.get_revision("0017_failed_backup_creation").down_revision == (
+         "0016_private_beta_child_trial_consent"
+     )
+     assert script.get_revision("0016_private_beta_child_trial_consent").down_revision == (
+         "0015_owner_action_sessions"
+
+```

@@ -1,0 +1,114 @@
+[
+  {
+    "cmd": ".venv/bin/python -m pytest -q tests/unit/auth/test_local_presence_async.py --tb=short",
+    "chunk_id": "4556e7",
+    "wall_time_seconds": 1.00177075,
+    "session_id": 29268,
+    "original_token_count": 0,
+    "output": ""
+  },
+  {
+    "continuation_of": 29268,
+    "chunk_id": "f9ab18",
+    "wall_time_seconds": 0.000006458,
+    "exit_code": 0,
+    "original_token_count": 205,
+    "output": ".................                                                        [100%]\n=============================== warnings summary ===============================\n.venv/lib/python3.12/site-packages/langgraph/checkpoint/base/__init__.py:17\n  /Users/smishra9/Applications/funProj/Projec_TunTun/Project_TunTun/.worktrees/live-cloud-production-composition/.venv/lib/python3.12/site-packages/langgraph/checkpoint/base/__init__.py:17: LangChainPendingDeprecationWarning: The default value of `allowed_objects` will change in a future version. Pass an explicit value (e.g., allowed_objects='messages' or allowed_objects='core') to suppress this warning.\n    from langgraph.checkpoint.serde.jsonplus import JsonPlusSerializer\n\n-- Docs: https://docs.pytest.org/en/stable/how-to/capture-warnings.html\n17 passed, 1 warning in 0.18s\n"
+  },
+  {
+    "cmd": ".venv/bin/python -m pytest -q tests/unit/auth/test_local_console_post_auth.py tests/security/test_local_presence.py -k 'local_console_post_auth or macos_local' --tb=short",
+    "chunk_id": "7c302e",
+    "wall_time_seconds": 1.002718292,
+    "session_id": 13843,
+    "original_token_count": 0,
+    "output": ""
+  },
+  {
+    "continuation_of": 13843,
+    "chunk_id": "b8603b",
+    "wall_time_seconds": 0.000007042,
+    "exit_code": 0,
+    "original_token_count": 229,
+    "output": "........................................................................ [ 82%]\n...............                                                          [100%]\n=============================== warnings summary ===============================\n.venv/lib/python3.12/site-packages/langgraph/checkpoint/base/__init__.py:17\n  /Users/smishra9/Applications/funProj/Projec_TunTun/Project_TunTun/.worktrees/live-cloud-production-composition/.venv/lib/python3.12/site-packages/langgraph/checkpoint/base/__init__.py:17: LangChainPendingDeprecationWarning: The default value of `allowed_objects` will change in a future version. Pass an explicit value (e.g., allowed_objects='messages' or allowed_objects='core') to suppress this warning.\n    from langgraph.checkpoint.serde.jsonplus import JsonPlusSerializer\n\n-- Docs: https://docs.pytest.org/en/stable/how-to/capture-warnings.html\n87 passed, 11 deselected, 1 warning in 0.23s\n"
+  },
+  {
+    "cmd": ".venv/bin/ruff check apps/core/src/tuntun_core/services/auth/local_presence.py apps/core/src/tuntun_core/bootstrap/action_memory.py tests/unit/auth/test_local_presence_async.py tests/security/test_local_presence.py",
+    "chunk_id": "881c7d",
+    "wall_time_seconds": 0.162015292,
+    "exit_code": 0,
+    "original_token_count": 5,
+    "output": "All checks passed!\n"
+  },
+  {
+    "cmd": ".venv/bin/ruff format --check apps/core/src/tuntun_core/services/auth/local_presence.py apps/core/src/tuntun_core/bootstrap/action_memory.py tests/unit/auth/test_local_presence_async.py tests/security/test_local_presence.py",
+    "chunk_id": "eb8774",
+    "wall_time_seconds": 0.106521458,
+    "exit_code": 0,
+    "original_token_count": 7,
+    "output": "4 files already formatted\n"
+  },
+  {
+    "cmd": "env MYPYPATH=apps/core/src:apps/edge/src:packages/contracts/src:packages/privacy_atomic/src:packages/testing/src .venv/bin/python -m mypy --strict --no-incremental --cache-dir=/dev/null apps/core/src/tuntun_core/services/auth/local_presence.py apps/core/src/tuntun_core/bootstrap/action_memory.py",
+    "chunk_id": "954e26",
+    "wall_time_seconds": 5.236619167,
+    "exit_code": 0,
+    "original_token_count": 11,
+    "output": "Success: no issues found in 2 source files\n"
+  },
+  {
+    "cmd": "git diff --check -- apps/core/src/tuntun_core/services/auth/local_presence.py apps/core/src/tuntun_core/bootstrap/action_memory.py tests/security/test_local_presence.py tests/unit/auth/test_local_presence_async.py",
+    "chunk_id": "c0933a",
+    "wall_time_seconds": 0.185881208,
+    "exit_code": 0,
+    "original_token_count": 0,
+    "output": ""
+  },
+  {
+    "cmd": "git diff --no-index --check .superpowers/sdd/local-presence-async-local_presence.before.py apps/core/src/tuntun_core/services/auth/local_presence.py",
+    "chunk_id": "e18ffe",
+    "wall_time_seconds": 0.123980167,
+    "exit_code": 1,
+    "original_token_count": 0,
+    "output": ""
+  },
+  {
+    "cmd": "git diff --no-index --check .superpowers/sdd/local-presence-async-action_memory.before.py apps/core/src/tuntun_core/bootstrap/action_memory.py",
+    "chunk_id": "4d78c0",
+    "wall_time_seconds": 0.120664125,
+    "exit_code": 1,
+    "original_token_count": 0,
+    "output": ""
+  },
+  {
+    "cmd": "git diff --no-index --check .superpowers/sdd/local-presence-async-security-test.before.py tests/security/test_local_presence.py",
+    "chunk_id": "729b63",
+    "wall_time_seconds": 0.123807375,
+    "exit_code": 1,
+    "original_token_count": 0,
+    "output": ""
+  },
+  {
+    "cmd": "git diff --no-index --check /dev/null tests/unit/auth/test_local_presence_async.py",
+    "chunk_id": "3322f7",
+    "wall_time_seconds": 0.123434,
+    "exit_code": 1,
+    "original_token_count": 0,
+    "output": ""
+  },
+  {
+    "cmd": "shasum -a 256 -c .superpowers/sdd/time-issuer-health-final.sha256 .superpowers/sdd/shared-commissioning-final.sha256 .superpowers/sdd/installed-ptt-timer-final.sha256 .superpowers/sdd/release-manifest-final.sha256 .superpowers/sdd/browser-proof-wire-final.sha256",
+    "chunk_id": "f2ebeb",
+    "wall_time_seconds": 0.155796292,
+    "exit_code": 0,
+    "original_token_count": 292,
+    "output": "apps/core/src/tuntun_core/adapters/reachy/time_issuer.py: OK\ntests/unit/reachy/test_core_time_issuer_health.py: OK\napps/edge/src/tuntun_edge/transport/commissioning.py: OK\npackages/contracts/src/tuntun_contracts/reachy_commissioning.py: OK\ntests/contract/reachy/test_commissioning_public_contracts.py: OK\napps/core/src/tuntun_core/bootstrap/container.py: OK\napps/core/src/tuntun_core/bootstrap/installed_live_cloud_production.py: OK\ntests/integration/test_installed_guest_ptt_offline.py: OK\ntests/unit/poc/test_installed_live_cloud_production.py: OK\ntests/integration/identity/test_production_container_wiring.py: OK\ntests/integration/timers/test_timer_migration.py: OK\ntests/integration/reachy/test_production_composition.py: OK\ntests/integration/test_installed_guest_ptt_timer_isolation.py: OK\nscripts/run_release_ceremony.py: OK\nscripts/collect_target_runtime.py: OK\ntests/release/test_release_ceremony_production.py: OK\ntests/security/task5_evidence_support.py: OK\ntests/unit/test_installed_release_record_location.py: OK\napps/admin/src/api/owner-console-client.ts: OK\ntests/security/test_owner_browser_wire.py: OK\ntests/support/owner_browser_wire_harness.mjs: OK\n"
+  },
+  {
+    "cmd": "shasum -a 256 tests/unit/auth/test_local_console_post_auth.py .superpowers/sdd/local-presence-async-local_presence.before.py .superpowers/sdd/local-presence-async-action_memory.before.py .superpowers/sdd/local-presence-async-security-test.before.py",
+    "chunk_id": "5729b1",
+    "wall_time_seconds": 0.116471375,
+    "exit_code": 0,
+    "original_token_count": 125,
+    "output": "8ce0af399e05122bea135b2f29c118b48261b8ace272d49ad0f08b338318c6e8  tests/unit/auth/test_local_console_post_auth.py\n577854360cb4ff2378c078921e4cdb8ce447fd2499a4a61a480e981efb1502a1  .superpowers/sdd/local-presence-async-local_presence.before.py\n4e18fd12549ebcb9d0f40f092ff217afbef73029edc5b6a6f60d8b0a365dbf3c  .superpowers/sdd/local-presence-async-action_memory.before.py\ne1a992b3e5caf14bb390cfc3d12ba5d8ae9d60e6b588a5ad452786e18155d408  .superpowers/sdd/local-presence-async-security-test.before.py\n"
+  }
+]

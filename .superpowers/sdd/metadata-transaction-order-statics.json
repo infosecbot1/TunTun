@@ -1,0 +1,23 @@
+{
+  "ruff": {
+    "chunk_id": "79d640",
+    "wall_time_seconds": 0.495165584,
+    "exit_code": 0,
+    "original_token_count": 5,
+    "output": "All checks passed!\n"
+  },
+  "format": {
+    "chunk_id": "d42337",
+    "wall_time_seconds": 0.3041015,
+    "exit_code": 1,
+    "original_token_count": 50,
+    "output": "unformatted: File would be reformatted\n    --> tests/integration/storage/test_owner_metadata_views.py:1114:1\n     |\n1113 |\n1114 +\n1115 | @pytest.mark.parametrize(\n     |\n\n1 file would be reformatted\n"
+  },
+  "ast": {
+    "chunk_id": "c8501f",
+    "wall_time_seconds": 0.303487167,
+    "exit_code": 0,
+    "original_token_count": 36,
+    "output": "All 53 neighboring top-level nodes unchanged\nEntire original function AST restored after only documented ownership/composition transformations\n"
+  }
+}

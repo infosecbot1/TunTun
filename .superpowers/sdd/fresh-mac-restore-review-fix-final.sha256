@@ -1,0 +1,2 @@
+c9877dfb33cdd4a7ff19e64a1afca26a911df133d11f1cc9db3bc2e7a3259afe  apps/core/src/tuntun_core/services/data_lifecycle/recovery.py
+63b417f4ce541e33f19cde5285c4cbeac01e9d1d6355a68e9e1896c87fe4f284  tests/integration/data_lifecycle/test_fresh_mac_restore_continuity.py

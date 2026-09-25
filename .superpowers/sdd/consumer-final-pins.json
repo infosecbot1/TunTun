@@ -1,0 +1,5 @@
+{
+  "tests/security/test_persisted_suppression_receipts.py": "1b584981bcfa0dab9f55094f117cfa6a119fb4cc51345145304968fcd83461e7",
+  "tests/owner_lockout_support.py": "1b90bcfc227a84e6397a454ef30073fa840bf3848c3d4ad6e1d670ad7659f81e",
+  "tests/integration/identity/test_subject_revocation_handlers.py": "fc0a6614b01a5563f51ea3b553f82800e326d0529bbfdfcb90d1e3415318ded7"
+}

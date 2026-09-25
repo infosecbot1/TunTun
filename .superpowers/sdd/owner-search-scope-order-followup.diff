@@ -1,0 +1,194 @@
+--- .superpowers/sdd/owner-search-scope-order-before.py	2026-09-22 21:51:20
++++ tests/integration/storage/test_owner_search_views.py	2026-09-22 21:53:11
+@@ -1,15 +1,15 @@
+ from __future__ import annotations
+ 
+ import asyncio
+ import threading
+-from collections.abc import AsyncIterator
++from collections.abc import AsyncIterator, Callable
+ from contextlib import asynccontextmanager
+ from dataclasses import dataclass
+ from datetime import timedelta, timezone
+ from typing import Any
+ from uuid import UUID, uuid4
+ 
+ import pytest
+ import sqlalchemy as sa
+ from cryptography.hazmat.primitives.asymmetric import ec
+ from tuntun_core.adapters.sqlcipher.async_unit_of_work import AsyncUnitOfWork
+@@ -66,20 +66,43 @@
+ 
+     @property
+     def household(self) -> UUID:
+         return self.context.principal.household_id
+ 
+     @property
+     def owner(self) -> UUID:
+         return self.context.principal.subject_id
+ 
+ 
++class _InjectedSearchCursor:
++    def __init__(
++        self,
++        underlying: Any,
++        mutate: Callable[[list[Any]], list[Any]],
++    ) -> None:
++        self.underlying = underlying
++        self._mutate = mutate
++        self.closed = False
++
++    def mappings(self) -> _InjectedSearchCursor:
++        return self
++
++    def all(self) -> list[Any]:
++        return self._mutate(list(self.underlying.mappings().all()))
++
++    def close(self) -> None:
++        try:
++            self.underlying.close()
++        finally:
++            self.closed = True
++
++
+ def _provider_defaults_with_qwen() -> ProviderDefaultsDocumentV1:
+     return ProviderDefaultsDocumentV1.model_validate(
+         {
+             "schema_version": "tuntun.provider-defaults.v1",
+             "budget": {
+                 "timezone": "Asia/Singapore",
+                 "soft_limit_micros_sgd": 100_000_000,
+                 "hard_limit_micros_sgd": 150_000_000,
+                 "reservation_expiry_seconds": 900,
+             },
+@@ -418,20 +441,130 @@
+                 )
+             else:
+                 tx.exec_driver_sql(
+                     "UPDATE managed_backups SET confirmation_label='invalid' WHERE backup_id=?",
+                     (str(backup_id),),
+                 )
+         with pytest.raises(PermissionError, match="^owner_search_unavailable$"):
+             await rt.reader.search(rt.context, OwnerSearchFilter(query=query))
+ 
+ 
++@pytest.mark.parametrize("query", ("unknown-no-match", "   "), ids=("no-match", "empty"))
++@pytest.mark.parametrize("fault", ("scope", "duplicate", "reversed"))
++@pytest.mark.parametrize("source", ("profiles", "backups"))
++async def test_returned_search_rows_reject_scope_and_order_before_filtering(
++    migrated_database: Any,
++    monkeypatch: pytest.MonkeyPatch,
++    source: str,
++    fault: str,
++    query: str,
++) -> None:
++    async with _runtime(migrated_database) as rt:
++        profile_id = UUID(int=1 if rt.owner.int != 1 else 2)
++        metadata_support._profile(rt, subject=profile_id, label="nonmatching profile")
++        backup_support._insert_complete(
++            rt,
++            UUID(int=1),
++            label="backup-nonmatching-one",
++        )
++        backup_support._insert_complete(
++            rt,
++            UUID(int=2),
++            label="backup-nonmatching-two",
++        )
++        wrong_household = UUID("ffffffff-ffff-4fff-bfff-ffffffffffff")
++        assert wrong_household != rt.household
++        row_id = "id" if source == "profiles" else "backup_id"
++        sql_marker = (
++            "FROM subjects WHERE household_id=? AND active=1 "
++            if source == "profiles"
++            else "FROM managed_backups WHERE household_id=? "
++        )
++        sql_limit = "LIMIT 17" if source == "profiles" else "LIMIT 257"
++        expected = {
++            ("profiles", "scope"): "invalid profile metadata scope or time",
++            ("profiles", "duplicate"): "search profile order mismatch",
++            ("profiles", "reversed"): "search profile order mismatch",
++            ("backups", "scope"): "search backup household mismatch",
++            ("backups", "duplicate"): "search backup order mismatch",
++            ("backups", "reversed"): "search backup order mismatch",
++        }[(source, fault)]
++        cursors: list[_InjectedSearchCursor] = []
++        injections = 0
++        rollback_events: list[bool] = []
++        real_exec = UnitOfWork.exec_driver_sql
++
++        def mutate(rows: list[Any]) -> list[Any]:
++            assert len(rows) >= 2
++            first, second = rows[:2]
++            assert first[row_id] != second[row_id]
++            if fault == "scope":
++                changed = dict(first)
++                changed["household_id"] = str(wrong_household)
++                assert {key: value for key, value in changed.items() if key != "household_id"} == {
++                    key: value for key, value in first.items() if key != "household_id"
++                }
++                return [changed, *rows[1:]]
++            if fault == "duplicate":
++                return [first, second, second, *rows[2:]]
++            return [second, first, *rows[2:]]
++
++        def execute(
++            self: UnitOfWork,
++            statement: str,
++            parameters: tuple[object, ...] | dict[str, object] = (),
++        ) -> Any:
++            nonlocal injections
++            cursor = real_exec(self, statement, parameters)
++            if sql_marker not in statement or sql_limit not in statement:
++                return cursor
++            assert parameters == (str(rt.household),)
++            injections += 1
++            wrapped = _InjectedSearchCursor(cursor, mutate)
++            cursors.append(wrapped)
++            return wrapped
++
++        def observed_rollback(connection: Any) -> None:
++            del connection
++            rollback_events.append(True)
++
++        result: OwnerSearchView | None = None
++        before_rollbacks = len(rollback_events)
++        sa.event.listen(rt.engine, "rollback", observed_rollback)
++        try:
++            with monkeypatch.context() as scoped:
++                scoped.setattr(UnitOfWork, "exec_driver_sql", execute)
++                with pytest.raises(PermissionError, match="^owner_search_unavailable$") as caught:
++                    result = await rt.reader.search(
++                        rt.context,
++                        OwnerSearchFilter(query=query),
++                    )
++            assert result is None
++            assert injections == 1
++            assert len(cursors) == 1
++            assert cursors[0].closed is True
++            assert cursors[0].underlying.closed is True
++            assert type(caught.value.__cause__) is ValueError
++            assert str(caught.value.__cause__) == expected
++            assert len(rollback_events) == before_rollbacks + 1
++            assert rt.factory._active_owner is None
++
++            recovered = await rt.reader.search(
++                rt.context,
++                OwnerSearchFilter(query="AI"),
++            )
++            assert recovered.results
++            assert rt.factory._active_owner is None
++        finally:
++            sa.event.remove(rt.engine, "rollback", observed_rollback)
++
++
+ async def test_source_enumeration_uses_one_uow_and_never_queries_forbidden_tables(
+     migrated_database: Any, monkeypatch: pytest.MonkeyPatch
+ ) -> None:
+     async with _runtime(migrated_database) as rt:
+         backup_support._insert_complete(rt, uuid4(), label="backup-AI")
+         events: list[str] = []
+         batches: list[list[str]] = []
+         owners: list[Any] = []
+         active: list[str] | None = None
+         real_run = AsyncUnitOfWork.run_sync

@@ -1,0 +1,7 @@
+{
+  "chunk_id": "3d8d62",
+  "wall_time_seconds": 0.474218917,
+  "exit_code": 0,
+  "original_token_count": 260,
+  "output": "--- /private/tmp/tuntun-overview-lifecycle-boundaries.mg3EeB/production-before.py\t2026-09-25 06:09:19\n+++ apps/core/src/tuntun_core/adapters/sqlcipher/owner_overview_snapshots.py\t2026-09-25 06:09:51\n@@ -10,7 +10,7 @@\n \n from tuntun_core.domain.profile import ProfileClass\n from tuntun_core.services.actions.claims import ActionExecutionClaim, ActionExecutionClaimState\n-from tuntun_core.services.storage_time import parse_utc_storage, utc_storage\n+from tuntun_core.services.storage_time import parse_utc_storage\n from tuntun_core.services.transactions.protocols import UnitOfWorkProtocol\n \n _SUBJECT_QUERY = \"\"\"\n@@ -92,8 +92,6 @@\n         result = parse_utc_storage(value)\n     except (TypeError, ValueError) as exc:\n         raise ValueError(\"owner_overview_time_invalid\") from exc\n-    if utc_storage(result) != value:\n-        raise ValueError(\"owner_overview_time_invalid\")\n     return result\n \n \ncfef4432779c75870596942a3170158018ade84604f7739191f300d75bfa1dff  apps/core/src/tuntun_core/adapters/sqlcipher/owner_overview_snapshots.py\n"
+}

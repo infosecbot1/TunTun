@@ -1,0 +1,170 @@
+--- .superpowers/sdd/route-already-released-capture-before/test_search_owned_route_empty_released.py	2026-09-24 12:52:57
++++ tests/integration/search/test_search_owned_route_empty_released.py	2026-09-24 12:55:05
+@@ -12,6 +12,7 @@
+ from tuntun_core.services.search.workflow import InMemoryCitationRegistryManager
+ from tuntun_core.services.storage_time import utc_storage
+ 
++from tests.fixtures.search_route_persistence_capture_probe import run_capture_child
+ from tests.fixtures.search_status_owned import _cursor, _owner, start_deciding
+ from tests.integration.search.test_search_owned_route_capture_authority import (
+     _trace_sql,
+@@ -144,7 +145,24 @@
+ async def test_owned_already_released_unsent_route_removes_only_owned_sources(
+     database, route_clock, catalog, budget_evidence, monkeypatch, consumed
+ ):
+-    async with _real_route(database, route_clock, catalog, budget_evidence) as (
++    await _run_owned_already_released_unsent_route_removes_only_owned_sources(
++        database, route_clock, catalog, budget_evidence, monkeypatch, consumed
++    )
++
++
++async def _run_owned_already_released_unsent_route_removes_only_owned_sources(
++    database,
++    route_clock,
++    catalog,
++    budget_evidence,
++    monkeypatch,
++    consumed,
++    *,
++    capture_evidence=None,
++):
++    async with _real_route(
++        database, route_clock, catalog, budget_evidence, capture_evidence=capture_evidence
++    ) as (
+         owner,
+         route,
+         adapter,
+@@ -166,7 +184,13 @@
+         before = dict(await _snapshot(database))
+         removed = _SourceIds(reservation_id=route.budget_reservation_id, provider_call_id=call_id)
+         await _close_through_actual_cleanup(
+-            database, owner, route, route_clock, monkeypatch, removed_sources=removed
++            database,
++            owner,
++            route,
++            route_clock,
++            monkeypatch,
++            removed_sources=removed,
++            capture_evidence=capture_evidence,
+         )
+         after = dict(await _snapshot(database))
+         assert after["budget_reservations"] == before["budget_reservations"]
+@@ -187,8 +211,30 @@
+                 )
+             )
+             assert selected == ("closing", 4, 0, None)
++        if capture_evidence is not None:
++            capture_evidence["body"] = dict(
++                owner=owner,
++                record=owner.record,
++                slot=owner.record.status,
++                route=route,
++                body_cursor=owner.record.status.cursor,
++                body_phase=owner.record.phase,
++                signals=signals,
++                consumed=consumed,
++                call_id=call_id,
++                removed_sources=removed,
++                before=before,
++                after=after,
++                events=events,
++                selected=selected,
++            )
++            capture_evidence["body_complete"] = True
+ 
+ 
++async def test_owned_already_released_capture_representative(tmp_path):
++    run_capture_child(tmp_path, "already_released_unconsumed")
++
++
+ @pytest.mark.parametrize("stage", ("never_started", "rolled_back_start"))
+ async def test_owned_no_cursor_orphan_receipt_rejects_empty_capture(
+     database, route_clock, catalog, budget_evidence, monkeypatch, stage
+--- .superpowers/sdd/route-already-released-capture-before/search_route_persistence_capture_probe.py	2026-09-24 12:52:57
++++ tests/fixtures/search_route_persistence_capture_probe.py	2026-09-24 12:55:34
+@@ -11,7 +11,12 @@
+ 
+ _ROOT = Path(__file__).resolve().parents[2]
+ _PROBE_ROOTS: list[object] = []
+-_SCENARIOS = ("unsent_unconsumed", "unsent_consumed", "in_flight")
++_SCENARIOS = (
++    "unsent_unconsumed",
++    "unsent_consumed",
++    "in_flight",
++    "already_released_unconsumed",
++)
+ 
+ 
+ def run_capture_child(tmp_path, scenario):
+@@ -77,6 +82,18 @@
+ 
+     assert scenario in _SCENARIOS
+     consumed = scenario == "unsent_consumed"
++    already_released = scenario == "already_released_unconsumed"
++    if already_released:
++        from tests.integration.search import test_search_owned_route_empty_released as caller_module
++        from tests.integration.search.test_search_owned_route_empty_released import (
++            _run_owned_already_released_unsent_route_removes_only_owned_sources as run_released,
++        )
++
++        assert (
++            caller_module._close_through_actual_cleanup is persistence._close_through_actual_cleanup
++        )
++    else:
++        caller_module = persistence
+     context = _database_at(root)
+     database = await context.__aenter__()
+     (custody,) = [item for item in _DATABASE_CUSTODY if item["factory"] is database.factory]
+@@ -106,7 +123,7 @@
+     )
+     _database_roots(database, custody, engine, pool, factory, lease)
+     assert database.additional_cleanup_tasks == database.additional_cleanup_errors == []
+-    saved_helper = persistence._close_through_actual_cleanup
++    saved_helper = caller_module._close_through_actual_cleanup
+ 
+     def require_graph():
+         capture = evidence["capture"]
+@@ -338,9 +355,19 @@
+     with pytest.MonkeyPatch.context() as patch:
+         observed = _observe_native_tasks(patch, native_evidence)
+         _PROBE_ROOTS.append(observed)
+-        patch.setattr(persistence, "_close_through_actual_cleanup", observe_helper)
++        patch.setattr(caller_module, "_close_through_actual_cleanup", observe_helper)
+         try:
+-            if scenario == "in_flight":
++            if already_released:
++                await run_released(
++                    database,
++                    clock,
++                    catalog.__wrapped__(),
++                    budget_evidence.__wrapped__(clock),
++                    patch,
++                    consumed,
++                    capture_evidence=evidence,
++                )
++            elif scenario == "in_flight":
+                 await run_in_flight(
+                     database,
+                     clock,
+@@ -384,7 +411,20 @@
+             assert body["signals"] is evidence["route_fixture"]["signals"]
+             assert body["signals"] == ["search_route_revocation"]
+             assert body["body_cursor"] is slot.cursor and body["body_phase"] == "CLOSED"
+-            if scenario == "in_flight":
++            if already_released:
++                assert body["consumed"] is consumed is False and details["wrong_owner"] is False
++                assert body["removed_sources"] is details["removed_sources"]
++                assert body["call_id"] is body["removed_sources"].provider_call_id is None
++                assert body["removed_sources"].reservation_id == body["route"].budget_reservation_id
++                for table in ("budget_reservations", "provider_calls", "cost_ledger"):
++                    assert body["before"][table] == body["after"][table]
++                assert len(body["events"]) == 1
++                assert body["events"][0].revoked_route_authorization_ids == (
++                    body["route"].route_authorization_id,
++                )
++                assert body["selected"] == ("closing", 4, 0, None)
++                assert slot.cursor.revision == 4 and slot.cursor.phase == "closing"
++            elif scenario == "in_flight":
+                 assert details["wrong_owner"] is False and details["removed_sources"] is None
+                 assert body["before"] == body["after"]
+                 assert slot.cursor.revision == 3 and slot.cursor.phase == "reserved"

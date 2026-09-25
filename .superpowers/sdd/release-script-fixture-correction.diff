@@ -1,0 +1,236 @@
+--- a/tests/acceptance/test_release_action_approval.py
++++ b/tests/acceptance/test_release_action_approval.py
+@@ -47,6 +47,7 @@
+     _OWNER_PASSKEY_SECRET,
+     _build_environment,
+     _seed_owner_authority,
++    head_sqlcipher_engine as head_sqlcipher_engine,
+ )
+ 
+ VERSION = "0.1.0-beta.1"
+@@ -123,10 +124,10 @@
+ 
+ 
+ def test_family_review_verifier_reopens_persisted_owner_passkey_receipt(
+-    migrated_sqlcipher_engine: Any,
++    head_sqlcipher_engine: Engine,
+ ) -> None:
+     draft = _family_review_draft()
+-    state = asyncio.run(_executed_release_authority(migrated_sqlcipher_engine.engine, draft))
++    state = asyncio.run(_executed_release_authority(head_sqlcipher_engine, draft))
+     try:
+         assert (
+             state.verifier.commitment(
+@@ -152,10 +153,10 @@
+ 
+ 
+ def test_family_review_verifier_fails_closed_on_substituted_state(
+-    migrated_sqlcipher_engine: Any,
++    head_sqlcipher_engine: Engine,
+ ) -> None:
+     draft = _family_review_draft()
+-    state = asyncio.run(_executed_release_authority(migrated_sqlcipher_engine.engine, draft))
++    state = asyncio.run(_executed_release_authority(head_sqlcipher_engine, draft))
+     wrong_binding = state.proposal.validated.binding.model_copy(update={"idempotency_key": uuid4()})
+     try:
+         with pytest.raises(PermissionError, match="release action receipt"):
+@@ -174,12 +175,12 @@
+ 
+ 
+ def test_family_review_verifier_requires_current_candidate_and_owner_chain(
+-    migrated_sqlcipher_engine: Any,
++    head_sqlcipher_engine: Engine,
+ ) -> None:
+     draft = _family_review_draft()
+     wrong_candidate_state = asyncio.run(
+         _executed_release_authority(
+-            migrated_sqlcipher_engine.engine,
++            head_sqlcipher_engine,
+             draft,
+             current_candidate=("0.1.0-other", COMMIT),
+         )
+@@ -196,13 +197,13 @@
+ 
+     current_owner_state = asyncio.run(
+         _executed_release_authority(
+-            migrated_sqlcipher_engine.engine,
++            head_sqlcipher_engine,
+             _family_review_draft(reviewed_stage_sha256="c" * 64),
+             seed_owner=False,
+         )
+     )
+     try:
+-        with migrated_sqlcipher_engine.engine.begin() as connection:
++        with head_sqlcipher_engine.begin() as connection:
+             connection.exec_driver_sql("DELETE FROM current_owner_authority")
+         with pytest.raises(PermissionError, match="release action receipt"):
+             current_owner_state.verifier.verify_owner(
+@@ -217,7 +218,7 @@
+ @pytest.mark.parametrize("draft", ("family", "p1r0"))
+ @pytest.mark.parametrize("fault", ("provider", "reason"))
+ def test_verifier_requires_exact_execution_provider_and_action_reason(
+-    migrated_sqlcipher_engine: Any,
++    head_sqlcipher_engine: Engine,
+     draft: str,
+     fault: str,
+ ) -> None:
+@@ -229,7 +230,7 @@
+     )
+     state = asyncio.run(
+         _executed_release_authority(
+-            migrated_sqlcipher_engine.engine,
++            head_sqlcipher_engine,
+             release_draft,
+             provider_name=(
+                 "other_external_services" if fault == "provider" else "phase1_external_services"
+@@ -249,10 +250,10 @@
+ 
+ 
+ def test_family_review_verifier_close_is_idempotent_and_fail_closed_after_close(
+-    migrated_sqlcipher_engine: Any,
++    head_sqlcipher_engine: Engine,
+ ) -> None:
+     state = asyncio.run(
+-        _executed_release_authority(migrated_sqlcipher_engine.engine, _family_review_draft())
++        _executed_release_authority(head_sqlcipher_engine, _family_review_draft())
+     )
+ 
+     state.verifier.close()
+@@ -267,10 +268,10 @@
+ 
+ 
+ def test_family_review_approval_service_uses_execution_consumed_at_not_wall_clock(
+-    migrated_sqlcipher_engine: Any,
++    head_sqlcipher_engine: Engine,
+ ) -> None:
+     draft = _family_review_draft()
+-    state = asyncio.run(_executed_release_authority(migrated_sqlcipher_engine.engine, draft))
++    state = asyncio.run(_executed_release_authority(head_sqlcipher_engine, draft))
+     service = PersistedFamilyReviewApprovalService(
+         _FamilyReviewActionFlow(
+             ReleaseActionExecution(
+@@ -293,10 +294,10 @@
+ 
+ 
+ def test_p1r0_verifier_reopens_persisted_owner_passkey_receipt_async(
+-    migrated_sqlcipher_engine: Any,
++    head_sqlcipher_engine: Engine,
+ ) -> None:
+     draft = _p1r0_draft()
+-    state = asyncio.run(_executed_release_authority(migrated_sqlcipher_engine.engine, draft))
++    state = asyncio.run(_executed_release_authority(head_sqlcipher_engine, draft))
+     auth = asyncio.run(_verify_p1r0_and_close(state))
+ 
+     assert auth.subject_id == state.proposal.validated.binding.subject_id
+@@ -305,10 +306,10 @@
+ 
+ 
+ def test_p1r0_approval_service_uses_execution_consumed_at_not_wall_clock(
+-    migrated_sqlcipher_engine: Any,
++    head_sqlcipher_engine: Engine,
+ ) -> None:
+     draft = _p1r0_draft()
+-    state = asyncio.run(_executed_release_authority(migrated_sqlcipher_engine.engine, draft))
++    state = asyncio.run(_executed_release_authority(head_sqlcipher_engine, draft))
+     service = PersistedP1R0ApprovalService(
+         _P1R0ActionFlow(
+             ReleaseActionExecution(
+@@ -329,10 +330,10 @@
+ 
+ 
+ def test_verifier_aclose_after_sync_verify_does_not_reenter_runner(
+-    migrated_sqlcipher_engine: Any,
++    head_sqlcipher_engine: Engine,
+ ) -> None:
+     draft = _family_review_draft()
+-    state = asyncio.run(_executed_release_authority(migrated_sqlcipher_engine.engine, draft))
++    state = asyncio.run(_executed_release_authority(head_sqlcipher_engine, draft))
+ 
+     state.verifier.verify_owner(
+         state.receipt.receipt_id,
+--- a/tests/acceptance/test_release_ceremony_family_actions.py
++++ b/tests/acceptance/test_release_ceremony_family_actions.py
+@@ -1,6 +1,7 @@
+ from __future__ import annotations
+ 
+ import asyncio
++import base64
+ import json
+ from datetime import UTC, datetime, timedelta
+ from hashlib import sha256
+@@ -9,6 +10,7 @@
+ from uuid import UUID
+ 
+ import pytest
++from sqlalchemy.engine import Engine
+ from tuntun_contracts.policy import AssuranceLevel
+ from tuntun_core.domain.profile import ConsentPurpose, ConsentReceipt
+ 
+@@ -36,8 +38,10 @@
+ )
+ from tests.integration.actions.test_external_execution import (
+     _OWNER_PASSKEY_SECRET,
++    _SQLCIPHER_KEY,
+     _build_environment,
+     _seed_owner_authority,
++    head_sqlcipher_engine as head_sqlcipher_engine,
+ )
+ 
+ VERSION = "0.1.0-beta.1"
+@@ -265,9 +269,19 @@
+ 
+ def test_production_composition_executes_and_reopens_family_and_p1r0_actions(
+     tmp_path: Path,
+-    migrated_sqlcipher_engine: object,
++    head_sqlcipher_engine: Engine,
+ ) -> None:
+-    engine = migrated_sqlcipher_engine.engine
++    engine = head_sqlcipher_engine
++    with engine.connect() as connection:
++        database_rows = (
++            connection.exec_driver_sql("PRAGMA database_list").mappings().all()
++        )
++    main_database_paths = [
++        Path(str(row["file"])) for row in database_rows if row["name"] == "main"
++    ]
++    if len(main_database_paths) != 1:
++        raise AssertionError("expected exactly one main SQLCipher database")
++    database_path = main_database_paths[0]
+     household_id, subject_id, session_id = _seed_owner_authority(engine)
+     environment = _build_environment(engine, action_authorities_installed=True)
+     asyncio.run(_provision_owner_passkey(environment, household_id, subject_id))
+@@ -289,16 +303,31 @@
+         tmp_path,
+         keys,
+         registry_path=registry_path,
+-        database_path=Path(str(engine.url.database)),
++        database_path=database_path,
+         passkey_response_path=passkey_path,
+         household_id=household_id,
+         subject_id=subject_id,
+         session_id=session_id,
+     )
+     raw = json.loads(config_path.read_bytes())
++    secret_path = Path(raw["secret_provider"]["path"])
++    secrets = json.loads(secret_path.read_bytes())
++    secrets["secrets"].append(
++        {
++            "service": "tuntun.database",
++            "account": "root-v1",
++            "value_b64": base64.b64encode(_SQLCIPHER_KEY).decode("ascii"),
++        }
++    )
++    secret_path.write_bytes(canonical(secrets))
+     common = {
+         "kind": "local_passkey_sqlite",
+-        "database": {"kind": "sqlite", "path": str(engine.url.database)},
++        "database": {
++            "kind": "sqlcipher",
++            "path": str(database_path),
++            "key_service": "tuntun.database",
++            "key_account": "root-v1",
++        },
+         "household_id": str(household_id),
+         "subject_id": str(subject_id),
+         "session_id": str(session_id),
+

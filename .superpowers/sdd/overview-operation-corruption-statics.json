@@ -1,0 +1,23 @@
+{
+  "ruff": {
+    "chunk_id": "8b5066",
+    "wall_time_seconds": 0.543339167,
+    "exit_code": 0,
+    "original_token_count": 5,
+    "output": "All checks passed!\n"
+  },
+  "format": {
+    "chunk_id": "f5c4e1",
+    "wall_time_seconds": 0.284528667,
+    "exit_code": 0,
+    "original_token_count": 7,
+    "output": "1 file already formatted\n"
+  },
+  "ast": {
+    "chunk_id": "52e909",
+    "wall_time_seconds": 0.353358,
+    "exit_code": 0,
+    "original_token_count": 43,
+    "output": "All 67 untouched top-level nodes identical; all original assertions/decorators/SQL/commit/rollback/raises preserved; no await in observed synchronous corruption windows\n"
+  }
+}

@@ -1,0 +1,38 @@
+[
+  {
+    "path": "apps/core/src/tuntun_core/adapters/sqlcipher/memory_approval_locators.py",
+    "sha256": "3338714442fe305d75b3b09deca3468904964f83e13f3fc1cb2ecd43f5d4f0eb"
+  },
+  {
+    "path": "apps/core/src/tuntun_core/api/memory_action_mapper.py",
+    "sha256": "f19bb280bb6ea24d04c9ceb3165d18dc277b1bb2af4acf7940ad52a758bb670d"
+  },
+  {
+    "path": "apps/core/src/tuntun_core/api/memory_review.py",
+    "sha256": "46e767f491da6d06c31bd73ab9654389be7e914b1db75611b03c4b9901da269e"
+  },
+  {
+    "path": "apps/core/src/tuntun_core/api/mutations.py",
+    "sha256": "56271f7acc1180238e3fed22647066a3da8d50c4bcf538ec862df56b58f03813"
+  },
+  {
+    "path": "apps/core/src/tuntun_core/bootstrap/owner_mutations.py",
+    "sha256": "2bbd89440f55870ca7390dd9f42493843fe8fbdc33596978dac0aa6d4f8426df"
+  },
+  {
+    "path": "tests/integration/storage/test_owner_memory_mutations.py",
+    "sha256": "80ee1181baccb67f101ff24eb10bd5448acbe23d4dfdd8043bfa2af19c58fdff"
+  },
+  {
+    "path": "tests/unit/api/test_memory_action_mapper.py",
+    "sha256": "129745c17980e11a3d766559f6401735abf083792fb0078e748c2be07d9857e6"
+  },
+  {
+    "path": "tests/unit/api/test_owner_mutation_coordinator.py",
+    "sha256": "3c8699285ef6a109a6708e45e2c62f1c07afd14238703d99078b5a25b7607944"
+  },
+  {
+    "path": "tests/integration/storage/test_owner_profile_mutations.py",
+    "sha256": "cf6b6dda220e842379719b3453922802d4ec75a598609308347b5ec82c89f000"
+  }
+]

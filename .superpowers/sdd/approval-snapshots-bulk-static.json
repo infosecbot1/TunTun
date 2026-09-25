@@ -1,0 +1,25 @@
+{
+  "initial": [
+    {
+      "chunk_id": "b5fd05",
+      "wall_time_seconds": 0.285840125,
+      "exit_code": 0,
+      "original_token_count": 64,
+      "output": "{\"exact_reviewed_proposal_ast\": true, \"original_bulk_sql_regions_exact\": 5, \"original_assertions_preserved\": 12, \"ValueError_scopes\": 4, \"unchanged_top_level_nodes\": 62, \"target_sha256\": \"f333a3c2c0d111dbba3ba017a6e7a744e94c7381f93087a880891ac338e40bcb\"}\n"
+    },
+    {
+      "chunk_id": "167058",
+      "wall_time_seconds": 0.184943958,
+      "exit_code": 1,
+      "original_token_count": 133,
+      "output": "E501 Line too long (102 > 100)\n    --> tests/integration/storage/test_owner_approval_snapshots.py:1392:101\n     |\n1390 |                 )\n1391 |                 connection.exec_driver_sql(\n1392 |                     \"UPDATE action_proposals SET status='executed',execution_receipt_id=? WHERE id=?\",\n     |                                                                                                     ^^\n1393 |                     (str(receipt), str(original.key.request_id)),\n1394 |                 )\n     |\n\nFound 1 error.\n"
+    }
+  ],
+  "final": {
+    "chunk_id": "3a672d",
+    "wall_time_seconds": 0.245503125,
+    "exit_code": 0,
+    "original_token_count": 75,
+    "output": "{\"exact_reviewed_proposal_ast\": true, \"original_bulk_sql_regions_exact\": 5, \"original_assertions_preserved\": 12, \"ValueError_scopes\": 4, \"unchanged_top_level_nodes\": 62, \"target_sha256\": \"1ada4e4df7a1c19e77d06bc99d10124f22bb971dc6a398efd02b188dbee6044e\"}\nAll checks passed!\n1 file already formatted\n"
+  }
+}

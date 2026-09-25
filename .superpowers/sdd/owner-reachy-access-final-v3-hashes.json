@@ -1,0 +1,166 @@
+[
+  {
+    "path": "apps/admin/src/api/generated/admin-v1.ts",
+    "sha256": "6d544466c0f7d90f991a35fe3f0aabc44792df6798a4c479e9464030f581e2b3"
+  },
+  {
+    "path": "apps/admin/src/api/owner-console-client.test.ts",
+    "sha256": "c1b1a5abcf48202d9464b40bc7951bfe84a2615fc34da62daefa90e2a3c74b5d"
+  },
+  {
+    "path": "apps/admin/src/api/owner-console-client.ts",
+    "sha256": "bd86e3312ec4bf5d8e9519133506cb6e990162cc5818aa1a97aaa34f064fa62e"
+  },
+  {
+    "path": "apps/admin/src/app.test.tsx",
+    "sha256": "f126970f7d4e582e843fc17756bb1606b7691cdb89e48e9fa65df318f2458fee"
+  },
+  {
+    "path": "apps/admin/src/app.tsx",
+    "sha256": "2e82ff754f249add4f620574113bdee00e281e26c93a7fc34e8c168ec45997f2"
+  },
+  {
+    "path": "apps/admin/src/i18n.ts",
+    "sha256": "b3ce1a2222ceb011776ddd445cc06b168bab5424c8e11cbf6eaf167e21549d5e"
+  },
+  {
+    "path": "apps/admin/src/operational-status-cards.test.tsx",
+    "sha256": "4b04c05ea466650d11fd7d200330cf9485e1710f199dcacf61a716dd0f8bff6f"
+  },
+  {
+    "path": "apps/admin/src/operational-status-cards.tsx",
+    "sha256": "0d5f26dba055d6f69daa698ff7f5f8da4e1e23d89dd09d727adcd78660fade68"
+  },
+  {
+    "path": "apps/core/src/tuntun_core/adapters/sqlcipher/owner_reachy_access_views.py",
+    "sha256": "dc799e69348137e4c5e6d86073ca59d6384c6348619ca4c49f8a4bdd44f8635f"
+  },
+  {
+    "path": "apps/core/src/tuntun_core/api/operational_read_dtos.py",
+    "sha256": "c08a51f0f44d9b4273a0a10b3fd15b0dd53a1162fd6e73ffdf3bbbcef8d82bfc"
+  },
+  {
+    "path": "apps/core/src/tuntun_core/api/owner_app.py",
+    "sha256": "6552a68032f5360691907628f7be2968ea0352a89b6b94f5e183705f6adff0e0"
+  },
+  {
+    "path": "apps/core/src/tuntun_core/api/owner_dto_registry.py",
+    "sha256": "17c805d145379c8edf175ef4cc4b4bd845b2b0db4fbaf6fbf73bdd1758b00374"
+  },
+  {
+    "path": "apps/core/src/tuntun_core/api/owner_reads.py",
+    "sha256": "67c9a6e52f0ace4d43c968d7c3afd4971528e945d96b39d108e1d138c8a39505"
+  },
+  {
+    "path": "apps/core/src/tuntun_core/api/route_contract.py",
+    "sha256": "ae99cc30ce0dcd314afbfb6a52598fc17902a70eea3ede1b3c748b1d402c9efc"
+  },
+  {
+    "path": "apps/core/src/tuntun_core/api/routes/owner_reads.py",
+    "sha256": "1addf6288767778390d7715d92cd5d62514bf830a0b69fe2d5c8852431df3d2e"
+  },
+  {
+    "path": "apps/core/src/tuntun_core/bootstrap/container.py",
+    "sha256": "faf7792e821bab4d1b37f45f224c938463f61635e0116b2796bb4eb2ebc9e44d"
+  },
+  {
+    "path": "apps/core/src/tuntun_core/bootstrap/owner_mutations.py",
+    "sha256": "8e866955d5ec9c26f1097b3a25cc75da406f9eb855426e8191d6be5b350f4d6c"
+  },
+  {
+    "path": "apps/core/src/tuntun_core/bootstrap/owner_reachy_access_sources.py",
+    "sha256": "da477051fbf84a74bceec57e1cb039c338e20b74e813d7fb975ff15a0d995251"
+  },
+  {
+    "path": "apps/core/src/tuntun_core/bootstrap/owner_read_views.py",
+    "sha256": "81864111be4788616b9a0d48e92b22ea5880c4405447b99ee2ba196730eed55c"
+  },
+  {
+    "path": "docs/superpowers/plans/2026-09-21-owner-reachy-access-reads.md",
+    "sha256": "3f09cf228aefb5cd68317f3c720f14d76073d194bee5bb4336fb48d3598bb974"
+  },
+  {
+    "path": "docs/superpowers/specs/2026-09-21-owner-reachy-access-read-design.md",
+    "sha256": "2dc1187956f50368fa4df5b1546c4007b11581305fa0ae362cc1d44b109d2284"
+  },
+  {
+    "path": "packages/contracts/openapi/admin-v1.yaml",
+    "sha256": "8058f8298fda68f17022008be683626ce62c162a0249663f499d9989021fb831"
+  },
+  {
+    "path": "tests/contract/test_owner_api_contract.py",
+    "sha256": "d465217f4723c4dfe07c95cdefa3765c125a1747f0051c72acea5a8bbd9f93f3"
+  },
+  {
+    "path": "tests/contract/test_owner_operational_dtos.py",
+    "sha256": "26b4c0ca56d6b535a66d3d935ad499358ee2ee59c3e37de8ed649ee5e932e6cb"
+  },
+  {
+    "path": "tests/contract/test_owner_operational_read_dtos.py",
+    "sha256": "9d19163093202fc18cb930cbe6be1210637190564e1addfd86e690f1d17a2baa"
+  },
+  {
+    "path": "tests/e2e/admin-a11y-localization.spec.ts",
+    "sha256": "d6284c5ef96e0b77c71b97af66e9f815eb5d601bbb1c2a6e25cd4e7e0c7398f4"
+  },
+  {
+    "path": "tests/e2e/admin-a11y-localization.spec.ts-snapshots/reference-owner-route-states-chromium-darwin.txt",
+    "sha256": "f8e0a93df96741a189db99519838d16b9357b508ec96983d4a3b4a751fe27405"
+  },
+  {
+    "path": "tests/e2e/phase1-management.spec.ts",
+    "sha256": "23ceefb0704f01f85e5f8c69f008216c9cae9e80c5e3ba72018e6f5409f0ae45"
+  },
+  {
+    "path": "tests/e2e/privacy-access.spec.ts",
+    "sha256": "a31a5be237a9c3d24887e480cd0c9eac731ab2b92b2641ac2fbae8de22a79ea9"
+  },
+  {
+    "path": "tests/integration/api/test_owner_app_composition.py",
+    "sha256": "e798fcecb62489082bd578174a0d99ed7db037a951111b250d62417ae140e124"
+  },
+  {
+    "path": "tests/integration/reachy/test_production_composition.py",
+    "sha256": "806456b1571d53419c7fa56135d4a0819e445b9d6aa00820dd887ddfb36a5582"
+  },
+  {
+    "path": "tests/integration/storage/test_owner_memory_mutations.py",
+    "sha256": "fa1760a168a434889eb57a9fb9eb2958f975789bc0d68a94268734229dbfd8fc"
+  },
+  {
+    "path": "tests/integration/storage/test_owner_profile_mutations.py",
+    "sha256": "786161f7579bc0b1c6330f1ba360790741ffaf7952147a5136decc633203d88a"
+  },
+  {
+    "path": "tests/integration/storage/test_owner_profile_results.py",
+    "sha256": "2955ffd550532c2290a01babc52bb91daed70ab5668b71072667986d622923b5"
+  },
+  {
+    "path": "tests/integration/storage/test_owner_reachy_access_views.py",
+    "sha256": "210681326813bd272ff9bc43d3181c3a3e53498c30495a728d8c726aeed381f9"
+  },
+  {
+    "path": "tests/integration/storage/test_owner_read_runtime.py",
+    "sha256": "4b11e28eebf134e1dc8f7e656bd4ee1b5136748dbd5657f7e713f41869076513"
+  },
+  {
+    "path": "tests/integration/test_owner_provider_budget_http.py",
+    "sha256": "3a89f1df149134ab51fa4fc64a258bceca0d225d16609f443d802fa8b211c680"
+  },
+  {
+    "path": "tests/integration/test_owner_reachy_access_http.py",
+    "sha256": "0b34bb80050a200c6a4b73bbbcbfad5c9b5fce2d91230047bad8c0da102d78aa"
+  },
+  {
+    "path": "tests/unit/api/test_owner_profile_composition.py",
+    "sha256": "0ba6370977ac478911435214e150d2dd10bd9d0f2b1c5aced85054617087a806"
+  },
+  {
+    "path": "tests/unit/api/test_owner_reachy_access_sources.py",
+    "sha256": "9ea428a36c99ac072257cdaf3c5a534277371b9802189f193d045df0a64515a5"
+  },
+  {
+    "path": "tests/unit/api/test_owner_read_composition.py",
+    "sha256": "2a9d777c3caaac820794795c8863b51c0886ebbe590766745e669dda245f09d5"
+  }
+]

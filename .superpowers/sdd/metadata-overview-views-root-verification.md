@@ -1,0 +1,20 @@
+# Owner overview views ROOT verification
+
+PROGRESS, goal ACTIVE/incomplete. All18originaldefinitions/75originalcases pass on frozen sourcefce4a44192a4f5c30b7564489aabf14bac4d73263e70aa90510f30c53076d36e/29271chars in THREE DISJOINT SERIAL selections:
+- ordinary13defs45cases: ac6676 exit0,45passed35.85s,session38285 terminal.
+- real preparation1def6cases: c243a5 exit0,6passed6.44s,session1541 terminal.
+- cleanup/cancellation/timing4defs24cases:320bf6 exit0,24passed18.61s,session36189 terminal.
+Eachrun retains2knownwarnings. They total75distinctcases; there is no containing single75run and no170casefullsuite run. Previous95 source46pins unchanged but thatselection was NOT rerun after thisviewssuccessor. No overlapping countaddition. No ROOTnative runtime live.
+
+Only overviewviews changedee319387/24436→fce4a441/29271. Exactcompletecorrectedproposal c0e877ad fence equals wholefile includingnewline; no formatter changes. Beforeimage/private/tmp/tuntun-overview-views.fb5zFj/before.py. Sourcebaseline50pins75c09a allmatch. Ruff31a2da/format0c425c/ASTed228e all0: original18names/75literalcases/16paramdecorators/30assertions +2actualcommitreleaseasserts; alloriginalimports/_reader/SQL/raises/wait/cancel/gather predicates/recordassignments preserved. Fullsource/original/reader/helpers/binder/clock read e47262/415432/a43059/c79cd2/1ee684/67ed4a/c9ea24.
+Independentproposalreview267cac01 ROOTdcf9a6 ACCEPT; appliedreview9014b6ba ROOT859081 ACCEPT.
+
+Source-review defectR1 fixed beforeapplication:12independentlocalpatchcontexts restoreclock/class/authority/source hooks AFTERactualtaskssettle BEFOREacceptedfixturefinalizer; sharedfixturepatches untouched. Directactualreader/holder tasks trackedandsettled; 3s/5sgates unchanged. Realrollback/workerclose precedesinjectedfault andactual terminalproof required. Sameclock validadvance, scopedinvalidnow values, no syntheticreleaseflag.
+
+ROOTauthorizedminorinternalsetupchoiceA actualaction_repository_facades()["action_proposals"].bind(sameownedoriginal), actualproposal+preparedwriters/currentadminvalidation/onecommit. Sixpositivepending1-beforeboundarydenial casespassed; no reopenedregistry/newfactory/authoritysuccessmock. Asyncsignedreceipt helpernowawaited directly, profileSQLhelperwrappedseparately; all10receiptargumentexpressions/originalSQL/30assessments/5,4counts remain. Syntheticfixturedata notgenuinefamily/WebAuthnclaim.
+
+Fresh50pins83aa7a,49unchanged/overviewviewsonlydelta. Fullbuilderunchanged38expressions21files,accepted1 outstanding37/20. All18defs75nowacceptedmetadataalias; sharedlegacy metadata_runtime alias remains in snapshots for14defs37cases, andClock/profileuserselsewhere remain. Do notdelete sharedsupport orclaimfullnative/builders closed.
+
+Existing.venv/180sprocessgroupsupervisor/512MiBfloor/max2groups/nativealone/nobytecode/nocache/unique/private/tmp/tuntun-overview-views.fb5zFj. Diskfluctuates:859081852648KiB(~833MiB), later5da0721,097,892KiB(~1.05GiB),abovefloor. Four task-local scratchdirectories total18,944KiB bydu5da072; no deletion or cleanup. No Gitwrite/install/network/listener/installedDB/credentials/VPN/robot/newowner/reopen/transfer/manualnativecleanup/quarantineclear. Prefix metadata-overview-views-* has3launch+terminal/statics/pins/diff/partitionnodes/reviews. Independentexecutionaudit38cac87a ACCEPT, ROOT complete read2c1c51. Fresh50pins855532 allmatch/inventory8e8d18 exact; all3disjointpartitions verified, no further runtime needed for bounded75claim. Fourcheckpoints closed.
+
+Nextoperationcorruption3 proposal979e6804 SOURCEONLY/UNAPPLIED. ROOTminorTESTONLYchoiceapproved afterrealhelperreads: existingobservedsyncconnection forwholeoriginalPRAGMA/rollback/readbackwindow (notasyncoriginal), actualsameoriginalfacadeattachment andexistingcustodyadminseed. Independentproposalreviewebb46966 ACCEPT, ROOTcb8d84; no application/nativeexecution yet and no newowner/nativehandletransfer. Fullcontrolledsearch/GateB/installedaudio-Reachy-Stop/Phase1 remains incomplete. No ETA/percent claimed.

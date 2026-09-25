@@ -1,0 +1,32 @@
+[
+  {
+    "exec_command": {
+      "cmd": "bounded() {\n  .venv/bin/python -c '\nimport os, signal, subprocess, sys\ndef interrupted(signum, frame):\n    raise KeyboardInterrupt\nsignal.signal(signal.SIGTERM, interrupted)\nchild_env = dict(os.environ, TMPDIR=\"/private/tmp\", PYTHONDONTWRITEBYTECODE=\"1\")\nchild = subprocess.Popen(sys.argv[1:], start_new_session=True, env=child_env)\ntry:\n    result = child.wait(timeout=180)\nexcept BaseException:\n    try:\n        os.killpg(child.pid, signal.SIGKILL)\n    except ProcessLookupError:\n        pass\n    child.wait(timeout=10)\n    raise\nraise SystemExit(result)\n' \"$@\"\n}\n\nbounded .venv/bin/pytest -p no:cacheprovider -q tests/integration/budget/test_expiry_reconciliation.py::test_competing_core_process_lease_blocks_before_recovery tests/integration/budget/test_expiry_reconciliation.py::test_core_process_lease_rejects_unsafe_parent_mode tests/integration/budget/test_expiry_reconciliation.py::test_core_process_lease_rejects_unsafe_existing_lock_file_mode tests/integration/budget/test_expiry_reconciliation.py::test_core_process_lease_rejects_symlink_lock_file tests/integration/budget/test_expiry_reconciliation.py::test_failed_start_cleanup_uses_task_fallback_and_releases_process_lease tests/integration/budget/test_expiry_reconciliation.py::test_cancelled_start_cleanup_uses_task_fallback_and_observes_startup_work tests/integration/budget/test_expiry_reconciliation.py::test_stop_cleanup_uses_task_fallback_to_join_live_start_before_lease_release tests/integration/budget/test_expiry_reconciliation.py::test_stop_cleanup_uses_task_fallback_to_join_live_worker_before_lease_release tests/integration/budget/test_expiry_reconciliation.py::test_cleanup_task_construction_failure_fails_closed_without_coroutine_warning",
+      "workdir": "/Users/smishra9/Applications/funProj/Projec_TunTun/Project_TunTun/.worktrees/live-cloud-production-composition",
+      "yield_time_ms": 1000,
+      "max_output_tokens": 5000
+    },
+    "result": {
+      "chunk_id": "ceec70",
+      "wall_time_seconds": 1.001755042,
+      "session_id": 41357,
+      "original_token_count": 0,
+      "output": ""
+    }
+  },
+  {
+    "write_stdin": {
+      "session_id": 41357,
+      "chars": "",
+      "yield_time_ms": 1000,
+      "max_output_tokens": 5000
+    },
+    "result": {
+      "chunk_id": "d85245",
+      "wall_time_seconds": 0.000015,
+      "exit_code": 0,
+      "original_token_count": 303,
+      "output": ".........                                                                [100%]\n=============================== warnings summary ===============================\n.venv/lib/python3.12/site-packages/langgraph/checkpoint/base/__init__.py:17\n  /Users/smishra9/Applications/funProj/Projec_TunTun/Project_TunTun/.worktrees/live-cloud-production-composition/.venv/lib/python3.12/site-packages/langgraph/checkpoint/base/__init__.py:17: LangChainPendingDeprecationWarning: The default value of `allowed_objects` will change in a future version. Pass an explicit value (e.g., allowed_objects='messages' or allowed_objects='core') to suppress this warning.\n    from langgraph.checkpoint.serde.jsonplus import JsonPlusSerializer\n\n.venv/lib/python3.12/site-packages/_pytest/config/__init__.py:833\n  /Users/smishra9/Applications/funProj/Projec_TunTun/Project_TunTun/.worktrees/live-cloud-production-composition/.venv/lib/python3.12/site-packages/_pytest/config/__init__.py:833: PytestAssertRewriteWarning: Module already imported so cannot be rewritten; tests.fixtures.provider_routes\n    self.import_plugin(import_spec)\n\n-- Docs: https://docs.pytest.org/en/stable/how-to/capture-warnings.html\n9 passed, 2 warnings in 0.25s\n"
+    }
+  }
+]

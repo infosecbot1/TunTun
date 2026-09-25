@@ -1,0 +1,41 @@
+# Cleanup failure/cancellation model: independent source review
+
+**SPEC ACCEPT; QUALITY ACCEPT for revised model `0718f0d5…`.** The narrow model-assertion finding below is resolved by the amendment recorded at the end. Historical findings/evidence are retained; native/production-custody and outer-canonical verification remain outside this model review.
+
+Read the complete 356-line model `/private/tmp/tuntun-views-concurrency.dzudZp/model-cleanup.py`, SHA `fe0f3db007cf88cc2826b369c2a05a5d6a98732b28a52cdf03a78084850f2588`, complete revised proposal `9bd25842649c3703f4f2e62b399e2a3c4c3eff71dd00525900f8df639f8e6388`, and proposal review `4d8016c6…`. No execution by this reviewer.
+
+## Historical narrow finding: incomplete combined-failure retention oracle (resolved)
+
+The dedicated `controller wrongmessage matchingnote proof` scenario correctly checks exact C identity, O's diagnostic identity and failed-worker registration retention. However, it does not check the actual S object is retained in custody errors, or assert C receives both `cleanup_reader_operation_secondary:` and `owner_lockout_worker_cleanup_unresolved:` notes. That scenario uses `early_reader`, not `entered_error`, so the existing controller/proof note assertion does not cover it. Wrong-message O+S cases assert S's secondary-note prefix on O, but also lack a direct S identity-retention check.
+
+This is a model verification gap, not evidence that the extracted actual helper loses S: source inspection shows its `errors.append(cleanup)` and helper note still execute. The proposal review specifically required actual S retention/notes in the wrong-message O+S and C+O+S scenarios to close its earlier P2. Add model-only assertions that `reader_proof` cases retain `self.S` by identity in `custody["errors"]`, and the dedicated C+wrong-message/matching-note+S case has both note prefixes on `self.C`. Then rerun the same bounded matrix; no new scenario, proposal edit or source change is necessary.
+
+## Coverage otherwise accepted
+
+- Extracts the entire nested exercise, not just a lookalike reducer: actual proposal rollback/exit injections, cancellation rescue/note code, reader/probe controllers, outcome classifier and original pytest oracles execute together. Actual `_tracked_worker` and `_settle_worker` are extracted from source.
+- All three normal branches use real tasks/events. Trace checks distinguish rollback request followed by genuine fake-original exit (without calling the injected-away async rollback), real exit before exit-error observation, and exactly one argument-free cancellation in the cancel case. No reader cancellation is accepted on normal rollback/exit paths. Current-task assertions and once-only real-exit counters constrain fake ownership.
+- Normal settlement requires completed workers and an already-released gate, so settlement cannot manufacture the intended operation outcome. A real external controller cancellation checks reader cancellation-count nonpropagation before settlement. Each created worker has exactly one settlement; no-child construction failure remains distinct.
+- Wrong operation arguments with a matching note are exercised both alone and with proof failure; the revised exact-args classifier keeps these as unexpected O rather than relying on pytest's broader note-aware regex. Matching gate-text RuntimeErrors in C and S slots remain failures by exact identity, never accepted operation data. Unexpected successful reader returns fail the extracted outcome oracle for each branch.
+- Same-reader cancellation rescue failure checks the actual cleanup-note string on the captured cancellation, with failed release proof blocking success. Reader construction/early failure, controller failure before/after cancellation, lookup-before-retention failures, settlement interruption and unresolved-worker registration retention are included.
+- The cancel-only probe uses a separate tracked task through a synthetic `owner_original` seam requiring completed/settled reader first. Probe operation failure, cancellation, genuine two-second `wait_for` timeout, proof/lookup/interruption failures and C+P+S identity/notes are exercised. The model does not falsely equate the first propagated cancelled-task exception with a later `result()` observation.
+- All failure-registration assertions precede model-only event release/drain. Drain does not clear failed registry entries or supply native cleanup evidence. Done-only result inspection follows the exact extracted proposal control flow.
+
+## Limits and run evidence
+
+UoW, harness, reader, `owner_original`, custody lookup and release proof are synthetic. Same-task checks prove sequencing at those seams, not real native rollback/close, complete custody recording, production owner graph, factory locks or genuine authority. The normal rollback model's fake exit marks rolled-back/released state; it does not exercise the synchronous SQLCipher rollback that production exit actually performs. There is no outer `_canonical_await` execution or total-lifecycle-bound proof.
+
+Argument-free reader cancellation and external controller cancellation use real tasks; probe timeout is the actual two-second timeout. Entered/controller faults, unresolved settlement outcome and settlement interruption are injected; no repeated-real-cancellation coverage is claimed. The 39 cases are a targeted matrix, not the Cartesian product of every branch/fault combination.
+
+ROOT reports first execution terminal `c690c9`, session `30285`, exit 0, 39 scenarios passed. This review read model source, not a saved execution transcript, and did not rerun it. A green run is compatible with the missing assertions above, so the requested narrow correction needs its own new terminal evidence before full model-gate acceptance. Native cases/fixture teardown remain separate regardless.
+
+Only shell/source/hash reads and this Markdown review; no application source edit, Python/import/static/model/native/test/Git/network execution.
+
+## Amendment accepted
+
+Verified revised model SHA `0718f0d5b877b4e11322350944611da1621ef83cd1a1b19f666dc167b752b8ce` and unchanged proposal SHA `9bd25842649c3703f4f2e62b399e2a3c4c3eff71dd00525900f8df639f8e6388`. The added assertions require exact `self.S` identity in custody errors for every `reader_proof` scenario, and both `cleanup_reader_operation_secondary:` and `owner_lockout_worker_cleanup_unresolved:` on the actual C object when `early_reader`, `wrong_message` and `reader_proof` are present. This includes the dedicated matching-note combined-failure case and directly closes the identified retention-oracle gap without changing the exercised proposal or production/source behavior.
+
+ROOT reports the amended 39-case rerun passed, terminal `e2b61e`, session `94448`, exit 0. I additionally read saved `approval-views-cleanup-model39.json`: it currently records the **earlier** `fe0f3db0…` model's 39 PASS cases and terminal `c690c9`, exit 0, not the amended rerun. Thus initial execution evidence is artifact-observed and amended execution evidence remains ROOT-reported at this review point; preserve/update the saved record with the new pin/result separately. This artifact freshness distinction is not an unresolved model-source finding. All synthetic/timeout/native limitations above still apply, and no execution was performed by this reviewer.
+
+## Final artifact-observed audit
+
+Read the separately preserved amended-run artifact `.superpowers/sdd/approval-views-cleanup-model39-retention.json`, SHA `2c8dce80de02f4db2329e26f2bb543aa44f7dce68f663086327ede625b58624c`. It pins revised model `0718f0d5b877b4e11322350944611da1621ef83cd1a1b19f666dc167b752b8ce` and unchanged exact proposal `9bd25842649c3703f4f2e62b399e2a3c4c3eff71dd00525900f8df639f8e6388`; session `94448` terminates at `e2b61e` with exit 0. Read-only JavaScript counts **39 individual case PASS lines**, followed by the 39-model summary. The artifact explicitly records the added retention/note assertions and unchanged synthetic scope. The amended result is now artifact-observed, superseding only the earlier evidence-availability qualification; both historical runs and the resolved review finding remain intact. SPEC/QUALITY acceptance is unchanged. No reviewer execution occurred.

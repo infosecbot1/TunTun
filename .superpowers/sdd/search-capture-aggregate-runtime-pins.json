@@ -1,0 +1,8 @@
+{
+  "apps/core/src/tuntun_core/bootstrap/container.py": "820dd62834bb628d76ebec809a959cc70f97622a7a79c9ab26e0cfcf302d0752",
+  "apps/core/src/tuntun_core/services/providers/consent_guard.py": "e70704651c1e45cddcdaecef7937cbc1dff5f055fea66d8b65206b686670538a",
+  "apps/core/src/tuntun_core/services/sessions/manager.py": "948947986f587554d976ecf250d420eefb868cf59962375586a3244fb57d088d",
+  "apps/core/src/tuntun_core/services/sessions/turn_coordinator.py": "977cae8403194e49e468a768d26f6350679a02a206b483216e89318be18bd04f",
+  "apps/core/src/tuntun_core/services/budget/guard.py": "382f226cfd4f60876a69166e6d5c75cf380c9fcf79464fa2f546c29db9138bb1",
+  "apps/core/src/tuntun_core/services/privacy/operation_lifetime.py": "d3c51a0cccee85416a479aab6256eb7bfbaf7f021aec91a85abb1ac3a221de9d"
+}

@@ -1,0 +1,266 @@
+{
+  "canonical_examples": {
+    "CitationInspection": "{\"citation_id\":\"citation_fixture_001\",\"display_url\":\"https://example.com/tuntun-search-fixture\",\"expires_at\":\"2026-08-27T00:10:00.000000Z\",\"inspected_at\":\"2026-08-27T00:00:00.000000Z\",\"schema_version\":\"1.0\",\"status\":\"validated_copy_only\"}",
+    "NormalizedSearchExcerpt": "{\"citation_id\":\"citation_fixture_001\",\"domain_commitment\":{\"algorithm\":\"HMAC-SHA-256\",\"key_id\":\"fixture-v1\",\"value_b64\":\"AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=\"},\"normalized_text\":\"Synthetic normalized excerpt.\",\"observed_at\":\"2026-08-27T00:00:00.000000Z\",\"schema_version\":\"1.0\",\"source_commitment\":{\"algorithm\":\"HMAC-SHA-256\",\"key_id\":\"fixture-v1\",\"value_b64\":\"AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=\"},\"valid_until\":\"2026-08-27T00:10:00.000000Z\"}",
+    "SanitizedSearchRequest": "{\"experimental_parent_capability_id\":null,\"freshness_need\":\"current\",\"locale\":\"en\",\"mode\":\"controlled\",\"pass_number\":1,\"query_fragment\":\"synthetic weather lookup\",\"result_cap\":8,\"route_authorization_id\":\"00000000-0000-0000-0000-00000000020d\",\"route_consumption\":{\"attempt_id\":\"00000000-0000-0000-0000-000000000211\",\"budget_reservation_id\":\"00000000-0000-0000-0000-000000000212\",\"consumed_at\":\"2026-08-27T00:00:00.000000Z\",\"consumption_receipt_id\":\"00000000-0000-0000-0000-00000000020f\",\"experimental_parent_capability_id\":null,\"expires_at\":\"2026-08-27T00:00:30.000000Z\",\"mode\":\"controlled\",\"pass_number\":1,\"provider_call_id\":\"00000000-0000-0000-0000-000000000215\",\"request_id\":\"00000000-0000-0000-0000-000000000210\",\"route_authorization_id\":\"00000000-0000-0000-0000-00000000020d\",\"schema_version\":\"1.0\"},\"schema_version\":\"1.0\",\"turn_id\":\"00000000-0000-0000-0000-000000000219\"}",
+    "SearchAnswer": "{\"answer_text\":\"Synthetic fixture answer.\",\"citation_ids\":[\"citation_fixture_001\"],\"schema_version\":\"1.0\"}",
+    "SearchFirstPassResult": "{\"observed_at\":\"2026-08-27T00:00:00.000000Z\",\"response_commitment\":{\"algorithm\":\"HMAC-SHA-256\",\"key_id\":\"fixture-v1\",\"value_b64\":\"AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=\"},\"route_authorization_id\":\"00000000-0000-0000-0000-000000000227\",\"schema_version\":\"1.0\",\"sources\":[{\"cited_text\":\"Synthetic excerpt used only for contract fixtures.\",\"observed_at\":\"2026-08-27T00:00:00.000000Z\",\"schema_version\":\"1.0\",\"source_url\":\"https://example.com/tuntun-search-fixture\",\"title\":\"Synthetic fixture source\"}],\"turn_id\":\"00000000-0000-0000-0000-00000000022d\"}",
+    "SearchModeSummaryV1": "{\"controlled_available\":true,\"experimental_available\":false,\"experimental_expires_at\":null,\"pass_cap\":1,\"reason_code\":\"controlled_web_search_available\",\"schema_version\":\"1.0\",\"source_cap\":8,\"web_mode\":\"controlled\"}",
+    "SearchReceipt": "{\"actual_cost_micro_sgd\":1,\"budget_reservation_ids\":[\"00000000-0000-0000-0000-00000000023b\"],\"budget_settlement_ids\":[\"00000000-0000-0000-0000-00000000023d\"],\"citation_count\":1,\"decision_code\":\"answered_with_citations\",\"mode\":\"controlled\",\"occurred_at\":\"2026-08-27T00:00:00.000000Z\",\"pass_count\":1,\"provider_id\":\"openai\",\"provider_review_version\":\"openai-web-search-2026-08-27\",\"receipt_id\":\"00000000-0000-0000-0000-00000000023e\",\"request_commitment\":{\"algorithm\":\"HMAC-SHA-256\",\"key_id\":\"fixture-v1\",\"value_b64\":\"AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=\"},\"result_commitment\":{\"algorithm\":\"HMAC-SHA-256\",\"key_id\":\"fixture-v1\",\"value_b64\":\"AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=\"},\"route_authorization_ids\":[\"00000000-0000-0000-0000-000000000233\"],\"schema_version\":\"1.0\",\"source_count\":1,\"source_set_commitment\":{\"algorithm\":\"HMAC-SHA-256\",\"key_id\":\"fixture-v1\",\"value_b64\":\"AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=\"},\"turn_id\":\"00000000-0000-0000-0000-000000000239\"}",
+    "SearchRouteAuthorization": "{\"attempt_id\":\"00000000-0000-0000-0000-000000000246\",\"budget_reservation_id\":\"00000000-0000-0000-0000-00000000024c\",\"citation_review_version\":\"citation-copy-only-v1\",\"consent_generation\":1,\"consent_receipt_id\":\"00000000-0000-0000-0000-00000000024b\",\"experimental_parent_capability_id\":null,\"expires_at\":\"2026-08-27T00:00:30.000000Z\",\"household_id\":\"00000000-0000-0000-0000-000000000247\",\"idempotency_key\":\"00000000-0000-0000-0000-00000000024d\",\"issued_at\":\"2026-08-27T00:00:00.000000Z\",\"model\":\"gpt-5.6-sol\",\"pass_cap\":1,\"pass_number\":1,\"policy_version\":\"adult-web-search-v1\",\"pricing_version\":\"openai-web-search-2026-08-27\",\"privacy_generation\":1,\"provider\":\"openai\",\"provider_review_version\":\"openai-web-search-2026-08-27\",\"purpose\":\"web_search\",\"request_commitment\":{\"algorithm\":\"HMAC-SHA-256\",\"key_id\":\"fixture-v1\",\"value_b64\":\"AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=\"},\"request_id\":\"00000000-0000-0000-0000-000000000245\",\"route_authorization_id\":\"00000000-0000-0000-0000-000000000244\",\"schema_version\":\"1.0\",\"session_id\":\"00000000-0000-0000-0000-000000000249\",\"source_cap\":8,\"subject_authority_generation\":1,\"subject_id\":\"00000000-0000-0000-0000-000000000248\",\"turn_id\":\"00000000-0000-0000-0000-00000000024a\"}",
+    "SearchRouteConsumptionClaim": "{\"attempt_id\":\"00000000-0000-0000-0000-00000000025b\",\"budget_reservation_id\":\"00000000-0000-0000-0000-00000000025c\",\"consumed_at\":\"2026-08-27T00:00:00.000000Z\",\"consumption_receipt_id\":\"00000000-0000-0000-0000-000000000259\",\"experimental_parent_capability_id\":null,\"expires_at\":\"2026-08-27T00:00:30.000000Z\",\"mode\":\"controlled\",\"pass_number\":1,\"provider_call_id\":\"00000000-0000-0000-0000-00000000025f\",\"request_id\":\"00000000-0000-0000-0000-00000000025a\",\"route_authorization_id\":\"00000000-0000-0000-0000-000000000258\",\"schema_version\":\"1.0\"}",
+    "SearchSourceCandidate": "{\"cited_text\":\"Synthetic excerpt used only for contract fixtures.\",\"observed_at\":\"2026-08-27T00:00:00.000000Z\",\"schema_version\":\"1.0\",\"source_url\":\"https://example.com/tuntun-search-fixture\",\"title\":\"Synthetic fixture source\"}",
+    "SearchStatusV1": "{\"actual_cost_micro_sgd\":1,\"citation_status\":\"validated\",\"cloud_state\":\"ONLINE_ALLOWED\",\"health\":\"healthy\",\"latest_receipt_id\":\"00000000-0000-0000-0000-000000000263\",\"mode\":{\"controlled_available\":true,\"experimental_available\":false,\"experimental_expires_at\":null,\"pass_cap\":1,\"reason_code\":\"controlled_web_search_available\",\"schema_version\":\"1.0\",\"source_cap\":8,\"web_mode\":\"controlled\"},\"observed_at\":\"2026-08-27T00:00:00.000000Z\",\"pricing_version\":\"openai-web-search-2026-08-27\",\"provider_review_age_seconds\":1,\"provider_review_version\":\"openai-web-search-2026-08-27\",\"reserved_cost_micro_sgd\":1,\"schema_version\":\"1.0\",\"search_tool_version\":\"controlled-web-v1\",\"valid_until\":\"2026-08-27T00:10:00.000000Z\"}",
+    "WebModeDecision": "{\"cloud_state\":\"ONLINE_ALLOWED\",\"reason_code\":\"controlled_web_search_available\",\"reasoning_route_allowed\":true,\"schema_version\":\"1.0\",\"search_authorization\":{\"attempt_id\":\"00000000-0000-0000-0000-000000000267\",\"budget_reservation_id\":\"00000000-0000-0000-0000-00000000026d\",\"citation_review_version\":\"citation-copy-only-v1\",\"consent_generation\":1,\"consent_receipt_id\":\"00000000-0000-0000-0000-00000000026c\",\"experimental_parent_capability_id\":null,\"expires_at\":\"2026-08-27T00:00:30.000000Z\",\"household_id\":\"00000000-0000-0000-0000-000000000268\",\"idempotency_key\":\"00000000-0000-0000-0000-00000000026e\",\"issued_at\":\"2026-08-27T00:00:00.000000Z\",\"model\":\"gpt-5.6-sol\",\"pass_cap\":1,\"pass_number\":1,\"policy_version\":\"adult-web-search-v1\",\"pricing_version\":\"openai-web-search-2026-08-27\",\"privacy_generation\":1,\"provider\":\"openai\",\"provider_review_version\":\"openai-web-search-2026-08-27\",\"purpose\":\"web_search\",\"request_commitment\":{\"algorithm\":\"HMAC-SHA-256\",\"key_id\":\"fixture-v1\",\"value_b64\":\"AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=\"},\"request_id\":\"00000000-0000-0000-0000-000000000266\",\"route_authorization_id\":\"00000000-0000-0000-0000-000000000265\",\"schema_version\":\"1.0\",\"session_id\":\"00000000-0000-0000-0000-00000000026a\",\"source_cap\":8,\"subject_authority_generation\":1,\"subject_id\":\"00000000-0000-0000-0000-000000000269\",\"turn_id\":\"00000000-0000-0000-0000-00000000026b\"},\"web_mode\":\"controlled\"}"
+  },
+  "examples": {
+    "CitationInspection": {
+      "citation_id": "citation_fixture_001",
+      "display_url": "https://example.com/tuntun-search-fixture",
+      "expires_at": "2026-08-27T00:10:00Z",
+      "inspected_at": "2026-08-27T00:00:00Z",
+      "schema_version": "1.0",
+      "status": "validated_copy_only"
+    },
+    "NormalizedSearchExcerpt": {
+      "citation_id": "citation_fixture_001",
+      "domain_commitment": {
+        "algorithm": "HMAC-SHA-256",
+        "key_id": "fixture-v1",
+        "value_b64": "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA="
+      },
+      "normalized_text": "Synthetic normalized excerpt.",
+      "observed_at": "2026-08-27T00:00:00Z",
+      "schema_version": "1.0",
+      "source_commitment": {
+        "algorithm": "HMAC-SHA-256",
+        "key_id": "fixture-v1",
+        "value_b64": "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA="
+      },
+      "valid_until": "2026-08-27T00:10:00Z"
+    },
+    "SanitizedSearchRequest": {
+      "experimental_parent_capability_id": null,
+      "freshness_need": "current",
+      "locale": "en",
+      "mode": "controlled",
+      "pass_number": 1,
+      "query_fragment": "synthetic weather lookup",
+      "result_cap": 8,
+      "route_authorization_id": "00000000-0000-0000-0000-00000000020d",
+      "route_consumption": {
+        "attempt_id": "00000000-0000-0000-0000-000000000211",
+        "budget_reservation_id": "00000000-0000-0000-0000-000000000212",
+        "consumed_at": "2026-08-27T00:00:00Z",
+        "consumption_receipt_id": "00000000-0000-0000-0000-00000000020f",
+        "experimental_parent_capability_id": null,
+        "expires_at": "2026-08-27T00:00:30Z",
+        "mode": "controlled",
+        "pass_number": 1,
+        "provider_call_id": "00000000-0000-0000-0000-000000000215",
+        "request_id": "00000000-0000-0000-0000-000000000210",
+        "route_authorization_id": "00000000-0000-0000-0000-00000000020d",
+        "schema_version": "1.0"
+      },
+      "schema_version": "1.0",
+      "turn_id": "00000000-0000-0000-0000-000000000219"
+    },
+    "SearchAnswer": {
+      "answer_text": "Synthetic fixture answer.",
+      "citation_ids": [
+        "citation_fixture_001"
+      ],
+      "schema_version": "1.0"
+    },
+    "SearchFirstPassResult": {
+      "observed_at": "2026-08-27T00:00:00Z",
+      "response_commitment": {
+        "algorithm": "HMAC-SHA-256",
+        "key_id": "fixture-v1",
+        "value_b64": "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA="
+      },
+      "route_authorization_id": "00000000-0000-0000-0000-000000000227",
+      "schema_version": "1.0",
+      "sources": [
+        {
+          "cited_text": "Synthetic excerpt used only for contract fixtures.",
+          "observed_at": "2026-08-27T00:00:00Z",
+          "schema_version": "1.0",
+          "source_url": "https://example.com/tuntun-search-fixture",
+          "title": "Synthetic fixture source"
+        }
+      ],
+      "turn_id": "00000000-0000-0000-0000-00000000022d"
+    },
+    "SearchModeSummaryV1": {
+      "controlled_available": true,
+      "experimental_available": false,
+      "experimental_expires_at": null,
+      "pass_cap": 1,
+      "reason_code": "controlled_web_search_available",
+      "schema_version": "1.0",
+      "source_cap": 8,
+      "web_mode": "controlled"
+    },
+    "SearchReceipt": {
+      "actual_cost_micro_sgd": 1,
+      "budget_reservation_ids": [
+        "00000000-0000-0000-0000-00000000023b"
+      ],
+      "budget_settlement_ids": [
+        "00000000-0000-0000-0000-00000000023d"
+      ],
+      "citation_count": 1,
+      "decision_code": "answered_with_citations",
+      "mode": "controlled",
+      "occurred_at": "2026-08-27T00:00:00Z",
+      "pass_count": 1,
+      "provider_id": "openai",
+      "provider_review_version": "openai-web-search-2026-08-27",
+      "receipt_id": "00000000-0000-0000-0000-00000000023e",
+      "request_commitment": {
+        "algorithm": "HMAC-SHA-256",
+        "key_id": "fixture-v1",
+        "value_b64": "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA="
+      },
+      "result_commitment": {
+        "algorithm": "HMAC-SHA-256",
+        "key_id": "fixture-v1",
+        "value_b64": "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA="
+      },
+      "route_authorization_ids": [
+        "00000000-0000-0000-0000-000000000233"
+      ],
+      "schema_version": "1.0",
+      "source_count": 1,
+      "source_set_commitment": {
+        "algorithm": "HMAC-SHA-256",
+        "key_id": "fixture-v1",
+        "value_b64": "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA="
+      },
+      "turn_id": "00000000-0000-0000-0000-000000000239"
+    },
+    "SearchRouteAuthorization": {
+      "attempt_id": "00000000-0000-0000-0000-000000000246",
+      "budget_reservation_id": "00000000-0000-0000-0000-00000000024c",
+      "citation_review_version": "citation-copy-only-v1",
+      "consent_generation": 1,
+      "consent_receipt_id": "00000000-0000-0000-0000-00000000024b",
+      "experimental_parent_capability_id": null,
+      "expires_at": "2026-08-27T00:00:30Z",
+      "household_id": "00000000-0000-0000-0000-000000000247",
+      "idempotency_key": "00000000-0000-0000-0000-00000000024d",
+      "issued_at": "2026-08-27T00:00:00Z",
+      "model": "gpt-5.6-sol",
+      "pass_cap": 1,
+      "pass_number": 1,
+      "policy_version": "adult-web-search-v1",
+      "pricing_version": "openai-web-search-2026-08-27",
+      "privacy_generation": 1,
+      "provider": "openai",
+      "provider_review_version": "openai-web-search-2026-08-27",
+      "purpose": "web_search",
+      "request_commitment": {
+        "algorithm": "HMAC-SHA-256",
+        "key_id": "fixture-v1",
+        "value_b64": "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA="
+      },
+      "request_id": "00000000-0000-0000-0000-000000000245",
+      "route_authorization_id": "00000000-0000-0000-0000-000000000244",
+      "schema_version": "1.0",
+      "session_id": "00000000-0000-0000-0000-000000000249",
+      "source_cap": 8,
+      "subject_authority_generation": 1,
+      "subject_id": "00000000-0000-0000-0000-000000000248",
+      "turn_id": "00000000-0000-0000-0000-00000000024a"
+    },
+    "SearchRouteConsumptionClaim": {
+      "attempt_id": "00000000-0000-0000-0000-00000000025b",
+      "budget_reservation_id": "00000000-0000-0000-0000-00000000025c",
+      "consumed_at": "2026-08-27T00:00:00Z",
+      "consumption_receipt_id": "00000000-0000-0000-0000-000000000259",
+      "experimental_parent_capability_id": null,
+      "expires_at": "2026-08-27T00:00:30Z",
+      "mode": "controlled",
+      "pass_number": 1,
+      "provider_call_id": "00000000-0000-0000-0000-00000000025f",
+      "request_id": "00000000-0000-0000-0000-00000000025a",
+      "route_authorization_id": "00000000-0000-0000-0000-000000000258",
+      "schema_version": "1.0"
+    },
+    "SearchSourceCandidate": {
+      "cited_text": "Synthetic excerpt used only for contract fixtures.",
+      "observed_at": "2026-08-27T00:00:00Z",
+      "schema_version": "1.0",
+      "source_url": "https://example.com/tuntun-search-fixture",
+      "title": "Synthetic fixture source"
+    },
+    "SearchStatusV1": {
+      "actual_cost_micro_sgd": 1,
+      "citation_status": "validated",
+      "cloud_state": "ONLINE_ALLOWED",
+      "health": "healthy",
+      "latest_receipt_id": "00000000-0000-0000-0000-000000000263",
+      "mode": {
+        "controlled_available": true,
+        "experimental_available": false,
+        "experimental_expires_at": null,
+        "pass_cap": 1,
+        "reason_code": "controlled_web_search_available",
+        "schema_version": "1.0",
+        "source_cap": 8,
+        "web_mode": "controlled"
+      },
+      "observed_at": "2026-08-27T00:00:00Z",
+      "pricing_version": "openai-web-search-2026-08-27",
+      "provider_review_age_seconds": 1,
+      "provider_review_version": "openai-web-search-2026-08-27",
+      "reserved_cost_micro_sgd": 1,
+      "schema_version": "1.0",
+      "search_tool_version": "controlled-web-v1",
+      "valid_until": "2026-08-27T00:10:00Z"
+    },
+    "WebModeDecision": {
+      "cloud_state": "ONLINE_ALLOWED",
+      "reason_code": "controlled_web_search_available",
+      "reasoning_route_allowed": true,
+      "schema_version": "1.0",
+      "search_authorization": {
+        "attempt_id": "00000000-0000-0000-0000-000000000267",
+        "budget_reservation_id": "00000000-0000-0000-0000-00000000026d",
+        "citation_review_version": "citation-copy-only-v1",
+        "consent_generation": 1,
+        "consent_receipt_id": "00000000-0000-0000-0000-00000000026c",
+        "experimental_parent_capability_id": null,
+        "expires_at": "2026-08-27T00:00:30Z",
+        "household_id": "00000000-0000-0000-0000-000000000268",
+        "idempotency_key": "00000000-0000-0000-0000-00000000026e",
+        "issued_at": "2026-08-27T00:00:00Z",
+        "model": "gpt-5.6-sol",
+        "pass_cap": 1,
+        "pass_number": 1,
+        "policy_version": "adult-web-search-v1",
+        "pricing_version": "openai-web-search-2026-08-27",
+        "privacy_generation": 1,
+        "provider": "openai",
+        "provider_review_version": "openai-web-search-2026-08-27",
+        "purpose": "web_search",
+        "request_commitment": {
+          "algorithm": "HMAC-SHA-256",
+          "key_id": "fixture-v1",
+          "value_b64": "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA="
+        },
+        "request_id": "00000000-0000-0000-0000-000000000266",
+        "route_authorization_id": "00000000-0000-0000-0000-000000000265",
+        "schema_version": "1.0",
+        "session_id": "00000000-0000-0000-0000-00000000026a",
+        "source_cap": 8,
+        "subject_authority_generation": 1,
+        "subject_id": "00000000-0000-0000-0000-000000000269",
+        "turn_id": "00000000-0000-0000-0000-00000000026b"
+      },
+      "web_mode": "controlled"
+    }
+  },
+  "schema_version": "1.0"
+}

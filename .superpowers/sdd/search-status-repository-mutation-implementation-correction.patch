@@ -1,0 +1,74 @@
+--- v1/apps/core/src/tuntun_core/adapters/sqlcipher/search_status_repository.py
++++ v2/apps/core/src/tuntun_core/adapters/sqlcipher/search_status_repository.py
+@@ -321,6 +321,19 @@
+                 is not None
+             ):
+                 raise SearchStatusWriteConflict("operation_exists")
++        retained_raw = _read_mapping(
++            uow,
++            "SELECT * FROM search_status_route_index WHERE household_id=? "
++            "AND ordering_kind='admission_sequence' ORDER BY admission_sequence DESC LIMIT 1",
++            (household_id.bytes,),
++        )
++        if retained_raw is not None:
++            retained = _status_row(retained_raw, now, current=False)
++            _require(retained.household_id == household_id, "source_binding")
++            # An empty current pointer cannot reset a missing/behind watermark
++            # or legitimize active retained metadata that has lost its owner.
++            self._validate_index_owner(uow, retained, now)
++            self._prove(uow, retained, now)
+         _require(
+             _read_one(
+                 uow,
+--- v1/tests/integration/search/test_search_status_mutations.py
++++ v2/tests/integration/search/test_search_status_mutations.py
+@@ -1071,3 +1071,49 @@
+             if transition
+             else (lambda tx: _start_write(tx, owner)),
+         )
++
++
++@pytest.mark.parametrize("watermark", [None, 9, 10], ids=["absent", "behind", "active_unowned"])
++async def test_start_rejects_retained_new_index_without_valid_owner(
++    database,
++    budget_evidence,
++    watermark,
++):
++    with _owner(budget_evidence) as owner:
++        await _install(database, owner)
++
++        def corrupt_retained_index(tx):
++            # Negative-only retained metadata: no route/source/terminal success
++            # is fabricated. A different operation ID isolates this from the
++            # separate cross-table UUID collision guard.
++            if watermark is not None:
++                tx.exec_driver_sql(
++                    "INSERT INTO search_status_household VALUES(?,?,NULL,NULL)",
++                    (owner.start._household_id.bytes, watermark),
++                )
++            tx.exec_driver_sql(
++                "INSERT INTO search_status_route_index VALUES(?,?,?,?,?,NULL,"
++                "'admission_sequence',?,10,0,'reserved',0)",
++                (
++                    uuid4().bytes,
++                    owner.start._household_id.bytes,
++                    uuid4().bytes,
++                    uuid4().bytes,
++                    utc_storage(_NOW),
++                    uuid4().bytes,
++                ),
++            )
++
++        async with database.factory() as original:
++            await original.run_sync(corrupt_retained_index)
++            await original.commit()
++
++        def rejected_start(tx):
++            try:
++                return _start_write(tx, owner)
++            except SearchStatusSourceUnavailable as error:
++                # Metadata ownership must reject before missing-source proof.
++                assert error.reason == "coverage_mismatch"
++                raise
++
++        await _reject(database, owner, owner.start, rejected_start, SearchStatusSourceUnavailable)

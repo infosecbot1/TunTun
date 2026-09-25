@@ -1,0 +1,68 @@
+{
+  "beforeFormattingLint": {
+    "command": "PYTHONDONTWRITEBYTECODE=1 .venv/bin/python -c '\nimport os, signal, subprocess, sys\ndisk = os.statvfs(\".\")\nif disk.f_bavail * disk.f_frsize < 512 * 1024 * 1024:\n    raise SystemExit(\"insufficient scratch space: test not launched\")\ndef interrupted(signum, frame):\n    raise KeyboardInterrupt\nsignal.signal(signal.SIGTERM, interrupted)\nchild_env = dict(os.environ, TMPDIR=\"/private/tmp\", PYTHONDONTWRITEBYTECODE=\"1\")\nchild = subprocess.Popen(sys.argv[1:], start_new_session=True, env=child_env)\ntry:\n    result = child.wait(timeout=180)\nexcept BaseException:\n    try:\n        os.killpg(child.pid, signal.SIGKILL)\n    except ProcessLookupError:\n        pass\n    child.wait(timeout=10)\n    raise\nraise SystemExit(result)\n' .venv/bin/ruff check --no-cache 'apps/core/src/tuntun_core/services/search/status_writes.py' 'apps/core/src/tuntun_core/services/search/receipts.py' 'apps/core/src/tuntun_core/adapters/sqlcipher/search_status_repository.py' 'apps/core/src/tuntun_core/services/search/operation_handoff.py' 'apps/core/src/tuntun_core/services/search/workflow.py' 'tests/fixtures/search_answer_direct_capture_probe.py' 'tests/integration/search/test_search_status_answer_path.py' 'tests/integration/search/test_search_receipts.py' 'tests/integration/search/test_search_status_receipt_reuse.py' 'tests/integration/search/test_search_status_validation_transitions.py' 'tests/integration/search/test_search_status_receipt_signing.py' 'tests/integration/search/test_search_status_completion_native.py' 'tests/integration/search/test_search_status_receipt_witness.py' 'tests/unit/search/test_status_writes.py' 'tests/integration/search/test_search_status_bridge_transactions.py'",
+    "raw": [
+      {
+        "chunk_id": "94dbfc",
+        "wall_time_seconds": 0.459824417,
+        "exit_code": 0,
+        "original_token_count": 5,
+        "output": "All checks passed!\n"
+      }
+    ],
+    "session": null
+  },
+  "initialFormatFinding": {
+    "command": "PYTHONDONTWRITEBYTECODE=1 .venv/bin/python -c '\nimport os, signal, subprocess, sys\ndisk = os.statvfs(\".\")\nif disk.f_bavail * disk.f_frsize < 512 * 1024 * 1024:\n    raise SystemExit(\"insufficient scratch space: test not launched\")\ndef interrupted(signum, frame):\n    raise KeyboardInterrupt\nsignal.signal(signal.SIGTERM, interrupted)\nchild_env = dict(os.environ, TMPDIR=\"/private/tmp\", PYTHONDONTWRITEBYTECODE=\"1\")\nchild = subprocess.Popen(sys.argv[1:], start_new_session=True, env=child_env)\ntry:\n    result = child.wait(timeout=180)\nexcept BaseException:\n    try:\n        os.killpg(child.pid, signal.SIGKILL)\n    except ProcessLookupError:\n        pass\n    child.wait(timeout=10)\n    raise\nraise SystemExit(result)\n' .venv/bin/ruff format --check --no-cache 'apps/core/src/tuntun_core/services/search/status_writes.py' 'apps/core/src/tuntun_core/services/search/receipts.py' 'apps/core/src/tuntun_core/adapters/sqlcipher/search_status_repository.py' 'apps/core/src/tuntun_core/services/search/operation_handoff.py' 'apps/core/src/tuntun_core/services/search/workflow.py' 'tests/fixtures/search_answer_direct_capture_probe.py' 'tests/integration/search/test_search_status_answer_path.py' 'tests/integration/search/test_search_receipts.py' 'tests/integration/search/test_search_status_receipt_reuse.py' 'tests/integration/search/test_search_status_validation_transitions.py' 'tests/integration/search/test_search_status_receipt_signing.py' 'tests/integration/search/test_search_status_completion_native.py' 'tests/integration/search/test_search_status_receipt_witness.py' 'tests/unit/search/test_status_writes.py' 'tests/integration/search/test_search_status_bridge_transactions.py'",
+    "raw": [
+      {
+        "chunk_id": "770b04",
+        "wall_time_seconds": 0.581842,
+        "exit_code": 1,
+        "original_token_count": 135,
+        "output": "unformatted: File would be reformatted\n    --> tests/integration/search/test_search_status_bridge_transactions.py:1906:52\n     |\n1905 |                 )\n     -                 await handoff.citations.close_turn(\n     -                     turn_id=record.admission.turn_id, reason=reason\n     -                 )\n1906 +                 await handoff.citations.close_turn(turn_id=record.admission.turn_id, reason=reason)\n1907 |                 cleanup.applied_scopes.add(wide)\n     |\n\n1 file would be reformatted, 14 files already formatted\n"
+      }
+    ],
+    "session": null
+  },
+  "formatter": {
+    "command": "PYTHONDONTWRITEBYTECODE=1 .venv/bin/python -c '\nimport os, signal, subprocess, sys\ndisk = os.statvfs(\".\")\nif disk.f_bavail * disk.f_frsize < 512 * 1024 * 1024:\n    raise SystemExit(\"insufficient scratch space: test not launched\")\ndef interrupted(signum, frame):\n    raise KeyboardInterrupt\nsignal.signal(signal.SIGTERM, interrupted)\nchild_env = dict(os.environ, TMPDIR=\"/private/tmp\", PYTHONDONTWRITEBYTECODE=\"1\")\nchild = subprocess.Popen(sys.argv[1:], start_new_session=True, env=child_env)\ntry:\n    result = child.wait(timeout=180)\nexcept BaseException:\n    try:\n        os.killpg(child.pid, signal.SIGKILL)\n    except ProcessLookupError:\n        pass\n    child.wait(timeout=10)\n    raise\nraise SystemExit(result)\n' .venv/bin/ruff format --no-cache tests/integration/search/test_search_status_bridge_transactions.py",
+    "raw": [
+      {
+        "chunk_id": "e96ecc",
+        "wall_time_seconds": 0.414889375,
+        "exit_code": 0,
+        "original_token_count": 5,
+        "output": "1 file reformatted\n"
+      }
+    ],
+    "session": null
+  },
+  "formatOnlyCheck": "ROOT exact whole-file comparison: only one existing await call's wrapping changed; bytes otherwise equal reviewed preformat projection44406889.",
+  "lint": {
+    "command": "PYTHONDONTWRITEBYTECODE=1 .venv/bin/python -c '\nimport os, signal, subprocess, sys\ndisk = os.statvfs(\".\")\nif disk.f_bavail * disk.f_frsize < 512 * 1024 * 1024:\n    raise SystemExit(\"insufficient scratch space: test not launched\")\ndef interrupted(signum, frame):\n    raise KeyboardInterrupt\nsignal.signal(signal.SIGTERM, interrupted)\nchild_env = dict(os.environ, TMPDIR=\"/private/tmp\", PYTHONDONTWRITEBYTECODE=\"1\")\nchild = subprocess.Popen(sys.argv[1:], start_new_session=True, env=child_env)\ntry:\n    result = child.wait(timeout=180)\nexcept BaseException:\n    try:\n        os.killpg(child.pid, signal.SIGKILL)\n    except ProcessLookupError:\n        pass\n    child.wait(timeout=10)\n    raise\nraise SystemExit(result)\n' .venv/bin/ruff check --no-cache 'apps/core/src/tuntun_core/services/search/status_writes.py' 'apps/core/src/tuntun_core/services/search/receipts.py' 'apps/core/src/tuntun_core/adapters/sqlcipher/search_status_repository.py' 'apps/core/src/tuntun_core/services/search/operation_handoff.py' 'apps/core/src/tuntun_core/services/search/workflow.py' 'tests/fixtures/search_answer_direct_capture_probe.py' 'tests/integration/search/test_search_status_answer_path.py' 'tests/integration/search/test_search_receipts.py' 'tests/integration/search/test_search_status_receipt_reuse.py' 'tests/integration/search/test_search_status_validation_transitions.py' 'tests/integration/search/test_search_status_receipt_signing.py' 'tests/integration/search/test_search_status_completion_native.py' 'tests/integration/search/test_search_status_receipt_witness.py' 'tests/unit/search/test_status_writes.py' 'tests/integration/search/test_search_status_bridge_transactions.py'",
+    "raw": [
+      {
+        "chunk_id": "18dafd",
+        "wall_time_seconds": 0.702280208,
+        "exit_code": 0,
+        "original_token_count": 5,
+        "output": "All checks passed!\n"
+      }
+    ],
+    "session": null
+  },
+  "format": {
+    "command": "PYTHONDONTWRITEBYTECODE=1 .venv/bin/python -c '\nimport os, signal, subprocess, sys\ndisk = os.statvfs(\".\")\nif disk.f_bavail * disk.f_frsize < 512 * 1024 * 1024:\n    raise SystemExit(\"insufficient scratch space: test not launched\")\ndef interrupted(signum, frame):\n    raise KeyboardInterrupt\nsignal.signal(signal.SIGTERM, interrupted)\nchild_env = dict(os.environ, TMPDIR=\"/private/tmp\", PYTHONDONTWRITEBYTECODE=\"1\")\nchild = subprocess.Popen(sys.argv[1:], start_new_session=True, env=child_env)\ntry:\n    result = child.wait(timeout=180)\nexcept BaseException:\n    try:\n        os.killpg(child.pid, signal.SIGKILL)\n    except ProcessLookupError:\n        pass\n    child.wait(timeout=10)\n    raise\nraise SystemExit(result)\n' .venv/bin/ruff format --check --no-cache 'apps/core/src/tuntun_core/services/search/status_writes.py' 'apps/core/src/tuntun_core/services/search/receipts.py' 'apps/core/src/tuntun_core/adapters/sqlcipher/search_status_repository.py' 'apps/core/src/tuntun_core/services/search/operation_handoff.py' 'apps/core/src/tuntun_core/services/search/workflow.py' 'tests/fixtures/search_answer_direct_capture_probe.py' 'tests/integration/search/test_search_status_answer_path.py' 'tests/integration/search/test_search_receipts.py' 'tests/integration/search/test_search_status_receipt_reuse.py' 'tests/integration/search/test_search_status_validation_transitions.py' 'tests/integration/search/test_search_status_receipt_signing.py' 'tests/integration/search/test_search_status_completion_native.py' 'tests/integration/search/test_search_status_receipt_witness.py' 'tests/unit/search/test_status_writes.py' 'tests/integration/search/test_search_status_bridge_transactions.py'",
+    "raw": [
+      {
+        "chunk_id": "2b0abc",
+        "wall_time_seconds": 0.648791584,
+        "exit_code": 0,
+        "original_token_count": 7,
+        "output": "15 files already formatted\n"
+      }
+    ],
+    "session": null
+  }
+}

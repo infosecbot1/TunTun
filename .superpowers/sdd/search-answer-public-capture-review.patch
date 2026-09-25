@@ -1,0 +1,1339 @@
+diff --git a/.superpowers/sdd/answer-capture-before/search_answer_path.py b/tests/fixtures/search_answer_path.py
+index 37071f6..29e3649 100644
+--- a/.superpowers/sdd/answer-capture-before/search_answer_path.py
++++ b/tests/fixtures/search_answer_path.py
+@@ -1,6 +1,6 @@
+ """Bounded real SQL authority and workflow fixture; no production session claim."""
+ 
+-from contextlib import asynccontextmanager
++from contextlib import asynccontextmanager, suppress
+ from datetime import timedelta
+ from types import SimpleNamespace
+ from uuid import uuid4
+@@ -51,6 +51,7 @@ from tuntun_core.services.search.status_writes import _SearchStatusBridge
+ from tuntun_core.services.sessions.manager import SessionAdmission
+ 
+ from tests.fixtures.search_status_owned import _NoResources
++from tests.fixtures.search_subject_capture import existing_search_subject_capture
+ from tests.identity_support import task1_test_identity_keys
+ from tests.integration.identity.test_local_authentication import (
+     _OWNER_PASSKEY_SECRET,
+@@ -194,16 +195,20 @@ class _LocalClient:
+         return await self.invoke(payload)
+ 
+ 
+-@asynccontextmanager
+-async def answer_fixture(database, clock, catalog, evidence, *, invoke, orchestrators):
+-    """Enter inline; real facade owns begin/plan/answer, not an async fixture task."""
++async def _answer_dependencies(database, clock, catalog, evidence, *, invoke):
+     factory = database.factory
+     now = clock.now()
+     keys = task1_test_identity_keys()
+     identities = RuntimeIdentities()
+     reviews = SqlcipherCurrentProviderReviews(identities)
+     guard = BudgetGuard(
+-        factory, clock, catalog, reviews, evidence, hard_limit=150_000_000, soft_limit=100_000_000
++        factory,
++        clock,
++        catalog,
++        reviews,
++        evidence,
++        hard_limit=150_000_000,
++        soft_limit=100_000_000,
+     )
+     install_task1_sqlcipher_repository_facades(factory, clock, keys, guard)
+     privacy = PrivacyAuthorityStore(database.process_epoch)
+@@ -218,7 +223,7 @@ async def answer_fixture(database, clock, catalog, evidence, *, invoke, orchestr
+     )
+     services = identity.identity_services
+     # This switch owns experimental capabilities, not controlled route sources.
+-    # Assert authentic schema/facade/revision absence, preserving route revocation.
++    # Preserve authentic schema/facade absence and controlled-route revocation.
+     experimental = identity.transactional_subject_revocation_handlers["search_capabilities"]
+     async with factory() as original:
+         await experimental._stage.require_schema_and_facade_absent_in_uow(
+@@ -282,7 +287,7 @@ async def answer_fixture(database, clock, catalog, evidence, *, invoke, orchestr
+         review = await original.run_sync(commission)
+         await original.commit()
+     assert review == 1
+-    bridge = _SearchStatusBridge(process_epoch=privacy.state_snapshot().process_epoch, clock=clock)
++    bridge = _SearchStatusBridge(process_epoch=database.process_epoch, clock=clock)
+     bridge._configure_process_binding(
+         _SearchProcessBinding(
+             lease=database.process_lease,
+@@ -334,9 +339,8 @@ async def answer_fixture(database, clock, catalog, evidence, *, invoke, orchestr
+         ),
+     )
+     tracker = PrivacyOperationTracker(privacy)
+-    admission = SessionAdmission(household, uuid4(), context_session_id=uuid4())
+-    tracker.admit_turn(
+-        household_id=household, turn_id=admission.turn_id, permit=capture_privacy_permit(privacy)
++    admission = SessionAdmission(
++        household, uuid4(), context_session_id=uuid4(), one_turn_context=False
+     )
+     f = SimpleNamespace(
+         database=database,
+@@ -357,11 +361,14 @@ async def answer_fixture(database, clock, catalog, evidence, *, invoke, orchestr
+         provider_calls=calls,
+         runtime_identities=identities,
+         citation_compliance=citation_review,
++        capture=None,
++        provider_context=None,
++        originals=[],
+     )
+     f.policy_reviews = _AsyncSqlcipherProviderReviewsForSearchPolicy(
+         uow_factory=factory, provider_reviews=reviews
+     )
+-    policy = WebModePolicy(
++    f.policy = WebModePolicy(
+         clock=clock.now,
+         consents=consents,
+         budget=SearchBudgetService(
+@@ -377,39 +384,130 @@ async def answer_fixture(database, clock, catalog, evidence, *, invoke, orchestr
+         provider_reviews=f.policy_reviews,
+         policy_versions=versions,
+     )
+-    f.workflow = workflow_module.ControlledSearchWorkflow(
+-        uow_factory=factory,
+-        status=bridge,
+-        status_repository=repository,
+-        operations=tracker,
+-        resolve_admission=lambda turn: admission,
+-        authority_provider=_Authority(f),
++    f.adapter_authorizer = SearchRouteAdapterAuthorizer(
++        uow_factory=factory, routes=routes, prerequisites=prerequisites, clock=clock.now
++    )
++    return f
++
++
++def _answer_workflow(f, orchestrators, authority_provider, resolve_admission):
++    return workflow_module.ControlledSearchWorkflow(
++        uow_factory=f.database.factory,
++        status=f.bridge,
++        status_repository=f.repository,
++        operations=f.tracker,
++        resolve_admission=resolve_admission,
++        authority_provider=authority_provider,
+         intent_builder=_Intent(),
+-        mode_policy=policy,
+-        adapter_authorizer=SearchRouteAdapterAuthorizer(
+-            uow_factory=factory, routes=routes, prerequisites=prerequisites, clock=clock.now
+-        ),
++        mode_policy=f.policy,
++        adapter_authorizer=f.adapter_authorizer,
+         orchestrator_factory=orchestrators(f),
+         citation_registries=workflow_module.InMemoryCitationRegistryManager(
+-            source_gate=SourceGate(Resolver()), head_transport=HeadTransport(), clock=clock
++            source_gate=SourceGate(Resolver()), head_transport=HeadTransport(), clock=f.clock
+         ),
+         route_lifecycle=_NoResources(),
+         first_pass_wire_body_builder=_first_pass_wire_body,
+         commitment_root=ROOT,
+         request_commitment_key_id=KEY_ID,
+     )
++
++
++async def _release_answer_body(f, *, captured):
++    record = f.workflow._handoff.current
++    if captured:
++        f.capture.record = record
++    if record is not None and record.lease is not None:
++        if record.phase == "PENDING_PLAN":
++            # The actual cleanup owner must run; this is not a completion receipt.
++            with pytest.raises(
++                AssertionError, match="^these fixtures never claim resource cleanup$"
++            ):
++                await f.workflow.close_turn(record.admission.turn_id, "cancel")
++            assert record.phase == "CLEANUP_FAILED" and record.lease is None
++        elif not captured:
++            record.lease.finish_body()
++    # In captured mode, the capture helper owns release and session finish.
++    # A pending durable cleanup still fails there and produces a sticky DB hold.
++
++
++async def _release_answer_body_preserving_primary(f, *, captured, primary):
+     try:
+-        yield f
+-    finally:
+-        record = f.workflow._handoff.current
+-        if record is not None and record.lease is not None:
+-            if record.phase == "PENDING_PLAN":
+-                # Pending plans have genuinely suspended body ownership. Close
+-                # through the real cleanup owner; never fabricate successful D.
+-                with pytest.raises(
+-                    AssertionError, match="^these fixtures never claim resource cleanup$"
+-                ):
+-                    await f.workflow.close_turn(record.admission.turn_id, "cancel")
+-                assert record.phase == "CLEANUP_FAILED" and record.lease is None
+-            else:
+-                record.lease.finish_body()
++        await _release_answer_body(f, captured=captured)
++    except BaseException as cleanup:
++        errors = f.database.additional_cleanup_errors
++        if not any(error is cleanup for error in errors):
++            errors.append(cleanup)
++        if primary is None:
++            raise
++        with suppress(BaseException):
++            BaseException.add_note(
++                primary, f"Answer fixture body release failed: {type(cleanup).__name__}"
++            )
++
++
++@asynccontextmanager
++async def answer_fixture(
++    database,
++    clock,
++    catalog,
++    evidence,
++    *,
++    invoke,
++    orchestrators,
++    subject_mode="unprepared",
++):
++    """Enter inline; captured mode owns a real session, not durable cleanup proof."""
++    assert subject_mode in {"unprepared", "captured"}
++    f = await _answer_dependencies(database, clock, catalog, evidence, invoke=invoke)
++    f.subject_mode = subject_mode
++    if subject_mode == "unprepared":
++        admission = f.admission
++        f.tracker.admit_turn(
++            household_id=f.admission.household_id,
++            turn_id=f.admission.turn_id,
++            permit=capture_privacy_permit(f.privacy),
++        )
++        f.workflow = _answer_workflow(f, orchestrators, _Authority(f), lambda turn: admission)
++        assert f.bridge._subject_source is None
++        assert f.bridge._subject_preparation is None
++        primary = None
++        try:
++            yield f
++        except BaseException as error:
++            primary = error
++            raise
++        finally:
++            await _release_answer_body_preserving_primary(f, captured=False, primary=primary)
++        return
++    async with existing_search_subject_capture(
++        database,
++        clock,
++        f.bridge,
++        f.tracker,
++        f.admission,
++        originals=f.originals,
++        subject_id=f.adult.id,
++        profile_source=f.identity_services.profiles,
++        consent_evidence=f.identity_services.consent_evidence,
++        expected_display_label="Synthetic adult",
++    ) as capture:
++        f.capture = capture
++        f.sessions = capture.sessions
++        f.admission = capture.admission
++        f.adult = capture.adult
++        f.provider_context = capture.context
++        f.subject = capture.subject
++
++        def resolve_admission(turn):
++            active = capture.sessions.active
++            return active if active is not None and active.turn_id == turn else None
++
++        f.workflow = _answer_workflow(f, orchestrators, capture.source, resolve_admission)
++        primary = None
++        try:
++            yield f
++        except BaseException as error:
++            primary = error
++            raise
++        finally:
++            await _release_answer_body_preserving_primary(f, captured=True, primary=primary)
+
+diff --git a/tests/integration/search/test_search_answer_capture_fixture.py b/tests/integration/search/test_search_answer_capture_fixture.py
+new file mode 100644
+index 0000000..1698842
+--- /dev/null
++++ b/tests/integration/search/test_search_answer_capture_fixture.py
+@@ -0,0 +1,123 @@
++"""Qualify answer-fixture capture without claiming durable resource cleanup."""
++
++from __future__ import annotations
++
++from dataclasses import replace
++
++import pytest
++from tuntun_core.bootstrap.container import _ProductionSearchTurnAuthorityProvider
++from tuntun_core.services.search.workflow import SearchTurnAuthorityContext
++
++from tests.fixtures.search_answer_path import answer_fixture
++from tests.integration.search.test_search_existing_subject_capture_fixture import _NoDispatch
++from tests.integration.search.test_search_status_budget_writes import (
++    _snapshot,
++    database,
++    route_clock,
++)
++from tests.integration.search.test_search_subject_capture_fixture import _assert_terminal_capture
++
++pytest_plugins = ("tests.fixtures.budget",)
++pytestmark = pytest.mark.asyncio
++__all__ = ["database", "route_clock"]
++
++
++async def _forbidden(payload):
++    raise AssertionError("answer capture qualification cannot dispatch")
++
++
++async def test_answer_capture_uses_existing_encrypted_adult_and_exact_source(
++    database, route_clock, catalog, budget_evidence
++):
++    async with answer_fixture(
++        database,
++        route_clock,
++        catalog,
++        budget_evidence,
++        invoke=_forbidden,
++        orchestrators=_NoDispatch,
++        subject_mode="captured",
++    ) as f:
++        before = await _snapshot(database)
++        capture = f.capture
++        assert capture is not None and capture.setup_complete
++        assert f.subject_mode == "captured"
++        assert capture.adult is f.adult
++        assert type(capture.source) is _ProductionSearchTurnAuthorityProvider
++        assert capture.source is f.bridge._subject_source
++        assert f.workflow._authority_provider is capture.source
++        assert capture.source._profiles is f.identity_services.profiles
++        assert capture.source._consent_evidence is f.identity_services.consent_evidence
++        assert capture.source_privacy is f.privacy is f.tracker.authority
++        assert f.sessions is capture.sessions
++        assert f.sessions.active is f.admission
++        assert f.admission.one_turn_context is False
++        assert f.provider_context is capture.context
++        assert f.originals is capture.originals
++        assert f.bridge._subject_for_context(f.admission.turn_id, f.provider_context) is f.subject
++        preparation = f.bridge._subject_preparation
++        with pytest.raises(PermissionError):
++            f.bridge._subject_for_context(f.admission.turn_id, replace(f.provider_context))
++        assert f.bridge._subject_preparation is preparation
++        assert f.subject.subject_id == f.adult.id
++        assert f.subject.subject_authority_generation == f.adult.authority_generation
++        async with database.factory() as original:
++            rows = await original.run_sync(
++                lambda tx: tuple(
++                    tuple(row)
++                    for row in tx.exec_driver_sql(
++                        "SELECT id,household_id,encrypted_display_label FROM subjects"
++                    ).fetchall()
++                )
++            )
++            await original.rollback()
++        assert original.terminal_release_complete
++        assert rows == (
++            (str(f.adult.id), str(f.adult.household_id), f.adult.encrypted_display_label),
++        )
++        authority = await capture.source.prepare(
++            turn_id=f.admission.turn_id, provider_context=f.provider_context
++        )
++        assert type(authority) is SearchTurnAuthorityContext
++        assert authority.subject_id == f.adult.id
++        assert authority.subject_authority_generation == f.subject.subject_authority_generation
++        assert authority.reasoning.consent_receipt_ids
++        assert f.workflow._handoff.current is None and f.bridge._slot is None
++        assert await _snapshot(database) == before
++    _assert_terminal_capture(database, capture)
++    assert capture.record is None
++    assert await _snapshot(database) == before
++
++
++@pytest.mark.parametrize("explicit", [False, True])
++async def test_answer_unprepared_mode_does_not_preinstall_or_replace_a_source(
++    database, route_clock, catalog, budget_evidence, explicit
++):
++    options = {"subject_mode": "unprepared"} if explicit else {}
++    async with answer_fixture(
++        database,
++        route_clock,
++        catalog,
++        budget_evidence,
++        invoke=_forbidden,
++        orchestrators=_NoDispatch,
++        **options,
++    ) as f:
++        before = await _snapshot(database)
++        assert f.subject_mode == "unprepared"
++        assert f.capture is None and f.provider_context is None
++        assert f.bridge._subject_source is f.bridge._subject_preparation is None
++        assert f.workflow._handoff.current is None and f.bridge._slot is None
++        assert f.originals == []
++        binding = f.tracker.require_active_turn(
++            household_id=f.admission.household_id, turn_id=f.admission.turn_id
++        )
++        # The unused admission has no manager/capture to close. Its actual
++        # drain proves this test may retire only that empty admission.
++        f.tracker.seal_turn(binding).require_drained()
++        f.tracker.retire_turn(binding)
++        assert f.tracker._turns == {}
++    assert f.capture is None and f.provider_context is None
++    assert f.bridge._subject_source is f.bridge._subject_preparation is None
++    assert database.additional_cleanup_tasks == database.additional_cleanup_errors == []
++    assert await _snapshot(database) == before
+
+diff --git a/tests/fixtures/search_answer_capture_fault_probe.py b/tests/fixtures/search_answer_capture_fault_probe.py
+new file mode 100644
+index 0000000..6b78805
+--- /dev/null
++++ b/tests/fixtures/search_answer_capture_fault_probe.py
+@@ -0,0 +1,186 @@
++"""Answer-wrapper release errors retain real roots until normal child exit."""
++
++from __future__ import annotations
++
++import asyncio
++import json
++import os
++import sys
++from pathlib import Path
++
++import pytest
++from tuntun_testing.fake_clock import FakeClock
++
++from tests.fixtures import search_answer_path as answer
++from tests.fixtures import search_subject_capture as support
++from tests.fixtures.budget import budget_evidence, catalog
++from tests.fixtures.search_capture_fault_probe import _database_roots
++from tests.integration.search.test_search_status_budget_writes import (
++    _DATABASE_CUSTODY,
++    _NOW,
++    _database_at,
++    _snapshot,
++)
++
++SCENARIOS = {
++    "captured_primary": ("captured", True),
++    "captured_no_primary": ("captured", False),
++    "unprepared_primary": ("unprepared", True),
++    "unprepared_no_primary": ("unprepared", False),
++}
++_PROBE_ROOTS: list[object] = []
++
++
++class _Primary(RuntimeError):
++    def __str__(self):
++        raise AssertionError("primary string conversion is forbidden")
++
++    def __repr__(self):
++        raise AssertionError("primary repr is forbidden")
++
++    def add_note(self, note):
++        raise AssertionError("overridden primary note hook is forbidden")
++
++
++class _NoDispatch:
++    def __init__(self, fixture):
++        self.fixture = fixture
++
++    def build_for(self, **kwargs):
++        raise AssertionError("answer-wrapper probe cannot construct provider execution")
++
++
++async def _probe(scenario, root):
++    subject_mode, primary_present = SCENARIOS[scenario]
++    release = getattr(answer, "_release_answer_body", None)
++    assert callable(release), "actual answer body-release helper is required"
++    context = _database_at(root)
++    database = await context.__aenter__()
++    matching = [item for item in _DATABASE_CUSTODY if item["factory"] is database.factory]
++    assert len(matching) == 1
++    custody = matching[0]
++    engine, pool = database.engine, database.engine.pool
++    factory, lease = database.factory, database.process_lease
++    _PROBE_ROOTS.append((context, database, custody, engine, pool, factory, lease))
++    _database_roots(database, custody, engine, pool, factory, lease)
++    assert database.additional_cleanup_errors == database.additional_cleanup_tasks == []
++    capture_custody_before = tuple(support._CAPTURE_FIXTURE_CUSTODY)
++    primary = _Primary()
++    cleanup = RuntimeError("answer_body_release_failed_after_actual_release")
++    releases = []
++    clock = FakeClock(_NOW)
++
++    async def forbidden(payload):
++        raise AssertionError("answer-wrapper probe cannot dispatch a provider request")
++
++    async def release_then_fail(fixture, *, captured):
++        await release(fixture, captured=captured)
++        releases.append((fixture, captured))
++        raise cleanup
++
++    # Patch only the release body; all wrapper, capture, session and database
++    # finalization logic remains real. The exception is caught outside the fixture.
++    with pytest.MonkeyPatch.context() as patch:
++        patch.setattr(answer, "_release_answer_body", release_then_fail)
++        with pytest.raises(RuntimeError) as caught:
++            async with answer.answer_fixture(
++                database,
++                clock,
++                catalog.__wrapped__(),
++                budget_evidence.__wrapped__(clock),
++                invoke=forbidden,
++                orchestrators=_NoDispatch,
++                subject_mode=subject_mode,
++            ) as fixture:
++                _PROBE_ROOTS.append((fixture, primary, cleanup, releases))
++                assert fixture.subject_mode == subject_mode
++                assert fixture.workflow._handoff.current is None
++                assert fixture.bridge._slot is None
++                assert fixture.originals == []
++                before = await _snapshot(database)
++                tables = dict(before)
++                assert tables["search_status_current"] == tables["search_status_route_index"] == ()
++                assert tables["search_operation_subject_bindings"] == ()
++                assert database.additional_cleanup_errors == database.additional_cleanup_tasks == []
++                capture = fixture.capture
++                if subject_mode == "captured":
++                    assert capture is not None and capture.setup_complete
++                    assert capture.context is fixture.provider_context
++                    assert capture.subject is fixture.subject
++                    assert capture.admission is fixture.admission is capture.sessions.active
++                    assert capture.sessions is fixture.sessions
++                    assert capture.tracker is fixture.tracker
++                    assert capture.originals is fixture.originals
++                    assert capture.source is fixture.workflow._authority_provider
++                    assert capture.record is None and capture.finish_task is None
++                    assert any(item is capture for item in support._CAPTURE_FIXTURE_CUSTODY)
++                    _PROBE_ROOTS.append(
++                        (capture, capture.sessions, capture.tracker, capture.source)
++                    )
++                else:
++                    assert capture is None and fixture.provider_context is None
++                    assert fixture.bridge._subject_source is None
++                    assert fixture.bridge._subject_preparation is None
++                if primary_present:
++                    raise primary
++
++    assert caught.value is (primary if primary_present else cleanup)
++    if primary_present:
++        assert "Answer fixture body release failed: RuntimeError" in primary.__notes__
++    assert releases == [(fixture, subject_mode == "captured")]
++    assert len(database.additional_cleanup_errors) == 1
++    assert database.additional_cleanup_errors[0] is cleanup
++    assert fixture.workflow._handoff.current is None and fixture.bridge._slot is None
++    assert fixture.originals == []
++    assert await _snapshot(database) == before
++    if subject_mode == "captured":
++        assert capture is fixture.capture
++        assert capture.session_finished and capture.body_released
++        assert capture.sessions.active is None
++        assert capture.sessions.inflight_operation_count == 0
++        assert capture.record is None
++        assert capture.cleanup_errors == []
++        assert fixture.bridge._subject_preparation is None
++        assert all(original.terminal_release_complete for original in capture.setup_originals)
++        finish = capture.finish_task
++        assert finish is not None and finish.done() and not finish.cancelled()
++        assert finish.result() is None
++        assert len(database.additional_cleanup_tasks) == 1
++        assert database.additional_cleanup_tasks[0] is finish
++        assert not any(item is capture for item in support._CAPTURE_FIXTURE_CUSTODY)
++        _PROBE_ROOTS.append(finish)
++    else:
++        assert fixture.capture is None and fixture.provider_context is None
++        assert database.additional_cleanup_tasks == []
++    assert tuple(support._CAPTURE_FIXTURE_CUSTODY) == capture_custody_before
++    assert database.additional_cleanup_errors == [cleanup]
++    _database_roots(database, custody, engine, pool, factory, lease)
++    registration_closed = factory._registration_closed
++    # Only the actual finalizer call may satisfy this exception expectation.
++    with pytest.raises(RuntimeError) as finalizer_caught:
++        await context.__aexit__(None, None, None)
++    assert finalizer_caught.value is cleanup
++    assert database.additional_cleanup_errors[0] is cleanup
++    assert len(database.additional_cleanup_errors) == 1
++    assert factory._registration_closed is registration_closed
++    _database_roots(database, custody, engine, pool, factory, lease)
++    assert await _snapshot(database) == before
++    assert tuple(support._CAPTURE_FIXTURE_CUSTODY) == capture_custody_before
++    if subject_mode == "captured":
++        assert database.additional_cleanup_tasks == [finish]
++        assert capture.finish_task is finish and finish.result() is None
++    else:
++        assert fixture.capture is None and database.additional_cleanup_tasks == []
++
++
++def main():
++    scenario, raw_root = sys.argv[1:]
++    assert scenario in SCENARIOS
++    root = Path(raw_root)
++    assert root.is_absolute() and root.is_dir()
++    asyncio.run(_probe(scenario, root))
++    print(json.dumps({"scenario": scenario, "pid": os.getpid(), "pgid": os.getpgrp()}), flush=True)
++
++
++if __name__ == "__main__":
++    main()
+
+diff --git a/tests/integration/search/test_search_answer_capture_fixture_faults.py b/tests/integration/search/test_search_answer_capture_fixture_faults.py
+new file mode 100644
+index 0000000..31ecac4
+--- /dev/null
++++ b/tests/integration/search/test_search_answer_capture_fixture_faults.py
+@@ -0,0 +1,61 @@
++"""Answer body-release holds require exact normal child-process containment."""
++
++from __future__ import annotations
++
++import json
++import os
++import subprocess
++import sys
++from pathlib import Path
++
++import pytest
++
++_ROOT = Path(__file__).resolve().parents[3]
++
++
++@pytest.mark.parametrize(
++    "scenario",
++    ["captured_primary", "captured_no_primary", "unprepared_primary", "unprepared_no_primary"],
++)
++def test_answer_release_fault_retains_database_until_exact_child_exits(tmp_path, scenario):
++    environment = os.environ.copy()
++    environment["PYTHONDONTWRITEBYTECODE"] = "1"
++    environment["PYTHONPATH"] = os.pathsep.join(str(Path(path).resolve()) for path in sys.path)
++    with subprocess.Popen(
++        [
++            sys.executable,
++            "-B",
++            "-m",
++            "tests.fixtures.search_answer_capture_fault_probe",
++            scenario,
++            str(tmp_path),
++        ],
++        cwd=_ROOT,
++        env=environment,
++        stdout=subprocess.PIPE,
++        stderr=subprocess.PIPE,
++        text=True,
++        # Inherit ROOT's process group and its finite outer bound.
++        start_new_session=False,
++    ) as child:
++        try:
++            stdout, stderr = child.communicate(timeout=40)
++        except subprocess.TimeoutExpired:
++            child.kill()
++            stdout, stderr = child.communicate(timeout=5)
++            pytest.fail(
++                f"answer capture probe timed out: {scenario}\nstdout:\n{stdout}\nstderr:\n{stderr}"
++            )
++        assert child.poll() == child.returncode == 0, (
++            f"answer capture probe failed: {scenario}\nstdout:\n{stdout}\nstderr:\n{stderr}"
++        )
++        assert json.loads(stdout) == {
++            "scenario": scenario,
++            "pid": child.pid,
++            "pgid": os.getpgrp(),
++        }
++    assert child.returncode == 0
++    assert (tmp_path / "owned-budget" / "status-budget.db").is_file()
++    print(f"answer capture {scenario}: exact child exited normally; database hold retained")
++    if stderr:
++        print(stderr, file=sys.stderr, end="")
+
+diff --git a/.superpowers/sdd/answer-capture-before/test_search_subject_binding.py b/tests/integration/search/test_search_subject_binding.py
+index 36dc4ed..ffedd2c 100644
+--- a/.superpowers/sdd/answer-capture-before/test_search_subject_binding.py
++++ b/tests/integration/search/test_search_subject_binding.py
+@@ -101,7 +101,10 @@ async def binding_case(database, route_clock, catalog, budget_evidence):
+         budget_evidence,
+         invoke=forbidden,
+         orchestrators=_NoDispatch,
++        subject_mode="unprepared",
+     ) as f:
++        assert f.capture is None and f.provider_context is None
++        assert f.bridge._subject_source is None and f.bridge._subject_preparation is None
+         # Retire only the fixture's genuine empty admission before the real
+         # manager opens a new turn under the same max_turns=1 tracker.
+         assert f.workflow._handoff.current is None and f.bridge._slot is None
+
+diff --git a/.superpowers/sdd/answer-capture-before/test_search_subject_binding_baseline.py b/tests/integration/search/test_search_subject_binding_baseline.py
+index d7c7c1c..a528342 100644
+--- a/.superpowers/sdd/answer-capture-before/test_search_subject_binding_baseline.py
++++ b/tests/integration/search/test_search_subject_binding_baseline.py
+@@ -63,7 +63,10 @@ async def test_personalization_and_search_do_not_observe_two_identities(
+         budget_evidence,
+         invoke=forbidden,
+         orchestrators=_NoDispatch,
++        subject_mode="unprepared",
+     ) as f:
++        assert f.capture is None and f.provider_context is None
++        assert f.bridge._subject_source is None and f.bridge._subject_preparation is None
+         # The shared SQL fixture admits an unused turn. Retire only that genuine
+         # empty binding before the real manager admits this regression's turn.
+         assert f.workflow._handoff.current is None and f.bridge._slot is None
+
+diff --git a/.superpowers/sdd/answer-capture-before/test_production_search_subject_read.py b/tests/integration/search/test_production_search_subject_read.py
+index 00ec41e..ee7c56c 100644
+--- a/.superpowers/sdd/answer-capture-before/test_production_search_subject_read.py
++++ b/tests/integration/search/test_production_search_subject_read.py
+@@ -62,7 +62,11 @@ async def _fixture(database, route_clock, catalog, budget_evidence):
+         budget_evidence,
+         invoke=forbidden,
+         orchestrators=_NoSearch,
++        subject_mode="unprepared",
+     ) as fixture:
++        assert fixture.capture is None and fixture.provider_context is None
++        assert fixture.bridge._subject_source is None
++        assert fixture.bridge._subject_preparation is None
+         yield fixture
+         assert fixture.workflow._handoff.current is None
+ 
+
+diff --git a/.superpowers/sdd/public-shell-capture-before/test_search_status_workflow_shell.py b/tests/integration/search/test_search_status_workflow_shell.py
+index 314ae92..e3a7c68 100644
+--- a/.superpowers/sdd/public-shell-capture-before/test_search_status_workflow_shell.py
++++ b/tests/integration/search/test_search_status_workflow_shell.py
+@@ -25,6 +25,7 @@ from tuntun_core.adapters.sqlcipher.search_status_repository import (
+     SqlSearchStatusRepository,
+ )
+ from tuntun_core.adapters.sqlcipher.unit_of_work import UnitOfWork
++from tuntun_core.bootstrap.container import _ProductionSearchTurnAuthorityProvider
+ from tuntun_core.bootstrap.search_process_binding import _SearchProcessBinding
+ from tuntun_core.services.privacy.operation_lifetime import PrivacyOperationTracker
+ from tuntun_core.services.search import workflow as workflow_module
+@@ -41,9 +42,11 @@ from tuntun_core.workflows.conversation import SearchCloseReason
+ 
+ from tests.fixtures.search_subject_capture import (
+     close_search_subject_capture,
++    prepare_existing_search_subject_capture,
+     prepare_search_subject_capture,
+ )
+ from tests.integration.search import test_controlled_search_workflow_composition as ports
++from tests.integration.search.test_search_existing_subject_capture_fixture import _capture_inputs
+ from tests.integration.search.test_search_status_budget_writes import database, route_clock
+ 
+ pytest_plugins = ("tests.fixtures.budget",)
+@@ -109,6 +112,8 @@ class _Case:
+     cleanups: list = field(default_factory=list)
+     primary: BaseException | None = None
+     lifetime_errors: list = field(default_factory=list)
++    authority_originals: list = field(default_factory=list)
++    observing_authority: bool = False
+ 
+     @property
+     def handoff(self):
+@@ -159,61 +164,56 @@ def _forbidden(*args, **kwargs):
+ 
+ 
+ @asynccontextmanager
+-async def _case(database, route_clock, budget_evidence, monkeypatch, *, begin=True):
++async def _case(
++    database, route_clock, budget_evidence, monkeypatch, *, begin=True, existing_adult=None
++):
+     owner_task = asyncio.current_task()
+-    admission = SessionAdmission(
+-        ports.HOUSEHOLD_ID,
+-        ports.TURN_ID,
+-        context_session_id=ports.SESSION_ID,
+-        one_turn_context=False,
+-    )
+-    operations = PrivacyOperationTracker(None)
+-    bridge = _SearchStatusBridge(process_epoch=database.process_epoch, clock=route_clock)
+-    bridge._configure_process_binding(
+-        _SearchProcessBinding(
+-            lease=database.process_lease,
+-            factory=database.factory,
+-            database=database.path,
+-            epoch=database.process_epoch,
++    if existing_adult is None:
++        admission = SessionAdmission(
++            ports.HOUSEHOLD_ID,
++            ports.TURN_ID,
++            context_session_id=ports.SESSION_ID,
++            one_turn_context=False,
+         )
+-    )
+-    repository = SqlSearchStatusRepository(
+-        budget_evidence=budget_evidence, clock=route_clock, status=bridge._worker_facet()
+-    )
+-    resources, events = _UnavailableResources(), []
+-    authority = _CapturedAuthorityObservation()
+-    workflow = workflow_module.ControlledSearchWorkflow(
+-        operations=operations,
+-        resolve_admission=lambda turn: (
+-            authority.capture.sessions.active
+-            if authority.capture is not None and turn == authority.capture.admission.turn_id
+-            else None
+-        ),
+-        authority_provider=authority,
+-        intent_builder=ports._IntentBuilder(events, workflow_module),
+-        mode_policy=ports._ModePolicy(events),
+-        adapter_authorizer=ports._AdapterAuthorizer(events),
+-        orchestrator_factory=ports._OrchestratorFactory(events),
+-        citation_registries=resources,
+-        route_lifecycle=resources,
+-        first_pass_wire_body_builder=ports._first_pass_wire_body,
+-        commitment_root=ports.ROOT,
+-        request_commitment_key_id=ports.KEY_ID,
+-        uow_factory=database.factory,
+-        status=bridge,
+-        status_repository=repository,
+-    )
+-    case = _Case(workflow, bridge, repository, admission)
+-    # Await inline; this function and the oracle stay in the real owner task.
+-    capture = await prepare_search_subject_capture(
+-        database=database,
+-        clock=route_clock,
+-        bridge=bridge,
+-        tracker=operations,
+-        admission=admission,
+-        originals=case.originals,
+-    )
+-    case.capture = authority.capture = capture
++        operations = PrivacyOperationTracker(None)
++        bridge = _SearchStatusBridge(process_epoch=database.process_epoch, clock=route_clock)
++        bridge._configure_process_binding(
++            _SearchProcessBinding(
++                lease=database.process_lease,
++                factory=database.factory,
++                database=database.path,
++                epoch=database.process_epoch,
++            )
++        )
++        repository = SqlSearchStatusRepository(
++            budget_evidence=budget_evidence, clock=route_clock, status=bridge._worker_facet()
++        )
++    else:
++        seed, admission = existing_adult
++        assert seed.database is database and seed.clock is route_clock
++        assert seed.evidence is budget_evidence
++        assert seed.workflow._handoff.current is None
++        bridge, operations, repository = seed.bridge, seed.tracker, seed.repository
++        assert bridge._slot is None and bridge._subject_preparation is None
++        assert bridge._subject_source is None
++        assert operations.authority is seed.privacy
++        seed.privacy.require_open()
++    case = _Case(None, bridge, repository, admission)
++    # Choose the capture source before preparing any context or binding a source.
++    if existing_adult is None:
++        capture = await prepare_search_subject_capture(
++            database=database,
++            clock=route_clock,
++            bridge=bridge,
++            tracker=operations,
++            admission=admission,
++            originals=case.originals,
++        )
++    else:
++        capture = await prepare_existing_search_subject_capture(
++            **_capture_inputs(seed, admission, case.originals)
++        )
++    case.capture = capture
+     case.admission = admission = capture.admission
+     primary = None
+     first_cleanup_error = None
+@@ -237,6 +237,33 @@ async def _case(database, route_clock, budget_evidence, monkeypatch, *, begin=Tr
+                 )
+ 
+     try:
++        resources, events = _UnavailableResources(), []
++        if existing_adult is None:
++            authority = _CapturedAuthorityObservation()
++            authority.capture = capture
++        else:
++            authority = capture.source
++            assert type(authority) is _ProductionSearchTurnAuthorityProvider
++        workflow = workflow_module.ControlledSearchWorkflow(
++            operations=operations,
++            resolve_admission=lambda turn: (
++                capture.sessions.active if turn == capture.admission.turn_id else None
++            ),
++            authority_provider=authority,
++            intent_builder=ports._IntentBuilder(events, workflow_module),
++            mode_policy=ports._ModePolicy(events),
++            adapter_authorizer=ports._AdapterAuthorizer(events),
++            orchestrator_factory=ports._OrchestratorFactory(events),
++            citation_registries=resources,
++            route_lifecycle=resources,
++            first_pass_wire_body_builder=ports._first_pass_wire_body,
++            commitment_root=ports.ROOT,
++            request_commitment_key_id=ports.KEY_ID,
++            uow_factory=database.factory,
++            status=bridge,
++            status_repository=repository,
++        )
++        case.workflow = workflow
+         assert asyncio.current_task() is owner_task
+         assert capture.context is not None and capture.admission == admission
+         assert capture.sessions.active is capture.admission
+@@ -244,14 +271,15 @@ async def _case(database, route_clock, budget_evidence, monkeypatch, *, begin=Tr
+         assert workflow._uow_factory is database.factory
+         assert workflow._status_repository is repository
+         assert workflow._handoff.status is bridge
+-        # Actual installer; never include this setup transaction among the
+-        # shell originals whose counts/order/result quarantine are asserted.
+-        original = database.factory()
+-        capture.setup_originals.append(original)
+-        async with original:
+-            await original.run_sync(repository.install_legacy_index_in_uow)
+-            await original.commit()
+-        assert original.terminal_release_complete
++        if existing_adult is None:
++            # Actual installer; never include this setup transaction among the
++            # shell originals whose counts/order/result quarantine are asserted.
++            original = database.factory()
++            capture.setup_originals.append(original)
++            async with original:
++                await original.run_sync(repository.install_legacy_index_in_uow)
++                await original.commit()
++            assert original.terminal_release_complete
+         make, run, acknowledge, request = (
+             AsyncUnitOfWorkFactory.__call__,
+             AsyncUnitOfWork.run_sync,
+@@ -261,10 +289,14 @@ async def _case(database, route_clock, budget_evidence, monkeypatch, *, begin=Tr
+ 
+         def observe_make(factory):
+             original = make(factory)
+-            if factory is database.factory and case.observing:
++            if factory is database.factory and (case.observing_authority or case.observing):
+                 assert asyncio.current_task() is owner_task
+                 assert type(original) is AsyncUnitOfWork
+-                case.originals.append(original)
++                if case.observing_authority:
++                    case.authority_originals.append(original)
++                    capture.setup_originals.append(original)
++                else:
++                    case.originals.append(original)
+             return original
+ 
+         async def observe_run(original, callback):
+@@ -307,8 +339,8 @@ async def _case(database, route_clock, budget_evidence, monkeypatch, *, begin=Tr
+         primary = error
+         raise
+     finally:
+-        case.observing = False
+-        capture.record = case.handoff.current
++        case.observing = case.observing_authority = False
++        capture.record = None if case.workflow is None else case.handoff.current
+         # Each operation below is real drainage. Retain errors and proceed to
+         # the actual capture close, preserving the first escaping primary.
+         try:
+@@ -316,7 +348,7 @@ async def _case(database, route_clock, budget_evidence, monkeypatch, *, begin=Tr
+         except BaseException as error:
+             retain_error(error)
+         else:
+-            for original in case.originals:
++            for original in (*case.authority_originals, *case.originals):
+                 try:
+                     await original.aclose()
+                 except BaseException as error:
+@@ -579,68 +611,152 @@ async def test_public_decide_authority_failure_precedes_status_ownership(
+     assert database.additional_cleanup_tasks == [capture.finish_task]
+ 
+ 
+-# Held: start/decision require a genuine consent-capable existing-adult source.
+-# Exclude these two stale-order cases from the bounded capture integration gate.
+-@pytest.mark.parametrize("failure_at", ("start", "decision"))
+-async def test_public_decide_orders_real_shells_and_preserves_failed_close(
+-    database, route_clock, budget_evidence, monkeypatch, failure_at
+-):
+-    async with _case(database, route_clock, budget_evidence, monkeypatch, begin=False) as case:
+-        events, authority_calls = [], []
+-        primary = _AuthorityStop() if failure_at == "authority" else _Primary()
+-        start = workflow_module.ControlledSearchWorkflow._start_status
+-        decision = workflow_module.ControlledSearchWorkflow._enter_decision
+-        run = AsyncUnitOfWork.run_sync
+-        prepare_authority = case.workflow._authority_provider.prepare
+-        fail = False
+-
+-        async def starting(workflow, record, *, ownership):
+-            nonlocal fail
+-            fail = failure_at == "start"
+-            result = await start(workflow, record, ownership=ownership)
+-            _resolved(case, case.originals[-1], "committed")
+-            events.append("start_ack")
+-            return result
+-
+-        async def deciding(workflow, record):
+-            nonlocal fail
+-            fail = failure_at == "decision"
+-            result = await decision(workflow, record)
+-            _resolved(case, case.originals[-1], "committed")
+-            events.append("decision_ack")
+-            return result
+-
+-        async def before_worker(original, callback):
+-            if fail:
+-                raise primary
+-            return await run(original, callback)
++async def _public_write_failure_oracle(database, case, monkeypatch, *, seed, cloud, failure_at):
++    assert failure_at in {"start", "decision"}
++    capture, source = case.capture, case.capture.source
++    assert type(source) is _ProductionSearchTurnAuthorityProvider
++    assert case.workflow._authority_provider is source is case.bridge._subject_source
++    assert source._sessions is capture.sessions
++    assert source._uow_factory is database.factory
++    assert source._profiles is seed.identity_services.profiles
++    assert source._consent_evidence is seed.identity_services.consent_evidence
++    assert source._privacy_authority is seed.privacy is capture.source_privacy
++    assert capture.tracker is seed.tracker
++    assert capture.tracker.authority is seed.privacy
++    assert source._context_producer is capture.provider
++    assert capture.record is case.handoff.current is None
++    assert case.originals == case.authority_originals == []
++    assert cloud.subject_id == capture.adult.id
++    assert cloud.household_id == capture.admission.household_id
++    assert cloud.id in capture.adult.current_consent_receipt_ids
++    before = await _snapshot(database)
++    primary, events, authorities, authority_calls = _Primary(), [], [], []
++    case.primary = primary
++    start = workflow_module.ControlledSearchWorkflow._start_status
++    decision = workflow_module.ControlledSearchWorkflow._enter_decision
++    run = AsyncUnitOfWork.run_sync
++    prepare_authority = source.prepare
++    fail = False
+ 
+-        async def authority(**kwargs):
+-            authority_calls.append(kwargs)
+-            assert events == ["start_ack", "decision_ack"]
+-            assert all(value.transaction_outcome.exit_complete for value in case.originals)
+-            events.append("authority")
+-            await prepare_authority(**kwargs)
++    async def authority(*, turn_id, provider_context):
++        assert turn_id == case.admission.turn_id
++        assert provider_context is capture.context
++        assert case.handoff.current is None and case.bridge._slot is None
++        assert case.originals == case.acknowledgments == case.callback_results == []
++        assert events == []
++        authority_calls.append((turn_id, provider_context))
++        assert not case.observing_authority
++        case.observing_authority = True
++        try:
++            result = await prepare_authority(turn_id=turn_id, provider_context=provider_context)
++        finally:
++            case.observing_authority = False
++        assert type(result) is workflow_module.SearchTurnAuthorityContext
++        assert result.subject_id == capture.subject.subject_id == cloud.subject_id
++        assert result.household_id == cloud.household_id == case.admission.household_id
++        assert result.turn_id == case.admission.turn_id
++        assert result.session_id == case.admission.context_session_id
++        assert result.profile_class is capture.adult.profile_class
++        assert result.subject_authority_generation == capture.adult.authority_generation
++        assert result.reasoning.consent_receipt_ids == (cloud.id,)
++        assert result.reasoning.privacy_receipt_id == seed.privacy.receipt_id_for(
++            result.privacy_generation
++        )
++        assert case.authority_originals
++        assert all(item.terminal_release_complete for item in case.authority_originals)
++        assert all(
++            item.transaction_outcome.state == "rolled_back" for item in case.authority_originals
++        )
++        assert all(
++            any(item is retained for retained in capture.setup_originals)
++            for item in case.authority_originals
++        )
++        assert case.originals == case.acknowledgments == case.callback_results == []
++        authorities.append(result)
++        events.append("authority")
++        return result
++
++    async def starting(workflow, record, *, ownership):
++        nonlocal fail
++        assert workflow is case.workflow and record is case.record
++        assert ownership is case.start and ownership._subject is capture.subject
++        assert events == ["authority"] and len(authorities) == 1
++        fail = failure_at == "start"
++        result = await start(workflow, record, ownership=ownership)
++        _resolved(case, case.originals[-1], "committed")
++        events.append("start_ack")
++        return result
++
++    async def deciding(workflow, record):
++        nonlocal fail
++        assert workflow is case.workflow and record is case.record
++        assert events == ["authority", "start_ack"]
++        fail = failure_at == "decision"
++        result = await decision(workflow, record)
++        _resolved(case, case.originals[-1], "committed")
++        events.append("decision_ack")
++        return result
++
++    async def before_worker(original, callback):
++        if fail and any(item is original for item in case.originals):
++            assert original is case.originals[-1]
+             raise primary
++        return await run(original, callback)
+ 
+-        with monkeypatch.context() as patch:
+-            patch.setattr(workflow_module.ControlledSearchWorkflow, "_start_status", starting)
+-            patch.setattr(workflow_module.ControlledSearchWorkflow, "_enter_decision", deciding)
+-            patch.setattr(AsyncUnitOfWork, "run_sync", before_worker)
+-            patch.setattr(case.workflow._authority_provider, "prepare", authority)
+-            with pytest.raises(type(primary)) as caught:
+-                await _call(case, "decide")
+-            assert caught.value is primary
+-        assert len(authority_calls) == (1 if failure_at == "authority" else 0)
+-        assert len(case.originals) == (1 if failure_at == "start" else 2)
+-        assert case.record.closing and not case.record.status.retired
+-        assert case.record.status.cursor is None or not case.record.status.cursor.cleanup_complete
+-        # Actual failed() and actual failing resource cleanup were not replaced.
+-        assert case.record.phase == "CLEANUP_FAILED"
+-        with pytest.raises(RuntimeError, match="^operation_coverage_unproven$"):
+-            case.handoff.begin(case.admission.turn_id)
+-        if failure_at != "authority":
+-            assert case.record.status.acknowledgment == "rolled_back"
++    with monkeypatch.context() as patch:
++        patch.setattr(source, "prepare", authority)
++        patch.setattr(workflow_module.ControlledSearchWorkflow, "_start_status", starting)
++        patch.setattr(workflow_module.ControlledSearchWorkflow, "_enter_decision", deciding)
++        patch.setattr(workflow_module.ControlledSearchWorkflow, "_decide", _forbidden)
++        patch.setattr(AsyncUnitOfWork, "run_sync", before_worker)
++        with pytest.raises(_Primary) as caught:
++            await _call(case, "decide")
++    assert caught.value is primary
++    assert authority_calls == [(case.admission.turn_id, capture.context)]
++    assert len(authorities) == 1
++    assert events == (["authority"] if failure_at == "start" else ["authority", "start_ack"])
++    assert len(case.originals) == (1 if failure_at == "start" else 2)
++    assert case.callback_results == ([] if failure_at == "start" else [None])
++    assert [item[1] for item in case.acknowledgments] == (
++        ["rolled_back"] if failure_at == "start" else ["committed", "rolled_back"]
++    )
++    assert all(item.terminal_release_complete for item in case.originals)
++    assert not any(
++        shell_original is authority_original
++        for shell_original in case.originals
++        for authority_original in case.authority_originals
++    )
++    assert not database.factory._transaction_lock.locked()
++    _resolved(case, case.originals[-1], "rolled_back")
++    record = case.record
++    assert capture.record is record
++    assert record.closing and record.phase == "CLEANUP_FAILED"
++    assert not record.status.retired
++    assert record.status.cursor is None or not record.status.cursor.cleanup_complete
++    assert record.status.acknowledgment == "rolled_back"
++    assert len(case.cleanups) == 1
++    cleanup = case.cleanups[0]
++    assert cleanup.owner is not None and cleanup.owner.done()
++    assert not cleanup.owner.cancelled()
++    error = cleanup.owner.result().error
++    assert type(error) is PermissionError
++    assert str(error) == "full_lifecycle_prerequisite_missing"
++    assert any(task is cleanup.owner for task in database.additional_cleanup_tasks)
++    assert getattr(primary, "__notes__", ())
++    with pytest.raises(RuntimeError, match="^operation_coverage_unproven$"):
++        case.handoff.begin(case.admission.turn_id, provider_context=capture.context)
++    if failure_at == "start":
++        assert await _snapshot(database) == before
++        assert _cursor(case) is None
++    else:
++        await _assert_rows(database, case, "starting", 0)
++        assert case.originals[0].transaction_outcome.state == "committed"
++        assert case.originals[0] is not case.originals[1]
++        assert (
++            case.originals[0].transaction_outcome.transaction_id
++            != case.originals[1].transaction_outcome.transaction_id
++        )
++    return authorities[0], cleanup, error
+ 
+ 
+ @pytest.mark.parametrize("path", ("start", "decision"))
+
+diff --git a/.superpowers/sdd/public-shell-capture-before/search_workflow_shell_capture_probe.py b/tests/fixtures/search_workflow_shell_capture_probe.py
+index 2ffe918..99d3f3a 100644
+--- a/.superpowers/sdd/public-shell-capture-before/search_workflow_shell_capture_probe.py
++++ b/tests/fixtures/search_workflow_shell_capture_probe.py
+@@ -9,14 +9,19 @@ import sys
+ from pathlib import Path
+ 
+ import pytest
++from tuntun_core.domain.profile import ConsentPurpose
+ from tuntun_core.services.budget.evidence import BudgetEvidenceService
+ from tuntun_core.services.privacy.operation_lifetime import CoverageFaultCode
+ from tuntun_core.services.sessions.turn_coordinator import SafetyBlockedError
+ from tuntun_testing.fake_clock import FakeClock
+ 
+ from tests.fixtures import search_subject_capture as support
++from tests.fixtures.budget import catalog
+ from tests.fixtures.search_capture_fault_probe import _database_roots
+ from tests.integration.search import test_search_status_workflow_shell as shell
++from tests.integration.search.test_search_existing_subject_capture_fixture import (
++    _existing_adult_case,
++)
+ from tests.integration.search.test_search_status_budget_writes import (
+     _DATABASE_CUSTODY,
+     _NOW,
+@@ -173,11 +178,151 @@ async def _probe(scenario, root):
+     monkeypatch.undo()
+ 
+ 
++PUBLIC_SCENARIOS = ("public_start", "public_decision")
++
++
++async def _public_probe(scenario, root):
++    assert scenario in PUBLIC_SCENARIOS
++    database_context = _database_at(root)
++    database = await database_context.__aenter__()
++    matching = [item for item in _DATABASE_CUSTODY if item["factory"] is database.factory]
++    assert len(matching) == 1
++    custody = matching[0]
++    engine, pool = database.engine, database.engine.pool
++    factory, lease = database.factory, database.process_lease
++    _PROBE_ROOTS.append((database_context, database, custody, engine, pool, factory, lease))
++    _database_roots(database, custody, engine, pool, factory, lease)
++    clock = FakeClock(_NOW)
++    evidence = BudgetEvidenceService(b"e" * 32, "budget-evidence-v1", clock)
++    seed_context = _existing_adult_case(database, clock, catalog.__wrapped__(), evidence)
++    seed, admission = await seed_context.__aenter__()
++    _PROBE_ROOTS.append((seed_context, seed, admission))
++    assert seed.workflow._handoff.current is None
++    assert seed.bridge._slot is seed.bridge._subject_source is None
++    assert seed.bridge._subject_preparation is None
++    cloud = await seed.identity_services.consents.require_current_hmac_valid(
++        seed.adult.household_id, seed.adult.id, ConsentPurpose.CLOUD_REASONING, clock.now()
++    )
++    assert cloud.granted and cloud.purpose is ConsentPurpose.CLOUD_REASONING
++    monkeypatch = pytest.MonkeyPatch()
++    case_context = shell._case(
++        database,
++        clock,
++        evidence,
++        monkeypatch,
++        begin=False,
++        existing_adult=(seed, admission),
++    )
++    case = await case_context.__aenter__()
++    capture = case.capture
++    context, subject, source = capture.context, capture.subject, capture.source
++    sessions, tracker = capture.sessions, capture.tracker
++    _PROBE_ROOTS.append((case_context, case, capture, context, subject, source, sessions, tracker))
++    assert capture.record is case.handoff.current is None
++    assert case.workflow is not seed.workflow
++    assert case.workflow._authority_provider is source is seed.bridge._subject_source
++    assert case.handoff.operations is tracker is seed.tracker
++    assert capture.source_privacy is seed.privacy is tracker.authority
++    assert capture.sessions._coordinator.privacy_authority is seed.privacy
++    assert capture.sessions._coordinator.operations is tracker
++    assert capture.originals is case.originals
++    authority, cleanup, cleanup_error = await shell._public_write_failure_oracle(
++        database,
++        case,
++        monkeypatch,
++        seed=seed,
++        cloud=cloud,
++        failure_at=scenario.removeprefix("public_"),
++    )
++    record, owner = case.record, cleanup.owner
++    assert owner is not None and owner.done() and not owner.cancelled()
++    assert owner.result().error is cleanup_error
++    assert database.additional_cleanup_tasks == [owner]
++    # The oracle already observed the real resource failure; case lifetime now
++    # persists that exact error and tries the genuine manager finish.
++    _PROBE_ROOTS.append(
++        (
++            authority,
++            cloud,
++            record,
++            cleanup,
++            owner,
++            cleanup_error,
++            tuple(case.originals),
++            tuple(case.authority_originals),
++        )
++    )
++    rows, prior = await shell._snapshot(database), shell._cursor(case)
++    with pytest.raises(PermissionError) as caught:
++        await case_context.__aexit__(None, None, None)
++    assert caught.value is cleanup_error
++    assert caught.value.args == ("full_lifecycle_prerequisite_missing",)
++    assert cleanup.owner is owner and owner.result().error is cleanup_error
++    assert tracker._fault is CoverageFaultCode.CLEANUP_REQUEST_FAILED
++    assert record.closing and record.phase == "CLEANUP_FAILED"
++    assert not record.status.retired
++    assert record.status.attempt is None
++    assert record.status.acknowledgment == "rolled_back"
++    assert shell._cursor(case) == prior
++    assert await shell._snapshot(database) == rows
++    finish = capture.finish_task
++    assert finish is not None and finish is not owner
++    assert finish.done() and not finish.cancelled()
++    finish_error = finish.exception()
++    assert type(finish_error) is SafetyBlockedError
++    assert str(finish_error) == "turn_safety_blocked:provider_operations_unproven"
++    with pytest.raises(SafetyBlockedError) as finish_caught:
++        finish.result()
++    assert finish_caught.value is finish_error
++    assert capture.cleanup_errors == [finish_error]
++    assert database.additional_cleanup_errors == [cleanup_error, finish_error]
++    assert case.lifetime_errors == [cleanup_error, finish_error]
++    assert database.additional_cleanup_tasks == [owner, finish]
++    assert capture.body_released and not capture.session_finished
++    assert capture in support._CAPTURE_FIXTURE_CUSTODY
++    assert capture.context is context and capture.subject is subject
++    assert capture.source is source and capture.sessions is sessions
++    assert capture.tracker is tracker and capture.record is record
++    assert capture.sessions.active is capture.admission
++    assert case.primary is not None and getattr(case.primary, "__notes__", ())
++    assert case.authority_originals
++    assert all(item.terminal_release_complete for item in case.authority_originals)
++    assert all(item.terminal_release_complete for item in case.originals)
++    _PROBE_ROOTS.append((finish, finish_error, rows, prior))
++    _database_roots(database, custody, engine, pool, factory, lease)
++    # This is the real seed context's finalizer. Its untouched answer workflow
++    # never owned the new capture session or the public shell record.
++    assert await seed_context.__aexit__(None, None, None) is False
++    assert seed.workflow._handoff.current is None
++    assert capture in support._CAPTURE_FIXTURE_CUSTODY
++    assert not capture.session_finished
++    assert database.additional_cleanup_errors == [cleanup_error, finish_error]
++    assert database.additional_cleanup_tasks == [owner, finish]
++    assert await shell._snapshot(database) == rows
++    registration_closed = factory._registration_closed
++    with pytest.raises(PermissionError) as finalizer_caught:
++        await database_context.__aexit__(None, None, None)
++    assert finalizer_caught.value is cleanup_error
++    assert database.additional_cleanup_errors[0] is cleanup_error
++    assert factory._registration_closed is registration_closed
++    _database_roots(database, custody, engine, pool, factory, lease)
++    assert await shell._snapshot(database) == rows
++    assert capture in support._CAPTURE_FIXTURE_CUSTODY
++    assert not capture.session_finished
++    assert record.status.acknowledgment == "rolled_back" and not record.status.retired
++    assert shell._cursor(case) == prior
++    monkeypatch.undo()
++
++
+ def main():
+     scenario, raw_root = sys.argv[1:]
+     root = Path(raw_root)
+     assert root.is_absolute() and root.is_dir()
+-    asyncio.run(_probe(scenario, root))
++    if scenario in PUBLIC_SCENARIOS:
++        asyncio.run(_public_probe(scenario, root))
++    else:
++        assert scenario in SCENARIOS
++        asyncio.run(_probe(scenario, root))
+     print(json.dumps({"scenario": scenario, "pid": os.getpid(), "pgid": os.getpgrp()}), flush=True)
+ 
+ 
+
+diff --git a/.superpowers/sdd/public-shell-capture-before/test_search_workflow_shell_capture_faults.py b/tests/integration/search/test_search_workflow_shell_capture_faults.py
+index e0de80b..004a4b8 100644
+--- a/.superpowers/sdd/public-shell-capture-before/test_search_workflow_shell_capture_faults.py
++++ b/tests/integration/search/test_search_workflow_shell_capture_faults.py
+@@ -14,7 +14,15 @@ _ROOT = Path(__file__).resolve().parents[3]
+ 
+ 
+ @pytest.mark.parametrize(
+-    "scenario", ("unknown_start", "unknown_decision", "close_in_read", "close_after_exit")
++    "scenario",
++    (
++        "unknown_start",
++        "unknown_decision",
++        "close_in_read",
++        "close_after_exit",
++        "public_start",
++        "public_decision",
++    ),
+ )
+ def test_shell_fault_retains_database_until_exact_child_exits(tmp_path, scenario):
+     environment = os.environ.copy()

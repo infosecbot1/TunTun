@@ -1,0 +1,20 @@
+{
+  "command": "tuntun_unit_contract_tmp=$(mktemp -d /private/tmp/tuntun-unit-contract.XXXXXX) && PYTHONDONTWRITEBYTECODE=1 .venv/bin/python -c '\nimport os, signal, subprocess, sys\ndisk = os.statvfs(\".\")\nif disk.f_bavail * disk.f_frsize < 512 * 1024 * 1024:\n    raise SystemExit(\"insufficient scratch space: test not launched\")\ndef interrupted(signum, frame):\n    raise KeyboardInterrupt\nsignal.signal(signal.SIGTERM, interrupted)\nchild_env = dict(os.environ, TMPDIR=\"/private/tmp\", PYTHONDONTWRITEBYTECODE=\"1\")\nchild = subprocess.Popen(sys.argv[1:], start_new_session=True, env=child_env)\ntry:\n    result = child.wait(timeout=180)\nexcept BaseException:\n    try:\n        os.killpg(child.pid, signal.SIGKILL)\n    except ProcessLookupError:\n        pass\n    child.wait(timeout=10)\n    raise\nraise SystemExit(result)\n'  .venv/bin/python -B -m pytest -q --tb=short -p no:cacheprovider --basetemp=\"$tuntun_unit_contract_tmp\" tests/unit/search/test_status_writes.py",
+  "raw": [
+    {
+      "chunk_id": "a317c7",
+      "wall_time_seconds": 1.00185025,
+      "session_id": 11537,
+      "original_token_count": 0,
+      "output": ""
+    },
+    {
+      "chunk_id": "11c6a0",
+      "wall_time_seconds": 0.000006584,
+      "exit_code": 1,
+      "original_token_count": 548,
+      "output": "..F......F..                                                             [100%]\n=================================== FAILURES ===================================\n______________ test_private_records_have_only_the_accepted_fields ______________\ntests/unit/search/test_status_writes.py:118: in test_private_records_have_only_the_accepted_fields\n    assert tuple(field.name for field in fields(SearchStatusStartPermit)) == (\nE   AssertionError: assert ('_issuer_id'...turn_id', ...) == ('_issuer_id'...turn_id', ...)\nE     \nE     Left contains 2 more items, first extra item: '_subject'\nE     Use -v to get more diff\n___ test_worker_facet_exposes_only_ordinary_and_route_repository_operations ____\ntests/unit/search/test_status_writes.py:294: in test_worker_facet_exposes_only_ordinary_and_route_repository_operations\n    assert methods == {\nE   AssertionError: assert {'_record_can...removal', ...} == {'_record_can...e_claim', ...}\nE     \nE     Extra items in the left set:\nE     '_record_inserted_receipt'\nE     'receipt_witness'\nE     'require_start_process'\nE     'start_predecessor'\nE     'subject_for_start'\nE     Use -v to get more diff\n=============================== warnings summary ===============================\n.venv/lib/python3.12/site-packages/langgraph/checkpoint/base/__init__.py:17\n  /Users/smishra9/Applications/funProj/Projec_TunTun/Project_TunTun/.worktrees/live-cloud-production-composition/.venv/lib/python3.12/site-packages/langgraph/checkpoint/base/__init__.py:17: LangChainPendingDeprecationWarning: The default value of `allowed_objects` will change in a future version. Pass an explicit value (e.g., allowed_objects='messages' or allowed_objects='core') to suppress this warning.\n    from langgraph.checkpoint.serde.jsonplus import JsonPlusSerializer\n\n-- Docs: https://docs.pytest.org/en/stable/how-to/capture-warnings.html\n=========================== short test summary info ============================\nFAILED tests/unit/search/test_status_writes.py::test_private_records_have_only_the_accepted_fields\nFAILED tests/unit/search/test_status_writes.py::test_worker_facet_exposes_only_ordinary_and_route_repository_operations\n2 failed, 10 passed, 1 warning in 0.23s\n"
+    }
+  ],
+  "session": null
+}

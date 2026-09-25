@@ -1,0 +1,38 @@
+--- a/tests/integration/storage/test_child_trial_consent.py
++++ b/tests/integration/storage/test_child_trial_consent.py
+@@ -674,21 +674,35 @@
+         expires_at=None,
+     )
+     factory = build_task1_sqlcipher_uow_factory(migrated_database.engine, clock, keys)
+     try:
+         async with factory() as uow:
+             with pytest.raises(RuntimeError, match="current_consent_pointer_full"):
+                 await uow.consent_receipts.append_replacing_current(
+                     trial,
+                     expected_latest_receipt_id=None,
+                     auth=object(),
++                )
++            trial_count, subject_count = await uow.run_sync(
++                lambda tx: (
++                    tx.exec_driver_sql(
++                        "SELECT count(*) FROM consent_receipts "
++                        "WHERE purpose='private_beta_child_trial'"
++                    ).scalar_one(),
++                    tx.exec_driver_sql(
++                        "SELECT count(*) FROM consent_receipts WHERE subject_id=?",
++                        (str(child_id),),
++                    ).scalar_one(),
+                 )
++            )
++            assert trial_count == 0
++            assert subject_count == 8
+             await uow.rollback()
+ 
+         with migrated_database.engine.connect() as connection:
+             assert (
+                 connection.exec_driver_sql(
+                     "SELECT count(*) FROM consent_receipts WHERE purpose='private_beta_child_trial'"
+                 ).scalar_one()
+                 == 0
+             )
+             assert (

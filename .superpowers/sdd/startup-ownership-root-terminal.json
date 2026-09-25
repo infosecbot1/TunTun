@@ -1,0 +1,116 @@
+{
+  "schema_version": "tuntun.sdd.raw-terminal.v1",
+  "custody": {
+    "owner": "/root",
+    "all_handles_terminal": true,
+    "unresolved_session_ids": []
+  },
+  "runs": [
+    {
+      "name": "matrix",
+      "command": "bounded() {\n .venv/bin/python -c '\nimport os, signal, subprocess, sys\ndef interrupted(signum, frame):\n    raise KeyboardInterrupt\nsignal.signal(signal.SIGTERM, interrupted)\nchild = subprocess.Popen(sys.argv[1:], start_new_session=True, env=dict(os.environ, TMPDIR=\"/private/tmp\"))\ntry:\n    result = child.wait(timeout=180)\nexcept BaseException:\n    try:\n        os.killpg(child.pid, signal.SIGKILL)\n    except ProcessLookupError:\n        pass\n    child.wait(timeout=10)\n    raise\nraise SystemExit(result)\n' \"$@\"\n}\nbounded .venv/bin/python -m pytest -q -p no:cacheprovider tests/integration/data_lifecycle/test_ownership_reconciliation.py --tb=short",
+      "responses": [
+        {
+          "chunk_id": "733d64",
+          "wall_time_seconds": 1.000361041,
+          "session_id": 12092,
+          "original_token_count": 0,
+          "output": ""
+        },
+        {
+          "chunk_id": "65d055",
+          "wall_time_seconds": 5.000985875,
+          "session_id": 12092,
+          "original_token_count": 14,
+          "output": "....................................................."
+        },
+        {
+          "chunk_id": "5a24f9",
+          "wall_time_seconds": 0.000010542,
+          "exit_code": 0,
+          "original_token_count": 192,
+          "output": ".........           [100%]\n=============================== warnings summary ===============================\n.venv/lib/python3.12/site-packages/langgraph/checkpoint/base/__init__.py:17\n  /Users/smishra9/Applications/funProj/Projec_TunTun/Project_TunTun/.worktrees/live-cloud-production-composition/.venv/lib/python3.12/site-packages/langgraph/checkpoint/base/__init__.py:17: LangChainPendingDeprecationWarning: The default value of `allowed_objects` will change in a future version. Pass an explicit value (e.g., allowed_objects='messages' or allowed_objects='core') to suppress this warning.\n    from langgraph.checkpoint.serde.jsonplus import JsonPlusSerializer\n\n-- Docs: https://docs.pytest.org/en/stable/how-to/capture-warnings.html\n62 passed, 1 warning in 19.56s\n"
+        }
+      ]
+    },
+    {
+      "name": "compat",
+      "command": "bounded() {\n .venv/bin/python -c '\nimport os, signal, subprocess, sys\ndef interrupted(signum, frame):\n    raise KeyboardInterrupt\nsignal.signal(signal.SIGTERM, interrupted)\nchild = subprocess.Popen(sys.argv[1:], start_new_session=True, env=dict(os.environ, TMPDIR=\"/private/tmp\"))\ntry:\n    result = child.wait(timeout=180)\nexcept BaseException:\n    try:\n        os.killpg(child.pid, signal.SIGKILL)\n    except ProcessLookupError:\n        pass\n    child.wait(timeout=10)\n    raise\nraise SystemExit(result)\n' \"$@\"\n}\nbounded .venv/bin/python -m pytest -q -p no:cacheprovider tests/integration/deploy/test_installation_ownership_lifecycle.py::test_positive_lease_retains_exact_tuple_when_merge_raises tests/integration/identity/test_production_container_wiring.py::test_production_container_wires_startup_ownership_reconciler tests/contract/test_dependency_direction.py tests/integration/deploy/test_installation_ownership_lifecycle.py::test_consumed_producer_actual_dispatch_exact_scope_and_ready tests/integration/deploy/test_installation_ownership_lifecycle.py::test_fixed_positive_path_is_enforced_outside_cli tests/integration/deploy/test_installation_ownership_lifecycle.py::test_readback_retains_exact_native_with_base_primary_and_opaque_notes tests/integration/deploy/test_installation_ownership_lifecycle.py::test_readback_retains_uncaptured_prebind_error_before_parent_recovery tests/integration/data_lifecycle/test_restore_target_binding.py tests/integration/data_lifecycle/test_restore_ownership_projection.py::test_managed_success_returns_only_after_sql_closure tests/integration/cli/test_direct_restore_continuity.py::test_storage_restore_cli_fences_projects_and_finishes_local_scope tests/integration/data_lifecycle/test_fresh_mac_restore_continuity.py::test_fresh_restore_fences_before_publish_and_returns_after_closure --tb=short",
+      "responses": [
+        {
+          "chunk_id": "e4336c",
+          "wall_time_seconds": 1.054802917,
+          "session_id": 25734,
+          "original_token_count": 0,
+          "output": ""
+        },
+        {
+          "chunk_id": "e7219b",
+          "wall_time_seconds": 0.000008459,
+          "exit_code": 0,
+          "original_token_count": 205,
+          "output": "...................                                                      [100%]\n=============================== warnings summary ===============================\n.venv/lib/python3.12/site-packages/langgraph/checkpoint/base/__init__.py:17\n  /Users/smishra9/Applications/funProj/Projec_TunTun/Project_TunTun/.worktrees/live-cloud-production-composition/.venv/lib/python3.12/site-packages/langgraph/checkpoint/base/__init__.py:17: LangChainPendingDeprecationWarning: The default value of `allowed_objects` will change in a future version. Pass an explicit value (e.g., allowed_objects='messages' or allowed_objects='core') to suppress this warning.\n    from langgraph.checkpoint.serde.jsonplus import JsonPlusSerializer\n\n-- Docs: https://docs.pytest.org/en/stable/how-to/capture-warnings.html\n19 passed, 1 warning in 8.19s\n"
+        }
+      ]
+    },
+    {
+      "name": "ruff",
+      "command": "bounded() {\n .venv/bin/python -c '\nimport os, signal, subprocess, sys\ndef interrupted(signum, frame):\n    raise KeyboardInterrupt\nsignal.signal(signal.SIGTERM, interrupted)\nchild = subprocess.Popen(sys.argv[1:], start_new_session=True, env=dict(os.environ, TMPDIR=\"/private/tmp\"))\ntry:\n    result = child.wait(timeout=180)\nexcept BaseException:\n    try:\n        os.killpg(child.pid, signal.SIGKILL)\n    except ProcessLookupError:\n        pass\n    child.wait(timeout=10)\n    raise\nraise SystemExit(result)\n' \"$@\"\n}\nbounded .venv/bin/python -m ruff check --no-cache apps/core/src/tuntun_core/adapters/sqlcipher/ownership_reconciliation.py apps/core/src/tuntun_core/deploy/installation_ownership.py apps/core/src/tuntun_core/services/data_lifecycle/recovery.py apps/core/src/tuntun_core/bootstrap/container.py tests/integration/data_lifecycle/test_ownership_reconciliation.py tests/integration/deploy/test_installation_ownership_lifecycle.py tests/integration/identity/test_production_container_wiring.py",
+      "responses": [
+        {
+          "chunk_id": "47c6df",
+          "wall_time_seconds": 0.334386166,
+          "exit_code": 0,
+          "original_token_count": 5,
+          "output": "All checks passed!\n"
+        }
+      ]
+    },
+    {
+      "name": "format",
+      "command": "bounded() {\n .venv/bin/python -c '\nimport os, signal, subprocess, sys\ndef interrupted(signum, frame):\n    raise KeyboardInterrupt\nsignal.signal(signal.SIGTERM, interrupted)\nchild = subprocess.Popen(sys.argv[1:], start_new_session=True, env=dict(os.environ, TMPDIR=\"/private/tmp\"))\ntry:\n    result = child.wait(timeout=180)\nexcept BaseException:\n    try:\n        os.killpg(child.pid, signal.SIGKILL)\n    except ProcessLookupError:\n        pass\n    child.wait(timeout=10)\n    raise\nraise SystemExit(result)\n' \"$@\"\n}\nbounded .venv/bin/python -m ruff format --check --no-cache apps/core/src/tuntun_core/adapters/sqlcipher/ownership_reconciliation.py apps/core/src/tuntun_core/deploy/installation_ownership.py apps/core/src/tuntun_core/services/data_lifecycle/recovery.py apps/core/src/tuntun_core/bootstrap/container.py tests/integration/data_lifecycle/test_ownership_reconciliation.py tests/integration/deploy/test_installation_ownership_lifecycle.py tests/integration/identity/test_production_container_wiring.py",
+      "responses": [
+        {
+          "chunk_id": "a4d3e7",
+          "wall_time_seconds": 0.265996834,
+          "exit_code": 0,
+          "original_token_count": 7,
+          "output": "7 files already formatted\n"
+        }
+      ]
+    },
+    {
+      "name": "mypy",
+      "command": "bounded() {\n .venv/bin/python -c '\nimport os, signal, subprocess, sys\ndef interrupted(signum, frame):\n    raise KeyboardInterrupt\nsignal.signal(signal.SIGTERM, interrupted)\nchild = subprocess.Popen(sys.argv[1:], start_new_session=True, env=dict(os.environ, TMPDIR=\"/private/tmp\"))\ntry:\n    result = child.wait(timeout=180)\nexcept BaseException:\n    try:\n        os.killpg(child.pid, signal.SIGKILL)\n    except ProcessLookupError:\n        pass\n    child.wait(timeout=10)\n    raise\nraise SystemExit(result)\n' \"$@\"\n}\nbounded env MYPYPATH=apps/core/src:apps/edge/src:packages/contracts/src:packages/privacy_atomic/src:packages/testing/src .venv/bin/python -m mypy --strict --no-incremental --cache-dir=/dev/null apps/core/src/tuntun_core/adapters/sqlcipher/ownership_reconciliation.py apps/core/src/tuntun_core/deploy/installation_ownership.py apps/core/src/tuntun_core/services/data_lifecycle/recovery.py apps/core/src/tuntun_core/bootstrap/container.py",
+      "responses": [
+        {
+          "chunk_id": "6ba025",
+          "wall_time_seconds": 1.001831167,
+          "session_id": 80676,
+          "original_token_count": 0,
+          "output": ""
+        },
+        {
+          "chunk_id": "568b23",
+          "wall_time_seconds": 0.0000085,
+          "exit_code": 0,
+          "original_token_count": 11,
+          "output": "Success: no issues found in 4 source files\n"
+        }
+      ]
+    },
+    {
+      "name": "final-hash-check",
+      "command": "shasum -a 256 -c .superpowers/sdd/startup-ownership-continuity-task-final.sha256",
+      "responses": [
+        {
+          "chunk_id": "bc9ce9",
+          "wall_time_seconds": 0.486529084,
+          "exit_code": 0,
+          "original_token_count": 117,
+          "output": "apps/core/src/tuntun_core/adapters/sqlcipher/ownership_reconciliation.py: OK\napps/core/src/tuntun_core/deploy/installation_ownership.py: OK\napps/core/src/tuntun_core/services/data_lifecycle/recovery.py: OK\napps/core/src/tuntun_core/bootstrap/container.py: OK\ntests/integration/data_lifecycle/test_ownership_reconciliation.py: OK\ntests/integration/deploy/test_installation_ownership_lifecycle.py: OK\ntests/integration/identity/test_production_container_wiring.py: OK\n"
+        }
+      ]
+    }
+  ]
+}

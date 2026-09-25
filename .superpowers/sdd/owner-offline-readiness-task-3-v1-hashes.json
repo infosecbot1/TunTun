@@ -1,0 +1,54 @@
+[
+  {
+    "path": "apps/core/src/tuntun_core/api/operational_read_dtos.py",
+    "sha256": "43cb39e00040cbeea1b2a40631cf91642ba03e08d92da0f6f0cce4a6a06ff83c"
+  },
+  {
+    "path": "apps/core/src/tuntun_core/api/route_contract.py",
+    "sha256": "2e0cb9e7df20f605633d862db8a136ee284f37a0d72e00b61480ff2f5c3e8f76"
+  },
+  {
+    "path": "apps/core/src/tuntun_core/api/owner_reads.py",
+    "sha256": "8e60ff3c69b5b10e70c83a31b6ed76d043c2caee64a89677592955837385169f"
+  },
+  {
+    "path": "apps/core/src/tuntun_core/api/routes/owner_reads.py",
+    "sha256": "eb60e2518cd872582174125b30442e3bc8a729d29a1ff82ebb68bd1c1884b6b6"
+  },
+  {
+    "path": "apps/core/src/tuntun_core/api/owner_offline_read.py",
+    "sha256": "57659c9e80c895a921d6487cd1a408582d2ee067df512758452971ef6a8bca0f"
+  },
+  {
+    "path": "tests/contract/test_owner_operational_read_dtos.py",
+    "sha256": "0bb68c9bc987563617cf84033e501dbf271e9bb93c504c47e4654e226a6e5c02"
+  },
+  {
+    "path": "tests/contract/test_owner_operational_dtos.py",
+    "sha256": "e8db805e66cf58823da91da8a31d1d164df4e0afbd910a06d5fa85d305f674e0"
+  },
+  {
+    "path": "tests/contract/test_owner_api_contract.py",
+    "sha256": "79b7108ff5bb8c39a37c91633777b1287c26e6434ba70ca27563b3dd8ffb7677"
+  },
+  {
+    "path": "tests/integration/api/test_owner_app_composition.py",
+    "sha256": "db2193681063694e529741b4cd347cd9c9e266e5a5aa6d50aadf2380eb9e66c0"
+  },
+  {
+    "path": "apps/admin/src/api/owner-console-client.ts",
+    "sha256": "e6ba46cc3493ca627ed8393952a23718f1fe55f0760e4acf85160d0ea3375678"
+  },
+  {
+    "path": "apps/admin/src/api/owner-console-client.test.ts",
+    "sha256": "e1ed92b0a7c7663dba763230888d9adbbba18b2c3da6424ca826f73cbfd8df69"
+  },
+  {
+    "path": "packages/contracts/openapi/admin-v1.yaml",
+    "sha256": "bf6038818cc302d091d991bc6eb252453465445ed850bcd560c341ce44343a13"
+  },
+  {
+    "path": "apps/admin/src/api/generated/admin-v1.ts",
+    "sha256": "7dda3b89ffc59c9d8243b7a37453f38bdb6cab1dcb944191d801134f632eb454"
+  }
+]

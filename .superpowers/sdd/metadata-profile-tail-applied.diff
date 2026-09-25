@@ -1,0 +1,139 @@
+--- /private/tmp/tuntun-metadata-tail.5GONfy/before.py	2026-09-25 05:12:44
++++ tests/integration/storage/test_owner_metadata_views.py	2026-09-25 05:13:40
+@@ -1194,29 +1194,44 @@
+     await _canonical_await(rt.factory, exercise())
+ 
+ 
+-async def test_wrong_household_and_exact_input_fail_before_source(runtime: Runtime) -> None:
+-    rt = runtime
+-    wrong = OwnerRequestContext(
+-        principal=rt.context.principal.model_copy(update={"household_id": uuid4()})
++@pytest.mark.parametrize("lockout_case", ["identity_base"], indirect=True)
++async def test_wrong_household_and_exact_input_fail_before_source(
++    persona_metadata_runtime: Any,
++) -> None:
++    rt = persona_metadata_runtime
++    assert importlib.util.find_spec(MODULE) is not None, "owner metadata reader is required"
++    reader = importlib.import_module(MODULE).SqlOwnerMetadataReader(
++        household_id=rt.household,
++        async_uow_factory=rt.factory,
++        clock=rt.clock,
++        keys=rt.keys,
++        authority=rt.service,
+     )
+-    rt.statements.clear()
+-    for context, identifier in (
+-        (wrong, rt.owner),
+-        (rt.context, str(rt.owner)),
+-        (object(), rt.owner),
+-    ):
+-        with pytest.raises((PermissionError, TypeError)):
+-            await rt.reader.profile(context, identifier)
+-    for filters in (
+-        object(),
+-        ProfileFilter.model_construct(limit=True),
+-        ProfileFilter.model_construct(active=1),
+-    ):
+-        with pytest.raises((TypeError, ValueError)):
+-            await rt.reader.profiles(rt.context, filters)
+-    assert rt.statements == []
++
++    async def exercise() -> None:
++        wrong = OwnerRequestContext(
++            principal=rt.context.principal.model_copy(update={"household_id": uuid4()})
++        )
++        rt.statements.clear()
++        for context, identifier in (
++            (wrong, rt.owner),
++            (rt.context, str(rt.owner)),
++            (object(), rt.owner),
++        ):
++            with pytest.raises((PermissionError, TypeError)):
++                await reader.profile(context, identifier)
++        for filters in (
++            object(),
++            ProfileFilter.model_construct(limit=True),
++            ProfileFilter.model_construct(active=1),
++        ):
++            with pytest.raises((TypeError, ValueError)):
++                await reader.profiles(rt.context, filters)
++        assert rt.statements == []
+ 
++    await _canonical_await(rt.factory, exercise())
+ 
++
+ async def test_scoped_cross_household_rows_are_unavailable(runtime: Runtime) -> None:
+     rt = runtime
+     foreign = uuid4()
+@@ -1380,34 +1395,50 @@
+     assert snapshot() == before
+ 
+ 
++@pytest.mark.parametrize("lockout_case", ["identity_base"], indirect=True)
+ @pytest.mark.parametrize("mutation", ["label_bounds", "version_type", "noncanonical_uuid"])
+ async def test_invalid_lookahead_shape_precedes_every_label_decode(
+-    runtime: Runtime, monkeypatch: Any, mutation: str
++    persona_metadata_runtime: Any, monkeypatch: Any, mutation: str
+ ) -> None:
+-    rt = runtime
+-    subject = _profile(rt, subject=UUID("ffffffff-ffff-4fff-8fff-ffffffffffff"))
+-    with rt.engine.begin() as tx:
+-        changes = {
+-            "label_bounds": (
+-                "UPDATE subjects SET encrypted_display_label=? WHERE id=?",
+-                (b"x", str(subject)),
+-            ),
+-            "version_type": ("UPDATE subjects SET version=1.5 WHERE id=?", (str(subject),)),
+-            "noncanonical_uuid": (
+-                "UPDATE subjects SET id=? WHERE id=?",
+-                (str(subject).upper(), str(subject)),
+-            ),
+-        }
+-        tx.exec_driver_sql(*changes[mutation])
++    rt = persona_metadata_runtime
++    assert importlib.util.find_spec(MODULE) is not None, "owner metadata reader is required"
++    reader = importlib.import_module(MODULE).SqlOwnerMetadataReader(
++        household_id=rt.household,
++        async_uow_factory=rt.factory,
++        clock=rt.clock,
++        keys=rt.keys,
++        authority=rt.service,
++    )
+ 
+-    def forbidden(*args: Any) -> None:
+-        pytest.fail("corrupt lookahead allowed label decoding")
++    async def exercise() -> None:
++        subject = await _accepted_profile(rt, subject=UUID("ffffffff-ffff-4fff-8fff-ffffffffffff"))
+ 
+-    monkeypatch.setattr(ProfileCrypto, "open_display_label", forbidden)
+-    with pytest.raises(PermissionError, match="owner_metadata_unavailable"):
+-        await rt.reader.profiles(rt.context, ProfileFilter(limit=1))
++        def mutate(tx: Any) -> None:
++            changes = {
++                "label_bounds": (
++                    "UPDATE subjects SET encrypted_display_label=? WHERE id=?",
++                    (b"x", str(subject)),
++                ),
++                "version_type": ("UPDATE subjects SET version=1.5 WHERE id=?", (str(subject),)),
++                "noncanonical_uuid": (
++                    "UPDATE subjects SET id=? WHERE id=?",
++                    (str(subject).upper(), str(subject)),
++                ),
++            }
++            tx.exec_driver_sql(*changes[mutation])
+ 
++        await _canonical_sql(rt.factory, mutate, commit=True)
+ 
++        def forbidden(*args: Any) -> None:
++            pytest.fail("corrupt lookahead allowed label decoding")
++
++        monkeypatch.setattr(ProfileCrypto, "open_display_label", forbidden)
++        with pytest.raises(PermissionError, match="owner_metadata_unavailable"):
++            await reader.profiles(rt.context, ProfileFilter(limit=1))
++
++    await _canonical_await(rt.factory, exercise())
++
++
+ async def test_unexpected_adult_expiry_and_template_creation_after_approval_fail(
+     runtime: Runtime,
+ ) -> None:

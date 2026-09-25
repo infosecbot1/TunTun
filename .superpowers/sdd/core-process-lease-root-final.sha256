@@ -1,0 +1,4 @@
+90d6056f0dc81b211fadad3b019da38eddfc10e9268851a3bb5dee6e8f811eb7  apps/core/src/tuntun_core/bootstrap/lifecycle.py
+0c78e4b32fcab2a92c051a65270564ddbbf35876b0c269322170b6cc8d60ed3c  tests/integration/budget/test_core_process_lease_identity.py
+3fbbb598b4d0c381e12d576f5586aa54107faff5759427af677257de9227a789  .superpowers/sdd/core-process-lease-root-terminal.json
+9738c51330456834553d228817dc88053fadf0e2a8f2316ff546daf9858ccff0  .superpowers/sdd/core-process-lease-independent-review.md

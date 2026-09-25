@@ -1,0 +1,9 @@
+# ROOT probe handoff: representatives only
+
+Both source paths are frozen after ROOT Ruff format/check7b3029 PASS. Existing closed-owner _probe is byte-identical to its accepted beforeimage (ROOT direct text check). New _probe_pending observes exactly route_unknown/route_committed_incomplete, with separate literal mapping; no remaining pair activation.
+
+Same-task native capture close receives primary=None only after original body_complete. Exact active capture and three original inventories are retained; physical terminal outcomes and logical bound attempt/candidate/permit/settlement are checked before and after actual refusal. The genuine function is called once, creates/appends exact E, and escapes unchanged. No new acknowledgment, SQL reader, original close, body release, finish, cleanup or drain is issued. Real DB finalizer then refuses that same E outside the native-close catcher. DB/capture/native root custody remains held through exact normal child exit.
+
+The separate empty native-task evidence is populated only with the real capture at the seam. All selected manager/barrier/background/reconciliation/spawned observations must remain empty, with active coordinator, same binding, no drain or sticky fault. There is no alternate outcome acceptance. Pre-reclose snapshot proves row-specific exit/lock and actual notes; final state proves unchanged reservation acknowledgment/cursor and candidate revision3. Only existing signed accounting reads in the original body verify SQL; the probe adds none.
+
+Review full two-path search-route-policy-pending-representative-review.patch and frozen source before ROOT runtime. No post-change passing claims yet. ROOT only runtime; all current sessions terminal; all43 prior dependency guards preserved. Standing no Git/install/network/native/robot/VPN/cleanup authority unchanged.

@@ -1,0 +1,23 @@
+{
+  "diff_check": {
+    "chunk_id": "f15b6b",
+    "wall_time_seconds": 1.042202834,
+    "exit_code": 0,
+    "original_token_count": 0,
+    "output": ""
+  },
+  "disk": {
+    "chunk_id": "9b9a5c",
+    "wall_time_seconds": 0.225210791,
+    "exit_code": 0,
+    "original_token_count": 63,
+    "output": "Filesystem      Size    Used   Avail Capacity iused ifree %iused  Mounted on\n/dev/disk3s5   926Gi   840Gi    21Gi    98%     17M  219M    7%   /System/Volumes/Data\n/dev/disk3s5   926Gi   840Gi    21Gi    98%     17M  219M    7%   /System/Volumes/Data\n"
+  },
+  "pins_recheck": {
+    "chunk_id": "c7e53b",
+    "wall_time_seconds": 0.2673125,
+    "exit_code": 0,
+    "original_token_count": 386,
+    "output": "eef9ee1b01597a26635baa67a34018a0d17b4a445da270fc986ff20739e16ebd  apps/core/src/tuntun_core/services/auth/owner_lockout_reservation.py\n3f038205245b21e579aa22f13f807374cd490e90a25fa6817664f1ba96188141  apps/core/src/tuntun_core/services/auth/owner_lockout_challenge.py\n5957058da32b53f4ca67d2eec423a7cbd36f397d0e6e809caa4f90849de0cf3b  apps/core/src/tuntun_core/services/auth/owner_lockout_ports.py\nc81a7e06a0264777285c6d4a5974d99f6d92c01238406d89de5868f6a7ac6b05  apps/core/src/tuntun_core/services/auth/persistence.py\n98859db0b39fb7656b6060c909e6785f25c2b6b2068cea8506eb76af4e938ca0  apps/core/src/tuntun_core/services/auth/owner_passkeys.py\n5382eefa48f26243bb93cbe4840a8b6293f6a1f46dbc9a321f9caaf4c04e501e  apps/core/src/tuntun_core/adapters/sqlcipher/owner_auth_repositories.py\n397ad49223073afb53968ace595e76d0c7993347d7d08cb086cf4dc1d76a9b3c  apps/core/src/tuntun_core/adapters/sqlcipher/owner_lockout_repositories.py\n3e0a4e3751f0c95387e1aefe2c572f2aa3593678b5d93529fd70638251121578  tests/owner_lockout_support.py\n334ef646335a4930dc8197c22ca94c4c371479419d9dc7736670585d8cc8aace  tests/integration/storage/test_owner_lockout_reservation.py\nef6c3d8389262abb8adc4ca1097eaab0e433f2037ce0e122fbbe9b0d44b61d8d  tests/integration/storage/test_owner_lockout_reservation_boundaries.py\n535a65450a92455b68ae52731a30c0d82c79cca9368b3541212aa9ecc4d8cb8e  tests/integration/storage/test_owner_lockout_reservation_quota.py\nc70fd19b4d84d52f2cefe3c798b8dd7c2a3dd6198aae909582168250b2d61c40  tests/integration/storage/test_owner_lockout_reservation_time.py\n"
+  }
+}

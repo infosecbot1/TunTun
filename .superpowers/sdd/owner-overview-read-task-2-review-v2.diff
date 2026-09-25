@@ -1,0 +1,102 @@
+# Task2 M1 exact corrective review packet
+
+Baseline reader unchanged `4891501277097912a1bc08bded37945be332a756ccd3c6c572b4555198e5009e`; baseline test reconstructed exactly from v1 new-file packet, SHA256 95e97aa61f15f451160ed6b1b26ea062e296439d21190ba20ceee70050a98c54. Current test reported `f28403cba44e3bbe740a218b7a3b8f7dec3896800f11f9937408bf8f1deda5da`. No Git writes/commits. Root read changed blocks; author9focusedpass/statics; shared gate pending.
+
+diff --git a/.superpowers/sdd/owner-overview-read-task-2-v1-test.py b/tests/integration/storage/test_owner_overview_views.py
+index 489abaf..468f72a 100644
+--- a/.superpowers/sdd/owner-overview-read-task-2-v1-test.py
++++ b/tests/integration/storage/test_owner_overview_views.py
+@@ -417,8 +417,9 @@ async def test_rollback_cleanup_fault_never_returns_model(metadata_runtime, monk
+             raise RuntimeError("synthetic rollback cleanup failure")
+ 
+     monkeypatch.setattr(AsyncUnitOfWork, "rollback", rollback)
+-    task = asyncio.create_task(reader.overview(rt.context))
++    task = None
+     try:
++        task = asyncio.create_task(reader.overview(rt.context))
+         await asyncio.wait_for(entered.wait(), 3)
+         assert not task.done()
+         if outcome == "cancel":
+@@ -429,9 +430,10 @@ async def test_rollback_cleanup_fault_never_returns_model(metadata_runtime, monk
+         assert rt.factory._active_owner is None
+     finally:
+         release.set()
+-        if not task.done():
+-            task.cancel()
+-        await asyncio.gather(task, return_exceptions=True)
++        if task is not None:
++            if not task.done():
++                task.cancel()
++            await asyncio.gather(task, return_exceptions=True)
+ 
+ 
+ @pytest.mark.parametrize("case", ["foreign", "subclass", "boolean_version", "extra", "object"])
+@@ -554,7 +556,7 @@ async def test_clock_is_sampled_after_actual_lock_wait(metadata_runtime, monkeyp
+             await release.wait()
+             await uow.rollback()
+ 
+-    holder = asyncio.create_task(hold())
++    holder = None
+     reader_task = None
+     queued = asyncio.Event()
+     original_acquire = asyncio.Lock.acquire
+@@ -567,6 +569,7 @@ async def test_clock_is_sampled_after_actual_lock_wait(metadata_runtime, monkeyp
+ 
+     monkeypatch.setattr(asyncio.Lock, "acquire", acquire)
+     try:
++        holder = asyncio.create_task(hold())
+         await asyncio.wait_for(entered.wait(), 3)
+         reader_task = asyncio.create_task(reader.overview(rt.context))
+         await asyncio.wait_for(queued.wait(), 3)
+@@ -578,7 +581,7 @@ async def test_clock_is_sampled_after_actual_lock_wait(metadata_runtime, monkeyp
+             await reader_task
+     finally:
+         release.set()
+-        tasks = [holder] + ([] if reader_task is None else [reader_task])
++        tasks = [task for task in (holder, reader_task) if task is not None]
+         for task in tasks:
+             if not task.done():
+                 task.cancel()
+@@ -600,18 +603,26 @@ async def test_actual_worker_exit_finishes_before_publication(
+     original = UnitOfWork.__exit__
+ 
+     def exit_worker(self, *args):
+-        if self.engine is rt.engine:
+-            loop.call_soon_threadsafe(entered.set)
+-            if not release.wait(5):
+-                raise AssertionError("worker exit gate not released")
++        try:
++            if self.engine is rt.engine:
++                loop.call_soon_threadsafe(entered.set)
++                if not release.wait(5):
++                    raise AssertionError("worker exit gate not released")
++        except BaseException as gate_error:
++            try:
++                original(self, *args)
++            except BaseException as cleanup_error:
++                gate_error.add_note(f"real worker exit also failed: {type(cleanup_error).__name__}")
++            raise
+         result = original(self, *args)
+         if outcome == "error":
+             raise RuntimeError("synthetic exit failure")
+         return result
+ 
+     monkeypatch.setattr(UnitOfWork, "__exit__", exit_worker)
+-    task = asyncio.create_task(_reader(rt).overview(rt.context))
++    task = None
+     try:
++        task = asyncio.create_task(_reader(rt).overview(rt.context))
+         await asyncio.wait_for(entered.wait(), 3)
+         assert not task.done()
+         if outcome == "cancel":
+@@ -630,6 +641,7 @@ async def test_actual_worker_exit_finishes_before_publication(
+         assert rt.factory._active_owner is None
+     finally:
+         release.set()
+-        if not task.done():
+-            task.cancel()
+-        await asyncio.gather(task, return_exceptions=True)
++        if task is not None:
++            if not task.done():
++                task.cancel()
++            await asyncio.gather(task, return_exceptions=True)

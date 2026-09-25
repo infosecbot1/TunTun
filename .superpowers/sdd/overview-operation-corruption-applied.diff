@@ -1,0 +1,134 @@
+--- /private/tmp/tuntun-overview-operation-corruption.dghcpy/before.py	2026-09-25 05:48:43
++++ tests/integration/storage/test_owner_overview_snapshots.py	2026-09-25 05:48:43
+@@ -46,7 +46,7 @@
+ from tuntun_core.services.storage_time import parse_utc_storage, utc_storage
+ from tuntun_core.services.transactions.mutation_scope import AtomicMutationScope
+ 
+-from tests.fixtures.owner_lockout_custody import owner_original
++from tests.fixtures.owner_lockout_custody import owner_original, owner_sync_connection
+ from tests.integration.actions import test_external_execution as external_support
+ from tests.integration.actions.test_action_repository import (
+     _claim_factory,
+@@ -301,14 +301,24 @@
+     assert result == OverviewSnapshot((), 0, None)
+ 
+ 
++@pytest.mark.parametrize("lockout_case", ["identity_base"], indirect=True)
+ @pytest.mark.parametrize("missing", ["proposal", "session"])
+-async def test_selector_rejects_dangling_operation_join(metadata_runtime, missing: str) -> None:
+-    rt = metadata_runtime
+-    rt.factory.register_repository_facades(action_repository_facades())
+-    async with rt.factory() as uow:
+-        proposal, prepared = await _prepared_pair(rt, uow, 1)
+-        await uow.commit()
+-    with rt.engine.connect() as connection:
++async def test_selector_rejects_dangling_operation_join(
++    persona_metadata_runtime: Any, missing: str
++) -> None:
++    rt = persona_metadata_runtime
++
++    async def seed():
++        async with owner_original(rt.factory) as uow:
++            uow.action_proposals = action_repository_facades()["action_proposals"].bind(uow)
++            proposal, prepared = await _prepared_pair(rt, uow, 1)
++            await uow.commit()
++        assert uow.transaction_outcome.state == "committed"
++        assert uow.transaction_outcome.exit_complete and uow.terminal_release_complete
++        return proposal, prepared
++
++    proposal, prepared = await _canonical_await(rt.factory, seed())
++    with owner_sync_connection(rt.base.custody) as connection:
+         connection.exec_driver_sql("PRAGMA foreign_keys=OFF")
+         connection.commit()
+         connection.exec_driver_sql("BEGIN IMMEDIATE")
+@@ -342,12 +352,14 @@
+         assert connection.exec_driver_sql("PRAGMA foreign_keys").scalar_one() == 1
+ 
+ 
++@pytest.mark.parametrize("lockout_case", ["identity_base"], indirect=True)
+ async def test_selector_excludes_fully_linked_foreign_operation_and_rejects_disagreement(
+-    metadata_runtime,
++    persona_metadata_runtime: Any,
+ ) -> None:
+-    rt = metadata_runtime
++    rt = persona_metadata_runtime
+     foreign_household, foreign_owner, foreign_session = uuid4(), uuid4(), uuid4()
+-    with rt.engine.begin() as connection:
++
++    def insert_household(connection):
+         connection.exec_driver_sql(
+             "INSERT INTO households "
+             "(id,display_label_ciphertext,timezone,created_at) VALUES (?,?,?,?)",
+@@ -358,13 +370,23 @@
+                 utc_storage(rt.clock.now()),
+             ),
+         )
+-    support._profile(rt, household=foreign_household, subject=foreign_owner, profile_class="owner")
+-    with rt.engine.begin() as connection:
++
++    await _canonical_await(rt.factory, _canonical_sql(rt.factory, insert_household, commit=True))
++    await _canonical_await(
++        rt.factory,
++        support._accepted_profile(
++            rt, household=foreign_household, subject=foreign_owner, profile_class="owner"
++        ),
++    )
++
++    def insert_owner(connection):
+         connection.exec_driver_sql(
+             "INSERT INTO current_owner_authority "
+             "(household_id,subject_id,owner_generation,changed_at) VALUES (?,?,1,?)",
+             (str(foreign_household), str(foreign_owner), utc_storage(rt.clock.now())),
+         )
++
++    await _canonical_await(rt.factory, _canonical_sql(rt.factory, insert_owner, commit=True))
+     foreign_principal = rt.context.principal.model_copy(
+         update={
+             "admin_session_id": foreign_session,
+@@ -372,25 +394,34 @@
+             "subject_id": foreign_owner,
+         }
+     )
+-    support.auth._seed_admin_session(rt.engine, foreign_principal)
++    support.auth._seed_admin_session(
++        rt.base.custody["engine"], foreign_principal, custody=rt.base.custody
++    )
+     foreign_runtime = SimpleNamespace(
+         household=foreign_household,
+         owner=foreign_owner,
+         context=SimpleNamespace(principal=foreign_principal),
+         clock=rt.clock,
+     )
+-    rt.factory.register_repository_facades(action_repository_facades())
+-    async with rt.factory() as uow:
+-        foreign_proposal, _ = await _prepared_pair(foreign_runtime, uow, 1)
+-        await uow.commit()
+-    async with rt.factory() as uow:
+-        excluded = await uow.run_sync(
+-            lambda tx: select_owner_overview(tx, rt.household, rt.clock.now())
+-        )
+-        await uow.rollback()
+-    assert overview_snapshot_from_data(excluded).pending_operation_count == 0
+ 
+-    with rt.engine.connect() as connection:
++    async def seed_and_exclude():
++        async with owner_original(rt.factory) as uow:
++            uow.action_proposals = action_repository_facades()["action_proposals"].bind(uow)
++            foreign_proposal, _ = await _prepared_pair(foreign_runtime, uow, 1)
++            await uow.commit()
++        assert uow.transaction_outcome.state == "committed"
++        assert uow.transaction_outcome.exit_complete and uow.terminal_release_complete
++        async with owner_original(rt.factory) as uow:
++            excluded = await uow.run_sync(
++                lambda tx: select_owner_overview(tx, rt.household, rt.clock.now())
++            )
++            await uow.rollback()
++        assert overview_snapshot_from_data(excluded).pending_operation_count == 0
++        return foreign_proposal
++
++    foreign_proposal = await _canonical_await(rt.factory, seed_and_exclude())
++
++    with owner_sync_connection(rt.base.custody) as connection:
+         original_trigger_sql = connection.exec_driver_sql(
+             "SELECT sql FROM sqlite_master WHERE type='trigger' "
+             "AND name='action_proposals_session_binding_immutable'"

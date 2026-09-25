@@ -1,0 +1,619 @@
+*** Begin Patch
+*** Update File: /Users/smishra9/Applications/funProj/Projec_TunTun/Project_TunTun/.worktrees/live-cloud-production-composition/apps/core/src/tuntun_core/services/search/operation_handoff.py
+@@
+-    _cause,
++    _cause,
++    _CleanupCloseSuperseded,
+@@
+-class _HandoffStatusWriter(Protocol):
++class _HandoffStatusWriter(Protocol):
++    def mark_cleanup_complete_in_uow(
++        self,
++        uow: UnitOfWorkProtocol,
++        *,
++        key: SearchOperationKey,
++        expected_revision: int,
++        ownership: SearchStatusMutationPermit,
++    ) -> int:
++        raise NotImplementedError
++
+@@
+-    async def _status_wait_attempt(self, record: _Record) -> None:
++    async def _write_receipt_close(
++        self, record: _Record, cleanup: _Cleanup
++    ) -> Literal["committed", "superseded"]:
++        self._cleanup_owner(record, cleanup)
++        slot = record.status
++        if slot is None:
++            raise PermissionError("search_receipt_close_owner")
++        with self.status._lock:
++            self.status._current(slot)
++            cursor = slot.cursor
++            if (
++                cursor is None
++                or cursor.phase not in {"answered", "rejected"}
++                or not cursor.validation_entered
++                or cursor.cleanup_complete
++                or cursor.terminal_source_kind != "receipt"
++                or cursor.sources.receipt_id is None
++                or cursor.terminal_source_id != cursor.sources.receipt_id
++                or slot.attempt is not None
++                or slot.finish_attempted
++                or not slot.closing
++                or cleanup.cause_generation != slot.cause_generation
++                or cleanup.acknowledged_cause_generation
++                != slot.acknowledged_cause_generation
++                or slot.cause_generation <= slot.acknowledged_cause_generation
++            ):
++                raise PermissionError("search_receipt_close_cursor")
++        ownership = self._status_cleanup_mutation(
++            record, cleanup, event="close_requested", sources=cursor.sources
++        )
++        generation = ownership._cause_generation
++        assert generation is not None
++        with self.status._lock:
++            self.status._current(slot)
++            selected = slot.attempt
++            if selected is None or selected.permit is not ownership:
++                raise PermissionError("search_receipt_close_selection")
++
++        def write(db: UnitOfWorkProtocol) -> None:
++            self._status_repository.transition_in_uow(
++                db,
++                key=cursor.key,
++                expected_revision=cursor.revision,
++                phase=cursor.phase,
++                validation_entered=True,
++                event="close_requested",
++                ownership=ownership,
++            )
++
++        original = self._uow_factory()
++        primary: BaseException | None = None
++        entered = bound = False
++        superseded = False
++        acknowledgment: _Ack = "unclaimed"
++        try:
++            entered_original = await original.__aenter__()
++            entered = True
++            if entered_original is not original:
++                raise PermissionError("search_receipt_close_original")
++            self._cleanup_owner(record, cleanup)
++            with self.status._lock:
++                self.status._current(slot)
++                if slot.attempt is not selected:
++                    superseded = (
++                        slot.attempt is None
++                        and selected.permit is ownership
++                        and selected.original is None
++                        and selected.transaction_id is None
++                        and not selected.claimed
++                        and selected.revoked
++                        and selected.candidate is None
++                        and slot.cursor is cursor
++                        and not slot.finish_attempted
++                        and slot.cause_generation > generation
++                        and ownership._causes is not None
++                        and ownership._causes <= slot.causes
++                        and cleanup.cause_generation == slot.cause_generation
++                    )
++                    if not superseded:
++                        raise PermissionError("search_receipt_close_selection")
++            if superseded:
++                await original.rollback()
++            else:
++                self.status_bind_transaction(record, ownership, original)
++                bound = True
++                await original.run_sync(write)
++                await original.commit()
++        except BaseException as error:
++            if type(error) is _CleanupCloseSuperseded and bound:
++                # Only the exact signal with the still-bound authentic attempt
++                # can become a selection result after native rollback and ack.
++                with self.status._lock:
++                    eligible = (
++                        self.status._slot is slot
++                        and not slot.retired
++                        and slot.attempt is selected
++                        and selected.permit is ownership
++                        and selected.original is original
++                        and selected.transaction_id is not None
++                        and selected.revoked
++                        and not selected.claimed
++                        and selected.candidate is None
++                        and slot.cursor is cursor
++                        and not slot.finish_attempted
++                        and slot.cause_generation > generation
++                        and ownership._causes is not None
++                        and ownership._causes <= slot.causes
++                    )
++                if eligible:
++                    superseded = True
++                    try:
++                        await original.rollback()
++                    except BaseException as rollback_error:
++                        primary = rollback_error
++                else:
++                    primary = error
++            else:
++                primary = error
++        finally:
++            if entered:
++                try:
++                    await original.__aexit__(
++                        None if primary is None else type(primary),
++                        primary,
++                        None if primary is None else primary.__traceback__,
++                    )
++                except BaseException as error:
++                    primary = _combine(primary, error)
++            outcome = original.transaction_outcome
++            if outcome is None or not outcome.exit_complete:
++                try:
++                    await original.aclose()
++                except BaseException as error:
++                    primary = _combine(primary, error)
++            if bound:
++                try:
++                    acknowledgment = self.status_acknowledge(record, ownership)
++                except BaseException as error:
++                    primary = _combine(primary, error)
++        if primary is not None:
++            raise primary
++        if superseded:
++            outcome = original.transaction_outcome
++            self._cleanup_owner(record, cleanup)
++            with self.status._lock:
++                self.status._current(slot)
++                unchanged = (
++                    slot.cursor is cursor
++                    and slot.attempt is None
++                    and not slot.finish_attempted
++                    and slot.cause_generation > generation
++                    and cleanup.cause_generation == slot.cause_generation
++                    and (
++                        not bound
++                        or (
++                            slot.acknowledged is ownership
++                            and slot.acknowledgment == "rolled_back"
++                        )
++                    )
++                )
++            if (
++                outcome is None
++                or outcome.state != "rolled_back"
++                or not outcome.exit_complete
++                or not unchanged
++                or (
++                    bound
++                    and (
++                        acknowledgment != "rolled_back"
++                        or outcome.transaction_id != selected.transaction_id
++                    )
++                )
++            ):
++                raise PermissionError("search_receipt_close_pending_recovery")
++            return "superseded"
++        if acknowledgment != "committed":
++            raise PermissionError("search_receipt_close_pending_recovery")
++        return "committed"
++
++    async def _complete_receipt(
++        self, record: _Record, permit: SearchStatusMutationPermit
++    ) -> None:
++        ownership = permit
++        if (
++            type(ownership) is not SearchStatusMutationPermit
++            or ownership._owner_kind != "finish"
++            or ownership._event != "mark_cleanup_complete"
++        ):
++            raise PermissionError("search_receipt_completion_owner")
++        self._status_owner(record, ownership)
++        slot = record.status
++        assert slot is not None
++        with self.status._lock:
++            self.status._current(slot)
++            cursor = slot.cursor
++            attempt = slot.attempt
++            if (
++                cursor is None
++                or cursor.phase not in {"answered", "rejected"}
++                or not cursor.validation_entered
++                or cursor.cleanup_complete
++                or cursor.terminal_source_kind != "receipt"
++                or cursor.sources.receipt_id is None
++                or cursor.terminal_source_id != cursor.sources.receipt_id
++                or cursor.key != ownership._key
++                or cursor.revision != ownership._expected_revision
++                or cursor.sources != ownership._sources
++                or ownership is not slot.finish_permit
++                or not slot.finish_attempted
++                or attempt is None
++                or attempt.permit is not ownership
++                or attempt.original is not None
++                or attempt.claimed
++                or attempt.revoked
++                or attempt.candidate is not None
++            ):
++                raise PermissionError("search_receipt_completion_attempt")
++        key = cursor.key
++        revision = cursor.revision
++
++        def write(db: UnitOfWorkProtocol) -> None:
++            self._status_repository.mark_cleanup_complete_in_uow(
++                db,
++                key=key,
++                expected_revision=revision,
++                ownership=ownership,
++            )
++
++        original = self._uow_factory()
++        primary: BaseException | None = None
++        entered = bound = False
++        acknowledgment: _Ack = "unclaimed"
++        try:
++            entered_original = await original.__aenter__()
++            entered = True
++            if entered_original is not original:
++                raise PermissionError("search_receipt_completion_original")
++            self.status_bind_transaction(record, ownership, original)
++            bound = True
++            await original.run_sync(write)
++            await original.commit()
++        except BaseException as error:
++            primary = error
++        finally:
++            if entered:
++                try:
++                    await original.__aexit__(
++                        None if primary is None else type(primary),
++                        primary,
++                        None if primary is None else primary.__traceback__,
++                    )
++                except BaseException as error:
++                    primary = _combine(primary, error)
++            outcome = original.transaction_outcome
++            if outcome is None or not outcome.exit_complete:
++                try:
++                    await original.aclose()
++                except BaseException as error:
++                    primary = _combine(primary, error)
++            if bound:
++                try:
++                    acknowledgment = self.status_acknowledge(record, ownership)
++                except BaseException as error:
++                    primary = _combine(primary, error)
++        if primary is not None:
++            raise primary
++        if acknowledgment != "committed":
++            raise PermissionError("search_receipt_completion_pending_recovery")
++
++    async def _acknowledge_receipt_causes(
++        self, record: _Record, cleanup: _Cleanup
++    ) -> None:
++        self._cleanup_owner(record, cleanup)
++        while True:
++            slot = record.status
++            if slot is None:
++                raise PermissionError("search_receipt_close_owner")
++            with self.status._lock:
++                self.status._current(slot)
++                cursor = slot.cursor
++                if cursor is None or cursor.terminal_source_kind != "receipt":
++                    return
++                if (
++                    cursor.phase not in {"answered", "rejected"}
++                    or not cursor.validation_entered
++                    or cursor.cleanup_complete
++                    or cursor.sources.receipt_id is None
++                    or cursor.terminal_source_id != cursor.sources.receipt_id
++                    or cleanup.cause_generation != slot.cause_generation
++                    or cleanup.acknowledged_cause_generation
++                    != slot.acknowledged_cause_generation
++                ):
++                    raise PermissionError("search_cleanup_generation")
++                if slot.cause_generation == slot.acknowledged_cause_generation:
++                    return
++            # Only genuine new generations cause another selection. The close
++            # shell returns superseded only after exact affirmative rollback.
++            await self._write_receipt_close(record, cleanup)
++
++    async def _status_wait_attempt(self, record: _Record) -> None:
+@@
+-    async def _direct_owned(
+-        self, record: _Record, cleanup: _Cleanup, reason: SearchCloseReason
+-    ) -> None:
+-        self._cleanup_owner(record, cleanup)
+-        primary: BaseException | None = None
+-        try:
+-            await self.routes.close_owned_turn(
+-                handoff=self, record=record, cleanup=cleanup, reason=reason
+-            )
+-        except BaseException as error:
+-            primary = error
+-        try:
+-            await self.citations.close_turn(turn_id=record.admission.turn_id, reason=reason)
+-        except BaseException as error:
+-            primary = _combine(primary, error)
+-        if primary is not None:
+-            raise primary
++    async def _direct_owned(
++        self, record: _Record, cleanup: _Cleanup, reason: SearchCloseReason
++    ) -> None:
++        self._cleanup_owner(record, cleanup)
++        primary: BaseException | None = None
++        try:
++            await self.routes.close_owned_turn(
++                handoff=self, record=record, cleanup=cleanup, reason=reason
++            )
++            if cleanup.setup_error is None:
++                await self._acknowledge_receipt_causes(record, cleanup)
++        except BaseException as error:
++            primary = error
++        try:
++            await self.citations.close_turn(turn_id=record.admission.turn_id, reason=reason)
++            if primary is None and cleanup.setup_error is None:
++                await self._acknowledge_receipt_causes(record, cleanup)
++        except BaseException as error:
++            primary = _combine(primary, error)
++        if primary is not None:
++            raise primary
++
+@@
+-    async def _capture(
+-        self, record: _Record, cleanup: _Cleanup, gate: asyncio.Future[None]
+-    ) -> _Result:
+-        try:
+-            await gate
+-            cleanup.started = True
+-            await self._clean(record, cleanup)
+-        except BaseException as error:
+-            self._fault()
+-            if not cleanup.started and cleanup.setup_error is None:
+-                cleanup.setup_error = error
+-            return _Result(error)
+-        return _Result()
++    async def _capture(
++        self, record: _Record, cleanup: _Cleanup, gate: asyncio.Future[None]
++    ) -> _Result:
++        try:
++            await gate
++            cleanup.started = True
++            await self._clean(record, cleanup)
++        except BaseException as error:
++            try:
++                self._fault()
++            except BaseException as fault_error:
++                _note(error, fault_error)
++            if not cleanup.started and cleanup.setup_error is None:
++                cleanup.setup_error = error
++            return _Result(error)
++        return _Result()
++
+@@
+-    async def _clean(self, record: _Record, cleanup: _Cleanup) -> None:
+-        signal = record.producer_quiescent
+-        assert signal is not None
+-        primary: BaseException | None = None
+-        try:
+-            await self._status_wait_attempt(record)
+-        except BaseException as error:
+-            primary = error
+-        drained = primary is None
+-        if drained and not signal.done():
+-            try:
+-                await self.routes.close_owned_turn(
+-                    handoff=self,
+-                    record=record,
+-                    cleanup=cleanup,
+-                    reason=next(iter(cleanup.scopes.values())),
+-                )
+-            except BaseException as error:
+-                primary = _combine(primary, error)
+-                drained = False
+-        cancellation = await _join_terminal(signal)
+-        if cancellation is not None:
+-            primary = _combine(primary, cancellation)
+-        assert record.lease is not None
+-        try:
+-            record.lease.resume_body()
+-            record.phase = "CLEANING"
+-        except BaseException as error:
+-            primary = _combine(primary, error)
+-            drained = False
+-        try:
+-            while drained and (
+-                scopes := [
+-                    (wide, reason)
+-                    for wide, reason in cleanup.scopes.items()
+-                    if wide not in cleanup.applied_scopes
+-                ]
+-            ):
+-                for wide, reason in scopes:
+-                    try:
+-                        await self._direct_owned(record, cleanup, reason)
+-                    except BaseException as error:
+-                        primary = _combine(primary, error)
+-                        drained = False
+-                        break
+-                    else:
+-                        cleanup.applied_scopes.add(wide)
+-        finally:
+-            if primary is not None or cleanup.setup_error is not None:
+-                self._fault()
+-            completion: SearchStatusMutationPermit | None = None
+-            try:
+-                completion = self.finish(
+-                    record,
+-                    "CLEANUP_FAILED"
+-                    if primary is not None or cleanup.setup_error is not None
+-                    else "CLOSED",
+-                )
+-            except BaseException as error:
+-                primary = _combine(primary, error)
+-                self._fault()
+-            if completion is None and primary is None:
+-                primary = PermissionError("search_status_pending_recovery")
+-                self._fault()
+-        if primary is not None:
+-            raise primary
++    async def _clean(self, record: _Record, cleanup: _Cleanup) -> None:
++        signal = record.producer_quiescent
++        assert signal is not None
++        primary: BaseException | None = None
++        try:
++            await self._status_wait_attempt(record)
++            if cleanup.setup_error is None:
++                await self._acknowledge_receipt_causes(record, cleanup)
++        except BaseException as error:
++            primary = error
++        drained = primary is None
++        if drained and not signal.done():
++            try:
++                await self.routes.close_owned_turn(
++                    handoff=self,
++                    record=record,
++                    cleanup=cleanup,
++                    reason=next(iter(cleanup.scopes.values())),
++                )
++                if cleanup.setup_error is None:
++                    await self._acknowledge_receipt_causes(record, cleanup)
++            except BaseException as error:
++                primary = _combine(primary, error)
++                drained = False
++        cancellation = await _join_terminal(signal)
++        if cancellation is not None:
++            primary = _combine(primary, cancellation)
++        if drained and primary is None and cleanup.setup_error is None:
++            try:
++                await self._acknowledge_receipt_causes(record, cleanup)
++            except BaseException as error:
++                primary = error
++                drained = False
++        assert record.lease is not None
++        try:
++            record.lease.resume_body()
++            record.phase = "CLEANING"
++        except BaseException as error:
++            primary = _combine(primary, error)
++            drained = False
++        try:
++            while drained and (
++                scopes := [
++                    (wide, reason)
++                    for wide, reason in cleanup.scopes.items()
++                    if wide not in cleanup.applied_scopes
++                ]
++            ):
++                for wide, reason in scopes:
++                    try:
++                        await self._direct_owned(record, cleanup, reason)
++                    except BaseException as error:
++                        primary = _combine(primary, error)
++                        drained = False
++                        break
++                    else:
++                        cleanup.applied_scopes.add(wide)
++        finally:
++            if primary is not None or cleanup.setup_error is not None:
++                try:
++                    self._fault()
++                except BaseException as error:
++                    primary = _combine(primary, error)
++            completion: SearchStatusMutationPermit | None = None
++            try:
++                completion = self.finish(
++                    record,
++                    "CLEANUP_FAILED"
++                    if primary is not None or cleanup.setup_error is not None
++                    else "CLOSED",
++                )
++                if completion is not None:
++                    await self._complete_receipt(record, completion)
++            except BaseException as error:
++                primary = _combine(primary, error)
++                try:
++                    self._fault()
++                except BaseException as fault_error:
++                    primary = _combine(primary, fault_error)
++            if completion is None and primary is None:
++                primary = PermissionError("search_status_pending_recovery")
++                try:
++                    self._fault()
++                except BaseException as error:
++                    primary = _combine(primary, error)
++        if primary is not None:
++            raise primary
++
+*** Update File: /Users/smishra9/Applications/funProj/Projec_TunTun/Project_TunTun/.worktrees/live-cloud-production-composition/apps/core/src/tuntun_core/services/search/workflow.py
+@@
+-class _WorkflowStatusWriter(Protocol):
++class _WorkflowStatusWriter(Protocol):
++    def mark_cleanup_complete_in_uow(
++        self,
++        uow: UnitOfWorkProtocol,
++        *,
++        key: SearchOperationKey,
++        expected_revision: int,
++        ownership: SearchStatusMutationPermit,
++    ) -> int:
++        raise NotImplementedError
++
+@@
+-    async def answer(
+-        self,
+-        turn_id: UUID,
+-        plan: ControlledSearchPlannedBranch,
+-    ) -> ControlledSearchAnswerBranch:
+-        checked_turn_id = _require_turn_id(turn_id)
+-        if type(plan) is not ControlledSearchPlannedBranch:
+-            raise TypeError("exact controlled search plan required")
+-        intent = plan.request_intent
+-        if type(intent) is not SearchRequestIntent:
+-            raise TypeError("exact search request intent required")
+-        if plan.route.turn_id != checked_turn_id or intent.turn_id != checked_turn_id:
+-            raise PermissionError("search_plan_turn_mismatch")
+-        record = self._handoff.answer(checked_turn_id, plan)
+-        try:
+-            self._handoff.check(record)
+-            answer = await self._answer(checked_turn_id, plan, intent, record)
+-            self._handoff.check(record)
+-            self._handoff.finish(record, "SUCCEEDED")
+-            return answer
+-        except BaseException as error:
+-            await self._handoff.failed(record, error)
+-            raise
++    async def answer(
++        self,
++        turn_id: UUID,
++        plan: ControlledSearchPlannedBranch,
++    ) -> ControlledSearchAnswerBranch:
++        checked_turn_id = _require_turn_id(turn_id)
++        if type(plan) is not ControlledSearchPlannedBranch:
++            raise TypeError("exact controlled search plan required")
++        intent = plan.request_intent
++        if type(intent) is not SearchRequestIntent:
++            raise TypeError("exact search request intent required")
++        if plan.route.turn_id != checked_turn_id or intent.turn_id != checked_turn_id:
++            raise PermissionError("search_plan_turn_mismatch")
++        record = self._handoff.answer(checked_turn_id, plan)
++        try:
++            self._handoff.check(record)
++            answer = await self._answer(checked_turn_id, plan, intent, record)
++            self._handoff.check(record)
++        except BaseException as error:
++            await self._handoff.failed(record, error)
++            raise
++        try:
++            completion = self._handoff.finish(record, "SUCCEEDED")
++            if type(completion) is not SearchStatusMutationPermit:
++                raise PermissionError("search_receipt_completion_missing")
++            await self._handoff._complete_receipt(record, completion)
++        except BaseException as error:
++            try:
++                self._handoff._fault()
++            except BaseException:
++                _status_note(error, "search finish coverage reporting also failed")
++            raise
++        return answer
+*** End Patch

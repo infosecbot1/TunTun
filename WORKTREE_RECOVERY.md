@@ -28,6 +28,8 @@ independent model review, source application, static checks, and native checks
 are still pending. Current scratch sources are preserved at
 `.superpowers/sdd/recovery-scratch/missing-table/`; their old absolute scratch
 paths must be adjusted before reuse. See `approval-missing-action-table-plan.md`.
+The five prior source-extracted concurrency models are also preserved in
+`.superpowers/sdd/recovery-scratch/views/`.
 
 The new positive composition inventory is
 `.superpowers/sdd/approval-identity-positive-composition-inventory.md`.
@@ -42,6 +44,8 @@ installed runtime data/credentials, and arbitrary files in `/private/tmp`.
 Those excluded runtime items are not recoverable from this Git commit.
 Other worktrees and local-only branches are NOT backed up by this branch push.
 Do not delete the entire parent repository on the assumption that they are.
+The configured GitHub destination is public. Remote publication requires the
+owner's explicit informed confirmation; a local commit alone is not a remote backup.
 
 Git write/push is explicitly authorized for this preservation checkpoint despite
 older plan notes prohibiting Git writes during repair. No deletion is authorized

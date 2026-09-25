@@ -1,0 +1,83 @@
+from __future__ import annotations
+
+from typing import Never
+from uuid import UUID
+
+from tuntun_contracts.ports import ClockPort
+from tuntun_core.adapters.sqlcipher.async_unit_of_work import AsyncUnitOfWorkFactory
+from tuntun_core.adapters.sqlcipher.owner_metadata_views import SqlOwnerMetadataReader
+from tuntun_core.api.auth_dtos import PasskeyListView
+from tuntun_core.api.owner_auth import OwnerAuthPorts, OwnerRequestContext
+from tuntun_core.api.owner_reads import OwnerReadPorts
+from tuntun_core.services.auth.owner_passkeys import ProductionOwnerPasskeyAuthService
+from tuntun_core.services.identity.runtime import Task1IdentityKeyBundle
+
+
+def build_owner_read_ports(
+    *,
+    household_id: UUID,
+    async_uow_factory: AsyncUnitOfWorkFactory,
+    clock: ClockPort,
+    keys: Task1IdentityKeyBundle,
+    auth: OwnerAuthPorts,
+) -> OwnerReadPorts:
+    """Compose bounded owner reads over the installed auth and identity runtime."""
+
+    if (
+        type(household_id) is not UUID
+        or type(async_uow_factory) is not AsyncUnitOfWorkFactory
+        or not callable(getattr(clock, "now", None))
+        or type(keys) is not Task1IdentityKeyBundle
+        or type(auth) is not OwnerAuthPorts
+    ):
+        raise TypeError("owner read composition is incomplete")
+    service = auth.sessions
+    if type(service) is not ProductionOwnerPasskeyAuthService or any(
+        slot is not service
+        for slot in (auth.login, auth.loopback_proofs, auth.step_up, auth.credentials)
+    ):
+        raise TypeError("owner read composition authority is incomplete")
+
+    metadata = SqlOwnerMetadataReader(
+        household_id=household_id,
+        async_uow_factory=async_uow_factory,
+        clock=clock,
+        keys=keys,
+        authority=service,
+    )
+
+    async def passkeys(context: OwnerRequestContext) -> PasskeyListView:
+        if type(context) is not OwnerRequestContext or (
+            context.principal.household_id != household_id
+        ):
+            raise PermissionError("owner_read_household_mismatch")
+        return await service.passkeys(context)
+
+    async def unavailable(*args: object) -> Never:
+        del args
+        raise PermissionError("owner_read_source_unavailable")
+
+    return OwnerReadPorts(
+        overview_reader=unavailable,
+        provider_list_reader=unavailable,
+        budget_reader=unavailable,
+        reachy_reader=unavailable,
+        offline_capability_reader=unavailable,
+        privacy_reader=unavailable,
+        access_config_reader=unavailable,
+        passkey_list_reader=passkeys,
+        profile_reader=metadata.profile,
+        consent_list_reader=unavailable,
+        enrollment_reader=metadata.enrollment,
+        memory_reader=unavailable,
+        backup_list_reader=unavailable,
+        profile_list_reader=metadata.profiles,
+        memory_list_reader=unavailable,
+        approval_list_reader=unavailable,
+        owner_search_reader=unavailable,
+        search_status_reader=unavailable,
+        audit_list_reader=unavailable,
+    )
+
+
+__all__ = ("build_owner_read_ports",)

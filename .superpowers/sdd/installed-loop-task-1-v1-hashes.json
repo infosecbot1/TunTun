@@ -1,0 +1,10 @@
+[
+  {
+    "path": "apps/core/src/tuntun_core/deploy/service_application.py",
+    "sha256": "50eb5b3fbea585fcd4c529c5437b68cf6a90fe820c6445945857942cb9980ce7"
+  },
+  {
+    "path": "tests/unit/deploy/test_service_application.py",
+    "sha256": "e0754d08e0182f692d419c6c969f963339788a49c4b89467ebc828a0c2ca8984"
+  }
+]

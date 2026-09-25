@@ -1,0 +1,52 @@
+{
+  "ruff": {
+    "cmd": "PYTHONDONTWRITEBYTECODE=1 .venv/bin/python -c '\nimport os, signal, subprocess, sys\ndisk = os.statvfs(\".\")\nif disk.f_bavail * disk.f_frsize < 512 * 1024 * 1024:\n    raise SystemExit(\"insufficient scratch space: test not launched\")\ndef interrupted(signum, frame):\n    raise KeyboardInterrupt\nsignal.signal(signal.SIGTERM, interrupted)\nchild_env = dict(os.environ, TMPDIR=\"/private/tmp\", PYTHONDONTWRITEBYTECODE=\"1\")\nchild = subprocess.Popen(sys.argv[1:], start_new_session=True, env=child_env)\ntry:\n    result = child.wait(timeout=180)\nexcept BaseException:\n    try:\n        os.killpg(child.pid, signal.SIGKILL)\n    except ProcessLookupError:\n        pass\n    child.wait(timeout=10)\n    raise\nraise SystemExit(result)\n' .venv/bin/ruff check --no-cache tests/integration/storage/test_owner_read_runtime.py tests/integration/storage/test_production_owner_passkeys.py",
+    "result": {
+      "chunk_id": "da476e",
+      "wall_time_seconds": 0.254612334,
+      "exit_code": 0,
+      "original_token_count": 5,
+      "output": "All checks passed!\n"
+    }
+  },
+  "format": {
+    "cmd": "PYTHONDONTWRITEBYTECODE=1 .venv/bin/python -c '\nimport os, signal, subprocess, sys\ndisk = os.statvfs(\".\")\nif disk.f_bavail * disk.f_frsize < 512 * 1024 * 1024:\n    raise SystemExit(\"insufficient scratch space: test not launched\")\ndef interrupted(signum, frame):\n    raise KeyboardInterrupt\nsignal.signal(signal.SIGTERM, interrupted)\nchild_env = dict(os.environ, TMPDIR=\"/private/tmp\", PYTHONDONTWRITEBYTECODE=\"1\")\nchild = subprocess.Popen(sys.argv[1:], start_new_session=True, env=child_env)\ntry:\n    result = child.wait(timeout=180)\nexcept BaseException:\n    try:\n        os.killpg(child.pid, signal.SIGKILL)\n    except ProcessLookupError:\n        pass\n    child.wait(timeout=10)\n    raise\nraise SystemExit(result)\n' .venv/bin/ruff format --check --diff tests/integration/storage/test_owner_read_runtime.py tests/integration/storage/test_production_owner_passkeys.py",
+    "result": {
+      "chunk_id": "4d1b24",
+      "wall_time_seconds": 0.189686333,
+      "exit_code": 1,
+      "original_token_count": 185,
+      "output": "--- tests/integration/storage/test_owner_read_runtime.py\n+++ tests/integration/storage/test_owner_read_runtime.py\n@@ -158,9 +158,7 @@\n     # These remain explicit synthetic persisted session inputs, not WebAuthn\n     # issuance, recovery qualification or a freshly issued action grant.\n     passkey_support._seed_admin_session(engine, principal, custody=case.custody)\n-    passkey_support._seed_webauthn_session_authority(\n-        engine, principal, custody=case.custody\n-    )\n+    passkey_support._seed_webauthn_session_authority(engine, principal, custody=case.custody)\n     assert case.custody[\"originals\"] == []\n     require_owner_observation(case.custody)\n     return context\n\n1 file would be reformatted, 1 file already formatted\n"
+    }
+  },
+  "ruffFinal": {
+    "cmd": "PYTHONDONTWRITEBYTECODE=1 .venv/bin/python -c '\nimport os, signal, subprocess, sys\ndisk = os.statvfs(\".\")\nif disk.f_bavail * disk.f_frsize < 512 * 1024 * 1024:\n    raise SystemExit(\"insufficient scratch space: test not launched\")\ndef interrupted(signum, frame):\n    raise KeyboardInterrupt\nsignal.signal(signal.SIGTERM, interrupted)\nchild_env = dict(os.environ, TMPDIR=\"/private/tmp\", PYTHONDONTWRITEBYTECODE=\"1\")\nchild = subprocess.Popen(sys.argv[1:], start_new_session=True, env=child_env)\ntry:\n    result = child.wait(timeout=180)\nexcept BaseException:\n    try:\n        os.killpg(child.pid, signal.SIGKILL)\n    except ProcessLookupError:\n        pass\n    child.wait(timeout=10)\n    raise\nraise SystemExit(result)\n' .venv/bin/ruff check --no-cache tests/integration/storage/test_owner_read_runtime.py tests/integration/storage/test_production_owner_passkeys.py",
+    "result": {
+      "chunk_id": "70ef0e",
+      "wall_time_seconds": 0.385054458,
+      "exit_code": 0,
+      "original_token_count": 5,
+      "output": "All checks passed!\n"
+    }
+  },
+  "formatFinal": {
+    "cmd": "PYTHONDONTWRITEBYTECODE=1 .venv/bin/python -c '\nimport os, signal, subprocess, sys\ndisk = os.statvfs(\".\")\nif disk.f_bavail * disk.f_frsize < 512 * 1024 * 1024:\n    raise SystemExit(\"insufficient scratch space: test not launched\")\ndef interrupted(signum, frame):\n    raise KeyboardInterrupt\nsignal.signal(signal.SIGTERM, interrupted)\nchild_env = dict(os.environ, TMPDIR=\"/private/tmp\", PYTHONDONTWRITEBYTECODE=\"1\")\nchild = subprocess.Popen(sys.argv[1:], start_new_session=True, env=child_env)\ntry:\n    result = child.wait(timeout=180)\nexcept BaseException:\n    try:\n        os.killpg(child.pid, signal.SIGKILL)\n    except ProcessLookupError:\n        pass\n    child.wait(timeout=10)\n    raise\nraise SystemExit(result)\n' .venv/bin/ruff format --check tests/integration/storage/test_owner_read_runtime.py tests/integration/storage/test_production_owner_passkeys.py",
+    "result": {
+      "chunk_id": "45211f",
+      "wall_time_seconds": 0.263732917,
+      "exit_code": 0,
+      "original_token_count": 7,
+      "output": "2 files already formatted\n"
+    }
+  },
+  "ast": {
+    "cmd": "PYTHONDONTWRITEBYTECODE=1 .venv/bin/python -c '\nimport os, signal, subprocess, sys\ndisk = os.statvfs(\".\")\nif disk.f_bavail * disk.f_frsize < 512 * 1024 * 1024:\n    raise SystemExit(\"insufficient scratch space: test not launched\")\ndef interrupted(signum, frame):\n    raise KeyboardInterrupt\nsignal.signal(signal.SIGTERM, interrupted)\nchild_env = dict(os.environ, TMPDIR=\"/private/tmp\", PYTHONDONTWRITEBYTECODE=\"1\")\nchild = subprocess.Popen(sys.argv[1:], start_new_session=True, env=child_env)\ntry:\n    result = child.wait(timeout=180)\nexcept BaseException:\n    try:\n        os.killpg(child.pid, signal.SIGKILL)\n    except ProcessLookupError:\n        pass\n    child.wait(timeout=10)\n    raise\nraise SystemExit(result)\n' .venv/bin/python -B /private/tmp/tuntun-direct-passkey.qeTH2J/preservation_check.py",
+    "result": {
+      "chunk_id": "3eb5bf",
+      "wall_time_seconds": 0.371181458,
+      "exit_code": 0,
+      "original_token_count": 43,
+      "output": "PASS: reader 4 untouched definitions; support 82 untouched definitions; 3 positive assertions, 4 negative parameters, all SQL/raises, exact seed SQL and default preserved\n"
+    }
+  }
+}

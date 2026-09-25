@@ -1,0 +1,58 @@
+[
+  {
+    "cmd": ".venv/bin/python -m pytest -q tests/unit/auth/test_local_presence_async.py -k 'detached or cancel_error_without' --tb=short",
+    "chunk_id": "5e58df",
+    "wall_time_seconds": 4.501881917,
+    "exit_code": 1,
+    "original_token_count": 833,
+    "output": "FFFF                                                                     [100%]\n=================================== FAILURES ===================================\n_ test_detached_worker_failure_is_reported_once_without_private_details[False] _\ntests/unit/auth/test_local_presence_async.py:379: in test_detached_worker_failure_is_reported_once_without_private_details\n    assert [(record.levelno, record.getMessage()) for record in records] == [\nE   AssertionError: assert [] == [(40, 'local ...rker failed')]\nE     \nE     Right contains one more item: (40, 'local presence worker failed')\nE     Use -v to get more diff\n_ test_detached_worker_failure_is_reported_once_without_private_details[True] __\ntests/unit/auth/test_local_presence_async.py:379: in test_detached_worker_failure_is_reported_once_without_private_details\n    assert [(record.levelno, record.getMessage()) for record in records] == [\nE   AssertionError: assert [] == [(40, 'local ...rker failed')]\nE     \nE     Right contains one more item: (40, 'local presence worker failed')\nE     Use -v to get more diff\n________ test_detached_expected_cancellation_is_not_reported_as_failure ________\ntests/unit/auth/test_local_presence_async.py:419: in test_detached_expected_cancellation_is_not_reported_as_failure\n    assert [(record.levelno, record.getMessage()) for record in records] == [\nE   AssertionError: assert [] == [(10, 'local ...ancellation')]\nE     \nE     Right contains one more item: (10, 'local presence worker acknowledged cancellation')\nE     Use -v to get more diff\n____ test_cancel_error_without_attempt_cancellation_is_reported_as_failure _____\ntests/unit/auth/test_local_presence_async.py:440: in test_cancel_error_without_attempt_cancellation_is_reported_as_failure\n    assert [(record.levelno, record.getMessage()) for record in records] == [\nE   AssertionError: assert [] == [(40, 'local ...rker failed')]\nE     \nE     Right contains one more item: (40, 'local presence worker failed')\nE     Use -v to get more diff\n=============================== warnings summary ===============================\n.venv/lib/python3.12/site-packages/langgraph/checkpoint/base/__init__.py:17\n  /Users/smishra9/Applications/funProj/Projec_TunTun/Project_TunTun/.worktrees/live-cloud-production-composition/.venv/lib/python3.12/site-packages/langgraph/checkpoint/base/__init__.py:17: LangChainPendingDeprecationWarning: The default value of `allowed_objects` will change in a future version. Pass an explicit value (e.g., allowed_objects='messages' or allowed_objects='core') to suppress this warning.\n    from langgraph.checkpoint.serde.jsonplus import JsonPlusSerializer\n\n-- Docs: https://docs.pytest.org/en/stable/how-to/capture-warnings.html\n=========================== short test summary info ============================\nFAILED tests/unit/auth/test_local_presence_async.py::test_detached_worker_failure_is_reported_once_without_private_details[False]\nFAILED tests/unit/auth/test_local_presence_async.py::test_detached_worker_failure_is_reported_once_without_private_details[True]\nFAILED tests/unit/auth/test_local_presence_async.py::test_detached_expected_cancellation_is_not_reported_as_failure\nFAILED tests/unit/auth/test_local_presence_async.py::test_cancel_error_without_attempt_cancellation_is_reported_as_failure\n4 failed, 17 deselected, 1 warning in 0.82s\n"
+  },
+  {
+    "cmd": ".venv/bin/python -m pytest -q tests/unit/auth/test_local_presence_async.py --tb=short",
+    "chunk_id": "a9b25d",
+    "wall_time_seconds": 4.235556042,
+    "exit_code": 0,
+    "original_token_count": 205,
+    "output": ".....................                                                    [100%]\n=============================== warnings summary ===============================\n.venv/lib/python3.12/site-packages/langgraph/checkpoint/base/__init__.py:17\n  /Users/smishra9/Applications/funProj/Projec_TunTun/Project_TunTun/.worktrees/live-cloud-production-composition/.venv/lib/python3.12/site-packages/langgraph/checkpoint/base/__init__.py:17: LangChainPendingDeprecationWarning: The default value of `allowed_objects` will change in a future version. Pass an explicit value (e.g., allowed_objects='messages' or allowed_objects='core') to suppress this warning.\n    from langgraph.checkpoint.serde.jsonplus import JsonPlusSerializer\n\n-- Docs: https://docs.pytest.org/en/stable/how-to/capture-warnings.html\n21 passed, 1 warning in 0.54s\n"
+  },
+  {
+    "cmd": ".venv/bin/python -m pytest -q tests/unit/auth/test_local_console_post_auth.py tests/security/test_local_presence.py -k 'local_console_post_auth or macos_local' --tb=short",
+    "chunk_id": "bec54b",
+    "wall_time_seconds": 3.666662375,
+    "exit_code": 0,
+    "original_token_count": 229,
+    "output": "........................................................................ [ 82%]\n...............                                                          [100%]\n=============================== warnings summary ===============================\n.venv/lib/python3.12/site-packages/langgraph/checkpoint/base/__init__.py:17\n  /Users/smishra9/Applications/funProj/Projec_TunTun/Project_TunTun/.worktrees/live-cloud-production-composition/.venv/lib/python3.12/site-packages/langgraph/checkpoint/base/__init__.py:17: LangChainPendingDeprecationWarning: The default value of `allowed_objects` will change in a future version. Pass an explicit value (e.g., allowed_objects='messages' or allowed_objects='core') to suppress this warning.\n    from langgraph.checkpoint.serde.jsonplus import JsonPlusSerializer\n\n-- Docs: https://docs.pytest.org/en/stable/how-to/capture-warnings.html\n87 passed, 11 deselected, 1 warning in 0.30s\n"
+  },
+  {
+    "cmd": ".venv/bin/ruff check apps/core/src/tuntun_core/services/auth/local_presence.py apps/core/src/tuntun_core/bootstrap/action_memory.py tests/unit/auth/test_local_presence_async.py tests/security/test_local_presence.py",
+    "chunk_id": "4f289a",
+    "wall_time_seconds": 0.176796666,
+    "exit_code": 0,
+    "original_token_count": 5,
+    "output": "All checks passed!\n"
+  },
+  {
+    "cmd": ".venv/bin/ruff format --check apps/core/src/tuntun_core/services/auth/local_presence.py apps/core/src/tuntun_core/bootstrap/action_memory.py tests/unit/auth/test_local_presence_async.py tests/security/test_local_presence.py",
+    "chunk_id": "24a337",
+    "wall_time_seconds": 0.127211875,
+    "exit_code": 0,
+    "original_token_count": 7,
+    "output": "4 files already formatted\n"
+  },
+  {
+    "cmd": "env MYPYPATH=apps/core/src:apps/edge/src:packages/contracts/src:packages/privacy_atomic/src:packages/testing/src .venv/bin/python -m mypy --strict --no-incremental --cache-dir=/dev/null apps/core/src/tuntun_core/services/auth/local_presence.py apps/core/src/tuntun_core/bootstrap/action_memory.py",
+    "chunk_id": "1ebbcb",
+    "wall_time_seconds": 4.419627542,
+    "exit_code": 0,
+    "original_token_count": 11,
+    "output": "Success: no issues found in 2 source files\n"
+  },
+  {
+    "cmd": "git diff --check -- apps/core/src/tuntun_core/services/auth/local_presence.py apps/core/src/tuntun_core/bootstrap/action_memory.py tests/security/test_local_presence.py tests/unit/auth/test_local_presence_async.py",
+    "chunk_id": "4423a9",
+    "wall_time_seconds": 0.242466959,
+    "exit_code": 0,
+    "original_token_count": 0,
+    "output": ""
+  }
+]

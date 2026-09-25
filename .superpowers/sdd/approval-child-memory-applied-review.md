@@ -1,0 +1,27 @@
+# Independent applied child-memory source review
+
+SPEC: ACCEPT. QUALITY: ACCEPT. No blocking applied-source finding. This is applied-source acceptance only; no native terminal result was available to this reviewer, and none is inferred.
+
+Reviewed actual producer `tests/integration/storage/test_owner_approval_evidence_producers.py`, SHA-256 `7b3bc4fa730e7f0313a2bb136205eafa464b3cb6a331bef3a8337064a3617b36`, 74,882 bytes. Compared its complete ordinary shell diff against `/private/tmp/tuntun-child-memory.XvulBP/producer-before.txt`, independently verified at baseline `f181d2f92a6c8a96438b34c44676b3b4eb3af2776d3fefb5955d2e9651c2bc83`. Read the applied four-helper/selected-test region and imports directly, and the complete source patch `92bd32cd29bdbad8fa2fea53c0078068a51a09d8f2f7ea4722728588778b6f6b`. Compared the formatter candidate `09adeeb6332ed05495a8bc338cb428c004574241ceb3f2fe6b834b9abdc72672` against the applied file.
+
+The actual change is restricted to the reviewed import additions, explicit legacy-helper aliases, four accepted-only child helpers, and the selected original definition. The full baseline-to-current diff has no neighboring body changes. The candidate-to-applied diff has precisely three formatting-only adjustments: HMAC signer call wrapping, cleanup-note call wrapping and mapped-draft call wrapping. The legacy helper imports are preserved using the reviewed same-name aliases, in separate import blocks. The shared child fixture export remains. There is no imported-object substitution or unrelated import removal.
+
+The complete prior exact review `approval-child-memory-exact-review.md` (`8d57e186653003f0c8c21827bbf55d44d5a888de154ca1d521e666574cef1f0c`) therefore carries forward to this applied source. The proposal pin remains `230fe4c6931698086db6b4235eb0bffc27f3420dc8e23d4f4af1d696d8c4a2a7`. Its design, independent design review and ROOT boundary decision remain the specification; application introduces no new policy or capability.
+
+## Applied semantic checks
+
+- Sole guest pre-identity factory and scope authority, zero originals/open registrations, real budget/accounting/full identity True-handler/full memory construction, child clock and existing keys, exact facade/signal and service-identity assertions all match the reviewed proposal.
+- Six seed UUID assignments, original consent signing fields and values, five executed seed SQL statements, pointer bytes and canonical seed commit remain unchanged from the accepted source. Neither original session/provider-call targets nor unrelated owner rows are fabricated.
+- Genuine route, validated turn, request/response commitments and production receipt signing remain. All 16 receipt bindings are preserved, followed by actual persisted exact-turn verification and actual current-profile mapper before poison installation.
+- The applied synchronous wrapper retains default `owner_sync_connection` entry, initial ON proof, OFF proof before explicit BEGIN IMMEDIATE, exactly one signed receipt INSERT and real commit. Its already-active finally attempts rollback and ON/readback restoration separately, with no await or escaped native value. A committed orphan remains deliberate; no clean referential-integrity claim is added.
+- Primary-body identity and secondary cleanup identities remain intact. Rollback/restoration errors enter sticky errors and diagnostics, close diagnostics are promoted even if later terminal observation succeeds, and final explicit observation runs on every path. Catching an earlier primary cannot remove a sticky failure. Existing custody implementation and finalizer are unchanged.
+- The first canonical worker completes seed and settles before synchronous persistence; the second starts after release observation. Mapper, poison, public stage and global read oracles remain together in that second worker. The exact poison IntegrityError oracle and all three unfiltered zero counts in their original order, followed by reader rollback, are preserved.
+- The selected definition remains exactly the two original profile classes k2 and n1 on the accepted input fixture. No public stage replacement, fake mapper, local-action provenance, broad cleanup authority or production policy change was introduced.
+
+Fresh shell hashes confirm support remains `17f33038a19355005a14e558b9919acc3f9529a259861ff662f33c0466edeabc` and shared child remains `ae043d51c95ce1f4cf751a80547d6c54e12fc82673d4435de95f35d5952fc01a`. The complete producer diff itself confirms the previously accepted neighboring source is unchanged. This reviewer did not perform a separate workspace-wide file-change inventory.
+
+## Evidence limits
+
+ROOT reported passing normalized-AST preservation checks, Ruff/format checks, and eight pure-flow controls; those were not independently executed or artifact-audited in this source-only turn. Their reported results are supplementary and are not used as a native-success substitute. ROOT reported the two focused native cases still running when this review was dispatched. Final terminal output and final pin/evidence consistency therefore remain a separate gate.
+
+Reviewer activity was shell reads, ordinary diffs, byte/hash checks and this Markdown output only. No Python/import/static/native execution, Git write or source edit was performed. The reviewed change proves no provider dispatch, authenticated consent grant, qualified family or child approval, clean foreign_key_check, full-runtime HTTP capability, home deployment or hardware result.

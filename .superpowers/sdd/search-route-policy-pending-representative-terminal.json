@@ -1,0 +1,28 @@
+{
+  "nodes": [
+    "tests/integration/search/test_search_status_route_policy.py::test_policy_nonaffirmative_rollback_never_releases_on_escaped_error[unknown]",
+    "tests/integration/search/test_search_status_route_policy.py::test_policy_nonaffirmative_rollback_never_releases_on_escaped_error[committed_incomplete]",
+    "tests/integration/search/test_search_status_route_policy.py::test_policy_nonaffirmative_rollback_never_releases_on_escaped_error[committed]",
+    "tests/integration/search/test_search_status_route_policy.py::test_policy_nonaffirmative_rollback_never_releases_on_escaped_error[entry]",
+    "tests/integration/search/test_search_status_route_policy.py::test_policy_nonaffirmative_rollback_never_releases_on_escaped_error[bind]",
+    "tests/integration/search/test_search_status_route_policy.py::test_policy_closed_owner_blocks_release_despite_real_complete_rollback"
+  ],
+  "policy": "317687076f9a5c04d513e2d878e3c9684eb2f9bd254f3f66f5612ded0e4273db",
+  "probe": "0437141a23ab8bfda7dcbab3cd004550a8b40b64928356404b23ca858d5c4bc4",
+  "raw": [
+    {
+      "chunk_id": "446771",
+      "wall_time_seconds": 1.002546708,
+      "session_id": 29210,
+      "original_token_count": 0,
+      "output": ""
+    },
+    {
+      "chunk_id": "640134",
+      "wall_time_seconds": 1.46412225,
+      "exit_code": 0,
+      "original_token_count": 205,
+      "output": "......                                                                   [100%]\n=============================== warnings summary ===============================\n.venv/lib/python3.12/site-packages/langgraph/checkpoint/base/__init__.py:17\n  /Users/smishra9/Applications/funProj/Projec_TunTun/Project_TunTun/.worktrees/live-cloud-production-composition/.venv/lib/python3.12/site-packages/langgraph/checkpoint/base/__init__.py:17: LangChainPendingDeprecationWarning: The default value of `allowed_objects` will change in a future version. Pass an explicit value (e.g., allowed_objects='messages' or allowed_objects='core') to suppress this warning.\n    from langgraph.checkpoint.serde.jsonplus import JsonPlusSerializer\n\n-- Docs: https://docs.pytest.org/en/stable/how-to/capture-warnings.html\n6 passed, 1 warning in 10.15s\n"
+    }
+  ]
+}

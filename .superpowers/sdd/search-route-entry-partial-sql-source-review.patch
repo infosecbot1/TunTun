@@ -1,0 +1,965 @@
+--- .superpowers/sdd/entry-partial-sql-before/test_search_owned_route_entry_faults.py	2026-09-24 15:02:00
++++ tests/integration/search/test_search_owned_route_entry_faults.py	2026-09-24 15:18:19
+@@ -27,20 +27,26 @@
+ )
+ from tuntun_core.services.search.source_gate import SourceGate
+ from tuntun_core.services.search.status_writes import _SourceIds
+ from tuntun_core.services.search.workflow import InMemoryCitationRegistryManager
+ from tuntun_core.services.storage_time import utc_storage
+ 
+ from tests.fixtures.search_route_entry_constructor_capture_probe import (
+     run_capture_child as run_constructor_capture_child,
+ )
+ from tests.fixtures.search_route_entry_factory_capture_probe import run_capture_child
++from tests.fixtures.search_route_entry_partial_capture_probe import (
++    run_capture_child as run_partial_capture_child,
++)
++from tests.fixtures.search_route_entry_sql_capture_probe import (
++    run_capture_child as run_sql_capture_child,
++)
+ from tests.fixtures.search_status_owned import _cursor
+ from tests.integration.search.test_search_route_persistence import _real_route
+ from tests.integration.search.test_search_status_budget_writes import (
+     _snapshot,
+     database,
+     route_clock,
+ )
+ 
+ pytest_plugins = ("tests.fixtures.budget",)
+ pytestmark = pytest.mark.asyncio
+@@ -391,34 +397,57 @@
+                 cursor=case.slot.cursor,
+                 phase=case.owner.record.phase,
+                 owner_result=cleanup.owner.result(),
+                 settlement_result=cleanup.settlement.result(),
+                 primary_notes=tuple(getattr(case.body_primary, "__notes__", ())),
+                 constructor=async_uow_module.UnitOfWork,
+             )
+             capture_evidence["body_complete"] = True
+ 
+ 
+-async def test_owned_route_partial_entry_recovers_before_owner_returns(
+-    database, route_clock, catalog, budget_evidence, monkeypatch
++async def test_owned_route_partial_entry_recovers_before_owner_returns(tmp_path):
++    run_partial_capture_child(tmp_path, "partial_entry")
++
++
++async def _run_owned_route_partial_entry_recovers_before_owner_returns(
++    database, route_clock, catalog, budget_evidence, monkeypatch, *, capture_evidence=None
+ ):
+-    async with _entry_case(database, route_clock, catalog, budget_evidence, monkeypatch) as case:
++    async with _entry_case(
++        database,
++        route_clock,
++        catalog,
++        budget_evidence,
++        monkeypatch,
++        capture_evidence=capture_evidence,
++    ) as case:
+         before = await _snapshot(database)
+         primary = _EntryFault("private failure after real BEGIN")
+         secondary = RuntimeError("private first native exit failure")
+         entered, exit_calls, recovered, probe_errors = [], [], [], []
+         paused, resume = asyncio.Event(), asyncio.Event()
+         native_enter, native_exit, native_aclose = (
+             UnitOfWork.__enter__,
+             UnitOfWork.__exit__,
+             AsyncUnitOfWork.aclose,
+         )
++        if capture_evidence is not None:
++            capture_evidence["partial_faults"] = dict(
++                primary=primary,
++                secondary=secondary,
++                entered=entered,
++                exit_calls=exit_calls,
++                recovered=recovered,
++                probe_errors=probe_errors,
++                paused=paused,
++                resume=resume,
++                methods=(native_enter, native_exit, native_aclose),
++            )
+ 
+         def enter_then_fail(unit):
+             native_enter(unit)
+             assert unit.active and unit.connection is not None
+             entered.append(unit)
+             raise primary
+ 
+         def fail_first_exit(unit, exc_type, exc, traceback):
+             if entered and unit is entered[0]:
+                 exit_calls.append(unit)
+@@ -441,37 +470,103 @@
+             assert attempt.entry_settled and not attempt.bound
+             assert attempt.transaction_id == active.transaction_id
+             assert not attempt.claimed and attempt.candidate is None
+             assert database.factory._transaction_lock.locked()
+             try:
+                 await _probe_pending_in_actual_owner(case, cleanup)
+             except BaseException as error:
+                 # Let the actual owner complete recovery even if a test-only
+                 # observation fails; the producer asserts this list is empty.
+                 probe_errors.append(error)
++            if capture_evidence is not None:
++                capture_evidence["partial_active"] = dict(
++                    original=original,
++                    native=original._sync,
++                    task=asyncio.current_task(),
++                    cleanup=cleanup,
++                    attempt=attempt,
++                    outcome=active,
++                    transaction_id=attempt.transaction_id,
++                    original_owner=original._task_owner,
++                    factory_owner=database.factory._active_owner,
++                    owns_lock=original._owns_lock,
++                    owner_claimed=original._owner_claimed,
++                    locked=database.factory._transaction_lock.locked(),
++                    released=original.terminal_release_complete,
++                    noted=attempt.original,
++                    entry_settled=attempt.entry_settled,
++                    bound=attempt.bound,
++                    claimed=attempt.claimed,
++                    candidate=attempt.candidate,
++                    settlement=attempt.settlement,
++                    settlement_done=attempt.settlement.done(),
++                    pending=case.owner.handoff.status._pending(case.slot),
++                    record=(
++                        case.owner.record.lease,
++                        case.owner.record.cleanup,
++                        case.owner.record.producer_quiescent,
++                        case.owner.record.phase,
++                    ),
++                    finish_attempted=case.slot.finish_attempted,
++                    finish_permit=case.slot.finish_permit,
++                    factory_tasks=tuple(case.factory_tasks),
++                    probes=tuple(case.pending_probes),
++                    paused=paused.is_set(),
++                    resume=resume.is_set(),
++                    recovered=tuple(recovered),
++                )
+             paused.set()
+             await resume.wait()
+             await native_aclose(original)
+             recovered.append((original, asyncio.current_task(), active.transaction_id))
+ 
+         with monkeypatch.context() as patch:
+             patch.setattr(UnitOfWork, "__enter__", enter_then_fail)
+             patch.setattr(UnitOfWork, "__exit__", fail_first_exit)
+             patch.setattr(AsyncUnitOfWork, "aclose", owned_recovery)
+             cleanup = _request_cleanup(case)
++            if capture_evidence is not None:
++                capture_evidence["cleanup"] = dict(
++                    case=case,
++                    cleanup=cleanup,
++                    cleanup_owner=cleanup.owner,
++                    cleanup_settlement=cleanup.settlement,
++                    primary=primary,
++                    body_primary=case.body_primary,
++                )
+             try:
+                 await _wait_event(paused)
+                 assert len(case.originals) == len(entered) == len(exit_calls) == 1
+                 assert case.slot.route_removal.original is case.originals[0]
+                 assert not case.originals[0].terminal_release_complete
+                 assert case.owner.record.cleanup is cleanup
+                 assert not case.slot.finish_attempted
++                if capture_evidence is not None:
++                    capture_evidence["partial_pause"] = dict(
++                        task=asyncio.current_task(),
++                        originals=tuple(case.originals),
++                        entered=tuple(entered),
++                        exit_calls=tuple(exit_calls),
++                        attempt=case.slot.route_removal,
++                        noted=case.slot.route_removal.original,
++                        released=case.originals[0].terminal_release_complete,
++                        record=(
++                            case.owner.record.lease,
++                            case.owner.record.cleanup,
++                            case.owner.record.producer_quiescent,
++                            case.owner.record.phase,
++                        ),
++                        finish_attempted=case.slot.finish_attempted,
++                        paused=paused.is_set(),
++                        resume=resume.is_set(),
++                        recovered=tuple(recovered),
++                    )
+             finally:
+                 # Restoration/unblocking only; no native recovery or new task.
+                 patch.setattr(UnitOfWork, "__enter__", native_enter)
+                 patch.setattr(UnitOfWork, "__exit__", native_exit)
+                 resume.set()
+             await _wait_event(case.route_finished)
+             await _quiesce_producer_once(case)
+             _assert_cleanup_error(case, primary)
+             assert probe_errors == []
+             assert len(recovered) == 1 and len(case.pending_probes) == 1
+@@ -485,20 +580,40 @@
+             assert original._task_owner is None and not database.factory._transaction_lock.locked()
+             attempt = case.preparations[0]
+             assert attempt.settlement.done() and case.slot.route_removal is None
+             assert case.slot.route_removal_ack == (attempt.token, "rolled_back")
+             assert any("cleanup failure" in note for note in primary.__notes__)
+             assert all(
+                 "private first native exit failure" not in note for note in primary.__notes__
+             )
+         assert case.signals == []
+         assert await _snapshot(database) == before
++        if capture_evidence is not None:
++            capture_evidence["body"] = dict(
++                case=case,
++                before=before,
++                primary=primary,
++                original=original,
++                outcome=original.transaction_outcome,
++                attempt=attempt,
++                cursor=case.slot.cursor,
++                phase=case.owner.record.phase,
++                owner_result=cleanup.owner.result(),
++                settlement_result=cleanup.settlement.result(),
++                primary_notes=tuple(getattr(case.body_primary, "__notes__", ())),
++            )
++            capture_evidence["partial_restored"] = (
++                UnitOfWork.__enter__,
++                UnitOfWork.__exit__,
++                AsyncUnitOfWork.aclose,
++            )
++            capture_evidence["body_complete"] = True
+ 
+ 
+ async def test_owned_route_unknown_commit_retains_original_without_finish_or_replay(
+     database, route_clock, catalog, budget_evidence, monkeypatch
+ ):
+     async with _entry_case(database, route_clock, catalog, budget_evidence, monkeypatch) as case:
+         primary = _EntryFault("private original commit delivery failure")
+         native_commit = Connection.commit
+         committed = []
+         case.probe_unknown = True
+@@ -576,21 +691,21 @@
+     "provider_call_close",
+     "reservation_release",
+     "marker_delete",
+     "index_delete",
+     "canonical_delete",
+     "current_cas",
+     "outbox_insert",
+ ]
+ 
+ 
+-async def _install_owned_sql_fault(database, case, stage: _OwnedSqlStage):
++async def _install_owned_sql_fault(database, case, stage: _OwnedSqlStage, *, capture_evidence=None):
+     route = case.route
+     trigger = f"owned_route_fault_{stage}"
+     tag = f"injected owned route {stage}"
+ 
+     def install(tx):
+         marker = tx.exec_driver_sql(
+             "SELECT id FROM idempotency_receipts "
+             "WHERE operation='search.route.consume' AND scope=? "
+             "AND idempotency_key=? AND state='consumed'",
+             (str(route.route_authorization_id), str(route.attempt_id)),
+@@ -656,87 +771,166 @@
+                 "WHEN NEW.key LIKE 'search.route.revocation.%' "
+                 f"BEGIN SELECT RAISE(ABORT,'{tag}'); END"
+             )
+             fragment = "INSERT INTO runtime_settings"
+         tx.exec_driver_sql(sql)
+         return trigger, tag, fragment
+ 
+     async with database.factory() as original:
+         result = await original.run_sync(install)
+         await original.commit()
++    if capture_evidence is not None:
++        capture_evidence["sql_transactions"].append(
++            dict(
++                role="install",
++                original=original,
++                outcome=original.transaction_outcome,
++                task=asyncio.current_task(),
++            )
++        )
+     return result
+ 
+ 
+-async def _drop_owned_sql_fault(database, trigger):
++async def _drop_owned_sql_fault(database, trigger, *, capture_evidence=None):
+     def drop(tx):
+         tx.exec_driver_sql(f"DROP TRIGGER IF EXISTS {trigger}")
+ 
+     async with database.factory() as original:
+         await original.run_sync(drop)
+         await original.commit()
++    if capture_evidence is not None:
++        capture_evidence["sql_transactions"].append(
++            dict(
++                role="drop",
++                original=original,
++                outcome=original.transaction_outcome,
++                task=asyncio.current_task(),
++            )
++        )
++        capture_evidence["sql_drop"] = dict(
++            trigger=trigger,
++            original=original,
++            outcome=original.transaction_outcome,
++            task=asyncio.current_task(),
++        )
+ 
+ 
+ @pytest.mark.parametrize(
+     "stage",
+     (
+         "provider_call_close",
+         "reservation_release",
+         "marker_delete",
+         "index_delete",
+         "canonical_delete",
+         "current_cas",
+         "outbox_insert",
+     ),
+ )
+-async def test_owned_route_sql_fault_rolls_back_every_destructive_stage(
++async def test_owned_route_sql_fault_rolls_back_every_destructive_stage(tmp_path, stage):
++    run_sql_capture_child(tmp_path, stage)
++
++
++async def _run_owned_route_sql_fault_rolls_back_every_destructive_stage(
+     database,
+     route_clock,
+     catalog,
+     budget_evidence,
+     monkeypatch,
+     stage,
++    *,
++    capture_evidence=None,
+ ):
+-    async with _entry_case(database, route_clock, catalog, budget_evidence, monkeypatch) as case:
++    async with _entry_case(
++        database,
++        route_clock,
++        catalog,
++        budget_evidence,
++        monkeypatch,
++        capture_evidence=capture_evidence,
++    ) as case:
++        if capture_evidence is not None:
++            capture_evidence["sql_stage"] = stage
++            capture_evidence["sql_transactions"] = []
+         async with database.factory() as original:
+             route, claim = await SqlSearchRouteAuthorizations().consume_for_adapter_in_uow(
+                 original,
+                 case.route.route_authorization_id,
+                 route_clock.now(),
+             )
+             assert route == case.route
+             assert claim.route_authorization_id == case.route.route_authorization_id
+             await original.commit()
++        if capture_evidence is not None:
++            capture_evidence["sql_transactions"].append(
++                dict(
++                    role="consume",
++                    original=original,
++                    outcome=original.transaction_outcome,
++                    task=asyncio.current_task(),
++                )
++            )
+ 
+         before = await _snapshot(database)
+-        trigger, tag, fragment = await _install_owned_sql_fault(database, case, stage)
++        trigger, tag, fragment = await _install_owned_sql_fault(
++            database, case, stage, capture_evidence=capture_evidence
++        )
+         handled = []
+ 
+         def observe_handle_error(context):
+             if tag in str(context.original_exception):
+                 handled.append(
+                     (
+                         context.statement,
+                         context.original_exception,
+                         get_ident(),
+                     )
+                 )
+ 
+         event.listen(database.engine, "handle_error", observe_handle_error)
++        if capture_evidence is not None:
++            capture_evidence["sql_fault"] = dict(
++                stage=stage,
++                trigger=trigger,
++                tag=tag,
++                fragment=fragment,
++                handled=handled,
++                listener=observe_handle_error,
++                engine=database.engine,
++                body_thread=get_ident(),
++                installed=event.contains(database.engine, "handle_error", observe_handle_error),
++            )
+         try:
+             cleanup = _request_cleanup(case)
+             await _wait_event(case.route_finished)
+             await _quiesce_producer_once(case)
+         finally:
+             event.remove(database.engine, "handle_error", observe_handle_error)
++            if capture_evidence is not None:
++                capture_evidence["sql_listener_after_remove"] = dict(
++                    listener=observe_handle_error,
++                    engine=database.engine,
++                    present=event.contains(database.engine, "handle_error", observe_handle_error),
++                    task=asyncio.current_task(),
++                )
+ 
+         assert len(case.route_errors) == 1
+         primary = case.route_errors[0]
++        if capture_evidence is not None:
++            capture_evidence["cleanup"] = dict(
++                case=case,
++                cleanup=cleanup,
++                cleanup_owner=cleanup.owner,
++                cleanup_settlement=cleanup.settlement,
++                primary=primary,
++                body_primary=case.body_primary,
++            )
+         _assert_cleanup_error(case, primary)
+         assert len(handled) == 1
+         statement, original_error, worker_thread = handled[0]
+         assert type(statement) is str and fragment in statement
+         assert tag in str(original_error)
+         assert worker_thread != get_ident()
+         assert case.route_tasks == [cleanup.owner]
+ 
+         assert len(case.originals) == 1
+         faulted = case.originals[0]
+@@ -754,21 +948,36 @@
+         assert attempt.candidate is None and attempt.ownership is None
+         assert attempt.transaction_id == outcome.transaction_id
+         assert attempt.entry_settled and attempt.bound and attempt.claimed
+         assert attempt.settlement.done()
+         assert case.slot.route_removal is None
+         assert case.slot.route_removal_ack == (attempt.token, "rolled_back")
+         assert _cursor(case.owner) == case.cursor
+         assert case.signals == []
+         assert await _snapshot(database) == before
+ 
+-        await _drop_owned_sql_fault(database, trigger)
++        await _drop_owned_sql_fault(database, trigger, capture_evidence=capture_evidence)
++        if capture_evidence is not None:
++            capture_evidence["body"] = dict(
++                case=case,
++                before=before,
++                primary=primary,
++                original=faulted,
++                outcome=faulted.transaction_outcome,
++                attempt=attempt,
++                cursor=case.slot.cursor,
++                phase=case.owner.record.phase,
++                owner_result=cleanup.owner.result(),
++                settlement_result=cleanup.settlement.result(),
++                primary_notes=tuple(getattr(case.body_primary, "__notes__", ())),
++            )
++            capture_evidence["body_complete"] = True
+ 
+ 
+ @asynccontextmanager
+ async def _another_real_route(
+     database,
+     route_clock,
+     catalog,
+     budget_evidence,
+ ):
+     from tests.fixtures.search_status_owned import _owner
+
+--- /dev/null	2026-09-24 15:20:41
++++ tests/fixtures/search_route_entry_partial_capture_probe.py	2026-09-24 15:19:08
+@@ -0,0 +1,142 @@
++"""Recovered partial route entry with genuine failed-close custody."""
++
++from __future__ import annotations
++
++import asyncio
++import json
++import os
++import sys
++from pathlib import Path
++
++from tests.fixtures.search_route_entry_capture_lifetime import (
++    run_entry_capture_child,
++    run_entry_capture_probe,
++)
++from tests.fixtures.search_route_entry_rollback_domain import require_rolled_back_entry
++
++_SCENARIO = "partial_entry"
++_PROBE_ROOTS: list[object] = []
++
++
++def run_capture_child(tmp_path, scenario):
++    assert scenario == _SCENARIO
++    run_entry_capture_child(
++        tmp_path, module_name=__name__, scenario=scenario, label="entry partial"
++    )
++
++
++def _require_partial_entry(state, genuine_methods):
++    from uuid import UUID
++
++    from tuntun_core.adapters.sqlcipher.async_unit_of_work import AsyncUnitOfWork
++    from tuntun_core.adapters.sqlcipher.unit_of_work import UnitOfWork
++
++    from tests.fixtures.search_answer_direct_capture_probe import _same_items
++    from tests.integration.search.test_search_owned_route_entry_faults import _EntryFault
++
++    validated = require_rolled_back_entry(state)
++    evidence, entry, body = validated["evidence"], validated["entry"], validated["body"]
++    body_task, cleanup, task = validated["body_task"], validated["cleanup"], validated["task"]
++    primary, cancellation = validated["primary"], validated["cancellation"]
++    original, outcome, attempt = validated["original"], validated["outcome"], validated["attempt"]
++    case = entry["case"]
++    faults = evidence["partial_faults"]
++    active, pause = evidence["partial_active"], evidence["partial_pause"]
++    assert primary is faults["primary"]
++    assert type(primary) is _EntryFault
++    assert primary.args == ("private failure after real BEGIN",)
++    secondary = faults["secondary"]
++    assert type(secondary) is RuntimeError
++    assert secondary.args == ("private first native exit failure",)
++    assert secondary is not primary and secondary is not cancellation
++    assert body["primary_notes"] == ("additional search cleanup failure: _EntryFault",)
++    assert any("cleanup failure" in note for note in primary.__notes__)
++    assert all("private first native exit failure" not in note for note in primary.__notes__)
++    assert not attempt.bound and not attempt.claimed and not attempt.sealed
++    assert not attempt.capture_started and not attempt.capture_stored
++
++    _same_items(faults["methods"], genuine_methods)
++    _same_items(evidence["partial_restored"], genuine_methods)
++    _same_items(
++        (UnitOfWork.__enter__, UnitOfWork.__exit__, AsyncUnitOfWork.aclose),
++        genuine_methods,
++    )
++    (native,) = faults["entered"]
++    assert type(native) is UnitOfWork
++    _same_items(faults["exit_calls"], [native])
++    assert faults["probe_errors"] == []
++    (recovery,) = faults["recovered"]
++    recovered_original, recovery_task, identity = recovery
++    assert recovered_original is original and recovery_task is task
++    assert type(identity) is UUID and identity.int != 0
++    assert identity == outcome.transaction_id
++    (pending_probe,) = case.pending_probes
++    _same_items(pending_probe, (attempt, task))
++
++    assert active["original"] is original and active["native"] is native
++    assert active["task"] is task and active["cleanup"] is cleanup
++    assert active["attempt"] is attempt and active["noted"] is original
++    active_outcome = active["outcome"]
++    assert active_outcome is not outcome
++    assert active_outcome.state == "active" and active_outcome.exit_complete is False
++    assert active_outcome.transaction_id == active["transaction_id"] == identity
++    assert active["original_owner"] is active["factory_owner"] is task
++    assert active["owns_lock"] is active["owner_claimed"] is active["locked"] is True
++    assert active["released"] is False
++    assert active["entry_settled"] is True
++    assert active["bound"] is active["claimed"] is False and active["candidate"] is None
++    assert active["settlement"] is active["pending"] is attempt.settlement
++    assert active["settlement_done"] is False
++    retained_lease, retained_cleanup, retained_producer, retained_phase = active["record"]
++    assert retained_lease is entry["lease"] and retained_cleanup is cleanup
++    assert retained_producer is entry["producer"]
++    assert active["finish_attempted"] is False and active["finish_permit"] is None
++    _same_items(active["factory_tasks"], (task,))
++    (active_probe,) = active["probes"]
++    assert active_probe is pending_probe
++    assert active["paused"] is active["resume"] is False
++    assert active["recovered"] == ()
++
++    assert pause["task"] is body_task
++    _same_items(pause["originals"], (original,))
++    _same_items(pause["entered"], (native,))
++    _same_items(pause["exit_calls"], (native,))
++    assert pause["attempt"] is attempt and pause["noted"] is original
++    assert pause["released"] is pause["finish_attempted"] is False
++    _same_items(pause["record"][:3], (retained_lease, retained_cleanup, retained_producer))
++    assert pause["record"][3] == retained_phase
++    assert pause["paused"] is True and pause["resume"] is False
++    assert pause["recovered"] == ()
++    assert faults["paused"].is_set() and faults["resume"].is_set()
++    native_outcome = native.transaction_outcome
++    assert native.closed and not native.active
++    assert native_outcome.transaction_id == identity
++    assert native_outcome.state == "rolled_back" and native_outcome.exit_complete is True
++    return None
++
++
++async def _probe(root):
++    from tuntun_core.adapters.sqlcipher.async_unit_of_work import AsyncUnitOfWork
++    from tuntun_core.adapters.sqlcipher.unit_of_work import UnitOfWork
++
++    from tests.integration.search.test_search_owned_route_entry_faults import (
++        _run_owned_route_partial_entry_recovers_before_owner_returns as run_body,
++    )
++
++    genuine_methods = (UnitOfWork.__enter__, UnitOfWork.__exit__, AsyncUnitOfWork.aclose)
++
++    def require_domain(state):
++        return _require_partial_entry(state, genuine_methods)
++
++    await run_entry_capture_probe(
++        root, run_body=run_body, require_domain=require_domain, retained_roots=_PROBE_ROOTS
++    )
++
++
++if __name__ == "__main__":
++    scenario, raw_root = sys.argv[1:]
++    assert scenario == _SCENARIO
++    selected_root = Path(raw_root)
++    assert selected_root.is_absolute() and selected_root.is_dir()
++    asyncio.run(_probe(selected_root))
++    print(json.dumps({"scenario": scenario, "pid": os.getpid(), "pgid": os.getpgrp()}))
+
+--- /dev/null	2026-09-24 15:20:42
++++ tests/fixtures/search_route_entry_sql_capture_probe.py	2026-09-24 15:18:41
+@@ -0,0 +1,171 @@
++"""Seven original SQL route faults with genuine failed-close custody."""
++
++from __future__ import annotations
++
++import asyncio
++import json
++import os
++import sys
++from pathlib import Path
++
++from tests.fixtures.search_route_entry_capture_lifetime import (
++    run_entry_capture_child,
++    run_entry_capture_probe,
++)
++from tests.fixtures.search_route_entry_rollback_domain import require_rolled_back_entry
++
++_SQL_FAULTS = {
++    "provider_call_close": (
++        "owned_route_fault_provider_call_close",
++        "injected owned route provider_call_close",
++        "UPDATE provider_calls SET outcome='cancelled'",
++    ),
++    "reservation_release": (
++        "owned_route_fault_reservation_release",
++        "injected owned route reservation_release",
++        "UPDATE budget_reservations SET state='released'",
++    ),
++    "marker_delete": (
++        "owned_route_fault_marker_delete",
++        "injected owned route marker_delete",
++        "DELETE FROM idempotency_receipts WHERE id=?",
++    ),
++    "index_delete": (
++        "owned_route_fault_index_delete",
++        "injected owned route index_delete",
++        "DELETE FROM search_status_route_index",
++    ),
++    "canonical_delete": (
++        "owned_route_fault_canonical_delete",
++        "injected owned route canonical_delete",
++        "DELETE FROM runtime_settings WHERE key=?",
++    ),
++    "current_cas": (
++        "owned_route_fault_current_cas",
++        "injected owned route current_cas",
++        "UPDATE search_status_current SET route_authorization_id=NULL",
++    ),
++    "outbox_insert": (
++        "owned_route_fault_outbox_insert",
++        "injected owned route outbox_insert",
++        "INSERT INTO runtime_settings",
++    ),
++}
++_PROBE_ROOTS: list[object] = []
++
++
++def run_capture_child(tmp_path, scenario):
++    assert type(scenario) is str and scenario in _SQL_FAULTS
++    run_entry_capture_child(
++        tmp_path, module_name=__name__, scenario=scenario, label=f"entry SQL {scenario}"
++    )
++
++
++def _require_sql_fault(state, stage):
++    from threading import get_ident
++    from uuid import UUID
++
++    from sqlalchemy import event
++    from tuntun_core.adapters.sqlcipher.async_unit_of_work import AsyncUnitOfWork
++
++    validated = require_rolled_back_entry(state)
++    database, body_task = validated["database"], validated["body_task"]
++    evidence, entry, body = validated["evidence"], validated["entry"], validated["body"]
++    primary = validated["primary"]
++    original, outcome, attempt = validated["original"], validated["outcome"], validated["attempt"]
++    case = entry["case"]
++    assert type(stage) is str and stage in _SQL_FAULTS
++    assert evidence["sql_stage"] == stage
++    fault = evidence["sql_fault"]
++    expected_trigger, expected_tag, expected_fragment = _SQL_FAULTS[stage]
++    assert fault["stage"] == stage
++    assert (fault["trigger"], fault["tag"], fault["fragment"]) == (
++        expected_trigger,
++        expected_tag,
++        expected_fragment,
++    )
++    assert fault["engine"] is database.engine is state["engine"]
++    assert fault["installed"] is True
++    removed = evidence["sql_listener_after_remove"]
++    assert removed["listener"] is fault["listener"]
++    assert removed["engine"] is database.engine and removed["task"] is body_task
++    assert removed["present"] is False
++    assert not event.contains(database.engine, "handle_error", fault["listener"])
++    (handled,) = fault["handled"]
++    statement, original_error, worker_thread = handled
++    assert type(statement) is str and expected_fragment in statement
++    assert expected_tag in str(original_error)
++    assert type(worker_thread) is int and type(fault["body_thread"]) is int
++    assert fault["body_thread"] == get_ident()
++    assert worker_thread != fault["body_thread"]
++    assert body["primary_notes"] == (
++        f"additional search cleanup failure: {type(primary).__name__}",
++    )
++    assert case.pending_probes == []
++    assert attempt.bound and attempt.claimed and attempt.sealed
++    assert attempt.capture_started and attempt.capture_stored
++
++    transactions = evidence["sql_transactions"]
++    assert type(transactions) is list and len(transactions) == 3
++    assert tuple(item["role"] for item in transactions) == ("consume", "install", "drop")
++    sql_originals = tuple(item["original"] for item in transactions)
++    assert len({id(item) for item in sql_originals}) == 3
++    for item in transactions:
++        assert set(item) == {"role", "original", "outcome", "task"}
++        sql_original, sql_outcome = item["original"], item["outcome"]
++        assert item["task"] is body_task
++        assert type(sql_original) is AsyncUnitOfWork and sql_original is not original
++        assert all(
++            sql_original is not retained
++            for inventory, _, _ in evidence["inventories"]
++            for retained in inventory
++        )
++        assert sql_original.transaction_outcome is sql_outcome
++        assert sql_outcome is not None
++        assert type(sql_outcome.transaction_id) is UUID and sql_outcome.transaction_id.int != 0
++        assert sql_outcome.state == "committed" and sql_outcome.exit_complete is True
++        assert sql_original.terminal_release_complete is True
++        assert sql_original._sync is sql_original._task_owner is None
++        assert not sql_original._owns_lock and not sql_original._owner_claimed
++    assert len({item["outcome"].transaction_id for item in transactions}) == 3
++    assert all(item["outcome"].transaction_id != outcome.transaction_id for item in transactions)
++    dropped = evidence["sql_drop"]
++    assert dropped["trigger"] == expected_trigger and dropped["task"] is body_task
++    assert dropped["original"] is transactions[2]["original"]
++    assert dropped["outcome"] is transactions[2]["outcome"]
++    return None
++
++
++async def _probe(root, stage):
++    from tests.integration.search.test_search_owned_route_entry_faults import (
++        _run_owned_route_sql_fault_rolls_back_every_destructive_stage,
++    )
++
++    assert type(stage) is str and stage in _SQL_FAULTS
++
++    async def run_body(database, clock, catalog, budget_evidence, patch, *, capture_evidence):
++        await _run_owned_route_sql_fault_rolls_back_every_destructive_stage(
++            database,
++            clock,
++            catalog,
++            budget_evidence,
++            patch,
++            stage,
++            capture_evidence=capture_evidence,
++        )
++
++    def require_domain(state):
++        return _require_sql_fault(state, stage)
++
++    await run_entry_capture_probe(
++        root, run_body=run_body, require_domain=require_domain, retained_roots=_PROBE_ROOTS
++    )
++
++
++if __name__ == "__main__":
++    scenario, raw_root = sys.argv[1:]
++    assert type(scenario) is str and scenario in _SQL_FAULTS
++    selected_root = Path(raw_root)
++    assert selected_root.is_absolute() and selected_root.is_dir()
++    asyncio.run(_probe(selected_root, scenario))
++    print(json.dumps({"scenario": scenario, "pid": os.getpid(), "pgid": os.getpgrp()}))
+
+--- /dev/null	2026-09-24 15:20:42
++++ tests/fixtures/search_route_entry_rollback_domain.py	2026-09-24 15:18:33
+@@ -0,0 +1,173 @@
++"""Fixed affirmative-rollback invariants for partial-entry and SQL probes."""
++
++from __future__ import annotations
++
++import asyncio
++
++
++def require_rolled_back_entry(state):
++    from uuid import UUID
++
++    from tuntun_core.adapters.sqlcipher.async_unit_of_work import AsyncUnitOfWork
++    from tuntun_core.services.search.operation_handoff import _Result
++    from tuntun_core.services.search.status_writes import _SourceIds
++
++    from tests.fixtures.search_answer_direct_capture_probe import _same_items, _terminal
++    from tests.fixtures.search_status_owned import _cursor
++
++    assert set(state) == {
++        "database",
++        "body_task",
++        "evidence",
++        "native_evidence",
++        "closes",
++        "observed",
++        "context",
++        "custody",
++        "engine",
++        "pool",
++        "factory",
++        "lease",
++    }
++    database, body_task, evidence, factory = (
++        state["database"],
++        state["body_task"],
++        state["evidence"],
++        state["factory"],
++    )
++    fixture = evidence["route_fixture"]
++    entry, details, body, harness = (
++        evidence["entry"],
++        evidence["cleanup"],
++        evidence["body"],
++        evidence["harness"],
++    )
++    case, owner, record, slot = entry["case"], entry["owner"], entry["record"], entry["slot"]
++    assert case is details["case"] is body["case"] is harness["case"]
++    assert case.owner is fixture["owner"] is owner
++    assert owner.record is record and record.status is case.slot is slot
++    assert entry["body_task"] is harness["task"] is body_task
++    assert fixture["route"] is entry["route"] is case.route
++    assert fixture["adapter"] is entry["adapter"]
++    assert fixture["signals"] is entry["signals"] is case.signals
++    assert case.signals == case.network_calls == []
++    assert fixture["owner_originals"] is owner.originals is evidence["capture"].originals
++    _same_items(fixture["adapter_originals"], entry["adapter_items"])
++    assert owner.handoff._uow_factory is case.original_factory
++    assert owner.handoff.routes is case.lifecycle
++    assert case.producer_handoff_started and case.route_finished.is_set()
++    assert case.factory_fault is None and not case.probe_unknown
++
++    cleanup, task, settlement, primary = (
++        details["cleanup"],
++        details["cleanup_owner"],
++        details["cleanup_settlement"],
++        details["primary"],
++    )
++    assert case.cleanup is harness["cleanup"] is cleanup
++    assert cleanup.owner is task and cleanup.settlement is settlement
++    _terminal(task)
++    assert task is not body_task and task.exception() is None
++    assert settlement.done() and not settlement.cancelled()
++    result = task.result()
++    assert type(result) is _Result
++    assert result is settlement.result() is body["owner_result"] is body["settlement_result"]
++    assert result.error is primary is body["primary"]
++    _same_items(case.route_errors, [primary])
++    _same_items(case.route_tasks, [task])
++    _same_items(case.factory_tasks, [task])
++    cancellation = case.body_primary
++    assert details["body_primary"] is cancellation and cancellation is not primary
++    assert type(cancellation) is asyncio.CancelledError
++    assert cancellation.args == ("original body cancellation",)
++    assert tuple(getattr(cancellation, "__notes__", ())) == body["primary_notes"]
++
++    assert case.originals is harness["originals"]
++    (original,) = case.originals
++    assert type(original) is AsyncUnitOfWork and body["original"] is original
++    outcome = original.transaction_outcome
++    assert outcome is not None and body["outcome"] is outcome
++    assert type(outcome.transaction_id) is UUID and outcome.transaction_id.int != 0
++    assert outcome.state == "rolled_back" and outcome.exit_complete is True
++    assert original.terminal_release_complete is True
++    assert original._task_owner is original._sync is None
++    assert not original._owns_lock and not original._owner_claimed
++    assert factory is database.factory
++    assert factory._active_owner is None and not factory._transaction_lock.locked()
++    assert not factory.terminal_cleanup_quarantined
++
++    (attempt,) = case.preparations
++    assert body["attempt"] is attempt and attempt.owner is task
++    assert attempt.cursor is entry["cursor"] is body["cursor"] is slot.cursor
++    assert attempt.start is slot.start
++    assert attempt.original is attempt.candidate is attempt.capture is attempt.ownership is None
++    assert attempt.source_fence is attempt.expected_sources is None
++    assert attempt.transaction_id == outcome.transaction_id and attempt.entry_settled
++    assert attempt.settlement is not settlement
++    assert attempt.settlement.done() and not attempt.settlement.cancelled()
++    assert attempt.settlement.result() is None
++    token, acknowledgment = slot.route_removal_ack
++    assert token is attempt.token and acknowledgment == "rolled_back"
++    assert slot.acknowledged is entry["acknowledged"]
++    assert slot.acknowledgment == entry["acknowledgment"]
++    assert _cursor(owner) == case.cursor
++    assert case.cursor[1:] == (
++        3,
++        "reserved",
++        False,
++        False,
++        _SourceIds(
++            reservation_id=case.route.budget_reservation_id,
++            route_authorization_id=case.route.route_authorization_id,
++        ),
++    )
++    assert body["before"] is not None
++    assert cleanup.started and cleanup.setup_error is None
++    assert not cleanup.fallback_started and cleanup.fallback_driver is None
++    assert cleanup.scopes == {False: "cancel"} and cleanup.applied_scopes == set()
++    assert cleanup.causes == slot.causes == {"cancel"}
++    assert cleanup.cause_generation == slot.cause_generation == 1
++    assert cleanup.acknowledged_cause_generation == slot.acknowledged_cause_generation == 0
++    assert record.phase == body["phase"] == "CLEANUP_FAILED" and record.closing
++    assert record.lease is record.cleanup is record.plan is record.producer_quiescent is None
++    assert slot.body_task is slot.attempt is slot.route_removal is slot.finish_permit is None
++    assert slot.finish_attempted and not slot.retired
++    assert entry["lease"] is not None
++    producer = entry["producer"]
++    assert producer.done() and not producer.cancelled() and producer.result() is None
++    assert evidence["body_complete"] is evidence["harness_complete"] is True
++
++    owner_inventory, adapter_inventory, setup_inventory = evidence["inventories"]
++    owner_items, owner_outcomes = owner_inventory[1], owner_inventory[2]
++    assert owner_inventory[0] is owner.originals is fixture["owner_originals"]
++    _same_items(owner_items, owner.originals)
++    _same_items(owner.originals, (*entry["owner_items"], original))
++    assert all(item is not original for item in entry["owner_items"])
++    assert sum(item is original for item in owner.originals) == 1
++    assert owner_outcomes[-1] is outcome
++    for prior, prior_outcome in zip(owner_items[:-1], owner_outcomes[:-1], strict=True):
++        assert prior.transaction_outcome is prior_outcome
++        assert prior_outcome.state in {"committed", "rolled_back"} and prior_outcome.exit_complete
++    assert adapter_inventory[0] is fixture["adapter_originals"]
++    _same_items(adapter_inventory[1], entry["adapter_items"])
++    assert setup_inventory[0] is evidence["capture"].setup_originals
++    for retained_items, originals, outcomes in (adapter_inventory, setup_inventory):
++        _same_items(retained_items, originals)
++        for retained, retained_outcome in zip(originals, outcomes, strict=True):
++            assert retained.transaction_outcome is retained_outcome
++            assert retained_outcome.state in {"committed", "rolled_back"}
++            assert retained_outcome.exit_complete
++    return dict(
++        database=database,
++        body_task=body_task,
++        evidence=evidence,
++        entry=entry,
++        body=body,
++        cleanup=cleanup,
++        task=task,
++        primary=primary,
++        cancellation=cancellation,
++        original=original,
++        outcome=outcome,
++        attempt=attempt,
++    )

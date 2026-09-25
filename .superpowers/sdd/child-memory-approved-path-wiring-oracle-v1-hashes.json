@@ -1,0 +1,6 @@
+[
+  {
+    "path": "tests/integration/identity/test_production_container_wiring.py",
+    "sha256": "86af63e6ce2f70cb4d7b02b7678f8e342fad28aea4e8f22636ee8c427d7dbeaf"
+  }
+]

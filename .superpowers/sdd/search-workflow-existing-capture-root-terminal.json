@@ -1,0 +1,261 @@
+{
+  "workflow": [
+    {
+      "label": "pre-conversion baseline",
+      "cmd": "PYTHONDONTWRITEBYTECODE=1 .venv/bin/python -c '\nimport os, signal, subprocess, sys\ndisk = os.statvfs(\".\")\nif disk.f_bavail * disk.f_frsize < 512 * 1024 * 1024:\n    raise SystemExit(\"insufficient scratch space: test not launched\")\ndef interrupted(signum, frame):\n    raise KeyboardInterrupt\nsignal.signal(signal.SIGTERM, interrupted)\nchild_env = dict(os.environ, TMPDIR=\"/private/tmp\", PYTHONDONTWRITEBYTECODE=\"1\")\nchild = subprocess.Popen(sys.argv[1:], start_new_session=True, env=child_env)\ntry:\n    result = child.wait(timeout=180)\nexcept BaseException:\n    try:\n        os.killpg(child.pid, signal.SIGKILL)\n    except ProcessLookupError:\n        pass\n    child.wait(timeout=10)\n    raise\nraise SystemExit(result)\n'  .venv/bin/pytest -p no:cacheprovider -q -x tests/integration/search/test_search_status_workflow_shell.py::test_real_start_then_decision_originals_and_acknowledged_rows",
+      "result": {
+        "chunk_id": "b63818",
+        "wall_time_seconds": 1.001198042,
+        "session_id": 97495,
+        "original_token_count": 0,
+        "output": ""
+      }
+    },
+    {
+      "label": "baseline terminal",
+      "result": {
+        "chunk_id": "23f6ff",
+        "wall_time_seconds": 0.000008167,
+        "exit_code": 1,
+        "original_token_count": 1485,
+        "output": "F\n=================================== FAILURES ===================================\n________ test_real_start_then_decision_originals_and_acknowledged_rows _________\n\ndatabase = _Database(engine=Engine(sqlite://), factory=<tuntun_core.adapters.sqlcipher.async_unit_of_work.AsyncUnitOfWorkFactory ...4e6e-fa22-493f-8469-7d933754681d'), additional_factories=[], additional_cleanup_tasks=[], additional_cleanup_errors=[])\nroute_clock = <tuntun_testing.fake_clock.FakeClock object at 0x11040c7a0>\nbudget_evidence = <tuntun_core.services.budget.evidence.BudgetEvidenceService object at 0x11040ca70>\nmonkeypatch = <_pytest.monkeypatch.MonkeyPatch object at 0x11040daf0>\n\n    async def test_real_start_then_decision_originals_and_acknowledged_rows(\n        database, route_clock, budget_evidence, monkeypatch\n    ):\n        async with _case(database, route_clock, budget_evidence, monkeypatch) as case:\n            token, admitted_at = case.start, route_clock.now()\n            assert token._admitted_at == admitted_at\n            assert token._household_id == case.admission.household_id\n            assert token._turn_id == case.admission.turn_id\n            assert token._context_session_id == case.admission.context_session_id\n>           assert await _call(case, \"start\") is None\n                   ^^^^^^^^^^^^^^^^^^^^^^^^^^\n\ntests/integration/search/test_search_status_workflow_shell.py:403: \n_ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ \ntests/integration/search/test_search_status_workflow_shell.py:252: in _call\n    return await case.workflow._start_status(case.record, ownership=case.start)\n           ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^\napps/core/src/tuntun_core/services/search/workflow.py:1059: in _start_status\n    raise primary\napps/core/src/tuntun_core/services/search/workflow.py:1024: in _start_status\n    await original.run_sync(write)\ntests/integration/search/test_search_status_workflow_shell.py:205: in observe_run\n    result = await run(original, callback)\n             ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^\napps/core/src/tuntun_core/adapters/sqlcipher/async_unit_of_work.py:386: in run_sync\n    return cast(ResultT, await self._terminal_call(invoke))\n                         ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^\napps/core/src/tuntun_core/adapters/sqlcipher/async_unit_of_work.py:179: in _terminal_call\n    result = worker_call.result()\n             ^^^^^^^^^^^^^^^^^^^^\napps/core/src/tuntun_core/adapters/sqlcipher/async_unit_of_work.py:144: in _call\n    return await loop.run_in_executor(self._executor, operation)\n           ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^\n/Users/smishra9/.local/share/uv/python/cpython-3.12.14-macos-aarch64-none/lib/python3.12/concurrent/futures/thread.py:59: in run\n    result = self.fn(*self.args, **self.kwargs)\n             ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^\napps/core/src/tuntun_core/adapters/sqlcipher/async_unit_of_work.py:381: in invoke\n    operation(sync),\n    ^^^^^^^^^^^^^^^\napps/core/src/tuntun_core/services/search/workflow.py:1005: in write\n    self._status_repository.start_in_uow(\n_ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ \n\nself = <tuntun_core.adapters.sqlcipher.search_status_repository.SqlSearchStatusRepository object at 0x11040c1d0>\nuow = <tuntun_core.adapters.sqlcipher.unit_of_work.UnitOfWork object at 0x110433440>\n\n    def start_in_uow(\n        self,\n        uow: UnitOfWorkProtocol,\n        *,\n        household_id: UUID,\n        operation_id: UUID,\n        turn_id: UUID,\n        context_session_id: UUID,\n        admitted_at: datetime,\n        ownership: SearchStatusStartPermit,\n    ) -> SearchOperationKey:\n        \"\"\"Allocate once under the real admission's original transaction.\"\"\"\n        self._status.claim(ownership, uow)\n        now = self._now()\n        household_id, operation_id, turn_id, context_session_id = (\n            _uuid(value) for value in (household_id, operation_id, turn_id, context_session_id)\n        )\n        admitted_at = _time(admitted_at, now)\n        if type(ownership) is not SearchStatusStartPermit or (\n            household_id,\n            operation_id,\n            turn_id,\n            context_session_id,\n            admitted_at,\n        ) != (\n            ownership._household_id,\n            ownership._operation_id,\n            ownership._turn_id,\n            ownership._context_session_id,\n            ownership._admitted_at,\n        ):\n            raise SearchStatusWriteConflict(\"admission_mismatch\")\n        subject = self._status.subject_for_start(ownership, uow)\n        self._status.require_start_process(ownership, uow)\n        if subject is None:\n>           raise PermissionError(\"search_subject_binding_required\")\nE           PermissionError: search_subject_binding_required\n\napps/core/src/tuntun_core/adapters/sqlcipher/search_status_repository.py:413: PermissionError\n=============================== warnings summary ===============================\n.venv/lib/python3.12/site-packages/langgraph/checkpoint/base/__init__.py:17\n  /Users/smishra9/Applications/funProj/Projec_TunTun/Project_TunTun/.worktrees/live-cloud-production-composition/.venv/lib/python3.12/site-packages/langgraph/checkpoint/base/__init__.py:17: LangChainPendingDeprecationWarning: The default value of `allowed_objects` will change in a future version. Pass an explicit value (e.g., allowed_objects='messages' or allowed_objects='core') to suppress this warning.\n    from langgraph.checkpoint.serde.jsonplus import JsonPlusSerializer\n\n-- Docs: https://docs.pytest.org/en/stable/how-to/capture-warnings.html\n=========================== short test summary info ============================\nFAILED tests/integration/search/test_search_status_workflow_shell.py::test_real_start_then_decision_originals_and_acknowledged_rows\n!!!!!!!!!!!!!!!!!!!!!!!!!! stopping after 1 failures !!!!!!!!!!!!!!!!!!!!!!!!!!!\n1 failed, 1 warning in 0.67s\n"
+      }
+    },
+    {
+      "label": "normal shell first GREEN attempt",
+      "cmd": "PYTHONDONTWRITEBYTECODE=1 .venv/bin/python -c '\nimport os, signal, subprocess, sys\ndisk = os.statvfs(\".\")\nif disk.f_bavail * disk.f_frsize < 512 * 1024 * 1024:\n    raise SystemExit(\"insufficient scratch space: test not launched\")\ndef interrupted(signum, frame):\n    raise KeyboardInterrupt\nsignal.signal(signal.SIGTERM, interrupted)\nchild_env = dict(os.environ, TMPDIR=\"/private/tmp\", PYTHONDONTWRITEBYTECODE=\"1\")\nchild = subprocess.Popen(sys.argv[1:], start_new_session=True, env=child_env)\ntry:\n    result = child.wait(timeout=180)\nexcept BaseException:\n    try:\n        os.killpg(child.pid, signal.SIGKILL)\n    except ProcessLookupError:\n        pass\n    child.wait(timeout=10)\n    raise\nraise SystemExit(result)\n'  .venv/bin/pytest -p no:cacheprovider -q -x --basetemp=/private/tmp/tuntun-shell-capture-green-gHrbup tests/integration/search/test_search_status_workflow_shell.py -k 'not test_public_decide_orders_real_shells_and_preserves_failed_close'",
+      "result": {
+        "chunk_id": "1283b7",
+        "wall_time_seconds": 1.000908792,
+        "session_id": 64709,
+        "original_token_count": 0,
+        "output": ""
+      }
+    },
+    {
+      "label": "normal shell GREEN poll",
+      "result": {
+        "chunk_id": "811c06",
+        "wall_time_seconds": 0.000005916,
+        "exit_code": 0,
+        "original_token_count": 209,
+        "output": ".........................................                                [100%]\n=============================== warnings summary ===============================\n.venv/lib/python3.12/site-packages/langgraph/checkpoint/base/__init__.py:17\n  /Users/smishra9/Applications/funProj/Projec_TunTun/Project_TunTun/.worktrees/live-cloud-production-composition/.venv/lib/python3.12/site-packages/langgraph/checkpoint/base/__init__.py:17: LangChainPendingDeprecationWarning: The default value of `allowed_objects` will change in a future version. Pass an explicit value (e.g., allowed_objects='messages' or allowed_objects='core') to suppress this warning.\n    from langgraph.checkpoint.serde.jsonplus import JsonPlusSerializer\n\n-- Docs: https://docs.pytest.org/en/stable/how-to/capture-warnings.html\n41 passed, 2 deselected, 1 warning in 13.42s\n"
+      }
+    },
+    {
+      "label": "four shell child faults",
+      "cmd": "PYTHONDONTWRITEBYTECODE=1 .venv/bin/python -c '\nimport os, signal, subprocess, sys\ndisk = os.statvfs(\".\")\nif disk.f_bavail * disk.f_frsize < 512 * 1024 * 1024:\n    raise SystemExit(\"insufficient scratch space: test not launched\")\ndef interrupted(signum, frame):\n    raise KeyboardInterrupt\nsignal.signal(signal.SIGTERM, interrupted)\nchild_env = dict(os.environ, TMPDIR=\"/private/tmp\", PYTHONDONTWRITEBYTECODE=\"1\")\nchild = subprocess.Popen(sys.argv[1:], start_new_session=True, env=child_env)\ntry:\n    result = child.wait(timeout=180)\nexcept BaseException:\n    try:\n        os.killpg(child.pid, signal.SIGKILL)\n    except ProcessLookupError:\n        pass\n    child.wait(timeout=10)\n    raise\nraise SystemExit(result)\n'  .venv/bin/pytest -p no:cacheprovider -q -x --basetemp=/private/tmp/tuntun-shell-capture-faults-vK9MJ0 tests/integration/search/test_search_workflow_shell_capture_faults.py",
+      "result": {
+        "chunk_id": "cf9cc2",
+        "wall_time_seconds": 1.002124916,
+        "session_id": 26953,
+        "original_token_count": 0,
+        "output": ""
+      }
+    },
+    {
+      "label": "shell child terminal",
+      "result": {
+        "chunk_id": "1fe3fa",
+        "wall_time_seconds": 0.000007208,
+        "exit_code": 0,
+        "original_token_count": 205,
+        "output": "....                                                                     [100%]\n=============================== warnings summary ===============================\n.venv/lib/python3.12/site-packages/langgraph/checkpoint/base/__init__.py:17\n  /Users/smishra9/Applications/funProj/Projec_TunTun/Project_TunTun/.worktrees/live-cloud-production-composition/.venv/lib/python3.12/site-packages/langgraph/checkpoint/base/__init__.py:17: LangChainPendingDeprecationWarning: The default value of `allowed_objects` will change in a future version. Pass an explicit value (e.g., allowed_objects='messages' or allowed_objects='core') to suppress this warning.\n    from langgraph.checkpoint.serde.jsonplus import JsonPlusSerializer\n\n-- Docs: https://docs.pytest.org/en/stable/how-to/capture-warnings.html\n4 passed, 1 warning in 11.77s\n"
+      }
+    }
+  ],
+  "helper": [
+    {
+      "label": "genuine missing API RED",
+      "cmd": "PYTHONDONTWRITEBYTECODE=1 .venv/bin/python -c '\nimport os, signal, subprocess, sys\ndisk = os.statvfs(\".\")\nif disk.f_bavail * disk.f_frsize < 512 * 1024 * 1024:\n    raise SystemExit(\"insufficient scratch space: test not launched\")\ndef interrupted(signum, frame):\n    raise KeyboardInterrupt\nsignal.signal(signal.SIGTERM, interrupted)\nchild_env = dict(os.environ, TMPDIR=\"/private/tmp\", PYTHONDONTWRITEBYTECODE=\"1\")\nchild = subprocess.Popen(sys.argv[1:], start_new_session=True, env=child_env)\ntry:\n    result = child.wait(timeout=180)\nexcept BaseException:\n    try:\n        os.killpg(child.pid, signal.SIGKILL)\n    except ProcessLookupError:\n        pass\n    child.wait(timeout=10)\n    raise\nraise SystemExit(result)\n'  .venv/bin/pytest -p no:cacheprovider -q --basetemp=/private/tmp/tuntun-existing-capture-red-w6jkJf tests/integration/search/test_search_existing_subject_capture_fixture.py",
+      "result": {
+        "chunk_id": "5a6208",
+        "wall_time_seconds": 1.00046575,
+        "session_id": 1469,
+        "original_token_count": 0,
+        "output": ""
+      }
+    },
+    {
+      "label": "RED terminal",
+      "result": {
+        "chunk_id": "6fbc8c",
+        "wall_time_seconds": 0.000006083,
+        "exit_code": 1,
+        "original_token_count": 1665,
+        "output": "FFFF                                                                     [100%]\n=================================== FAILURES ===================================\n_ test_prepare_existing_adult_rereads_current_profile_and_keeps_exact_capture_roots _\n\ndatabase = _Database(engine=Engine(sqlite://), factory=<tuntun_core.adapters.sqlcipher.async_unit_of_work.AsyncUnitOfWorkFactory ...31a1-0cba-4ff1-a7e4-01d78b35ae42'), additional_factories=[], additional_cleanup_tasks=[], additional_cleanup_errors=[])\nroute_clock = <tuntun_testing.fake_clock.FakeClock object at 0x1126ad790>\ncatalog = PriceCatalog(prices=(PriceRecord(provider='openai', model='gpt-5.6-sol', category='llm', native_currency='USD', input_...imezone.utc), source='owner_policy', source_sha256='eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee'))\nbudget_evidence = <tuntun_core.services.budget.evidence.BudgetEvidenceService object at 0x1125ec860>\n\n    async def test_prepare_existing_adult_rereads_current_profile_and_keeps_exact_capture_roots(\n        database, route_clock, catalog, budget_evidence\n    ):\n        prepare = getattr(capture_fixture, \"prepare_existing_search_subject_capture\", None)\n>       assert callable(prepare), \"existing-adult capture preparation API is required\"\nE       AssertionError: existing-adult capture preparation API is required\nE       assert False\nE        +  where False = callable(None)\n\ntests/integration/search/test_search_existing_subject_capture_fixture.py:91: AssertionError\n__ test_existing_adult_source_prepares_real_authority_with_persisted_consent ___\n\ndatabase = _Database(engine=Engine(sqlite://), factory=<tuntun_core.adapters.sqlcipher.async_unit_of_work.AsyncUnitOfWorkFactory ...9a0c-fa4f-40b0-9c2d-4791eed38c7c'), additional_factories=[], additional_cleanup_tasks=[], additional_cleanup_errors=[])\nroute_clock = <tuntun_testing.fake_clock.FakeClock object at 0x1125ed9d0>\ncatalog = PriceCatalog(prices=(PriceRecord(provider='openai', model='gpt-5.6-sol', category='llm', native_currency='USD', input_...imezone.utc), source='owner_policy', source_sha256='eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee'))\nbudget_evidence = <tuntun_core.services.budget.evidence.BudgetEvidenceService object at 0x1126b0770>\n\n        await capture_fixture.close_search_subject_capture(\n            capture, record=capture.record, primary=sys.exception()\n        )\n    _assert_terminal_capture(database, capture)\n>   assert await _snapshot(database) == before\nE   AssertionError: existing-adult capture context-manager API is required\nE   assert False\nE    +  where False = callable(None)\n\ntests/integration/search/test_search_existing_subject_capture_fixture.py:181: AssertionError\n_ test_existing_adult_capture_preserves_primary_error_through_actual_session_finish _\n\ndatabase = _Database(engine=Engine(sqlite://), factory=<tuntun_core.adapters.sqlcipher.async_unit_of_work.AsyncUnitOfWorkFactory ...7757-963f-4227-b299-54e13f78508e'), additional_factories=[], additional_cleanup_tasks=[], additional_cleanup_errors=[])\nroute_clock = <tuntun_testing.fake_clock.FakeClock object at 0x1123bdd90>\ncatalog = PriceCatalog(prices=(PriceRecord(provider='openai', model='gpt-5.6-sol', category='llm', native_currency='USD', input_...imezone.utc), source='owner_policy', source_sha256='eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee'))\nbudget_evidence = <tuntun_core.services.budget.evidence.BudgetEvidenceService object at 0x112c474a0>\n\n    )\n    assert capture.source._identity.calls == 1\n    assert capture.source._consent_evidence is f.identity_services.consent_evidence\n    assert f.workflow._handoff.current is None and f.bridge._slot is None\n>   assert await _snapshot(database) == before\nE   AssertionError: existing-adult capture context-manager API is required\nE   assert False\nE    +  where False = callable(None)\n\ntests/integration/search/test_search_existing_subject_capture_fixture.py:226: AssertionError\n_ test_existing_adult_capture_rejects_closed_passed_privacy_without_writes_or_custody _\n\ndatabase = _Database(engine=Engine(sqlite://), factory=<tuntun_core.adapters.sqlcipher.async_unit_of_work.AsyncUnitOfWorkFactory ...a975-bd34-4bab-95f0-0421f6a8f34a'), additional_factories=[], additional_cleanup_tasks=[], additional_cleanup_errors=[])\nroute_clock = <tuntun_testing.fake_clock.FakeClock object at 0x112c2ad20>\ncatalog = PriceCatalog(prices=(PriceRecord(provider='openai', model='gpt-5.6-sol', category='llm', native_currency='USD', input_...imezone.utc), source='owner_policy', source_sha256='eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee'))\nbudget_evidence = <tuntun_core.services.budget.evidence.BudgetEvidenceService object at 0x1126e4e30>\n\n            assert capture.sessions.active == admission\n            raise primary\n    assert caught.value is primary\n    _assert_terminal_capture(database, capture)\n>   assert not capture.provider._languages.contains(admission.context_session_id)\nE   AssertionError: existing-adult capture preparation API is required\nE   assert False\nE    +  where False = callable(None)\n\ntests/integration/search/test_search_existing_subject_capture_fixture.py:248: AssertionError\n=============================== warnings summary ===============================\n.venv/lib/python3.12/site-packages/langgraph/checkpoint/base/__init__.py:17\n  /Users/smishra9/Applications/funProj/Projec_TunTun/Project_TunTun/.worktrees/live-cloud-production-composition/.venv/lib/python3.12/site-packages/langgraph/checkpoint/base/__init__.py:17: LangChainPendingDeprecationWarning: The default value of `allowed_objects` will change in a future version. Pass an explicit value (e.g., allowed_objects='messages' or allowed_objects='core') to suppress this warning.\n    from langgraph.checkpoint.serde.jsonplus import JsonPlusSerializer\n\n-- Docs: https://docs.pytest.org/en/stable/how-to/capture-warnings.html\n=========================== short test summary info ============================\nFAILED tests/integration/search/test_search_existing_subject_capture_fixture.py::test_prepare_existing_adult_rereads_current_profile_and_keeps_exact_capture_roots\nFAILED tests/integration/search/test_search_existing_subject_capture_fixture.py::test_existing_adult_source_prepares_real_authority_with_persisted_consent\nFAILED tests/integration/search/test_search_existing_subject_capture_fixture.py::test_existing_adult_capture_preserves_primary_error_through_actual_session_finish\nFAILED tests/integration/search/test_search_existing_subject_capture_fixture.py::test_existing_adult_capture_rejects_closed_passed_privacy_without_writes_or_custody\n4 failed, 1 warning in 1.08s\n"
+      }
+    },
+    {
+      "label": "first helper GREEN attempt",
+      "cmd": "PYTHONDONTWRITEBYTECODE=1 .venv/bin/python -c '\nimport os, signal, subprocess, sys\ndisk = os.statvfs(\".\")\nif disk.f_bavail * disk.f_frsize < 512 * 1024 * 1024:\n    raise SystemExit(\"insufficient scratch space: test not launched\")\ndef interrupted(signum, frame):\n    raise KeyboardInterrupt\nsignal.signal(signal.SIGTERM, interrupted)\nchild_env = dict(os.environ, TMPDIR=\"/private/tmp\", PYTHONDONTWRITEBYTECODE=\"1\")\nchild = subprocess.Popen(sys.argv[1:], start_new_session=True, env=child_env)\ntry:\n    result = child.wait(timeout=180)\nexcept BaseException:\n    try:\n        os.killpg(child.pid, signal.SIGKILL)\n    except ProcessLookupError:\n        pass\n    child.wait(timeout=10)\n    raise\nraise SystemExit(result)\n'  .venv/bin/pytest -p no:cacheprovider -q -x --basetemp=/private/tmp/tuntun-existing-capture-green-gkrQQU tests/integration/search/test_search_existing_subject_capture_fixture.py",
+      "result": {
+        "chunk_id": "7841ff",
+        "wall_time_seconds": 1.001793083,
+        "session_id": 52196,
+        "original_token_count": 0,
+        "output": ""
+      }
+    },
+    {
+      "label": "first GREEN terminal",
+      "result": {
+        "chunk_id": "52b091",
+        "wall_time_seconds": 1.207589,
+        "exit_code": 0,
+        "original_token_count": 205,
+        "output": "....                                                                     [100%]\n=============================== warnings summary ===============================\n.venv/lib/python3.12/site-packages/langgraph/checkpoint/base/__init__.py:17\n  /Users/smishra9/Applications/funProj/Projec_TunTun/Project_TunTun/.worktrees/live-cloud-production-composition/.venv/lib/python3.12/site-packages/langgraph/checkpoint/base/__init__.py:17: LangChainPendingDeprecationWarning: The default value of `allowed_objects` will change in a future version. Pass an explicit value (e.g., allowed_objects='messages' or allowed_objects='core') to suppress this warning.\n    from langgraph.checkpoint.serde.jsonplus import JsonPlusSerializer\n\n-- Docs: https://docs.pytest.org/en/stable/how-to/capture-warnings.html\n4 passed, 1 warning in 3.42s\n"
+      }
+    },
+    {
+      "label": "five-file format",
+      "cmd": "PYTHONDONTWRITEBYTECODE=1 .venv/bin/python -c '\nimport os, signal, subprocess, sys\ndisk = os.statvfs(\".\")\nif disk.f_bavail * disk.f_frsize < 512 * 1024 * 1024:\n    raise SystemExit(\"insufficient scratch space: test not launched\")\ndef interrupted(signum, frame):\n    raise KeyboardInterrupt\nsignal.signal(signal.SIGTERM, interrupted)\nchild_env = dict(os.environ, TMPDIR=\"/private/tmp\", PYTHONDONTWRITEBYTECODE=\"1\")\nchild = subprocess.Popen(sys.argv[1:], start_new_session=True, env=child_env)\ntry:\n    result = child.wait(timeout=180)\nexcept BaseException:\n    try:\n        os.killpg(child.pid, signal.SIGKILL)\n    except ProcessLookupError:\n        pass\n    child.wait(timeout=10)\n    raise\nraise SystemExit(result)\n'  .venv/bin/ruff format tests/fixtures/search_subject_capture.py tests/integration/search/test_search_existing_subject_capture_fixture.py tests/integration/search/test_search_status_workflow_shell.py tests/fixtures/search_workflow_shell_capture_probe.py tests/integration/search/test_search_workflow_shell_capture_faults.py",
+      "result": {
+        "chunk_id": "0a07ed",
+        "wall_time_seconds": 0.323364042,
+        "exit_code": 0,
+        "original_token_count": 11,
+        "output": "4 files reformatted, 1 file left unchanged\n"
+      }
+    },
+    {
+      "label": "five-file check --no-cache",
+      "cmd": "PYTHONDONTWRITEBYTECODE=1 .venv/bin/python -c '\nimport os, signal, subprocess, sys\ndisk = os.statvfs(\".\")\nif disk.f_bavail * disk.f_frsize < 512 * 1024 * 1024:\n    raise SystemExit(\"insufficient scratch space: test not launched\")\ndef interrupted(signum, frame):\n    raise KeyboardInterrupt\nsignal.signal(signal.SIGTERM, interrupted)\nchild_env = dict(os.environ, TMPDIR=\"/private/tmp\", PYTHONDONTWRITEBYTECODE=\"1\")\nchild = subprocess.Popen(sys.argv[1:], start_new_session=True, env=child_env)\ntry:\n    result = child.wait(timeout=180)\nexcept BaseException:\n    try:\n        os.killpg(child.pid, signal.SIGKILL)\n    except ProcessLookupError:\n        pass\n    child.wait(timeout=10)\n    raise\nraise SystemExit(result)\n'  .venv/bin/ruff check --no-cache tests/fixtures/search_subject_capture.py tests/integration/search/test_search_existing_subject_capture_fixture.py tests/integration/search/test_search_status_workflow_shell.py tests/fixtures/search_workflow_shell_capture_probe.py tests/integration/search/test_search_workflow_shell_capture_faults.py",
+      "result": {
+        "chunk_id": "21f1ec",
+        "wall_time_seconds": 0.191890667,
+        "exit_code": 0,
+        "original_token_count": 5,
+        "output": "All checks passed!\n"
+      }
+    },
+    {
+      "label": "two-file format",
+      "cmd": "PYTHONDONTWRITEBYTECODE=1 .venv/bin/python -c '\nimport os, signal, subprocess, sys\ndisk = os.statvfs(\".\")\nif disk.f_bavail * disk.f_frsize < 512 * 1024 * 1024:\n    raise SystemExit(\"insufficient scratch space: test not launched\")\ndef interrupted(signum, frame):\n    raise KeyboardInterrupt\nsignal.signal(signal.SIGTERM, interrupted)\nchild_env = dict(os.environ, TMPDIR=\"/private/tmp\", PYTHONDONTWRITEBYTECODE=\"1\")\nchild = subprocess.Popen(sys.argv[1:], start_new_session=True, env=child_env)\ntry:\n    result = child.wait(timeout=180)\nexcept BaseException:\n    try:\n        os.killpg(child.pid, signal.SIGKILL)\n    except ProcessLookupError:\n        pass\n    child.wait(timeout=10)\n    raise\nraise SystemExit(result)\n'  .venv/bin/ruff format tests/fixtures/search_existing_capture_fault_probe.py tests/integration/search/test_search_existing_capture_fixture_faults.py",
+      "result": {
+        "chunk_id": "d0ec58",
+        "wall_time_seconds": 0.28882025,
+        "exit_code": 0,
+        "original_token_count": 6,
+        "output": "2 files left unchanged\n"
+      }
+    },
+    {
+      "label": "two-file check --no-cache",
+      "cmd": "PYTHONDONTWRITEBYTECODE=1 .venv/bin/python -c '\nimport os, signal, subprocess, sys\ndisk = os.statvfs(\".\")\nif disk.f_bavail * disk.f_frsize < 512 * 1024 * 1024:\n    raise SystemExit(\"insufficient scratch space: test not launched\")\ndef interrupted(signum, frame):\n    raise KeyboardInterrupt\nsignal.signal(signal.SIGTERM, interrupted)\nchild_env = dict(os.environ, TMPDIR=\"/private/tmp\", PYTHONDONTWRITEBYTECODE=\"1\")\nchild = subprocess.Popen(sys.argv[1:], start_new_session=True, env=child_env)\ntry:\n    result = child.wait(timeout=180)\nexcept BaseException:\n    try:\n        os.killpg(child.pid, signal.SIGKILL)\n    except ProcessLookupError:\n        pass\n    child.wait(timeout=10)\n    raise\nraise SystemExit(result)\n'  .venv/bin/ruff check --no-cache tests/fixtures/search_existing_capture_fault_probe.py tests/integration/search/test_search_existing_capture_fixture_faults.py",
+      "result": {
+        "chunk_id": "5af43b",
+        "wall_time_seconds": 0.208201791,
+        "exit_code": 0,
+        "original_token_count": 5,
+        "output": "All checks passed!\n"
+      }
+    },
+    {
+      "label": "two real setup faults",
+      "cmd": "PYTHONDONTWRITEBYTECODE=1 .venv/bin/python -c '\nimport os, signal, subprocess, sys\ndisk = os.statvfs(\".\")\nif disk.f_bavail * disk.f_frsize < 512 * 1024 * 1024:\n    raise SystemExit(\"insufficient scratch space: test not launched\")\ndef interrupted(signum, frame):\n    raise KeyboardInterrupt\nsignal.signal(signal.SIGTERM, interrupted)\nchild_env = dict(os.environ, TMPDIR=\"/private/tmp\", PYTHONDONTWRITEBYTECODE=\"1\")\nchild = subprocess.Popen(sys.argv[1:], start_new_session=True, env=child_env)\ntry:\n    result = child.wait(timeout=180)\nexcept BaseException:\n    try:\n        os.killpg(child.pid, signal.SIGKILL)\n    except ProcessLookupError:\n        pass\n    child.wait(timeout=10)\n    raise\nraise SystemExit(result)\n'  .venv/bin/pytest -p no:cacheprovider -q -x --basetemp=/private/tmp/tuntun-existing-capture-faults-CZWFvH tests/integration/search/test_search_existing_capture_fixture_faults.py",
+      "result": {
+        "chunk_id": "98e613",
+        "wall_time_seconds": 1.000832375,
+        "session_id": 91483,
+        "original_token_count": 0,
+        "output": ""
+      }
+    },
+    {
+      "label": "setup faults terminal",
+      "result": {
+        "chunk_id": "f89ecf",
+        "wall_time_seconds": 0.000007833,
+        "exit_code": 0,
+        "original_token_count": 205,
+        "output": "..                                                                       [100%]\n=============================== warnings summary ===============================\n.venv/lib/python3.12/site-packages/langgraph/checkpoint/base/__init__.py:17\n  /Users/smishra9/Applications/funProj/Projec_TunTun/Project_TunTun/.worktrees/live-cloud-production-composition/.venv/lib/python3.12/site-packages/langgraph/checkpoint/base/__init__.py:17: LangChainPendingDeprecationWarning: The default value of `allowed_objects` will change in a future version. Pass an explicit value (e.g., allowed_objects='messages' or allowed_objects='core') to suppress this warning.\n    from langgraph.checkpoint.serde.jsonplus import JsonPlusSerializer\n\n-- Docs: https://docs.pytest.org/en/stable/how-to/capture-warnings.html\n2 passed, 1 warning in 5.55s\n"
+      }
+    }
+  ],
+  "combined": [
+    {
+      "label": "combined final post-format",
+      "cmd": "PYTHONDONTWRITEBYTECODE=1 .venv/bin/python -c '\nimport os, signal, subprocess, sys\ndisk = os.statvfs(\".\")\nif disk.f_bavail * disk.f_frsize < 512 * 1024 * 1024:\n    raise SystemExit(\"insufficient scratch space: test not launched\")\ndef interrupted(signum, frame):\n    raise KeyboardInterrupt\nsignal.signal(signal.SIGTERM, interrupted)\nchild_env = dict(os.environ, TMPDIR=\"/private/tmp\", PYTHONDONTWRITEBYTECODE=\"1\")\nchild = subprocess.Popen(sys.argv[1:], start_new_session=True, env=child_env)\ntry:\n    result = child.wait(timeout=180)\nexcept BaseException:\n    try:\n        os.killpg(child.pid, signal.SIGKILL)\n    except ProcessLookupError:\n        pass\n    child.wait(timeout=10)\n    raise\nraise SystemExit(result)\n'  .venv/bin/pytest -p no:cacheprovider -q -x --basetemp=/private/tmp/tuntun-capture-final-NqkzI7 tests/integration/search/test_search_durable_subject_binding_baseline.py tests/integration/search/test_search_durable_subject_binding.py tests/integration/search/test_search_subject_binding_migration.py tests/integration/search/test_search_status_schema.py tests/integration/search/test_search_process_binding_baseline.py tests/integration/search/test_search_subject_binding.py tests/integration/search/test_search_subject_capture_fixture.py tests/unit/budget/test_boundaries.py::test_web_search_budget_requires_exact_current_provider_review_purpose tests/unit/budget/test_boundaries.py::test_web_search_budget_uses_real_provider_review_price_and_inserts_reservation tests/integration/search/test_search_budget.py::test_search_call_count_is_server_issued_and_exactly_one tests/integration/search/test_search_status_budget_writes.py::test_malformed_actual_ownership_rejects_before_any_source_insert tests/integration/search/test_search_status_route_writes.py::test_wrong_authentic_owner_or_forged_capability_rejects_without_source_write tests/integration/search/test_search_status_start_replay.py::test_exact_record_and_start_identity_rejects_without_read tests/integration/search/test_search_accounting_verification.py::test_real_success_reopens_in_caller_uow_without_writes tests/integration/search/test_search_owned_route_entry_faults.py::test_unowned_mixed_selected_set_rejects_before_first_financial_mutation tests/integration/search/test_search_status_mutations.py tests/integration/search/test_search_durable_subject_projections.py tests/integration/search/test_search_durable_subject_routes.py tests/integration/search/test_search_status_workflow_shell.py tests/integration/search/test_search_workflow_shell_capture_faults.py tests/integration/search/test_search_existing_subject_capture_fixture.py tests/integration/search/test_search_existing_capture_fixture_faults.py tests/integration/search/test_search_subject_capture_fixture_faults.py -k 'not test_public_decide_orders_real_shells_and_preserves_failed_close'",
+      "result": {
+        "chunk_id": "32d1ab",
+        "wall_time_seconds": 1.001904083,
+        "session_id": 7147,
+        "original_token_count": 0,
+        "output": ""
+      }
+    },
+    {
+      "label": "combined progress",
+      "result": {
+        "chunk_id": "bf80c2",
+        "wall_time_seconds": 5.001515833,
+        "session_id": 7147,
+        "original_token_count": 95,
+        "output": "........................................................................ [ 13%]\n........................................................................ [ 27%]\n........................................................................ [ 41%]\n........................................................................ [ 55%]\n........................................................."
+      }
+    },
+    {
+      "label": "combined verification poll",
+      "result": {
+        "chunk_id": "c06ce2",
+        "wall_time_seconds": 5.001178917,
+        "session_id": 7147,
+        "original_token_count": 38,
+        "output": "............... [ 69%]\n........................................................................ [ 83%]\n................................................"
+      }
+    },
+    {
+      "label": "combined verification poll",
+      "result": {
+        "chunk_id": "cbe5b7",
+        "wall_time_seconds": 5.000926792,
+        "session_id": 7147,
+        "original_token_count": 10,
+        "output": "........................ [ 96%]\n........"
+      }
+    },
+    {
+      "label": "combined verification terminal",
+      "result": {
+        "chunk_id": "efe330",
+        "wall_time_seconds": 5.002400708,
+        "session_id": 7147,
+        "original_token_count": 2,
+        "output": "......."
+      }
+    },
+    {
+      "label": "combined final result",
+      "result": {
+        "chunk_id": "487b20",
+        "wall_time_seconds": 0.00001075,
+        "exit_code": 0,
+        "original_token_count": 306,
+        "output": ".                                                         [100%]\n=============================== warnings summary ===============================\n.venv/lib/python3.12/site-packages/langgraph/checkpoint/base/__init__.py:17\n  /Users/smishra9/Applications/funProj/Projec_TunTun/Project_TunTun/.worktrees/live-cloud-production-composition/.venv/lib/python3.12/site-packages/langgraph/checkpoint/base/__init__.py:17: LangChainPendingDeprecationWarning: The default value of `allowed_objects` will change in a future version. Pass an explicit value (e.g., allowed_objects='messages' or allowed_objects='core') to suppress this warning.\n    from langgraph.checkpoint.serde.jsonplus import JsonPlusSerializer\n\n.venv/lib/python3.12/site-packages/_pytest/config/__init__.py:833\n  /Users/smishra9/Applications/funProj/Projec_TunTun/Project_TunTun/.worktrees/live-cloud-production-composition/.venv/lib/python3.12/site-packages/_pytest/config/__init__.py:833: PytestAssertRewriteWarning: Module already imported so cannot be rewritten; tests.fixtures.provider_routes\n    self.import_plugin(import_spec)\n\n-- Docs: https://docs.pytest.org/en/stable/how-to/capture-warnings.html\n520 passed, 2 deselected, 2 warnings in 124.14s (0:02:04)\n"
+      }
+    },
+    {
+      "label": "final seven-file check --no-cache",
+      "cmd": "PYTHONDONTWRITEBYTECODE=1 .venv/bin/python -c '\nimport os, signal, subprocess, sys\ndisk = os.statvfs(\".\")\nif disk.f_bavail * disk.f_frsize < 512 * 1024 * 1024:\n    raise SystemExit(\"insufficient scratch space: test not launched\")\ndef interrupted(signum, frame):\n    raise KeyboardInterrupt\nsignal.signal(signal.SIGTERM, interrupted)\nchild_env = dict(os.environ, TMPDIR=\"/private/tmp\", PYTHONDONTWRITEBYTECODE=\"1\")\nchild = subprocess.Popen(sys.argv[1:], start_new_session=True, env=child_env)\ntry:\n    result = child.wait(timeout=180)\nexcept BaseException:\n    try:\n        os.killpg(child.pid, signal.SIGKILL)\n    except ProcessLookupError:\n        pass\n    child.wait(timeout=10)\n    raise\nraise SystemExit(result)\n'  .venv/bin/ruff check --no-cache tests/fixtures/search_subject_capture.py tests/integration/search/test_search_existing_subject_capture_fixture.py tests/integration/search/test_search_status_workflow_shell.py tests/fixtures/search_workflow_shell_capture_probe.py tests/integration/search/test_search_workflow_shell_capture_faults.py tests/fixtures/search_existing_capture_fault_probe.py tests/integration/search/test_search_existing_capture_fixture_faults.py",
+      "result": {
+        "chunk_id": "91a234",
+        "wall_time_seconds": 0.273902958,
+        "exit_code": 0,
+        "original_token_count": 5,
+        "output": "All checks passed!\n"
+      }
+    },
+    {
+      "label": "final seven-file format --check",
+      "cmd": "PYTHONDONTWRITEBYTECODE=1 .venv/bin/python -c '\nimport os, signal, subprocess, sys\ndisk = os.statvfs(\".\")\nif disk.f_bavail * disk.f_frsize < 512 * 1024 * 1024:\n    raise SystemExit(\"insufficient scratch space: test not launched\")\ndef interrupted(signum, frame):\n    raise KeyboardInterrupt\nsignal.signal(signal.SIGTERM, interrupted)\nchild_env = dict(os.environ, TMPDIR=\"/private/tmp\", PYTHONDONTWRITEBYTECODE=\"1\")\nchild = subprocess.Popen(sys.argv[1:], start_new_session=True, env=child_env)\ntry:\n    result = child.wait(timeout=180)\nexcept BaseException:\n    try:\n        os.killpg(child.pid, signal.SIGKILL)\n    except ProcessLookupError:\n        pass\n    child.wait(timeout=10)\n    raise\nraise SystemExit(result)\n'  .venv/bin/ruff format --check tests/fixtures/search_subject_capture.py tests/integration/search/test_search_existing_subject_capture_fixture.py tests/integration/search/test_search_status_workflow_shell.py tests/fixtures/search_workflow_shell_capture_probe.py tests/integration/search/test_search_workflow_shell_capture_faults.py tests/fixtures/search_existing_capture_fault_probe.py tests/integration/search/test_search_existing_capture_fixture_faults.py",
+      "result": {
+        "chunk_id": "7be6d2",
+        "wall_time_seconds": 0.270845792,
+        "exit_code": 0,
+        "original_token_count": 7,
+        "output": "7 files already formatted\n"
+      }
+    }
+  ]
+}

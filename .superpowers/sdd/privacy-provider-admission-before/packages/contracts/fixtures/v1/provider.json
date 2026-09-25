@@ -1,0 +1,271 @@
+{
+  "canonical_examples": {
+    "ProviderResponse": "{\"language\":\"en\",\"provider_usage_receipt_id\":\"00000000-0000-0000-0000-0000000001c3\",\"request_id\":\"00000000-0000-0000-0000-0000000001c2\",\"text\":\"x\"}",
+    "ProviderResponseReceipt": "{\"attempt_id\":\"00000000-0000-0000-0000-0000000001c6\",\"authorization_id\":\"00000000-0000-0000-0000-0000000001c7\",\"household_id\":\"00000000-0000-0000-0000-0000000001c8\",\"model\":\"x\",\"output_schema_version\":\"assistant-turn-v1\",\"produced_at\":\"2026-08-27T00:00:00.000000Z\",\"provider\":\"openai\",\"receipt_hmac_b64\":\"x\",\"receipt_hmac_key_id\":\"x\",\"receipt_id\":\"00000000-0000-0000-0000-0000000001c4\",\"request_id\":\"00000000-0000-0000-0000-0000000001c5\",\"response_commitment\":{\"algorithm\":\"HMAC-SHA-256\",\"key_id\":\"fixture-v1\",\"value_b64\":\"AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=\"},\"session_id\":\"00000000-0000-0000-0000-0000000001ca\",\"subject_id\":\"00000000-0000-0000-0000-0000000001c9\",\"turn_id\":\"00000000-0000-0000-0000-0000000001cb\"}",
+    "QwenEndpointAuthorityV1": "{\"authority_commitment\":{\"algorithm\":\"HMAC-SHA-256\",\"key_id\":\"fixture-v1\",\"value_b64\":\"AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=\"},\"base_url\":\"https://fixture-qwen.ap-southeast-1.maas.aliyuncs.com/compatible-mode/v1\",\"endpoint_review_version\":1,\"endpoint_source_sha256\":\"0000000000000000000000000000000000000000000000000000000000000000\",\"endpoint_source_url\":\"https://www.alibabacloud.com/help/en/model-studio/compatibility-of-openai-with-dashscope\",\"evaluation_prompt_sha256\":\"4444444444444444444444444444444444444444444444444444444444444444\",\"evaluation_prompt_version\":\"x\",\"evaluation_report_commitment\":{\"algorithm\":\"HMAC-SHA-256\",\"key_id\":\"fixture-v1\",\"value_b64\":\"AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=\"},\"evaluation_report_expires_at\":\"2026-08-27T00:00:05.000000Z\",\"expires_at\":\"2026-08-27T00:00:05.000000Z\",\"fx_effective_at\":\"2026-08-27T00:00:00.000000Z\",\"fx_expires_at\":\"2026-08-27T00:00:05.000000Z\",\"fx_micros_sgd_per_usd\":1,\"fx_record_commitment\":{\"algorithm\":\"HMAC-SHA-256\",\"key_id\":\"fixture-v1\",\"value_b64\":\"AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=\"},\"fx_source\":\"x\",\"fx_source_sha256\":\"3333333333333333333333333333333333333333333333333333333333333333\",\"fx_version\":\"x\",\"model\":\"qwen3.7-plus\",\"owner_passkey_receipt_id\":\"00000000-0000-0000-0000-0000000001cc\",\"price_source_sha256\":\"2222222222222222222222222222222222222222222222222222222222222222\",\"price_source_url\":\"https://www.alibabacloud.com/help/en/model-studio/model-pricing\",\"pricing_schedule_commitment\":{\"algorithm\":\"HMAC-SHA-256\",\"key_id\":\"fixture-v1\",\"value_b64\":\"AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=\"},\"pricing_version\":\"x\",\"region\":\"ap-southeast-1\",\"resolved_model_snapshot\":\"qwen3.7-plus-2026-05-26\",\"reviewed_at\":\"2026-08-27T00:00:00.000000Z\",\"schema_version\":\"tuntun.qwen-endpoint-authority.v1\",\"terms_review_version\":1,\"terms_reviewed_at\":\"2026-08-27T00:00:00.000000Z\",\"terms_source_sha256\":\"1111111111111111111111111111111111111111111111111111111111111111\",\"terms_source_url\":\"https://www.alibabacloud.com/help/en/model-studio/faq-about-alibaba-cloud-model-studio\",\"workspace_id\":\"fixture-qwen\",\"workspace_probe_commitment\":{\"algorithm\":\"HMAC-SHA-256\",\"key_id\":\"fixture-v1\",\"value_b64\":\"AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=\"},\"workspace_probe_expires_at\":\"2026-08-27T00:00:05.000000Z\",\"workspace_probe_generation\":1,\"workspace_probe_receipt_id\":\"00000000-0000-0000-0000-0000000001cd\"}",
+    "QwenWorkspaceProbeReceiptV1": "{\"base_url\":\"https://fixture-qwen.ap-southeast-1.maas.aliyuncs.com/compatible-mode/v1\",\"expires_at\":\"2026-08-27T00:00:05.000000Z\",\"generation\":1,\"model\":\"qwen3.7-plus\",\"probe_kind\":\"authenticated_content_free_models_check\",\"probed_at\":\"2026-08-27T00:00:00.000000Z\",\"receipt_commitment\":{\"algorithm\":\"HMAC-SHA-256\",\"key_id\":\"fixture-v1\",\"value_b64\":\"AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=\"},\"receipt_id\":\"00000000-0000-0000-0000-0000000001cf\",\"region\":\"ap-southeast-1\",\"resolved_model_snapshot\":\"qwen3.7-plus-2026-05-26\",\"schema_version\":\"tuntun.qwen-workspace-probe-receipt.v1\",\"workspace_id\":\"fixture-qwen\"}",
+    "RedactionReceipt": "{\"input_commitment\":{\"algorithm\":\"HMAC-SHA-256\",\"key_id\":\"fixture-v1\",\"value_b64\":\"AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=\"},\"maximum_sensitivity\":\"public\",\"output_commitment\":{\"algorithm\":\"HMAC-SHA-256\",\"key_id\":\"fixture-v1\",\"value_b64\":\"AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=\"},\"policy_version\":\"x\",\"purpose\":\"cloud_reasoning\",\"receipt_id\":\"00000000-0000-0000-0000-0000000001d0\",\"removed_categories\":[],\"removed_count\":0}",
+    "RouteAuthorization": "{\"attempt_id\":\"00000000-0000-0000-0000-0000000001d3\",\"authorization_id\":\"00000000-0000-0000-0000-0000000001d1\",\"budget_reservation_id\":\"00000000-0000-0000-0000-0000000001da\",\"consent_receipt_ids\":[\"00000000-0000-0000-0000-0000000001d9\"],\"expires_at\":\"2026-08-27T00:00:00.000000Z\",\"household_id\":\"00000000-0000-0000-0000-0000000001d4\",\"max_input_bytes\":1,\"max_input_units\":1,\"maximum_sensitivity\":\"public\",\"model\":\"x\",\"privacy_receipt_id\":\"00000000-0000-0000-0000-0000000001d8\",\"provider\":\"openai\",\"purpose\":\"cloud_stt\",\"qwen_fallback_claim_id\":null,\"request_commitment\":{\"algorithm\":\"HMAC-SHA-256\",\"key_id\":\"fixture-v1\",\"value_b64\":\"AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=\"},\"request_id\":\"00000000-0000-0000-0000-0000000001d2\",\"sanitized_input_commitment\":null,\"session_id\":\"00000000-0000-0000-0000-0000000001d6\",\"subject_id\":\"00000000-0000-0000-0000-0000000001d5\",\"turn_id\":\"00000000-0000-0000-0000-0000000001d7\"}",
+    "RouteAuthorizationRequest": "{\"attempt_id\":\"00000000-0000-0000-0000-0000000001dc\",\"budget_reservation_id\":\"00000000-0000-0000-0000-0000000001e3\",\"consent_receipt_ids\":[\"00000000-0000-0000-0000-0000000001e2\"],\"household_id\":\"00000000-0000-0000-0000-0000000001dd\",\"max_input_bytes\":1,\"max_input_units\":1,\"maximum_sensitivity\":\"public\",\"model\":\"x\",\"privacy_receipt_id\":\"00000000-0000-0000-0000-0000000001e1\",\"provider\":\"openai\",\"purpose\":\"cloud_stt\",\"qwen_fallback_claim_id\":null,\"request_commitment\":{\"algorithm\":\"HMAC-SHA-256\",\"key_id\":\"fixture-v1\",\"value_b64\":\"AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=\"},\"request_id\":\"00000000-0000-0000-0000-0000000001db\",\"sanitized_input_commitment\":null,\"session_id\":\"00000000-0000-0000-0000-0000000001df\",\"subject_id\":\"00000000-0000-0000-0000-0000000001de\",\"turn_id\":\"00000000-0000-0000-0000-0000000001e0\"}",
+    "RouteConsumption": "{\"attempt_id\":\"00000000-0000-0000-0000-0000000001e5\",\"consumed_at\":\"2026-08-27T00:00:00.000000Z\",\"household_id\":\"00000000-0000-0000-0000-0000000001e6\",\"input_bytes\":0,\"input_units\":0,\"model\":\"x\",\"provider\":\"openai\",\"purpose\":\"cloud_stt\",\"qwen_fallback_claim_id\":null,\"request_commitment\":{\"algorithm\":\"HMAC-SHA-256\",\"key_id\":\"fixture-v1\",\"value_b64\":\"AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=\"},\"request_id\":\"00000000-0000-0000-0000-0000000001e4\",\"sanitized_input_commitment\":null,\"session_id\":\"00000000-0000-0000-0000-0000000001e8\",\"subject_id\":\"00000000-0000-0000-0000-0000000001e7\",\"turn_id\":\"00000000-0000-0000-0000-0000000001e9\"}",
+    "SanitizedProviderMessage": "{\"content\":\"x\",\"role\":\"system\"}",
+    "SanitizedProviderRequest": "{\"allowed_tools\":[],\"max_output_tokens\":1,\"messages\":[{\"content\":\"x\",\"role\":\"system\"}],\"model\":\"fixture-model\",\"provider\":\"openai\",\"redaction_receipt_id\":\"00000000-0000-0000-0000-0000000001f5\",\"request_id\":\"00000000-0000-0000-0000-0000000001eb\",\"route\":{\"attempt_id\":\"00000000-0000-0000-0000-0000000001ec\",\"authorization_id\":\"00000000-0000-0000-0000-0000000001ea\",\"budget_reservation_id\":\"00000000-0000-0000-0000-0000000001f3\",\"consent_receipt_ids\":[\"00000000-0000-0000-0000-0000000001f2\"],\"expires_at\":\"2026-08-27T00:00:00.000000Z\",\"household_id\":\"00000000-0000-0000-0000-0000000001ed\",\"max_input_bytes\":1,\"max_input_units\":1,\"maximum_sensitivity\":\"public\",\"model\":\"fixture-model\",\"privacy_receipt_id\":\"00000000-0000-0000-0000-0000000001f1\",\"provider\":\"openai\",\"purpose\":\"cloud_reasoning\",\"qwen_fallback_claim_id\":null,\"request_commitment\":{\"algorithm\":\"HMAC-SHA-256\",\"key_id\":\"fixture-v1\",\"value_b64\":\"AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=\"},\"request_id\":\"00000000-0000-0000-0000-0000000001eb\",\"sanitized_input_commitment\":null,\"session_id\":\"00000000-0000-0000-0000-0000000001ef\",\"subject_id\":\"00000000-0000-0000-0000-0000000001ee\",\"turn_id\":\"00000000-0000-0000-0000-0000000001f0\"},\"store\":false,\"timeout_ms\":1000}",
+    "SanitizedToolReference": "{\"registered_name\":\"fixture.item\",\"schema_commitment\":{\"algorithm\":\"HMAC-SHA-256\",\"key_id\":\"fixture-v1\",\"value_b64\":\"AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=\"},\"schema_version\":\"1.0\"}"
+  },
+  "examples": {
+    "ProviderResponse": {
+      "language": "en",
+      "provider_usage_receipt_id": "00000000-0000-0000-0000-0000000001c3",
+      "request_id": "00000000-0000-0000-0000-0000000001c2",
+      "text": "x"
+    },
+    "ProviderResponseReceipt": {
+      "attempt_id": "00000000-0000-0000-0000-0000000001c6",
+      "authorization_id": "00000000-0000-0000-0000-0000000001c7",
+      "household_id": "00000000-0000-0000-0000-0000000001c8",
+      "model": "x",
+      "output_schema_version": "assistant-turn-v1",
+      "produced_at": "2026-08-27T00:00:00Z",
+      "provider": "openai",
+      "receipt_hmac_b64": "x",
+      "receipt_hmac_key_id": "x",
+      "receipt_id": "00000000-0000-0000-0000-0000000001c4",
+      "request_id": "00000000-0000-0000-0000-0000000001c5",
+      "response_commitment": {
+        "algorithm": "HMAC-SHA-256",
+        "key_id": "fixture-v1",
+        "value_b64": "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA="
+      },
+      "session_id": "00000000-0000-0000-0000-0000000001ca",
+      "subject_id": "00000000-0000-0000-0000-0000000001c9",
+      "turn_id": "00000000-0000-0000-0000-0000000001cb"
+    },
+    "QwenEndpointAuthorityV1": {
+      "authority_commitment": {
+        "algorithm": "HMAC-SHA-256",
+        "key_id": "fixture-v1",
+        "value_b64": "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA="
+      },
+      "base_url": "https://fixture-qwen.ap-southeast-1.maas.aliyuncs.com/compatible-mode/v1",
+      "endpoint_review_version": 1,
+      "endpoint_source_sha256": "0000000000000000000000000000000000000000000000000000000000000000",
+      "endpoint_source_url": "https://www.alibabacloud.com/help/en/model-studio/compatibility-of-openai-with-dashscope",
+      "evaluation_prompt_sha256": "4444444444444444444444444444444444444444444444444444444444444444",
+      "evaluation_prompt_version": "x",
+      "evaluation_report_commitment": {
+        "algorithm": "HMAC-SHA-256",
+        "key_id": "fixture-v1",
+        "value_b64": "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA="
+      },
+      "evaluation_report_expires_at": "2026-08-27T00:00:05Z",
+      "expires_at": "2026-08-27T00:00:05Z",
+      "fx_effective_at": "2026-08-27T00:00:00Z",
+      "fx_expires_at": "2026-08-27T00:00:05Z",
+      "fx_micros_sgd_per_usd": 1,
+      "fx_record_commitment": {
+        "algorithm": "HMAC-SHA-256",
+        "key_id": "fixture-v1",
+        "value_b64": "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA="
+      },
+      "fx_source": "x",
+      "fx_source_sha256": "3333333333333333333333333333333333333333333333333333333333333333",
+      "fx_version": "x",
+      "model": "qwen3.7-plus",
+      "owner_passkey_receipt_id": "00000000-0000-0000-0000-0000000001cc",
+      "price_source_sha256": "2222222222222222222222222222222222222222222222222222222222222222",
+      "price_source_url": "https://www.alibabacloud.com/help/en/model-studio/model-pricing",
+      "pricing_schedule_commitment": {
+        "algorithm": "HMAC-SHA-256",
+        "key_id": "fixture-v1",
+        "value_b64": "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA="
+      },
+      "pricing_version": "x",
+      "region": "ap-southeast-1",
+      "resolved_model_snapshot": "qwen3.7-plus-2026-05-26",
+      "reviewed_at": "2026-08-27T00:00:00Z",
+      "schema_version": "tuntun.qwen-endpoint-authority.v1",
+      "terms_review_version": 1,
+      "terms_reviewed_at": "2026-08-27T00:00:00Z",
+      "terms_source_sha256": "1111111111111111111111111111111111111111111111111111111111111111",
+      "terms_source_url": "https://www.alibabacloud.com/help/en/model-studio/faq-about-alibaba-cloud-model-studio",
+      "workspace_id": "fixture-qwen",
+      "workspace_probe_commitment": {
+        "algorithm": "HMAC-SHA-256",
+        "key_id": "fixture-v1",
+        "value_b64": "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA="
+      },
+      "workspace_probe_expires_at": "2026-08-27T00:00:05Z",
+      "workspace_probe_generation": 1,
+      "workspace_probe_receipt_id": "00000000-0000-0000-0000-0000000001cd"
+    },
+    "QwenWorkspaceProbeReceiptV1": {
+      "base_url": "https://fixture-qwen.ap-southeast-1.maas.aliyuncs.com/compatible-mode/v1",
+      "expires_at": "2026-08-27T00:00:05Z",
+      "generation": 1,
+      "model": "qwen3.7-plus",
+      "probe_kind": "authenticated_content_free_models_check",
+      "probed_at": "2026-08-27T00:00:00Z",
+      "receipt_commitment": {
+        "algorithm": "HMAC-SHA-256",
+        "key_id": "fixture-v1",
+        "value_b64": "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA="
+      },
+      "receipt_id": "00000000-0000-0000-0000-0000000001cf",
+      "region": "ap-southeast-1",
+      "resolved_model_snapshot": "qwen3.7-plus-2026-05-26",
+      "schema_version": "tuntun.qwen-workspace-probe-receipt.v1",
+      "workspace_id": "fixture-qwen"
+    },
+    "RedactionReceipt": {
+      "input_commitment": {
+        "algorithm": "HMAC-SHA-256",
+        "key_id": "fixture-v1",
+        "value_b64": "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA="
+      },
+      "maximum_sensitivity": "public",
+      "output_commitment": {
+        "algorithm": "HMAC-SHA-256",
+        "key_id": "fixture-v1",
+        "value_b64": "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA="
+      },
+      "policy_version": "x",
+      "purpose": "cloud_reasoning",
+      "receipt_id": "00000000-0000-0000-0000-0000000001d0",
+      "removed_categories": [],
+      "removed_count": 0
+    },
+    "RouteAuthorization": {
+      "attempt_id": "00000000-0000-0000-0000-0000000001d3",
+      "authorization_id": "00000000-0000-0000-0000-0000000001d1",
+      "budget_reservation_id": "00000000-0000-0000-0000-0000000001da",
+      "consent_receipt_ids": [
+        "00000000-0000-0000-0000-0000000001d9"
+      ],
+      "expires_at": "2026-08-27T00:00:00Z",
+      "household_id": "00000000-0000-0000-0000-0000000001d4",
+      "max_input_bytes": 1,
+      "max_input_units": 1,
+      "maximum_sensitivity": "public",
+      "model": "x",
+      "privacy_receipt_id": "00000000-0000-0000-0000-0000000001d8",
+      "provider": "openai",
+      "purpose": "cloud_stt",
+      "qwen_fallback_claim_id": null,
+      "request_commitment": {
+        "algorithm": "HMAC-SHA-256",
+        "key_id": "fixture-v1",
+        "value_b64": "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA="
+      },
+      "request_id": "00000000-0000-0000-0000-0000000001d2",
+      "sanitized_input_commitment": null,
+      "session_id": "00000000-0000-0000-0000-0000000001d6",
+      "subject_id": "00000000-0000-0000-0000-0000000001d5",
+      "turn_id": "00000000-0000-0000-0000-0000000001d7"
+    },
+    "RouteAuthorizationRequest": {
+      "attempt_id": "00000000-0000-0000-0000-0000000001dc",
+      "budget_reservation_id": "00000000-0000-0000-0000-0000000001e3",
+      "consent_receipt_ids": [
+        "00000000-0000-0000-0000-0000000001e2"
+      ],
+      "household_id": "00000000-0000-0000-0000-0000000001dd",
+      "max_input_bytes": 1,
+      "max_input_units": 1,
+      "maximum_sensitivity": "public",
+      "model": "x",
+      "privacy_receipt_id": "00000000-0000-0000-0000-0000000001e1",
+      "provider": "openai",
+      "purpose": "cloud_stt",
+      "qwen_fallback_claim_id": null,
+      "request_commitment": {
+        "algorithm": "HMAC-SHA-256",
+        "key_id": "fixture-v1",
+        "value_b64": "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA="
+      },
+      "request_id": "00000000-0000-0000-0000-0000000001db",
+      "sanitized_input_commitment": null,
+      "session_id": "00000000-0000-0000-0000-0000000001df",
+      "subject_id": "00000000-0000-0000-0000-0000000001de",
+      "turn_id": "00000000-0000-0000-0000-0000000001e0"
+    },
+    "RouteConsumption": {
+      "attempt_id": "00000000-0000-0000-0000-0000000001e5",
+      "consumed_at": "2026-08-27T00:00:00Z",
+      "household_id": "00000000-0000-0000-0000-0000000001e6",
+      "input_bytes": 0,
+      "input_units": 0,
+      "model": "x",
+      "provider": "openai",
+      "purpose": "cloud_stt",
+      "qwen_fallback_claim_id": null,
+      "request_commitment": {
+        "algorithm": "HMAC-SHA-256",
+        "key_id": "fixture-v1",
+        "value_b64": "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA="
+      },
+      "request_id": "00000000-0000-0000-0000-0000000001e4",
+      "sanitized_input_commitment": null,
+      "session_id": "00000000-0000-0000-0000-0000000001e8",
+      "subject_id": "00000000-0000-0000-0000-0000000001e7",
+      "turn_id": "00000000-0000-0000-0000-0000000001e9"
+    },
+    "SanitizedProviderMessage": {
+      "content": "x",
+      "role": "system"
+    },
+    "SanitizedProviderRequest": {
+      "allowed_tools": [],
+      "max_output_tokens": 1,
+      "messages": [
+        {
+          "content": "x",
+          "role": "system"
+        }
+      ],
+      "model": "fixture-model",
+      "provider": "openai",
+      "redaction_receipt_id": "00000000-0000-0000-0000-0000000001f5",
+      "request_id": "00000000-0000-0000-0000-0000000001eb",
+      "route": {
+        "attempt_id": "00000000-0000-0000-0000-0000000001ec",
+        "authorization_id": "00000000-0000-0000-0000-0000000001ea",
+        "budget_reservation_id": "00000000-0000-0000-0000-0000000001f3",
+        "consent_receipt_ids": [
+          "00000000-0000-0000-0000-0000000001f2"
+        ],
+        "expires_at": "2026-08-27T00:00:00Z",
+        "household_id": "00000000-0000-0000-0000-0000000001ed",
+        "max_input_bytes": 1,
+        "max_input_units": 1,
+        "maximum_sensitivity": "public",
+        "model": "fixture-model",
+        "privacy_receipt_id": "00000000-0000-0000-0000-0000000001f1",
+        "provider": "openai",
+        "purpose": "cloud_reasoning",
+        "qwen_fallback_claim_id": null,
+        "request_commitment": {
+          "algorithm": "HMAC-SHA-256",
+          "key_id": "fixture-v1",
+          "value_b64": "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA="
+        },
+        "request_id": "00000000-0000-0000-0000-0000000001eb",
+        "sanitized_input_commitment": null,
+        "session_id": "00000000-0000-0000-0000-0000000001ef",
+        "subject_id": "00000000-0000-0000-0000-0000000001ee",
+        "turn_id": "00000000-0000-0000-0000-0000000001f0"
+      },
+      "store": false,
+      "timeout_ms": 1000
+    },
+    "SanitizedToolReference": {
+      "registered_name": "fixture.item",
+      "schema_commitment": {
+        "algorithm": "HMAC-SHA-256",
+        "key_id": "fixture-v1",
+        "value_b64": "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA="
+      },
+      "schema_version": "1.0"
+    }
+  },
+  "schema_version": "1.0"
+}

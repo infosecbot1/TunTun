@@ -1,0 +1,6 @@
+{
+  "tests/integration/storage/test_child_trial_consent.py": "42d3d08a4587badf307e91cec5e593ee7ddb37e790d178c6ee05eb46aff764ed",
+  "tests/integration/storage/test_profile_persona_version_coherence.py": "f5708a10c8a70fd0c47aaafa4fc00aebca6de7526ed3f673ed9c44bb9e9be3be",
+  "tests/integration/storage/test_owner_consent_views.py": "fba3da7c94aabbf59c5cb8b2fdf468e67f9513585333c270af20b9206519b4d2",
+  "tests/integration/storage/test_owner_metadata_views.py": "392eafb2b9b4c96588e8b5de117e27c51b3d6a26be4098f57fd82a84822e497e"
+}

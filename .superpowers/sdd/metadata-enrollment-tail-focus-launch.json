@@ -1,0 +1,8 @@
+{
+  "command": "PYTHONDONTWRITEBYTECODE=1 .venv/bin/python -c '\nimport os, signal, subprocess, sys\ndisk = os.statvfs(\".\")\nif disk.f_bavail * disk.f_frsize < 512 * 1024 * 1024:\n    raise SystemExit(\"insufficient scratch space: test not launched\")\ndef interrupted(signum, frame):\n    raise KeyboardInterrupt\nsignal.signal(signal.SIGTERM, interrupted)\nchild_env = dict(os.environ, TMPDIR=\"/private/tmp\", PYTHONDONTWRITEBYTECODE=\"1\")\nchild = subprocess.Popen(sys.argv[1:], start_new_session=True, env=child_env)\ntry:\n    result = child.wait(timeout=180)\nexcept BaseException:\n    try:\n        os.killpg(child.pid, signal.SIGKILL)\n    except ProcessLookupError:\n        pass\n    child.wait(timeout=10)\n    raise\nraise SystemExit(result)\n' .venv/bin/python -B -m pytest -q --tb=short -p no:cacheprovider --basetemp=/private/tmp/tuntun-metadata-final-tail.x46m0a/focus 'tests/integration/storage/test_owner_metadata_views.py::test_revoked_template_suppresses_both_schedule_fields' 'tests/integration/storage/test_owner_metadata_views.py::test_scoped_cross_household_rows_are_unavailable' 'tests/integration/storage/test_owner_metadata_views.py::test_enrollment_invalid_stored_times_and_uuid' 'tests/integration/storage/test_owner_metadata_views.py::test_enrollment_extra_backlink_and_bad_revocation_fail' 'tests/integration/storage/test_owner_metadata_views.py::test_enrollment_never_calls_payload_decoders_and_preserves_all_rows' 'tests/integration/storage/test_owner_metadata_views.py::test_unexpected_adult_expiry_and_template_creation_after_approval_fail'",
+  "chunk_id": "d2daee",
+  "wall_time_seconds": 1.001425125,
+  "session_id": 95924,
+  "original_token_count": 0,
+  "output": ""
+}

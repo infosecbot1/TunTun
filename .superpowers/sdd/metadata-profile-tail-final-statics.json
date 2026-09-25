@@ -1,0 +1,23 @@
+{
+  "ruff": {
+    "chunk_id": "ae93fb",
+    "wall_time_seconds": 0.331026917,
+    "exit_code": 0,
+    "original_token_count": 5,
+    "output": "All checks passed!\n"
+  },
+  "format": {
+    "chunk_id": "acd82f",
+    "wall_time_seconds": 0.332766917,
+    "exit_code": 0,
+    "original_token_count": 7,
+    "output": "1 file already formatted\n"
+  },
+  "ast": {
+    "chunk_id": "16624c",
+    "wall_time_seconds": 0.68526575,
+    "exit_code": 0,
+    "original_token_count": 84,
+    "output": "All 54 neighboring top-level nodes/imports/helpers exactly unchanged\nEntire wrong-input measured body exact after reader alias: six inputs/exception tuples/whole empty SQL buffer\nEntire lookahead measured body restored after documented async seed/canonical mutation: exact seed UUID, SQL dictionary, decoder tripwire, read and denial\n"
+  }
+}

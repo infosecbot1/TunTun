@@ -1,0 +1,55 @@
+{
+  "selectors": [
+    "tests/integration/memory/test_direct_memory_approval_history.py::test_production_composition_shares_real_authentication_and_history_graph",
+    "tests/integration/storage/test_owner_approval_evidence_producers.py::test_production_composition_shares_exact_signer_repository_and_factory",
+    "tests/integration/identity/test_subject_revocation_handlers.py::test_task1_identity_services_container_composes_without_provider_workers",
+    "tests/integration/storage/test_owner_approval_snapshots.py::test_empty_household_two_stage_snapshot_is_exact_and_rollback_only",
+    "tests/integration/storage/test_owner_approval_snapshots.py::test_called_action_and_memory_stage_transfer_exact_typed_scalars",
+    "tests/integration/storage/test_owner_approval_snapshots.py::test_stage_one_does_not_filter_supported_action_kinds",
+    "tests/integration/storage/test_owner_approval_snapshots.py::test_elapsed_request_and_inactive_actor_are_not_silently_dropped",
+    "tests/integration/storage/test_owner_approval_snapshots.py::test_reachable_evidence_corruption_denies_whole_snapshot",
+    "tests/integration/storage/test_owner_approval_snapshots.py::test_noncanonical_source_uuid_is_not_coerced",
+    "tests/integration/storage/test_owner_approval_snapshots.py::test_source_timestamp_storage_cannot_hide_invalid_calendar_time",
+    "tests/integration/storage/test_owner_approval_snapshots.py::test_other_household_candidates_are_not_included",
+    "tests/integration/storage/test_owner_approval_snapshots.py::test_outer_version_two_is_rejected_by_real_schema_not_simulated",
+    "tests/integration/storage/test_owner_approval_snapshots.py::test_original_external_claim_and_later_receipt_are_both_reached",
+    "tests/integration/storage/test_owner_approval_snapshots.py::test_reached_contradiction_is_selected_before_final_denial",
+    "tests/integration/storage/test_owner_approval_snapshots.py::test_absent_independently_retained_claim_and_grant_are_not_reconstructed",
+    "tests/integration/storage/test_owner_approval_snapshots.py::test_prepared_references_expand_union_instead_of_filtering_bad_association",
+    "tests/integration/storage/test_owner_approval_snapshots.py::test_enrollment_result_and_all_original_grant_matches_are_retained",
+    "tests/integration/storage/test_owner_approval_snapshots.py::test_cancel_targets_exact_enrollment_not_same_subject_inventory",
+    "tests/integration/storage/test_owner_approval_snapshots.py::test_stage_one_candidate_limit_probes_overflow_without_prefix_success",
+    "tests/integration/storage/test_owner_approval_snapshots.py::test_129_authenticated_ids_use_bounded_parameterized_support_batches",
+    "tests/integration/storage/test_owner_approval_snapshots.py::test_sql_observer_positive_controls_then_body_free_read",
+    "tests/integration/storage/test_owner_approval_snapshots.py::test_selected_enrollment_cannot_have_dangling_subject_under_enabled_foreign_keys"
+  ],
+  "cmd": "PYTHONDONTWRITEBYTECODE=1 .venv/bin/python -c '\nimport os, signal, subprocess, sys\ndisk = os.statvfs(\".\")\nif disk.f_bavail * disk.f_frsize < 512 * 1024 * 1024:\n    raise SystemExit(\"insufficient scratch space: test not launched\")\ndef interrupted(signum, frame):\n    raise KeyboardInterrupt\nsignal.signal(signal.SIGTERM, interrupted)\nchild_env = dict(os.environ, TMPDIR=\"/private/tmp\", PYTHONDONTWRITEBYTECODE=\"1\")\nchild = subprocess.Popen(sys.argv[1:], start_new_session=True, env=child_env)\ntry:\n    result = child.wait(timeout=180)\nexcept BaseException:\n    try:\n        os.killpg(child.pid, signal.SIGKILL)\n    except ProcessLookupError:\n        pass\n    child.wait(timeout=10)\n    raise\nraise SystemExit(result)\n' .venv/bin/python -B -m pytest -q --tb=short -p no:cacheprovider --basetemp='/private/tmp/tuntun-snapshot-isolation.NUh9or/selected31' 'tests/integration/memory/test_direct_memory_approval_history.py::test_production_composition_shares_real_authentication_and_history_graph' 'tests/integration/storage/test_owner_approval_evidence_producers.py::test_production_composition_shares_exact_signer_repository_and_factory' 'tests/integration/identity/test_subject_revocation_handlers.py::test_task1_identity_services_container_composes_without_provider_workers' 'tests/integration/storage/test_owner_approval_snapshots.py::test_empty_household_two_stage_snapshot_is_exact_and_rollback_only' 'tests/integration/storage/test_owner_approval_snapshots.py::test_called_action_and_memory_stage_transfer_exact_typed_scalars' 'tests/integration/storage/test_owner_approval_snapshots.py::test_stage_one_does_not_filter_supported_action_kinds' 'tests/integration/storage/test_owner_approval_snapshots.py::test_elapsed_request_and_inactive_actor_are_not_silently_dropped' 'tests/integration/storage/test_owner_approval_snapshots.py::test_reachable_evidence_corruption_denies_whole_snapshot' 'tests/integration/storage/test_owner_approval_snapshots.py::test_noncanonical_source_uuid_is_not_coerced' 'tests/integration/storage/test_owner_approval_snapshots.py::test_source_timestamp_storage_cannot_hide_invalid_calendar_time' 'tests/integration/storage/test_owner_approval_snapshots.py::test_other_household_candidates_are_not_included' 'tests/integration/storage/test_owner_approval_snapshots.py::test_outer_version_two_is_rejected_by_real_schema_not_simulated' 'tests/integration/storage/test_owner_approval_snapshots.py::test_original_external_claim_and_later_receipt_are_both_reached' 'tests/integration/storage/test_owner_approval_snapshots.py::test_reached_contradiction_is_selected_before_final_denial' 'tests/integration/storage/test_owner_approval_snapshots.py::test_absent_independently_retained_claim_and_grant_are_not_reconstructed' 'tests/integration/storage/test_owner_approval_snapshots.py::test_prepared_references_expand_union_instead_of_filtering_bad_association' 'tests/integration/storage/test_owner_approval_snapshots.py::test_enrollment_result_and_all_original_grant_matches_are_retained' 'tests/integration/storage/test_owner_approval_snapshots.py::test_cancel_targets_exact_enrollment_not_same_subject_inventory' 'tests/integration/storage/test_owner_approval_snapshots.py::test_stage_one_candidate_limit_probes_overflow_without_prefix_success' 'tests/integration/storage/test_owner_approval_snapshots.py::test_129_authenticated_ids_use_bounded_parameterized_support_batches' 'tests/integration/storage/test_owner_approval_snapshots.py::test_sql_observer_positive_controls_then_body_free_read' 'tests/integration/storage/test_owner_approval_snapshots.py::test_selected_enrollment_cannot_have_dangling_subject_under_enabled_foreign_keys'",
+  "initial": {
+    "chunk_id": "89e96c",
+    "wall_time_seconds": 1.002373834,
+    "session_id": 28443,
+    "original_token_count": 0,
+    "output": ""
+  },
+  "chunks": [
+    {
+      "chunk_id": "f8051f",
+      "wall_time_seconds": 3.240819375,
+      "exit_code": 0,
+      "original_token_count": 302,
+      "output": "...............................                                          [100%]\n=============================== warnings summary ===============================\n.venv/lib/python3.12/site-packages/langgraph/checkpoint/base/__init__.py:17\n  /Users/smishra9/Applications/funProj/Projec_TunTun/Project_TunTun/.worktrees/live-cloud-production-composition/.venv/lib/python3.12/site-packages/langgraph/checkpoint/base/__init__.py:17: LangChainPendingDeprecationWarning: The default value of `allowed_objects` will change in a future version. Pass an explicit value (e.g., allowed_objects='messages' or allowed_objects='core') to suppress this warning.\n    from langgraph.checkpoint.serde.jsonplus import JsonPlusSerializer\n\n.venv/lib/python3.12/site-packages/_pytest/config/__init__.py:833\n  /Users/smishra9/Applications/funProj/Projec_TunTun/Project_TunTun/.worktrees/live-cloud-production-composition/.venv/lib/python3.12/site-packages/_pytest/config/__init__.py:833: PytestAssertRewriteWarning: Module already imported so cannot be rewritten; tests.owner_lockout_support\n    self.import_plugin(import_spec)\n\n-- Docs: https://docs.pytest.org/en/stable/how-to/capture-warnings.html\n31 passed, 2 warnings in 29.62s\n"
+    }
+  ],
+  "terminal": {
+    "chunk_id": "f8051f",
+    "wall_time_seconds": 3.240819375,
+    "exit_code": 0,
+    "original_token_count": 302,
+    "output": "...............................                                          [100%]\n=============================== warnings summary ===============================\n.venv/lib/python3.12/site-packages/langgraph/checkpoint/base/__init__.py:17\n  /Users/smishra9/Applications/funProj/Projec_TunTun/Project_TunTun/.worktrees/live-cloud-production-composition/.venv/lib/python3.12/site-packages/langgraph/checkpoint/base/__init__.py:17: LangChainPendingDeprecationWarning: The default value of `allowed_objects` will change in a future version. Pass an explicit value (e.g., allowed_objects='messages' or allowed_objects='core') to suppress this warning.\n    from langgraph.checkpoint.serde.jsonplus import JsonPlusSerializer\n\n.venv/lib/python3.12/site-packages/_pytest/config/__init__.py:833\n  /Users/smishra9/Applications/funProj/Projec_TunTun/Project_TunTun/.worktrees/live-cloud-production-composition/.venv/lib/python3.12/site-packages/_pytest/config/__init__.py:833: PytestAssertRewriteWarning: Module already imported so cannot be rewritten; tests.owner_lockout_support\n    self.import_plugin(import_spec)\n\n-- Docs: https://docs.pytest.org/en/stable/how-to/capture-warnings.html\n31 passed, 2 warnings in 29.62s\n"
+  },
+  "explicit_exclusions": [
+    "tests/integration/storage/test_owner_approval_snapshots.py::test_cumulative_support_capacity_counts_unique_rows_and_probes_unseen_overflow",
+    "tests/integration/storage/test_owner_approval_snapshots.py::test_duplicate_enrollment_page_cannot_hide_unseen_support_at_capacity"
+  ],
+  "scope": "19snapshotdefs28cases +direct1+2existingregressions; excludes2bulkdefs3knownfailedcases; notfull34"
+}

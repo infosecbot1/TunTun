@@ -1,0 +1,3 @@
+e441d9c1bede5a6b0514b7afccbf8d76ad329968163b168c3cab77aece0e2bf7  tests/integration/search/test_search_status_validation_transitions.py
+5b02cddcd1f62c82536faf9c5d4d80ca6b1ce00a64b48d95e54e8647ae0dca6b  .superpowers/sdd/search-status-firstpass-validation-preparation.new-file.patch
+b69e952a0d0335579e9b1095d35d584e8f141898e2ec41af1772625bb180d411  .superpowers/sdd/search-status-firstpass-validation-preparation-report.md

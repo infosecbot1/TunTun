@@ -1,0 +1,30 @@
+[
+  {
+    "path": "apps/admin/src/profile-consents.tsx",
+    "sha256": "9d7ae0523434198766e7411511c766339c8cf9ec994d2a7e48598813ee50038e"
+  },
+  {
+    "path": "apps/admin/src/profile-consents.test.tsx",
+    "sha256": "8ee5858844f2f9db47cadf5576726d7b6a04355ef9ec6106766222edf260817d"
+  },
+  {
+    "path": "apps/admin/src/app.tsx",
+    "sha256": "8c100925a834b6ec57fb00928c43f0d71e5773cf8590810b68bc023525714e44"
+  },
+  {
+    "path": "apps/admin/src/app.test.tsx",
+    "sha256": "e1f5277f0736b7715a358cc44d3569751fa52f7a0c9d99a2563f188090dd81f8"
+  },
+  {
+    "path": "apps/admin/src/i18n.ts",
+    "sha256": "b9730247bfaaa9cb8158a78d962d9a755c117db5b155d084bcb2e87e337721b1"
+  },
+  {
+    "path": "apps/admin/src/i18n.test.ts",
+    "sha256": "29c78b98d8dbad2fafed4516338468093dc9c5c13f74bb1f9be042ed6ddd73c4"
+  },
+  {
+    "path": "apps/admin/src/styles/global.css",
+    "sha256": "12e35a49097e4bc7e152694962256e2c030a73baad2263217dc9d2714ff93de6"
+  }
+]

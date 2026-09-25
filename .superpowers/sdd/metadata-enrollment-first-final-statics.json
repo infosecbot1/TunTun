@@ -1,0 +1,30 @@
+{
+  "formatApply": {
+    "chunk_id": "2afc1d",
+    "wall_time_seconds": 0.218391292,
+    "exit_code": 0,
+    "original_token_count": 5,
+    "output": "1 file reformatted\n"
+  },
+  "ruff": {
+    "chunk_id": "f2ece0",
+    "wall_time_seconds": 0.207981041,
+    "exit_code": 0,
+    "original_token_count": 5,
+    "output": "All checks passed!\n"
+  },
+  "format": {
+    "chunk_id": "966598",
+    "wall_time_seconds": 0.19624675,
+    "exit_code": 0,
+    "original_token_count": 7,
+    "output": "1 file already formatted\n"
+  },
+  "ast": {
+    "chunk_id": "cc70ab",
+    "wall_time_seconds": 0.302439875,
+    "exit_code": 0,
+    "original_token_count": 78,
+    "output": "All 54 neighboring top-level nodes/imports/legacy helpers exactly unchanged\nComplete original enrollment seed defaults/UUIDs/SQL/linked branch/time derivation/return retained\nBoth complete original setup assignments, mutation bodies and entire reader/oracle windows exact after documented wrappers/reader alias\n"
+  }
+}

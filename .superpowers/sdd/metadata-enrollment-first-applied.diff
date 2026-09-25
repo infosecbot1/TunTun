@@ -1,0 +1,269 @@
+--- /private/tmp/tuntun-metadata-enrollment.Afggtm/before.py	2026-09-25 05:16:40
++++ tests/integration/storage/test_owner_metadata_views.py	2026-09-25 05:17:51
+@@ -201,6 +201,82 @@
+     expiry = created + timedelta(minutes=10)
+     closed = expiry if state == "expired" else created + timedelta(minutes=1)
+     with rt.engine.begin() as tx:
++        tx.exec_driver_sql(
++            "INSERT INTO consent_receipts (id,household_id,subject_id,actor_id,guardian_id,"
++            "guardian_generation,purpose,granted,policy_version,disclosure_version,commitment_key_id,"
++            "receipt_hmac,created_at,expires_at) "
++            "VALUES(?,?,?,?,NULL,NULL,?,1,'p','d','k',?,?,NULL)",
++            (
++                str(consent),
++                str(rt.household),
++                str(subject),
++                str(rt.owner),
++                modality,
++                b"c" * 32,
++                utc_storage(created),
++            ),
++        )
++        tx.exec_driver_sql(
++            "INSERT INTO enrollment_sessions (id,subject_id,modality,state,auth_receipt_id,"
++            "consent_receipt_id,reenrollment_days,created_at,expires_at,closed_at,"
++            "synthetic_template_id) "
++            "VALUES(?,?,?,?,?,?,?,?,?,?,?)",
++            (
++                str(enrollment),
++                str(subject),
++                modality,
++                state,
++                str(uuid4()),
++                str(consent),
++                days,
++                utc_storage(created),
++                utc_storage(expiry),
++                utc_storage(closed) if state in {"approved", "cancelled", "expired"} else None,
++                str(template) if linked else None,
++            ),
++        )
++        if linked:
++            tx.exec_driver_sql(
++                "INSERT INTO biometric_templates (id,subject_id,modality,model_version,ciphertext,"
++                "nonce,wrapped_dek,root_key_id,consent_receipt_id,created_at,expires_at,revoked_at,"
++                "enrollment_session_id) VALUES(?,?,?,?,?,?,?,?,?,?,?,NULL,?)",
++                (
++                    str(template),
++                    str(subject),
++                    modality,
++                    str(template),
++                    b"not-read",
++                    b"not-read",
++                    b"not-read",
++                    "not-read",
++                    str(consent),
++                    utc_storage(created),
++                    utc_storage(closed + timedelta(days=365))
++                    if child and state == "approved"
++                    else None,
++                    str(enrollment),
++                ),
++            )
++    return enrollment, template, consent
++
++
++async def _accepted_enrollment(
++    rt: Any,
++    subject: UUID,
++    *,
++    state: str = "approved",
++    modality: str = "face",
++    child: bool = True,
++    days: int = 180,
++    offset: int = 0,
++    linked: bool = True,
++) -> tuple[UUID, UUID, UUID]:
++    enrollment, template, consent = uuid4(), uuid4(), uuid4()
++    created = auth._NOW + timedelta(seconds=offset)
++    expiry = created + timedelta(minutes=10)
++    closed = expiry if state == "expired" else created + timedelta(minutes=1)
++
++    def insert(tx: Any) -> None:
+         tx.exec_driver_sql(
+             "INSERT INTO consent_receipts (id,household_id,subject_id,actor_id,guardian_id,"
+             "guardian_generation,purpose,granted,policy_version,disclosure_version,commitment_key_id,"
+@@ -257,6 +333,8 @@
+                     str(enrollment),
+                 ),
+             )
++
++    await _canonical_sql(rt.factory, insert, commit=True)
+     return enrollment, template, consent
+ 
+ 
+@@ -704,54 +782,78 @@
+     await _canonical_await(rt.factory, exercise())
+ 
+ 
++@pytest.mark.parametrize("lockout_case", ["identity_base"], indirect=True)
+ @pytest.mark.parametrize(
+     "state", ["requested", "capturing", "calibrating", "approved", "cancelled", "expired"]
+ )
+ @pytest.mark.parametrize("child", [False, True])
+ @pytest.mark.parametrize("modality", ["face", "voice"])
+ async def test_enrollment_states_and_historical_schedule(
+-    runtime: Runtime, state: str, child: bool, modality: str
++    persona_metadata_runtime: Any, state: str, child: bool, modality: str
+ ) -> None:
+-    rt = runtime
+-    subject = _profile(rt, "k2" if child else "adult")
+-    enrollment, _, _ = _enrollment(
+-        rt, subject, state=state, child=child, modality=modality, linked=state == "approved"
++    rt = persona_metadata_runtime
++    assert importlib.util.find_spec(MODULE) is not None, "owner metadata reader is required"
++    reader = importlib.import_module(MODULE).SqlOwnerMetadataReader(
++        household_id=rt.household,
++        async_uow_factory=rt.factory,
++        clock=rt.clock,
++        keys=rt.keys,
++        authority=rt.service,
+     )
+-    with rt.engine.begin() as tx:
++    subject = await _canonical_await(rt.factory, _accepted_profile(rt, "k2" if child else "adult"))
++    enrollment, _, _ = await _canonical_await(
++        rt.factory,
++        _accepted_enrollment(
++            rt, subject, state=state, child=child, modality=modality, linked=state == "approved"
++        ),
++    )
++
++    def seed_cached_reminder(tx: Any) -> None:
+         tx.exec_driver_sql(
+             "UPDATE subjects SET next_reenrollment_reminder_at=? WHERE id=?",
+             (utc_storage(auth._NOW + timedelta(days=50)), str(subject)),
+         )
+-    rt.statements.clear()
+-    result = await rt.reader.enrollment(rt.context, enrollment)
+-    assert result.enrollment_id == enrollment and result.profile_id == subject
+-    assert result.state == state and result.modality == modality
+-    assert result.created_at == auth._NOW and result.expires_at == auth._NOW + timedelta(minutes=10)
+-    if child and state == "approved":
+-        assert result.next_reenrollment_reminder_at == result.closed_at + timedelta(days=180)
+-        assert result.biometric_hard_expires_at == result.closed_at + timedelta(days=365)
+-    else:
+-        assert result.next_reenrollment_reminder_at is result.biometric_hard_expires_at is None
+-    sql = _metadata_sql(rt)
+-    assert len(sql) == 1
+-    for forbidden in (
+-        "ciphertext",
+-        "wrapped_dek",
+-        "nonce",
+-        "encrypted_",
+-        "next_reenrollment_reminder_at",
+-        "MIN(",
+-        "e.*",
+-        "s.*",
+-        "t.*",
+-    ):
+-        assert forbidden not in sql[0]
+-    assert not any(
+-        s.lstrip().upper().startswith(("UPDATE", "INSERT", "DELETE", "COMMIT"))
+-        for s in rt.statements
++
++    await _canonical_await(
++        rt.factory, _canonical_sql(rt.factory, seed_cached_reminder, commit=True)
+     )
++
++    async def exercise() -> None:
++        rt.statements.clear()
++        result = await reader.enrollment(rt.context, enrollment)
++        assert result.enrollment_id == enrollment and result.profile_id == subject
++        assert result.state == state and result.modality == modality
++        assert result.created_at == auth._NOW and result.expires_at == auth._NOW + timedelta(
++            minutes=10
++        )
++        if child and state == "approved":
++            assert result.next_reenrollment_reminder_at == result.closed_at + timedelta(days=180)
++            assert result.biometric_hard_expires_at == result.closed_at + timedelta(days=365)
++        else:
++            assert result.next_reenrollment_reminder_at is result.biometric_hard_expires_at is None
++        sql = _metadata_sql(rt)
++        assert len(sql) == 1
++        for forbidden in (
++            "ciphertext",
++            "wrapped_dek",
++            "nonce",
++            "encrypted_",
++            "next_reenrollment_reminder_at",
++            "MIN(",
++            "e.*",
++            "s.*",
++            "t.*",
++        ):
++            assert forbidden not in sql[0]
++        assert not any(
++            s.lstrip().upper().startswith(("UPDATE", "INSERT", "DELETE", "COMMIT"))
++            for s in rt.statements
++        )
+ 
++    await _canonical_await(rt.factory, exercise())
+ 
++
++@pytest.mark.parametrize("lockout_case", ["identity_base"], indirect=True)
+ @pytest.mark.parametrize(
+     "mutation",
+     [
+@@ -769,13 +871,26 @@
+         "revoked",
+     ],
+ )
+-async def test_corrupt_approved_enrollment_unavailable(runtime: Runtime, mutation: str) -> None:
+-    rt = runtime
+-    subject = _profile(rt, "n1")
+-    enrollment, template, _ = _enrollment(rt, subject)
+-    other = _profile(rt)
+-    other_enrollment, _, other_consent = _enrollment(rt, other, child=False)
+-    with rt.engine.begin() as tx:
++async def test_corrupt_approved_enrollment_unavailable(
++    persona_metadata_runtime: Any, mutation: str
++) -> None:
++    rt = persona_metadata_runtime
++    assert importlib.util.find_spec(MODULE) is not None, "owner metadata reader is required"
++    reader = importlib.import_module(MODULE).SqlOwnerMetadataReader(
++        household_id=rt.household,
++        async_uow_factory=rt.factory,
++        clock=rt.clock,
++        keys=rt.keys,
++        authority=rt.service,
++    )
++    subject = await _canonical_await(rt.factory, _accepted_profile(rt, "n1"))
++    enrollment, template, _ = await _canonical_await(rt.factory, _accepted_enrollment(rt, subject))
++    other = await _canonical_await(rt.factory, _accepted_profile(rt))
++    other_enrollment, _, other_consent = await _canonical_await(
++        rt.factory, _accepted_enrollment(rt, other, child=False)
++    )
++
++    def corrupt(tx: Any) -> None:
+         statements = {
+             "missing": ("DELETE FROM biometric_templates WHERE id=?", (str(template),)),
+             "legacy": (
+@@ -821,15 +936,21 @@
+             ),
+         }
+         tx.exec_driver_sql(*statements[mutation])
+-    reason = (
+-        "owner_metadata_policy_unavailable"
+-        if mutation in {"inactive", "revoked"}
+-        else "owner_metadata_unavailable"
+-    )
+-    with pytest.raises(PermissionError, match=reason):
+-        await rt.reader.enrollment(rt.context, enrollment)
+ 
++    await _canonical_await(rt.factory, _canonical_sql(rt.factory, corrupt, commit=True))
+ 
++    async def exercise() -> None:
++        reason = (
++            "owner_metadata_policy_unavailable"
++            if mutation in {"inactive", "revoked"}
++            else "owner_metadata_unavailable"
++        )
++        with pytest.raises(PermissionError, match=reason):
++            await reader.enrollment(rt.context, enrollment)
++
++    await _canonical_await(rt.factory, exercise())
++
++
+ async def test_revoked_template_suppresses_both_schedule_fields(runtime: Runtime) -> None:
+     rt = runtime
+     subject = _profile(rt, "k2")

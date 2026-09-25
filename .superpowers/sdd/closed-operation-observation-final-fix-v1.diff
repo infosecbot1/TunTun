@@ -1,0 +1,250 @@
+--- before/test_closed_operation_observation.py
++++ tests/unit/privacy/test_closed_operation_observation.py
+@@ -71,13 +71,18 @@
+         await drain.wait(deadline=asyncio.get_running_loop().time() + 1)
+ 
+     waiter = asyncio.create_task(wait_for_proof())
+-    await started.wait()
+-    assert not waiter.done()
+-    if suspended:
+-        lease.resume_body()
+-    lease.finish_body()
+-    await waiter
+-    assert not tracker._waiters
++    try:
++        await started.wait()
++        assert not waiter.done()
++        if suspended:
++            lease.resume_body()
++        lease.finish_body()
++        await waiter
++        assert not tracker._waiters
++    finally:
++        if not waiter.done():
++            waiter.cancel()
++        await asyncio.gather(waiter, return_exceptions=True)
+ 
+ 
+ @pytest.mark.asyncio
+@@ -143,13 +148,18 @@
+         await global_drain.wait(deadline=asyncio.get_running_loop().time() + 1)
+ 
+     waiter = asyncio.create_task(wait_for_proof())
+-    await started.wait()
+-    lease.resume_body()
+-    lease.finish_body()
+-    turn_drain.require_drained()
+-    tracker.retire_turn(binding)
+-    await waiter
+-    assert not tracker._turns
++    try:
++        await started.wait()
++        lease.resume_body()
++        lease.finish_body()
++        turn_drain.require_drained()
++        tracker.retire_turn(binding)
++        await waiter
++        assert not tracker._turns
++    finally:
++        if not waiter.done():
++            waiter.cancel()
++        await asyncio.gather(waiter, return_exceptions=True)
+ 
+ 
+ @pytest.mark.asyncio
+@@ -226,19 +236,59 @@
+     lease.attachments.retain(retained)
+     authority.close_and_capture()
+     drain = tracker.observe_closed(authority.state_snapshot())
++    try:
++        with pytest.raises(RuntimeError, match="operation_self_join"):
++            await drain.wait(deadline=asyncio.get_running_loop().time() + 1)
++        assert not tracker._waiters
++        lease.suspend_body()
++        with pytest.raises(RuntimeError, match="operation_self_join"):
++            drain.require_not_joining(retained)  # type: ignore[arg-type]
++        assert not tracker._waiters
++        retained.set_result(None)
++        lease.resume_body()
++        lease.finish_body()
++    finally:
++        if not asyncio.Future.done(retained):
++            retained.set_result(None)
+ 
+-    with pytest.raises(RuntimeError, match="operation_self_join"):
+-        await drain.wait(deadline=asyncio.get_running_loop().time() + 1)
+-    assert not tracker._waiters
+-    lease.suspend_body()
+-    with pytest.raises(RuntimeError, match="operation_self_join"):
+-        drain.require_not_joining(retained)  # type: ignore[arg-type]
+-    assert not tracker._waiters
+-    retained.set_result(None)
+-    lease.resume_body()
+-    lease.finish_body()
+ 
++@pytest.mark.asyncio
++async def test_retained_task_rejects_global_self_join_without_waiter() -> None:
++    authority, tracker = _open_tracker()
++    binding = _admit(tracker)
++    lease = tracker.enter(binding)
++    gate = asyncio.Event()
++    drain = None
+ 
++    async def child() -> None:
++        await gate.wait()
++        assert drain is not None
++        with pytest.raises(RuntimeError, match="operation_self_join"):
++            drain.require_not_joining(asyncio.current_task())
++        assert not tracker._waiters
++        with pytest.raises(RuntimeError, match="operation_self_join"):
++            await drain.wait(deadline=asyncio.get_running_loop().time() + 1)
++        assert not tracker._waiters
++
++    task = asyncio.create_task(child())
++    try:
++        lease.attachments.retain(task)
++        lease.finish_body()
++        authority.close_and_capture()
++        drain = tracker.observe_closed(authority.state_snapshot())
++        gate.set()
++        await task
++        await asyncio.sleep(0)
++        proof = await drain.wait(deadline=asyncio.get_running_loop().time() + 1)
++        proof.require_current(tracker=tracker)
++        assert not tracker._waiters
++    finally:
++        gate.set()
++        if not task.done():
++            task.cancel()
++        await asyncio.gather(task, return_exceptions=True)
++
++
+ @pytest.mark.asyncio
+ async def test_mixed_turn_and_global_waiters_share_capacity_and_release_slots() -> None:
+     authority, tracker = _open_tracker(max_waiters=2)
+@@ -260,19 +310,25 @@
+ 
+     turn_waiter = asyncio.create_task(wait_turn())
+     global_waiter = asyncio.create_task(wait_global())
+-    for event in ready:
+-        await event.wait()
+-    assert len(tracker._waiters) == 2
+-    with pytest.raises(RuntimeError, match="operation_waiter_capacity"):
+-        await global_drain.wait(deadline=asyncio.get_running_loop().time() + 1)
+-    global_waiter.cancel()
+-    with pytest.raises(asyncio.CancelledError):
+-        await global_waiter
+-    assert len(tracker._waiters) == 1
+-    lease.resume_body()
+-    lease.finish_body()
+-    await turn_waiter
+-    assert not tracker._waiters
++    try:
++        for event in ready:
++            await event.wait()
++        assert len(tracker._waiters) == 2
++        with pytest.raises(RuntimeError, match="operation_waiter_capacity"):
++            await global_drain.wait(deadline=asyncio.get_running_loop().time() + 1)
++        global_waiter.cancel()
++        with pytest.raises(asyncio.CancelledError):
++            await global_waiter
++        assert len(tracker._waiters) == 1
++        lease.resume_body()
++        lease.finish_body()
++        await turn_waiter
++        assert not tracker._waiters
++    finally:
++        for waiter in (turn_waiter, global_waiter):
++            if not waiter.done():
++                waiter.cancel()
++        await asyncio.gather(turn_waiter, global_waiter, return_exceptions=True)
+ 
+ 
+ @pytest.mark.asyncio
+@@ -294,13 +350,18 @@
+         await drain.wait(deadline=loop.time() + 30)
+ 
+     waiter = asyncio.create_task(wait())
+-    await started.wait()
+-    waiter.cancel()
+-    with pytest.raises(asyncio.CancelledError):
+-        await waiter
+-    assert tracker._entries and not tracker._waiters
+-    lease.resume_body()
+-    lease.finish_body()
++    try:
++        await started.wait()
++        waiter.cancel()
++        with pytest.raises(asyncio.CancelledError):
++            await waiter
++        assert tracker._entries and not tracker._waiters
++        lease.resume_body()
++        lease.finish_body()
++    finally:
++        if not waiter.done():
++            waiter.cancel()
++        await asyncio.gather(waiter, return_exceptions=True)
+ 
+ 
+ @pytest.mark.asyncio
+@@ -343,13 +404,18 @@
+         await drain.wait(deadline=asyncio.get_running_loop().time() + 1)
+ 
+     waiter = asyncio.create_task(wait())
+-    await started.wait()
+-    authority.close_and_capture()
+-    lease.resume_body()
+-    lease.finish_body()
+-    with pytest.raises(PermissionError, match="observation_stale"):
+-        await waiter
+-    assert not tracker._waiters
++    try:
++        await started.wait()
++        authority.close_and_capture()
++        lease.resume_body()
++        lease.finish_body()
++        with pytest.raises(PermissionError, match="observation_stale"):
++            await waiter
++        assert not tracker._waiters
++    finally:
++        if not waiter.done():
++            waiter.cancel()
++        await asyncio.gather(waiter, return_exceptions=True)
+ 
+ 
+ def _admit_after_reopen(authority: PrivacyAuthorityStore, tracker: PrivacyOperationTracker):
+@@ -373,18 +439,23 @@
+         await drain.wait(deadline=asyncio.get_running_loop().time() + 1)
+ 
+     waiter = asyncio.create_task(wait())
+-    await started.wait()
++    try:
++        await started.wait()
+ 
+-    def transition() -> None:
+-        authority.reopen_after_verified_owner(observed)
+-        authority.close_and_capture()
++        def transition() -> None:
++            authority.reopen_after_verified_owner(observed)
++            authority.close_and_capture()
+ 
+-    await asyncio.to_thread(transition)
+-    assert not waiter.done()
+-    lease.resume_body()
+-    lease.finish_body()
+-    with pytest.raises(PermissionError, match="observation_stale"):
+-        await waiter
++        await asyncio.to_thread(transition)
++        assert not waiter.done()
++        lease.resume_body()
++        lease.finish_body()
++        with pytest.raises(PermissionError, match="observation_stale"):
++            await waiter
++    finally:
++        if not waiter.done():
++            waiter.cancel()
++        await asyncio.gather(waiter, return_exceptions=True)
+ 
+ 
+ @pytest.mark.asyncio
+

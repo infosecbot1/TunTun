@@ -1,0 +1,38 @@
+[
+  {
+    "path": "apps/core/src/tuntun_core/bootstrap/container.py",
+    "sha256": "1ba38360208414cd2000bce7343f3a7e4a3d7766ea4a346fb82617957cb0b3fa"
+  },
+  {
+    "path": "apps/core/src/tuntun_core/services/identity/consent.py",
+    "sha256": "8fbeaedf52854fbbcdbde1bcc66e4a0d02ac2600feba424a611d2057b7ddb703"
+  },
+  {
+    "path": "apps/core/src/tuntun_core/services/identity/revocation_handlers.py",
+    "sha256": "66264312cd08ede315db65d8240949a2b8d6fd14c83bc11feea7ac5b40bd3345"
+  },
+  {
+    "path": "apps/core/src/tuntun_core/services/search/route_authorization.py",
+    "sha256": "6ae3a65c514e43729bcff82c063f9a15b789e0c6c7e63660c4b05822aa9f5254"
+  },
+  {
+    "path": "tests/unit/identity/test_consent.py",
+    "sha256": "04a60d5258eaed68b1ea3865240e10fa4f45e41222cb01cbd83799deabfd4628"
+  },
+  {
+    "path": "tests/integration/search/test_search_revocation.py",
+    "sha256": "d7b943c56252fb6c7d587de7f3069dae67202d5ddb5eb9a1edadbdabc95aa2b6"
+  },
+  {
+    "path": "tests/integration/memory/test_child_memory_consent_revocation.py",
+    "sha256": "3f31dd2849bcb0133b93df7c813d6a823cd40e40e5d9d97295d1f69387a3733e"
+  },
+  {
+    "path": ".superpowers/sdd/child-memory-consent-revocation-spec.md",
+    "sha256": "a753c48f6bb4cbe1e978774898da163b9185fffff010d9b026d707a37f3355be"
+  },
+  {
+    "path": ".superpowers/sdd/child-memory-consent-revocation-plan.md",
+    "sha256": "f81ff22c488bae1dc0c16600fe8f945ccfafcfe84e1c0ed4e7a92eb93ea8fa42"
+  }
+]

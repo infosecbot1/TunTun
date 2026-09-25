@@ -1,0 +1,42 @@
+[
+  {
+    "path": "apps/admin/src/api/client.ts",
+    "sha256": "a1435bfa0b3c176ea5bd660c5421da01e215861abbfe0292aa84b7286978a84a"
+  },
+  {
+    "path": "apps/admin/src/api/owner-console-client.ts",
+    "sha256": "4a8222ebc29d304975318fea32e2a6ded61b70066fa6280b4b7de8a1613c686c"
+  },
+  {
+    "path": "apps/admin/src/api/owner-console-client.test.ts",
+    "sha256": "4f5db05754bb622d787c75a8aefa60ece7d1a2badd9f6fb8e0e925c10116766b"
+  },
+  {
+    "path": "apps/admin/src/app.tsx",
+    "sha256": "3edddc5bc1c4e1c5a98fa7a6ea6aab3d7ad92bc825c86c02a904bcc3e4f1ffff"
+  },
+  {
+    "path": "apps/admin/src/app.test.tsx",
+    "sha256": "20a177c2c944b3556c2df1e3935a6c257c2656cd3d2382e5d33bc5027e7954d5"
+  },
+  {
+    "path": "apps/admin/src/i18n.ts",
+    "sha256": "7530f886ca2a683e9041075d7a1c5aa223940843030bb5c34aa48ae53038e581"
+  },
+  {
+    "path": "tests/unit/admin/client.test.ts",
+    "sha256": "bea7a997d52f06c7fe4db07d8ada1bca21f182e31f9ad0f16af48c6b3ed8b087"
+  },
+  {
+    "path": "tests/unit/admin/client-types.ts",
+    "sha256": "aec441fcfbed7d340dd0ae29be9b0708d36a24d8b036e19741cf621db5fc3d36"
+  },
+  {
+    "path": "tests/unit/admin/owner-console-client-types.ts",
+    "sha256": "fe12a6a8b4e9bc4d012fb665f7abb94169f23bf56eafe4118e40fd603bc990a3"
+  },
+  {
+    "path": "apps/admin/src/backup-paging.tsx",
+    "sha256": "c23f9eeb4ffe7cba0a36f4989c3d2df70db3c2464c10d0f2fbcacbb7355cee5c"
+  }
+]

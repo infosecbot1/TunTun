@@ -1,0 +1,18 @@
+[
+  {
+    "path": "apps/admin/src/app.tsx",
+    "sha256": "9ed5e9f6b3c82532307d68772230a5b4b1ef0cca316a95fa79331541e8abbfd0"
+  },
+  {
+    "path": "apps/admin/src/app.test.tsx",
+    "sha256": "f4d194fbafbc79a19557e2531f7e3cee9002027adcf55e5cb7271427ccc16d01"
+  },
+  {
+    "path": "apps/admin/src/admin-root.tsx",
+    "sha256": "df3492c896b0962c59b22c9d0e04239b56c3a0259d5e62f6d171118d12087bdf"
+  },
+  {
+    "path": "apps/admin/src/admin-root.test.tsx",
+    "sha256": "0591554eb128c4cc5e75ab91b6fafc72a310f3a84cdb497a16746d403639dd05"
+  }
+]

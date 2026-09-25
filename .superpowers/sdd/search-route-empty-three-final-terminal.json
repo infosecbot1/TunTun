@@ -1,0 +1,144 @@
+{
+  "source": {
+    "caller": "1cf63951491db6f021b9d31c78b6381518f5da15c698b365fb993237fbb00cf4",
+    "probe": "f56b44f1cc8396a90523fc855764312345da5bdb525a3c5c6b1f8218ed093c71"
+  },
+  "launchRefusal": {
+    "command": "tuntun_empty_main=$(mktemp -d /private/tmp/tuntun-empty-three-main.XXXXXX) && PYTHONDONTWRITEBYTECODE=1 .venv/bin/python -c '\nimport os, signal, subprocess, sys\ndisk = os.statvfs(\".\")\nif disk.f_bavail * disk.f_frsize < 512 * 1024 * 1024:\n    raise SystemExit(\"insufficient scratch space: test not launched\")\ndef interrupted(signum, frame):\n    raise KeyboardInterrupt\nsignal.signal(signal.SIGTERM, interrupted)\nchild_env = dict(os.environ, TMPDIR=\"/private/tmp\", PYTHONDONTWRITEBYTECODE=\"1\")\nchild = subprocess.Popen(sys.argv[1:], start_new_session=True, env=child_env)\ntry:\n    result = child.wait(timeout=180)\nexcept BaseException:\n    try:\n        os.killpg(child.pid, signal.SIGKILL)\n    except ProcessLookupError:\n        pass\n    child.wait(timeout=10)\n    raise\nraise SystemExit(result)\n' .venv/bin/python -B -m pytest -q --tb=short -p no:cacheprovider --basetemp=\"$tuntun_empty_main\" 'tests/integration/search/test_search_owned_route_empty_released.py::test_owned_empty_route_is_read_only_and_fully_released' 'tests/integration/search/test_search_owned_route_empty_released.py::test_owned_already_released_unsent_route_removes_only_owned_sources' 'tests/integration/search/test_search_route_persistence.py' 'tests/integration/search/test_search_route_closing_capture_faults.py' 'tests/integration/search/test_search_owned_route_entry_faults.py::test_unowned_indexed_route_callers_fail_closed_without_mutation' 'tests/integration/search/test_search_owned_route_entry_faults.py::test_unowned_mixed_selected_set_rejects_before_first_financial_mutation' 'tests/integration/search/test_search_owned_route_entry_faults.py::test_unowned_route_guard_rejects_incomplete_status_proof_without_mutation' 'tests/integration/search/test_search_owned_route_entry_faults.py::test_privacy_revoke_rolls_back_real_earlier_deletes_on_indexed_route_guard'",
+    "chunks": [
+      {
+        "chunk_id": "8813ee",
+        "wall_time_seconds": 1.001605709,
+        "session_id": 31002,
+        "original_token_count": 0,
+        "output": ""
+      },
+      {
+        "chunk_id": "f38752",
+        "wall_time_seconds": 0.00000675,
+        "exit_code": 1,
+        "original_token_count": 12,
+        "output": "insufficient scratch space: test not launched\n"
+      }
+    ]
+  },
+  "gates": {
+    "New": {
+      "command": "tuntun_empty_new=$(mktemp -d /private/tmp/tuntun-empty-three-new.XXXXXX) && PYTHONDONTWRITEBYTECODE=1 .venv/bin/python -c '\nimport os, signal, subprocess, sys\ndisk = os.statvfs(\".\")\nif disk.f_bavail * disk.f_frsize < 512 * 1024 * 1024:\n    raise SystemExit(\"insufficient scratch space: test not launched\")\ndef interrupted(signum, frame):\n    raise KeyboardInterrupt\nsignal.signal(signal.SIGTERM, interrupted)\nchild_env = dict(os.environ, TMPDIR=\"/private/tmp\", PYTHONDONTWRITEBYTECODE=\"1\")\nchild = subprocess.Popen(sys.argv[1:], start_new_session=True, env=child_env)\ntry:\n    result = child.wait(timeout=180)\nexcept BaseException:\n    try:\n        os.killpg(child.pid, signal.SIGKILL)\n    except ProcessLookupError:\n        pass\n    child.wait(timeout=10)\n    raise\nraise SystemExit(result)\n' .venv/bin/python -B -m pytest -q --tb=short -p no:cacheprovider --basetemp=\"$tuntun_empty_new\" 'tests/integration/search/test_search_owned_route_empty_released.py::test_owned_empty_route_is_read_only_and_fully_released[rolled_back_start]'",
+      "nodes": [
+        "tests/integration/search/test_search_owned_route_empty_released.py::test_owned_empty_route_is_read_only_and_fully_released[rolled_back_start]"
+      ],
+      "chunks": [
+        {
+          "chunk_id": "acaa68",
+          "wall_time_seconds": 1.071567459,
+          "session_id": 33747,
+          "original_token_count": 0,
+          "output": ""
+        },
+        {
+          "chunk_id": "bcd4a6",
+          "wall_time_seconds": 5.001369166,
+          "session_id": 33747,
+          "original_token_count": 20,
+          "output": ".                                                                        [100%]"
+        },
+        {
+          "chunk_id": "5240ec",
+          "wall_time_seconds": 0.000007834,
+          "exit_code": 0,
+          "original_token_count": 185,
+          "output": "\n=============================== warnings summary ===============================\n.venv/lib/python3.12/site-packages/langgraph/checkpoint/base/__init__.py:17\n  /Users/smishra9/Applications/funProj/Projec_TunTun/Project_TunTun/.worktrees/live-cloud-production-composition/.venv/lib/python3.12/site-packages/langgraph/checkpoint/base/__init__.py:17: LangChainPendingDeprecationWarning: The default value of `allowed_objects` will change in a future version. Pass an explicit value (e.g., allowed_objects='messages' or allowed_objects='core') to suppress this warning.\n    from langgraph.checkpoint.serde.jsonplus import JsonPlusSerializer\n\n-- Docs: https://docs.pytest.org/en/stable/how-to/capture-warnings.html\n1 passed, 1 warning in 4.67s\n"
+        }
+      ]
+    },
+    "Main": {
+      "command": "tuntun_empty_main_retry=$(mktemp -d /private/tmp/tuntun-empty-three-main-retry.XXXXXX) && PYTHONDONTWRITEBYTECODE=1 .venv/bin/python -c '\nimport os, signal, subprocess, sys\ndisk = os.statvfs(\".\")\nif disk.f_bavail * disk.f_frsize < 512 * 1024 * 1024:\n    raise SystemExit(\"insufficient scratch space: test not launched\")\ndef interrupted(signum, frame):\n    raise KeyboardInterrupt\nsignal.signal(signal.SIGTERM, interrupted)\nchild_env = dict(os.environ, TMPDIR=\"/private/tmp\", PYTHONDONTWRITEBYTECODE=\"1\")\nchild = subprocess.Popen(sys.argv[1:], start_new_session=True, env=child_env)\ntry:\n    result = child.wait(timeout=180)\nexcept BaseException:\n    try:\n        os.killpg(child.pid, signal.SIGKILL)\n    except ProcessLookupError:\n        pass\n    child.wait(timeout=10)\n    raise\nraise SystemExit(result)\n' .venv/bin/python -B -m pytest -q --tb=short -p no:cacheprovider --basetemp=\"$tuntun_empty_main_retry\" 'tests/integration/search/test_search_owned_route_empty_released.py::test_owned_empty_route_is_read_only_and_fully_released' 'tests/integration/search/test_search_owned_route_empty_released.py::test_owned_already_released_unsent_route_removes_only_owned_sources' 'tests/integration/search/test_search_route_persistence.py' 'tests/integration/search/test_search_route_closing_capture_faults.py' 'tests/integration/search/test_search_owned_route_entry_faults.py::test_unowned_indexed_route_callers_fail_closed_without_mutation' 'tests/integration/search/test_search_owned_route_entry_faults.py::test_unowned_mixed_selected_set_rejects_before_first_financial_mutation' 'tests/integration/search/test_search_owned_route_entry_faults.py::test_unowned_route_guard_rejects_incomplete_status_proof_without_mutation' 'tests/integration/search/test_search_owned_route_entry_faults.py::test_privacy_revoke_rolls_back_real_earlier_deletes_on_indexed_route_guard'",
+      "nodes": [
+        "tests/integration/search/test_search_owned_route_empty_released.py::test_owned_empty_route_is_read_only_and_fully_released",
+        "tests/integration/search/test_search_owned_route_empty_released.py::test_owned_already_released_unsent_route_removes_only_owned_sources",
+        "tests/integration/search/test_search_route_persistence.py",
+        "tests/integration/search/test_search_route_closing_capture_faults.py",
+        "tests/integration/search/test_search_owned_route_entry_faults.py::test_unowned_indexed_route_callers_fail_closed_without_mutation",
+        "tests/integration/search/test_search_owned_route_entry_faults.py::test_unowned_mixed_selected_set_rejects_before_first_financial_mutation",
+        "tests/integration/search/test_search_owned_route_entry_faults.py::test_unowned_route_guard_rejects_incomplete_status_proof_without_mutation",
+        "tests/integration/search/test_search_owned_route_entry_faults.py::test_privacy_revoke_rolls_back_real_earlier_deletes_on_indexed_route_guard"
+      ],
+      "chunks": [
+        {
+          "chunk_id": "c186c2",
+          "wall_time_seconds": 1.001773292,
+          "session_id": 3107,
+          "original_token_count": 0,
+          "output": ""
+        },
+        {
+          "chunk_id": "d9d8a5",
+          "wall_time_seconds": 10.00214525,
+          "session_id": 3107,
+          "original_token_count": 2,
+          "output": "........"
+        },
+        {
+          "chunk_id": "ae3067",
+          "wall_time_seconds": 10.00197025,
+          "session_id": 3107,
+          "original_token_count": 2,
+          "output": "....."
+        },
+        {
+          "chunk_id": "bd5e1e",
+          "wall_time_seconds": 9.463955541,
+          "exit_code": 0,
+          "original_token_count": 205,
+          "output": "...........                                                 [100%]\n=============================== warnings summary ===============================\n.venv/lib/python3.12/site-packages/langgraph/checkpoint/base/__init__.py:17\n  /Users/smishra9/Applications/funProj/Projec_TunTun/Project_TunTun/.worktrees/live-cloud-production-composition/.venv/lib/python3.12/site-packages/langgraph/checkpoint/base/__init__.py:17: LangChainPendingDeprecationWarning: The default value of `allowed_objects` will change in a future version. Pass an explicit value (e.g., allowed_objects='messages' or allowed_objects='core') to suppress this warning.\n    from langgraph.checkpoint.serde.jsonplus import JsonPlusSerializer\n\n-- Docs: https://docs.pytest.org/en/stable/how-to/capture-warnings.html\n24 passed, 1 warning in 86.32s (0:01:26)\n"
+        }
+      ]
+    },
+    "Regression": {
+      "command": "tuntun_empty_reg=$(mktemp -d /private/tmp/tuntun-empty-three-regression.XXXXXX) && PYTHONDONTWRITEBYTECODE=1 .venv/bin/python -c '\nimport os, signal, subprocess, sys\ndisk = os.statvfs(\".\")\nif disk.f_bavail * disk.f_frsize < 512 * 1024 * 1024:\n    raise SystemExit(\"insufficient scratch space: test not launched\")\ndef interrupted(signum, frame):\n    raise KeyboardInterrupt\nsignal.signal(signal.SIGTERM, interrupted)\nchild_env = dict(os.environ, TMPDIR=\"/private/tmp\", PYTHONDONTWRITEBYTECODE=\"1\")\nchild = subprocess.Popen(sys.argv[1:], start_new_session=True, env=child_env)\ntry:\n    result = child.wait(timeout=180)\nexcept BaseException:\n    try:\n        os.killpg(child.pid, signal.SIGKILL)\n    except ProcessLookupError:\n        pass\n    child.wait(timeout=10)\n    raise\nraise SystemExit(result)\n' .venv/bin/python -B -m pytest -q --tb=short -p no:cacheprovider --basetemp=\"$tuntun_empty_reg\" 'tests/integration/search/test_search_status_route_policy.py' 'tests/integration/search/test_search_status_answer_path.py' 'tests/integration/search/test_search_status_answer_components.py'",
+      "nodes": [
+        "tests/integration/search/test_search_status_route_policy.py",
+        "tests/integration/search/test_search_status_answer_path.py",
+        "tests/integration/search/test_search_status_answer_components.py"
+      ],
+      "chunks": [
+        {
+          "chunk_id": "b198ec",
+          "wall_time_seconds": 1.001050125,
+          "session_id": 43747,
+          "original_token_count": 0,
+          "output": ""
+        },
+        {
+          "chunk_id": "459345",
+          "wall_time_seconds": 5.001880041,
+          "session_id": 43747,
+          "original_token_count": 2,
+          "output": "......"
+        },
+        {
+          "chunk_id": "7859c2",
+          "wall_time_seconds": 10.001756958,
+          "session_id": 43747,
+          "original_token_count": 5,
+          "output": "...................."
+        },
+        {
+          "chunk_id": "4e75e2",
+          "wall_time_seconds": 10.00108625,
+          "session_id": 43747,
+          "original_token_count": 2,
+          "output": "....."
+        },
+        {
+          "chunk_id": "576f10",
+          "wall_time_seconds": 0.000007459,
+          "exit_code": 0,
+          "original_token_count": 200,
+          "output": ".....                                     [100%]\n=============================== warnings summary ===============================\n.venv/lib/python3.12/site-packages/langgraph/checkpoint/base/__init__.py:17\n  /Users/smishra9/Applications/funProj/Projec_TunTun/Project_TunTun/.worktrees/live-cloud-production-composition/.venv/lib/python3.12/site-packages/langgraph/checkpoint/base/__init__.py:17: LangChainPendingDeprecationWarning: The default value of `allowed_objects` will change in a future version. Pass an explicit value (e.g., allowed_objects='messages' or allowed_objects='core') to suppress this warning.\n    from langgraph.checkpoint.serde.jsonplus import JsonPlusSerializer\n\n-- Docs: https://docs.pytest.org/en/stable/how-to/capture-warnings.html\n36 passed, 1 warning in 86.90s (0:01:26)\n"
+        }
+      ]
+    }
+  }
+}

@@ -1,0 +1,13 @@
+{
+  "modelPath": "/private/tmp/tuntun-views-concurrency.dzudZp/model-deadline.py",
+  "modelSHA256": "d7f0992fea166e539352e8a3ce07ec0d2b08d3f58182d2c61b1f66341cc6f176",
+  "proposalSHA256": "a08a263be8d4dc3cb9bc6fbe75c7e72b1266387bd1b1f383d95077ff3f3b3c45",
+  "result": {
+    "chunk_id": "ce75d4",
+    "wall_time_seconds": 0.588522833,
+    "exit_code": 0,
+    "original_token_count": 297,
+    "output": "PASS normal denial\nPASS unexpected return\nPASS unexpected operation\nPASS reader cancellation\nPASS entered wait failure\nPASS boundary patch failure\nPASS boundary PermissionError is not reader denial\nPASS controller cancellation during completion\nPASS expected denial plus proof failure\nPASS settlement PermissionError is not reader denial\nPASS unexpected operation plus proof failure\nPASS unexpected return plus proof failure\nPASS controller operation and proof failure\nPASS second interruption during settlement\nPASS settlement interruption without controller\nPASS operation plus settlement interruption\nPASS unresolved retained child\nPASS reader failure before entered\nPASS reader construction failure\nPASS operation emerges during settlement\nPASS operation during settlement plus proof failure\nPASS controller plus pre-retention settlement fault\nPASS controller operation plus pre-retention settlement fault\nPASS expected denial plus pre-retention settlement fault\nPASS unexpected operation plus pre-retention settlement fault\nPASS entered timeout\nPASS: 26 exact-controller/actual-worker-and-preexit-helper real-asyncio models; no native, canonical outer-timeout, or authority coverage\n"
+  },
+  "scope": "26 source-extracted exact-controller/actual-worker/preexit-helper real-asyncio models; fake original/reader, injected proof/wait/lookup faults. Not native/canonical outer/repeated real cancellation."
+}

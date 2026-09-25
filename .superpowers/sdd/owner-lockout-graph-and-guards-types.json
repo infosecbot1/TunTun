@@ -1,0 +1,1 @@
+{"chunk_id":"0682b7","wall_time_seconds":0.000006709,"exit_code":1,"original_token_count":61,"output":"apps/core/src/tuntun_core/adapters/sqlcipher/owner_lockout_repositories.py:1248: error: \"str\" not callable  [operator]\npyproject.toml: note: unused section(s): module = ['LocalAuthentication']\nFound 1 error in 1 file (checked 14 source files)\n"}

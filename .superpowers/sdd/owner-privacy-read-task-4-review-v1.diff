@@ -1,0 +1,924 @@
+Owner Privacy read Task 4 review package
+Uncommitted before-relative diff; preserves prior dirty work.
+Base and HEAD: f779ee813929fdcf142d4adc681d2704c83f3a09
+
+diff --git a/apps/admin/src/app.tsx b/apps/admin/src/app.tsx
+index 514c33d..cf9aeff 100644
+--- a/apps/admin/src/app.tsx
++++ b/apps/admin/src/app.tsx
+@@ -33,20 +33,21 @@ import {
+ } from "./i18n";
+ import {LanguageControl} from "./language-control";
+ import {BudgetStatusCard, ProviderStatusCards} from "./provider-budget-cards";
+ import {AccessStatusCard, OfflineStatusCard, ReachyStatusCard} from "./operational-status-cards";
+ import {
+   BackupPagingController,
+   type BackupPagingView,
+ } from "./backup-paging";
+ import {ProfileLifecyclePanel, type ProfileLifecycleClient} from "./profile-lifecycle";
+ import {ProfileConsentPanel, type ProfileConsentClient} from "./profile-consents";
++import {privacyEffectMessageKey} from "./privacy-effect-messages";
+ import "./styles/global.css";
+ 
+ export type {ManagementViews} from "./api/owner-console-client";
+ 
+ type RouteId =
+   | "home"
+   | "family"
+   | "approvals"
+   | "people-identity"
+   | "memory"
+@@ -492,21 +493,25 @@ function AppSession({
+       .then(() => {
+         if (current()) {
+           setStatusNotice({kind: "message", key: "status.coreEvidenceLoaded"});
+         }
+       })
+       .catch(() => {
+         if (current()) {
+           setStatusNotice({kind: "message", key: "status.overviewUnavailable"});
+         }
+       });
+-    for (const key of routeManagementResourceKeys[route]) {
++    const requestedKeys = new Set<ManagementKey>([
++      "privacy",
++      ...routeManagementResourceKeys[route],
++    ]);
++    for (const key of requestedKeys) {
+       if (initialManagementViews[key] !== undefined && !invalidatedInitialViewsRef.current.has(key)) {
+         continue;
+       }
+       void adminClient
+         .read(key)
+         .then((data) => {
+           if (!current()) return;
+           setManagement((current) => ({
+             ...current,
+             [key]: {data, status: "ready"},
+@@ -2297,40 +2302,44 @@ function PrivacyAccessView({
+         <AccessStatusCard access={access.data} locale={locale} t={t} />
+       )}
+       <ResourceMessage resources={[privacy]} t={t} />
+       {privacy.status === "ready" && privacy.data !== null && (
+         <div className="management-stack">
+           <div className="system-list">
+             {planes.map((plane) => (
+               <div key={plane.label}>
+                 <span>{plane.label}</span>
+                 <strong>{plane.value}</strong>
++                {plane.detail !== undefined && <p>{plane.detail}</p>}
+               </div>
+             ))}
+           </div>
++          {planes.some((plane) => plane.detail !== undefined) && (
++            <p className="muted-copy">{t("privacyEffect.currentProcessDisclosure")}</p>
++          )}
+           <p className="muted-copy">
+             {t("privacyAccess.missing", {
+               items:
+                 privacy.data.missing_acknowledgements.length === 0
+                   ? t("common.none")
+                   : privacy.data.missing_acknowledgements.join(", "),
+             })}
+           </p>
+           {!writeControlsAvailable && (
+             <p className="unavailable-state">{t("shell.writeUnavailable")}</p>
+           )}
+           {ready && writeControlsAvailable && (
+             <div className="action-row">
+               {deactivateAvailable && (
+                 <button
+                   type="button"
+-                  disabled={!actionAuthorityFresh || privacy.data.state === "inactive"}
++                  disabled={!actionAuthorityFresh || !privacyAuthorityRevoked(privacy.data)}
+                   onClick={() => {
+                     void onRunMutation({
+                       action: t("action.deactivateShield"),
+                       method: "POST",
+                       path: "/api/v1/privacy/deactivate",
+                       payload: {},
+                     });
+                   }}
+                 >
+                   {t("action.deactivateShield")}
+@@ -2867,53 +2876,79 @@ function privacyActivationStatusKey(privacy: ApiPrivacyView): MessageKey {
+   if (privacy.state === "failed_local_authority") {
+     return "privacy.activationFailed";
+   }
+   return "privacy.activationInactive";
+ }
+ 
+ function privacyPlaneRows(
+   privacy: ApiPrivacyView,
+   locale: Locale,
+   t: Translate,
+-): Array<{label: string; value: string}> {
++): Array<{detail?: string; label: string; value: string}> {
+   const privacyWithOptionalEffects = privacy as ApiPrivacyView & {
+     privacy_effects?: unknown;
+   };
+   const effects = isCanonicalPrivacyEffectRegistry(
+     privacyWithOptionalEffects.privacy_effects,
+   )
+     ? privacy.privacy_effects
+     : [];
++  if (privacy.state === "inactive" && effects.length === 0) {
++    return [
++      {
++        label: t("privacyAccess.planeShieldMode"),
++        value: privacyStateLabel(privacy.state, t),
++      },
++      {
++        label: t("privacyAccess.planeTimer"),
++        value: formatTimestamp(locale, privacy.updated_at),
++      },
++    ];
++  }
+   if (effects.length === 0) {
+     return [
+       {
+         label: t("privacyAccess.effectsUnavailable"),
+         value: t("privacyAccess.failClosed"),
+       },
+     ];
+   }
+   return [
+     ...effects.map((effect) => ({
++      detail: t(privacyEffectMessageKey(effect)),
+       label: privacyEffectLabel(effect.effect_id, t),
+       value: privacyEffectStateLabel(effect.state, t),
+     })),
+     {
+       label: t("privacyAccess.planeShieldMode"),
+-      value: privacy.state,
++      value: privacyStateLabel(privacy.state, t),
+     },
+     {
+       label: t("privacyAccess.planeTimer"),
+       value: formatTimestamp(locale, privacy.updated_at),
+     },
+   ];
+ }
+ 
++function privacyStateLabel(state: ApiPrivacyView["state"], t: Translate): string {
++  switch (state) {
++    case "active":
++      return t("privacyAccess.stateActive");
++    case "degraded_local_blocked":
++      return t("privacyAccess.stateDegradedLocalBlocked");
++    case "failed_local_authority":
++      return t("privacyAccess.stateFailedLocalAuthority");
++    case "inactive":
++      return t("privacyAccess.stateInactive");
++  }
++}
++
+ function privacyEffectLabel(effectId: ApiPrivacyView["privacy_effects"][number]["effect_id"], t: Translate): string {
+   switch (effectId) {
+     case "p1.conversation_capture":
+       return t("privacyEffect.p1");
+     case "p2.tuntun_home_dispatch":
+       return t("privacyEffect.p2");
+     case "p3.camera_outcomes":
+       return t("privacyEffect.p3");
+     case "p4.room_media_display":
+       return t("privacyEffect.p4");
+
+diff --git a/apps/admin/src/app.test.tsx b/apps/admin/src/app.test.tsx
+index e434929..8dc40f1 100644
+--- a/apps/admin/src/app.test.tsx
++++ b/apps/admin/src/app.test.tsx
+@@ -217,20 +217,70 @@ function privacyAccessViews(): Partial<ManagementViews> {
+       edge_acknowledged: false,
+       local_authority_closed: false,
+       missing_acknowledgements: [],
+       privacy_effects: [],
+       state: "inactive",
+       updated_at: "2026-08-27T09:00:00Z",
+     },
+   };
+ }
+ 
++function projectedPrivacyView(
++  options: {
++    complete?: boolean;
++    origin?: "activation_close" | "initial_closed";
++  } = {},
++): ManagementViews["privacy"] {
++  const complete = options.complete ?? true;
++  const origin = options.origin ?? "initial_closed";
++  const p1Code = origin === "initial_closed"
++    ? complete
++      ? "privacy_initial_closed_acknowledged"
++      : "privacy_initial_closed_ack_incomplete"
++    : complete
++      ? "privacy_activation_close_acknowledged"
++      : "privacy_activation_close_ack_incomplete";
++  const effect = (
++    effect_id: ManagementViews["privacy"]["privacy_effects"][number]["effect_id"],
++    reason_code: string,
++    state: ManagementViews["privacy"]["privacy_effects"][number]["state"] = "unverified",
++  ): ManagementViews["privacy"]["privacy_effects"][number] => ({
++    acknowledged_at: state === "acknowledged" ? "2026-09-21T09:00:02Z" : null,
++    authority_revoked_at: "2026-09-21T09:00:00Z",
++    controller: "core",
++    deadline_at: null,
++    effect_id,
++    physically_verified_at: null,
++    privacy_generation: 42,
++    reason_code,
++    safe_message_id: reason_code,
++    state,
++    stop_requested_at: state === "acknowledged" ? "2026-09-21T09:00:01Z" : null,
++  });
++  return {
++    edge_acknowledged: complete,
++    local_authority_closed: true,
++    missing_acknowledgements: complete ? [] : ["llm"],
++    privacy_effects: [
++      effect("p1.conversation_capture", p1Code, complete ? "acknowledged" : "unverified"),
++      effect("p2.tuntun_home_dispatch", "privacy_home_dispatch_not_installed"),
++      effect("p3.camera_outcomes", "privacy_camera_outcomes_not_installed"),
++      effect("p4.room_media_display", "privacy_room_media_not_installed"),
++      effect("p5.private_ai_desktop_robot", "privacy_private_ai_desktop_robot_not_installed"),
++      effect("p6.remote_plugin", "privacy_remote_plugin_not_installed"),
++      effect("shared_display_projection", "privacy_shared_display_not_installed"),
++    ],
++    state: complete ? "active" : "degraded_local_blocked",
++    updated_at: "2026-09-21T09:00:03Z",
++  };
++}
++
+ function profileList(label = "Owner profile"): ManagementViews["profiles"] {
+   return {
+     next_cursor: null,
+     profiles: [{
+       active: true,
+       consent_health: "ok",
+       display_label: label,
+       profile_class: "adult",
+       profile_id: "018f6d41-7b0d-7bb7-8c2a-64e7cbf2588f",
+       updated_at: "2026-09-20T09:00:00Z",
+@@ -2108,20 +2158,298 @@ describe("App", () => {
+         }}
+       />,
+     );
+     fireEvent.click(screen.getByRole("link", {name: "Privacy & access"}));
+     expect(
+       screen.getByText("Privacy effects unavailable - Core did not provide independent status."),
+     ).toBeVisible();
+     expect(screen.queryByText("new cloud egress blocked by local authority")).not.toBeInTheDocument();
+   });
+ 
++  it.each([
++    [
++      "en",
++      "Privacy & access",
++      "Core started with local privacy authority closed. Component acknowledgement observations are incomplete; physical stopping is not verified. Already-sent provider requests cannot be recalled; delivery after disconnect may be unverified.",
++      "Remote-plugin control is not installed. Recorded VPN-provider metadata and already-rendered plugin results cannot be recalled; independent remote sessions may continue.",
++      "Core reports current process-wide observations. The authority time records local denial, not a downstream stop.",
++    ],
++    [
++      "hi",
++      "गोपनीयता और पहुंच",
++      "Core बंद स्थानीय गोपनीयता अधिकार के साथ शुरू हुआ। घटकों की स्वीकृति के अवलोकन अधूरे हैं; भौतिक रोक सत्यापित नहीं है। प्रदाता को भेजे गए अनुरोध वापस नहीं लिए जा सकते; कनेक्शन टूटने पर आदेश पहुंचने की पुष्टि नहीं हो सकती।",
++      "दूरस्थ प्लगइन नियंत्रण स्थापित नहीं है। दर्ज VPN प्रदाता मेटाडेटा और पहले दिखाए गए प्लगइन परिणाम वापस नहीं लिए जा सकते; स्वतंत्र दूरस्थ सत्र जारी रह सकते हैं।",
++      "Core वर्तमान प्रक्रिया के अवलोकन दिखाता है। अधिकार समय स्थानीय रोक दर्ज करता है, किसी अगले घटक की रोक नहीं।",
++    ],
++  ] as const)(
++    "renders bounded startup and absent-capability diagnostics in %s",
++    (locale, routeName, startupDetail, remoteDetail, disclosure) => {
++      render(
++        <App
++          locale={locale}
++          initialManagementViews={{
++            ...privacyAccessViews(),
++            privacy: projectedPrivacyView({complete: false}),
++          }}
++        />,
++      );
++      fireEvent.click(screen.getByRole("link", {name: routeName}));
++
++      expect(screen.getByText(startupDetail)).toBeVisible();
++      expect(screen.getByText(remoteDetail)).toBeVisible();
++      expect(screen.getByText(disclosure)).toBeVisible();
++      if (locale === "en") {
++        for (const detail of [
++          "Tuntun Home dispatch control is not installed. Physical switches, vendor controls and independent home automations continue; already-dispatched effects are not undone.",
++          "Camera-outcome control is not installed. Independent recorders, camera storage and existing exports remain under their separate controls.",
++          "Room-media display control is not installed. Independently controlled or already-playing music may continue.",
++          "Later-phase private AI, desktop and advanced robot control is not installed. Prior data transfers and writes are not undone; software acknowledgement does not replace a robot's local watchdog or physical emergency stop. Phase 1 Reachy observations are in conversation capture.",
++          "Shared-display projection control is not installed. A disconnected screen may retain pixels until local expiry or reboot; the owner may need to act at the screen.",
++        ]) {
++          expect(screen.getByText(detail)).toBeVisible();
++        }
++        expect(screen.queryByText(/Phase 1 Reachy.*not installed/iu)).toBeNull();
++        expect(screen.queryByText("physically verified")).toBeNull();
++      }
++    },
++  );
++
++  it("uses a neutral fallback for a mismatched server message and never renders it", () => {
++    const privacy = projectedPrivacyView();
++    privacy.privacy_effects[0] = {
++      ...privacy.privacy_effects[0],
++      safe_message_id: "HOSTILE owner activation physically complete",
++    };
++    render(
++      <App initialManagementViews={{...privacyAccessViews(), privacy}} />,
++    );
++    fireEvent.click(screen.getByRole("link", {name: "Privacy & access"}));
++
++    expect(screen.getByText(
++      "Privacy details are unavailable; no additional effect is verified.",
++    )).toBeVisible();
++    expect(screen.queryByText(/HOSTILE|owner activation physically complete/u)).toBeNull();
++  });
++
++  it("baseline-loads Privacy once on Home and projects known closed authority globally", async () => {
++    const privacy = projectedPrivacyView();
++    const readMock = vi.fn(async (key: keyof ManagementViews | "overview") => {
++      if (key === "privacy") return privacy;
++      return {};
++    });
++    const read = readMock as unknown as AdminClient["read"];
++    render(
++      <App
++        adminClient={{isAuthenticated: vi.fn(() => true), read}}
++        initialCapabilities={writeCapabilities(["/api/v1/privacy/activate"])}
++      />,
++    );
++
++    expect(await screen.findByText("Privacy Shield authority is active; downstream stops remain separate facts.")).toBeVisible();
++    expect(screen.getByRole("button", {name: "Shield already active"})).toBeDisabled();
++    await waitFor(() => {
++      expect(readMock.mock.calls.filter(([key]) => key === "privacy")).toHaveLength(1);
++    });
++  });
++
++  it("projects a degraded baseline Privacy read as closed authority without promoting effects", async () => {
++    const read = vi.fn(async (key: keyof ManagementViews | "overview") => {
++      if (key === "privacy") return projectedPrivacyView({complete: false});
++      return {};
++    }) as unknown as AdminClient["read"];
++    render(
++      <App
++        adminClient={{isAuthenticated: vi.fn(() => true), read}}
++        initialCapabilities={writeCapabilities(["/api/v1/privacy/activate"])}
++      />,
++    );
++
++    expect(await screen.findByText("Privacy Shield authority is active; downstream stops remain separate facts.")).toBeVisible();
++    expect(screen.getByRole("button", {name: "Shield already active"})).toBeDisabled();
++    fireEvent.click(screen.getByRole("link", {name: "Privacy & access"}));
++    expect(screen.getByText("Missing acknowledgements: llm")).toBeVisible();
++    expect(screen.getAllByText("unverified").length).toBeGreaterThanOrEqual(1);
++    expect(screen.queryByText("physically verified")).toBeNull();
++  });
++
++  it("keeps activation-close diagnostic copy actor-neutral", () => {
++    render(
++      <App
++        initialManagementViews={{
++          ...privacyAccessViews(),
++          privacy: projectedPrivacyView({origin: "activation_close"}),
++        }}
++      />,
++    );
++    fireEvent.click(screen.getByRole("link", {name: "Privacy & access"}));
++    expect(screen.getByText(
++      "Privacy activation closed local privacy authority. All nine component acknowledgements were observed; physical stopping is not verified. Already-sent provider requests cannot be recalled; delivery after disconnect may be unverified.",
++    )).toBeVisible();
++    expect(screen.queryByText(/owner (?:activated|activation)/iu)).toBeNull();
++  });
++
++  it("deduplicates the baseline Privacy read on the Privacy route", async () => {
++    window.history.replaceState(null, "", "/#/privacy");
++    const readMock = vi.fn(async (key: keyof ManagementViews | "overview") => {
++      if (key === "privacy") return projectedPrivacyView();
++      return {};
++    });
++    const read = readMock as unknown as AdminClient["read"];
++    render(
++      <App
++        adminClient={{isAuthenticated: vi.fn(() => true), read}}
++        initialCapabilities={readOnlyCapabilities()}
++      />,
++    );
++
++    expect(await screen.findByText("Tuntun authority is revoked for new capture and egress; independent continuations remain separately labelled.")).toBeVisible();
++    expect(readMock.mock.calls.filter(([key]) => key === "privacy")).toHaveLength(1);
++  });
++
++  it("keeps capability-authorized activation available while Privacy is loading or rejected", async () => {
++    const privacyRead = deferred<ManagementViews["privacy"]>();
++    const read = vi.fn((key: keyof ManagementViews | "overview") => {
++      if (key === "privacy") return privacyRead.promise;
++      return Promise.resolve({});
++    }) as unknown as AdminClient["read"];
++    const activatePrivacyShield = vi.fn().mockResolvedValue(projectedPrivacyView());
++    const view = render(
++      <App
++        adminClient={{
++          activatePrivacyShield,
++          isAuthenticated: vi.fn(() => true),
++          read,
++        }}
++        initialCapabilities={writeCapabilities(["/api/v1/privacy/activate"])}
++      />,
++    );
++
++    expect(screen.getByRole("button", {name: "Activate Privacy Shield"})).toBeEnabled();
++    await act(async () => privacyRead.reject(new Error("privacy unavailable")));
++    expect(screen.getByRole("button", {name: "Activate Privacy Shield"})).toBeEnabled();
++
++    view.rerender(
++      <App
++        adminClient={{
++          activatePrivacyShield,
++          isAuthenticated: vi.fn(() => true),
++          read: neverRead(),
++        }}
++        initialCapabilities={readOnlyCapabilities()}
++      />,
++    );
++    expect(screen.getByRole("button", {name: "Privacy Shield unavailable"})).toBeDisabled();
++  });
++
++  it("renders a legitimate inactive empty registry without missing-telemetry wording", () => {
++    render(<App initialManagementViews={privacyAccessViews()} />);
++    fireEvent.click(screen.getByRole("link", {name: "Privacy & access"}));
++
++    expect(screen.getAllByText("inactive").length).toBeGreaterThanOrEqual(1);
++    expect(screen.queryByText("Privacy effects unavailable - Core did not provide independent status.")).toBeNull();
++    expect(screen.queryByText("fail closed")).toBeNull();
++  });
++
++  it("does not fetch Privacy before authentication", () => {
++    const read = vi.fn() as unknown as AdminClient["read"];
++    render(
++      <App
++        adminClient={{isAuthenticated: vi.fn(() => false), read}}
++        initialCapabilities={readOnlyCapabilities()}
++      />,
++    );
++    expect(read).not.toHaveBeenCalled();
++  });
++
++  it("ignores a stale baseline Privacy result after route invalidation", async () => {
++    const firstPrivacy = deferred<ManagementViews["privacy"]>();
++    const secondPrivacy = deferred<ManagementViews["privacy"]>();
++    let privacyCalls = 0;
++    const read = vi.fn((key: keyof ManagementViews | "overview") => {
++      if (key === "privacy") {
++        privacyCalls += 1;
++        return privacyCalls === 1 ? firstPrivacy.promise : secondPrivacy.promise;
++      }
++      return Promise.resolve({});
++    }) as unknown as AdminClient["read"];
++    render(
++      <App
++        adminClient={{
++          activatePrivacyShield: vi.fn(),
++          isAuthenticated: vi.fn(() => true),
++          read,
++        }}
++        initialCapabilities={writeCapabilities(["/api/v1/privacy/activate"])}
++      />,
++    );
++    fireEvent.click(screen.getByRole("link", {name: "Privacy"}));
++    await waitFor(() => expect(privacyCalls).toBe(2));
++
++    await act(async () => secondPrivacy.resolve(privacyAccessViews().privacy!));
++    expect(screen.getByRole("button", {name: "Activate Privacy Shield"})).toBeEnabled();
++    await act(async () => firstPrivacy.resolve(projectedPrivacyView()));
++    expect(screen.getByRole("button", {name: "Activate Privacy Shield"})).toBeEnabled();
++    expect(screen.queryByRole("button", {name: "Shield already active"})).toBeNull();
++  });
++
++  it("requires known closed authority before enabling deactivation", async () => {
++    window.history.replaceState(null, "", "/#/privacy-access");
++    const failedPrivacy: ManagementViews["privacy"] = {
++      edge_acknowledged: false,
++      local_authority_closed: false,
++      missing_acknowledgements: ["reachy"],
++      privacy_effects: [],
++      state: "failed_local_authority",
++      updated_at: "2026-09-21T09:00:03Z",
++    };
++    const subscribeStatusEvents: NonNullable<AdminClient["subscribeStatusEvents"]> = (listener) => {
++      listener(freshStatus());
++      return () => undefined;
++    };
++    render(
++      <App
++        adminClient={{
++          isAuthenticated: vi.fn(() => true),
++          read: neverRead(),
++          subscribeStatusEvents,
++        }}
++        initialCapabilities={writeCapabilities(
++          ["/api/v1/privacy/deactivate"],
++          ["/api/v1/status/events"],
++        )}
++        initialManagementViews={{...privacyAccessViews(), privacy: failedPrivacy}}
++      />,
++    );
++
++    expect(await screen.findByRole("button", {name: "Deactivate shield"})).toBeDisabled();
++
++    cleanup();
++    render(
++      <App
++        adminClient={{
++          isAuthenticated: vi.fn(() => true),
++          read: neverRead(),
++          subscribeStatusEvents,
++        }}
++        initialCapabilities={writeCapabilities(
++          ["/api/v1/privacy/deactivate"],
++          ["/api/v1/status/events"],
++        )}
++        initialManagementViews={{
++          ...privacyAccessViews(),
++          privacy: projectedPrivacyView(),
++        }}
++      />,
++    );
++    expect(await screen.findByRole("button", {name: "Deactivate shield"})).toBeEnabled();
++  });
++
+   it("renders the composed passkey inventory with safe empty and capability states", () => {
+     window.history.replaceState(null, "", "/#/privacy-access");
+     render(
+       <App
+         initialManagementViews={{
+           ...privacyAccessViews(),
+           passkeys: {
+             passkeys: [
+               {
+                 capability: "owner_admin",
+@@ -2589,20 +2917,23 @@ describe("App", () => {
+         overviewCalls += 1;
+         if (failOverview) throw new Error("non-backup transport failed");
+         return response({
+           active_profile_count: 0,
+           consent_health: "ok",
+           generated_at: "2026-09-20T09:00:00Z",
+           pending_operation_count: 0,
+           profile_count: 0,
+         });
+       }
++      if (url.pathname === "/api/v1/privacy") {
++        return response(privacyAccessViews().privacy);
++      }
+       throw new Error(`unexpected URL ${url}`);
+     });
+     const client = createAdminApiClient({
+       baseOrigin: "http://127.0.0.1:4173",
+       fetch: fetchImpl,
+       initialSession: authenticatedSession(),
+       signProof: async () => "proof.signature",
+     });
+     render(
+       <App
+
+diff --git a/apps/admin/src/i18n.ts b/apps/admin/src/i18n.ts
+index 6a5ec8a..1e7745e 100644
+--- a/apps/admin/src/i18n.ts
++++ b/apps/admin/src/i18n.ts
+@@ -284,36 +284,52 @@ const englishMessages = {
+   "privacyAccess.passkeys": "Owner passkeys",
+   "privacyAccess.passkeysEmpty": "No passkeys returned by Core.",
+   "privacyAccess.planeCamera": "Reachy camera processing",
+   "privacyAccess.planeCloud": "Cloud egress",
+   "privacyAccess.planeMicrophone": "Microphone capture",
+   "privacyAccess.planeRecorder": "Recorder continuations",
+   "privacyAccess.planeRemote": "Remote sessions",
+   "privacyAccess.planeRetention": "Durable retention",
+   "privacyAccess.planeShieldMode": "Privacy Shield mode",
+   "privacyAccess.planeTimer": "Privacy timer",
++  "privacyAccess.stateActive": "active",
++  "privacyAccess.stateDegradedLocalBlocked": "degraded - local authority closed",
++  "privacyAccess.stateFailedLocalAuthority": "failed local authority",
++  "privacyAccess.stateInactive": "inactive",
+   "privacyAccess.valueCameraBlocked": "Tuntun camera processing authority revoked",
+   "privacyAccess.valueCameraUnverified": "stop unverified at Reachy",
+   "privacyAccess.valueCloudBlocked": "new cloud egress blocked by local authority",
+   "privacyAccess.valueMicrophoneBlocked": "new capture blocked by local authority",
+   "privacyAccess.valueNotBlocked": "not blocked by Privacy Shield",
+   "privacyAccess.valueRecorder": "independent recorder may continue",
+   "privacyAccess.valueRetention": "continues under retention policy",
+   "privacyControl.activeButton": "Shield already active",
+   "privacyControl.activate": "Activate Privacy Shield",
+   "privacyControl.connect": "Connect Core to activate",
+   "privacyControl.pending": "Activating...",
+   "privacyControl.region": "Privacy Shield control",
+   "privacyControl.titleActive": "Privacy Shield active",
+   "privacyControl.titleInactive": "Privacy Shield not confirmed",
+   "privacyControl.unavailable": "Privacy Shield unavailable",
+   "privacyEffect.p1": "Conversation capture",
++  "privacyEffect.activationCloseAcknowledged": "Privacy activation closed local privacy authority. All nine component acknowledgements were observed; physical stopping is not verified. Already-sent provider requests cannot be recalled; delivery after disconnect may be unverified.",
++  "privacyEffect.activationCloseIncomplete": "Privacy activation closed local privacy authority. Component acknowledgement observations are incomplete; physical stopping is not verified. Already-sent provider requests cannot be recalled; delivery after disconnect may be unverified.",
++  "privacyEffect.cameraOutcomesNotInstalled": "Camera-outcome control is not installed. Independent recorders, camera storage and existing exports remain under their separate controls.",
++  "privacyEffect.currentProcessDisclosure": "Core reports current process-wide observations. The authority time records local denial, not a downstream stop.",
++  "privacyEffect.detailsUnavailable": "Privacy details are unavailable; no additional effect is verified.",
++  "privacyEffect.homeDispatchNotInstalled": "Tuntun Home dispatch control is not installed. Physical switches, vendor controls and independent home automations continue; already-dispatched effects are not undone.",
++  "privacyEffect.initialClosedAcknowledged": "Core started with local privacy authority closed. All nine component acknowledgements were observed; physical stopping is not verified. Already-sent provider requests cannot be recalled; delivery after disconnect may be unverified.",
++  "privacyEffect.initialClosedIncomplete": "Core started with local privacy authority closed. Component acknowledgement observations are incomplete; physical stopping is not verified. Already-sent provider requests cannot be recalled; delivery after disconnect may be unverified.",
++  "privacyEffect.privateAiDesktopRobotNotInstalled": "Later-phase private AI, desktop and advanced robot control is not installed. Prior data transfers and writes are not undone; software acknowledgement does not replace a robot's local watchdog or physical emergency stop. Phase 1 Reachy observations are in conversation capture.",
++  "privacyEffect.remotePluginNotInstalled": "Remote-plugin control is not installed. Recorded VPN-provider metadata and already-rendered plugin results cannot be recalled; independent remote sessions may continue.",
++  "privacyEffect.roomMediaNotInstalled": "Room-media display control is not installed. Independently controlled or already-playing music may continue.",
++  "privacyEffect.sharedDisplayNotInstalled": "Shared-display projection control is not installed. A disconnected screen may retain pixels until local expiry or reboot; the owner may need to act at the screen.",
+   "privacyEffect.p2": "Tuntun Home dispatch",
+   "privacyEffect.p3": "Camera outcomes",
+   "privacyEffect.p4": "Room media display",
+   "privacyEffect.p5": "Private AI, desktop, robot",
+   "privacyEffect.p6": "Remote plugin",
+   "privacyEffect.sharedDisplayProjection": "Shared display projection",
+   "privacyEffect.stateAcknowledged": "acknowledged",
+   "privacyEffect.stateAuthorityRevoked": "authority revoked",
+   "privacyEffect.statePhysicallyVerified": "physically verified",
+   "privacyEffect.stateStopRequested": "stop requested",
+@@ -776,37 +792,53 @@ const hindiMessages: Record<MessageKey, string> = {
+   "privacyAccess.passkeys": "मालिक पासकी",
+   "privacyAccess.passkeysEmpty": "Core से कोई पासकी नहीं मिली।",
+   "privacyAccess.planeCamera": "रीची कैमरा प्रसंस्करण",
+   "privacyAccess.planeCloud": "क्लाउड निर्गमन",
+   "privacyAccess.planeMicrophone": "माइक्रोफोन ग्रहण",
+   "privacyAccess.planeRecorder": "रिकॉर्डिंग उपकरण की निरंतरता",
+   "privacyAccess.planeRemote": "दूरस्थ सत्र",
+   "privacyAccess.planeRetention": "टिकाऊ संग्रहण",
+   "privacyAccess.planeShieldMode": "Privacy Shield स्थिति",
+   "privacyAccess.planeTimer": "गोपनीयता टाइमर",
++  "privacyAccess.stateActive": "सक्रिय",
++  "privacyAccess.stateDegradedLocalBlocked": "अवक्रमित - स्थानीय अधिकार बंद",
++  "privacyAccess.stateFailedLocalAuthority": "स्थानीय अधिकार विफल",
++  "privacyAccess.stateInactive": "निष्क्रिय",
+   "privacyAccess.valueCameraBlocked": "Tuntun कैमरा प्रसंस्करण अधिकार रद्द",
+   "privacyAccess.valueCameraUnverified": "रीची पर रोक अपुष्ट",
+   "privacyAccess.valueCloudBlocked": "स्थानीय अधिकार से नया क्लाउड निर्गमन बंद",
+   "privacyAccess.valueMicrophoneBlocked":
+     "स्थानीय अधिकार से नया माइक्रोफोन ग्रहण बंद",
+   "privacyAccess.valueNotBlocked": "Privacy Shield द्वारा बंद नहीं",
+   "privacyAccess.valueRecorder": "स्वतंत्र रिकॉर्डिंग उपकरण चालू रह सकता है",
+   "privacyAccess.valueRetention": "संग्रहण नीति के अंतर्गत जारी रहता है",
+   "privacyControl.activeButton": "शील्ड पहले से सक्रिय",
+   "privacyControl.activate": "Privacy Shield सक्रिय करें",
+   "privacyControl.connect": "सक्रिय करने के लिए Core जोड़ें",
+   "privacyControl.pending": "सक्रिय हो रहा है...",
+   "privacyControl.region": "Privacy Shield नियंत्रण",
+   "privacyControl.titleActive": "Privacy Shield सक्रिय",
+   "privacyControl.titleInactive": "Privacy Shield सत्यापित नहीं",
+   "privacyControl.unavailable": "Privacy Shield अनुपलब्ध",
+   "privacyEffect.p1": "बातचीत ग्रहण",
++  "privacyEffect.activationCloseAcknowledged": "गोपनीयता सक्रियण ने स्थानीय गोपनीयता अधिकार बंद किया। सभी नौ घटकों की स्वीकृति देखी गई; भौतिक रोक सत्यापित नहीं है। प्रदाता को भेजे गए अनुरोध वापस नहीं लिए जा सकते; कनेक्शन टूटने पर आदेश पहुंचने की पुष्टि नहीं हो सकती।",
++  "privacyEffect.activationCloseIncomplete": "गोपनीयता सक्रियण ने स्थानीय गोपनीयता अधिकार बंद किया। घटकों की स्वीकृति के अवलोकन अधूरे हैं; भौतिक रोक सत्यापित नहीं है। प्रदाता को भेजे गए अनुरोध वापस नहीं लिए जा सकते; कनेक्शन टूटने पर आदेश पहुंचने की पुष्टि नहीं हो सकती।",
++  "privacyEffect.cameraOutcomesNotInstalled": "कैमरा परिणाम नियंत्रण स्थापित नहीं है। स्वतंत्र रिकॉर्डर, कैमरा संग्रहण और मौजूदा निर्यात अपने अलग नियंत्रणों के अधीन रहते हैं।",
++  "privacyEffect.currentProcessDisclosure": "Core वर्तमान प्रक्रिया के अवलोकन दिखाता है। अधिकार समय स्थानीय रोक दर्ज करता है, किसी अगले घटक की रोक नहीं।",
++  "privacyEffect.detailsUnavailable": "गोपनीयता विवरण अनुपलब्ध हैं; कोई अतिरिक्त प्रभाव सत्यापित नहीं है।",
++  "privacyEffect.homeDispatchNotInstalled": "Tuntun Home प्रेषण नियंत्रण स्थापित नहीं है। भौतिक स्विच, विक्रेता नियंत्रण और स्वतंत्र घरेलू स्वचालन जारी रहते हैं; पहले भेजी गई कार्रवाइयों के प्रभाव पलटे नहीं जाते।",
++  "privacyEffect.initialClosedAcknowledged": "Core बंद स्थानीय गोपनीयता अधिकार के साथ शुरू हुआ। सभी नौ घटकों की स्वीकृति देखी गई; भौतिक रोक सत्यापित नहीं है। प्रदाता को भेजे गए अनुरोध वापस नहीं लिए जा सकते; कनेक्शन टूटने पर आदेश पहुंचने की पुष्टि नहीं हो सकती।",
++  "privacyEffect.initialClosedIncomplete": "Core बंद स्थानीय गोपनीयता अधिकार के साथ शुरू हुआ। घटकों की स्वीकृति के अवलोकन अधूरे हैं; भौतिक रोक सत्यापित नहीं है। प्रदाता को भेजे गए अनुरोध वापस नहीं लिए जा सकते; कनेक्शन टूटने पर आदेश पहुंचने की पुष्टि नहीं हो सकती।",
++  "privacyEffect.privateAiDesktopRobotNotInstalled": "बाद के चरण का निजी एआई, डेस्कटॉप और उन्नत रोबोट नियंत्रण स्थापित नहीं है। पहले भेजा या लिखा गया डेटा वापस नहीं होता; सॉफ्टवेयर स्वीकृति रोबोट के स्थानीय वॉचडॉग या भौतिक आपात रोक का विकल्प नहीं है। चरण 1 के Reachy अवलोकन बातचीत ग्रहण में हैं।",
++  "privacyEffect.remotePluginNotInstalled": "दूरस्थ प्लगइन नियंत्रण स्थापित नहीं है। दर्ज VPN प्रदाता मेटाडेटा और पहले दिखाए गए प्लगइन परिणाम वापस नहीं लिए जा सकते; स्वतंत्र दूरस्थ सत्र जारी रह सकते हैं।",
++  "privacyEffect.roomMediaNotInstalled": "कमरे के मीडिया प्रदर्शन का नियंत्रण स्थापित नहीं है। स्वतंत्र रूप से नियंत्रित या पहले से चल रहा संगीत जारी रह सकता है।",
++  "privacyEffect.sharedDisplayNotInstalled": "साझा स्क्रीन प्रक्षेपण नियंत्रण स्थापित नहीं है। कनेक्शन टूटी स्क्रीन पर स्थानीय समय-सीमा या रीबूट तक चित्र रह सकता है; स्वामी को स्क्रीन पर जाकर कार्रवाई करनी पड़ सकती है।",
+   "privacyEffect.p2": "Tuntun Home कार्रवाई प्रेषण",
+   "privacyEffect.p3": "कैमरा परिणाम",
+   "privacyEffect.p4": "कमरे का मीडिया प्रदर्शन",
+   "privacyEffect.p5": "निजी एआई, डेस्कटॉप और रोबोट",
+   "privacyEffect.p6": "दूरस्थ प्लगइन",
+   "privacyEffect.sharedDisplayProjection": "साझा स्क्रीन प्रक्षेपण",
+   "privacyEffect.stateAcknowledged": "स्वीकृत",
+   "privacyEffect.stateAuthorityRevoked": "अधिकार रद्द",
+   "privacyEffect.statePhysicallyVerified": "भौतिक रूप से सत्यापित",
+   "privacyEffect.stateStopRequested": "रोक अनुरोधित",
+
+diff --git a/apps/admin/src/i18n.test.ts b/apps/admin/src/i18n.test.ts
+index fb7e88f..435850b 100644
+--- a/apps/admin/src/i18n.test.ts
++++ b/apps/admin/src/i18n.test.ts
+@@ -110,20 +110,59 @@ describe("admin i18n catalog", () => {
+ 
+     for (const [key, expected] of Object.entries(expectedHindiCopy)) {
+       const actual = messages.hi[key as keyof typeof messages.hi];
+       expect(actual, key).toBe(expected);
+       expect(actual.replace(/\{[^}]+\}/gu, ""), key).not.toMatch(
+         rejectedHinglishTokens,
+       );
+     }
+   });
+ 
++  it("provides exact bounded privacy-effect diagnostics in English and Hindi", () => {
++    const expected = {
++      en: {
++        "privacyEffect.initialClosedAcknowledged": "Core started with local privacy authority closed. All nine component acknowledgements were observed; physical stopping is not verified. Already-sent provider requests cannot be recalled; delivery after disconnect may be unverified.",
++        "privacyEffect.initialClosedIncomplete": "Core started with local privacy authority closed. Component acknowledgement observations are incomplete; physical stopping is not verified. Already-sent provider requests cannot be recalled; delivery after disconnect may be unverified.",
++        "privacyEffect.activationCloseAcknowledged": "Privacy activation closed local privacy authority. All nine component acknowledgements were observed; physical stopping is not verified. Already-sent provider requests cannot be recalled; delivery after disconnect may be unverified.",
++        "privacyEffect.activationCloseIncomplete": "Privacy activation closed local privacy authority. Component acknowledgement observations are incomplete; physical stopping is not verified. Already-sent provider requests cannot be recalled; delivery after disconnect may be unverified.",
++        "privacyEffect.homeDispatchNotInstalled": "Tuntun Home dispatch control is not installed. Physical switches, vendor controls and independent home automations continue; already-dispatched effects are not undone.",
++        "privacyEffect.cameraOutcomesNotInstalled": "Camera-outcome control is not installed. Independent recorders, camera storage and existing exports remain under their separate controls.",
++        "privacyEffect.roomMediaNotInstalled": "Room-media display control is not installed. Independently controlled or already-playing music may continue.",
++        "privacyEffect.privateAiDesktopRobotNotInstalled": "Later-phase private AI, desktop and advanced robot control is not installed. Prior data transfers and writes are not undone; software acknowledgement does not replace a robot's local watchdog or physical emergency stop. Phase 1 Reachy observations are in conversation capture.",
++        "privacyEffect.remotePluginNotInstalled": "Remote-plugin control is not installed. Recorded VPN-provider metadata and already-rendered plugin results cannot be recalled; independent remote sessions may continue.",
++        "privacyEffect.sharedDisplayNotInstalled": "Shared-display projection control is not installed. A disconnected screen may retain pixels until local expiry or reboot; the owner may need to act at the screen.",
++        "privacyEffect.detailsUnavailable": "Privacy details are unavailable; no additional effect is verified.",
++        "privacyEffect.currentProcessDisclosure": "Core reports current process-wide observations. The authority time records local denial, not a downstream stop.",
++      },
++      hi: {
++        "privacyEffect.initialClosedAcknowledged": "Core बंद स्थानीय गोपनीयता अधिकार के साथ शुरू हुआ। सभी नौ घटकों की स्वीकृति देखी गई; भौतिक रोक सत्यापित नहीं है। प्रदाता को भेजे गए अनुरोध वापस नहीं लिए जा सकते; कनेक्शन टूटने पर आदेश पहुंचने की पुष्टि नहीं हो सकती।",
++        "privacyEffect.initialClosedIncomplete": "Core बंद स्थानीय गोपनीयता अधिकार के साथ शुरू हुआ। घटकों की स्वीकृति के अवलोकन अधूरे हैं; भौतिक रोक सत्यापित नहीं है। प्रदाता को भेजे गए अनुरोध वापस नहीं लिए जा सकते; कनेक्शन टूटने पर आदेश पहुंचने की पुष्टि नहीं हो सकती।",
++        "privacyEffect.activationCloseAcknowledged": "गोपनीयता सक्रियण ने स्थानीय गोपनीयता अधिकार बंद किया। सभी नौ घटकों की स्वीकृति देखी गई; भौतिक रोक सत्यापित नहीं है। प्रदाता को भेजे गए अनुरोध वापस नहीं लिए जा सकते; कनेक्शन टूटने पर आदेश पहुंचने की पुष्टि नहीं हो सकती।",
++        "privacyEffect.activationCloseIncomplete": "गोपनीयता सक्रियण ने स्थानीय गोपनीयता अधिकार बंद किया। घटकों की स्वीकृति के अवलोकन अधूरे हैं; भौतिक रोक सत्यापित नहीं है। प्रदाता को भेजे गए अनुरोध वापस नहीं लिए जा सकते; कनेक्शन टूटने पर आदेश पहुंचने की पुष्टि नहीं हो सकती।",
++        "privacyEffect.homeDispatchNotInstalled": "Tuntun Home प्रेषण नियंत्रण स्थापित नहीं है। भौतिक स्विच, विक्रेता नियंत्रण और स्वतंत्र घरेलू स्वचालन जारी रहते हैं; पहले भेजी गई कार्रवाइयों के प्रभाव पलटे नहीं जाते।",
++        "privacyEffect.cameraOutcomesNotInstalled": "कैमरा परिणाम नियंत्रण स्थापित नहीं है। स्वतंत्र रिकॉर्डर, कैमरा संग्रहण और मौजूदा निर्यात अपने अलग नियंत्रणों के अधीन रहते हैं।",
++        "privacyEffect.roomMediaNotInstalled": "कमरे के मीडिया प्रदर्शन का नियंत्रण स्थापित नहीं है। स्वतंत्र रूप से नियंत्रित या पहले से चल रहा संगीत जारी रह सकता है।",
++        "privacyEffect.privateAiDesktopRobotNotInstalled": "बाद के चरण का निजी एआई, डेस्कटॉप और उन्नत रोबोट नियंत्रण स्थापित नहीं है। पहले भेजा या लिखा गया डेटा वापस नहीं होता; सॉफ्टवेयर स्वीकृति रोबोट के स्थानीय वॉचडॉग या भौतिक आपात रोक का विकल्प नहीं है। चरण 1 के Reachy अवलोकन बातचीत ग्रहण में हैं।",
++        "privacyEffect.remotePluginNotInstalled": "दूरस्थ प्लगइन नियंत्रण स्थापित नहीं है। दर्ज VPN प्रदाता मेटाडेटा और पहले दिखाए गए प्लगइन परिणाम वापस नहीं लिए जा सकते; स्वतंत्र दूरस्थ सत्र जारी रह सकते हैं।",
++        "privacyEffect.sharedDisplayNotInstalled": "साझा स्क्रीन प्रक्षेपण नियंत्रण स्थापित नहीं है। कनेक्शन टूटी स्क्रीन पर स्थानीय समय-सीमा या रीबूट तक चित्र रह सकता है; स्वामी को स्क्रीन पर जाकर कार्रवाई करनी पड़ सकती है।",
++        "privacyEffect.detailsUnavailable": "गोपनीयता विवरण अनुपलब्ध हैं; कोई अतिरिक्त प्रभाव सत्यापित नहीं है।",
++        "privacyEffect.currentProcessDisclosure": "Core वर्तमान प्रक्रिया के अवलोकन दिखाता है। अधिकार समय स्थानीय रोक दर्ज करता है, किसी अगले घटक की रोक नहीं।",
++      },
++    } as const;
++
++    for (const locale of locales) {
++      for (const [key, value] of Object.entries(expected[locale])) {
++        expect(Reflect.get(messages[locale], key), `${locale}.${key}`).toBe(value);
++      }
++    }
++  });
++
+   it("provides matching English and Hindi profile lifecycle language", () => {
+     expect(messages.en["profiles.heading"]).toBe("Encrypted profile lifecycle");
+     expect(messages.hi["profiles.heading"]).toBe("एन्क्रिप्टेड प्रोफ़ाइल जीवनचक्र");
+     expect(messages.en["profiles.exportWarning"]).toContain(
+       "cannot be remotely revoked",
+     );
+     expect(messages.hi["profiles.exportWarning"]).toContain(
+       "दूर से रद्द नहीं",
+     );
+     expect(messages.en["profiles.downloadRequested"]).toBe(
+
+diff --git a/apps/admin/src/privacy-effect-messages.ts b/apps/admin/src/privacy-effect-messages.ts
+new file mode 100644
+index 0000000..c8b1181
+--- /dev/null
++++ b/apps/admin/src/privacy-effect-messages.ts
+@@ -0,0 +1,30 @@
++import type {PrivacyView} from "./api/owner-console-client";
++import type {MessageKey} from "./i18n";
++
++const privacyMessages = [
++  {effectId: "p1.conversation_capture", code: "privacy_initial_closed_acknowledged", key: "privacyEffect.initialClosedAcknowledged"},
++  {effectId: "p1.conversation_capture", code: "privacy_initial_closed_ack_incomplete", key: "privacyEffect.initialClosedIncomplete"},
++  {effectId: "p1.conversation_capture", code: "privacy_activation_close_acknowledged", key: "privacyEffect.activationCloseAcknowledged"},
++  {effectId: "p1.conversation_capture", code: "privacy_activation_close_ack_incomplete", key: "privacyEffect.activationCloseIncomplete"},
++  {effectId: "p2.tuntun_home_dispatch", code: "privacy_home_dispatch_not_installed", key: "privacyEffect.homeDispatchNotInstalled"},
++  {effectId: "p3.camera_outcomes", code: "privacy_camera_outcomes_not_installed", key: "privacyEffect.cameraOutcomesNotInstalled"},
++  {effectId: "p4.room_media_display", code: "privacy_room_media_not_installed", key: "privacyEffect.roomMediaNotInstalled"},
++  {effectId: "p5.private_ai_desktop_robot", code: "privacy_private_ai_desktop_robot_not_installed", key: "privacyEffect.privateAiDesktopRobotNotInstalled"},
++  {effectId: "p6.remote_plugin", code: "privacy_remote_plugin_not_installed", key: "privacyEffect.remotePluginNotInstalled"},
++  {effectId: "shared_display_projection", code: "privacy_shared_display_not_installed", key: "privacyEffect.sharedDisplayNotInstalled"},
++] as const satisfies ReadonlyArray<{
++  effectId: PrivacyView["privacy_effects"][number]["effect_id"];
++  code: string;
++  key: MessageKey;
++}>;
++
++export function privacyEffectMessageKey(
++  effect: PrivacyView["privacy_effects"][number],
++): MessageKey {
++  const entry = privacyMessages.find((candidate) =>
++    candidate.effectId === effect.effect_id &&
++    candidate.code === effect.reason_code &&
++    candidate.code === effect.safe_message_id
++  );
++  return entry?.key ?? "privacyEffect.detailsUnavailable";
++}
+
+diff --git a/apps/admin/src/privacy-effect-messages.test.ts b/apps/admin/src/privacy-effect-messages.test.ts
+new file mode 100644
+index 0000000..221cc1d
+--- /dev/null
++++ b/apps/admin/src/privacy-effect-messages.test.ts
+@@ -0,0 +1,55 @@
++import {describe, expect, it} from "vitest";
++
++import type {PrivacyView} from "./api/owner-console-client";
++import {privacyEffectMessageKey} from "./privacy-effect-messages";
++
++type Effect = PrivacyView["privacy_effects"][number];
++
++function effect(
++  effect_id: Effect["effect_id"],
++  reason_code: string,
++  safe_message_id = reason_code,
++): Effect {
++  return {
++    acknowledged_at: null,
++    authority_revoked_at: "2026-09-21T09:00:00Z",
++    controller: "core",
++    deadline_at: null,
++    effect_id,
++    physically_verified_at: null,
++    privacy_generation: 42,
++    reason_code,
++    safe_message_id,
++    state: "unverified",
++    stop_requested_at: null,
++  };
++}
++
++describe("privacyEffectMessageKey", () => {
++  it.each([
++    ["p1.conversation_capture", "privacy_initial_closed_acknowledged", "privacyEffect.initialClosedAcknowledged"],
++    ["p1.conversation_capture", "privacy_initial_closed_ack_incomplete", "privacyEffect.initialClosedIncomplete"],
++    ["p1.conversation_capture", "privacy_activation_close_acknowledged", "privacyEffect.activationCloseAcknowledged"],
++    ["p1.conversation_capture", "privacy_activation_close_ack_incomplete", "privacyEffect.activationCloseIncomplete"],
++    ["p2.tuntun_home_dispatch", "privacy_home_dispatch_not_installed", "privacyEffect.homeDispatchNotInstalled"],
++    ["p3.camera_outcomes", "privacy_camera_outcomes_not_installed", "privacyEffect.cameraOutcomesNotInstalled"],
++    ["p4.room_media_display", "privacy_room_media_not_installed", "privacyEffect.roomMediaNotInstalled"],
++    ["p5.private_ai_desktop_robot", "privacy_private_ai_desktop_robot_not_installed", "privacyEffect.privateAiDesktopRobotNotInstalled"],
++    ["p6.remote_plugin", "privacy_remote_plugin_not_installed", "privacyEffect.remotePluginNotInstalled"],
++    ["shared_display_projection", "privacy_shared_display_not_installed", "privacyEffect.sharedDisplayNotInstalled"],
++  ] as const)("maps the bounded %s / %s triple", (effectId, code, expected) => {
++    expect(privacyEffectMessageKey(effect(effectId, code))).toBe(expected);
++  });
++
++  it.each([
++    effect("p1.conversation_capture", "unknown_server_code"),
++    effect(
++      "p1.conversation_capture",
++      "privacy_initial_closed_acknowledged",
++      "privacy_activation_close_acknowledged",
++    ),
++    effect("p2.tuntun_home_dispatch", "privacy_camera_outcomes_not_installed"),
++  ])("maps unknown or mismatched server strings to the neutral fallback", (value) => {
++    expect(privacyEffectMessageKey(value)).toBe("privacyEffect.detailsUnavailable");
++  });
++});
+
+diff --git a/apps/admin/src/admin-root.test.tsx b/apps/admin/src/admin-root.test.tsx
+index 4a65d24..9ec0515 100644
+--- a/apps/admin/src/admin-root.test.tsx
++++ b/apps/admin/src/admin-root.test.tsx
+@@ -142,38 +142,56 @@ function syntheticFetch(
+       return jsonResponse(
+         200,
+         {
+           access_mode: "loopback",
+           event_stream_paths: [],
+           feature_manifest_available: false,
+           generated_at: "2026-09-20T09:00:00Z",
+           lan_https_available: false,
+           mutation_paths: [],
+           owner_search_available: false,
+-          read_paths: ["/api/v1/capabilities", "/api/v1/overview"],
++          read_paths: [
++            "/api/v1/capabilities",
++            "/api/v1/overview",
++            "/api/v1/privacy",
++          ],
+         },
+         nonce,
+       );
+     }
+     if (url.endsWith("/api/v1/overview")) {
+       return jsonResponse(
+         200,
+         {
+           active_profile_count: 0,
+           consent_health: "current",
+           generated_at: "2026-09-20T09:00:00Z",
+           pending_operation_count: 0,
+           profile_count: 0,
+         },
+         nonce,
+       );
+     }
++    if (url.endsWith("/api/v1/privacy")) {
++      return jsonResponse(
++        200,
++        {
++          edge_acknowledged: false,
++          local_authority_closed: false,
++          missing_acknowledgements: [],
++          privacy_effects: [],
++          state: "inactive",
++          updated_at: "2026-09-20T09:00:00Z",
++        },
++        nonce,
++      );
++    }
+     throw new Error(`unexpected URL ${url}`);
+   });
+ }
+ 
+ function realClient(options: {
+   fetch?: FetchLike;
+   initialSession?: LoopbackSessionView;
+ } = {}) {
+   return createAdminApiClient({
+     baseOrigin: "http://127.0.0.1:4173",
+

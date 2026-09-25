@@ -1,0 +1,84 @@
+--- /private/tmp/tuntun-search-seams.UBAOt9/search_subject_capture.before.py	2026-09-25 04:26:17
++++ tests/fixtures/search_subject_capture.py	2026-09-25 04:28:31
+@@ -1,10 +1,12 @@
+ from __future__ import annotations
+ 
+ import asyncio
++import inspect
+ from contextlib import asynccontextmanager, suppress
+ from dataclasses import dataclass, field
+ from datetime import timedelta
+ from pathlib import Path
++from types import CoroutineType
+ from uuid import UUID, uuid4
+ 
+ from tuntun_contracts.budget import BudgetReconciliationRequest
+@@ -408,6 +410,8 @@
+     profile_source,
+     consent_evidence,
+     expected_display_label,
++    budget=None,
++    on_capture=None,
+ ):
+     assert type(database.factory) is AsyncUnitOfWorkFactory
+     assert type(bridge) is _SearchStatusBridge and bridge.clock is clock
+@@ -418,13 +422,24 @@
+     assert type(expected_display_label) is str and expected_display_label
+     assert bridge._slot is None and bridge._subject_preparation is None
+     assert bridge._subject_source is None
++    if on_capture is not None:
++        if not callable(on_capture):
++            raise TypeError("search_capture_observer_callable_required")
++        observer_forms = (on_capture, getattr(type(on_capture), "__call__", None))
++        if any(
++            inspect.iscoroutinefunction(value) or inspect.isasyncgenfunction(value)
++            for value in observer_forms
++        ):
++            raise TypeError("search_capture_synchronous_observer_required")
++        if asyncio.get_running_loop().get_task_factory() is not None:
++            raise RuntimeError("search_capture_default_task_factory_required")
+     privacy = tracker.authority
+     assert type(privacy) is PrivacyAuthorityStore
+     assert privacy.state_snapshot().process_epoch == bridge.process_epoch
+     privacy.require_open()
+     sessions = SessionManager(
+         TurnCoordinator(
+-            _Budget(),
++            _Budget() if budget is None else budget,
+             _Reachy(),
+             clock,
+             privacy_authority=privacy,
+@@ -436,6 +451,15 @@
+     )
+     _CAPTURE_FIXTURE_CUSTODY.append(custody)
+     try:
++        if on_capture is not None:
++            observer_result = on_capture(custody)
++            if observer_result is not None:
++                if (
++                    type(observer_result) is CoroutineType
++                    and inspect.getcoroutinestate(observer_result) == inspect.CORO_CREATED
++                ):
++                    observer_result.close()
++                raise TypeError("search_capture_observer_must_return_none")
+         async with asyncio.timeout(10):
+             keys = task1_test_identity_keys()
+             original = database.factory()
+@@ -529,6 +553,8 @@
+     profile_source,
+     consent_evidence,
+     expected_display_label,
++    budget=None,
++    on_capture=None,
+ ):
+     capture = await prepare_existing_search_subject_capture(
+         database=database,
+@@ -541,6 +567,8 @@
+         profile_source=profile_source,
+         consent_evidence=consent_evidence,
+         expected_display_label=expected_display_label,
++        budget=budget,
++        on_capture=on_capture,
+     )
+     primary = None
+     try:

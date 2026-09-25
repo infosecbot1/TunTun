@@ -1,0 +1,6 @@
+[
+  {
+    "path": "tests/integration/privacy/test_post_response_audit_replay.py",
+    "sha256": "66d4743926606ef18f6b6cf880d3748d8100fbe96e18e5603e16cc8b7b07415b"
+  }
+]

@@ -1,0 +1,69 @@
+# V2 extra handoff-suite failures — retained terminal evidence
+
+2026-09-23. Session73236, terminal chunk e22582, exit1: 39 failed, 410 passed,
+1 inherited LangChain warning in431.59s. These39 belong to the additionally run
+unchanged workflow-facing suite, outside the required budget writer gate. They
+are observed deferred composition failures, not UNRUN and not accepted. No source
+or test was modified to hide them. No repeat just to obtain exit0 was performed.
+
+Exact command:
+
+```text
+.venv/bin/pytest -q tests/integration/search/test_search_status_budget_writes.py tests/integration/search/test_search_status_budget_shell.py tests/integration/storage/test_transactions.py tests/integration/storage/test_async_transactions.py tests/integration/storage/test_transaction_outcomes.py tests/unit/search/test_status_writes.py tests/integration/search/test_search_status_bridge_transactions.py tests/integration/search/test_search_operation_handoff.py --tb=short
+```
+
+Common constructor traceback (first failing case):
+
+```text
+tests/integration/search/test_search_operation_handoff.py:76: in test_constructor_keeps_exact_tracking_dependencies
+    facade = search_workflow.ControlledSearchWorkflow(**dependencies)
+apps/core/src/tuntun_core/services/search/workflow.py:795: in __init__
+    self._handoff = _OperationHandoff(
+E   TypeError: _OperationHandoff.__init__() missing 1 required keyword-only argument: 'status'
+```
+
+The terminal tool output was truncated from6864 to3500tokens; this is not a
+fabricated full log. The common traceback, final tally and all39 summary IDs
+below survived the tool truncation and are transcribed verbatim by test ID.
+
+```text
+tests/integration/search/test_search_operation_handoff.py::test_constructor_keeps_exact_tracking_dependencies
+tests/integration/search/test_search_operation_handoff.py::test_actual_facade_body_blocks_drain_at_producing_stage[authority_provider]
+tests/integration/search/test_search_operation_handoff.py::test_actual_facade_body_blocks_drain_at_producing_stage[mode_policy]
+tests/integration/search/test_search_operation_handoff.py::test_actual_facade_body_blocks_drain_at_producing_stage[adapter_authorizer]
+tests/integration/search/test_search_operation_handoff.py::test_admission_rejection_precedes_authority[object]
+tests/integration/search/test_search_operation_handoff.py::test_admission_rejection_precedes_authority[turn]
+tests/integration/search/test_search_operation_handoff.py::test_admission_rejection_precedes_authority[household]
+tests/integration/search/test_search_operation_handoff.py::test_admission_rejection_precedes_authority[session]
+tests/integration/search/test_search_operation_handoff.py::test_pending_plan_identity_and_cross_task_answer
+tests/integration/search/test_search_operation_handoff.py::test_close_fences_running_producer_and_joins_quiescence
+tests/integration/search/test_search_operation_handoff.py::test_setup_failure_fallback_waits_for_producer[reject]
+tests/integration/search/test_search_operation_handoff.py::test_setup_failure_fallback_waits_for_producer[eager_reject]
+tests/integration/search/test_search_operation_handoff.py::test_setup_failure_fallback_waits_for_producer[prestart]
+tests/integration/search/test_search_operation_handoff.py::test_shared_owner_published_before_start_and_repeated_cancel[default]
+tests/integration/search/test_search_operation_handoff.py::test_shared_owner_published_before_start_and_repeated_cancel[custom]
+tests/integration/search/test_search_operation_handoff.py::test_shared_owner_published_before_start_and_repeated_cancel[eager]
+tests/integration/search/test_search_operation_handoff.py::test_cleanup_failures_are_terminal_and_failed_proof[scalar]
+tests/integration/search/test_search_operation_handoff.py::test_cleanup_failures_are_terminal_and_failed_proof[cancel]
+tests/integration/search/test_search_operation_handoff.py::test_cleanup_failures_are_terminal_and_failed_proof[self_join]
+tests/integration/search/test_search_operation_handoff.py::test_cleanup_failures_are_terminal_and_failed_proof[hostile_note]
+tests/integration/search/test_search_operation_handoff.py::test_fallback_self_join_settles_and_preserves_setup_error
+tests/integration/search/test_search_operation_handoff.py::test_same_binding_terminal_duplicate_decision[no_web]
+tests/integration/search/test_search_operation_handoff.py::test_same_binding_terminal_duplicate_decision[success]
+tests/integration/search/test_search_operation_handoff.py::test_same_binding_terminal_duplicate_decision[failure]
+tests/integration/search/test_search_operation_handoff.py::test_same_binding_terminal_duplicate_decision[closed]
+tests/integration/search/test_search_operation_handoff.py::test_old_direct_close_cannot_mutate_admitted_replacement_and_storage_is_bounded
+tests/integration/search/test_search_operation_handoff.py::test_prepared_and_issued_authority_matches_admission[household_id-authority]
+tests/integration/search/test_search_operation_handoff.py::test_prepared_and_issued_authority_matches_admission[household_id-route]
+tests/integration/search/test_search_operation_handoff.py::test_prepared_and_issued_authority_matches_admission[session_id-authority]
+tests/integration/search/test_search_operation_handoff.py::test_prepared_and_issued_authority_matches_admission[session_id-route]
+tests/integration/search/test_search_operation_handoff.py::test_prepared_and_issued_authority_matches_admission[turn_id-authority]
+tests/integration/search/test_search_operation_handoff.py::test_prepared_and_issued_authority_matches_admission[turn_id-route]
+tests/integration/search/test_search_operation_handoff.py::test_pending_body_and_rejected_admission_does_not_consume_plan
+tests/integration/search/test_search_operation_handoff.py::test_concurrent_answer_does_not_reconsume_plan
+tests/integration/search/test_search_operation_handoff.py::test_failure_hands_off_before_method_exit_and_external_close_coalesces
+tests/integration/search/test_search_operation_handoff.py::test_concurrent_wide_close_added_during_citation_await_is_not_lost
+tests/integration/search/test_search_operation_handoff.py::test_actual_two_pass_body_and_late_citation_cleanup[False]
+tests/integration/search/test_search_operation_handoff.py::test_actual_two_pass_body_and_late_citation_cleanup[True]
+tests/integration/search/test_search_operation_handoff.py::test_direct_terminal_close_attempts_both_and_uses_base_note
+```

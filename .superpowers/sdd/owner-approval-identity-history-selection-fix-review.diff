@@ -1,0 +1,123 @@
+# Identity-history selection correction — beforecopy-relative review
+
+Base and HEAD f779ee813929fdcf142d4adc681d2704c83f3a09; no Git writes.
+Original c164639d preserved under scope-before; current author-frozen d611b0906e31b303cd3c67c27875635fae7c0d0585a1b82e41f7699054ba0df2.
+Only this test changed; all production remains frozen.
+
+diff --git a/.superpowers/sdd/owner-approval-identity-scope-before/tests/integration/actions/test_owner_approval_identity_history.py b/tests/integration/actions/test_owner_approval_identity_history.py
+index cb2645b..0aa08d2 100644
+--- a/.superpowers/sdd/owner-approval-identity-scope-before/tests/integration/actions/test_owner_approval_identity_history.py
++++ b/tests/integration/actions/test_owner_approval_identity_history.py
+@@ -1,20 +1,21 @@
+-"""Real enrollment action history; authoring only until the SQL lane is released.
++"""Private SQLCipher enrollment history, rollback and exact signed-ID selection.
+ 
+ The mapper is a test-only identity intent adapter, not an installed HTTP route.
+ Preparation, owner authority, P256 assertion, grant consumption, action execution,
+ enrollment UUID generation, signing and history selection remain actual code.
++No installed HTTP enrollment intent or biometric capture readiness is implied.
+ """
+ 
+ from __future__ import annotations
+ 
+ from datetime import timedelta
+ from types import SimpleNamespace
+ from uuid import UUID, uuid4
+ 
+ import pytest
+ from sqlalchemy import event
+ from sqlalchemy.exc import IntegrityError
+ from tuntun_contracts.actions import IdentityActionDraft
+ from tuntun_contracts.base import canonical_mapping_bytes
+ from tuntun_contracts.memory import ProposalContext
+ from tuntun_core.adapters.sqlcipher.identity_repositories import SqlEnrollmentRepository
+@@ -342,70 +343,82 @@ async def _history_in_uow(h, uow):
+             )
+         )
+         selection = approval_history_support_selection(
+             approval_history_snapshot_from_data(first), keys=keys
+         )
+         supports = await uow.run_sync(lambda tx: load_approval_support_data(tx, selection))
+         assert statements and all(sql.lstrip().startswith("select") for sql in statements)
+         assert all(
+             forbidden not in sql
+             for sql in statements
+             for forbidden in ("select *", "draft_ciphertext", "display_ciphertext", "wrapped_dek")
+         )
+     finally:
+         event.remove(h.database.engine, "before_cursor_execute", trace)
+     snapshot = approval_history_snapshot_from_data((first[0], first[1], first[2] + supports))
+-    return snapshot, supports, keys
++    return snapshot, supports, keys, selection
+ 
+ 
+ @pytest.mark.asyncio
+ async def test_detached_original_enrollment_is_selected_by_signed_id_and_not_replaced(
+     migrated_database,
+ ):
+     async with _owner_memory_runtime(migrated_database) as h:
+         coordinator = _coordinator(h)
+         accepted = []
+         for _ in range(2):
+             intent, key, prepared, grant = await _prepare(h, coordinator)
+             await coordinator.execute(h.context, intent, key, grant)
+             with h.database.engine.connect() as tx:
+                 accepted.append((_decision(tx, prepared.binding.proposal_id), prepared))
+         first, first_prepared = accepted[0]
+         second, _ = accepted[1]
+         assert first.enrollment_id != second.enrollment_id
+-        assert first.grant_id != second.grant_id
++        _, _, unexecuted, third_grant = await _prepare(h, coordinator)
++        assert len({first.grant_id, second.grant_id, third_grant}) == 3
+         with h.database.engine.connect() as tx:
+             before = _enrollments(tx, h.child_id)
+             events_before = _events(tx, first_prepared.binding.proposal_id)
++            assert _events(tx, unexecuted.binding.proposal_id) == ()
++            assert (
++                tx.exec_driver_sql(
++                    "SELECT consumed_at FROM authentication_grants WHERE id=?", (str(third_grant),)
++                ).scalar_one()
++                is None
++            )
+         async with h.factory() as uow:
+             try:
+-                snapshot, _, keys = await _history_in_uow(h, uow)
++                snapshot, _, keys, selection = await _history_in_uow(h, uow)
++                assert first.enrollment_id in selection[7]
++                assert third_grant not in selection[8]
+                 verify_approval_history(snapshot, keys=keys)  # qualify fixture BEFORE corruption
+                 changed = await uow.run_sync(
+                     lambda tx: (
+                         tx.exec_driver_sql(
+                             "UPDATE enrollment_sessions SET auth_receipt_id=? WHERE id=?",
+-                            (str(second.grant_id), str(first.enrollment_id)),
++                            (str(third_grant), str(first.enrollment_id)),
+                         ).rowcount
+                     )
+                 )
+                 assert changed == 1
+-                snapshot, supports, keys = await _history_in_uow(h, uow)
++                snapshot, supports, keys, selection = await _history_in_uow(h, uow)
++                assert first.enrollment_id in selection[7]
++                assert third_grant not in selection[8]
+                 selected = {
+                     dict(fields)["id"]: dict(fields)
+                     for name, fields in supports
+                     if name == "enrollment"
+                 }
+                 assert first.enrollment_id in selected and second.enrollment_id in selected
+-                assert selected[first.enrollment_id]["auth_receipt_id"] == second.grant_id
++                assert selected[first.enrollment_id]["auth_receipt_id"] == third_grant
+                 assert selected[first.enrollment_id]["subject_id"] == h.child_id
+                 with pytest.raises((ValueError, PermissionError)):
+                     verify_approval_history(snapshot, keys=keys)
+                 assert (
+                     await uow.run_sync(lambda tx: _events(tx, first_prepared.binding.proposal_id))
+                     == events_before
+                 )
+             finally:
+                 await uow.rollback()
+         with h.database.engine.connect() as tx:
+             assert _enrollments(tx, h.child_id) == before
+             assert _events(tx, first_prepared.binding.proposal_id) == events_before
+

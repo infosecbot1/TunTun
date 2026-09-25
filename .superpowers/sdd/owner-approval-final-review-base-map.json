@@ -1,0 +1,785 @@
+{
+  "version": 1,
+  "scope": "owner approval increment only; not full Phase1",
+  "head": "f779ee813929fdcf142d4adc681d2704c83f3a09",
+  "originalDirtyBaseline": ".superpowers/sdd/owner-approval-read-baseline.sha256",
+  "provenance": "Original-dirty beforecopy hashes match recorded 489-path baseline; 11 originally clean tracked paths match HEAD hashes (unchanged HEAD); 40 new paths absent from original complete dirty/untracked inventory and HEAD tracked list. Reader is mutable; final output hashes/diff await freeze.",
+  "paths": [
+    {
+      "path": "apps/admin/src/api/generated/admin-v1.ts",
+      "origin": "original-dirty",
+      "beforeHash": "7dda3b89ffc59c9d8243b7a37453f38bdb6cab1dcb944191d801134f632eb454",
+      "beforeCopies": [
+        ".superpowers/sdd/owner-approval-read-before/apps/admin/src/api/generated/admin-v1.ts"
+      ],
+      "diffBase": ".superpowers/sdd/owner-approval-read-before/apps/admin/src/api/generated/admin-v1.ts"
+    },
+    {
+      "path": "apps/admin/src/api/owner-console-client.test.ts",
+      "origin": "original-dirty",
+      "beforeHash": "30cbb7d3451f05f23f40efac689646fa746d93ae1b018a7e227fa74fa17778e3",
+      "beforeCopies": [
+        ".superpowers/sdd/owner-approval-read-before/apps/admin/src/api/owner-console-client.test.ts"
+      ],
+      "diffBase": ".superpowers/sdd/owner-approval-read-before/apps/admin/src/api/owner-console-client.test.ts"
+    },
+    {
+      "path": "apps/admin/src/api/owner-console-client.ts",
+      "origin": "original-dirty",
+      "beforeHash": "d2ae2d30b8ebd5f0ff72a3d3bf76c9ff735042b9dc0a642b12bf579e30e3496e",
+      "beforeCopies": [
+        ".superpowers/sdd/owner-approval-read-before/apps/admin/src/api/owner-console-client.ts"
+      ],
+      "diffBase": ".superpowers/sdd/owner-approval-read-before/apps/admin/src/api/owner-console-client.ts"
+    },
+    {
+      "path": "apps/admin/src/app.test.tsx",
+      "origin": "original-dirty",
+      "beforeHash": "5e2aca218f4c543061b55c6c830234ef0001622333342699cf0135cdffb46635",
+      "beforeCopies": [
+        ".superpowers/sdd/owner-approval-read-before/apps/admin/src/app.test.tsx"
+      ],
+      "diffBase": ".superpowers/sdd/owner-approval-read-before/apps/admin/src/app.test.tsx"
+    },
+    {
+      "path": "apps/admin/src/app.tsx",
+      "origin": "original-dirty",
+      "beforeHash": "d878c3ed1ccac3fee50ce806e881e1c3bf0eece1088c06ffd330a02423d6931c",
+      "beforeCopies": [
+        ".superpowers/sdd/owner-approval-read-before/apps/admin/src/app.tsx"
+      ],
+      "diffBase": ".superpowers/sdd/owner-approval-read-before/apps/admin/src/app.tsx"
+    },
+    {
+      "path": "apps/admin/src/i18n.test.ts",
+      "origin": "original-dirty",
+      "beforeHash": "553d4db5db7b369b247ff46d98a616f1c32b1d86190e8ea798e17fe690ae8e53",
+      "beforeCopies": [
+        ".superpowers/sdd/owner-approval-read-before/apps/admin/src/i18n.test.ts"
+      ],
+      "diffBase": ".superpowers/sdd/owner-approval-read-before/apps/admin/src/i18n.test.ts"
+    },
+    {
+      "path": "apps/admin/src/i18n.ts",
+      "origin": "original-dirty",
+      "beforeHash": "e616831c7d4250a5904463dbc0cec998071f253adad7debd55678ea9b9fd592a",
+      "beforeCopies": [
+        ".superpowers/sdd/owner-approval-read-before/apps/admin/src/i18n.ts"
+      ],
+      "diffBase": ".superpowers/sdd/owner-approval-read-before/apps/admin/src/i18n.ts"
+    },
+    {
+      "path": "apps/core/migrations/versions/0022_owner_approval_evidence.py",
+      "origin": "new-untracked",
+      "beforeHash": null,
+      "beforeCopies": [],
+      "diffBase": "/dev/null"
+    },
+    {
+      "path": "apps/core/src/tuntun_core/adapters/sqlcipher/approval_action_history.py",
+      "origin": "new-untracked",
+      "beforeHash": null,
+      "beforeCopies": [],
+      "diffBase": "/dev/null"
+    },
+    {
+      "path": "apps/core/src/tuntun_core/adapters/sqlcipher/approval_evidence.py",
+      "origin": "new-untracked",
+      "beforeHash": null,
+      "beforeCopies": [],
+      "diffBase": "/dev/null"
+    },
+    {
+      "path": "apps/core/src/tuntun_core/adapters/sqlcipher/child_memory_decisions.py",
+      "origin": "original-dirty",
+      "beforeHash": "29176230fadce608b64628e4e31cd059b81110318e6d3556896a9a829fc5addf",
+      "beforeCopies": [
+        ".superpowers/sdd/owner-approval-child-memory-event-before/apps/core/src/tuntun_core/adapters/sqlcipher/child_memory_decisions.py"
+      ],
+      "diffBase": ".superpowers/sdd/owner-approval-child-memory-event-before/apps/core/src/tuntun_core/adapters/sqlcipher/child_memory_decisions.py"
+    },
+    {
+      "path": "apps/core/src/tuntun_core/adapters/sqlcipher/data_lifecycle.py",
+      "origin": "original-dirty",
+      "beforeHash": "23e8ea4834696bc5dee3dd659d70928a85174928cbe9c05f1ad48367603d2ba4",
+      "beforeCopies": [
+        ".superpowers/sdd/owner-approval-memory-closure-before/apps/core/src/tuntun_core/adapters/sqlcipher/data_lifecycle.py"
+      ],
+      "diffBase": ".superpowers/sdd/owner-approval-memory-closure-before/apps/core/src/tuntun_core/adapters/sqlcipher/data_lifecycle.py"
+    },
+    {
+      "path": "apps/core/src/tuntun_core/adapters/sqlcipher/local_memory.py",
+      "origin": "original-dirty",
+      "beforeHash": "e8fae4d54c914336011e4694c9e6cc818823c1ef557287fbca2d6494529432bf",
+      "beforeCopies": [
+        ".superpowers/sdd/owner-approval-read-before/apps/core/src/tuntun_core/adapters/sqlcipher/local_memory.py"
+      ],
+      "diffBase": ".superpowers/sdd/owner-approval-read-before/apps/core/src/tuntun_core/adapters/sqlcipher/local_memory.py"
+    },
+    {
+      "path": "apps/core/src/tuntun_core/adapters/sqlcipher/memory_approval_locators.py",
+      "origin": "original-dirty",
+      "beforeHash": "6e9ae61551b2e217dd55b56e18f56560d03c79727cf249b1f6b319d9d6412a3b",
+      "beforeCopies": [
+        ".superpowers/sdd/owner-approval-read-before/apps/core/src/tuntun_core/adapters/sqlcipher/memory_approval_locators.py"
+      ],
+      "diffBase": ".superpowers/sdd/owner-approval-read-before/apps/core/src/tuntun_core/adapters/sqlcipher/memory_approval_locators.py"
+    },
+    {
+      "path": "apps/core/src/tuntun_core/adapters/sqlcipher/owner_approval_history.py",
+      "origin": "new-untracked",
+      "beforeHash": null,
+      "beforeCopies": [],
+      "diffBase": "/dev/null"
+    },
+    {
+      "path": "apps/core/src/tuntun_core/adapters/sqlcipher/owner_approval_snapshots.py",
+      "origin": "new-untracked",
+      "beforeHash": null,
+      "beforeCopies": [],
+      "diffBase": "/dev/null"
+    },
+    {
+      "path": "apps/core/src/tuntun_core/adapters/sqlcipher/owner_approval_tokens.py",
+      "origin": "new-untracked",
+      "beforeHash": null,
+      "beforeCopies": [],
+      "diffBase": "/dev/null"
+    },
+    {
+      "path": "apps/core/src/tuntun_core/adapters/sqlcipher/owner_approval_views.py",
+      "origin": "new-untracked",
+      "beforeHash": null,
+      "beforeCopies": [],
+      "diffBase": "/dev/null"
+    },
+    {
+      "path": "apps/core/src/tuntun_core/api/owner_admin_dtos.py",
+      "origin": "original-clean-tracked",
+      "beforeHash": "70aec62c66f6bcfe9c9734ff37493fe26cd2a9a96547827cbb41e3cbc1517112",
+      "beforeCopies": [
+        ".superpowers/sdd/owner-approval-read-before/apps/core/src/tuntun_core/api/owner_admin_dtos.py"
+      ],
+      "diffBase": ".superpowers/sdd/owner-approval-read-before/apps/core/src/tuntun_core/api/owner_admin_dtos.py"
+    },
+    {
+      "path": "apps/core/src/tuntun_core/api/owner_approval_projection.py",
+      "origin": "new-untracked",
+      "beforeHash": null,
+      "beforeCopies": [],
+      "diffBase": "/dev/null"
+    },
+    {
+      "path": "apps/core/src/tuntun_core/bootstrap/action_memory.py",
+      "origin": "original-dirty",
+      "beforeHash": "a7e65c087f803f7ec042e7ae1b050e01cbf7c99854da7955ee3781835f174b7e",
+      "beforeCopies": [
+        ".superpowers/sdd/owner-approval-read-before/apps/core/src/tuntun_core/bootstrap/action_memory.py"
+      ],
+      "diffBase": ".superpowers/sdd/owner-approval-read-before/apps/core/src/tuntun_core/bootstrap/action_memory.py"
+    },
+    {
+      "path": "apps/core/src/tuntun_core/bootstrap/container.py",
+      "origin": "original-dirty",
+      "beforeHash": "3f53a8b4112d592ea972b02a7485fa1df843985c077e900a2c74390e5321b0c2",
+      "beforeCopies": [
+        ".superpowers/sdd/owner-approval-read-before/apps/core/src/tuntun_core/bootstrap/container.py",
+        ".superpowers/sdd/approval-dependency-before/apps/core/src/tuntun_core/bootstrap/container.py"
+      ],
+      "diffBase": ".superpowers/sdd/owner-approval-read-before/apps/core/src/tuntun_core/bootstrap/container.py"
+    },
+    {
+      "path": "apps/core/src/tuntun_core/bootstrap/owner_mutations.py",
+      "origin": "original-dirty",
+      "beforeHash": "a4ac2b8c2ae8f3334993bf2a0cf42b06673d51dd51e15d47618fd9f98b4a2ca8",
+      "beforeCopies": [
+        ".superpowers/sdd/owner-approval-read-before/apps/core/src/tuntun_core/bootstrap/owner_mutations.py"
+      ],
+      "diffBase": ".superpowers/sdd/owner-approval-read-before/apps/core/src/tuntun_core/bootstrap/owner_mutations.py"
+    },
+    {
+      "path": "apps/core/src/tuntun_core/bootstrap/owner_read_views.py",
+      "origin": "original-dirty",
+      "beforeHash": "32df2db92123f3839ad3ca8d368f9b66b6e411f071463a278e8f47b42392a2ca",
+      "beforeCopies": [
+        ".superpowers/sdd/owner-approval-reader-before/apps/core/src/tuntun_core/bootstrap/owner_read_views.py"
+      ],
+      "diffBase": ".superpowers/sdd/owner-approval-reader-before/apps/core/src/tuntun_core/bootstrap/owner_read_views.py"
+    },
+    {
+      "path": "apps/core/src/tuntun_core/services/actions/approval_closure_port.py",
+      "origin": "new-untracked",
+      "beforeHash": null,
+      "beforeCopies": [],
+      "diffBase": "/dev/null"
+    },
+    {
+      "path": "apps/core/src/tuntun_core/services/actions/approval_closures.py",
+      "origin": "new-untracked",
+      "beforeHash": null,
+      "beforeCopies": [],
+      "diffBase": "/dev/null"
+    },
+    {
+      "path": "apps/core/src/tuntun_core/services/actions/approval_evidence.py",
+      "origin": "new-untracked",
+      "beforeHash": null,
+      "beforeCopies": [],
+      "diffBase": "/dev/null"
+    },
+    {
+      "path": "apps/core/src/tuntun_core/services/actions/approval_evidence_port.py",
+      "origin": "new-untracked",
+      "beforeHash": null,
+      "beforeCopies": [],
+      "diffBase": "/dev/null"
+    },
+    {
+      "path": "apps/core/src/tuntun_core/services/actions/approval_history.py",
+      "origin": "new-untracked",
+      "beforeHash": null,
+      "beforeCopies": [],
+      "diffBase": "/dev/null"
+    },
+    {
+      "path": "apps/core/src/tuntun_core/services/actions/executor.py",
+      "origin": "original-dirty",
+      "beforeHash": "289c2b0617c82cf402bb84b3cd2b9f3564a8b75378f2652af8930678ff50d0a5",
+      "beforeCopies": [
+        ".superpowers/sdd/owner-approval-action-event-task2-before/apps/core/src/tuntun_core/services/actions/executor.py"
+      ],
+      "diffBase": ".superpowers/sdd/owner-approval-action-event-task2-before/apps/core/src/tuntun_core/services/actions/executor.py"
+    },
+    {
+      "path": "apps/core/src/tuntun_core/services/actions/local_execution.py",
+      "origin": "new-untracked",
+      "beforeHash": null,
+      "beforeCopies": [],
+      "diffBase": "/dev/null"
+    },
+    {
+      "path": "apps/core/src/tuntun_core/services/actions/proposals.py",
+      "origin": "original-clean-tracked",
+      "beforeHash": "77e5d3e4930e232e2538fc12c4ab511f51dbb261fcaba95402b9e66d89070010",
+      "beforeCopies": [
+        ".superpowers/sdd/owner-approval-read-before/apps/core/src/tuntun_core/services/actions/proposals.py"
+      ],
+      "diffBase": ".superpowers/sdd/owner-approval-read-before/apps/core/src/tuntun_core/services/actions/proposals.py"
+    },
+    {
+      "path": "apps/core/src/tuntun_core/services/actions/providers/identity.py",
+      "origin": "new-untracked",
+      "beforeHash": null,
+      "beforeCopies": [],
+      "diffBase": "/dev/null"
+    },
+    {
+      "path": "apps/core/src/tuntun_core/services/actions/validator.py",
+      "origin": "original-dirty",
+      "beforeHash": "5842da1e094e627da267cf1ab4452f21a70f686637c7ba1e4acc5ce27dd77ddf",
+      "beforeCopies": [
+        ".superpowers/sdd/owner-approval-read-before/apps/core/src/tuntun_core/services/actions/validator.py"
+      ],
+      "diffBase": ".superpowers/sdd/owner-approval-read-before/apps/core/src/tuntun_core/services/actions/validator.py"
+    },
+    {
+      "path": "apps/core/src/tuntun_core/services/auth/local.py",
+      "origin": "original-dirty",
+      "beforeHash": "1b16bbcc3784041f1c5b0642071a8782f552ed6e57a6f4ea2fb9c02e48cc66bc",
+      "beforeCopies": [
+        ".superpowers/sdd/owner-approval-action-event-task4-before/apps/core/src/tuntun_core/services/auth/local.py"
+      ],
+      "diffBase": ".superpowers/sdd/owner-approval-action-event-task4-before/apps/core/src/tuntun_core/services/auth/local.py"
+    },
+    {
+      "path": "apps/core/src/tuntun_core/services/auth/owner_passkeys.py",
+      "origin": "original-dirty",
+      "beforeHash": "d18166f05b35218d9ace6d2c3e2b09893fb1ea488a9bde142c73458bd21e206a",
+      "beforeCopies": [
+        ".superpowers/sdd/approval-dependency-before/apps/core/src/tuntun_core/services/auth/owner_passkeys.py"
+      ],
+      "diffBase": ".superpowers/sdd/approval-dependency-before/apps/core/src/tuntun_core/services/auth/owner_passkeys.py"
+    },
+    {
+      "path": "apps/core/src/tuntun_core/services/identity/revocation_handlers.py",
+      "origin": "original-dirty",
+      "beforeHash": "66264312cd08ede315db65d8240949a2b8d6fd14c83bc11feea7ac5b40bd3345",
+      "beforeCopies": [
+        ".superpowers/sdd/owner-approval-memory-closure-before/apps/core/src/tuntun_core/services/identity/revocation_handlers.py"
+      ],
+      "diffBase": ".superpowers/sdd/owner-approval-memory-closure-before/apps/core/src/tuntun_core/services/identity/revocation_handlers.py"
+    },
+    {
+      "path": "apps/core/src/tuntun_core/services/identity/runtime.py",
+      "origin": "original-dirty",
+      "beforeHash": "ebbd7501f21618c46acc19f39ca5d5ce864e906fe3b9ee83c2486b75c887bb8e",
+      "beforeCopies": [
+        ".superpowers/sdd/owner-approval-identity-scope-before/apps/core/src/tuntun_core/services/identity/runtime.py"
+      ],
+      "diffBase": ".superpowers/sdd/owner-approval-identity-scope-before/apps/core/src/tuntun_core/services/identity/runtime.py"
+    },
+    {
+      "path": "apps/core/src/tuntun_core/services/identity/subject_revocation.py",
+      "origin": "original-clean-tracked",
+      "beforeHash": "1d7c069a75e5dc3ad05948effa45d7ddd9cbda94d9e33f82b0fc5f0afb3cf8b5",
+      "beforeCopies": [
+        ".superpowers/sdd/owner-approval-memory-closure-before/apps/core/src/tuntun_core/services/identity/subject_revocation.py"
+      ],
+      "diffBase": ".superpowers/sdd/owner-approval-memory-closure-before/apps/core/src/tuntun_core/services/identity/subject_revocation.py"
+    },
+    {
+      "path": "apps/core/src/tuntun_core/services/memory/approval_history.py",
+      "origin": "new-untracked",
+      "beforeHash": null,
+      "beforeCopies": [],
+      "diffBase": "/dev/null"
+    },
+    {
+      "path": "apps/core/src/tuntun_core/services/memory/direct_approval_history.py",
+      "origin": "new-untracked",
+      "beforeHash": null,
+      "beforeCopies": [],
+      "diffBase": "/dev/null"
+    },
+    {
+      "path": "apps/core/src/tuntun_core/services/privacy/reconciliation_boundary.py",
+      "origin": "original-dirty",
+      "beforeHash": "b218af529a56a1f0efc52a7fa48d5fadc505b0c5c259e40b6cf865d4ae3c8b98",
+      "beforeCopies": [
+        ".superpowers/sdd/approval-dependency-before/apps/core/src/tuntun_core/services/privacy/reconciliation_boundary.py"
+      ],
+      "diffBase": ".superpowers/sdd/approval-dependency-before/apps/core/src/tuntun_core/services/privacy/reconciliation_boundary.py"
+    },
+    {
+      "path": "apps/core/src/tuntun_core/services/transactions/mutation_scope.py",
+      "origin": "original-clean-tracked",
+      "beforeHash": "d32ffc5756316b9e8b0fdecfcad36cad0013c19549428c1848002a26dcf4405d",
+      "beforeCopies": [
+        ".superpowers/sdd/owner-approval-identity-scope-before/apps/core/src/tuntun_core/services/transactions/mutation_scope.py"
+      ],
+      "diffBase": ".superpowers/sdd/owner-approval-identity-scope-before/apps/core/src/tuntun_core/services/transactions/mutation_scope.py"
+    },
+    {
+      "path": "packages/contracts/openapi/admin-v1.yaml",
+      "origin": "original-dirty",
+      "beforeHash": "bf6038818cc302d091d991bc6eb252453465445ed850bcd560c341ce44343a13",
+      "beforeCopies": [
+        ".superpowers/sdd/owner-approval-read-before/packages/contracts/openapi/admin-v1.yaml"
+      ],
+      "diffBase": ".superpowers/sdd/owner-approval-read-before/packages/contracts/openapi/admin-v1.yaml"
+    },
+    {
+      "path": "tests/contract/test_owner_admin_dtos.py",
+      "origin": "original-dirty",
+      "beforeHash": "76743990c80712885bf65ddd2e3c66d7fac89a9078c009fb735e18442e62a579",
+      "beforeCopies": [
+        ".superpowers/sdd/owner-approval-read-before/tests/contract/test_owner_admin_dtos.py"
+      ],
+      "diffBase": ".superpowers/sdd/owner-approval-read-before/tests/contract/test_owner_admin_dtos.py"
+    },
+    {
+      "path": "tests/contract/test_owner_api_lifecycle_dtos.py",
+      "origin": "original-dirty",
+      "beforeHash": "2e7d155fad77ab96bdd379786ea5206e62980975fd60f11f3c16bbd4d9d65a1f",
+      "beforeCopies": [
+        ".superpowers/sdd/owner-approval-read-before/tests/contract/test_owner_api_lifecycle_dtos.py"
+      ],
+      "diffBase": ".superpowers/sdd/owner-approval-read-before/tests/contract/test_owner_api_lifecycle_dtos.py"
+    },
+    {
+      "path": "tests/contract/test_owner_api_openapi.py",
+      "origin": "original-dirty",
+      "beforeHash": "587ab28f10c93845602ed18de39f2e7bdaf3a1dd41ef7252483f1d16e5a430e6",
+      "beforeCopies": [
+        ".superpowers/sdd/owner-approval-read-before/tests/contract/test_owner_api_openapi.py"
+      ],
+      "diffBase": ".superpowers/sdd/owner-approval-read-before/tests/contract/test_owner_api_openapi.py"
+    },
+    {
+      "path": "tests/integration/actions/test_action_repository.py",
+      "origin": "original-dirty",
+      "beforeHash": "70c3bd4b438e59208a9c1bdd3a3f83d716ba6563531927b332842a429f25c128",
+      "beforeCopies": [
+        ".superpowers/sdd/owner-approval-read-before/tests/integration/actions/test_action_repository.py"
+      ],
+      "diffBase": ".superpowers/sdd/owner-approval-read-before/tests/integration/actions/test_action_repository.py"
+    },
+    {
+      "path": "tests/integration/actions/test_external_execution.py",
+      "origin": "original-clean-tracked",
+      "beforeHash": "1ac8fa3c1f186c734d73c09cc12f513ca04aab24fc1bc02d76d2bb9b759b77b6",
+      "beforeCopies": [
+        ".superpowers/sdd/owner-approval-read-before/tests/integration/actions/test_external_execution.py"
+      ],
+      "diffBase": ".superpowers/sdd/owner-approval-read-before/tests/integration/actions/test_external_execution.py"
+    },
+    {
+      "path": "tests/integration/actions/test_owner_approval_action_history.py",
+      "origin": "new-untracked",
+      "beforeHash": null,
+      "beforeCopies": [],
+      "diffBase": "/dev/null"
+    },
+    {
+      "path": "tests/integration/actions/test_owner_approval_identity_history.py",
+      "origin": "new-untracked",
+      "beforeHash": null,
+      "beforeCopies": [],
+      "diffBase": "/dev/null"
+    },
+    {
+      "path": "tests/integration/api/test_owner_app_composition.py",
+      "origin": "original-dirty",
+      "beforeHash": "b72f507840c5e064680081990f83a0de0ee1b3fa86569620fe1339ea3d64a50b",
+      "beforeCopies": [
+        ".superpowers/sdd/owner-approval-reader-before/tests/integration/api/test_owner_app_composition.py"
+      ],
+      "diffBase": ".superpowers/sdd/owner-approval-reader-before/tests/integration/api/test_owner_app_composition.py"
+    },
+    {
+      "path": "tests/integration/data_lifecycle/test_export_delete.py",
+      "origin": "original-dirty",
+      "beforeHash": "bac5b65018491b3c436c329863dad9f9b7beac9003380ea73553b67c95103e32",
+      "beforeCopies": [
+        ".superpowers/sdd/owner-approval-memory-closure-before/tests/integration/data_lifecycle/test_export_delete.py"
+      ],
+      "diffBase": ".superpowers/sdd/owner-approval-memory-closure-before/tests/integration/data_lifecycle/test_export_delete.py"
+    },
+    {
+      "path": "tests/integration/identity/test_production_container_wiring.py",
+      "origin": "original-dirty",
+      "beforeHash": "4ca98e1dde80514d10f044cd731f0b5de71e57890b10e0036d4b19251d5a74da",
+      "beforeCopies": [
+        ".superpowers/sdd/owner-approval-action-event-task2-before/tests/integration/identity/test_production_container_wiring.py"
+      ],
+      "diffBase": ".superpowers/sdd/owner-approval-action-event-task2-before/tests/integration/identity/test_production_container_wiring.py"
+    },
+    {
+      "path": "tests/integration/identity/test_subject_revocation_handlers.py",
+      "origin": "original-clean-tracked",
+      "beforeHash": "780ad26f86ac468b2b029ba597237c19563491252ef51f26a3b4e0abc5bc9000",
+      "beforeCopies": [
+        ".superpowers/sdd/owner-approval-identity-scope-before/tests/integration/identity/test_subject_revocation_handlers.py"
+      ],
+      "diffBase": ".superpowers/sdd/owner-approval-identity-scope-before/tests/integration/identity/test_subject_revocation_handlers.py"
+    },
+    {
+      "path": "tests/integration/memory/test_child_memory_consent_revocation.py",
+      "origin": "original-dirty",
+      "beforeHash": "3f31dd2849bcb0133b93df7c813d6a823cd40e40e5d9d97295d1f69387a3733e",
+      "beforeCopies": [
+        ".superpowers/sdd/owner-approval-memory-closure-before/tests/integration/memory/test_child_memory_consent_revocation.py"
+      ],
+      "diffBase": ".superpowers/sdd/owner-approval-memory-closure-before/tests/integration/memory/test_child_memory_consent_revocation.py"
+    },
+    {
+      "path": "tests/integration/memory/test_child_memory_decisions.py",
+      "origin": "original-dirty",
+      "beforeHash": "a643a103f8bcabf61fff0a1683d3fa8d61f3edc814f115acfd4481766aeb5643",
+      "beforeCopies": [
+        ".superpowers/sdd/owner-approval-child-memory-event-before/tests/integration/memory/test_child_memory_decisions.py"
+      ],
+      "diffBase": ".superpowers/sdd/owner-approval-child-memory-event-before/tests/integration/memory/test_child_memory_decisions.py"
+    },
+    {
+      "path": "tests/integration/memory/test_direct_memory_approval_history.py",
+      "origin": "new-untracked",
+      "beforeHash": null,
+      "beforeCopies": [],
+      "diffBase": "/dev/null"
+    },
+    {
+      "path": "tests/integration/memory/test_sql_memory.py",
+      "origin": "original-dirty",
+      "beforeHash": "152d952ecfa45682bdf3ca6c039ad71967c057d742bd9ceb609cd1dfecbbe9d1",
+      "beforeCopies": [
+        ".superpowers/sdd/owner-approval-read-before/tests/integration/memory/test_sql_memory.py"
+      ],
+      "diffBase": ".superpowers/sdd/owner-approval-read-before/tests/integration/memory/test_sql_memory.py"
+    },
+    {
+      "path": "tests/integration/storage/test_action_approval_revocation_history.py",
+      "origin": "new-untracked",
+      "beforeHash": null,
+      "beforeCopies": [],
+      "diffBase": "/dev/null"
+    },
+    {
+      "path": "tests/integration/storage/test_migrations.py",
+      "origin": "original-dirty",
+      "beforeHash": "b2d2ca84649292b403e665bc1d547a33f62ae1622d6803e1356ee7cad055782c",
+      "beforeCopies": [
+        ".superpowers/sdd/owner-approval-read-before/tests/integration/storage/test_migrations.py"
+      ],
+      "diffBase": ".superpowers/sdd/owner-approval-read-before/tests/integration/storage/test_migrations.py"
+    },
+    {
+      "path": "tests/integration/storage/test_owner_approval_event_storage.py",
+      "origin": "new-untracked",
+      "beforeHash": null,
+      "beforeCopies": [],
+      "diffBase": "/dev/null"
+    },
+    {
+      "path": "tests/integration/storage/test_owner_approval_evidence_migration.py",
+      "origin": "new-untracked",
+      "beforeHash": null,
+      "beforeCopies": [],
+      "diffBase": "/dev/null"
+    },
+    {
+      "path": "tests/integration/storage/test_owner_approval_evidence_producers.py",
+      "origin": "new-untracked",
+      "beforeHash": null,
+      "beforeCopies": [],
+      "diffBase": "/dev/null"
+    },
+    {
+      "path": "tests/integration/storage/test_owner_approval_locator_compatibility.py",
+      "origin": "new-untracked",
+      "beforeHash": null,
+      "beforeCopies": [],
+      "diffBase": "/dev/null"
+    },
+    {
+      "path": "tests/integration/storage/test_owner_approval_snapshots.py",
+      "origin": "new-untracked",
+      "beforeHash": null,
+      "beforeCopies": [],
+      "diffBase": "/dev/null"
+    },
+    {
+      "path": "tests/integration/storage/test_owner_approval_views.py",
+      "origin": "new-untracked",
+      "beforeHash": null,
+      "beforeCopies": [],
+      "diffBase": "/dev/null"
+    },
+    {
+      "path": "tests/integration/storage/test_owner_overview_snapshots.py",
+      "origin": "original-dirty",
+      "beforeHash": "8c4339a6a922c9988e955019c3bc30bedd94b45b31bf4b2c4154ad8b1b4a3676",
+      "beforeCopies": [
+        ".superpowers/sdd/owner-approval-memory-closure-before/tests/integration/storage/test_owner_overview_snapshots.py"
+      ],
+      "diffBase": ".superpowers/sdd/owner-approval-memory-closure-before/tests/integration/storage/test_owner_overview_snapshots.py"
+    },
+    {
+      "path": "tests/integration/storage/test_owner_read_runtime.py",
+      "origin": "original-dirty",
+      "beforeHash": "72586f34e83c3bf87c3699ec02c748fc1b240f0fbee3f6d9cf0143c9cd9ffffd",
+      "beforeCopies": [
+        ".superpowers/sdd/owner-approval-reader-before/tests/integration/storage/test_owner_read_runtime.py"
+      ],
+      "diffBase": ".superpowers/sdd/owner-approval-reader-before/tests/integration/storage/test_owner_read_runtime.py"
+    },
+    {
+      "path": "tests/integration/storage/test_production_owner_passkeys.py",
+      "origin": "original-dirty",
+      "beforeHash": "57cd2e3423b416b7bf21365d448bd3751f551dbea9345186d9bd2b7b49aa9fe3",
+      "beforeCopies": [
+        ".superpowers/sdd/approval-dependency-before/tests/integration/storage/test_production_owner_passkeys.py"
+      ],
+      "diffBase": ".superpowers/sdd/approval-dependency-before/tests/integration/storage/test_production_owner_passkeys.py"
+    },
+    {
+      "path": "tests/integration/test_owner_approval_http.py",
+      "origin": "new-untracked",
+      "beforeHash": null,
+      "beforeCopies": [],
+      "diffBase": "/dev/null"
+    },
+    {
+      "path": "tests/integration/test_owner_offline_http.py",
+      "origin": "original-dirty",
+      "beforeHash": "657a47b8dc4db00cbeafcecb174faabb19dacb7cf19c61b246a24f54e588a35e",
+      "beforeCopies": [
+        ".superpowers/sdd/owner-approval-reader-before/tests/integration/test_owner_offline_http.py"
+      ],
+      "diffBase": ".superpowers/sdd/owner-approval-reader-before/tests/integration/test_owner_offline_http.py"
+    },
+    {
+      "path": "tests/integration/test_owner_overview_http.py",
+      "origin": "original-dirty",
+      "beforeHash": "288b7cb4145b2cb1c2d4a28d117cc5f05ab8fa4b011f4bbb03abf442b1539d23",
+      "beforeCopies": [
+        ".superpowers/sdd/owner-approval-reader-before/tests/integration/test_owner_overview_http.py"
+      ],
+      "diffBase": ".superpowers/sdd/owner-approval-reader-before/tests/integration/test_owner_overview_http.py"
+    },
+    {
+      "path": "tests/integration/test_owner_privacy_http.py",
+      "origin": "original-dirty",
+      "beforeHash": "b125e5e362611fc3321ec660b29974b4aba9617d06682200568c29b02e8ed071",
+      "beforeCopies": [
+        ".superpowers/sdd/owner-approval-reader-before/tests/integration/test_owner_privacy_http.py"
+      ],
+      "diffBase": ".superpowers/sdd/owner-approval-reader-before/tests/integration/test_owner_privacy_http.py"
+    },
+    {
+      "path": "tests/integration/test_owner_reachy_access_http.py",
+      "origin": "original-dirty",
+      "beforeHash": "6b5e8a38bd41f637405fa9ca52d3e2fd0d22364d618c29edb3236046181f3519",
+      "beforeCopies": [
+        ".superpowers/sdd/owner-approval-reader-before/tests/integration/test_owner_reachy_access_http.py"
+      ],
+      "diffBase": ".superpowers/sdd/owner-approval-reader-before/tests/integration/test_owner_reachy_access_http.py"
+    },
+    {
+      "path": "tests/security/test_action_proposal_boundary.py",
+      "origin": "original-clean-tracked",
+      "beforeHash": "f5b6aa1150ecd52ab9d24e7db921f960a031b3b9cbfc7b0096515bb45c7419ca",
+      "beforeCopies": [
+        ".superpowers/sdd/owner-approval-read-before/tests/security/test_action_proposal_boundary.py"
+      ],
+      "diffBase": ".superpowers/sdd/owner-approval-read-before/tests/security/test_action_proposal_boundary.py"
+    },
+    {
+      "path": "tests/unit/actions/test_approval_closures.py",
+      "origin": "new-untracked",
+      "beforeHash": null,
+      "beforeCopies": [],
+      "diffBase": "/dev/null"
+    },
+    {
+      "path": "tests/unit/actions/test_approval_evidence.py",
+      "origin": "new-untracked",
+      "beforeHash": null,
+      "beforeCopies": [],
+      "diffBase": "/dev/null"
+    },
+    {
+      "path": "tests/unit/actions/test_approval_history.py",
+      "origin": "new-untracked",
+      "beforeHash": null,
+      "beforeCopies": [],
+      "diffBase": "/dev/null"
+    },
+    {
+      "path": "tests/unit/actions/test_approval_history_coordinator.py",
+      "origin": "new-untracked",
+      "beforeHash": null,
+      "beforeCopies": [],
+      "diffBase": "/dev/null"
+    },
+    {
+      "path": "tests/unit/actions/test_coordinator.py",
+      "origin": "original-clean-tracked",
+      "beforeHash": "841da77fe4d2be5c89a7d98a3f97111504b7027ea6a464d361b349680f5737e0",
+      "beforeCopies": [
+        ".superpowers/sdd/owner-approval-action-event-task2-before/tests/unit/actions/test_coordinator.py"
+      ],
+      "diffBase": ".superpowers/sdd/owner-approval-action-event-task2-before/tests/unit/actions/test_coordinator.py"
+    },
+    {
+      "path": "tests/unit/actions/test_executor.py",
+      "origin": "original-dirty",
+      "beforeHash": "0a05e691ce529b2fb4253d2a1c6c2e7c1b94d7ac677e40b964e849c02578d665",
+      "beforeCopies": [
+        ".superpowers/sdd/owner-approval-action-event-task2-before/tests/unit/actions/test_executor.py"
+      ],
+      "diffBase": ".superpowers/sdd/owner-approval-action-event-task2-before/tests/unit/actions/test_executor.py"
+    },
+    {
+      "path": "tests/unit/actions/test_external_coordinator.py",
+      "origin": "original-clean-tracked",
+      "beforeHash": "c930047d449d289cfbafe40c3c6f9f1df0cdb562e4b52e7b9166cea11bedd047",
+      "beforeCopies": [
+        ".superpowers/sdd/owner-approval-action-event-task2-before/tests/unit/actions/test_external_coordinator.py"
+      ],
+      "diffBase": ".superpowers/sdd/owner-approval-action-event-task2-before/tests/unit/actions/test_external_coordinator.py"
+    },
+    {
+      "path": "tests/unit/actions/test_identity_provider.py",
+      "origin": "new-untracked",
+      "beforeHash": null,
+      "beforeCopies": [],
+      "diffBase": "/dev/null"
+    },
+    {
+      "path": "tests/unit/actions/test_local_execution.py",
+      "origin": "new-untracked",
+      "beforeHash": null,
+      "beforeCopies": [],
+      "diffBase": "/dev/null"
+    },
+    {
+      "path": "tests/unit/api/test_owner_approval_history_snapshot.py",
+      "origin": "new-untracked",
+      "beforeHash": null,
+      "beforeCopies": [],
+      "diffBase": "/dev/null"
+    },
+    {
+      "path": "tests/unit/api/test_owner_approval_history_verifier.py",
+      "origin": "new-untracked",
+      "beforeHash": null,
+      "beforeCopies": [],
+      "diffBase": "/dev/null"
+    },
+    {
+      "path": "tests/unit/api/test_owner_approval_projection.py",
+      "origin": "new-untracked",
+      "beforeHash": null,
+      "beforeCopies": [],
+      "diffBase": "/dev/null"
+    },
+    {
+      "path": "tests/unit/api/test_owner_approval_tokens.py",
+      "origin": "new-untracked",
+      "beforeHash": null,
+      "beforeCopies": [],
+      "diffBase": "/dev/null"
+    },
+    {
+      "path": "tests/unit/api/test_owner_read_composition.py",
+      "origin": "original-dirty",
+      "beforeHash": "a60ea02e987c4d84eb76c6f192655ca62863f748fdf80ff4be7681042b62515a",
+      "beforeCopies": [
+        ".superpowers/sdd/owner-approval-reader-before/tests/unit/api/test_owner_read_composition.py"
+      ],
+      "diffBase": ".superpowers/sdd/owner-approval-reader-before/tests/unit/api/test_owner_read_composition.py"
+    },
+    {
+      "path": "tests/unit/identity/test_subject_revocation.py",
+      "origin": "original-clean-tracked",
+      "beforeHash": "cbc08f5bfbf96314749de7787880c5eb87b21a20119008da035287e5b83b6ae6",
+      "beforeCopies": [
+        ".superpowers/sdd/owner-approval-action-event-task4-before/tests/unit/identity/test_subject_revocation.py"
+      ],
+      "diffBase": ".superpowers/sdd/owner-approval-action-event-task4-before/tests/unit/identity/test_subject_revocation.py"
+    },
+    {
+      "path": "tests/unit/memory/test_approval_history.py",
+      "origin": "new-untracked",
+      "beforeHash": null,
+      "beforeCopies": [],
+      "diffBase": "/dev/null"
+    },
+    {
+      "path": "tests/unit/memory/test_direct_approval_history.py",
+      "origin": "new-untracked",
+      "beforeHash": null,
+      "beforeCopies": [],
+      "diffBase": "/dev/null"
+    },
+    {
+      "path": "tests/unit/privacy/test_reconciliation_boundary.py",
+      "origin": "original-dirty",
+      "beforeHash": "4c7a1c011a486f631040cd5a3ae1f30b7b78cd483c290fe457346c4730ffcfb9",
+      "beforeCopies": [
+        ".superpowers/sdd/approval-dependency-before/tests/unit/privacy/test_reconciliation_boundary.py"
+      ],
+      "diffBase": ".superpowers/sdd/approval-dependency-before/tests/unit/privacy/test_reconciliation_boundary.py"
+    },
+    {
+      "path": "tests/unit/transactions/test_mutation_scope.py",
+      "origin": "original-clean-tracked",
+      "beforeHash": "4837499343b7cd14c3e922071ea16afa1655ae35433558b1d1c58ea734a7ca81",
+      "beforeCopies": [
+        ".superpowers/sdd/owner-approval-identity-scope-before/tests/unit/transactions/test_mutation_scope.py"
+      ],
+      "diffBase": ".superpowers/sdd/owner-approval-identity-scope-before/tests/unit/transactions/test_mutation_scope.py"
+    }
+  ]
+}

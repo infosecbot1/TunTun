@@ -1,0 +1,18 @@
+[
+  {
+    "label": "checkpoint_lint",
+    "chunk_id": "6dd562",
+    "wall_time_seconds": 0.259837417,
+    "exit_code": 0,
+    "original_token_count": 5,
+    "output": "All checks passed!\n"
+  },
+  {
+    "label": "checkpoint_format",
+    "chunk_id": "ae46d6",
+    "wall_time_seconds": 0.265456875,
+    "exit_code": 0,
+    "original_token_count": 7,
+    "output": "23 files already formatted\n"
+  }
+]

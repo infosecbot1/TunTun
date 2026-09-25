@@ -1,0 +1,69 @@
+{
+  "tests": {
+    "launch": {
+      "cmd": ".venv/bin/python -m pytest -q tests/security/test_reachy_endpoint_commissioning.py tests/security/test_reachy_local_ceremony.py tests/security/test_reachy_ceremony_hardening.py tests/security/test_reachy_pairing.py tests/unit/edge/test_edge_cli_commissioning.py tests/contract/reachy tests/contract/test_event_canonicalization.py -k 'not test_edge_distributions_ship_no_core_private_issuer_surface and not test_edge_wheel_registers_only_the_tuntun_edge_dispatcher' -m 'not live_cloud and not reachy_hardware' --tb=short",
+      "chunk_id": "b6c899",
+      "wall_time_seconds": 1.003402292,
+      "session_id": 5416,
+      "original_token_count": 0,
+      "output": ""
+    },
+    "terminal": {
+      "chunk_id": "3265d3",
+      "wall_time_seconds": 0.00000675,
+      "exit_code": 0,
+      "original_token_count": 507,
+      "output": "........................................................................ [  8%]\n........................................................................ [ 17%]\n........................................................................ [ 26%]\n........................................................................ [ 34%]\n........................................................................ [ 43%]\n........................................................................ [ 52%]\n........................................................................ [ 61%]\n........................................................................ [ 69%]\n........................................................................ [ 78%]\n........................................................................ [ 87%]\n........................................................................ [ 95%]\n..................................                                       [100%]\n=============================== warnings summary ===============================\n.venv/lib/python3.12/site-packages/langgraph/checkpoint/base/__init__.py:17\n  /Users/smishra9/Applications/funProj/Projec_TunTun/Project_TunTun/.worktrees/live-cloud-production-composition/.venv/lib/python3.12/site-packages/langgraph/checkpoint/base/__init__.py:17: LangChainPendingDeprecationWarning: The default value of `allowed_objects` will change in a future version. Pass an explicit value (e.g., allowed_objects='messages' or allowed_objects='core') to suppress this warning.\n    from langgraph.checkpoint.serde.jsonplus import JsonPlusSerializer\n\napps/edge/src/tuntun_edge/audio/converter.py:4\n  /Users/smishra9/Applications/funProj/Projec_TunTun/Project_TunTun/.worktrees/live-cloud-production-composition/apps/edge/src/tuntun_edge/audio/converter.py:4: DeprecationWarning: 'audioop' is deprecated and slated for removal in Python 3.13\n    import audioop\n\n-- Docs: https://docs.pytest.org/en/stable/how-to/capture-warnings.html\n826 passed, 2 deselected, 2 warnings in 9.41s\n"
+    }
+  },
+  "statics": [
+    {
+      "cmd": ".venv/bin/ruff check packages/contracts/src/tuntun_contracts/reachy_commissioning.py apps/edge/src/tuntun_edge/transport/commissioning.py tests/contract/reachy/test_commissioning_public_contracts.py",
+      "chunk_id": "187db2",
+      "wall_time_seconds": 0.163298125,
+      "exit_code": 0,
+      "original_token_count": 5,
+      "output": "All checks passed!\n"
+    },
+    {
+      "cmd": ".venv/bin/ruff format --check packages/contracts/src/tuntun_contracts/reachy_commissioning.py apps/edge/src/tuntun_edge/transport/commissioning.py tests/contract/reachy/test_commissioning_public_contracts.py",
+      "chunk_id": "5d6886",
+      "wall_time_seconds": 0.1147265,
+      "exit_code": 0,
+      "original_token_count": 7,
+      "output": "3 files already formatted\n"
+    },
+    {
+      "cmd": "env MYPYPATH=apps/core/src:apps/edge/src:packages/contracts/src:packages/privacy_atomic/src:packages/testing/src .venv/bin/mypy --strict --follow-imports=silent packages/contracts/src/tuntun_contracts/reachy_commissioning.py apps/edge/src/tuntun_edge/transport/commissioning.py tests/contract/reachy/test_commissioning_public_contracts.py",
+      "chunk_id": "836a21",
+      "wall_time_seconds": 0.480345167,
+      "exit_code": 0,
+      "original_token_count": 35,
+      "output": "pyproject.toml: note: unused section(s): module = ['LocalAuthentication', 'Quartz', 'Security']\nSuccess: no issues found in 3 source files\n"
+    },
+    {
+      "cmd": ".venv/bin/ruff check --target-version py311 packages/contracts/src/tuntun_contracts/reachy_commissioning.py",
+      "chunk_id": "bbcadb",
+      "wall_time_seconds": 0.228529,
+      "exit_code": 0,
+      "original_token_count": 5,
+      "output": "All checks passed!\n"
+    },
+    {
+      "cmd": "env MYPYPATH=apps/core/src:apps/edge/src:packages/contracts/src:packages/privacy_atomic/src:packages/testing/src .venv/bin/mypy --strict --python-version 3.11 --follow-imports=silent packages/contracts/src/tuntun_contracts/reachy_commissioning.py",
+      "chunk_id": "8e6373",
+      "wall_time_seconds": 0.29363025,
+      "exit_code": 0,
+      "original_token_count": 35,
+      "output": "pyproject.toml: note: unused section(s): module = ['LocalAuthentication', 'Quartz', 'Security']\nSuccess: no issues found in 1 source file\n"
+    }
+  ],
+  "ast": {
+    "cmd": ".venv/bin/python - <<'PY'\nimport ast\nfrom pathlib import Path\n\nbefore = ast.parse(Path('.superpowers/sdd/shared-commissioning-before.py').read_text())\nedge = ast.parse(Path('apps/edge/src/tuntun_edge/transport/commissioning.py').read_text())\nshared = ast.parse(Path('packages/contracts/src/tuntun_contracts/reachy_commissioning.py').read_text())\n\ndef definitions(tree):\n    return {n.name: ast.dump(n, include_attributes=False) for n in tree.body if isinstance(n, (ast.ClassDef, ast.FunctionDef, ast.AsyncFunctionDef))}\n\ndef assignments(tree):\n    result = {}\n    for n in tree.body:\n        if isinstance(n, ast.Assign):\n            result[tuple(ast.dump(t) for t in n.targets)] = ast.dump(n, include_attributes=False)\n        elif isinstance(n, ast.AnnAssign):\n            result[(ast.dump(n.target),)] = ast.dump(n, include_attributes=False)\n    return result\n\nb, e, s = definitions(before), definitions(edge), definitions(shared)\nexpected = {'ReachyCommissioningRequestV1', 'ReachyCoreEndpointV1', 'GeneratedReachyMaterialV1', 'CorePublicCommissioningMaterialV1', 'IssuedClientMaterialV1', '_canonical_rfc1918_ipv4', '_canonical_unicast_mac', '_endpoint_key_ids'}\nassert set(s) == expected\nassert set(e) == set(b) - expected\nassert all(s[k] == b[k] for k in s)\nassert all(e[k] == b[k] for k in e)\nba, ea, sa = assignments(before), assignments(edge), assignments(shared)\nassert set(ea) == set(ba) - set(sa)\nassert all(sa[k] == ba[k] for k in sa)\nassert all(ea[k] == ba[k] for k in ea)\nprint(f'Exact AST preservation: {len(s)} moved definitions, {len(e)} retained definitions, {len(sa)} moved assignments, {len(ea)} retained assignments')\nPY",
+    "chunk_id": "4ff546",
+    "wall_time_seconds": 0.175681416,
+    "exit_code": 0,
+    "original_token_count": 29,
+    "output": "Exact AST preservation: 8 moved definitions, 50 retained definitions, 11 moved assignments, 9 retained assignments\n"
+  }
+}

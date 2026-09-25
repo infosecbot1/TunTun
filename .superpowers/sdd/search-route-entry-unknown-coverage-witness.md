@@ -1,0 +1,109 @@
+# UNKNOWN checkpoint — exact coverage witness
+
+Current no-cache positive collection2a5617/session75737/terminal5eeb20 exit0:73 distinct in1.29s plus known warning. Collection is not counted as passes. The union of11 disjoint execution groups equals all73 listed IDs; UNKNOWN1 plus preserved72 once, no filters, exclusions, skips or overlapping passes.
+
+## Factory: 1
+
+- `tests/integration/search/test_search_owned_route_entry_faults.py::test_owned_route_factory_failure_abandons_only_unnoted_attempt`
+
+## Route14: 14
+
+- `tests/integration/search/test_search_owned_route_empty_released.py::test_owned_empty_route_is_read_only_and_fully_released[never_started]`
+- `tests/integration/search/test_search_owned_route_empty_released.py::test_owned_empty_route_is_read_only_and_fully_released[rolled_back_start]`
+- `tests/integration/search/test_search_owned_route_empty_released.py::test_owned_empty_route_is_read_only_and_fully_released[deciding]`
+- `tests/integration/search/test_search_owned_route_empty_released.py::test_owned_already_released_unsent_route_removes_only_owned_sources[False]`
+- `tests/integration/search/test_search_owned_route_empty_released.py::test_owned_already_released_unsent_route_removes_only_owned_sources[True]`
+- `tests/integration/search/test_search_owned_route_empty_released.py::test_owned_no_cursor_orphan_receipt_rejects_empty_capture[never_started]`
+- `tests/integration/search/test_search_owned_route_empty_released.py::test_owned_no_cursor_orphan_receipt_rejects_empty_capture[rolled_back_start]`
+- `tests/integration/search/test_search_route_persistence.py::test_route_attempt_survives_read_reopen_and_drives_real_consume`
+- `tests/integration/search/test_search_route_persistence.py::test_turn_lifecycle_releases_real_unsent_route_and_preserves_status_integrity[False]`
+- `tests/integration/search/test_search_route_persistence.py::test_turn_lifecycle_releases_real_unsent_route_and_preserves_status_integrity[True]`
+- `tests/integration/search/test_search_route_persistence.py::test_turn_lifecycle_reconciles_real_in_flight_route_without_unsent_release`
+- `tests/integration/search/test_search_route_persistence.py::test_persist_rejects_route_budget_attempt_mismatch`
+- `tests/integration/search/test_search_route_persistence.py::test_consume_rejects_invalid_time_before_real_mutation[naive]`
+- `tests/integration/search/test_search_route_persistence.py::test_consume_rejects_invalid_time_before_real_mutation[expired]`
+
+## Closing12: 12
+
+- `tests/integration/search/test_search_route_closing_capture_faults.py::test_route_and_start_closing_retains_database_until_exact_child_exits[route_committed_read_exit_closing]`
+- `tests/integration/search/test_search_route_closing_capture_faults.py::test_route_and_start_closing_retains_database_until_exact_child_exits[route_rolled_back_superseded]`
+- `tests/integration/search/test_search_route_closing_capture_faults.py::test_route_and_start_closing_retains_database_until_exact_child_exits[route_rolled_back_closing]`
+- `tests/integration/search/test_search_route_closing_capture_faults.py::test_route_and_start_closing_retains_database_until_exact_child_exits[route_committed_closing]`
+- `tests/integration/search/test_search_route_closing_capture_faults.py::test_route_and_start_closing_retains_database_until_exact_child_exits[start_close_between_lookups]`
+- `tests/integration/search/test_search_owned_route_entry_faults.py::test_unowned_indexed_route_callers_fail_closed_without_mutation[direct_helper]`
+- `tests/integration/search/test_search_owned_route_entry_faults.py::test_unowned_indexed_route_callers_fail_closed_without_mutation[turn_lifecycle]`
+- `tests/integration/search/test_search_owned_route_entry_faults.py::test_unowned_indexed_route_callers_fail_closed_without_mutation[subject_purpose]`
+- `tests/integration/search/test_search_owned_route_entry_faults.py::test_unowned_mixed_selected_set_rejects_before_first_financial_mutation`
+- `tests/integration/search/test_search_owned_route_entry_faults.py::test_unowned_route_guard_rejects_incomplete_status_proof_without_mutation[missing_index]`
+- `tests/integration/search/test_search_owned_route_entry_faults.py::test_unowned_route_guard_rejects_incomplete_status_proof_without_mutation[incomplete_coverage]`
+- `tests/integration/search/test_search_owned_route_entry_faults.py::test_privacy_revoke_rolls_back_real_earlier_deletes_on_indexed_route_guard`
+
+## Policy8: 8
+
+- `tests/integration/search/test_search_status_route_policy.py::test_policy_closed_owner_blocks_release_despite_real_complete_rollback`
+- `tests/integration/search/test_search_status_route_policy.py::test_policy_nonaffirmative_rollback_never_releases_on_escaped_error[committed]`
+- `tests/integration/search/test_search_status_route_policy.py::test_policy_nonaffirmative_rollback_never_releases_on_escaped_error[unknown]`
+- `tests/integration/search/test_search_status_route_policy.py::test_policy_nonaffirmative_rollback_never_releases_on_escaped_error[unknown_incomplete]`
+- `tests/integration/search/test_search_status_route_policy.py::test_policy_nonaffirmative_rollback_never_releases_on_escaped_error[committed_incomplete]`
+- `tests/integration/search/test_search_status_route_policy.py::test_policy_nonaffirmative_rollback_never_releases_on_escaped_error[rollback_incomplete]`
+- `tests/integration/search/test_search_status_route_policy.py::test_policy_nonaffirmative_rollback_never_releases_on_escaped_error[entry]`
+- `tests/integration/search/test_search_status_route_policy.py::test_policy_nonaffirmative_rollback_never_releases_on_escaped_error[bind]`
+
+## Policy13: 13
+
+- `tests/integration/search/test_search_status_route_policy.py::test_policy_issues_once_after_genuine_reservation_acknowledgment`
+- `tests/integration/search/test_search_status_route_policy.py::test_policy_cancelled_callback_retains_exact_private_continuation_before_close`
+- `tests/integration/search/test_search_status_route_policy.py::test_policy_completed_rollback_releases_exact_real_reservation_once_and_abandons`
+- `tests/integration/search/test_search_status_route_policy.py::test_policy_genuine_denied_reservation_stops_before_route_and_release`
+- `tests/integration/search/test_search_status_route_policy.py::test_policy_genuine_first_substitution_never_releases_arbitrary_identifier[request_id]`
+- `tests/integration/search/test_search_status_route_policy.py::test_policy_genuine_first_substitution_never_releases_arbitrary_identifier[attempt_id]`
+- `tests/integration/search/test_search_status_route_policy.py::test_policy_genuine_first_substitution_never_releases_arbitrary_identifier[reservation_id]`
+- `tests/integration/search/test_search_status_route_policy.py::test_policy_genuine_first_substitution_never_releases_arbitrary_identifier[uuid]`
+- `tests/integration/search/test_search_status_route_policy.py::test_policy_genuine_first_substitution_never_releases_arbitrary_identifier[duck]`
+- `tests/integration/search/test_search_status_route_policy.py::test_policy_valid_substituted_pricing_fails_real_source_proof_before_insert`
+- `tests/integration/search/test_search_status_route_policy.py::test_policy_real_release_failure_keeps_primary_and_only_opaque_secondary_note[write]`
+- `tests/integration/search/test_search_status_route_policy.py::test_policy_real_release_failure_keeps_primary_and_only_opaque_secondary_note[commit]`
+- `tests/integration/search/test_search_status_route_policy.py::test_policy_real_release_failure_keeps_primary_and_only_opaque_secondary_note[cancel]`
+
+## Answer9: 9
+
+- `tests/integration/search/test_search_status_answer_path.py::test_genuine_policy_review_crosses_native_read_boundary`
+- `tests/integration/search/test_search_status_answer_path.py::test_genuine_subject_projection_crosses_native_read_boundary`
+- `tests/integration/search/test_search_status_answer_path.py::test_actual_dispatch_requires_acknowledged_first_pass`
+- `tests/integration/search/test_search_status_answer_path.py::test_all_actual_two_pass_branches_forward_owned_receipt[answer]`
+- `tests/integration/search/test_search_status_answer_path.py::test_all_actual_two_pass_branches_forward_owned_receipt[no_sources]`
+- `tests/integration/search/test_search_status_answer_path.py::test_all_actual_two_pass_branches_forward_owned_receipt[bad_citation]`
+- `tests/integration/search/test_search_status_answer_path.py::test_actual_source_validation_requires_settled_committed_ack`
+- `tests/integration/search/test_search_status_answer_path.py::test_close_after_validation_commit_prevents_first_resolution`
+- `tests/integration/search/test_search_status_answer_path.py::test_close_during_rejected_source_prevents_next_resolution`
+
+## Components6: 6
+
+- `tests/integration/search/test_search_status_answer_components.py::test_actual_factory_preserves_shared_status_receipt_and_attempt_graph`
+- `tests/integration/search/test_search_status_answer_components.py::test_unregistered_real_registry_stops_actual_factory_before_reasoning`
+- `tests/integration/search/test_search_status_answer_components.py::test_canonical_no_tool_body_produces_real_bound_redaction_row`
+- `tests/integration/search/test_search_status_answer_components.py::test_redaction_commitment_mismatch_writes_no_receipt`
+- `tests/integration/search/test_search_status_answer_components.py::test_native_privacy_id_does_not_supply_redaction_authority`
+- `tests/integration/search/test_search_status_answer_components.py::test_real_attempt_rejects_missing_privacy_receipt_and_releases_unsent_reservation`
+
+## Constructor: 1
+
+- `tests/integration/search/test_search_owned_route_entry_faults.py::test_owned_route_constructor_failure_observes_native_no_transaction`
+
+## Partial: 1
+
+- `tests/integration/search/test_search_owned_route_entry_faults.py::test_owned_route_partial_entry_recovers_before_owner_returns`
+
+## Sql: 7
+
+- `tests/integration/search/test_search_owned_route_entry_faults.py::test_owned_route_sql_fault_rolls_back_every_destructive_stage[provider_call_close]`
+- `tests/integration/search/test_search_owned_route_entry_faults.py::test_owned_route_sql_fault_rolls_back_every_destructive_stage[reservation_release]`
+- `tests/integration/search/test_search_owned_route_entry_faults.py::test_owned_route_sql_fault_rolls_back_every_destructive_stage[marker_delete]`
+- `tests/integration/search/test_search_owned_route_entry_faults.py::test_owned_route_sql_fault_rolls_back_every_destructive_stage[index_delete]`
+- `tests/integration/search/test_search_owned_route_entry_faults.py::test_owned_route_sql_fault_rolls_back_every_destructive_stage[canonical_delete]`
+- `tests/integration/search/test_search_owned_route_entry_faults.py::test_owned_route_sql_fault_rolls_back_every_destructive_stage[current_cas]`
+- `tests/integration/search/test_search_owned_route_entry_faults.py::test_owned_route_sql_fault_rolls_back_every_destructive_stage[outbox_insert]`
+
+## Unknown: 1
+
+- `tests/integration/search/test_search_owned_route_entry_faults.py::test_owned_route_unknown_commit_retains_original_without_finish_or_replay`

@@ -1,0 +1,26 @@
+[
+  {
+    "path": "apps/admin/src/app.tsx",
+    "sha256": "9ed5e9f6b3c82532307d68772230a5b4b1ef0cca316a95fa79331541e8abbfd0"
+  },
+  {
+    "path": "apps/admin/src/app.test.tsx",
+    "sha256": "f4d194fbafbc79a19557e2531f7e3cee9002027adcf55e5cb7271427ccc16d01"
+  },
+  {
+    "path": "apps/admin/src/admin-root.tsx",
+    "sha256": "7a71431e8c7f94b6746e014feb0b5dcbd191b532e6d56ba393793ecaae3b6d59"
+  },
+  {
+    "path": "apps/admin/src/admin-root.test.tsx",
+    "sha256": "a496e5e859a6d3fdd2b8822b01e2b08d135c0061b0becf20e109d5b96de3e4a9"
+  },
+  {
+    "path": "apps/admin/src/api/owner-console-client.ts",
+    "sha256": "b775c9ec35ae4200262337321297f1b7a6ec047a1954cff7b4a3a7a87a296ba1"
+  },
+  {
+    "path": "apps/admin/src/api/owner-console-client.test.ts",
+    "sha256": "60b62ef2f68ae2328bca61ec2db676071305ddc1b2aee896f4e5658743423608"
+  }
+]

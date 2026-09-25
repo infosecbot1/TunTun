@@ -1,0 +1,50 @@
+[
+  {
+    "path": "apps/core/src/tuntun_core/api/lifecycle_dtos.py",
+    "sha256": "3cf60be3279d2719635ecd2b1f494c47a58fe8064eb84e290341534d1c0f9043"
+  },
+  {
+    "path": "apps/core/src/tuntun_core/api/owner_reads.py",
+    "sha256": "d5c05f92040cde3a7df0a82e90cf5ed49e319b3f8c9b97cce4ff6d22d7b6d5ce"
+  },
+  {
+    "path": "apps/core/src/tuntun_core/api/route_contract.py",
+    "sha256": "1b7398430592a180aabe48d34f10ee2811c3c91621992bf220106c330d6e3846"
+  },
+  {
+    "path": "apps/core/src/tuntun_core/api/routes/owner_reads.py",
+    "sha256": "139c4e97dec3404b0903b737d9bc26f6e0b43c3d39f7c19c8ea88fc915da077d"
+  },
+  {
+    "path": "tests/contract/test_owner_api_contract.py",
+    "sha256": "f1be89a6bd4b8e2294d2caadd76481900c82316ae5e186b305c93abfe295be40"
+  },
+  {
+    "path": "tests/contract/test_owner_api_lifecycle_dtos.py",
+    "sha256": "2e7d155fad77ab96bdd379786ea5206e62980975fd60f11f3c16bbd4d9d65a1f"
+  },
+  {
+    "path": "tests/contract/test_owner_api_openapi.py",
+    "sha256": "31f80d921ac3bb3245e077f1f3858ba7773ef518e4af35ecb44b927ee3a3a6d0"
+  },
+  {
+    "path": "tests/integration/api/test_owner_app_composition.py",
+    "sha256": "df1cef1d192b3d0acee12159b88110236968431aed2e466eed5f778e91fc49a3"
+  },
+  {
+    "path": "packages/contracts/openapi/admin-v1.yaml",
+    "sha256": "6618c503c8e8c6d8765a41b9a009fa15cfba4b68f4e0dcc0f7e39750cbf96dd9"
+  },
+  {
+    "path": "apps/admin/src/api/generated/admin-v1.ts",
+    "sha256": "25f2f58c2f06e8200a109dd87995ccbdec06b120d592ae00d7ed873a1616ca1f"
+  },
+  {
+    "path": "tests/contract/test_owner_backup_list_dtos.py",
+    "sha256": "e16ee8be104d670f4e1f6c2554b3e90d8865f25e6ed6641f8c712c8d05615ade"
+  },
+  {
+    "path": "tests/integration/api/test_owner_backup_list_routes.py",
+    "sha256": "b973a62ab1ad02cd5bdfb6fc574cb7bf3c0fa80d0f49ed97f13b4c221344c07c"
+  }
+]

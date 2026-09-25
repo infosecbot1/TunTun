@@ -1,0 +1,58 @@
+--- /private/tmp/tuntun-metadata-order.AxWiNe/test_owner_metadata_views.before.py	2026-09-25 04:56:30
++++ tests/integration/storage/test_owner_metadata_views.py	2026-09-25 04:58:02
+@@ -1059,8 +1059,11 @@
+     assert page.profiles == ()
+ 
+ 
+-async def test_clock_after_entry_exact_authority_and_exception_rollback(runtime: Runtime) -> None:
+-    rt = runtime
++@pytest.mark.parametrize("lockout_case", ["identity_base"], indirect=True)
++async def test_clock_after_entry_exact_authority_and_exception_rollback(
++    persona_metadata_runtime: Any,
++) -> None:
++    rt = persona_metadata_runtime
+     entered, rollbacks = [], []
+ 
+     def begin(conn: Any) -> None:
+@@ -1084,25 +1087,30 @@
+                 principal=context.principal.model_copy(update={"session_version": 2})
+             )
+ 
+-    reader = type(rt.reader)(
++    assert importlib.util.find_spec(MODULE) is not None, "owner metadata reader is required"
++    reader = importlib.import_module(MODULE).SqlOwnerMetadataReader(
+         household_id=rt.household,
+         async_uow_factory=rt.factory,
+         clock=CheckedClock(),
+         keys=rt.keys,
+         authority=DriftingAuthority(),
+     )
+-    sa.event.listen(rt.engine, "begin", begin)
+-    sa.event.listen(rt.engine, "rollback", rollback)
+-    rt.statements.clear()
+-    try:
+-        with pytest.raises(PermissionError, match="owner_read_authority_mismatch"):
+-            await reader.profile(rt.context, rt.owner)
+-    finally:
+-        sa.event.remove(rt.engine, "begin", begin)
+-        sa.event.remove(rt.engine, "rollback", rollback)
+-    assert len(rollbacks) == 1 and _metadata_sql(rt) == []
++    engine = rt.base.custody["engine"]
+ 
++    async def exercise() -> None:
++        sa.event.listen(engine, "begin", begin)
++        sa.event.listen(engine, "rollback", rollback)
++        rt.statements.clear()
++        try:
++            with pytest.raises(PermissionError, match="owner_read_authority_mismatch"):
++                await reader.profile(rt.context, rt.owner)
++        finally:
++            sa.event.remove(engine, "begin", begin)
++            sa.event.remove(engine, "rollback", rollback)
++        assert len(rollbacks) == 1 and _metadata_sql(rt) == []
+ 
++    await _canonical_await(rt.factory, exercise())
++
+ @pytest.mark.parametrize(
+     "state,field,value",
+     [

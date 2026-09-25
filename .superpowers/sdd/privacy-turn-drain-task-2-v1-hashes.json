@@ -1,0 +1,6 @@
+[
+  {
+    "path": "tests/integration/budget/test_turn_cancellation_drain.py",
+    "sha256": "278d384d5f5a4af4cb7b80c93377ad28d4c8053123f26bf52542767c0d586113"
+  }
+]

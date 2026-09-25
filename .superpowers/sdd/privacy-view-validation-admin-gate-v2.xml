@@ -1,0 +1,923 @@
+<?xml version="1.0" encoding="UTF-8" ?>
+<testsuites name="vitest tests" tests="444" failures="0" errors="0" time="16.181701709">
+    <testsuite name="src/admin-root.test.tsx" timestamp="2026-09-21T07:33:44.425Z" hostname="SGWL-OLM-057969" tests="8" failures="0" errors="0" skipped="0" time="0.915715959">
+        <testcase classname="src/admin-root.test.tsx" name="AdminRoot &gt; renders a memory-only sign-in shell before reading owner data" time="0.112633959">
+        </testcase>
+        <testcase classname="src/admin-root.test.tsx" name="AdminRoot &gt; logs out by clearing the memory session and returning to sign-in" time="0.1132805">
+        </testcase>
+        <testcase classname="src/admin-root.test.tsx" name="AdminRoot &gt; follows browser language and lets the owner switch languages without storage" time="0.05054475">
+        </testcase>
+        <testcase classname="src/admin-root.test.tsx" name="AdminRoot &gt; unmounts protected state when the real client publishes authentication loss" time="0.059211791">
+        </testcase>
+        <testcase classname="src/admin-root.test.tsx" name="AdminRoot &gt; remounts protected state on a same-facade real session replacement" time="0.164107625">
+        </testcase>
+        <testcase classname="src/admin-root.test.tsx" name="AdminRoot &gt; keeps late same-facade login A signed out after B logs out and permits login C" time="0.133619375">
+        </testcase>
+        <testcase classname="src/admin-root.test.tsx" name="AdminRoot &gt; does not let an obsolete real-client login completion revive a replacement client" time="0.118667125">
+        </testcase>
+        <testcase classname="src/admin-root.test.tsx" name="AdminRoot &gt; hides protected state before logout settles and ignores its obsolete completion" time="0.162294">
+        </testcase>
+    </testsuite>
+    <testsuite name="src/app.test.tsx" timestamp="2026-09-21T07:33:44.428Z" hostname="SGWL-OLM-057969" tests="85" failures="0" errors="0" skipped="0" time="9.139517709">
+        <testcase classname="src/app.test.tsx" name="App &gt; reads profile consent through the real facade and synthetic nonce transport without mutation or SSE capability" time="0.256956209">
+        </testcase>
+        <testcase classname="src/app.test.tsx" name="App &gt; fails closed on a malformed real-facade consent response" time="0.059472375">
+        </testcase>
+        <testcase classname="src/app.test.tsx" name="App &gt; does not publish a pending real-facade consent response after session loss" time="0.045347167">
+        </testcase>
+        <testcase classname="src/app.test.tsx" name="App &gt; keeps profile operations available after App Strict Mode effect replay" time="0.133214125">
+        </testcase>
+        <testcase classname="src/app.test.tsx" name="App &gt; revokes a real export ready link synchronously on route invalidation" time="0.194582875">
+        </testcase>
+        <testcase classname="src/app.test.tsx" name="App &gt; revokes a real export ready link synchronously on hash invalidation" time="0.146227416">
+        </testcase>
+        <testcase classname="src/app.test.tsx" name="App &gt; revokes a real export ready link synchronously on privacy invalidation" time="0.238710833">
+        </testcase>
+        <testcase classname="src/app.test.tsx" name="App &gt; revokes a real export ready link synchronously on logout invalidation" time="0.217942417">
+        </testcase>
+        <testcase classname="src/app.test.tsx" name="App &gt; revokes a real export ready link synchronously on session invalidation" time="0.244476">
+        </testcase>
+        <testcase classname="src/app.test.tsx" name="App &gt; does not release a real profile passkey result after route cancellation" time="0.185837583">
+        </testcase>
+        <testcase classname="src/app.test.tsx" name="App &gt; rejects a real profile &apos;direct success without preparation&apos; without downloading" time="0.086576">
+        </testcase>
+        <testcase classname="src/app.test.tsx" name="App &gt; rejects a real profile &apos;malformed issued result&apos; without downloading" time="0.103076709">
+        </testcase>
+        <testcase classname="src/app.test.tsx" name="App &gt; aborts real export body reading before route side effects" time="0.137093083">
+        </testcase>
+        <testcase classname="src/app.test.tsx" name="App &gt; aborts real export body reading before privacy side effects" time="0.139016625">
+        </testcase>
+        <testcase classname="src/app.test.tsx" name="App &gt; aborts real export body reading before logout side effects" time="0.20012125">
+        </testcase>
+        <testcase classname="src/app.test.tsx" name="App &gt; does not dispatch profile mutations with missing method" time="0.031056875">
+        </testcase>
+        <testcase classname="src/app.test.tsx" name="App &gt; does not dispatch profile mutations with missing capability" time="0.038494916">
+        </testcase>
+        <testcase classname="src/app.test.tsx" name="App &gt; does not dispatch profile mutations with missing freshness" time="0.053460959">
+        </testcase>
+        <testcase classname="src/app.test.tsx" name="App &gt; excludes competing mutation flows while profile owns the UI without disabling privacy or logout" time="0.182332667">
+        </testcase>
+        <testcase classname="src/app.test.tsx" name="App &gt; excludes competing mutation flows while generic owns the UI without disabling privacy or logout" time="0.11299275">
+        </testcase>
+        <testcase classname="src/app.test.tsx" name="App &gt; places equivalent privacy and logout controls inside the profile dialog focus cycle" time="0.19349525">
+        </testcase>
+        <testcase classname="src/app.test.tsx" name="App &gt; keeps dialog preemption reachable through preparing, review, verifying, executing, and ready" time="0.197261584">
+        </testcase>
+        <testcase classname="src/app.test.tsx" name="App &gt; preempts a pending real profile factor directly from dialog privacy" time="0.163610375">
+        </testcase>
+        <testcase classname="src/app.test.tsx" name="App &gt; preempts a pending real profile factor directly from dialog logout" time="0.24165175">
+        </testcase>
+        <testcase classname="src/app.test.tsx" name="App &gt; keeps missing privacy capability unavailable inside the dialog without removing logout" time="0.055527333">
+        </testcase>
+        <testcase classname="src/app.test.tsx" name="App &gt; performs an initial profile export through the real client and transport" time="0.131607708">
+        </testcase>
+        <testcase classname="src/app.test.tsx" name="App &gt; performs an initial profile delete through the real client and transport" time="0.123017333">
+        </testcase>
+        <testcase classname="src/app.test.tsx" name="App &gt; clears protected initial views on a real facade session clear without reviving fixtures" time="0.085029166">
+        </testcase>
+        <testcase classname="src/app.test.tsx" name="App &gt; invalidates affected initial caches only after an executed real profile deletion" time="0.259147416">
+        </testcase>
+        <testcase classname="src/app.test.tsx" name="App &gt; invalidates only approval and audit cached metadata when a real export is issued" time="0.166982333">
+        </testcase>
+        <testcase classname="src/app.test.tsx" name="App &gt; does not let an old approval read repopulate views invalidated by a real profile export" time="0.191186875">
+        </testcase>
+        <testcase classname="src/app.test.tsx" name="App &gt; renders Profile data independently when privacy and access readers are unavailable" time="0.030460416">
+        </testcase>
+        <testcase classname="src/app.test.tsx" name="App &gt; locks a generic prepared mutation synchronously against duplicate clicks" time="0.033283916">
+        </testcase>
+        <testcase classname="src/app.test.tsx" name="App &gt; does not release a late generic factor after route exit" time="0.044986459">
+        </testcase>
+        <testcase classname="src/app.test.tsx" name="App &gt; rejects a late generic prepared challenge after route exit" time="0.042744042">
+        </testcase>
+        <testcase classname="src/app.test.tsx" name="App &gt; labels only numeric RFC1918 addresses as paired LAN origins" time="0.001080625">
+        </testcase>
+        <testcase classname="src/app.test.tsx" name="App &gt; renders a fail-closed preview when Core has not supplied evidence" time="0.0467945">
+        </testcase>
+        <testcase classname="src/app.test.tsx" name="App &gt; rejects Core evidence with extra fields" time="0.021006166">
+        </testcase>
+        <testcase classname="src/app.test.tsx" name="App &gt; rejects Core evidence with malformed RFC3339 timestamps" time="0.021354833">
+        </testcase>
+        <testcase classname="src/app.test.tsx" name="App &gt; rejects Core evidence whose validity interval is reversed" time="0.016496709">
+        </testcase>
+        <testcase classname="src/app.test.tsx" name="App &gt; rejects expired Core evidence" time="0.019436625">
+        </testcase>
+        <testcase classname="src/app.test.tsx" name="App &gt; rejects Core evidence observed materially in the future" time="0.018183292">
+        </testcase>
+        <testcase classname="src/app.test.tsx" name="App &gt; keeps only one accessible activation button on the Privacy route" time="0.025146209">
+        </testcase>
+        <testcase classname="src/app.test.tsx" name="App &gt; uses URL-addressable owner navigation without creating a child console" time="0.029548292">
+        </testcase>
+        <testcase classname="src/app.test.tsx" name="App &gt; keeps the selected view when the skip link moves focus to the workspace" time="0.123972167">
+        </testcase>
+        <testcase classname="src/app.test.tsx" name="App &gt; exposes the remaining Phase 1 management screens as owner routes" time="0.124944666">
+        </testcase>
+        <testcase classname="src/app.test.tsx" name="App &gt; disables prepared mutations until owner authority is fresh and after the freshness lease expires" time="0.056872417">
+        </testcase>
+        <testcase classname="src/app.test.tsx" name="App &gt; sends approval writes through C15 route templates with path parameters" time="0.057118625">
+        </testcase>
+        <testcase classname="src/app.test.tsx" name="App &gt; routes recovery step-up to a local-presence ceremony instead of a generic completion button" time="0.058627625">
+        </testcase>
+        <testcase classname="src/app.test.tsx" name="App &gt; renders the required authenticated global shell context and search affordance" time="0.036151541">
+        </testcase>
+        <testcase classname="src/app.test.tsx" name="App &gt; hides SSE, mutation, and LAN controls when capabilities do not expose them" time="0.051652375">
+        </testcase>
+        <testcase classname="src/app.test.tsx" name="App &gt; renders bounded server search results and navigates to returned targets" time="0.065216">
+        </testcase>
+        <testcase classname="src/app.test.tsx" name="App &gt; keeps a valid monthly budget visible when the provider read fails" time="0.063600667">
+        </testcase>
+        <testcase classname="src/app.test.tsx" name="App &gt; keeps provider evidence visible when the budget read fails" time="0.114153625">
+        </testcase>
+        <testcase classname="src/app.test.tsx" name="App &gt; renders unknown budget amounts without making them zero" time="0.050232167">
+        </testcase>
+        <testcase classname="src/app.test.tsx" name="App &gt; keeps recorded amounts distinct from unknown final liability" time="0.057675459">
+        </testcase>
+        <testcase classname="src/app.test.tsx" name="App &gt; keeps a malformed freeze stopped and distinguishes observation from changes" time="0.066998917">
+        </testcase>
+        <testcase classname="src/app.test.tsx" name="App &gt; offers a provider toggle only for configured Qwen and the existing capability" time="0.048451917">
+        </testcase>
+        <testcase classname="src/app.test.tsx" name="App &gt; hides Qwen controls when the owner API is read-only" time="0.03602875">
+        </testcase>
+        <testcase classname="src/app.test.tsx" name="App &gt; localizes budget uncertainty, freeze and route evidence in Hindi" time="0.034140375">
+        </testcase>
+        <testcase classname="src/app.test.tsx" name="App &gt; keeps the stale budget reference text aligned with the rendered DOM" time="0.035170166">
+        </testcase>
+        <testcase classname="src/app.test.tsx" name="App &gt; preserves prepared budget changes when provider status is unavailable" time="0.057352583">
+        </testcase>
+        <testcase classname="src/app.test.tsx" name="App &gt; wires provider review and enablement through prepared mutations" time="0.114565667">
+        </testcase>
+        <testcase classname="src/app.test.tsx" name="App &gt; renders truthful content-minimal controlled web posture" time="0.037697125">
+        </testcase>
+        <testcase classname="src/app.test.tsx" name="App &gt; renders owner-not-subject memory rows without body-derived fields" time="0.037454375">
+        </testcase>
+        <testcase classname="src/app.test.tsx" name="App &gt; renders truthful missing memory metadata in en" time="0.028384083">
+        </testcase>
+        <testcase classname="src/app.test.tsx" name="App &gt; renders truthful missing memory metadata in hi" time="0.030620041">
+        </testcase>
+        <testcase classname="src/app.test.tsx" name="App &gt; renders independent privacy effect statuses and fails closed without them" time="0.091976292">
+        </testcase>
+        <testcase classname="src/app.test.tsx" name="App &gt; renders the composed passkey inventory with safe empty and capability states" time="0.066949375">
+        </testcase>
+        <testcase classname="src/app.test.tsx" name="App &gt; moves focus into dialogs and restores the opener on Escape" time="0.098946041">
+        </testcase>
+        <testcase classname="src/app.test.tsx" name="App &gt; replaces backup pages and navigates with exact Next, Back, and First cursors" time="0.1033545">
+        </testcase>
+        <testcase classname="src/app.test.tsx" name="App &gt; retains the displayed backup page on failure and retries the exact cursor" time="0.056973208">
+        </testcase>
+        <testcase classname="src/app.test.tsx" name="App &gt; bounds backup cursor history at 32 entries while keeping First available" time="1.378928709">
+        </testcase>
+        <testcase classname="src/app.test.tsx" name="App &gt; ignores late backup results after route exit and client replacement" time="0.110268167">
+        </testcase>
+        <testcase classname="src/app.test.tsx" name="App &gt; invalidates a pending backup page when authentication changes" time="0.055244875">
+        </testcase>
+        <testcase classname="src/app.test.tsx" name="App &gt; clears a displayed backup page, history, and restore dialog on client replacement" time="0.109661791">
+        </testcase>
+        <testcase classname="src/app.test.tsx" name="App &gt; does not revive an initial backup fixture after authentication is lost" time="0.050801291">
+        </testcase>
+        <testcase classname="src/app.test.tsx" name="App &gt; clears backup state on same-facade session replacement and clear without an App rerender" time="0.107659375">
+        </testcase>
+        <testcase classname="src/app.test.tsx" name="App &gt; clears backup state when a real facade loses authentication on a non-backup request" time="0.103687042">
+        </testcase>
+        <testcase classname="src/app.test.tsx" name="App &gt; shows unavailable backup metadata without creating a restore target" time="0.035254917">
+        </testcase>
+        <testcase classname="src/app.test.tsx" name="App &gt; keeps exact known backup labels in restore payloads and clears the dialog on route exit" time="0.082804833">
+        </testcase>
+        <testcase classname="src/app.test.tsx" name="App &gt; keeps legacy backup clients on one page without pretending Next is available" time="0.031538666">
+        </testcase>
+        <testcase classname="src/app.test.tsx" name="App &gt; does not render synthetic records when production has no API data" time="0.247518417">
+        </testcase>
+        <testcase classname="src/app.test.tsx" name="App &gt; shows only backend-confirmed Privacy Shield state" time="0.015642916">
+        </testcase>
+        <testcase classname="src/app.test.tsx" name="App &gt; rejects an incomplete activation response without claiming protection" time="0.03595125">
+        </testcase>
+    </testsuite>
+    <testsuite name="src/i18n.test.ts" timestamp="2026-09-21T07:33:44.443Z" hostname="SGWL-OLM-057969" tests="7" failures="0" errors="0" skipped="0" time="0.062534125">
+        <testcase classname="src/i18n.test.ts" name="admin i18n catalog &gt; keeps every supported locale complete and placeholder-free" time="0.024640666">
+        </testcase>
+        <testcase classname="src/i18n.test.ts" name="admin i18n catalog &gt; formats UI messages and follows supported browser language tags" time="0.0007525">
+        </testcase>
+        <testcase classname="src/i18n.test.ts" name="admin i18n catalog &gt; uses Hindi privacy and access copy and rejects known Hinglish tokens" time="0.001566166">
+        </testcase>
+        <testcase classname="src/i18n.test.ts" name="admin i18n catalog &gt; provides matching English and Hindi profile lifecycle language" time="0.001158708">
+        </testcase>
+        <testcase classname="src/i18n.test.ts" name="admin i18n catalog &gt; provides truthful English and Hindi consent disclosure language" time="0.001427041">
+        </testcase>
+        <testcase classname="src/i18n.test.ts" name="admin i18n catalog &gt; localizes every budget and provider evidence state and stop reason" time="0.002945791">
+        </testcase>
+        <testcase classname="src/i18n.test.ts" name="admin i18n catalog &gt; uses Intl for locale-aware timestamps and Singapore-dollar values" time="0.028820125">
+        </testcase>
+    </testsuite>
+    <testsuite name="src/operational-status-cards.test.tsx" timestamp="2026-09-21T07:33:44.444Z" hostname="SGWL-OLM-057969" tests="20" failures="0" errors="0" skipped="0" time="2.052262834">
+        <testcase classname="src/operational-status-cards.test.tsx" name="independent operational status observations &gt; shows not_configured initialization in EN/HI without Reachy or action authority" time="0.445253459">
+        </testcase>
+        <testcase classname="src/operational-status-cards.test.tsx" name="independent operational status observations &gt; shows unverified initialization in EN/HI without Reachy or action authority" time="0.205373417">
+        </testcase>
+        <testcase classname="src/operational-status-cards.test.tsx" name="independent operational status observations &gt; shows checking initialization in EN/HI without Reachy or action authority" time="0.146706125">
+        </testcase>
+        <testcase classname="src/operational-status-cards.test.tsx" name="independent operational status observations &gt; shows ready initialization in EN/HI without Reachy or action authority" time="0.237328083">
+        </testcase>
+        <testcase classname="src/operational-status-cards.test.tsx" name="independent operational status observations &gt; shows unavailable initialization in EN/HI without Reachy or action authority" time="0.163893791">
+        </testcase>
+        <testcase classname="src/operational-status-cards.test.tsx" name="independent operational status observations &gt; shows stale initialization in EN/HI without Reachy or action authority" time="0.196609417">
+        </testcase>
+        <testcase classname="src/operational-status-cards.test.tsx" name="independent operational status observations &gt; shows stopped initialization in EN/HI without Reachy or action authority" time="0.12622475">
+        </testcase>
+        <testcase classname="src/operational-status-cards.test.tsx" name="independent operational status observations &gt; shows unknown privacy, distinct observation times and limits in en" time="0.025396083">
+        </testcase>
+        <testcase classname="src/operational-status-cards.test.tsx" name="independent operational status observations &gt; shows unknown privacy, distinct observation times and limits in hi" time="0.021012125">
+        </testcase>
+        <testcase classname="src/operational-status-cards.test.tsx" name="independent operational status observations &gt; shows privacy blocking independently of successful initialization" time="0.021281958">
+        </testcase>
+        <testcase classname="src/operational-status-cards.test.tsx" name="independent operational status observations &gt; keeps reachy visible while the other read is pending, then fails" time="0.074823084">
+        </testcase>
+        <testcase classname="src/operational-status-cards.test.tsx" name="independent operational status observations &gt; keeps offline visible while the other read is pending, then fails" time="0.123700208">
+        </testcase>
+        <testcase classname="src/operational-status-cards.test.tsx" name="independent operational status observations &gt; keeps degraded Reachy and closed privacy visible without an offline response" time="0.023300792">
+        </testcase>
+        <testcase classname="src/operational-status-cards.test.tsx" name="independent operational status observations &gt; shows unknown Reachy facts in Hindi without treating them as negative or ready" time="0.016927917">
+        </testcase>
+        <testcase classname="src/operational-status-cards.test.tsx" name="independent operational status observations &gt; retains a successful Reachy read when the offline endpoint fails" time="0.02800725">
+        </testcase>
+        <testcase classname="src/operational-status-cards.test.tsx" name="independent operational status observations &gt; keeps advertised gesture and prompt tests disabled without fresh owner authority" time="0.028491167">
+        </testcase>
+        <testcase classname="src/operational-status-cards.test.tsx" name="independent operational status observations &gt; shows en access independently of unavailable privacy status" time="0.026562958">
+        </testcase>
+        <testcase classname="src/operational-status-cards.test.tsx" name="independent operational status observations &gt; shows hi access independently of unavailable privacy status" time="0.028364917">
+        </testcase>
+        <testcase classname="src/operational-status-cards.test.tsx" name="independent operational status observations &gt; retains a successful access read after the privacy request rejects" time="0.058227541">
+        </testcase>
+        <testcase classname="src/operational-status-cards.test.tsx" name="independent operational status observations &gt; keeps the degraded privacy/access reference aligned with normalized DOM" time="0.053037292">
+        </testcase>
+    </testsuite>
+    <testsuite name="src/profile-consents.test.tsx" timestamp="2026-09-21T07:33:44.448Z" hostname="SGWL-OLM-057969" tests="8" failures="0" errors="0" skipped="0" time="0.308243833">
+        <testcase classname="src/profile-consents.test.tsx" name="ProfileConsentPanel &gt; loads the exact profile on disclosure and renders truthful English state and date meanings" time="0.157289292">
+        </testcase>
+        <testcase classname="src/profile-consents.test.tsx" name="ProfileConsentPanel &gt; renders Hindi purpose, state, action, and date labels as text" time="0.018868125">
+        </testcase>
+        <testcase classname="src/profile-consents.test.tsx" name="ProfileConsentPanel &gt; remains usable after React Strict Mode effect replay" time="0.015343333">
+        </testcase>
+        <testcase classname="src/profile-consents.test.tsx" name="ProfileConsentPanel &gt; distinguishes empty, failure, and explicit refresh while clearing stale rows" time="0.03303575">
+        </testcase>
+        <testcase classname="src/profile-consents.test.tsx" name="ProfileConsentPanel &gt; fences close/reopen and out-of-order refresh results" time="0.032633208">
+        </testcase>
+        <testcase classname="src/profile-consents.test.tsx" name="ProfileConsentPanel &gt; clears protected state across profile, client, session, logout, and unmount changes" time="0.017730834">
+        </testcase>
+        <testcase classname="src/profile-consents.test.tsx" name="ProfileConsentPanel &gt; does not invoke unsupported or unauthenticated readers" time="0.020776291">
+        </testcase>
+        <testcase classname="src/profile-consents.test.tsx" name="ProfileConsentPanel &gt; does not publish a pending result after unmount" time="0.011161583">
+        </testcase>
+    </testsuite>
+    <testsuite name="src/profile-download.test.ts" timestamp="2026-09-21T07:33:44.449Z" hostname="SGWL-OLM-057969" tests="12" failures="0" errors="0" skipped="0" time="0.083234375">
+        <testcase classname="src/profile-download.test.ts" name="profile download resource &gt; rejects wrong artifact metadata before allocating a Blob" time="0.00385225">
+        </testcase>
+        <testcase classname="src/profile-download.test.ts" name="profile download resource &gt; rejects wrong artifact metadata before allocating a Blob" time="0.000810833">
+        </testcase>
+        <testcase classname="src/profile-download.test.ts" name="profile download resource &gt; rejects 0 artifact bytes before allocating a Blob" time="0.000477459">
+        </testcase>
+        <testcase classname="src/profile-download.test.ts" name="profile download resource &gt; rejects 2097153 artifact bytes before allocating a Blob" time="0.000399167">
+        </testcase>
+        <testcase classname="src/profile-download.test.ts" name="profile download resource &gt; accepts the 1-byte boundary and wipes the source after Blob ownership" time="0.001892667">
+        </testcase>
+        <testcase classname="src/profile-download.test.ts" name="profile download resource &gt; accepts the 2097152-byte boundary and wipes the source after Blob ownership" time="0.050206834">
+        </testcase>
+        <testcase classname="src/profile-download.test.ts" name="profile download resource &gt; revokes once when cancelled and remains idempotent after expiry" time="0.003239625">
+        </testcase>
+        <testcase classname="src/profile-download.test.ts" name="profile download resource &gt; expires after 60 seconds and reports invalidation" time="0.001002">
+        </testcase>
+        <testcase classname="src/profile-download.test.ts" name="profile download resource &gt; hands the fixed download to an anchor and revokes after the click task" time="0.014728208">
+        </testcase>
+        <testcase classname="src/profile-download.test.ts" name="profile download resource &gt; cleans the URL when the browser click throws and never reports handoff" time="0.002409">
+        </testcase>
+        <testcase classname="src/profile-download.test.ts" name="profile download resource &gt; wipes source bytes and retains no URL when object URL creation throws" time="0.001869041">
+        </testcase>
+        <testcase classname="src/profile-download.test.ts" name="profile download resource &gt; drops its retained URL and reports an error when revocation throws" time="0.000930084">
+        </testcase>
+    </testsuite>
+    <testsuite name="src/profile-lifecycle.test.tsx" timestamp="2026-09-21T07:33:44.451Z" hostname="SGWL-OLM-057969" tests="31" failures="0" errors="0" skipped="0" time="2.31495225">
+        <testcase classname="src/profile-lifecycle.test.tsx" name="ProfileLifecyclePanel &gt; runs one prepared passkey export and reports browser handoff without retaining the token" time="0.208715333">
+        </testcase>
+        <testcase classname="src/profile-lifecycle.test.tsx" name="ProfileLifecyclePanel &gt; publishes deletion only after this operation releases its prepared passkey grant" time="0.034231042">
+        </testcase>
+        <testcase classname="src/profile-lifecycle.test.tsx" name="ProfileLifecyclePanel &gt; rejects a direct result that bypasses the operation challenge and grant release" time="0.047602875">
+        </testcase>
+        <testcase classname="src/profile-lifecycle.test.tsx" name="ProfileLifecyclePanel &gt; rejects weaker-than-passkey prepared assurance" time="0.118701917">
+        </testcase>
+        <testcase classname="src/profile-lifecycle.test.tsx" name="ProfileLifecyclePanel &gt; requires byte-for-byte labels including combining characters and whitespace" time="0.037539917">
+        </testcase>
+        <testcase classname="src/profile-lifecycle.test.tsx" name="ProfileLifecyclePanel &gt; pages with cursor fidelity and clears an open selection on First, Back, and Next" time="0.059585791">
+        </testcase>
+        <testcase classname="src/profile-lifecycle.test.tsx" name="ProfileLifecyclePanel &gt; distinguishes an unavailable profile source from an empty household" time="0.00705875">
+        </testcase>
+        <testcase classname="src/profile-lifecycle.test.tsx" name="ProfileLifecyclePanel &gt; bounds opaque previous cursor history to 32 entries" time="0.696097167">
+        </testcase>
+        <testcase classname="src/profile-lifecycle.test.tsx" name="ProfileLifecyclePanel &gt; invalidates stale work on same-facade session replacement and parent abort" time="0.005853375">
+        </testcase>
+        <testcase classname="src/profile-lifecycle.test.tsx" name="ProfileLifecyclePanel &gt; aborts a scoped download and wipes a late artifact after freshness is lost" time="0.0342115">
+        </testcase>
+        <testcase classname="src/profile-lifecycle.test.tsx" name="ProfileLifecyclePanel &gt; suppresses a passkey completion after freshness is lost" time="0.035458792">
+        </testcase>
+        <testcase classname="src/profile-lifecycle.test.tsx" name="ProfileLifecyclePanel &gt; rejects the prepared promise promptly when cancelled during an unresolved passkey" time="0.094104042">
+        </testcase>
+        <testcase classname="src/profile-lifecycle.test.tsx" name="ProfileLifecyclePanel &gt; revokes ready export instead of handing off after freshness expires without rerender" time="0.05384225">
+        </testcase>
+        <testcase classname="src/profile-lifecycle.test.tsx" name="ProfileLifecyclePanel &gt; revokes ready export when its capability is removed" time="0.042366667">
+        </testcase>
+        <testcase classname="src/profile-lifecycle.test.tsx" name="ProfileLifecyclePanel &gt; settles the current delete when freshness is lost before its result" time="0.048674458">
+        </testcase>
+        <testcase classname="src/profile-lifecycle.test.tsx" name="ProfileLifecyclePanel &gt; settles the current download and wipes late bytes after freshness loss without rerender" time="0.048868542">
+        </testcase>
+        <testcase classname="src/profile-lifecycle.test.tsx" name="ProfileLifecyclePanel &gt; does not publish delete completion after its callback invalidates ownership" time="0.059822542">
+        </testcase>
+        <testcase classname="src/profile-lifecycle.test.tsx" name="ProfileLifecyclePanel &gt; reports an unconfirmed outcome when cancelled after grant release" time="0.055748041">
+        </testcase>
+        <testcase classname="src/profile-lifecycle.test.tsx" name="ProfileLifecyclePanel &gt; does not let an obsolete delete completion clear a newer operation" time="0.055696167">
+        </testcase>
+        <testcase classname="src/profile-lifecycle.test.tsx" name="ProfileLifecyclePanel &gt; aborts the download and wipes late bytes on unmount" time="0.032632708">
+        </testcase>
+        <testcase classname="src/profile-lifecycle.test.tsx" name="ProfileLifecyclePanel &gt; revokes a ready link immediately when privacy state changes" time="0.114376958">
+        </testcase>
+        <testcase classname="src/profile-lifecycle.test.tsx" name="ProfileLifecyclePanel &gt; never writes profile data to browser storage, history, or logs" time="0.030143">
+        </testcase>
+        <testcase classname="src/profile-lifecycle.test.tsx" name="ProfileLifecyclePanel &gt; cancels before grant release, traps focus, restores focus, and supports Escape" time="0.053399708">
+        </testcase>
+        <testcase classname="src/profile-lifecycle.test.tsx" name="ProfileLifecyclePanel &gt; keeps actual focus inside the dialog through every operation stage" time="0.04580225">
+        </testcase>
+        <testcase classname="src/profile-lifecycle.test.tsx" name="ProfileLifecyclePanel &gt; clears a continuation page and focuses its heading while the post-delete refresh ends in empty" time="0.061880917">
+        </testcase>
+        <testcase classname="src/profile-lifecycle.test.tsx" name="ProfileLifecyclePanel &gt; clears a continuation page and focuses its heading while the post-delete refresh ends in failure" time="0.064664166">
+        </testcase>
+        <testcase classname="src/profile-lifecycle.test.tsx" name="ProfileLifecyclePanel &gt; restores focus after commit when cancelling while the opener is disabled" time="0.031106708">
+        </testcase>
+        <testcase classname="src/profile-lifecycle.test.tsx" name="ProfileLifecyclePanel &gt; does not let a stale restoration steal focus from a newer dialog or user-selected control" time="0.057293333">
+        </testcase>
+        <testcase classname="src/profile-lifecycle.test.tsx" name="ProfileLifecyclePanel &gt; consumes the initial seed once when parent invalidation removes it after deletion" time="0.051369375">
+        </testcase>
+        <testcase classname="src/profile-lifecycle.test.tsx" name="ProfileLifecyclePanel &gt; does not turn an initial seed into a live page request during Strict Mode replay" time="0.009715292">
+        </testcase>
+        <testcase classname="src/profile-lifecycle.test.tsx" name="ProfileLifecyclePanel &gt; hides unavailable mutations and disables current controls when authority is blocked" time="0.016955334">
+        </testcase>
+    </testsuite>
+    <testsuite name="src/api/consent-contract.test.ts" timestamp="2026-09-21T07:33:44.455Z" hostname="SGWL-OLM-057969" tests="39" failures="0" errors="0" skipped="0" time="0.010366416">
+        <testcase classname="src/api/consent-contract.test.ts" name="requireConsentListView &gt; accepts a valid closed state/date projection 0" time="0.001390042">
+        </testcase>
+        <testcase classname="src/api/consent-contract.test.ts" name="requireConsentListView &gt; accepts a valid closed state/date projection 1" time="0.000574333">
+        </testcase>
+        <testcase classname="src/api/consent-contract.test.ts" name="requireConsentListView &gt; accepts a valid closed state/date projection 2" time="0.000398292">
+        </testcase>
+        <testcase classname="src/api/consent-contract.test.ts" name="requireConsentListView &gt; accepts a valid closed state/date projection 3" time="0.0002585">
+        </testcase>
+        <testcase classname="src/api/consent-contract.test.ts" name="requireConsentListView &gt; accepts a valid closed state/date projection 4" time="0.000279917">
+        </testcase>
+        <testcase classname="src/api/consent-contract.test.ts" name="requireConsentListView &gt; accepts a valid closed state/date projection 5" time="0.0000825">
+        </testcase>
+        <testcase classname="src/api/consent-contract.test.ts" name="requireConsentListView &gt; accepts a valid closed state/date projection 6" time="0.000181417">
+        </testcase>
+        <testcase classname="src/api/consent-contract.test.ts" name="requireConsentListView &gt; accepts one through eight unique purposes including the child trial" time="0.001927791">
+        </testcase>
+        <testcase classname="src/api/consent-contract.test.ts" name="requireConsentListView &gt; rejects malformed or non-exact structures 0" time="0.000434625">
+        </testcase>
+        <testcase classname="src/api/consent-contract.test.ts" name="requireConsentListView &gt; rejects malformed or non-exact structures 1" time="0.000102584">
+        </testcase>
+        <testcase classname="src/api/consent-contract.test.ts" name="requireConsentListView &gt; rejects malformed or non-exact structures 2" time="0.000051792">
+        </testcase>
+        <testcase classname="src/api/consent-contract.test.ts" name="requireConsentListView &gt; rejects malformed or non-exact structures 3" time="0.000042459">
+        </testcase>
+        <testcase classname="src/api/consent-contract.test.ts" name="requireConsentListView &gt; rejects malformed or non-exact structures 4" time="0.000042375">
+        </testcase>
+        <testcase classname="src/api/consent-contract.test.ts" name="requireConsentListView &gt; rejects malformed or non-exact structures 5" time="0.000039208">
+        </testcase>
+        <testcase classname="src/api/consent-contract.test.ts" name="requireConsentListView &gt; rejects malformed or non-exact structures 6" time="0.000040209">
+        </testcase>
+        <testcase classname="src/api/consent-contract.test.ts" name="requireConsentListView &gt; rejects malformed or non-exact structures 7" time="0.000045917">
+        </testcase>
+        <testcase classname="src/api/consent-contract.test.ts" name="requireConsentListView &gt; rejects malformed or non-exact structures 8" time="0.000048291">
+        </testcase>
+        <testcase classname="src/api/consent-contract.test.ts" name="requireConsentListView &gt; rejects wrong or noncanonical profile bindings" time="0.000134125">
+        </testcase>
+        <testcase classname="src/api/consent-contract.test.ts" name="requireConsentListView &gt; rejects unknown or incoherent entry 0" time="0.000054375">
+        </testcase>
+        <testcase classname="src/api/consent-contract.test.ts" name="requireConsentListView &gt; rejects unknown or incoherent entry 1" time="0.000035666">
+        </testcase>
+        <testcase classname="src/api/consent-contract.test.ts" name="requireConsentListView &gt; rejects unknown or incoherent entry 2" time="0.000045334">
+        </testcase>
+        <testcase classname="src/api/consent-contract.test.ts" name="requireConsentListView &gt; rejects unknown or incoherent entry 3" time="0.000040334">
+        </testcase>
+        <testcase classname="src/api/consent-contract.test.ts" name="requireConsentListView &gt; rejects unknown or incoherent entry 4" time="0.000047708">
+        </testcase>
+        <testcase classname="src/api/consent-contract.test.ts" name="requireConsentListView &gt; rejects unknown or incoherent entry 5" time="0.00005375">
+        </testcase>
+        <testcase classname="src/api/consent-contract.test.ts" name="requireConsentListView &gt; rejects unknown or incoherent entry 6" time="0.000037541">
+        </testcase>
+        <testcase classname="src/api/consent-contract.test.ts" name="requireConsentListView &gt; rejects unknown or incoherent entry 7" time="0.000195916">
+        </testcase>
+        <testcase classname="src/api/consent-contract.test.ts" name="requireConsentListView &gt; rejects unknown or incoherent entry 8" time="0.000108541">
+        </testcase>
+        <testcase classname="src/api/consent-contract.test.ts" name="requireConsentListView &gt; rejects unknown or incoherent entry 9" time="0.000062916">
+        </testcase>
+        <testcase classname="src/api/consent-contract.test.ts" name="requireConsentListView &gt; rejects unknown or incoherent entry 10" time="0.000192333">
+        </testcase>
+        <testcase classname="src/api/consent-contract.test.ts" name="requireConsentListView &gt; rejects unknown or incoherent entry 11" time="0.000214792">
+        </testcase>
+        <testcase classname="src/api/consent-contract.test.ts" name="requireConsentListView &gt; rejects unknown or incoherent entry 12" time="0.000150917">
+        </testcase>
+        <testcase classname="src/api/consent-contract.test.ts" name="requireConsentListView &gt; rejects unknown or incoherent entry 13" time="0.000148">
+        </testcase>
+        <testcase classname="src/api/consent-contract.test.ts" name="requireConsentListView &gt; rejects duplicate purposes and more than eight entries" time="0.000320042">
+        </testcase>
+        <testcase classname="src/api/consent-contract.test.ts" name="requireConsentListView &gt; rejects unsafe or oversized display copy 0" time="0.00028675">
+        </testcase>
+        <testcase classname="src/api/consent-contract.test.ts" name="requireConsentListView &gt; rejects unsafe or oversized display copy 1" time="0.000169792">
+        </testcase>
+        <testcase classname="src/api/consent-contract.test.ts" name="requireConsentListView &gt; rejects unsafe or oversized display copy 2" time="0.000111125">
+        </testcase>
+        <testcase classname="src/api/consent-contract.test.ts" name="requireConsentListView &gt; rejects unsafe or oversized display copy 3" time="0.000146375">
+        </testcase>
+        <testcase classname="src/api/consent-contract.test.ts" name="requireConsentListView &gt; rejects unsafe or oversized display copy 4" time="0.000221917">
+        </testcase>
+        <testcase classname="src/api/consent-contract.test.ts" name="requireConsentListView &gt; rejects non-plain outer and nested objects" time="0.000283541">
+        </testcase>
+    </testsuite>
+    <testsuite name="src/api/owner-console-client.test.ts" timestamp="2026-09-21T07:33:44.462Z" hostname="SGWL-OLM-057969" tests="64" failures="0" errors="0" skipped="0" time="0.649930458">
+        <testcase classname="src/api/owner-console-client.test.ts" name="owner console browser client &gt; uses secure same-origin cookie and CSRF transport for commissioned LAN HTTPS sessions" time="0.018410291">
+        </testcase>
+        <testcase classname="src/api/owner-console-client.test.ts" name="owner console browser client &gt; logs in with fixed generated passkey routes and keeps credentials in memory" time="0.010836708">
+        </testcase>
+        <testcase classname="src/api/owner-console-client.test.ts" name="owner console browser client &gt; keeps a newer same-facade login when an older verification completes late" time="0.005245291">
+        </testcase>
+        <testcase classname="src/api/owner-console-client.test.ts" name="owner console browser client &gt; stops a signed-out login before the credential prompt after clearSession" time="0.002594542">
+        </testcase>
+        <testcase classname="src/api/owner-console-client.test.ts" name="owner console browser client &gt; does not install a pending signed-out login after logout is invoked" time="0.001131208">
+        </testcase>
+        <testcase classname="src/api/owner-console-client.test.ts" name="owner console browser client &gt; lets a login started after logout survive when login_first completes first" time="0.002277791">
+        </testcase>
+        <testcase classname="src/api/owner-console-client.test.ts" name="owner console browser client &gt; lets a login started after logout survive when logout_first completes first" time="0.003117209">
+        </testcase>
+        <testcase classname="src/api/owner-console-client.test.ts" name="owner console browser client &gt; cancels public login JSON before buffering beyond the byte cap" time="0.007052208">
+        </testcase>
+        <testcase classname="src/api/owner-console-client.test.ts" name="owner console browser client &gt; posts generated PIN step-up proof to the prepared mutation PIN route" time="0.004341042">
+        </testcase>
+        <testcase classname="src/api/owner-console-client.test.ts" name="owner console browser client &gt; reports skipped SSE sequences as stale and stops dispatching events" time="0.055494292">
+        </testcase>
+        <testcase classname="src/api/owner-console-client.test.ts" name="owner console browser client &gt; resumes status SSE with Last-Event-ID and deduplicates the replayed event" time="0.061489541">
+        </testcase>
+        <testcase classname="src/api/owner-console-client.test.ts" name="owner console browser client &gt; rejects noncanonical read JSON and route-specific extra fields before projection" time="0.0035195">
+        </testcase>
+        <testcase classname="src/api/owner-console-client.test.ts" name="owner console browser client &gt; accepts the generated profile list DTO shape instead of a generic item list" time="0.002401833">
+        </testcase>
+        <testcase classname="src/api/owner-console-client.test.ts" name="owner console browser client &gt; accepts only truthful opaque memory list projections" time="0.035242417">
+        </testcase>
+        <testcase classname="src/api/owner-console-client.test.ts" name="owner console browser client &gt; keeps approval impact bands narrower than memory-only unavailable bands" time="0.003640542">
+        </testcase>
+        <testcase classname="src/api/owner-console-client.test.ts" name="owner console browser client &gt; loads first and cursor backup pages through exact signed URLs" time="0.00498275">
+        </testcase>
+        <testcase classname="src/api/owner-console-client.test.ts" name="owner console browser client &gt; omits absent and null backup cursors and keeps read(backups) compatible" time="0.00166125">
+        </testcase>
+        <testcase classname="src/api/owner-console-client.test.ts" name="owner console browser client &gt; accepts coherent unavailable backup summaries and exact post-deletion labels" time="0.001502833">
+        </testcase>
+        <testcase classname="src/api/owner-console-client.test.ts" name="owner console browser client &gt; accepts public DTO legacy bands and temporally valid expiry metadata" time="0.000636542">
+        </testcase>
+        <testcase classname="src/api/owner-console-client.test.ts" name="owner console browser client &gt; rejects malformed, oversized, and incoherent backup pages" time="0.015636334">
+        </testcase>
+        <testcase classname="src/api/owner-console-client.test.ts" name="owner console browser client &gt; rejects a backup page that completes after the concrete request client is replaced" time="0.054217917">
+        </testcase>
+        <testcase classname="src/api/owner-console-client.test.ts" name="owner console browser client &gt; ignores a late authentication failure from a replaced concrete client" time="0.055380459">
+        </testcase>
+        <testcase classname="src/api/owner-console-client.test.ts" name="owner console browser client &gt; publishes monotonic in-memory session revisions for clear and client replacement" time="0.002513541">
+        </testcase>
+        <testcase classname="src/api/owner-console-client.test.ts" name="owner console browser client &gt; publishes one revision for logout and backup transport invalidation" time="0.001482459">
+        </testcase>
+        <testcase classname="src/api/owner-console-client.test.ts" name="owner console browser client &gt; reads and validates the composed passkey inventory route" time="0.001874125">
+        </testcase>
+        <testcase classname="src/api/owner-console-client.test.ts" name="owner console browser client &gt; reads authoritative owner console capabilities from the generated route" time="0.001207125">
+        </testcase>
+        <testcase classname="src/api/owner-console-client.test.ts" name="owner console browser client &gt; searches owner records and devices through the bounded server route" time="0.001509875">
+        </testcase>
+        <testcase classname="src/api/owner-console-client.test.ts" name="owner console browser client &gt; accepts only the content-minimal owner search status projection" time="0.000888292">
+        </testcase>
+        <testcase classname="src/api/owner-console-client.test.ts" name="owner console browser client &gt; rejects incoherent or out-of-bounds search status evidence" time="0.005296125">
+        </testcase>
+        <testcase classname="src/api/owner-console-client.test.ts" name="owner console browser client &gt; rejects malformed nested generated list DTO items before projection" time="0.002429584">
+        </testcase>
+        <testcase classname="src/api/owner-console-client.test.ts" name="owner console browser client &gt; accepts the exact GET-specific provider and budget projections" time="0.003786834">
+        </testcase>
+        <testcase classname="src/api/owner-console-client.test.ts" name="owner console browser client &gt; preserves route-specific review facts under the aggregate precedence" time="0.000892917">
+        </testcase>
+        <testcase classname="src/api/owner-console-client.test.ts" name="owner console browser client &gt; accepts known freeze hard stops when accounting is unreadable" time="0.006535084">
+        </testcase>
+        <testcase classname="src/api/owner-console-client.test.ts" name="owner console browser client &gt; rejects provider projections with partial, unknown, or inconsistent evidence" time="0.018206209">
+        </testcase>
+        <testcase classname="src/api/owner-console-client.test.ts" name="owner console browser client &gt; rejects budget projections with unsafe totals or incoherent state" time="0.011122167">
+        </testcase>
+        <testcase classname="src/api/owner-console-client.test.ts" name="owner console browser client &gt; rejects active privacy state without the complete canonical effect registry" time="0.002797625">
+        </testcase>
+        <testcase classname="src/api/owner-console-client.test.ts" name="owner console browser client &gt; runs prepared mutations through C15 route templates" time="0.003867">
+        </testcase>
+        <testcase classname="src/api/owner-console-client.test.ts" name="owner console browser client &gt; rejects invalid export results through the real facade" time="0.0022895">
+        </testcase>
+        <testcase classname="src/api/owner-console-client.test.ts" name="owner console browser client &gt; rejects invalid delete results through the real facade" time="0.00235175">
+        </testcase>
+        <testcase classname="src/api/owner-console-client.test.ts" name="owner console browser client &gt; loads opaque profile continuation pages with cursor only and delegates first-page reads" time="0.004413042">
+        </testcase>
+        <testcase classname="src/api/owner-console-client.test.ts" name="owner console browser client &gt; loads and guards profile consents through the real nonce transport" time="0.001532125">
+        </testcase>
+        <testcase classname="src/api/owner-console-client.test.ts" name="owner console browser client &gt; rejects a noncanonical profile id before consent request I/O" time="0.001144208">
+        </testcase>
+        <testcase classname="src/api/owner-console-client.test.ts" name="owner console browser client &gt; rejects a malformed consent payload after the transport succeeds" time="0.002283375">
+        </testcase>
+        <testcase classname="src/api/owner-console-client.test.ts" name="owner console browser client &gt; fences an old-session consent request success" time="0.003992959">
+        </testcase>
+        <testcase classname="src/api/owner-console-client.test.ts" name="owner console browser client &gt; fences an old-session consent request failure" time="0.002833292">
+        </testcase>
+        <testcase classname="src/api/owner-console-client.test.ts" name="owner console browser client &gt; rejects invalid profile page 0" time="0.000816333">
+        </testcase>
+        <testcase classname="src/api/owner-console-client.test.ts" name="owner console browser client &gt; rejects invalid profile page 1" time="0.000417625">
+        </testcase>
+        <testcase classname="src/api/owner-console-client.test.ts" name="owner console browser client &gt; rejects invalid profile page 2" time="0.000314375">
+        </testcase>
+        <testcase classname="src/api/owner-console-client.test.ts" name="owner console browser client &gt; rejects invalid profile page 3" time="0.000286042">
+        </testcase>
+        <testcase classname="src/api/owner-console-client.test.ts" name="owner console browser client &gt; fences same-facade session replacement in profilePage" time="0.00119575">
+        </testcase>
+        <testcase classname="src/api/owner-console-client.test.ts" name="owner console browser client &gt; fences same-facade session replacement in read" time="0.001137583">
+        </testcase>
+        <testcase classname="src/api/owner-console-client.test.ts" name="owner console browser client &gt; validates generated profile summary bounds without normalizing display labels" time="0.008180958">
+        </testcase>
+        <testcase classname="src/api/owner-console-client.test.ts" name="owner console browser client &gt; exports a profile with exact label bytes through the bound step-up retry" time="0.007132833">
+        </testcase>
+        <testcase classname="src/api/owner-console-client.test.ts" name="owner console browser client &gt; deletes a profile with exact label bytes through the bound step-up retry" time="0.003895292">
+        </testcase>
+        <testcase classname="src/api/owner-console-client.test.ts" name="owner console browser client &gt; rejects wrong profile lifecycle methods and invalid inputs before fetch" time="0.001097958">
+        </testcase>
+        <testcase classname="src/api/owner-console-client.test.ts" name="owner console browser client &gt; returns validated one-time download metadata from one authenticated fetch" time="0.0018635">
+        </testcase>
+        <testcase classname="src/api/owner-console-client.test.ts" name="owner console browser client &gt; propagates scoped download cancellation and permits activation with the fresh nonce" time="0.002658583">
+        </testcase>
+        <testcase classname="src/api/owner-console-client.test.ts" name="owner console browser client &gt; propagates scoped download cancellation and permits logout with the fresh nonce" time="0.001975042">
+        </testcase>
+        <testcase classname="src/api/owner-console-client.test.ts" name="owner console browser client &gt; keeps the generic 512 MiB bound through scoped facade downloads" time="0.001957416">
+        </testcase>
+        <testcase classname="src/api/owner-console-client.test.ts" name="owner console browser client &gt; accepts every truthful Reachy observation state and exact loopback access observation" time="0.013543125">
+        </testcase>
+        <testcase classname="src/api/owner-console-client.test.ts" name="owner console browser client &gt; accepts only consistent offline initialization and privacy observations" time="0.054925791">
+        </testcase>
+        <testcase classname="src/api/owner-console-client.test.ts" name="owner console browser client &gt; rejects malformed offline observations, contradictory facts and legacy GETs" time="0.066356667">
+        </testcase>
+        <testcase classname="src/api/owner-console-client.test.ts" name="owner console browser client &gt; rejects illegal Reachy facts, non-UTC times, malformed registries, and legacy GET shapes" time="0.041850542">
+        </testcase>
+        <testcase classname="src/api/owner-console-client.test.ts" name="owner console browser client &gt; reports unauthenticated after the low-level session is cleared" time="0.00192175">
+        </testcase>
+    </testsuite>
+    <testsuite name="src/api/privacy-evidence-validation.test.ts" timestamp="2026-09-21T07:33:44.474Z" hostname="SGWL-OLM-057969" tests="14" failures="0" errors="0" skipped="0" time="0.081732459">
+        <testcase classname="src/api/privacy-evidence-validation.test.ts" name="privacy effect evidence validation &gt; rejects contradictory active evidence through read and activation" time="0.020221792">
+        </testcase>
+        <testcase classname="src/api/privacy-evidence-validation.test.ts" name="privacy effect evidence validation &gt; requires exact transition presence for positive states" time="0.003347959">
+        </testcase>
+        <testcase classname="src/api/privacy-evidence-validation.test.ts" name="privacy effect evidence validation &gt; allows every chronological observed subset for unverified effects" time="0.002117125">
+        </testcase>
+        <testcase classname="src/api/privacy-evidence-validation.test.ts" name="privacy effect evidence validation &gt; accepts ordered, equal, and offset-equivalent instants" time="0.001804375">
+        </testcase>
+        <testcase classname="src/api/privacy-evidence-validation.test.ts" name="privacy effect evidence validation &gt; rejects reversed transitions, microsecond reversals, and early deadlines" time="0.000608083">
+        </testcase>
+        <testcase classname="src/api/privacy-evidence-validation.test.ts" name="privacy effect evidence validation &gt; rejects malformed, impossible, and naive effect timestamps" time="0.000735291">
+        </testcase>
+        <testcase classname="src/api/privacy-evidence-validation.test.ts" name="privacy effect evidence validation &gt; enforces generation, exact keys, and actual string enums" time="0.001255083">
+        </testcase>
+        <testcase classname="src/api/privacy-evidence-validation.test.ts" name="privacy effect evidence validation &gt; requires the exact ordered seven-effect registry" time="0.000355375">
+        </testcase>
+        <testcase classname="src/api/privacy-evidence-validation.test.ts" name="privacy effect evidence validation &gt; enforces Unicode-safe bounded display text" time="0.003852583">
+        </testcase>
+        <testcase classname="src/api/privacy-evidence-validation.test.ts" name="privacy view state and acknowledgement validation &gt; accepts each truthful shield state, including both degraded Reachy cases" time="0.009351916">
+        </testcase>
+        <testcase classname="src/api/privacy-evidence-validation.test.ts" name="privacy view state and acknowledgement validation &gt; requires the canonical unique ordered acknowledgement subset" time="0.011710584">
+        </testcase>
+        <testcase classname="src/api/privacy-evidence-validation.test.ts" name="privacy view state and acknowledgement validation &gt; rejects every shield-state flag and evidence contradiction" time="0.015526584">
+        </testcase>
+        <testcase classname="src/api/privacy-evidence-validation.test.ts" name="privacy view state and acknowledgement validation &gt; validates updated_at without imposing effect chronology" time="0.006291833">
+        </testcase>
+        <testcase classname="src/api/privacy-evidence-validation.test.ts" name="privacy view state and acknowledgement validation &gt; preserves exact PrivacyView object keys and state strings" time="0.003508">
+        </testcase>
+    </testsuite>
+    <testsuite name="src/api/profile-lifecycle-contract.test.ts" timestamp="2026-09-21T07:33:44.476Z" hostname="SGWL-OLM-057969" tests="47" failures="0" errors="0" skipped="0" time="0.010034166">
+        <testcase classname="src/api/profile-lifecycle-contract.test.ts" name="exact profile lifecycle results &gt; returns an executed-only deletion type" time="0.00121425">
+        </testcase>
+        <testcase classname="src/api/profile-lifecycle-contract.test.ts" name="exact profile lifecycle results &gt; rejects legacy and coerced result fixtures" time="0.001259709">
+        </testcase>
+        <testcase classname="src/api/profile-lifecycle-contract.test.ts" name="exact profile lifecycle results &gt; rejects invalid export 0" time="0.000334375">
+        </testcase>
+        <testcase classname="src/api/profile-lifecycle-contract.test.ts" name="exact profile lifecycle results &gt; rejects invalid export 1" time="0.00019225">
+        </testcase>
+        <testcase classname="src/api/profile-lifecycle-contract.test.ts" name="exact profile lifecycle results &gt; rejects invalid export 2" time="0.000137708">
+        </testcase>
+        <testcase classname="src/api/profile-lifecycle-contract.test.ts" name="exact profile lifecycle results &gt; rejects invalid export 3" time="0.000147292">
+        </testcase>
+        <testcase classname="src/api/profile-lifecycle-contract.test.ts" name="exact profile lifecycle results &gt; rejects invalid export 4" time="0.000173875">
+        </testcase>
+        <testcase classname="src/api/profile-lifecycle-contract.test.ts" name="exact profile lifecycle results &gt; rejects invalid export 5" time="0.0002485">
+        </testcase>
+        <testcase classname="src/api/profile-lifecycle-contract.test.ts" name="exact profile lifecycle results &gt; rejects invalid export 6" time="0.0001065">
+        </testcase>
+        <testcase classname="src/api/profile-lifecycle-contract.test.ts" name="exact profile lifecycle results &gt; rejects invalid export 7" time="0.000086584">
+        </testcase>
+        <testcase classname="src/api/profile-lifecycle-contract.test.ts" name="exact profile lifecycle results &gt; rejects invalid export 8" time="0.000049208">
+        </testcase>
+        <testcase classname="src/api/profile-lifecycle-contract.test.ts" name="exact profile lifecycle results &gt; rejects invalid export 9" time="0.0000445">
+        </testcase>
+        <testcase classname="src/api/profile-lifecycle-contract.test.ts" name="exact profile lifecycle results &gt; rejects invalid export 10" time="0.000179084">
+        </testcase>
+        <testcase classname="src/api/profile-lifecycle-contract.test.ts" name="exact profile lifecycle results &gt; rejects invalid export 11" time="0.00025025">
+        </testcase>
+        <testcase classname="src/api/profile-lifecycle-contract.test.ts" name="exact profile lifecycle results &gt; rejects invalid export 12" time="0.000125834">
+        </testcase>
+        <testcase classname="src/api/profile-lifecycle-contract.test.ts" name="exact profile lifecycle results &gt; rejects invalid export 13" time="0.000095083">
+        </testcase>
+        <testcase classname="src/api/profile-lifecycle-contract.test.ts" name="exact profile lifecycle results &gt; rejects invalid export 14" time="0.0000845">
+        </testcase>
+        <testcase classname="src/api/profile-lifecycle-contract.test.ts" name="exact profile lifecycle results &gt; rejects invalid export 15" time="0.000079584">
+        </testcase>
+        <testcase classname="src/api/profile-lifecycle-contract.test.ts" name="exact profile lifecycle results &gt; rejects invalid export 16" time="0.000074958">
+        </testcase>
+        <testcase classname="src/api/profile-lifecycle-contract.test.ts" name="exact profile lifecycle results &gt; rejects invalid export 17" time="0.000078375">
+        </testcase>
+        <testcase classname="src/api/profile-lifecycle-contract.test.ts" name="exact profile lifecycle results &gt; rejects invalid export 18" time="0.000072709">
+        </testcase>
+        <testcase classname="src/api/profile-lifecycle-contract.test.ts" name="exact profile lifecycle results &gt; rejects invalid export 19" time="0.000164792">
+        </testcase>
+        <testcase classname="src/api/profile-lifecycle-contract.test.ts" name="exact profile lifecycle results &gt; rejects invalid export 20" time="0.000054625">
+        </testcase>
+        <testcase classname="src/api/profile-lifecycle-contract.test.ts" name="exact profile lifecycle results &gt; rejects invalid export 21" time="0.000045875">
+        </testcase>
+        <testcase classname="src/api/profile-lifecycle-contract.test.ts" name="exact profile lifecycle results &gt; rejects invalid export 22" time="0.000117667">
+        </testcase>
+        <testcase classname="src/api/profile-lifecycle-contract.test.ts" name="exact profile lifecycle results &gt; rejects invalid export 23" time="0.00013275">
+        </testcase>
+        <testcase classname="src/api/profile-lifecycle-contract.test.ts" name="exact profile lifecycle results &gt; rejects invalid deletion 0" time="0.000152417">
+        </testcase>
+        <testcase classname="src/api/profile-lifecycle-contract.test.ts" name="exact profile lifecycle results &gt; rejects invalid deletion 1" time="0.000088125">
+        </testcase>
+        <testcase classname="src/api/profile-lifecycle-contract.test.ts" name="exact profile lifecycle results &gt; rejects invalid deletion 2" time="0.000042875">
+        </testcase>
+        <testcase classname="src/api/profile-lifecycle-contract.test.ts" name="exact profile lifecycle results &gt; rejects invalid deletion 3" time="0.000035959">
+        </testcase>
+        <testcase classname="src/api/profile-lifecycle-contract.test.ts" name="exact profile lifecycle results &gt; rejects invalid deletion 4" time="0.00008425">
+        </testcase>
+        <testcase classname="src/api/profile-lifecycle-contract.test.ts" name="exact profile lifecycle results &gt; rejects invalid deletion 5" time="0.0002135">
+        </testcase>
+        <testcase classname="src/api/profile-lifecycle-contract.test.ts" name="exact profile lifecycle results &gt; rejects invalid deletion 6" time="0.000107667">
+        </testcase>
+        <testcase classname="src/api/profile-lifecycle-contract.test.ts" name="exact profile lifecycle results &gt; rejects invalid deletion 7" time="0.00009725">
+        </testcase>
+        <testcase classname="src/api/profile-lifecycle-contract.test.ts" name="exact profile lifecycle results &gt; rejects invalid deletion 8" time="0.000086333">
+        </testcase>
+        <testcase classname="src/api/profile-lifecycle-contract.test.ts" name="exact profile lifecycle results &gt; rejects invalid deletion 9" time="0.000108084">
+        </testcase>
+        <testcase classname="src/api/profile-lifecycle-contract.test.ts" name="exact profile lifecycle results &gt; rejects invalid deletion 10" time="0.000088375">
+        </testcase>
+        <testcase classname="src/api/profile-lifecycle-contract.test.ts" name="exact profile lifecycle results &gt; rejects invalid deletion 11" time="0.00009925">
+        </testcase>
+        <testcase classname="src/api/profile-lifecycle-contract.test.ts" name="exact profile lifecycle results &gt; rejects invalid deletion 12" time="0.000086416">
+        </testcase>
+        <testcase classname="src/api/profile-lifecycle-contract.test.ts" name="exact profile lifecycle results &gt; rejects invalid deletion 13" time="0.000141">
+        </testcase>
+        <testcase classname="src/api/profile-lifecycle-contract.test.ts" name="exact profile lifecycle results &gt; rejects invalid deletion 14" time="0.000142208">
+        </testcase>
+        <testcase classname="src/api/profile-lifecycle-contract.test.ts" name="exact profile lifecycle results &gt; rejects invalid deletion 15" time="0.000100292">
+        </testcase>
+        <testcase classname="src/api/profile-lifecycle-contract.test.ts" name="exact profile lifecycle results &gt; rejects invalid deletion 16" time="0.000084958">
+        </testcase>
+        <testcase classname="src/api/profile-lifecycle-contract.test.ts" name="exact profile lifecycle results &gt; rejects invalid deletion 17" time="0.000147666">
+        </testcase>
+        <testcase classname="src/api/profile-lifecycle-contract.test.ts" name="exact profile lifecycle results &gt; rejects invalid deletion 18" time="0.000086291">
+        </testcase>
+        <testcase classname="src/api/profile-lifecycle-contract.test.ts" name="exact profile lifecycle results &gt; rejects invalid deletion 19" time="0.000082625">
+        </testcase>
+        <testcase classname="src/api/profile-lifecycle-contract.test.ts" name="exact profile lifecycle results &gt; accepts exact generated results and inclusive token/expiry bounds" time="0.000868">
+        </testcase>
+    </testsuite>
+    <testsuite name="../../tests/unit/admin/bounded-event-stream.test.ts" timestamp="2026-09-21T07:33:44.483Z" hostname="SGWL-OLM-057969" tests="14" failures="0" errors="0" skipped="0" time="0.03062425">
+        <testcase classname="../../tests/unit/admin/bounded-event-stream.test.ts" name="bounded SSE and canonical browser JSON &gt; handles split UTF-8, CRLF, multiline data, and the exact event id" time="0.018447375">
+        </testcase>
+        <testcase classname="../../tests/unit/admin/bounded-event-stream.test.ts" name="bounded SSE and canonical browser JSON &gt; cancels and emits nothing for oversized_event" time="0.003015625">
+        </testcase>
+        <testcase classname="../../tests/unit/admin/bounded-event-stream.test.ts" name="bounded SSE and canonical browser JSON &gt; cancels and emits nothing for oversized_unterminated_line" time="0.000744667">
+        </testcase>
+        <testcase classname="../../tests/unit/admin/bounded-event-stream.test.ts" name="bounded SSE and canonical browser JSON &gt; cancels and emits nothing for invalid_utf8" time="0.000672084">
+        </testcase>
+        <testcase classname="../../tests/unit/admin/bounded-event-stream.test.ts" name="bounded SSE and canonical browser JSON &gt; cancels and emits nothing for cross_line_utf8" time="0.000585417">
+        </testcase>
+        <testcase classname="../../tests/unit/admin/bounded-event-stream.test.ts" name="bounded SSE and canonical browser JSON &gt; cancels and emits nothing for unknown_field" time="0.000597083">
+        </testcase>
+        <testcase classname="../../tests/unit/admin/bounded-event-stream.test.ts" name="bounded SSE and canonical browser JSON &gt; cancels and emits nothing for duplicate_id" time="0.000513167">
+        </testcase>
+        <testcase classname="../../tests/unit/admin/bounded-event-stream.test.ts" name="bounded SSE and canonical browser JSON &gt; cancels and emits nothing for empty_id" time="0.00050875">
+        </testcase>
+        <testcase classname="../../tests/unit/admin/bounded-event-stream.test.ts" name="bounded SSE and canonical browser JSON &gt; cancels and emits nothing for id_without_data" time="0.001369708">
+        </testcase>
+        <testcase classname="../../tests/unit/admin/bounded-event-stream.test.ts" name="bounded SSE and canonical browser JSON &gt; cancels and emits nothing for bare_cr" time="0.000806125">
+        </testcase>
+        <testcase classname="../../tests/unit/admin/bounded-event-stream.test.ts" name="bounded SSE and canonical browser JSON &gt; reports the stable max-plus-one code" time="0.000389917">
+        </testcase>
+        <testcase classname="../../tests/unit/admin/bounded-event-stream.test.ts" name="bounded SSE and canonical browser JSON &gt; rejects duplicate, noncanonical, or overdeep status JSON before projection" time="0.000748833">
+        </testcase>
+        <testcase classname="../../tests/unit/admin/bounded-event-stream.test.ts" name="bounded SSE and canonical browser JSON &gt; uses RFC8785/JCS UTF-16 code-unit ordering for object names" time="0.000117333">
+        </testcase>
+        <testcase classname="../../tests/unit/admin/bounded-event-stream.test.ts" name="bounded SSE and canonical browser JSON &gt; cancels a pending read on abort" time="0.000663542">
+        </testcase>
+    </testsuite>
+    <testsuite name="../../tests/unit/admin/client.test.ts" timestamp="2026-09-21T07:33:44.485Z" hostname="SGWL-OLM-057969" tests="89" failures="0" errors="0" skipped="0" time="0.509340792">
+        <testcase classname="../../tests/unit/admin/client.test.ts" name="scoped download cancellation &gt; rejects an already aborted caller without signing or I/O and keeps authority" time="0.005585875">
+        </testcase>
+        <testcase classname="../../tests/unit/admin/client.test.ts" name="scoped download cancellation &gt; promptly cancels a queued caller while retaining the internal download order" time="0.017475334">
+        </testcase>
+        <testcase classname="../../tests/unit/admin/client.test.ts" name="scoped download cancellation &gt; preserves the unsent nonce when cancelled during control queue" time="0.005016792">
+        </testcase>
+        <testcase classname="../../tests/unit/admin/client.test.ts" name="scoped download cancellation &gt; preserves the unsent nonce when cancelled during proof signing" time="0.003040459">
+        </testcase>
+        <testcase classname="../../tests/unit/admin/client.test.ts" name="scoped download cancellation &gt; clears uncertain authority immediately after dispatch with reject" time="0.0026985">
+        </testcase>
+        <testcase classname="../../tests/unit/admin/client.test.ts" name="scoped download cancellation &gt; clears uncertain authority immediately after dispatch with late response" time="0.002348417">
+        </testcase>
+        <testcase classname="../../tests/unit/admin/client.test.ts" name="scoped download cancellation &gt; preserves fresh authority and cancels the owned stream at nonce acceptance" time="0.00292825">
+        </testcase>
+        <testcase classname="../../tests/unit/admin/client.test.ts" name="scoped download cancellation &gt; preserves fresh authority and cancels the owned stream at metadata handoff" time="0.002855209">
+        </testcase>
+        <testcase classname="../../tests/unit/admin/client.test.ts" name="scoped download cancellation &gt; preserves fresh authority and cancels the owned stream at body read" time="0.0009915">
+        </testcase>
+        <testcase classname="../../tests/unit/admin/client.test.ts" name="scoped download cancellation &gt; cleans a metadata response while its error body is pending" time="0.00068975">
+        </testcase>
+        <testcase classname="../../tests/unit/admin/client.test.ts" name="scoped download cancellation &gt; removes caller listeners after completion and abort cannot revoke completed bytes or authority" time="0.001109792">
+        </testcase>
+        <testcase classname="../../tests/unit/admin/client.test.ts" name="scoped download cancellation &gt; erases completed bytes when scoped abort wins the final caller handoff" time="0.001873667">
+        </testcase>
+        <testcase classname="../../tests/unit/admin/client.test.ts" name="scoped download cancellation &gt; erases completed bytes when scoped abort wins the body-result handoff" time="0.001101458">
+        </testcase>
+        <testcase classname="../../tests/unit/admin/client.test.ts" name="scoped download cancellation &gt; keeps generated request options closed and rejects invalid scoped signals before I/O" time="0.002746958">
+        </testcase>
+        <testcase classname="../../tests/unit/admin/client.test.ts" name="TuntunClient &gt; reports only whether in-memory owner authentication is still present" time="0.001260083">
+        </testcase>
+        <testcase classname="../../tests/unit/admin/client.test.ts" name="TuntunClient &gt; reports a concrete authentication transition exactly once" time="0.001538417">
+        </testcase>
+        <testcase classname="../../tests/unit/admin/client.test.ts" name="TuntunClient &gt; does not let an authentication observer replace the protocol failure" time="0.001435791">
+        </testcase>
+        <testcase classname="../../tests/unit/admin/client.test.ts" name="TuntunClient &gt; accepts the backend opaque visible-ASCII token domain exactly" time="0.003473292">
+        </testcase>
+        <testcase classname="../../tests/unit/admin/client.test.ts" name="TuntunClient &gt; admits only exact RFC1918 private unicast HTTPS origins for LAN mode" time="0.00480425">
+        </testcase>
+        <testcase classname="../../tests/unit/admin/client.test.ts" name="TuntunClient &gt; rejects HEAD because it is absent from the frozen owner route contract" time="0.000610917">
+        </testcase>
+        <testcase classname="../../tests/unit/admin/client.test.ts" name="TuntunClient &gt; keeps browser credential and redirect policy fixed at runtime" time="0.004194958">
+        </testcase>
+        <testcase classname="../../tests/unit/admin/client.test.ts" name="TuntunClient &gt; rejects direct browser transport targets outside the exact loopback API before fetch" time="0.001679959">
+        </testcase>
+        <testcase classname="../../tests/unit/admin/client.test.ts" name="TuntunClient &gt; rejects direct browser transport calls to the wrong loopback port before fetch" time="0.000535625">
+        </testcase>
+        <testcase classname="../../tests/unit/admin/client.test.ts" name="TuntunClient &gt; rejects direct browser transport non-canonical loopback API URLs before fetch" time="0.009671667">
+        </testcase>
+        <testcase classname="../../tests/unit/admin/client.test.ts" name="TuntunClient &gt; rejects direct browser transport caller-controlled auth headers before fetch" time="0.008497083">
+        </testcase>
+        <testcase classname="../../tests/unit/admin/client.test.ts" name="TuntunClient &gt; reuses one idempotency key and unchanged payload across one prepared 428" time="0.008713541">
+        </testcase>
+        <testcase classname="../../tests/unit/admin/client.test.ts" name="TuntunClient &gt; preserves exact profile label bytes across prepare and retry" time="0.007060416">
+        </testcase>
+        <testcase classname="../../tests/unit/admin/client.test.ts" name="TuntunClient &gt; rejects invalid profile exact labels and export fields before transport" time="0.004294042">
+        </testcase>
+        <testcase classname="../../tests/unit/admin/client.test.ts" name="TuntunClient &gt; keeps transport body bytes isolated from proof signer mutation" time="0.000696417">
+        </testcase>
+        <testcase classname="../../tests/unit/admin/client.test.ts" name="TuntunClient &gt; serializes requests so a proof nonce is never reused" time="0.052202917">
+        </testcase>
+        <testcase classname="../../tests/unit/admin/client.test.ts" name="TuntunClient &gt; snapshots queued mutation bodies before caller mutation" time="0.051020833">
+        </testcase>
+        <testcase classname="../../tests/unit/admin/client.test.ts" name="TuntunClient &gt; does not reach transport when the session is cleared during proof signing" time="0.052088417">
+        </testcase>
+        <testcase classname="../../tests/unit/admin/client.test.ts" name="TuntunClient &gt; uses only same-origin API paths and an omit-credentials transport" time="0.002202958">
+        </testcase>
+        <testcase classname="../../tests/unit/admin/client.test.ts" name="TuntunClient &gt; rejects public routes absent from the generated contract before signing" time="0.000752042">
+        </testcase>
+        <testcase classname="../../tests/unit/admin/client.test.ts" name="TuntunClient &gt; materializes generated route templates and canonical query objects exactly" time="0.004348208">
+        </testcase>
+        <testcase classname="../../tests/unit/admin/client.test.ts" name="TuntunClient &gt; round-trips BackupView handles in backup routes and rejects confirmation labels" time="0.002239625">
+        </testcase>
+        <testcase classname="../../tests/unit/admin/client.test.ts" name="TuntunClient &gt; signs the exact backup cursor URL and rejects every non-cursor query before signing" time="0.005467834">
+        </testcase>
+        <testcase classname="../../tests/unit/admin/client.test.ts" name="TuntunClient &gt; rejects path parameter and query escape hatches before signing" time="0.001043583">
+        </testcase>
+        <testcase classname="../../tests/unit/admin/client.test.ts" name="TuntunClient &gt; rejects oversized URLs and request bodies before proof signing" time="0.007286833">
+        </testcase>
+        <testcase classname="../../tests/unit/admin/client.test.ts" name="TuntunClient &gt; rejects generated DTO extra fields and generated bounds before signing" time="0.000845917">
+        </testcase>
+        <testcase classname="../../tests/unit/admin/client.test.ts" name="TuntunClient &gt; sends each generated passkey registration capability through signed transport" time="0.002779375">
+        </testcase>
+        <testcase classname="../../tests/unit/admin/client.test.ts" name="TuntunClient &gt; rejects malformed passkey registration capabilities before signing" time="0.0008">
+        </testcase>
+        <testcase classname="../../tests/unit/admin/client.test.ts" name="TuntunClient &gt; limits raw GET to generated SSE and consumes one-time downloads boundedly" time="0.00053925">
+        </testcase>
+        <testcase classname="../../tests/unit/admin/client.test.ts" name="TuntunClient &gt; accepts generated one-time download media variants without content sniffing" time="0.000649208">
+        </testcase>
+        <testcase classname="../../tests/unit/admin/client.test.ts" name="TuntunClient &gt; returns only validated server-declared download artifact metadata" time="0.000242458">
+        </testcase>
+        <testcase classname="../../tests/unit/admin/client.test.ts" name="TuntunClient &gt; rejects unsafe download disposition metadata and cancels each body" time="0.007386417">
+        </testcase>
+        <testcase classname="../../tests/unit/admin/client.test.ts" name="TuntunClient &gt; keeps non-success download error parsing under the request deadline" time="0.003758458">
+        </testcase>
+        <testcase classname="../../tests/unit/admin/client.test.ts" name="TuntunClient &gt; rejects declared, observed, and mismatched download lengths and unlocks bodies" time="0.003887959">
+        </testcase>
+        <testcase classname="../../tests/unit/admin/client.test.ts" name="TuntunClient &gt; does not let never-settling cleanup block the serialized request queue" time="0.000654">
+        </testcase>
+        <testcase classname="../../tests/unit/admin/client.test.ts" name="TuntunClient &gt; cancels rejected status and nonce download bodies without masking errors" time="0.000908542">
+        </testcase>
+        <testcase classname="../../tests/unit/admin/client.test.ts" name="TuntunClient &gt; promptly aborts an active download when the owner session is cleared" time="0.001123917">
+        </testcase>
+        <testcase classname="../../tests/unit/admin/client.test.ts" name="TuntunClient &gt; aborts a download promptly while proof signing is still pending" time="0.000382291">
+        </testcase>
+        <testcase classname="../../tests/unit/admin/client.test.ts" name="TuntunClient &gt; cancels a late download response without rotating auth after clear" time="0.00034775">
+        </testcase>
+        <testcase classname="../../tests/unit/admin/client.test.ts" name="TuntunClient &gt; fails closed when logout interrupts a download with pending headers" time="0.000475833">
+        </testcase>
+        <testcase classname="../../tests/unit/admin/client.test.ts" name="TuntunClient &gt; uses a fresh nonce for logout while a non-success download body is pending" time="0.000704208">
+        </testcase>
+        <testcase classname="../../tests/unit/admin/client.test.ts" name="TuntunClient &gt; cancels a response when clear wins the metadata handoff microtask" time="0.000696167">
+        </testcase>
+        <testcase classname="../../tests/unit/admin/client.test.ts" name="TuntunClient &gt; retains response cleanup ownership when clear wins nonce acceptance" time="0.00075525">
+        </testcase>
+        <testcase classname="../../tests/unit/admin/client.test.ts" name="TuntunClient &gt; retains response cleanup ownership when clear wins final header handoff" time="0.001114291">
+        </testcase>
+        <testcase classname="../../tests/unit/admin/client.test.ts" name="TuntunClient &gt; cancels a queued download header phase before it can sign or send" time="0.000549583">
+        </testcase>
+        <testcase classname="../../tests/unit/admin/client.test.ts" name="TuntunClient &gt; rejects a queued download promptly after clear while an earlier transport is late" time="0.000571791">
+        </testcase>
+        <testcase classname="../../tests/unit/admin/client.test.ts" name="TuntunClient &gt; releases nonce serialization after headers while the download body is pending" time="0.057918208">
+        </testcase>
+        <testcase classname="../../tests/unit/admin/client.test.ts" name="TuntunClient &gt; preempts active and queued downloads so logout uses the fresh header nonce" time="0.001230375">
+        </testcase>
+        <testcase classname="../../tests/unit/admin/client.test.ts" name="TuntunClient &gt; does not publish body bytes when logout races completed stream delivery" time="0.000979709">
+        </testcase>
+        <testcase classname="../../tests/unit/admin/client.test.ts" name="TuntunClient &gt; accepts a streamed 2 MiB profile archive within the C14 download bound" time="0.000832167">
+        </testcase>
+        <testcase classname="../../tests/unit/admin/client.test.ts" name="TuntunClient &gt; allows a download body to run beyond ten seconds under its independent deadline" time="0.010895041">
+        </testcase>
+        <testcase classname="../../tests/unit/admin/client.test.ts" name="TuntunClient &gt; enforces the generated one-time download token grammar before signing" time="0.006592375">
+        </testcase>
+        <testcase classname="../../tests/unit/admin/client.test.ts" name="TuntunClient &gt; requires exact generated success status and media before returning results" time="0.013740583">
+        </testcase>
+        <testcase classname="../../tests/unit/admin/client.test.ts" name="TuntunClient &gt; applies the nonrenewable download deadline to one-time body consumption" time="0.009988292">
+        </testcase>
+        <testcase classname="../../tests/unit/admin/client.test.ts" name="TuntunClient &gt; does not renew the fixed download deadline when chunks keep arriving" time="0.006684917">
+        </testcase>
+        <testcase classname="../../tests/unit/admin/client.test.ts" name="TuntunClient &gt; request rejects non-generated owner API paths before signing" time="0.006376042">
+        </testcase>
+        <testcase classname="../../tests/unit/admin/client.test.ts" name="TuntunClient &gt; raw rejects non-generated owner API paths before signing" time="0.0050275">
+        </testcase>
+        <testcase classname="../../tests/unit/admin/client.test.ts" name="TuntunClient &gt; mutate rejects non-generated owner API paths before signing" time="0.006404125">
+        </testcase>
+        <testcase classname="../../tests/unit/admin/client.test.ts" name="TuntunClient &gt; sets fixed raw Accept headers without caller-controlled header input" time="0.001015">
+        </testcase>
+        <testcase classname="../../tests/unit/admin/client.test.ts" name="TuntunClient &gt; permits only exact authenticated step-up protocol POST routes through request" time="0.005979792">
+        </testcase>
+        <testcase classname="../../tests/unit/admin/client.test.ts" name="TuntunClient &gt; logs out with an exact no-content protocol POST and clears retained credentials" time="0.002203541">
+        </testcase>
+        <testcase classname="../../tests/unit/admin/client.test.ts" name="TuntunClient &gt; keeps public raw and request mutation surfaces closed before proof signing" time="0.001085667">
+        </testcase>
+        <testcase classname="../../tests/unit/admin/client.test.ts" name="TuntunClient &gt; rejects browser-authored authority fields before signing or transport" time="0.000536292">
+        </testcase>
+        <testcase classname="../../tests/unit/admin/client.test.ts" name="TuntunClient &gt; fails closed and clears the session when the server nonce is absent or reused" time="0.003189084">
+        </testcase>
+        <testcase classname="../../tests/unit/admin/client.test.ts" name="TuntunClient &gt; bounds and validates response bytes before JSON parsing" time="0.004419416">
+        </testcase>
+        <testcase classname="../../tests/unit/admin/client.test.ts" name="TuntunClient &gt; clears the session after an ambiguous transport failure" time="0.001928083">
+        </testcase>
+        <testcase classname="../../tests/unit/admin/client.test.ts" name="TuntunClient &gt; rejects configured request deadlines outside the fixed bounds" time="0.002825709">
+        </testcase>
+        <testcase classname="../../tests/unit/admin/client.test.ts" name="TuntunClient &gt; rejects configured download deadlines outside the fixed bounds" time="0.002655292">
+        </testcase>
+        <testcase classname="../../tests/unit/admin/client.test.ts" name="TuntunClient &gt; times out a hung proof signer, clears the session, and unblocks the nonce queue" time="0.004746792">
+        </testcase>
+        <testcase classname="../../tests/unit/admin/client.test.ts" name="TuntunClient &gt; times out and aborts a hung transport without permanently wedging the nonce queue" time="0.003936">
+        </testcase>
+        <testcase classname="../../tests/unit/admin/client.test.ts" name="TuntunClient &gt; applies the request deadline to success, error, and 428 body reads" time="0.010609625">
+        </testcase>
+        <testcase classname="../../tests/unit/admin/client.test.ts" name="TuntunClient &gt; clears logout credentials in finally for failed, malformed, timeout, and protocol outcomes" time="0.01134975">
+        </testcase>
+        <testcase classname="../../tests/unit/admin/client.test.ts" name="TuntunClient &gt; does not retry when step-up returns a malformed grant identifier" time="0.002067875">
+        </testcase>
+        <testcase classname="../../tests/unit/admin/client.test.ts" name="TuntunClient &gt; rejects malformed 428 bodies and a second preparation response" time="0.002722459">
+        </testcase>
+        <testcase classname="../../tests/unit/admin/client.test.ts" name="TuntunClient &gt; clear makes retained client references unusable" time="0.002495042">
+        </testcase>
+    </testsuite>
+    <testsuite name="../../tests/unit/admin/passkey-ceremony.test.ts" timestamp="2026-09-21T07:33:44.500Z" hostname="SGWL-OLM-057969" tests="4" failures="0" errors="0" skipped="0" time="0.00984925">
+        <testcase classname="../../tests/unit/admin/passkey-ceremony.test.ts" name="passkey browser ceremony helpers &gt; decodes registration options into ArrayBuffer fields for navigator.credentials.create" time="0.001451333">
+        </testcase>
+        <testcase classname="../../tests/unit/admin/passkey-ceremony.test.ts" name="passkey browser ceremony helpers &gt; decodes assertion options and preserves allowCredential transports" time="0.000270167">
+        </testcase>
+        <testcase classname="../../tests/unit/admin/passkey-ceremony.test.ts" name="passkey browser ceremony helpers &gt; encodes platform registration and assertion results into canonical DTO base64" time="0.000544291">
+        </testcase>
+        <testcase classname="../../tests/unit/admin/passkey-ceremony.test.ts" name="passkey browser ceremony helpers &gt; creates non-exportable loopback proof keys and signs DPoP payloads" time="0.006617042">
+        </testcase>
+    </testsuite>
+    <testsuite name="../../tests/unit/admin/root-discovery.test.ts" timestamp="2026-09-21T07:33:44.501Z" hostname="SGWL-OLM-057969" tests="1" failures="0" errors="0" skipped="0" time="0.00106075">
+        <testcase classname="../../tests/unit/admin/root-discovery.test.ts" name="root unit-test discovery &gt; loads an admin module from the root test tree" time="0.0005805">
+        </testcase>
+    </testsuite>
+    <testsuite name="../../tests/unit/admin/status-events.test.ts" timestamp="2026-09-21T07:33:44.502Z" hostname="SGWL-OLM-057969" tests="1" failures="0" errors="0" skipped="0" time="0.002302083">
+        <testcase classname="../../tests/unit/admin/status-events.test.ts" name="status event freshness &gt; accepts strict sequence events and rejects stale or skipped updates" time="0.001094083">
+        </testcase>
+    </testsuite>
+</testsuites>

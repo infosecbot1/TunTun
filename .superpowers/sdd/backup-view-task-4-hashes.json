@@ -1,0 +1,14 @@
+[
+  {
+    "path": "apps/core/src/tuntun_core/adapters/sqlcipher/owner_backup_snapshots.py",
+    "sha256": "301a1bc0a0710e54ec80abf8da45e56c77cdb4ba9ac194d5425b54de94dddc45"
+  },
+  {
+    "path": "apps/core/src/tuntun_core/adapters/sqlcipher/owner_backup_views.py",
+    "sha256": "7b1961ff3e2f8340fd604d992bf7c5f0e3b04850f4cf8d55d623e80a16bf09d0"
+  },
+  {
+    "path": "tests/integration/storage/test_owner_backup_views.py",
+    "sha256": "1de8ca9f60f08405f811b673d06540bc4181939b1f431b548feb5559e1d55d0e"
+  }
+]

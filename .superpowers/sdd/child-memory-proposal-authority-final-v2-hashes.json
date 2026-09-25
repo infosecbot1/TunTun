@@ -1,0 +1,94 @@
+[
+  {
+    "path": "Makefile",
+    "sha256": "cfbb8934330fa5afb992dd457c652301ce283cb66f996ba4a0adfea007214b04"
+  },
+  {
+    "path": "apps/core/pyproject.toml",
+    "sha256": "d91ad7738bb4cc4a66a0afebd60b82126ce26879f7500f058eb631aeee5c1017"
+  },
+  {
+    "path": "apps/core/migrations/versions/0019_child_memory_proposal_auth.py",
+    "sha256": "16fae31d1845913c4641e727d5e9e86439ba4956f91aeff4cd06d4af47627b5c"
+  },
+  {
+    "path": "apps/core/src/tuntun_core/services/memory/child_authority.py",
+    "sha256": "7b9047eadc4101f466054970ea7735895f603001d1e36902ec85182c5db507b0"
+  },
+  {
+    "path": "apps/core/src/tuntun_core/adapters/sqlcipher/local_memory.py",
+    "sha256": "b785df27f3f538e0c38f88cf1d43684e072691c562d35a62944b0b1248916a46"
+  },
+  {
+    "path": "apps/core/src/tuntun_core/adapters/sqlcipher/memory_repository.py",
+    "sha256": "db21eb7fd67d2f5cfc046263b71c2d0a5840161d2c3cced1b84b79d6160824c0"
+  },
+  {
+    "path": "apps/core/src/tuntun_core/bootstrap/action_memory.py",
+    "sha256": "d129b68d8842d419305da772a44f3c710ae875526f0ec867d32fa1964a0a9d42"
+  },
+  {
+    "path": "tests/integration/data_lifecycle/test_export_delete.py",
+    "sha256": "02e14c7690b2ee1320aed5ad61bcf4183d68063a8eb89d98a33dea8237820085"
+  },
+  {
+    "path": "tests/integration/deploy/test_core_macos_lifecycle.py",
+    "sha256": "ebc43e3c745bb68674fd17fed6f66a72ab64c7c56af87a5c5c916a0d35f64612"
+  },
+  {
+    "path": "tests/integration/identity/test_production_container_wiring.py",
+    "sha256": "485d023fc21e5f38e717585d7ee29cf8fd371e7e2d1a95ac639e21be73380f99"
+  },
+  {
+    "path": "tests/integration/memory/test_sql_memory.py",
+    "sha256": "c388902f0f02ee7e36d21179c4891fbcbf3eae3b3146510ccf457f9e1f7f73c7"
+  },
+  {
+    "path": "tests/integration/memory/test_child_memory_proposal_authority.py",
+    "sha256": "65abd9be5376dbcb5eb85c60fc039a664b990f334d99d5e23bd0de0d666e8d80"
+  },
+  {
+    "path": "tests/integration/storage/test_child_memory_proposal_authority_migration.py",
+    "sha256": "e1c8ce81a1e56973e7113fd6430dd444b12bb478c8774a5d0229b7864c84f87d"
+  },
+  {
+    "path": "tests/integration/storage/test_migrations.py",
+    "sha256": "b1d44f5fd7245240fae58d1bf6ac7282396f072625493ac8f28da61d9684ba1d"
+  },
+  {
+    "path": "tests/security/test_scenario_guard.py",
+    "sha256": "73a2a23bee63cf8896d9fd99063db188357777aac789da01e533ac120b09a910"
+  },
+  {
+    "path": "tests/unit/test_package_smoke.py",
+    "sha256": "23ae5fef357098c21308427e0441135d5530cb302471b1701f1822ef364cff4d"
+  },
+  {
+    "path": "tests/integration/storage/test_durable_face_liveness.py",
+    "sha256": "6a328dbd61243fc2165281240d3301bcc87b97d4cd996ac18ed173ae65fc78ae"
+  },
+  {
+    "path": "tests/integration/storage/test_enrolled_face_templates.py",
+    "sha256": "b2c6e59719737725a46e484910c242c2f44108f10de5b803ece7e1053adf8edd"
+  },
+  {
+    "path": "tests/integration/storage/test_owner_action_sessions.py",
+    "sha256": "ac0324427eaaf258818f08733a3f63b606fe73571c4515211d369abdc28a12a3"
+  },
+  {
+    "path": "tests/security/test_identity_negative_reachability.py",
+    "sha256": "bd898f16d931817b76f4b8822d703b349623cfb9fb13dd43d01918c7730c2fd8"
+  },
+  {
+    "path": "tests/unit/memory/test_child_authority.py",
+    "sha256": "13d569d76c66885b03479984353d3d414b3ff4ab2ca422ff53f54d5630c4d95b"
+  },
+  {
+    "path": "docs/superpowers/specs/2026-09-20-child-memory-proposal-authority-design.md",
+    "sha256": "f4e765aeda40c7c7adac357cf72e93862616df50c0257705af22ce4887d2f6ed"
+  },
+  {
+    "path": "docs/superpowers/plans/2026-09-20-child-memory-proposal-authority.md",
+    "sha256": "c4c44da5c8e2cb543d0cc85a5bd9a01cbfa294358ea468f3038def32861d700c"
+  }
+]

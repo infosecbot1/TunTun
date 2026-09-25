@@ -1,0 +1,10 @@
+[
+  {
+    "path": "apps/core/src/tuntun_core/services/providers/attempts.py",
+    "sha256": "223a1704cdc0994f6dec382ecae17817a36274371a8f3832f788e6c20efedd6c"
+  },
+  {
+    "path": "tests/integration/providers/test_attempt_operation_lifetime.py",
+    "sha256": "09d488f5591b627f81caf4d3d8f42cd049a0e0dabf7319b25719849b79552096"
+  }
+]

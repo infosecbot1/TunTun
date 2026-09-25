@@ -1,0 +1,301 @@
+# Native original-terminal review fix delta
+
+Beforeimages: native-original-terminal-task-1-fix-before. Exactly three paths changed since reviewed six-path implementation. Original original-primary notes and contender fixture remain unchanged. No commits.
+
+--- .superpowers/sdd/native-original-terminal-task-1-fix-before/apps/core/src/tuntun_core/adapters/sqlcipher/native_terminal.py	2026-09-24 00:35:36
++++ apps/core/src/tuntun_core/adapters/sqlcipher/native_terminal.py	2026-09-24 00:38:01
+@@ -14,29 +14,41 @@
+ 
+ 
+ def preserve(primary: BaseException | None, error: BaseException) -> BaseException:
+     if primary is None:
+         return error
+     if primary is not error:
+         BaseException.add_note(primary, "additional original native cleanup failure")
+     return primary
+ 
+ 
++def _guard_released(native: QualifiedSQLCipherConnection, guard: DatabasePathGuard | None) -> bool:
++    return (
++        guard is not None
++        and native._path_guard is None
++        and guard.reservation.released
++        and guard._registry_released
++        and guard._closed
++    )
++
++
+ class NativeTerminal:
+     def __init__(self) -> None:
+         self.native: QualifiedSQLCipherConnection | None = None
+         self.guard: DatabasePathGuard | None = None
+         self.wrapper: Connection | None = None
+         self.primary: BaseException | None = None
+         self.thread: int | None = None
+         self.failed = False
+         self._wrapper_complete = False
++        self._rejected_native: QualifiedSQLCipherConnection | None = None
++        self._rejected_guard: DatabasePathGuard | None = None
+ 
+     def _capture(self, native: QualifiedSQLCipherConnection) -> None:
+         if type(native) is not QualifiedSQLCipherConnection or self.native is not None:
+             raise RuntimeError("exact_single_native_original_required")
+         # Assign original resources before any subsequent validation can fail.
+         self.native = native
+         self.guard = native._path_guard
+         self.thread = get_ident()
+         if self.guard is None:
+             raise RuntimeError("original_native_guard_required")
+@@ -45,40 +57,44 @@
+     def capture(self) -> Iterator[None]:
+         token = _native_capture.set(self._capture)
+         try:
+             yield
+         finally:
+             _native_capture.reset(token)
+ 
+     def attach(self, wrapper: Connection) -> None:
+         self.wrapper = wrapper
+ 
++    def retain_rejected(self, native: QualifiedSQLCipherConnection) -> None:
++        self._rejected_native = native
++        self._rejected_guard = native._path_guard
++
+     @property
+     def complete(self) -> bool:
++        if self._rejected_native is not None and not _guard_released(
++            self._rejected_native, self._rejected_guard
++        ):
++            return False
+         if self.native is None:
+-            # No qualified handle was ever returned to the guarded opener.
+             return self.wrapper is None or self._wrapper_complete
+-        guard = self.guard
+-        return (
+-            guard is not None
+-            and self.native._path_guard is None
+-            and guard.reservation.released
+-            and guard._registry_released
+-            and guard._closed
+-            and (self.wrapper is None or self._wrapper_complete)
++        return _guard_released(self.native, self.guard) and (
++            self.wrapper is None or self._wrapper_complete
+         )
+ 
+     def close_once(self) -> None:
+         if self.thread is not None and self.thread != get_ident():
+             raise RuntimeError("native_original_worker_required")
+         error: BaseException | None = None
+-        if self.wrapper is not None and not self._wrapper_complete:
++        if self._rejected_native is not None:
++            if self.wrapper is not None and self.wrapper.closed:
++                self._wrapper_complete = True
++        elif self.wrapper is not None and not self._wrapper_complete:
+             try:
+                 self.wrapper.close()
+             except BaseException as failure:
+                 error = failure
+                 # A wrapper that still owns its transaction must retry first.
+                 # closed here proves only wrapper release, never native release.
+                 if self.wrapper.closed:
+                     self._wrapper_complete = True
+             else:
+                 self._wrapper_complete = True
+
+--- .superpowers/sdd/native-original-terminal-task-1-fix-before/apps/core/src/tuntun_core/adapters/sqlcipher/unit_of_work.py	2026-09-24 00:35:36
++++ apps/core/src/tuntun_core/adapters/sqlcipher/unit_of_work.py	2026-09-24 00:37:18
+@@ -87,42 +87,41 @@
+             raise RuntimeError("unit of work cannot be reused")
+         self._entered = True
+         try:
+             with self._native_terminal.capture():
+                 self.connection = self.engine.connect()
+                 self._native_terminal.attach(self.connection)
+             returned_native = self.connection.connection.driver_connection
+             if isinstance(returned_native, QualifiedSQLCipherConnection) and (
+                 self._native_terminal.native is not returned_native
+             ):
++                self._native_terminal.retain_rejected(returned_native)
+                 raise RuntimeError("original_qualified_capture_required")
+         except BaseException as error:
+-            primary = self._terminate(error)
+-            assert primary is not None
+-            raise primary from None
++            self._terminate(error)
++            raise
+         try:
+             for attempt in range(len(_BUSY_RETRY_DELAYS) + 1):
+                 try:
+                     self.connection.exec_driver_sql("BEGIN IMMEDIATE")
+                     self._begun = True
+                     with self._outcome_lock:
+                         self._outcome = replace(self._outcome, state="active")
+                     return self
+                 except OperationalError as error:
+                     if not _is_busy_error(error) or attempt == len(_BUSY_RETRY_DELAYS):
+                         raise
+                     self.sleeper(_BUSY_RETRY_DELAYS[attempt])
+             raise AssertionError("unreachable")
+         except BaseException as error:
+-            primary = self._terminate(error)
+-            assert primary is not None
+-            raise primary from None
++            self._terminate(error)
++            raise
+ 
+     def _active_connection(self) -> Connection:
+         if (
+             self.connection is None
+             or not self._entered
+             or not self._begun
+             or self._finished
+             or self._closed
+         ):
+             raise RuntimeError("unit of work is not active")
+
+--- .superpowers/sdd/native-original-terminal-task-1-fix-before/tests/integration/storage/test_native_terminal_lifetime.py	2026-09-24 00:35:38
++++ tests/integration/storage/test_native_terminal_lifetime.py	2026-09-24 00:38:02
+@@ -56,38 +56,39 @@
+ def test_wrapper_failure_preserves_native_for_original_wrapper_retry(
+     tmp_path, monkeypatch, failed_begin
+ ):
+     engine = create_sqlcipher_engine(tmp_path.resolve() / "app.db", KEY)
+     uow = UnitOfWork(engine)
+     real_wrapper_close = Connection.close
+     real_execute = Connection.exec_driver_sql
+     real_native_close = QualifiedSQLCipherConnection._close_sqlcipher_base
+     wrapper_error = RuntimeError("synthetic wrapper close before release")
+     begin_error = RuntimeError("synthetic failure after real BEGIN")
++    begin_cause = ValueError("synthetic original BEGIN cause")
+     wrapper_attempts = []
+     originals = []
+     native_attempts = []
+ 
+     def fail_first_wrapper_close(wrapper):
+         if wrapper is uow.connection:
+             wrapper_attempts.append(wrapper)
+             if len(wrapper_attempts) == 1:
+                 originals.append(wrapper.connection.driver_connection)
+                 raise wrapper_error
+         return real_wrapper_close(wrapper)
+ 
+     def execute(wrapper, statement, *args, **kwargs):
+         result = real_execute(wrapper, statement, *args, **kwargs)
+         if failed_begin and wrapper is uow.connection and statement == "BEGIN IMMEDIATE":
+             # SQLAlchemy now owns a real active transaction, while UnitOfWork
+             # has not yet set _begun. The original wrapper must unwind this.
+-            raise begin_error
++            raise begin_error from begin_cause
+         return result
+ 
+     def record_native_close(native):
+         if originals and native is originals[0]:
+             native_attempts.append(native)
+         return real_native_close(native)
+ 
+     monkeypatch.setattr(Connection, "close", fail_first_wrapper_close)
+     monkeypatch.setattr(Connection, "exec_driver_sql", execute)
+     monkeypatch.setattr(QualifiedSQLCipherConnection, "_close_sqlcipher_base", record_native_close)
+@@ -100,20 +101,21 @@
+                 uow.close()
+         assert caught.value is (begin_error if failed_begin else wrapper_error)
+         native = originals[0]
+         guard = native._path_guard
+         assert native_attempts == []
+         assert not uow.connection.closed
+         assert not uow.closed
+         assert guard is not None and not guard.reservation.released
+         assert native.execute("SELECT 1").fetchone() == (1,)
+         if failed_begin:
++            assert caught.value.__cause__ is begin_cause
+             assert uow.connection.in_transaction()
+             assert "additional unit-of-work cleanup failure (close)" in caught.value.__notes__
+         monkeypatch.setattr(Connection, "exec_driver_sql", real_execute)
+         uow.close()
+         assert len(wrapper_attempts) == 2
+         assert native_attempts == [native]
+         assert uow.closed and uow.connection.closed
+         assert native._path_guard is None
+         assert guard.reservation.released and guard._closed
+     finally:
+@@ -160,24 +162,80 @@
+         raise close_error
+ 
+     monkeypatch.setattr(module, "_initialization_checkpoint", checkpoint)
+     monkeypatch.setattr(QualifiedSQLCipherConnection, "_close_sqlcipher_base", fail_close)
+     try:
+         with pytest.raises(SQLCipherCleanupError) as caught:
+             uow.__enter__()
+         assert type(caught.value) is SQLCipherCleanupError
+         assert caught.value.initialization_error is init_error
+         assert caught.value.close_error is close_error
++        assert caught.value.__cause__ is close_error
+         assert caught.value.connection is captured[0]
+         assert caught.value.guard is captured[0]._path_guard
+         assert uow.connection is None
+         assert not uow.closed
+         assert uow._native_terminal.native is captured[0]
+         assert uow._native_terminal.guard is captured[0]._path_guard
+     finally:
+         monkeypatch.setattr(module, "_initialization_checkpoint", real_checkpoint)
+         monkeypatch.setattr(QualifiedSQLCipherConnection, "_close_sqlcipher_base", real_close)
+         uow.close()
+         if captured and captured[0]._path_guard is not None:
+             captured[0].close()
+         engine.dispose()
+     assert uow.closed
++
++
++def test_uncaptured_qualified_original_never_acknowledges_swallowed_close(tmp_path, monkeypatch):
++    engine = create_sqlcipher_engine(tmp_path.resolve() / "app.db", KEY)
++    wrapper = engine.connect()
++    native = wrapper.connection.driver_connection
++    guard = native._path_guard
++    uow = UnitOfWork(engine)
++    real_close = QualifiedSQLCipherConnection._close_sqlcipher_base
++    failure = RuntimeError("synthetic rejected original native close failure")
++    attempts = []
++
++    def fail_only_original(connection):
++        if connection is native:
++            attempts.append(connection)
++            raise failure
++        return real_close(connection)
++
++    monkeypatch.setattr(engine, "connect", lambda: wrapper)
++    monkeypatch.setattr(QualifiedSQLCipherConnection, "_close_sqlcipher_base", fail_only_original)
++    try:
++        with pytest.raises(RuntimeError, match="original_qualified_capture_required") as caught:
++            uow.__enter__()
++        rejection = caught.value
++        assert not uow.closed
++        assert not uow.transaction_outcome.exit_complete
++        assert uow._native_terminal.native is None
++        assert uow._native_terminal._rejected_native is native
++        assert uow._native_terminal._rejected_guard is guard
++        assert attempts == []  # Unknown creator worker is never acted on.
++        # This fixture is the actual original owner, still on its creator thread.
++        # SQLAlchemy swallows the DBAPI close failure and reports wrapper.closed.
++        wrapper.close()
++        assert wrapper.closed
++        assert attempts == [native]
++        with pytest.raises(RuntimeError, match="original_native_terminal_incomplete"):
++            uow.close()
++        assert not uow.closed
++        assert not uow.transaction_outcome.exit_complete
++        assert not uow._native_terminal.complete
++        assert uow._native_terminal.primary is rejection
++        assert attempts == [native]
++        assert native._path_guard is guard
++        assert not guard.reservation.released
++        assert not guard._closed
++    finally:
++        monkeypatch.setattr(QualifiedSQLCipherConnection, "_close_sqlcipher_base", real_close)
++        wrapper.close()
++        if native._path_guard is not None:
++            native.close()
++        uow.close()
++        engine.dispose()
++    assert uow.closed and uow.transaction_outcome.exit_complete
++    assert native._path_guard is None
++    assert guard.reservation.released and guard._registry_released and guard._closed

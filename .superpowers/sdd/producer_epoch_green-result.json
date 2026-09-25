@@ -1,0 +1,7 @@
+{
+  "chunk_id": "e83a33",
+  "exit_code": 1,
+  "session_id": 78173,
+  "summary": "5 setup errors, 2 known warnings in 24.38s. Every case fails during real fixture login-options generation at owner_passkeys.py:_require_login_options_authority, current_owner_authority_required. No behavioral GREEN; failed scratch retained.",
+  "failure_path": "owner_lockout_support.py:2072 -> _old_canonical_challenges:726 -> create_passkey_options:438 -> _create_login_passkey_options:203 -> _require_login_options_authority:1845"
+}

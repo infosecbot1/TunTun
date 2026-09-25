@@ -1,0 +1,14 @@
+[
+  {
+    "path": "apps/core/src/tuntun_core/adapters/sqlcipher/local_memory.py",
+    "sha256": "2748e4b7d8cdbb1ba2459540cdb661738bb59095c91e6242b7b9d02dbd414d68"
+  },
+  {
+    "path": "apps/core/src/tuntun_core/adapters/sqlcipher/memory_repository.py",
+    "sha256": "a7cc599d4efcdf7f1c425124196f35ecdfe11ad8a73c545de7ad6f5c5002e9fd"
+  },
+  {
+    "path": "tests/integration/memory/test_sql_memory.py",
+    "sha256": "ba6bcf85c0759302776139864915687d64dc525d09a615d80cd446eb07e4a0b3"
+  }
+]

@@ -1,0 +1,125 @@
+<?xml version="1.0" encoding="utf-8"?><testsuites name="pytest tests"><testsuite name="pytest" errors="0" failures="9" skipped="0" tests="16" time="3.018" timestamp="2026-09-21T07:52:52.932840+08:00" hostname="SGWL-OLM-057969"><testcase classname="tests.integration.providers.test_output_stream_cleanup" name="test_outer_exit_joins_actual_nested_streams[payload]" time="0.009"><failure message="NameError: name 'isawaitable' is not defined">apps/core/src/tuntun_core/services/providers/output_pipeline.py:440: in synthesize
+    yield chunk
+E   GeneratorExit
+
+During handling of the above exception, another exception occurred:
+tests/integration/providers/test_output_stream_cleanup.py:57: in test_outer_exit_joins_actual_nested_streams
+    await outer.aclose()
+apps/core/src/tuntun_core/services/providers/output_pipeline.py:442: in synthesize
+    await join_cleanup(close_streams(stream))
+apps/core/src/tuntun_core/services/providers/_stream_cleanup.py:20: in join_cleanup
+    await asyncio.shield(task)
+apps/core/src/tuntun_core/services/providers/_stream_cleanup.py:59: in close_streams
+    raise first_error.with_traceback(first_traceback)
+apps/core/src/tuntun_core/services/providers/_stream_cleanup.py:48: in close_streams
+    await cast(Any, result)
+apps/core/src/tuntun_core/services/providers/attempts.py:397: in stream
+    await self._aclose(iterator)
+apps/core/src/tuntun_core/services/providers/attempts.py:716: in _aclose
+    if not isawaitable(result):
+           ^^^^^^^^^^^
+E   NameError: name 'isawaitable' is not defined</failure></testcase><testcase classname="tests.integration.providers.test_output_stream_cleanup" name="test_outer_exit_joins_actual_nested_streams[final]" time="0.015"><failure message="NameError: name 'isawaitable' is not defined">apps/core/src/tuntun_core/services/providers/output_pipeline.py:440: in synthesize
+    yield chunk
+E   GeneratorExit
+
+During handling of the above exception, another exception occurred:
+tests/integration/providers/test_output_stream_cleanup.py:57: in test_outer_exit_joins_actual_nested_streams
+    await outer.aclose()
+apps/core/src/tuntun_core/services/providers/output_pipeline.py:442: in synthesize
+    await join_cleanup(close_streams(stream))
+apps/core/src/tuntun_core/services/providers/_stream_cleanup.py:20: in join_cleanup
+    await asyncio.shield(task)
+apps/core/src/tuntun_core/services/providers/_stream_cleanup.py:59: in close_streams
+    raise first_error.with_traceback(first_traceback)
+apps/core/src/tuntun_core/services/providers/_stream_cleanup.py:48: in close_streams
+    await cast(Any, result)
+apps/core/src/tuntun_core/services/providers/attempts.py:387: in stream
+    await self._aclose(iterator)
+apps/core/src/tuntun_core/services/providers/attempts.py:716: in _aclose
+    if not isawaitable(result):
+           ^^^^^^^^^^^
+E   NameError: name 'isawaitable' is not defined</failure></testcase><testcase classname="tests.integration.providers.test_output_stream_cleanup" name="test_outer_exit_joins_actual_nested_streams[injected_error]" time="0.007"><failure message="NameError: name 'isawaitable' is not defined">apps/core/src/tuntun_core/services/providers/output_pipeline.py:440: in synthesize
+    yield chunk
+E   RuntimeError: consumer failed
+
+During handling of the above exception, another exception occurred:
+tests/integration/providers/test_output_stream_cleanup.py:55: in test_outer_exit_joins_actual_nested_streams
+    await outer.athrow(RuntimeError("consumer failed"))
+apps/core/src/tuntun_core/services/providers/output_pipeline.py:442: in synthesize
+    await join_cleanup(close_streams(stream))
+apps/core/src/tuntun_core/services/providers/_stream_cleanup.py:20: in join_cleanup
+    await asyncio.shield(task)
+apps/core/src/tuntun_core/services/providers/_stream_cleanup.py:59: in close_streams
+    raise first_error.with_traceback(first_traceback)
+apps/core/src/tuntun_core/services/providers/_stream_cleanup.py:48: in close_streams
+    await cast(Any, result)
+apps/core/src/tuntun_core/services/providers/attempts.py:397: in stream
+    await self._aclose(iterator)
+apps/core/src/tuntun_core/services/providers/attempts.py:716: in _aclose
+    if not isawaitable(result):
+           ^^^^^^^^^^^
+E   NameError: name 'isawaitable' is not defined</failure></testcase><testcase classname="tests.integration.providers.test_output_stream_cleanup" name="test_pipeline_finishes_previous_real_stream_before_next_segment" time="0.009"><failure message="NameError: name 'isawaitable' is not defined">tests/integration/providers/test_output_stream_cleanup.py:89: in test_pipeline_finishes_previous_real_stream_before_next_segment
+    chunks = [chunk async for chunk in outer]
+             ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+apps/core/src/tuntun_core/services/providers/output_pipeline.py:439: in synthesize
+    async for chunk in stream:
+apps/core/src/tuntun_core/services/providers/attempts.py:387: in stream
+    await self._aclose(iterator)
+apps/core/src/tuntun_core/services/providers/attempts.py:716: in _aclose
+    if not isawaitable(result):
+           ^^^^^^^^^^^
+E   NameError: name 'isawaitable' is not defined</failure></testcase><testcase classname="tests.integration.providers.test_output_stream_cleanup" name="test_unstarted_outer_close_acquires_no_inner_stream" time="0.005" /><testcase classname="tests.integration.providers.test_output_stream_cleanup" name="test_outer_close_joins_source_and_accounting_despite_repeated_cancellation" time="2.006"><failure message="TimeoutError">/Users/smishra9/.local/share/uv/python/cpython-3.12.14-macos-aarch64-none/lib/python3.12/asyncio/tasks.py:520: in wait_for
+    return await fut
+           ^^^^^^^^^
+/Users/smishra9/.local/share/uv/python/cpython-3.12.14-macos-aarch64-none/lib/python3.12/asyncio/locks.py:212: in wait
+    await fut
+E   asyncio.exceptions.CancelledError
+
+The above exception was the direct cause of the following exception:
+tests/integration/providers/test_output_stream_cleanup.py:168: in test_outer_close_joins_source_and_accounting_despite_repeated_cancellation
+    await asyncio.wait_for(close_started.wait(), timeout=2)
+/Users/smishra9/.local/share/uv/python/cpython-3.12.14-macos-aarch64-none/lib/python3.12/asyncio/tasks.py:519: in wait_for
+    async with timeouts.timeout(timeout):
+               ^^^^^^^^^^^^^^^^^^^^^^^^^
+/Users/smishra9/.local/share/uv/python/cpython-3.12.14-macos-aarch64-none/lib/python3.12/asyncio/timeouts.py:115: in __aexit__
+    raise TimeoutError from exc_val
+E   TimeoutError</failure></testcase><testcase classname="tests.integration.providers.test_output_stream_cleanup" name="test_outer_close_failure_cannot_publish_completion_or_start_next_segment" time="0.006"><failure message="RuntimeError: source close failed">tests/integration/providers/test_output_stream_cleanup.py:207: in source
+    yield SpeechChunk(
+E   GeneratorExit
+
+During handling of the above exception, another exception occurred:
+tests/integration/providers/test_output_stream_cleanup.py:229: in test_outer_close_failure_cannot_publish_completion_or_start_next_segment
+    await stream.aclose()
+tests/integration/providers/test_output_stream_cleanup.py:211: in source
+    raise RuntimeError("source close failed")
+E   RuntimeError: source close failed</failure></testcase><testcase classname="tests.integration.providers.test_output_pipeline" name="test_each_tts_segment_rechecks_dlp_consent_and_gets_fresh_attempt" time="0.008"><failure message="NameError: name 'isawaitable' is not defined">tests/integration/providers/test_output_pipeline.py:396: in test_each_tts_segment_rechecks_dlp_consent_and_gets_fresh_attempt
+    chunks = [chunk async for chunk in pipeline.synthesize(validated, context)]
+             ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+apps/core/src/tuntun_core/services/providers/output_pipeline.py:439: in synthesize
+    async for chunk in stream:
+apps/core/src/tuntun_core/services/providers/attempts.py:387: in stream
+    await self._aclose(iterator)
+apps/core/src/tuntun_core/services/providers/attempts.py:716: in _aclose
+    if not isawaitable(result):
+           ^^^^^^^^^^^
+E   NameError: name 'isawaitable' is not defined</failure></testcase><testcase classname="tests.integration.providers.test_output_pipeline" name="test_tts_segment_prepares_reservation_bound_privacy_route_before_authorization" time="0.006"><failure message="NameError: name 'isawaitable' is not defined">tests/integration/providers/test_output_pipeline.py:462: in test_tts_segment_prepares_reservation_bound_privacy_route_before_authorization
+    chunks = [chunk async for chunk in pipeline.synthesize(validated, context)]
+             ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+apps/core/src/tuntun_core/services/providers/output_pipeline.py:439: in synthesize
+    async for chunk in stream:
+apps/core/src/tuntun_core/services/providers/attempts.py:387: in stream
+    await self._aclose(iterator)
+apps/core/src/tuntun_core/services/providers/attempts.py:716: in _aclose
+    if not isawaitable(result):
+           ^^^^^^^^^^^
+E   NameError: name 'isawaitable' is not defined</failure></testcase><testcase classname="tests.integration.providers.test_output_pipeline" name="test_tts_template_consent_drift_fails_before_reservation_or_provider_io" time="0.006" /><testcase classname="tests.integration.providers.test_output_pipeline" name="test_tts_template_redaction_drift_fails_before_reservation_or_provider_io" time="0.008" /><testcase classname="tests.integration.providers.test_output_pipeline" name="test_tts_terminal_marker_follows_receipt_ledger_and_turn_completion" time="0.009" /><testcase classname="tests.integration.providers.test_output_pipeline" name="test_cross_subject_context_fails_before_dlp_consent_or_tts_reservation" time="0.007" /><testcase classname="tests.integration.providers.test_output_pipeline" name="test_proposal_bearing_output_without_handler_fails_before_output_effects" time="0.008" /><testcase classname="tests.integration.providers.test_output_pipeline" name="test_proposal_handler_stages_before_dlp_consent_and_tts" time="0.009"><failure message="NameError: name 'isawaitable' is not defined">tests/integration/providers/test_output_pipeline.py:636: in test_proposal_handler_stages_before_dlp_consent_and_tts
+    chunks = [chunk async for chunk in pipeline.synthesize(validated, context)]
+             ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+apps/core/src/tuntun_core/services/providers/output_pipeline.py:439: in synthesize
+    async for chunk in stream:
+apps/core/src/tuntun_core/services/providers/attempts.py:387: in stream
+    await self._aclose(iterator)
+apps/core/src/tuntun_core/services/providers/attempts.py:716: in _aclose
+    if not isawaitable(result):
+           ^^^^^^^^^^^
+E   NameError: name 'isawaitable' is not defined</failure></testcase><testcase classname="tests.integration.providers.test_output_pipeline" name="test_proposal_handler_failure_is_content_free_and_prevents_audio" time="0.010" /></testsuite></testsuites>

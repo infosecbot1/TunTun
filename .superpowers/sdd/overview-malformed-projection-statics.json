@@ -1,0 +1,21 @@
+{
+  "ruff": {
+    "chunk_id": "7956fd",
+    "exit_code": 0,
+    "output": "All checks passed!\n"
+  },
+  "format": {
+    "chunk_id": "4030bb",
+    "wall_time_seconds": 0.394222417,
+    "exit_code": 0,
+    "original_token_count": 7,
+    "output": "1 file already formatted\n"
+  },
+  "ast": {
+    "chunk_id": "bf5e59",
+    "wall_time_seconds": 0.386501083,
+    "exit_code": 0,
+    "original_token_count": 44,
+    "output": "67 untouched top-level nodes identical; all original matrices/assertions/SQL/raises/explicit commit+rollback calls retained; entire constraint window identical with no await.\n"
+  }
+}

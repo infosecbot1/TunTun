@@ -1,0 +1,919 @@
+Owner Privacy read Task 1 review package
+Uncommitted: four new files absent at baseline; no Git writes.
+Base and HEAD: f779ee813929fdcf142d4adc681d2704c83f3a09
+
+diff --git a/apps/core/src/tuntun_core/api/owner_privacy_projection.py b/apps/core/src/tuntun_core/api/owner_privacy_projection.py
+new file mode 100644
+index 0000000..a9a1251
+--- /dev/null
++++ b/apps/core/src/tuntun_core/api/owner_privacy_projection.py
+@@ -0,0 +1,154 @@
++"""Pure owner projection of retained privacy observations."""
++
++from datetime import datetime, timedelta
++from uuid import UUID
++
++from tuntun_core.api.operational_dtos import (
++    PRIVACY_EFFECT_IDS,
++    PrivacyEffectStatusView,
++    PrivacyView,
++)
++from tuntun_core.services.privacy.authority_store import PrivacyAuthorityObservation
++from tuntun_core.services.privacy.component_reconciliation import (
++    ACK_NAMES,
++    PrivacyComponentAckRequest,
++)
++from tuntun_core.services.privacy.observations import (
++    PrivacyComponentObservation,
++    PrivacyRuntimeObservation,
++)
++from tuntun_privacy_atomic import decode_word
++
++_ABSENT_CODES = (
++    "privacy_home_dispatch_not_installed",
++    "privacy_camera_outcomes_not_installed",
++    "privacy_room_media_not_installed",
++    "privacy_private_ai_desktop_robot_not_installed",
++    "privacy_remote_plugin_not_installed",
++    "privacy_shared_display_not_installed",
++)
++_TICK_FAILURE_CODES = (
++    "privacy_close_tick_unavailable",
++    "privacy_close_return_unavailable",
++    "privacy_close_post_cas_unavailable",
++)
++
++
++def _utc(value: datetime | None) -> datetime:
++    if type(value) is not datetime or value.tzinfo is None or value.utcoffset() != timedelta(0):
++        raise ValueError("owner_privacy_observation_time_invalid")
++    return value
++
++
++def project_owner_privacy(snapshot: PrivacyRuntimeObservation) -> PrivacyView:
++    """Project only exact, healthy retained evidence; never sample a clock."""
++    if type(snapshot) is not PrivacyRuntimeObservation:
++        raise TypeError("owner_privacy_observation_invalid")
++    authority = snapshot.authority
++    if (
++        type(authority) is not PrivacyAuthorityObservation
++        or type(authority.process_epoch) is not UUID
++        or type(authority.closed) is not bool
++        or type(authority.generation) is not int
++        or not 1 <= authority.generation <= 9_007_199_254_740_991
++        or type(authority.raw_word) is not int
++        or type(snapshot.revision) is not int
++        or snapshot.revision < 1
++        or snapshot.clock_healthy is not True
++        or type(snapshot.origin) is not str
++        or snapshot.origin not in ("initial_closed", "activation_close", "verified_owner_reopen")
++        or authority.closed != (snapshot.origin != "verified_owner_reopen")
++        or type(snapshot.components) is not tuple
++        or len(snapshot.components) != len(ACK_NAMES)
++    ):
++        raise ValueError("owner_privacy_observation_invalid")
++    closed, _, generation = decode_word(authority.raw_word)
++    if closed is not authority.closed or generation != authority.generation:
++        raise ValueError("owner_privacy_native_observation_invalid")
++    if snapshot.closed_monotonic_ns is not None and (
++        type(snapshot.closed_monotonic_ns) is not int or snapshot.closed_monotonic_ns < 0
++    ):
++        raise ValueError("owner_privacy_close_tick_invalid")
++    if snapshot.tick_failure_code is not None and (
++        type(snapshot.tick_failure_code) is not str
++        or snapshot.tick_failure_code not in _TICK_FAILURE_CODES
++    ):
++        raise ValueError("owner_privacy_close_tick_invalid")
++    if snapshot.origin != "activation_close" and (
++        snapshot.closed_monotonic_ns is not None or snapshot.tick_failure_code is not None
++    ):
++        raise ValueError("owner_privacy_close_tick_invalid")
++    if snapshot.closed_monotonic_ns is not None and snapshot.tick_failure_code is not None:
++        raise ValueError("owner_privacy_close_tick_invalid")
++    authority_at, observed_at = _utc(snapshot.authority_observed_at), _utc(snapshot.observed_at)
++    if authority_at > observed_at:
++        raise ValueError("owner_privacy_observation_time_invalid")
++    valid_acks: list[bool] = []
++    requests: list[datetime] = []
++    acknowledgements: list[datetime] = []
++    for name, component in zip(ACK_NAMES, snapshot.components, strict=True):
++        if component is None:
++            valid_acks.append(False)
++            continue
++        if type(component) is not PrivacyComponentObservation or not authority.closed:
++            raise TypeError("owner_privacy_component_invalid")
++        request = component.request
++        if type(request) is not PrivacyComponentAckRequest:
++            raise TypeError("owner_privacy_request_invalid")
++        request.__post_init__()
++        if request.component_code != name or request.authority_generation != generation:
++            raise ValueError("owner_privacy_request_scope_invalid")
++        requested_at = component.requested_at
++        acknowledged_at = component.acknowledged_at
++        if requested_at is not None:
++            requested_at = _utc(requested_at)
++            if not authority_at <= requested_at <= observed_at:
++                raise ValueError("owner_privacy_request_time_invalid")
++            requests.append(requested_at)
++        if acknowledged_at is not None:
++            acknowledged_at = _utc(acknowledged_at)
++            if not authority_at <= acknowledged_at <= observed_at or (
++                requested_at is not None and acknowledged_at < requested_at
++            ):
++                raise ValueError("owner_privacy_ack_time_invalid")
++            acknowledgements.append(acknowledged_at)
++        receipt = component.downstream_receipt_id
++        if receipt is not None and type(receipt) is not UUID:
++            raise TypeError("owner_privacy_receipt_invalid")
++        valid_acks.append(
++            requested_at is not None and acknowledged_at is not None and receipt is not None
++        )
++    if not authority.closed:
++        return PrivacyView(
++            state="inactive",
++            local_authority_closed=False,
++            edge_acknowledged=False,
++            updated_at=observed_at,
++        )
++    missing = tuple(name for name, valid in zip(ACK_NAMES, valid_acks, strict=True) if not valid)
++    stop_at = max(requests) if len(requests) == len(ACK_NAMES) else None
++    ack_at = max(acknowledgements) if not missing else None
++    suffix = "ack_incomplete" if missing else "acknowledged"
++    codes = (f"privacy_{snapshot.origin}_{suffix}", *_ABSENT_CODES)
++    effects = tuple(
++        PrivacyEffectStatusView(
++            effect_id=effect_id,
++            privacy_generation=generation,
++            state="acknowledged" if index == 0 and not missing else "unverified",
++            authority_revoked_at=authority_at,
++            stop_requested_at=stop_at if index == 0 else None,
++            acknowledged_at=ack_at if index == 0 else None,
++            controller="core",
++            reason_code=code,
++            safe_message_id=code,
++        )
++        for index, (effect_id, code) in enumerate(zip(PRIVACY_EFFECT_IDS, codes, strict=True))
++    )
++    return PrivacyView(
++        state="degraded_local_blocked" if missing else "active",
++        local_authority_closed=True,
++        edge_acknowledged=valid_acks[0],
++        missing_acknowledgements=missing,
++        privacy_effects=effects,
++        updated_at=observed_at,
++    )
+
+diff --git a/apps/core/src/tuntun_core/bootstrap/owner_privacy_sources.py b/apps/core/src/tuntun_core/bootstrap/owner_privacy_sources.py
+new file mode 100644
+index 0000000..7293d9e
+--- /dev/null
++++ b/apps/core/src/tuntun_core/bootstrap/owner_privacy_sources.py
+@@ -0,0 +1,227 @@
++"""Exact production-owned privacy read sources."""
++
++from __future__ import annotations
++
++from dataclasses import dataclass
++from typing import TYPE_CHECKING
++
++from tuntun_contracts.ports import ClockPort
++from tuntun_core.adapters.sqlcipher.async_unit_of_work import AsyncUnitOfWorkFactory
++from tuntun_core.api.middleware import OwnerApiBoundaryConfig
++from tuntun_core.services.privacy.authority_store import PrivacyAuthorityStore
++from tuntun_core.services.privacy.component_reconciliation import PrivacyComponentReconciler
++from tuntun_core.services.privacy.observations import (
++    PrivacyObservationStore,
++    PrivacyRuntimeObservation,
++)
++from tuntun_core.services.privacy.operation_lifetime import PrivacyOperationTracker
++from tuntun_core.services.privacy.reconciliation_boundary import PrivacyReconciliationBoundary
++from tuntun_core.services.privacy.supervisor import PrivacySupervisor
++from tuntun_core.services.providers.route_authorization import RouteAuthorizationService
++from tuntun_core.workers.privacy_post_response_worker import PrivacyPostResponseWorker
++from tuntun_privacy_atomic import NativeAuthorityWord
++
++if TYPE_CHECKING:
++    from .container import CoreContainer, PrivacyPostResponseProductionRuntime, ProductionContainer
++
++_ISSUER = object()
++
++
++@dataclass(frozen=True, slots=True, init=False, eq=False, repr=False)
++class OwnerPrivacyReadSources:
++    """Internal composition seal, not a credential or replacement authority."""
++
++    _issuer: object
++    _identity: OwnerPrivacyReadSources
++    _production: ProductionContainer
++    _core: CoreContainer
++    _factory: AsyncUnitOfWorkFactory
++    _clock: ClockPort
++    _boundary: OwnerApiBoundaryConfig
++    _runtime: PrivacyPostResponseProductionRuntime | None
++    _authority: PrivacyAuthorityStore | None
++    _word: NativeAuthorityWord | None
++    _store: PrivacyObservationStore | None
++    _worker: PrivacyPostResponseWorker | None
++    _supervisor: PrivacySupervisor | None
++    _reconciler: PrivacyComponentReconciler | None
++    _reconciliation: PrivacyReconciliationBoundary | None
++    _operations: PrivacyOperationTracker
++    _route_authorizer: RouteAuthorizationService
++
++    def __init__(self) -> None:
++        raise TypeError("owner_privacy_sources_opaque")
++
++    def __repr__(self) -> str:
++        return "OwnerPrivacyReadSources()"
++
++    @classmethod
++    def from_production(
++        cls, production: ProductionContainer, boundary: OwnerApiBoundaryConfig
++    ) -> OwnerPrivacyReadSources:
++        from .container import (
++            CoreContainer,
++            PrivacyPostResponseProductionRuntime,
++            ProductionContainer,
++        )
++
++        if (
++            cls is not OwnerPrivacyReadSources
++            or type(production) is not ProductionContainer
++            or type(production.core) is not CoreContainer
++            or type(boundary) is not OwnerApiBoundaryConfig
++            or boundary.access_mode != "loopback"
++        ):
++            raise TypeError("owner_privacy_sources_composition_invalid")
++        boundary.__post_init__()
++        core = production.core
++        runtime = production.privacy_post_response
++        authority = None
++        worker = None
++        supervisor = None
++        reconciler = None
++        reconciliation = None
++        if runtime is not None:
++            if (
++                type(runtime) is not PrivacyPostResponseProductionRuntime
++                or type(runtime.authority) is not PrivacyAuthorityStore
++                or type(runtime.worker) is not PrivacyPostResponseWorker
++                or type(runtime.supervisor) is not PrivacySupervisor
++                or type(runtime.component_reconciler) is not PrivacyComponentReconciler
++                or type(runtime.worker._reconciliation_boundary)
++                is not PrivacyReconciliationBoundary
++            ):
++                raise TypeError("owner_privacy_sources_composition_invalid")
++            authority = runtime.authority
++            worker = runtime.worker
++            supervisor = runtime.supervisor
++            reconciler = runtime.component_reconciler
++            reconciliation = worker._reconciliation_boundary
++        result = object.__new__(cls)
++        values = {
++            "_issuer": _ISSUER,
++            "_identity": result,
++            "_production": production,
++            "_core": core,
++            "_factory": core.sqlcipher_uow_factory,
++            "_clock": core.clock,
++            "_boundary": boundary,
++            "_runtime": runtime,
++            "_authority": authority,
++            "_word": None if authority is None else authority._word,
++            "_store": None if authority is None else authority.observations,
++            "_worker": worker,
++            "_supervisor": supervisor,
++            "_reconciler": reconciler,
++            "_reconciliation": reconciliation,
++            "_operations": core.operations,
++            "_route_authorizer": core.route_authorizer,
++        }
++        for name, value in values.items():
++            object.__setattr__(result, name, value)
++        result._require_graph()
++        return result
++
++    def _sealed(self) -> None:
++        if (
++            type(self) is not OwnerPrivacyReadSources
++            or getattr(self, "_issuer", None) is not _ISSUER
++            or getattr(self, "_identity", None) is not self
++        ):
++            raise RuntimeError("owner_privacy_sources_invalid")
++
++    @property
++    def boundary(self) -> OwnerApiBoundaryConfig:
++        self._sealed()
++        return self._boundary
++
++    @property
++    def privacy_authority(self) -> PrivacyAuthorityStore | None:
++        self._sealed()
++        return self._authority
++
++    def _require_graph(self) -> None:
++        self._sealed()
++        core, runtime, authority = self._core, self._runtime, self._authority
++        self._boundary.__post_init__()
++        if (
++            self._production.core is not core
++            or self._production.privacy_post_response is not runtime
++            or type(self._factory) is not AsyncUnitOfWorkFactory
++            or core.sqlcipher_uow_factory is not self._factory
++            or core.clock is not self._clock
++            or core.operations is not self._operations
++            or type(self._operations) is not PrivacyOperationTracker
++            or self._operations.authority is not authority
++            or core.route_authorizer is not self._route_authorizer
++            or type(self._route_authorizer) is not RouteAuthorizationService
++            or self._route_authorizer._privacy_authority is not authority
++            or self._boundary.access_mode != "loopback"
++        ):
++            raise RuntimeError("owner_privacy_sources_graph_invalid")
++        if runtime is None:
++            return
++        worker, supervisor = self._worker, self._supervisor
++        reconciler, reconciliation = self._reconciler, self._reconciliation
++        if (
++            authority is None
++            or runtime.authority is not authority
++            or authority._word is not self._word
++            or type(self._word) is not NativeAuthorityWord
++            or authority.observations is not self._store
++            or worker is None
++            or runtime.worker is not worker
++            or supervisor is None
++            or runtime.supervisor is not supervisor
++            or reconciler is None
++            or runtime.component_reconciler is not reconciler
++            or reconciliation is None
++            or worker._reconciliation_boundary is not reconciliation
++            or reconciliation._core is not core
++            or worker._authority is not authority
++            or supervisor._authority is not authority
++            or worker._components is not reconciler
++            or supervisor._components is not reconciler
++            or supervisor._post_response is not worker
++            or worker._observation_store is not self._store
++            or supervisor._observation_store is not self._store
++            or reconciler._observations is not self._store
++        ):
++            raise RuntimeError("owner_privacy_sources_graph_invalid")
++        reconciliation._require_graph()
++        if self._store is not None:
++            if (
++                type(self._store) is not PrivacyObservationStore
++                or self._store._clock is not self._clock
++            ):
++                raise RuntimeError("owner_privacy_sources_graph_invalid")
++            self._store.require_authority(authority)
++
++    def require_binding(
++        self, *, factory: AsyncUnitOfWorkFactory, clock: ClockPort, boundary: OwnerApiBoundaryConfig
++    ) -> None:
++        self._require_graph()
++        if (
++            factory is not self._factory
++            or clock is not self._clock
++            or boundary is not self._boundary
++        ):
++            raise RuntimeError("owner_privacy_sources_binding_invalid")
++
++    def snapshot(self) -> PrivacyRuntimeObservation:
++        self._require_graph()
++        if self._store is None:
++            raise RuntimeError("owner_privacy_observation_unavailable")
++        snapshot = self._store.snapshot()
++        self.revalidate(snapshot)
++        return snapshot
++
++    def revalidate(self, snapshot: PrivacyRuntimeObservation) -> None:
++        self._require_graph()
++        if self._store is None or self._authority is None:
++            raise RuntimeError("owner_privacy_observation_unavailable")
++        if type(snapshot) is not PrivacyRuntimeObservation or snapshot.clock_healthy is not True:
++            raise RuntimeError("owner_privacy_observation_unavailable")
++        self._store.revalidate(snapshot)
++        if self._authority.state_snapshot() != snapshot.authority:
++            raise RuntimeError("owner_privacy_observation_unavailable")
+
+diff --git a/tests/unit/privacy/test_owner_privacy_projection.py b/tests/unit/privacy/test_owner_privacy_projection.py
+new file mode 100644
+index 0000000..4ffdd6f
+--- /dev/null
++++ b/tests/unit/privacy/test_owner_privacy_projection.py
+@@ -0,0 +1,266 @@
++from dataclasses import replace
++from datetime import UTC, datetime, timedelta, timezone
++from uuid import UUID
++
++import pytest
++from tuntun_contracts.reachy import SafetyReceipt
++from tuntun_core.api.operational_dtos import PRIVACY_EFFECT_IDS
++from tuntun_core.api.owner_privacy_projection import project_owner_privacy
++from tuntun_core.services.privacy.authority_store import PrivacyAuthorityStore
++from tuntun_core.services.privacy.component_reconciliation import (
++    ACK_NAMES,
++    PrivacyComponentAckReceipt,
++    PrivacyComponentAckRequest,
++)
++from tuntun_core.services.privacy.observations import (
++    PrivacyComponentObservation,
++    PrivacyRuntimeObservation,
++)
++
++
++class Clock:
++    value = datetime(2026, 9, 21, tzinfo=UTC)
++
++    def now(self):
++        return self.value
++
++
++def test_real_initial_closed_is_degraded_with_seven_truthful_rows():
++    authority = PrivacyAuthorityStore(UUID(int=1), observation_clock=Clock())
++    view = project_owner_privacy(authority.observations.snapshot())
++    assert view.state == "degraded_local_blocked"
++    assert view.missing_acknowledgements == ACK_NAMES
++    assert tuple(row.effect_id for row in view.privacy_effects) == PRIVACY_EFFECT_IDS
++    assert view.privacy_effects[0].state == "unverified"
++    assert view.privacy_effects[0].reason_code == "privacy_initial_closed_ack_incomplete"
++    assert view.updated_at == authority.observations.snapshot().observed_at
++
++
++def observed(*, activate=False, missing=(), requests=ACK_NAMES, mixed_jobs=False):
++    clock = Clock()
++    authority = PrivacyAuthorityStore(UUID(int=1), observation_clock=clock)
++    if activate:
++        authority.close_and_capture()
++    store = authority.observations
++    token = authority.state_snapshot()
++    for index, name in enumerate(requests):
++        job = UUID(int=100 + index) if mixed_jobs else UUID(int=100)
++        operation = store.register_operation(
++            origin="periodic_recovery", job_id=job, turn_id=None, observation=token
++        )
++        assert operation is not None
++        request = PrivacyComponentAckRequest.for_job(
++            job, name, authority_generation=token.generation, turn_id=None
++        )
++        clock.value += timedelta(seconds=1)
++        handle = store.request_started(operation, request)
++        assert handle is not None
++        if name not in missing:
++            clock.value += timedelta(seconds=1)
++            receipt = PrivacyComponentAckReceipt(
++                job,
++                name,
++                token.generation,
++                request.idempotency_key,
++                UUID(int=index + 10),
++                SafetyReceipt(
++                    turn_id=None, playback_stopped=True, motion_stopped=True, buffers_cleared=True
++                )
++                if name == "reachy"
++                else None,
++            )
++            store.acknowledgement_received(handle, request, receipt)
++        store.finish_operation(operation)
++    return authority, store.snapshot()
++
++
++@pytest.mark.parametrize("activate", [False, True])
++@pytest.mark.parametrize("missing", [ACK_NAMES, ("reachy",), ("stt",), ()])
++def test_actual_ack_matrix_and_retained_maxima(activate, missing):
++    authority, snapshot = observed(activate=activate, missing=missing, mixed_jobs=True)
++    view = project_owner_privacy(snapshot)
++    assert view.state == ("degraded_local_blocked" if missing else "active")
++    assert view.missing_acknowledgements == missing
++    assert view.edge_acknowledged is ("reachy" not in missing)
++    p1 = view.privacy_effects[0]
++    origin = "activation_close" if activate else "initial_closed"
++    suffix = "ack_incomplete" if missing else "acknowledged"
++    assert p1.reason_code == f"privacy_{origin}_{suffix}"
++    assert p1.stop_requested_at == max(c.requested_at for c in snapshot.components)
++    assert p1.acknowledged_at == (
++        None if missing else max(c.acknowledged_at for c in snapshot.components)
++    )
++    for row in view.privacy_effects:
++        assert row.controller == "core"
++        assert row.authority_revoked_at == snapshot.authority_observed_at
++        assert row.privacy_generation == snapshot.authority.generation
++        assert row.physically_verified_at is row.deadline_at is None
++        assert row.state != "physically_verified"
++        assert row.reason_code == row.safe_message_id
++    expected = (
++        "privacy_home_dispatch_not_installed",
++        "privacy_camera_outcomes_not_installed",
++        "privacy_room_media_not_installed",
++        "privacy_private_ai_desktop_robot_not_installed",
++        "privacy_remote_plugin_not_installed",
++        "privacy_shared_display_not_installed",
++    )
++    assert tuple(row.reason_code for row in view.privacy_effects[1:]) == expected
++    for row in view.privacy_effects[1:]:
++        assert row.state == "unverified"
++        assert row.stop_requested_at is row.acknowledged_at is None
++    assert project_owner_privacy(snapshot) == view
++    assert authority.observations.snapshot() is snapshot
++
++
++def test_missing_request_removes_batch_stop_time_and_verified_reopen_is_empty():
++    authority, snapshot = observed(requests=ACK_NAMES[:-1])
++    view = project_owner_privacy(snapshot)
++    assert view.privacy_effects[0].stop_requested_at is None
++    assert view.privacy_effects[0].acknowledged_at is None
++    authority.reopen_after_verified_owner(authority.observe_closed_for_verified_owner())
++    view = project_owner_privacy(authority.observations.snapshot())
++    assert view.state == "inactive"
++    assert view.local_authority_closed is view.edge_acknowledged is False
++    assert view.privacy_effects == view.missing_acknowledgements == ()
++
++
++@pytest.mark.parametrize(
++    "field,value",
++    [
++        ("revision", True),
++        ("revision", 0),
++        ("clock_healthy", False),
++        ("clock_healthy", 1),
++        ("authority_observed_at", None),
++        ("observed_at", None),
++        ("observed_at", datetime(2026, 9, 21)),
++        ("observed_at", datetime(2026, 9, 21, tzinfo=timezone(timedelta(hours=1)))),
++        ("observed_at", datetime(2000, 1, 1, tzinfo=UTC)),
++        ("origin", "verified_owner_reopen"),
++        ("origin", "owner_activation"),
++        ("components", (None,) * 8),
++        ("components", [None] * 9),
++        ("closed_monotonic_ns", True),
++        ("closed_monotonic_ns", -1),
++        ("tick_failure_code", "invented"),
++    ],
++)
++def test_malformed_snapshot_is_unavailable(field, value):
++    _, snapshot = observed(requests=())
++    with pytest.raises((ValueError, TypeError, RuntimeError)):
++        project_owner_privacy(replace(snapshot, **{field: value}))
++
++
++@pytest.mark.parametrize(
++    "field,value",
++    [
++        ("generation", True),
++        ("generation", 0),
++        ("generation", 9_007_199_254_740_992),
++        ("raw_word", True),
++        ("raw_word", -1),
++        ("raw_word", 0),
++        ("closed", 1),
++        ("process_epoch", "uuid"),
++    ],
++)
++def test_malformed_native_token_is_unavailable(field, value):
++    _, snapshot = observed(requests=())
++    with pytest.raises((ValueError, TypeError, RuntimeError)):
++        project_owner_privacy(
++            replace(snapshot, authority=replace(snapshot.authority, **{field: value}))
++        )
++
++
++@pytest.mark.parametrize(
++    "field,value",
++    [
++        ("requested_at", datetime(2000, 1, 1, tzinfo=UTC)),
++        ("acknowledged_at", datetime(2000, 1, 1, tzinfo=UTC)),
++        ("acknowledged_at", datetime(2100, 1, 1, tzinfo=UTC)),
++        ("downstream_receipt_id", "uuid"),
++    ],
++)
++def test_contradictory_component_evidence_is_unavailable(field, value):
++    _, snapshot = observed()
++    components = list(snapshot.components)
++    components[0] = replace(components[0], **{field: value})
++    with pytest.raises((ValueError, TypeError, RuntimeError)):
++        project_owner_privacy(replace(snapshot, components=tuple(components)))
++
++
++@pytest.mark.parametrize(
++    "field,value",
++    [
++        ("authority_generation", True),
++        ("authority_generation", 2),
++        ("component_code", "stt"),
++        ("job_id", "uuid"),
++        ("idempotency_key", "bad"),
++    ],
++)
++def test_present_request_revalidates_its_own_invariants(field, value):
++    _, snapshot = observed()
++    object.__setattr__(snapshot.components[0].request, field, value)
++    with pytest.raises((ValueError, TypeError, RuntimeError)):
++        project_owner_privacy(snapshot)
++
++
++@pytest.mark.parametrize("field", ["requested_at", "acknowledged_at", "downstream_receipt_id"])
++def test_missing_optional_evidence_is_incomplete_not_invented(field):
++    _, snapshot = observed()
++    components = list(snapshot.components)
++    components[0] = replace(components[0], **{field: None})
++    view = project_owner_privacy(replace(snapshot, components=tuple(components)))
++    assert view.missing_acknowledgements == ("reachy",)
++    assert view.privacy_effects[0].acknowledged_at is None
++
++
++def test_real_native_generation_outside_unchanged_public_range_is_unavailable():
++    authority = PrivacyAuthorityStore(UUID(int=1), 9_007_199_254_740_992, observation_clock=Clock())
++    with pytest.raises(ValueError):
++        project_owner_privacy(authority.observations.snapshot())
++
++
++@pytest.mark.parametrize("field", ["snapshot", "authority", "component", "request"])
++def test_exact_types_reject_subclasses(field):
++    from dataclasses import fields
++
++    _, snapshot = observed()
++    actual = {
++        "snapshot": snapshot,
++        "authority": snapshot.authority,
++        "component": snapshot.components[0],
++        "request": snapshot.components[0].request,
++    }[field]
++    alternate = type("Alternate", (type(actual),), {})
++    bad = alternate(**{entry.name: getattr(actual, entry.name) for entry in fields(actual)})
++    if field == "snapshot":
++        snapshot = bad
++    elif field == "authority":
++        snapshot = replace(snapshot, authority=bad)
++    else:
++        components = list(snapshot.components)
++        components[0] = bad if field == "component" else replace(components[0], request=bad)
++        snapshot = replace(snapshot, components=tuple(components))
++    with pytest.raises((TypeError, ValueError)):
++        project_owner_privacy(snapshot)
++
++
++def test_open_rejects_leftover_component_evidence():
++    authority, closed = observed()
++    authority.reopen_after_verified_owner(authority.observe_closed_for_verified_owner())
++    opened = authority.observations.snapshot()
++    assert type(opened) is PrivacyRuntimeObservation
++    assert type(closed.components[0]) is PrivacyComponentObservation
++    with pytest.raises(TypeError):
++        project_owner_privacy(replace(opened, components=closed.components))
++
++
++def test_unhealthy_real_clock_does_not_project_failed_authority():
++    clock = Clock()
++    clock.value = datetime(2026, 9, 21)
++    authority = PrivacyAuthorityStore(UUID(int=1), observation_clock=clock)
++    with pytest.raises(ValueError):
++        project_owner_privacy(authority.observations.snapshot())
+
+diff --git a/tests/unit/api/test_owner_privacy_sources.py b/tests/unit/api/test_owner_privacy_sources.py
+new file mode 100644
+index 0000000..57d5f39
+--- /dev/null
++++ b/tests/unit/api/test_owner_privacy_sources.py
+@@ -0,0 +1,240 @@
++from copy import copy
++from dataclasses import replace
++from uuid import UUID
++
++import pytest
++import pytest_asyncio
++from tuntun_contracts.privacy import PrivacyActivation
++from tuntun_core.adapters.sqlcipher.async_unit_of_work import AsyncUnitOfWorkFactory
++from tuntun_core.api.middleware import OwnerApiBoundaryConfig
++from tuntun_core.api.owner_privacy_projection import project_owner_privacy
++from tuntun_core.bootstrap.owner_privacy_sources import OwnerPrivacyReadSources
++from tuntun_privacy_atomic import NativeAuthorityWord
++
++pytest_plugins = (
++    "tests.fixtures.provider_routes",
++    "tests.fixtures.budget",
++    "tests.fixtures.provider_egress",
++)
++
++
++def boundary():
++    return OwnerApiBoundaryConfig(
++        access_mode="loopback",
++        allowed_host="127.0.0.1:8787",
++        allowed_origin="http://127.0.0.1:8787",
++    )
++
++
++@pytest_asyncio.fixture
++async def installed(tmp_path, async_uow_factory, route_clock, catalog, budget_evidence, request):
++    from tests.integration.privacy.test_runtime_observation_composition import _build_container
++
++    production, _ = _build_container(
++        tmp_path,
++        async_uow_factory,
++        route_clock,
++        catalog,
++        budget_evidence,
++        enabled=getattr(request, "param", True),
++    )
++    try:
++        yield production
++    finally:
++        try:
++            if production.privacy_post_response is not None:
++                await production.privacy_post_response.lifecycle.stop()
++        finally:
++            production.core_process_lease.release_after_shutdown()
++
++
++def require(source, production, config):
++    source.require_binding(
++        factory=production.core.sqlcipher_uow_factory, clock=production.core.clock, boundary=config
++    )
++
++
++@pytest.mark.asyncio
++async def test_actual_production_graph_sealed_and_exact_snapshot(installed):
++    config = boundary()
++    source = OwnerPrivacyReadSources.from_production(installed, config)
++    require(source, installed, config)
++    assert source.boundary is config
++    assert source.privacy_authority is installed.privacy_post_response.authority
++    snapshot = source.snapshot()
++    assert snapshot is source.privacy_authority.observations.snapshot()
++    source.revalidate(snapshot)
++    assert project_owner_privacy(snapshot).state == "degraded_local_blocked"
++    with pytest.raises((AttributeError, TypeError)):
++        source.boundary = boundary()
++    with pytest.raises(TypeError):
++        OwnerPrivacyReadSources()
++
++
++@pytest.mark.asyncio
++@pytest.mark.parametrize("installed", [False], indirect=True)
++async def test_disabled_is_core_bound_but_unavailable(installed):
++    config = boundary()
++    source = OwnerPrivacyReadSources.from_production(installed, config)
++    require(source, installed, config)
++    assert source.privacy_authority is None
++    with pytest.raises(RuntimeError):
++        source.snapshot()
++
++
++@pytest.mark.asyncio
++async def test_equal_factory_boundary_and_clock_are_not_interchangeable(installed):
++    config = boundary()
++    source = OwnerPrivacyReadSources.from_production(installed, config)
++    other_factory = AsyncUnitOfWorkFactory(installed.core.sqlcipher_uow_factory._engine)
++    try:
++        values = dict(
++            factory=installed.core.sqlcipher_uow_factory,
++            clock=installed.core.clock,
++            boundary=config,
++        )
++        for key, value in (
++            ("factory", other_factory),
++            ("clock", copy(installed.core.clock)),
++            ("boundary", replace(config)),
++        ):
++            with pytest.raises((RuntimeError, ValueError, TypeError)):
++                source.require_binding(**{**values, key: value})
++    finally:
++        await other_factory.aclose()
++
++
++@pytest.mark.asyncio
++@pytest.mark.parametrize(
++    "target,field",
++    [
++        ("production", "core"),
++        ("production", "privacy_post_response"),
++        ("core", "clock"),
++        ("core", "sqlcipher_uow_factory"),
++        ("authority", "_word"),
++        ("authority", "_observations"),
++        ("worker", "_authority"),
++        ("worker", "_observation_store"),
++        ("worker", "_reconciliation_boundary"),
++        ("worker", "_components"),
++        ("supervisor", "_components"),
++        ("supervisor", "_post_response"),
++        ("supervisor", "_authority"),
++        ("supervisor", "_observation_store"),
++        ("component_reconciler", "_observations"),
++        ("reconciliation", "_authority"),
++        ("reconciliation", "_core"),
++        ("runtime", "worker"),
++        ("runtime", "supervisor"),
++        ("runtime", "component_reconciler"),
++    ],
++)
++async def test_graph_replacement_invalidates_source(installed, target, field):
++    config = boundary()
++    source = OwnerPrivacyReadSources.from_production(installed, config)
++    runtime = installed.privacy_post_response
++    targets = dict(
++        production=installed,
++        runtime=runtime,
++        core=installed.core,
++        authority=runtime.authority,
++        worker=runtime.worker,
++        supervisor=runtime.supervisor,
++        component_reconciler=runtime.component_reconciler,
++        reconciliation=runtime.worker._reconciliation_boundary,
++    )
++    obj = targets[target]
++    original = getattr(obj, field)
++    replacement = NativeAuthorityWord(initial_generation=1) if field == "_word" else copy(original)
++    object.__setattr__(obj, field, replacement)
++    try:
++        with pytest.raises((RuntimeError, ValueError, TypeError)):
++            require(source, installed, config)
++        with pytest.raises((RuntimeError, ValueError, TypeError)):
++            source.snapshot()
++    finally:
++        object.__setattr__(obj, field, original)
++
++
++@pytest.mark.asyncio
++async def test_invalid_issuer_and_copied_self_fail_even_properties(installed):
++    source = OwnerPrivacyReadSources.from_production(installed, boundary())
++    for invalid in (copy(source), object.__new__(OwnerPrivacyReadSources)):
++        with pytest.raises((RuntimeError, AttributeError)):
++            _ = invalid.boundary
++        with pytest.raises((RuntimeError, AttributeError)):
++            _ = invalid.privacy_authority
++    object.__setattr__(source, "_issuer", object())
++    with pytest.raises(RuntimeError):
++        source.snapshot()
++
++
++@pytest.mark.asyncio
++async def test_source_revision_native_transitions_and_epoch_invalidate(installed):
++    source = OwnerPrivacyReadSources.from_production(installed, boundary())
++    authority = source.privacy_authority
++    before = source.snapshot()
++    authority.observations.record_authority("initial_closed", authority.state_snapshot())
++    assert source.snapshot().authority == before.authority
++    with pytest.raises(RuntimeError):
++        source.revalidate(before)
++    before = source.snapshot()
++    authority.reopen_after_verified_owner(authority.observe_closed_for_verified_owner())
++    with pytest.raises(RuntimeError):
++        source.revalidate(before)
++    before = source.snapshot()
++    authority.close_and_capture()
++    with pytest.raises(RuntimeError):
++        source.revalidate(before)
++    before = source.snapshot()
++    original = authority._process_epoch
++    authority._process_epoch = UUID(int=404)
++    try:
++        with pytest.raises(RuntimeError):
++            source.revalidate(before)
++    finally:
++        authority._process_epoch = original
++
++
++@pytest.mark.asyncio
++async def test_consistently_absent_optional_observer_composes_without_replacement(installed):
++    runtime = installed.privacy_post_response
++    slots = (
++        (runtime.authority, "_observations"),
++        (runtime.worker, "_observation_store"),
++        (runtime.supervisor, "_observation_store"),
++        (runtime.component_reconciler, "_observations"),
++    )
++    original = runtime.authority.observations
++    try:
++        for obj, field in slots:
++            setattr(obj, field, None)
++        config = boundary()
++        source = OwnerPrivacyReadSources.from_production(installed, config)
++        require(source, installed, config)
++        assert source.privacy_authority is runtime.authority
++        with pytest.raises(RuntimeError):
++            source.snapshot()
++        assert runtime.authority.observations is None
++        runtime.worker._observation_store = original
++        with pytest.raises((RuntimeError, ValueError, TypeError)):
++            OwnerPrivacyReadSources.from_production(installed, config)
++    finally:
++        for obj, field in slots:
++            setattr(obj, field, original)
++
++
++@pytest.mark.asyncio
++async def test_actual_edge_keyword_activation_has_actor_neutral_projection(installed):
++    runtime = installed.privacy_post_response
++    source = OwnerPrivacyReadSources.from_production(installed, boundary())
++    receipt = await runtime.supervisor.activate(
++        PrivacyActivation(source="edge_keyword", turn_id=UUID(int=404))
++    )
++    await runtime.finish_registry.wait_finished(receipt.receipt_id)
++    view = project_owner_privacy(source.snapshot())
++    assert view.state == "active"
++    assert view.privacy_effects[0].reason_code == "privacy_activation_close_acknowledged"
++    assert "owner" not in view.privacy_effects[0].safe_message_id
++    assert runtime.finish_registry.unobserved_barrier_errors == ()
+

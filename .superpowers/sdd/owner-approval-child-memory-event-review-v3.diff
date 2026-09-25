@@ -1,0 +1,1707 @@
+# Child-memory history five-path review packet v3
+
+Final five-file freeze: three production files unchanged through review corrections; test-only consumed-time coverage + fixture qualification + final mechanical format. Existing3 compare preserved pre-child copies; new2 absent. Author full250pre-testfix plus final36pure+2replay and56companion passing. Root fresh verification in progress, no acceptance inferred.
+
+diff --git a/apps/core/src/tuntun_core/services/memory/approval_history.py b/apps/core/src/tuntun_core/services/memory/approval_history.py
+new file mode 100644
+index 0000000..3d3bdf1
+--- /dev/null
++++ b/apps/core/src/tuntun_core/services/memory/approval_history.py
+@@ -0,0 +1,114 @@
++"""Action-backed child-memory decision evidence inside the caller's transaction."""
++
++from __future__ import annotations
++
++from datetime import datetime, timedelta
++from typing import Literal, Protocol
++from uuid import UUID
++
++from tuntun_core.services.actions.approval_evidence import (
++    ApprovalDecisionEvidence,
++    ApprovalEvidenceCommitments,
++    ApprovalRequestEvidence,
++    ApprovalRequestKey,
++)
++from tuntun_core.services.actions.approval_evidence_port import ApprovalEventEvidencePort
++from tuntun_core.services.transactions.protocols import UnitOfWorkProtocol
++
++
++class ActionBackedMemoryApprovalHistoryPort(Protocol):
++    def record_action_backed_memory_decision_in_tx(
++        self,
++        tx: UnitOfWorkProtocol,
++        *,
++        key: ApprovalRequestKey,
++        household_id: UUID,
++        decision: Literal["approved", "rejected"],
++        actor_subject_id: UUID,
++        reviewed_at: datetime,
++        grant_consumed_at: datetime,
++        grant_id: UUID,
++        decision_action_id: UUID,
++    ) -> None: ...
++
++
++class ActionBackedMemoryApprovalHistory:
++    def __init__(
++        self,
++        *,
++        evidence: ApprovalEventEvidencePort,
++        commitments: ApprovalEvidenceCommitments,
++    ) -> None:
++        if type(commitments) is not ApprovalEvidenceCommitments:
++            raise TypeError("exact approval commitments required")
++        self._evidence = evidence
++        self._commitments = commitments
++
++    def record_action_backed_memory_decision_in_tx(
++        self,
++        tx: UnitOfWorkProtocol,
++        *,
++        key: ApprovalRequestKey,
++        household_id: UUID,
++        decision: Literal["approved", "rejected"],
++        actor_subject_id: UUID,
++        reviewed_at: datetime,
++        grant_consumed_at: datetime,
++        grant_id: UUID,
++        decision_action_id: UUID,
++    ) -> None:
++        if type(key) is not ApprovalRequestKey:
++            raise TypeError("exact memory request key required")
++        key.__post_init__()
++        if key.namespace != "memory":
++            raise ValueError("memory request namespace required")
++        if any(
++            type(value) is not UUID
++            for value in (household_id, actor_subject_id, grant_id, decision_action_id)
++        ):
++            raise TypeError("exact decision UUIDs required")
++        if decision_action_id == key.request_id:
++            raise ValueError("distinct deciding action required")
++        if type(decision) is not str or decision not in ("approved", "rejected"):
++            raise ValueError("human memory decision required")
++        for value in (reviewed_at, grant_consumed_at):
++            if (
++                type(value) is not datetime
++                or value.tzinfo is None
++                or value.utcoffset() != timedelta(0)
++            ):
++                raise ValueError("UTC decision time required")
++        if grant_consumed_at > reviewed_at:
++            raise ValueError("decision precedes grant consumption")
++
++        request = self._evidence.require_existing_request_in_tx(
++            tx,
++            key=key,
++            household_id=household_id,
++        )
++        if request is None:
++            return
++        if type(request) is not ApprovalRequestEvidence:
++            raise TypeError("exact approval request required")
++        request.__post_init__()
++        if request.key != key or request.household_id != household_id:
++            raise PermissionError("memory approval request mismatch")
++        if not request.created_at <= reviewed_at < request.expires_at:
++            raise PermissionError("memory approval review interval invalid")
++
++        value = ApprovalDecisionEvidence(
++            key=key,
++            household_id=household_id,
++            request_commitment=self._commitments.seal_request(request).commitment,
++            decision=decision,
++            cause="memory_decision",
++            actor_subject_id=actor_subject_id,
++            reviewed_at=reviewed_at,
++            grant_consumed_at=grant_consumed_at,
++            grant_id=grant_id,
++            decision_action_id=decision_action_id,
++            claim_id=None,
++            receipt_id=None,
++            enrollment_id=None,
++        )
++        self._evidence.put_decision_in_tx(tx, value)
+
+diff --git a/tests/unit/memory/test_approval_history.py b/tests/unit/memory/test_approval_history.py
+new file mode 100644
+index 0000000..fbc0976
+--- /dev/null
++++ b/tests/unit/memory/test_approval_history.py
+@@ -0,0 +1,383 @@
++"""Pure action-backed child-memory approval-history semantics."""
++
++from dataclasses import replace
++from datetime import UTC, datetime, timedelta, timezone
++from typing import Literal
++from uuid import UUID
++
++import pytest
++from tuntun_core.services.actions.approval_evidence import (
++    ApprovalDecisionEvidence,
++    ApprovalEvidenceCommitments,
++    ApprovalRequestEvidence,
++    ApprovalRequestKey,
++)
++from tuntun_core.services.memory.approval_history import ActionBackedMemoryApprovalHistory
++
++from tests.unit.actions import test_approval_evidence as evidence_support
++
++ERRORS = (TypeError, ValueError, PermissionError)
++GUARDIAN_ID = UUID(int=91)
++GRANT_ID = UUID(int=92)
++ACTION_ID = UUID(int=93)
++
++
++class _Storage:
++    """Scripted storage interaction witness; it authenticates no evidence."""
++
++    def __init__(
++        self,
++        tx: object,
++        request: object,
++        *,
++        expected_key: ApprovalRequestKey,
++        expected_household_id: UUID,
++        read_error: BaseException | None = None,
++        write_error: BaseException | None = None,
++        slot: ApprovalDecisionEvidence | None = None,
++    ) -> None:
++        self.tx = tx
++        self.request = request
++        self.expected_key = expected_key
++        self.expected_household_id = expected_household_id
++        self.read_error = read_error
++        self.write_error = write_error
++        self.slot = slot
++        self.reads: list[tuple[object, ApprovalRequestKey, UUID]] = []
++        self.writes: list[tuple[object, ApprovalDecisionEvidence]] = []
++
++    def require_existing_request_in_tx(
++        self, tx: object, *, key: ApprovalRequestKey, household_id: UUID
++    ) -> object:
++        assert tx is self.tx
++        assert key == self.expected_key
++        assert household_id == self.expected_household_id
++        self.reads.append((tx, key, household_id))
++        if self.read_error is not None:
++            raise self.read_error
++        return self.request
++
++    def put_decision_in_tx(self, tx: object, value: ApprovalDecisionEvidence) -> None:
++        assert tx is self.tx
++        value.__post_init__()
++        if self.write_error is not None:
++            raise self.write_error
++        if self.slot is not None and value != self.slot:
++            raise PermissionError("scripted immutable decision conflict")
++        self.slot = value
++        self.writes.append((tx, value))
++
++    def __getattr__(self, name: str) -> object:
++        raise AssertionError(f"unexpected storage operation: {name}")
++
++
++def _service(
++    *,
++    request: object = ...,  # type: ignore[assignment]
++    expected_key: ApprovalRequestKey | None = None,
++    expected_household_id: UUID | None = None,
++    read_error: BaseException | None = None,
++    write_error: BaseException | None = None,
++    slot: ApprovalDecisionEvidence | None = None,
++) -> tuple[ActionBackedMemoryApprovalHistory, _Storage, object, ApprovalRequestEvidence]:
++    canonical = evidence_support.memory()
++    returned = canonical if request is ... else request
++    tx = object()
++    storage = _Storage(
++        tx,
++        returned,
++        expected_key=expected_key or canonical.key,
++        expected_household_id=expected_household_id or canonical.household_id,
++        read_error=read_error,
++        write_error=write_error,
++        slot=slot,
++    )
++    service = ActionBackedMemoryApprovalHistory(
++        evidence=storage,  # type: ignore[arg-type]
++        commitments=evidence_support.signer(),
++    )
++    return service, storage, tx, canonical
++
++
++def _record(
++    service: ActionBackedMemoryApprovalHistory,
++    tx: object,
++    request: ApprovalRequestEvidence,
++    *,
++    decision: Literal["approved", "rejected"] = "approved",
++    actor_subject_id: UUID = GUARDIAN_ID,
++    reviewed_at: datetime | None = None,
++    grant_consumed_at: datetime | None = None,
++    grant_id: UUID = GRANT_ID,
++    decision_action_id: UUID = ACTION_ID,
++    key: object = ...,
++    household_id: object = ...,
++) -> None:
++    reviewed = reviewed_at or request.created_at + timedelta(seconds=3)
++    consumed = grant_consumed_at or request.created_at + timedelta(seconds=1)
++    service.record_action_backed_memory_decision_in_tx(  # type: ignore[arg-type]
++        tx,
++        key=request.key if key is ... else key,
++        household_id=request.household_id if household_id is ... else household_id,
++        decision=decision,
++        actor_subject_id=actor_subject_id,
++        reviewed_at=reviewed,
++        grant_consumed_at=consumed,
++        grant_id=grant_id,
++        decision_action_id=decision_action_id,
++    )
++
++
++@pytest.mark.parametrize("decision", ["approved", "rejected"])
++def test_guardian_differs_from_child_and_original_time_is_retained(decision):
++    service, storage, tx, request = _service()
++    signer = evidence_support.signer()
++    guardian, grant, action = UUID(int=91), UUID(int=92), UUID(int=93)
++    consumed = request.created_at + timedelta(seconds=1)
++    reviewed = consumed + timedelta(seconds=2)
++
++    _record(
++        service,
++        tx,
++        request,
++        decision=decision,
++        actor_subject_id=guardian,
++        reviewed_at=reviewed,
++        grant_consumed_at=consumed,
++        grant_id=grant,
++        decision_action_id=action,
++    )
++
++    [(actual_tx, value)] = storage.writes
++    assert actual_tx is tx and guardian != request.actor_subject_id
++    assert value == ApprovalDecisionEvidence(
++        request.key,
++        request.household_id,
++        signer.seal_request(request).commitment,
++        decision,
++        "memory_decision",
++        guardian,
++        reviewed,
++        consumed,
++        grant,
++        action,
++        None,
++        None,
++        None,
++    )
++    assert value.key.version == request.key.version == 1
++    assert (value.claim_id, value.receipt_id, value.enrollment_id) == (None, None, None)
++    assert signer.open_decision(signer.seal_decision(value)) == value
++
++
++def test_exact_legacy_none_validates_then_skips_without_write():
++    service, storage, tx, request = _service(request=None)
++
++    _record(service, tx, request)
++
++    assert len(storage.reads) == 1
++    assert storage.writes == []
++
++
++@pytest.mark.parametrize("operation", ["read", "write"])
++def test_storage_failure_propagates_same_object(operation):
++    error = RuntimeError(f"{operation} failed")
++    service, storage, tx, request = _service(
++        read_error=error if operation == "read" else None,
++        write_error=error if operation == "write" else None,
++    )
++
++    with pytest.raises(RuntimeError) as caught:
++        _record(service, tx, request)
++
++    assert caught.value is error
++    assert storage.writes == []
++
++
++class _Text(str):
++    pass
++
++
++class _DateTime(datetime):
++    pass
++
++
++def _bypassed_key(**changes: object) -> ApprovalRequestKey:
++    canonical = evidence_support.memory().key
++    value = object.__new__(ApprovalRequestKey)
++    for field, field_value in {
++        "namespace": canonical.namespace,
++        "request_id": canonical.request_id,
++        "version": canonical.version,
++        **changes,
++    }.items():
++        object.__setattr__(value, field, field_value)
++    return value
++
++
++@pytest.mark.parametrize(
++    "changes",
++    [
++        {"key": object()},
++        {"key": ApprovalRequestKey("action", UUID(int=20), 1)},
++        {"key": _bypassed_key(version=2)},
++        {"household_id": "household"},
++        {"actor_subject_id": "guardian"},
++        {"grant_id": "grant"},
++        {"decision_action_id": "action"},
++        {"decision_action_id": UUID(int=20)},
++        {"decision": "approve"},
++        {"decision": _Text("approved")},
++        {"reviewed_at": evidence_support.NOW.replace(tzinfo=None)},
++        {"reviewed_at": evidence_support.NOW.astimezone(timezone(timedelta(hours=1)))},
++        {"reviewed_at": _DateTime.fromtimestamp(evidence_support.NOW.timestamp(), UTC)},
++        {"grant_consumed_at": evidence_support.NOW.replace(tzinfo=None)},
++        {"grant_consumed_at": evidence_support.NOW.astimezone(timezone(timedelta(hours=1)))},
++    ],
++)
++def test_invalid_scalar_and_frozen_model_bypass_fail_before_read(changes):
++    service, storage, tx, request = _service()
++
++    with pytest.raises(ERRORS):
++        _record(service, tx, request, **changes)
++
++    assert storage.reads == []
++    assert storage.writes == []
++
++
++def test_grant_after_review_fails_before_read():
++    service, storage, tx, request = _service()
++    reviewed = request.created_at + timedelta(seconds=1)
++
++    with pytest.raises(ValueError, match="decision precedes grant consumption"):
++        _record(
++            service,
++            tx,
++            request,
++            reviewed_at=reviewed,
++            grant_consumed_at=reviewed + timedelta(microseconds=1),
++        )
++
++    assert storage.reads == []
++    assert storage.writes == []
++
++
++@pytest.mark.parametrize(
++    "returned",
++    [
++        object(),
++        replace(evidence_support.memory(), key=ApprovalRequestKey("memory", UUID(int=999), 1)),
++        replace(evidence_support.memory(), household_id=UUID(int=999)),
++    ],
++)
++def test_wrong_returned_type_key_or_household_fails_before_write(returned):
++    service, storage, tx, request = _service(request=returned)
++
++    with pytest.raises(ERRORS):
++        _record(service, tx, request)
++
++    assert len(storage.reads) == 1
++    assert storage.writes == []
++
++
++def test_returned_frozen_model_bypass_is_revalidated_before_write():
++    returned = evidence_support.memory()
++    object.__setattr__(returned, "created_at", returned.created_at.replace(tzinfo=None))
++    service, storage, tx, request = _service(request=returned)
++
++    with pytest.raises(ValueError):
++        _record(service, tx, request)
++
++    assert len(storage.reads) == 1
++    assert storage.writes == []
++
++
++@pytest.mark.parametrize(
++    "position",
++    ["just_before_creation", "at_expiry", "after_expiry"],
++)
++def test_review_outside_request_interval_is_denied(position):
++    service, storage, tx, request = _service()
++    reviewed = {
++        "just_before_creation": request.created_at - timedelta(microseconds=1),
++        "at_expiry": request.expires_at,
++        "after_expiry": request.expires_at + timedelta(microseconds=1),
++    }[position]
++
++    with pytest.raises(PermissionError, match="memory approval review interval invalid"):
++        _record(
++            service,
++            tx,
++            request,
++            reviewed_at=reviewed,
++            grant_consumed_at=min(reviewed, request.created_at),
++        )
++
++    assert len(storage.reads) == 1
++    assert storage.writes == []
++
++
++@pytest.mark.parametrize("position", ["at_creation", "just_before_expiry"])
++def test_request_interval_includes_creation_and_excludes_only_expiry(position):
++    service, storage, tx, request = _service()
++    reviewed = {
++        "at_creation": request.created_at,
++        "just_before_expiry": request.expires_at - timedelta(microseconds=1),
++    }[position]
++
++    _record(service, tx, request, reviewed_at=reviewed, grant_consumed_at=reviewed)
++
++    assert storage.writes[0][1].reviewed_at == reviewed
++
++
++def test_same_fact_retry_sends_exact_same_immutable_value():
++    service, storage, tx, request = _service()
++
++    _record(service, tx, request)
++    _record(service, tx, request)
++
++    assert len(storage.writes) == 2
++    assert storage.writes[0][1] == storage.writes[1][1]
++    assert storage.writes[0][1] is not storage.writes[1][1]
++
++
++@pytest.mark.parametrize("change", ["grant", "review_time", "consumed_time", "decision"])
++def test_changed_replay_is_rejected_by_strict_scripted_slot(change):
++    service, storage, tx, request = _service()
++    _record(service, tx, request)
++    first = storage.slot
++    kwargs = {
++        "grant": {"grant_id": UUID(int=94)},
++        "review_time": {
++            "reviewed_at": request.created_at + timedelta(seconds=4),
++            "grant_consumed_at": request.created_at + timedelta(seconds=1),
++        },
++        "consumed_time": {
++            "grant_consumed_at": request.created_at + timedelta(seconds=1, microseconds=-1)
++        },
++        "decision": {"decision": "rejected"},
++    }[change]
++
++    with pytest.raises(PermissionError, match="scripted immutable decision conflict"):
++        _record(service, tx, request, **kwargs)
++
++    assert storage.slot is first
++    assert len(storage.writes) == 1
++
++
++class _CommitmentProxy:
++    def __init__(self, wrapped: ApprovalEvidenceCommitments) -> None:
++        self.wrapped = wrapped
++
++    def seal_request(self, value: ApprovalRequestEvidence):
++        return self.wrapped.seal_request(value)
++
++
++def test_constructor_requires_exact_commitments():
++    _, storage, _, _ = _service()
++
++    with pytest.raises(TypeError, match="exact approval commitments required"):
++        ActionBackedMemoryApprovalHistory(
++            evidence=storage,  # type: ignore[arg-type]
++            commitments=_CommitmentProxy(evidence_support.signer()),  # type: ignore[arg-type]
++        )
+
+diff --git a/.superpowers/sdd/owner-approval-child-memory-event-before/apps/core/src/tuntun_core/adapters/sqlcipher/child_memory_decisions.py b/apps/core/src/tuntun_core/adapters/sqlcipher/child_memory_decisions.py
+index 6007ece..7de9b9f 100644
+--- a/.superpowers/sdd/owner-approval-child-memory-event-before/apps/core/src/tuntun_core/adapters/sqlcipher/child_memory_decisions.py
++++ b/apps/core/src/tuntun_core/adapters/sqlcipher/child_memory_decisions.py
+@@ -10,40 +10,42 @@ from tuntun_contracts.audit import AuditDraft
+ from tuntun_contracts.base import canonical_mapping_bytes
+ from tuntun_contracts.memory import (
+     ApprovedMemory,
+     DecideMemoryProposal,
+     MemoryAudience,
+     MemoryProposal,
+ )
+ from tuntun_contracts.policy import AssuranceLevel, AuthContext
+ from tuntun_contracts.ports import ClockPort
+ from tuntun_core.adapters.sqlcipher.memory_repository import (
+     _ChildMemoryWriteProof,
+     _insert_memory_record,
+     _replace_memory_record,
+ )
+ from tuntun_core.domain.profile import ConsentPurpose
++from tuntun_core.services.actions.approval_evidence import ApprovalRequestKey
+ from tuntun_core.services.actions.parameter_binding import (
+     ActionParameterBindingVerifier,
+     child_memory_decision_parameters,
+ )
+ from tuntun_core.services.actions.proposals import ActionProposalService, ActionProposalUnitOfWork
+ from tuntun_core.services.audit.ledger import AsyncAuditLedger
+ from tuntun_core.services.auth.local import LocalAuthenticationService
+ from tuntun_core.services.data_lifecycle.retention import default_memory_lifecycle
+ from tuntun_core.services.identity.consent import ConsentDenied
+ from tuntun_core.services.identity.runtime import PrivateCommitmentService
++from tuntun_core.services.memory.approval_history import ActionBackedMemoryApprovalHistoryPort
+ from tuntun_core.services.memory.child_authority import (
+     AuthenticatedChildMemoryProposalAuthority,
+     AuthenticatedChildMemoryRecordAuthority,
+     ChildMemoryRecordAuthority,
+     MemoryChildAuthorityCommitments,
+ )
+ from tuntun_core.services.storage_time import parse_utc_storage, utc_storage
+ from tuntun_core.services.transactions.identity_uow import IdentityUnitOfWork
+ from tuntun_core.services.transactions.protocols import AsyncUnitOfWorkProtocol, UnitOfWorkProtocol
+ 
+ 
+ class _Pseudonyms(Protocol):
+     def for_subject(self, household_id: UUID, subject_id: UUID | None) -> str: ...
+ 
+ 
+@@ -97,42 +99,44 @@ def _insert_record_authority(
+     tx.exec_driver_sql(
+         f"INSERT INTO memory_record_child_authorities ({','.join(values)}) "
+         f"VALUES ({','.join('?' for _ in values)})",
+         tuple(values.values()),
+     )
+ 
+ 
+ class SqlChildMemoryDecisionService:
+     def __init__(
+         self,
+         *,
+         authentication: LocalAuthenticationService,
+         proposals: ActionProposalService,
+         consents: object,
+         commitments: MemoryChildAuthorityCommitments,
++        history: ActionBackedMemoryApprovalHistoryPort,
+         parameters: ActionParameterBindingVerifier,
+         clock: ClockPort,
+         audit: AsyncAuditLedger,
+         audit_commitments: PrivateCommitmentService,
+         pseudonyms: _Pseudonyms,
+     ) -> None:
+         if type(authentication) is not LocalAuthenticationService:
+             raise TypeError("real local authentication required")
+         self._authentication = authentication
+         self._proposals = proposals
+         self._consents = consents
+         self._commitments = commitments
++        self._history = history
+         self._parameters = parameters
+         self._clock = clock
+         self._audit = audit
+         self._audit_commitments = audit_commitments
+         self._pseudonyms = pseudonyms
+ 
+     async def decide_in_uow(
+         self,
+         uow: AsyncUnitOfWorkProtocol,
+         command: DecideMemoryProposal,
+         auth: AuthContext,
+         *,
+         action: ValidatedActionProposal,
+     ) -> MemoryProposal:
+         # Imported here to preserve the existing proposal parser and avoid a module cycle.
+@@ -295,50 +299,67 @@ class SqlChildMemoryDecisionService:
+             resource_id=proposal.proposal_id,
+             actor_id=guardian.id,
+             parameters=child_memory_decision_parameters(
+                 draft=draft, memory_proposal=proposal, final_content=final_content
+             ),
+         )
+         if final_content is not None and final_content.kind in {
+             "procedural",
+             "relational",
+             "policy",
+         }:
+             await cast(IdentityUnitOfWork, uow).profiles.require_current_owner_guardian_generation(
+                 child.household_id, guardian.id, now
+             )
+ 
++        def record_decision(
++            tx: UnitOfWorkProtocol, decision: Literal["approved", "rejected"]
++        ) -> None:
++            assert exact_auth.subject_id is not None and exact_auth.grant_id is not None
++            self._history.record_action_backed_memory_decision_in_tx(
++                tx,
++                key=ApprovalRequestKey("memory", command.proposal_id, command.expected_version),
++                household_id=action.binding.household_id,
++                decision=decision,
++                actor_subject_id=exact_auth.subject_id,
++                reviewed_at=now,
++                grant_consumed_at=exact_auth.consumed_at,
++                grant_id=exact_auth.grant_id,
++                decision_action_id=draft.proposal_id,
++            )
++
+         def persist(tx: UnitOfWorkProtocol) -> MemoryProposal:
+             current = _proposal_row(tx, proposal.proposal_id)
+             if current != row:
+                 raise PermissionError("child memory proposal changed")
+             _require_exact_child_replacement_target(tx, proposal)
+             valid_until: datetime | None = None
+             version = 1
+             if proposal.operation == "replace":
+                 target = tx.exec_driver_sql(
+                     "SELECT valid_until FROM memory_records WHERE memory_id=?",
+                     (str(proposal.target_memory_id),),
+                 ).one()
+                 valid_until = None if target[0] is None else parse_utc_storage(str(target[0]))
+                 if evidence.target_valid_until != valid_until:
+                     raise PermissionError("child memory target validity changed")
+                 version = cast(int, proposal.expected_version) + 1
+             elif evidence.target_valid_until is not None:
+                 raise PermissionError("child memory create target validity invalid")
+             if command.decision == "reject":
+                 _update_proposal_status(tx, proposal, auth, "rejected", utc_storage(now))
++                record_decision(tx, "rejected")
+                 return MemoryProposal(draft=proposal, status="rejected")
+             memory_id = evidence.result_memory_id
+             if memory_id is None or final_content is None or proposal.audience is None:
+                 raise PermissionError("child memory approval incomplete")
+             if proposal.operation == "replace" and memory_id != proposal.target_memory_id:
+                 raise PermissionError("child memory result target mismatch")
+             if proposal.operation == "create" and memory_id in {
+                 proposal.proposal_id,
+                 draft.proposal_id,
+             }:
+                 raise PermissionError("child memory result identity reused")
+             if proposal.operation == "create" and final_content.kind == "episodic":
+                 valid_until = default_memory_lifecycle("episodic", created_at=now).expires_at
+             unsigned = ChildMemoryRecordAuthority(
+                 memory_id=memory_id,
+@@ -403,30 +424,31 @@ class SqlChildMemoryDecisionService:
+                 )
+             else:
+                 _replace_memory_record(
+                     tx,
+                     memory_id,
+                     cast(int, proposal.expected_version),
+                     memory,
+                     now_text=utc_storage(now),
+                     preserve_valid_until=True,
+                     child_write_proof=_ChildMemoryWriteProof(
+                         tx, memory, action, auth, self._parameters
+                     ),
+                 )
+             _insert_record_authority(tx, signed)
+             _update_proposal_status(tx, proposal, auth, "approved", utc_storage(now))
++            record_decision(tx, "approved")
+             return MemoryProposal(draft=proposal, status="approved")
+ 
+         result = await uow.run_sync(persist)
+         await self._audit.append(
+             uow,
+             AuditDraft(
+                 event_id=uuid4(),
+                 occurred_at=now,
+                 actor_pseudonym=self._pseudonyms.for_subject(child.household_id, guardian.id),
+                 action_code="memory.child.decision",
+                 outcome=result.status,
+                 reason_code="guardian_decision_recorded",
+                 correlation_id=draft.proposal_id,
+                 payload_commitment=self._audit_commitments.commit_private(
+                     "memory.child.decision.audit.v1",
+
+diff --git a/.superpowers/sdd/owner-approval-child-memory-event-before/apps/core/src/tuntun_core/bootstrap/action_memory.py b/apps/core/src/tuntun_core/bootstrap/action_memory.py
+index eb26eb2..afee4ff 100644
+--- a/.superpowers/sdd/owner-approval-child-memory-event-before/apps/core/src/tuntun_core/bootstrap/action_memory.py
++++ b/apps/core/src/tuntun_core/bootstrap/action_memory.py
+@@ -105,30 +105,31 @@ from tuntun_core.services.data_lifecycle.export import (
+     LifecycleActionCommandMapper,
+     LifecycleExternalActionProvider,
+     MemoryExportService,
+     ProfileExportArchiveVerifierPort,
+     ProfileExportArchiveWriterPort,
+     ProfileExportService,
+     ProfileExportTtbkVerifier,
+     ProfileExportTtbkWriter,
+ )
+ from tuntun_core.services.identity.runtime import (
+     PrivateCommitmentService,
+     Task1IdentityKeyBundle,
+     Task1IdentityMutationServices,
+ )
+ from tuntun_core.services.identity.subject_revocation import SubjectAuthorityRevocationCascade
++from tuntun_core.services.memory.approval_history import ActionBackedMemoryApprovalHistory
+ from tuntun_core.services.memory.child_authority import MemoryChildAuthorityCommitments
+ from tuntun_core.services.policy.action_registry import ActionRegistry
+ from tuntun_core.services.providers.output_validator import AssistantTurn
+ from tuntun_core.services.providers.proposal_staging import (
+     AssistantProposalMapperFactoryPort,
+     AssistantProposalStager,
+     CurrentTurnProposalMapperFactory,
+     ProposalStagingPort,
+     ProviderResponseReceiptVerifierPort,
+ )
+ from tuntun_core.services.providers.response_receipts import (
+     ProviderResponseReceiptRepository,
+     ProviderResponseReceiptService,
+ )
+ from tuntun_core.services.transactions.mutation_scope import AtomicMutationScope
+@@ -676,30 +677,34 @@ def build_sqlcipher_action_memory_runtime(
+     memory_repository = SqlMemoryRepository(async_uow_factory, clock)
+     memory_proposals = LocalMemoryProposalService(
+         async_uow_factory,
+         memory_repository,
+         clock,
+         approval_evidence=approval_evidence,
+         approval_commitments=approval_commitments,
+         decision_parameter_verifier=parameter_verifier,
+         child_memory_consents=identity_services.consents,
+         child_authority_commitments=MemoryChildAuthorityCommitments(action_parameter_commitments),
+         child_decisions=SqlChildMemoryDecisionService(
+             authentication=cast(LocalAuthenticationService, identity_services.authentication),
+             proposals=action_proposals,
+             consents=identity_services.consents,
+             commitments=MemoryChildAuthorityCommitments(action_parameter_commitments),
++            history=ActionBackedMemoryApprovalHistory(
++                evidence=approval_evidence,
++                commitments=approval_commitments,
++            ),
+             parameters=parameter_verifier,
+             clock=clock,
+             audit=action_audit,
+             audit_commitments=audit_commitments,
+             pseudonyms=pseudonyms,
+         ),
+     )
+     action_provider_registry.register_local(
+         IdentityLocalActionProvider(identity_services.enrollments, action_receipts)
+     )
+     action_provider_registry.register_local(
+         MemoryLocalActionProvider(memory_proposals, action_receipts)
+     )
+     memory_queries = LocalMemoryQueryService(
+         async_uow_factory,
+
+diff --git a/.superpowers/sdd/owner-approval-child-memory-event-before/tests/integration/memory/test_child_memory_decisions.py b/tests/integration/memory/test_child_memory_decisions.py
+index 3056561..2e4f82a 100644
+--- a/.superpowers/sdd/owner-approval-child-memory-event-before/tests/integration/memory/test_child_memory_decisions.py
++++ b/tests/integration/memory/test_child_memory_decisions.py
+@@ -1,70 +1,204 @@
+ from __future__ import annotations
+ 
++import asyncio
++from dataclasses import replace
+ from datetime import timedelta
+-from uuid import uuid4
++from uuid import UUID, uuid4
+ 
+ import pytest
+ from tuntun_contracts.actions import ChildMemoryDecisionEvidence, MemoryActionDraft
+ from tuntun_contracts.base import canonical_mapping_bytes
+-from tuntun_contracts.memory import ProposalContext
++from tuntun_contracts.memory import DecideMemoryProposal, ProposalContext
+ from tuntun_contracts.policy import AssuranceLevel, AuthenticationRequest
++from tuntun_core.services.actions.approval_evidence import (
++    ApprovalClosureEvidence,
++    ApprovalDecisionEvidence,
++    ApprovalEvidenceCommitments,
++    ApprovalRequestEvidence,
++    ApprovalRequestKey,
++    CommitmentValue,
++    SealedApprovalEvidence,
++)
+ from tuntun_core.services.actions.parameter_binding import child_memory_decision_parameters
+-from tuntun_core.services.storage_time import utc_storage
++from tuntun_core.services.identity.runtime import PrivateCommitmentService
++from tuntun_core.services.storage_time import parse_utc_storage, utc_storage
+ 
++from tests.identity_support import task1_test_identity_keys
+ from tests.integration.memory.test_child_memory_proposal_authority import (
+     _actual_mapped_draft,
+     _actual_provider_output,
+     _alter_draft,
+     _Harness,
+     _replace_consent_through_real_service,
+     child_runtime,
+ )
+ 
+ __all__ = ["child_runtime"]
+ 
+ 
++def _memory_event_rows(harness, proposal_id):
++    with harness.engine.connect() as tx:
++        return tuple(
++            tuple(row)
++            for row in tx.exec_driver_sql(
++                "SELECT request_id,request_version,record_kind,payload,key_id,mac "
++                "FROM memory_approval_event_evidence WHERE request_id=? ORDER BY record_kind",
++                (str(proposal_id),),
++            )
++        )
++
++
++def _open_memory_decision(row) -> ApprovalDecisionEvidence:
++    request_id, version, kind, payload, key_id, mac = row
++    assert kind == "decision"
++    signer = ApprovalEvidenceCommitments(
++        PrivateCommitmentService(task1_test_identity_keys().action_parameters)
++    )
++    value = signer.open_decision(
++        SealedApprovalEvidence(payload, CommitmentValue("HMAC-SHA-256", key_id, mac))
++    )
++    assert value.key == ApprovalRequestKey("memory", UUID(request_id), version)
++    return value
++
++
++def _action_event_rows(harness, proposal_id):
++    with harness.engine.connect() as tx:
++        return tuple(
++            tuple(row)
++            for row in tx.exec_driver_sql(
++                "SELECT request_id,request_version,record_kind,payload,key_id,mac "
++                "FROM action_approval_event_evidence WHERE request_id=? ORDER BY record_kind",
++                (str(proposal_id),),
++            )
++        )
++
++
++def _open_action_decision(row) -> ApprovalDecisionEvidence:
++    request_id, version, kind, payload, key_id, mac = row
++    assert kind == "decision"
++    signer = ApprovalEvidenceCommitments(
++        PrivateCommitmentService(task1_test_identity_keys().action_parameters)
++    )
++    value = signer.open_decision(
++        SealedApprovalEvidence(payload, CommitmentValue("HMAC-SHA-256", key_id, mac))
++    )
++    assert value.key == ApprovalRequestKey("action", UUID(request_id), version)
++    return value
++
++
++def _memory_request(harness, proposal_id) -> ApprovalRequestEvidence:
++    with harness.engine.connect() as tx:
++        payload, key_id, mac = tx.exec_driver_sql(
++            "SELECT payload,key_id,mac FROM memory_approval_request_evidence WHERE request_id=?",
++            (str(proposal_id),),
++        ).one()
++    signer = ApprovalEvidenceCommitments(
++        PrivateCommitmentService(task1_test_identity_keys().action_parameters)
++    )
++    return signer.open_request(
++        SealedApprovalEvidence(payload, CommitmentValue("HMAC-SHA-256", key_id, mac))
++    )
++
++
++_ROLLBACK_TABLES = (
++    "memory_proposals",
++    "memory_records",
++    "memory_proposal_child_authorities",
++    "memory_record_child_authorities",
++    "action_proposals",
++    "action_receipts",
++    "authentication_grants",
++    "action_approval_request_evidence",
++    "action_approval_event_evidence",
++    "memory_approval_request_evidence",
++    "memory_approval_event_evidence",
++    "audit_receipts",
++    "audit_segments",
++)
++
++
++def _rollback_snapshot(harness):
++    with harness.engine.connect() as tx:
++        return {
++            table: tuple(
++                sorted(
++                    (tuple(row) for row in tx.exec_driver_sql(f"SELECT * FROM {table}")),
++                    key=repr,
++                )
++            )
++            for table in _ROLLBACK_TABLES
++        }
++
++
+ @pytest.mark.asyncio
+ async def test_lower_writer_rejects_bare_approved_child_memory(child_runtime):
+     from tuntun_core.adapters.sqlcipher.memory_repository import _insert_memory_record
+ 
+     from tests.integration.memory.test_child_memory_proposal_authority import _approved_memory
+ 
+     async with child_runtime.factory() as uow:
+         with pytest.raises(PermissionError, match="action-backed"):
+             await uow.run_sync(
+                 lambda tx: _insert_memory_record(
+                     tx,
+                     _approved_memory(child_runtime),
+                     now_text=utc_storage(child_runtime.clock.now()),
+                 )
+             )
+         await uow.rollback()
+ 
+ 
+ @pytest.mark.asyncio
+ async def test_production_staged_child_claim_has_real_memory_decision_provider(
+     child_runtime: _Harness,
+ ) -> None:
+     output, context = await _actual_provider_output(child_runtime)
+     staged = await child_runtime.runtime.proposal_stager.stage(output, context)
+     assert len(staged.memory_proposal_ids) == 1
+     registration = child_runtime.runtime.action_provider_registry.get("memory.approve")
+     assert registration.effect_kind == "database_local"
+     assert registration.provider_name == "memory"
+ 
+ 
++async def _issue_grant(harness, staged, actor_id):
++    authentication = harness.runtime.action_mutations._authentication
++    challenge = await authentication.start(
++        AuthenticationRequest(
++            subject_id=actor_id,
++            binding=staged.validated.binding,
++            requested_assurance=AssuranceLevel.CONFIRMED,
++        )
++    )
++    grant_id = uuid4()
++    with harness.engine.begin() as db:
++        db.exec_driver_sql(
++            "UPDATE authentication_challenges SET state='verified',verified_at=? WHERE id=?",
++            (utc_storage(harness.clock.now()), str(challenge.challenge_id)),
++        )
++        db.exec_driver_sql(
++            "INSERT INTO authentication_grants (id,challenge_id,household_id,subject_id,"
++            "binding_json,binding_hmac_key_id,binding_hmac,assurance,assurance_source,"
++            "subject_authority_generation,issued_at,expires_at,consumed_at) "
++            "SELECT ?,id,household_id,subject_id,binding_json,binding_hmac_key_id,"
++            "binding_hmac,'passkey_verified','passkey',1,issued_at,expires_at,NULL "
++            "FROM authentication_challenges WHERE id=?",
++            (str(grant_id), str(challenge.challenge_id)),
++        )
++    return grant_id
++
++
+ async def _prepare(
+     harness,
+     *,
+     edited=None,
+     decision="approve",
+     proposal=None,
+     context=None,
+     actor_id=None,
+     without_evidence=False,
+ ):
+     actor_id = actor_id or harness.guardian_id
+     if proposal is None:
+         output, output_context = await _actual_provider_output(harness)
+         proposal, context = await _actual_mapped_draft(harness, output, output_context)
+         await harness.runtime.proposal_stager.stage(output, output_context)
+@@ -163,55 +297,33 @@ async def _prepare(
+                 "active",
+                 str(harness.guardian_id),
+                 utc_storage(harness.clock.now()),
+                 utc_storage(harness.clock.now()),
+             ),
+         )
+     async with harness.factory() as uow:
+         source = await harness.runtime.local_action_sources.issue_in_uow(
+             uow, action_context, origin="local"
+         )
+         await uow.commit()
+     harness.runtime.action_provenance.attach_local(
+         draft, action_context, source_receipt_id=source, origin="local"
+     )
+     staged = await harness.runtime.action_proposals.stage(draft, action_context)
+-    # Credential-boundary seeded grant only. This isolates the core writer; Task3
+-    # supplies actual WebAuthn. Consumption, HMAC, binding and coordinator are real.
+-    authentication = harness.runtime.action_mutations._authentication
+-    challenge = await authentication.start(
+-        AuthenticationRequest(
+-            subject_id=actor_id,
+-            binding=staged.validated.binding,
+-            requested_assurance=AssuranceLevel.CONFIRMED,
+-        )
+-    )
+-    grant_id = uuid4()
+-    with harness.engine.begin() as db:
+-        db.exec_driver_sql(
+-            "UPDATE authentication_challenges SET state='verified',verified_at=? WHERE id=?",
+-            (utc_storage(harness.clock.now()), str(challenge.challenge_id)),
+-        )
+-        db.exec_driver_sql(
+-            "INSERT INTO authentication_grants (id,challenge_id,household_id,subject_id,"
+-            "binding_json,binding_hmac_key_id,binding_hmac,assurance,assurance_source,"
+-            "subject_authority_generation,issued_at,expires_at,consumed_at) "
+-            "SELECT ?,id,household_id,subject_id,binding_json,binding_hmac_key_id,"
+-            "binding_hmac,'passkey_verified','passkey',1,issued_at,expires_at,NULL "
+-            "FROM authentication_challenges WHERE id=?",
+-            (str(grant_id), str(challenge.challenge_id)),
+-        )
++    # Credential-boundary seeded grant only; this is not WebAuthn ceremony proof.
++    # Consumption, HMAC, binding, stored-context verification and coordinator are real.
++    grant_id = await _issue_grant(harness, staged, actor_id)
+     return staged, grant_id, result_id, proposal
+ 
+ 
+ @pytest.mark.asyncio
+ async def test_real_coordinator_consumes_guardian_grant_and_writes_exact_record(child_runtime):
+     staged, grant_id, result_id, proposal = await _prepare(child_runtime)
+     receipt = await child_runtime.runtime.action_mutations.execute(staged.proposal_id, grant_id)
+     assert receipt.outcome == "executed"
+     assert staged.validated.required_assurance == "passkey_verified"
+     with child_runtime.engine.connect() as db:
+         assert (
+             db.exec_driver_sql(
+                 "SELECT consumed_at FROM authentication_grants WHERE id=?", (str(grant_id),)
+             ).scalar_one()
+             is not None
+@@ -219,30 +331,583 @@ async def test_real_coordinator_consumes_guardian_grant_and_writes_exact_record(
+         assert (
+             db.exec_driver_sql(
+                 "SELECT status FROM memory_proposals WHERE proposal_id=?",
+                 (str(proposal.proposal_id),),
+             ).scalar_one()
+             == "approved"
+         )
+         assert db.exec_driver_sql("SELECT memory_id FROM memory_records").scalar_one() == str(
+             result_id
+         )
+         assert db.exec_driver_sql(
+             "SELECT action_proposal_id FROM memory_record_child_authorities"
+         ).scalar_one() == str(staged.proposal_id)
+ 
+ 
++@pytest.mark.asyncio
++async def test_child_review_writes_underlying_signed_memory_decision(child_runtime):
++    staged, grant, _, proposal = await _prepare(child_runtime)
++
++    await child_runtime.runtime.action_mutations.execute(staged.proposal_id, grant)
++
++    rows = _memory_event_rows(child_runtime, proposal.proposal_id)
++    assert len(rows) == 1
++    event = _open_memory_decision(rows[0])
++    assert event.key == ApprovalRequestKey("memory", proposal.proposal_id, 1)
++    assert event.cause == "memory_decision" and event.decision == "approved"
++    assert event.actor_subject_id == child_runtime.guardian_id != proposal.subject_id
++    assert event.decision_action_id == staged.proposal_id != proposal.proposal_id
++    assert event.grant_id == grant
++    assert event.claim_id is event.receipt_id is event.enrollment_id is None
++
++
++@pytest.mark.asyncio
++@pytest.mark.parametrize("operation", ("create", "replace"))
++@pytest.mark.parametrize("decision", ("approve", "edit", "reject"))
++async def test_real_child_decision_retains_both_signed_events_and_exact_result(
++    child_runtime, operation, decision
++):
++    output, output_context = await _actual_provider_output(child_runtime)
++    draft, context = await _actual_mapped_draft(child_runtime, output, output_context)
++    target_id = None
++    if operation == "replace":
++        initial, initial_grant, target_id, _ = await _prepare(
++            child_runtime, proposal=draft, context=context
++        )
++        await child_runtime.runtime.action_mutations.execute(initial.proposal_id, initial_grant)
++        draft = _alter_draft(
++            draft,
++            proposal_id=uuid4(),
++            idempotency_key=uuid4(),
++            operation="replace",
++            target_memory_id=target_id,
++            expected_version=1,
++        )
++    edited = None
++    if decision == "edit":
++        edited = _contents(child_runtime)["preference"].model_copy(update={"value": "edited"})
++    staged, grant, result_id, proposal = await _prepare(
++        child_runtime,
++        proposal=draft,
++        context=context,
++        edited=edited,
++        decision="reject" if decision == "reject" else "approve",
++    )
++
++    await child_runtime.runtime.action_mutations.execute(staged.proposal_id, grant)
++
++    [memory_row] = _memory_event_rows(child_runtime, proposal.proposal_id)
++    [action_row] = _action_event_rows(child_runtime, staged.proposal_id)
++    memory_event = _open_memory_decision(memory_row)
++    action_event = _open_action_decision(action_row)
++    assert memory_event.key == ApprovalRequestKey("memory", proposal.proposal_id, 1)
++    assert action_event.key == ApprovalRequestKey("action", staged.proposal_id, 1)
++    assert memory_event.request_commitment != action_event.request_commitment
++    assert memory_event.decision == ("rejected" if decision == "reject" else "approved")
++    assert memory_event.cause == "memory_decision"
++    assert action_event.cause == "accepted_action" and action_event.decision == "approved"
++    assert memory_event.actor_subject_id == action_event.actor_subject_id
++    assert memory_event.actor_subject_id == child_runtime.guardian_id != proposal.subject_id
++    assert memory_event.grant_id == action_event.grant_id == grant
++    assert memory_event.grant_consumed_at == action_event.grant_consumed_at
++    assert action_event.reviewed_at == action_event.grant_consumed_at
++    assert memory_event.decision_action_id == staged.proposal_id != proposal.proposal_id
++    assert action_event.decision_action_id == staged.proposal_id
++    assert memory_event.claim_id is memory_event.receipt_id is memory_event.enrollment_id is None
++    assert action_event.claim_id is None and action_event.receipt_id is not None
++    with child_runtime.engine.connect() as db:
++        status, decided_at, actor_id, decision_grant = db.exec_driver_sql(
++            "SELECT status,decided_at,decided_by_subject_id,decision_grant_id "
++            "FROM memory_proposals WHERE proposal_id=?",
++            (str(proposal.proposal_id),),
++        ).one()
++        assert status == ("rejected" if decision == "reject" else "approved")
++        assert actor_id == str(child_runtime.guardian_id) and decision_grant == str(grant)
++        assert memory_event.reviewed_at == parse_utc_storage(decided_at)
++        result_count = db.exec_driver_sql(
++            "SELECT count(*) FROM memory_records WHERE approved_proposal_id=?",
++            (str(proposal.proposal_id),),
++        ).scalar_one()
++        authority_count = db.exec_driver_sql(
++            "SELECT count(*) FROM memory_record_child_authorities WHERE proposal_id=?",
++            (str(proposal.proposal_id),),
++        ).scalar_one()
++        if decision == "reject":
++            assert result_count == authority_count == 0
++        else:
++            assert result_count == authority_count == 1
++            memory_id, version = db.exec_driver_sql(
++                "SELECT memory_id,version FROM memory_records WHERE approved_proposal_id=?",
++                (str(proposal.proposal_id),),
++            ).one()
++            assert memory_id == str(result_id)
++            assert version == (2 if operation == "replace" else 1)
++            authority = db.exec_driver_sql(
++                "SELECT action_proposal_id,approval_grant_id,decision_kind "
++                "FROM memory_record_child_authorities WHERE proposal_id=?",
++                (str(proposal.proposal_id),),
++            ).one()
++            assert authority == (
++                str(staged.proposal_id),
++                str(grant),
++                "edit_approve" if decision == "edit" else "approve",
++            )
++
++
++@pytest.mark.asyncio
++async def test_memory_review_retains_original_grant_time_before_transition(
++    child_runtime, monkeypatch
++):
++    from tuntun_core.services.auth.local import LocalAuthenticationService
++
++    staged, grant, _, proposal = await _prepare(child_runtime)
++    captured = []
++    original_consume = LocalAuthenticationService.consume_in_uow
++
++    async def consume_then_advance(self, *args, **kwargs):
++        exact = await original_consume(self, *args, **kwargs)
++        captured.append(exact)
++        child_runtime.clock.current += timedelta(seconds=1)
++        return exact
++
++    monkeypatch.setattr(LocalAuthenticationService, "consume_in_uow", consume_then_advance)
++
++    await child_runtime.runtime.action_mutations.execute(staged.proposal_id, grant)
++
++    assert len(captured) == 1
++    memory_event = _open_memory_decision(_memory_event_rows(child_runtime, proposal.proposal_id)[0])
++    action_event = _open_action_decision(_action_event_rows(child_runtime, staged.proposal_id)[0])
++    with child_runtime.engine.connect() as db:
++        decided_at = parse_utc_storage(
++            db.exec_driver_sql(
++                "SELECT decided_at FROM memory_proposals WHERE proposal_id=?",
++                (str(proposal.proposal_id),),
++            ).scalar_one()
++        )
++    exact = captured[0]
++    assert action_event.reviewed_at == action_event.grant_consumed_at == exact.consumed_at
++    assert memory_event.grant_consumed_at == exact.consumed_at
++    assert memory_event.grant_id == exact.grant_id == grant
++    assert memory_event.actor_subject_id == exact.subject_id == child_runtime.guardian_id
++    assert memory_event.grant_consumed_at < memory_event.reviewed_at == decided_at
++
++
++@pytest.mark.asyncio
++async def test_canonical_legacy_memory_request_executes_without_backfill(child_runtime):
++    staged, grant, result_id, proposal = await _prepare(child_runtime)
++    with child_runtime.engine.begin() as db:
++        db.exec_driver_sql(
++            "DELETE FROM memory_approval_request_evidence WHERE request_id=?",
++            (str(proposal.proposal_id),),
++        )
++        db.exec_driver_sql(
++            "UPDATE memory_proposals SET approval_evidence_format=0 WHERE proposal_id=?",
++            (str(proposal.proposal_id),),
++        )
++
++    receipt = await child_runtime.runtime.action_mutations.execute(staged.proposal_id, grant)
++
++    assert receipt.outcome == "executed"
++    assert _memory_event_rows(child_runtime, proposal.proposal_id) == ()
++    assert len(_action_event_rows(child_runtime, staged.proposal_id)) == 1
++    with child_runtime.engine.connect() as db:
++        assert (
++            db.exec_driver_sql(
++                "SELECT status FROM memory_proposals WHERE proposal_id=?",
++                (str(proposal.proposal_id),),
++            ).scalar_one()
++            == "approved"
++        )
++        assert (
++            db.exec_driver_sql(
++                "SELECT version FROM memory_records WHERE memory_id=?", (str(result_id),)
++            ).scalar_one()
++            == 1
++        )
++        assert (
++            db.exec_driver_sql(
++                "SELECT consumed_at FROM authentication_grants WHERE id=?", (str(grant),)
++            ).scalar_one()
++            is not None
++        )
++
++
++@pytest.mark.asyncio
++@pytest.mark.parametrize("damage", ("missing", "bad_mac", "crosslinked", "source_drift", "closure"))
++async def test_selected_memory_evidence_damage_denies_and_rolls_back_actual_mutation(
++    child_runtime, damage
++):
++    staged, grant, _, proposal = await _prepare(child_runtime)
++    signer = ApprovalEvidenceCommitments(
++        PrivateCommitmentService(task1_test_identity_keys().action_parameters)
++    )
++    if damage == "crosslinked":
++        output, output_context = await _actual_provider_output(child_runtime)
++        other, other_context = await _actual_mapped_draft(child_runtime, output, output_context)
++        other = _alter_draft(other, proposal_id=uuid4(), idempotency_key=uuid4())
++        await child_runtime.runtime.memory_proposals.stage(other, other_context)
++    with child_runtime.engine.begin() as db:
++        if damage == "missing":
++            db.exec_driver_sql(
++                "DELETE FROM memory_approval_request_evidence WHERE request_id=?",
++                (str(proposal.proposal_id),),
++            )
++        elif damage == "bad_mac":
++            payload, key_id, _ = db.exec_driver_sql(
++                "SELECT payload,key_id,mac FROM memory_approval_request_evidence "
++                "WHERE request_id=?",
++                (str(proposal.proposal_id),),
++            ).one()
++            db.exec_driver_sql(
++                "DELETE FROM memory_approval_request_evidence WHERE request_id=?",
++                (str(proposal.proposal_id),),
++            )
++            db.exec_driver_sql(
++                "INSERT INTO memory_approval_request_evidence "
++                "(request_id,request_version,payload,key_id,mac) VALUES (?,1,?,?,?)",
++                (str(proposal.proposal_id), payload, key_id, "A" * 43 + "="),
++            )
++        elif damage == "crosslinked":
++            payload, key_id, mac = db.exec_driver_sql(
++                "SELECT payload,key_id,mac FROM memory_approval_request_evidence "
++                "WHERE request_id=?",
++                (str(other.proposal_id),),
++            ).one()
++            db.exec_driver_sql(
++                "DELETE FROM memory_approval_request_evidence WHERE request_id=?",
++                (str(proposal.proposal_id),),
++            )
++            db.exec_driver_sql(
++                "INSERT INTO memory_approval_request_evidence "
++                "(request_id,request_version,payload,key_id,mac) VALUES (?,1,?,?,?)",
++                (str(proposal.proposal_id), payload, key_id, mac),
++            )
++        elif damage == "source_drift":
++            request = _memory_request(child_runtime, proposal.proposal_id)
++            changed = replace(request, session_id=uuid4())
++            sealed = signer.seal_request(changed)
++            db.exec_driver_sql(
++                "DELETE FROM memory_approval_request_evidence WHERE request_id=?",
++                (str(proposal.proposal_id),),
++            )
++            db.exec_driver_sql(
++                "INSERT INTO memory_approval_request_evidence "
++                "(request_id,request_version,payload,key_id,mac) VALUES (?,1,?,?,?)",
++                (
++                    str(proposal.proposal_id),
++                    sealed.payload,
++                    sealed.commitment.key_id,
++                    sealed.commitment.value_b64,
++                ),
++            )
++        else:
++            request = _memory_request(child_runtime, proposal.proposal_id)
++            closure = signer.seal_closure(
++                ApprovalClosureEvidence(
++                    key=request.key,
++                    household_id=request.household_id,
++                    request_commitment=signer.seal_request(request).commitment,
++                    cause="subject_revoked",
++                    actor_subject_id=None,
++                    closed_at=request.created_at,
++                )
++            )
++            db.exec_driver_sql(
++                "INSERT INTO memory_approval_event_evidence "
++                "(request_id,request_version,record_kind,payload,key_id,mac) "
++                "VALUES (?,1,'closure',?,?,?)",
++                (
++                    str(proposal.proposal_id),
++                    closure.payload,
++                    closure.commitment.key_id,
++                    closure.commitment.value_b64,
++                ),
++            )
++    before = _rollback_snapshot(child_runtime)
++
++    with pytest.raises((PermissionError, ValueError)):
++        await child_runtime.runtime.action_mutations.execute(staged.proposal_id, grant)
++
++    assert _rollback_snapshot(child_runtime) == before
++    with child_runtime.engine.connect() as db:
++        assert (
++            db.exec_driver_sql(
++                "SELECT consumed_at FROM authentication_grants WHERE id=?", (str(grant),)
++            ).scalar_one()
++            is None
++        )
++        assert (
++            db.exec_driver_sql(
++                "SELECT status FROM memory_proposals WHERE proposal_id=?",
++                (str(proposal.proposal_id),),
++            ).scalar_one()
++            == "pending"
++        )
++        assert (
++            db.exec_driver_sql(
++                "SELECT status FROM action_proposals WHERE id=?", (str(staged.proposal_id),)
++            ).scalar_one()
++            == "pending"
++        )
++
++
++@pytest.mark.asyncio
++@pytest.mark.parametrize("decision", ("approve", "reject"))
++async def test_memory_event_insert_failure_observes_real_writes_then_rolls_back(
++    child_runtime, decision
++):
++    from sqlalchemy import event
++
++    staged, grant, _, proposal = await _prepare(child_runtime, decision=decision)
++    before = _rollback_snapshot(child_runtime)
++    failure = RuntimeError("memory event insert fault")
++    observations = []
++
++    def inject(connection, cursor, statement, parameters, context, executemany):
++        sql = statement.lower().strip()
++        if not sql.startswith("insert into memory_approval_event_evidence"):
++            return
++        status = connection.exec_driver_sql(
++            "SELECT status FROM memory_proposals WHERE proposal_id=?",
++            (str(proposal.proposal_id),),
++        ).scalar_one()
++        consumed = connection.exec_driver_sql(
++            "SELECT consumed_at FROM authentication_grants WHERE id=?", (str(grant),)
++        ).scalar_one()
++        records = connection.exec_driver_sql(
++            "SELECT count(*) FROM memory_records WHERE approved_proposal_id=?",
++            (str(proposal.proposal_id),),
++        ).scalar_one()
++        authorities = connection.exec_driver_sql(
++            "SELECT count(*) FROM memory_record_child_authorities WHERE proposal_id=?",
++            (str(proposal.proposal_id),),
++        ).scalar_one()
++        expected_status = "rejected" if decision == "reject" else "approved"
++        expected_rows = 0 if decision == "reject" else 1
++        assert status == expected_status
++        assert consumed is not None
++        assert records == authorities == expected_rows
++        observations.append((status, consumed, records, authorities))
++        raise failure
++
++    event.listen(child_runtime.engine, "before_cursor_execute", inject)
++    try:
++        with pytest.raises(RuntimeError) as caught:
++            await child_runtime.runtime.action_mutations.execute(staged.proposal_id, grant)
++        assert caught.value is failure
++    finally:
++        event.remove(child_runtime.engine, "before_cursor_execute", inject)
++
++    assert len(observations) == 1
++    assert _rollback_snapshot(child_runtime) == before
++
++
++@pytest.mark.asyncio
++async def test_task_cancellation_after_real_memory_event_rolls_back_every_write(
++    child_runtime, monkeypatch
++):
++    from tuntun_core.adapters.sqlcipher.async_unit_of_work import AsyncUnitOfWork
++
++    staged, grant, _, proposal = await _prepare(child_runtime)
++    before = _rollback_snapshot(child_runtime)
++    reached = asyncio.Event()
++    release = asyncio.Event()
++    original_run_sync = AsyncUnitOfWork.run_sync
++    task = None
++    waiter = None
++
++    async def gated_run_sync(self, operation):
++        result = await original_run_sync(self, operation)
++        if getattr(operation, "__name__", "") == "persist":
++            observed = await original_run_sync(
++                self,
++                lambda tx: (
++                    tx.exec_driver_sql(
++                        "SELECT count(*) FROM memory_approval_event_evidence WHERE request_id=?",
++                        (str(proposal.proposal_id),),
++                    ).scalar_one(),
++                    tx.exec_driver_sql(
++                        "SELECT status FROM memory_proposals WHERE proposal_id=?",
++                        (str(proposal.proposal_id),),
++                    ).scalar_one(),
++                    tx.exec_driver_sql(
++                        "SELECT count(*) FROM memory_records WHERE approved_proposal_id=?",
++                        (str(proposal.proposal_id),),
++                    ).scalar_one(),
++                    tx.exec_driver_sql(
++                        "SELECT count(*) FROM memory_record_child_authorities WHERE proposal_id=?",
++                        (str(proposal.proposal_id),),
++                    ).scalar_one(),
++                    tx.exec_driver_sql(
++                        "SELECT consumed_at FROM authentication_grants WHERE id=?",
++                        (str(grant),),
++                    ).scalar_one(),
++                ),
++            )
++            assert observed[:4] == (1, "approved", 1, 1)
++            assert observed[4] is not None
++            reached.set()
++            await release.wait()
++        return result
++
++    monkeypatch.setattr(AsyncUnitOfWork, "run_sync", gated_run_sync)
++    try:
++        task = asyncio.create_task(
++            child_runtime.runtime.action_mutations.execute(staged.proposal_id, grant)
++        )
++        waiter = asyncio.create_task(reached.wait())
++        done, _ = await asyncio.wait(
++            {task, waiter}, timeout=10, return_when=asyncio.FIRST_COMPLETED
++        )
++        if task in done:
++            await task
++            pytest.fail("execution returned before memory-event cancellation barrier")
++        assert waiter in done, "real memory event did not reach cancellation barrier"
++        task.cancel()
++        with pytest.raises(asyncio.CancelledError):
++            await task
++    finally:
++        release.set()
++        if task is not None:
++            if not task.done():
++                task.cancel()
++            await asyncio.gather(task, return_exceptions=True)
++        if waiter is not None:
++            if not waiter.done():
++                waiter.cancel()
++            await asyncio.gather(waiter, return_exceptions=True)
++
++    assert _rollback_snapshot(child_runtime) == before
++
++
++@pytest.mark.asyncio
++async def test_coordinator_and_storage_replay_preserve_first_memory_decision(
++    child_runtime, monkeypatch
++):
++    from tuntun_core.adapters.sqlcipher.approval_evidence import ApprovalEvidenceRepository
++    from tuntun_core.adapters.sqlcipher.child_memory_decisions import SqlChildMemoryDecisionService
++    from tuntun_core.services.memory.approval_history import ActionBackedMemoryApprovalHistory
++
++    staged, grant, _, proposal = await _prepare(child_runtime)
++    calls = []
++    original_decide = SqlChildMemoryDecisionService.decide_in_uow
++
++    async def observe_decide(self, *args, **kwargs):
++        calls.append(True)
++        return await original_decide(self, *args, **kwargs)
++
++    monkeypatch.setattr(SqlChildMemoryDecisionService, "decide_in_uow", observe_decide)
++    first_receipt = await child_runtime.runtime.action_mutations.execute(staged.proposal_id, grant)
++    memory_rows = _memory_event_rows(child_runtime, proposal.proposal_id)
++    action_rows = _action_event_rows(child_runtime, staged.proposal_id)
++    value = _open_memory_decision(memory_rows[0])
++
++    retry_grant = await _issue_grant(child_runtime, staged, child_runtime.guardian_id)
++    retry_receipt = await child_runtime.runtime.action_mutations.execute(
++        staged.proposal_id, retry_grant
++    )
++
++    assert retry_grant != grant and retry_receipt == first_receipt
++    assert calls == [True]
++    assert _memory_event_rows(child_runtime, proposal.proposal_id) == memory_rows
++    assert _action_event_rows(child_runtime, staged.proposal_id) == action_rows
++    with child_runtime.engine.connect() as db:
++        assert (
++            db.exec_driver_sql(
++                "SELECT consumed_at FROM authentication_grants WHERE id=?", (str(retry_grant),)
++            ).scalar_one()
++            is not None
++        )
++
++    async with child_runtime.factory() as uow:
++        authentication = child_runtime.runtime.action_mutations._authentication
++        exact_auth = await authentication.require_consumed_context_in_uow(
++            uow,
++            grant,
++            staged.validated.binding,
++        )
++        with pytest.raises(PermissionError, match="action_proposal_not_pending"):
++            await child_runtime.runtime.memory_proposals.decide_in_uow(
++                uow,
++                DecideMemoryProposal(
++                    proposal_id=proposal.proposal_id,
++                    decision="approve",
++                    edited_content=None,
++                    expected_version=1,
++                    decision_parameter_commitment=staged.validated.binding.parameter_commitment,
++                ),
++                exact_auth,
++                action=staged.validated,
++            )
++        await uow.rollback()
++
++    signer = ApprovalEvidenceCommitments(
++        PrivateCommitmentService(task1_test_identity_keys().action_parameters)
++    )
++    writer = ActionBackedMemoryApprovalHistory(
++        evidence=ApprovalEvidenceRepository(commitments=signer), commitments=signer
++    )
++    repository_writes = []
++    original_put_decision = ApprovalEvidenceRepository.put_decision_in_tx
++
++    def observe_real_repository_write(self, tx, incoming):
++        repository_writes.append(incoming)
++        return original_put_decision(self, tx, incoming)
++
++    monkeypatch.setattr(
++        ApprovalEvidenceRepository,
++        "put_decision_in_tx",
++        observe_real_repository_write,
++    )
++
++    async def write(**changes):
++        facts = dict(
++            key=value.key,
++            household_id=value.household_id,
++            decision=value.decision,
++            actor_subject_id=value.actor_subject_id,
++            reviewed_at=value.reviewed_at,
++            grant_consumed_at=value.grant_consumed_at,
++            grant_id=value.grant_id,
++            decision_action_id=value.decision_action_id,
++        )
++        facts.update(changes)
++        async with child_runtime.factory() as uow:
++            await uow.run_sync(
++                lambda tx: writer.record_action_backed_memory_decision_in_tx(tx, **facts)
++            )
++            await uow.commit()
++
++    await write()
++    assert repository_writes[-1] == value
++    assert _memory_event_rows(child_runtime, proposal.proposal_id) == memory_rows
++    for changes in (
++        {"grant_id": uuid4()},
++        {"reviewed_at": value.reviewed_at + timedelta(microseconds=1)},
++        {"grant_consumed_at": value.grant_consumed_at - timedelta(microseconds=1)},
++        {"decision": "rejected"},
++    ):
++        writes_before = len(repository_writes)
++        with pytest.raises((PermissionError, ValueError)):
++            await write(**changes)
++        assert len(repository_writes) == writes_before + 1
++        assert all(
++            getattr(repository_writes[-1], field) == changed for field, changed in changes.items()
++        )
++        assert _memory_event_rows(child_runtime, proposal.proposal_id) == memory_rows
++
++
+ @pytest.mark.asyncio
+ @pytest.mark.parametrize("substitution", ("content", "result", "binding", "parameters"))
+ async def test_constructed_lower_proof_cannot_substitute_under_real_consumed_grant(
+     child_runtime,
+     substitution,
+ ):
+     from tuntun_contracts.memory import ApprovedMemory
+     from tuntun_core.adapters.sqlcipher.memory_repository import (
+         _ChildMemoryWriteProof,
+         _insert_memory_record,
+     )
+ 
+     staged, grant, result_id, original = await _prepare(child_runtime)
+     memory = ApprovedMemory(
+         memory_id=result_id,
+@@ -859,50 +1524,68 @@ async def test_fault_after_observed_consumption_rolls_back_every_write(child_run
+     observations = []
+ 
+     def inject(connection, cursor, statement, parameters, context, executemany):
+         sql = statement.lower()
+         if sql.startswith("update authentication_grants set consumed_at"):
+             observations.append("consumed")
+         if sql.startswith("insert into memory_record_child_authorities"):
+             assert observations == ["consumed"]
+             assert (
+                 connection.exec_driver_sql(
+                     "SELECT consumed_at FROM authentication_grants WHERE id=?", (str(grant),)
+                 ).scalar_one()
+                 is not None
+             )
+             observations.append("record")
+-        if sql.startswith("insert into audit") and observations == ["consumed", "record"]:
++        if sql.startswith("insert into memory_approval_event_evidence"):
++            assert observations == ["consumed", "record"]
++            observations.append("memory_event")
++        if sql.startswith("insert into audit") and observations == [
++            "consumed",
++            "record",
++            "memory_event",
++        ]:
++            assert (
++                connection.exec_driver_sql(
++                    "SELECT count(*) FROM memory_approval_event_evidence"
++                ).scalar_one()
++                == 1
++            )
+             raise RuntimeError("post-consumption audit fault")
+ 
+     event.listen(child_runtime.engine, "before_cursor_execute", inject)
+     try:
+         with pytest.raises(RuntimeError, match="post-consumption audit fault"):
+             await child_runtime.runtime.action_mutations.execute(staged.proposal_id, grant)
+     finally:
+         event.remove(child_runtime.engine, "before_cursor_execute", inject)
+-    assert observations == ["consumed", "record"]
++    assert observations == ["consumed", "record", "memory_event"]
+     with child_runtime.engine.connect() as db:
+         assert (
+             db.exec_driver_sql(
+                 "SELECT consumed_at FROM authentication_grants WHERE id=?", (str(grant),)
+             ).scalar_one()
+             is None
+         )
+         assert db.exec_driver_sql("SELECT status FROM memory_proposals").scalar_one() == "pending"
+         assert db.exec_driver_sql("SELECT status FROM action_proposals").scalar_one() == "pending"
+-        for table in ("memory_records", "memory_record_child_authorities", "action_receipts"):
++        for table in (
++            "memory_records",
++            "memory_record_child_authorities",
++            "memory_approval_event_evidence",
++            "action_receipts",
++        ):
+             assert db.exec_driver_sql(f"SELECT count(*) FROM {table}").scalar_one() == 0
+ 
+ 
+ @pytest.mark.asyncio
+ @pytest.mark.parametrize("deadline_offset", (None, -1, 60))
+ async def test_replacement_preserves_exact_null_past_or_finite_deadline_without_old_body_read(
+     child_runtime,
+     deadline_offset,
+ ):
+     from sqlalchemy import event
+ 
+     from tests.integration.memory.test_child_memory_proposal_authority import (
+         _approved_memory,
+         _insert_legacy_child_memory_fixture_sql,
+     )

@@ -1,0 +1,26 @@
+{
+  "beforeCharacters": 95563,
+  "afterCharacters": 99019,
+  "exactWholeFileOutside10Definitions": true,
+  "exactHelperRestored": true,
+  "proof": "Reconstructed expected complete file by replacing only ten decorated functions bounded by next top-level declaration, preserving original entire prefix/interstitial functions/tail. Exact string equality before formatter. Formatter only restores ten inter-definition blank lines; final preservation will be rechecked.",
+  "correction": "Original ROOT slicing accidentally used next pytest decorator and consumed intervening helper. Retained RED9dd2ee and corrected GREENda9cae; no concealment or policy bypass.",
+  "final": {
+    "completeFileReconstruction": true,
+    "testChars": 99029,
+    "fixtureChars": 106217,
+    "testOnly10DefinitionsPlusInterDefinitionFormatting": true,
+    "fixtureOnly3ReviewedHunks": true,
+    "helperRestoredExactly": true,
+    "pins": {
+      "tests/owner_lockout_support.py": "ce255d68bbab394bfef1325172627efd0d00bdab41c75bc9d2e5705632676c10",
+      "tests/integration/identity/test_profile_consent_migration.py": "f2102aa9cd05beff74afafc342720506f5976da03b93c54c1316b2c86f839e00"
+    },
+    "method": "Full original source captured before edits. Replaced each of ten decorated definitions, bounded by next ANY top-level declaration, plus exactly one inter-definition newline required by formatter. Exact complete-string equality to final99,029-character file. Separately applied three proposal hunks in memory to entire original105,032-character fixture; exact equality to106,217-character final fixture."
+  },
+  "unchangedPriorPins": {
+    "priorConsumerAuth": 3,
+    "priorScript": 12,
+    "total": 15
+  }
+}

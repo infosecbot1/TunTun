@@ -1,0 +1,136 @@
+diff --git a/.superpowers/sdd/owner-approval-action-event-task4-before/tests/integration/identity/test_subject_revocation_handlers.py b/tests/integration/identity/test_subject_revocation_handlers.py
+index d0a4c8e..8de5021 100644
+--- a/.superpowers/sdd/owner-approval-action-event-task4-before/tests/integration/identity/test_subject_revocation_handlers.py
++++ b/tests/integration/identity/test_subject_revocation_handlers.py
+@@ -56,30 +56,33 @@ from tuntun_core.services.identity.subject_revocation_handlers import (
+     ProviderRouteRevocationHandler,
+     SearchAuthorityRevocationHandler,
+     _OnceHandler,
+ )
+ from tuntun_core.services.providers.route_authorization import RouteAuthorizationEnvelopeV1
+ from tuntun_core.services.search.active_tasks import SearchFirstPassTaskCanceller
+ from tuntun_core.services.search.route_authorization import SqlSearchRouteAuthorizations
+ from tuntun_core.services.storage_time import utc_storage
+ from tuntun_core.services.transactions.identity_uow import (
+     IdentityUnitOfWork,
+     IdentityUnitOfWorkFactory,
+ )
+ from tuntun_core.services.transactions.protocols import UnitOfWorkProtocol
+ 
+ from tests.identity_support import FacadeFactory, FakeClock
++from tests.integration.actions.test_external_execution import (
++    head_sqlcipher_engine as head_sqlcipher_engine,
++)
+ 
+ EXPECTED_HANDLER_TYPES = {
+     "provider_routes": ProviderRouteRevocationHandler,
+     "search_capabilities": SearchAuthorityRevocationHandler,
+     "action_authorities": NotInstalledAuthorityRevocationHandler,
+     "memory_authorities": MemoryAuthorityRevocationHandler,
+ }
+ 
+ 
+ def _task1_test_root(seed: int) -> bytes:
+     return bytes(((seed + index) % 251) + 1 for index in range(32))
+ 
+ 
+ def _task1_test_keys():
+     from tuntun_core.services.identity.runtime import (
+@@ -861,51 +864,63 @@ def test_action_authority_placeholder_waits_for_task8_facades() -> None:
+         installed_schema_names=schema_names,
+     )
+     stale_handler = NotInstalledAuthorityRevocationHandler(
+         object(),  # type: ignore[arg-type]
+         LeaseHeartbeatRunner(FakeClock()),
+         stale_stage,
+         family="action_authorities",
+         owning_revision="0004_authentication",
+     )
+     with pytest.raises(RuntimeError, match="not_installed_authority_handler_stale"):
+         stale_handler.require_stage_match()
+ 
+ 
+ @pytest.mark.asyncio
+ async def test_subject_revocation_cancels_matching_live_controlled_search_after_commit(
+-    migrated_sqlcipher_engine,
++    head_sqlcipher_engine,
+     clock,
+ ) -> None:
+-    engine = migrated_sqlcipher_engine.engine
++    engine = head_sqlcipher_engine
+     uow_factory = build_task1_sqlcipher_uow_factory(engine, clock, _task1_test_keys())
+     container = build_task1_identity_container(
+         uow_factory,
+         clock,
+         _task1_test_keys(),
+     )
+     target_subject_id = UUID("00000000-0000-4000-8000-000000000761")
+     other_subject_id = UUID("00000000-0000-4000-8000-000000000762")
+     household_id = UUID("00000000-0000-4000-8000-000000000763")
+     session_id = UUID("00000000-0000-4000-8000-000000000764")
+     turn_id = UUID("00000000-0000-4000-8000-000000000765")
+     consent_id = UUID("00000000-0000-4000-8000-000000000766")
+     reservation_id = UUID("00000000-0000-4000-8000-000000000767")
+     request_id = UUID("00000000-0000-4000-8000-000000000768")
+     attempt_id = UUID("00000000-0000-4000-8000-000000000769")
+     route_authorization_id = UUID("00000000-0000-4000-8000-00000000076a")
+     now = clock.now()
++    with engine.begin() as connection:
++        assert connection.exec_driver_sql("PRAGMA foreign_keys").scalar_one() == 1
++        connection.exec_driver_sql(
++            "INSERT INTO households(id,display_label_ciphertext,timezone,created_at) "
++            "VALUES (?,?,?,?)",
++            (
++                str(household_id),
++                b"controlled-search-revocation-household",
++                "Asia/Singapore",
++                utc_storage(now),
++            ),
++        )
+     route = _search_route_authorization(
+         route_authorization_id=route_authorization_id,
+         household_id=household_id,
+         subject_id=target_subject_id,
+         session_id=session_id,
+         turn_id=turn_id,
+         consent_id=consent_id,
+         request_id=request_id,
+         attempt_id=attempt_id,
+         reservation_id=reservation_id,
+         now=now,
+     )
+     routes = SqlSearchRouteAuthorizations()
+     with engine.begin() as connection:
+         _insert_search_budget_reservation(
+@@ -954,30 +969,31 @@ async def test_subject_revocation_cancels_matching_live_controlled_search_after_
+         subject_id=target_subject_id,
+         household_id=household_id,
+         authority_generation=1,
+         now=now,
+     )
+     revoked = _subject_revocation_profile(
+         subject_id=target_subject_id,
+         household_id=household_id,
+         authority_generation=2,
+         now=now,
+         active=False,
+         revoked_at=now,
+     )
+     try:
+         async with uow_factory() as uow:
++            await uow.profiles.insert(revoked)
+             await container.subject_revocation_cascade.apply_in_uow(
+                 uow,
+                 current,
+                 revoked,
+                 cast(AuthContext, object()),
+                 now,
+             )
+             assert not target_task.done()
+             assert not other_task.done()
+             await uow.commit()
+         assert not target_task.done()
+         assert not other_task.done()
+ 
+         assert await container.revocation_worker.run_one_periodic_drain() == 1
+         with pytest.raises(asyncio.CancelledError):

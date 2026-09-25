@@ -1,0 +1,3 @@
+65d5841a925b6fa1434b2b651269091c9d86a24156c3fee034edab296c583924  tests/integration/search/test_search_status_route_writes.py
+b1062c36ccaee8ae78589e8cba1842e5773d34c450efffbd399374dd417d9a43  .superpowers/sdd/search-status-route-tests-preparation-report.md
+fd9a3cad4f4bd561536c6fa381d443c715210c6aa2224227324eb3a8e6870a4e  .superpowers/sdd/search-status-route-tests-preparation-new-file.patch

@@ -1,0 +1,693 @@
+# Owner approval reader author-only v2 to v3 delta
+
+Source/runtime execution remains unreleased. V2 beforecopy hashes 4fbbe8fb/f805828d; v3 bcc6f428/f0bdc04a. Review against brief790931b7 and root/independent v2 findings.
+
+--- .superpowers/sdd/owner-approval-reader-test-v2-before/tests/integration/storage/test_owner_approval_views.py	2026-09-22 03:53:21
++++ tests/integration/storage/test_owner_approval_views.py	2026-09-22 03:58:04
+@@ -17,6 +17,7 @@
+ 
+ import pytest
+ from sqlalchemy import event
++from sqlalchemy.exc import IntegrityError
+ from tuntun_contracts.actions import IdentityActionDraft, MemoryActionDraft
+ from tuntun_core.adapters.sqlcipher.approval_action_history import SqlActionApprovalClosureWriter
+ from tuntun_core.adapters.sqlcipher.approval_evidence import ApprovalEvidenceRepository
+@@ -24,7 +25,10 @@
+ from tuntun_core.adapters.sqlcipher.owner_approval_history import (
+     ApprovalHistoryVerificationKeys,
+ )
+-from tuntun_core.adapters.sqlcipher.owner_approval_tokens import OwnerApprovalTokenCipher
++from tuntun_core.adapters.sqlcipher.owner_approval_tokens import (
++    ApprovalHandleTarget,
++    OwnerApprovalTokenCipher,
++)
+ from tuntun_core.api.memory_action_mapper import MemoryApproveIntent, MemoryRejectIntent
+ from tuntun_core.api.owner_admin_dtos import ApprovalFilter
+ from tuntun_core.services.actions.approval_closures import ApprovalClosureHistory
+@@ -38,6 +42,7 @@
+     _insert_lifecycle_subject,
+     _owner_memory_runtime,
+     _prepare,
++    _stage_preference,
+     _verify,
+ )
+ 
+@@ -130,12 +135,18 @@
+     return grant, receipt
+ 
+ 
+-async def _finish_pending_tasks(*tasks: asyncio.Task[Any] | None) -> None:
++async def _finish_pending_tasks(
++    *tasks: asyncio.Task[Any] | None,
++    handled: set[asyncio.Task[Any]] | frozenset[asyncio.Task[Any]] = frozenset(),
++) -> None:
+     primary = sys.exception()
+-    pending = tuple(task for task in tasks if task is not None and not task.done())
+-    for task in pending:
++    owned = tuple(dict.fromkeys(task for task in tasks if task is not None))
++    unhandled = tuple(task for task in owned if task not in handled)
++    for task in unhandled:
++        if task.done():
++            continue
+         task.cancel()
+-    results = await asyncio.gather(*pending, return_exceptions=True)
++    results = await asyncio.gather(*unhandled, return_exceptions=True)
+     failures = [
+         result
+         for result in results
+@@ -155,8 +166,49 @@
+             f"additional owner approval task cleanup raised {type(failure).__name__}: {failure}"
+         )
+     raise first
++
++
++async def test_finish_pending_tasks_observes_done_and_secondary_failures() -> None:
++    async def fail(message: str) -> None:
++        raise RuntimeError(message)
++
++    early = asyncio.create_task(fail("early worker failure"))
++    await asyncio.sleep(0)
++    assert early.done()
++    with pytest.raises(RuntimeError, match="early worker failure"):
++        await _finish_pending_tasks(early)
++
++    first = asyncio.create_task(fail("first cleanup failure"))
++    second = asyncio.create_task(fail("second cleanup failure"))
++    await asyncio.sleep(0)
++    captured_primary: ValueError | None = None
++    try:
++        raise ValueError("primary gate failure")
++    except ValueError as primary:
++        captured_primary = primary
++        await _finish_pending_tasks(first, second)
++    assert captured_primary is not None
++    notes = tuple(getattr(captured_primary, "__notes__", ()))
++    assert any("first cleanup failure" in note for note in notes)
++    assert any("second cleanup failure" in note for note in notes)
+ 
++    release = asyncio.Event()
+ 
++    async def wait_for_release() -> None:
++        await release.wait()
++
++    cancelled = asyncio.create_task(wait_for_release())
++    handled: set[asyncio.Task[Any]] = set()
++    cancelled.cancel()
++    release.set()
++    try:
++        with pytest.raises(asyncio.CancelledError):
++            await cancelled
++    finally:
++        handled.add(cancelled)
++    await _finish_pending_tasks(cancelled, handled=handled)
++
++
+ @pytest.mark.parametrize(
+     ("count", "expected"),
+     (
+@@ -314,17 +366,39 @@
+         one = ApprovalFilter(limit=1)
+         first = await reader.approvals(h.context, one)
+         assert len(first.items) == 1 and first.next_cursor is not None
+-        seen = [first.items[0].approval_id]
+-        cursor = first.next_cursor
+         first_key = (
+             _cipher(h).open_request(h.context, first.items[0].approval_id, now=h.clock.now()).key
+         )
++        traversed = [
++            (
++                first.items[0].created_at,
++                first_key.namespace,
++                first_key.request_id.bytes,
++                first_key.version,
++            )
++        ]
++        cursor = first.next_cursor
+         first_boundary = _cipher(h).open_cursor(h.context, one, cursor, now=h.clock.now())
+         assert first_boundary.created_at == first.items[0].created_at
+         assert first_boundary.key == first_key
+         while cursor is not None:
+             current = await reader.approvals(h.context, ApprovalFilter(limit=1, cursor=cursor))
+-            seen.extend(item.approval_id for item in current.items)
++            traversed.extend(
++                (
++                    item.created_at,
++                    target.key.namespace,
++                    target.key.request_id.bytes,
++                    target.key.version,
++                )
++                for item in current.items
++                for target in (
++                    _cipher(h).open_request(
++                        h.context,
++                        item.approval_id,
++                        now=h.clock.now(),
++                    ),
++                )
++            )
+             cursor = current.next_cursor
+             if cursor is not None:
+                 current_key = (
+@@ -335,7 +409,8 @@
+                 boundary = _cipher(h).open_cursor(h.context, one, cursor, now=h.clock.now())
+                 assert boundary.created_at == current.items[-1].created_at
+                 assert boundary.key == current_key
+-        assert len(seen) == len(set(seen)) == len(page.items)
++        assert tuple(traversed) == ordered
++        assert len(traversed) == len(set(traversed)) == len(page.items)
+ 
+         pending = await reader.approvals(h.context, ApprovalFilter(state="pending", limit=100))
+         assert len(pending.items) == len(page.items)
+@@ -612,64 +687,102 @@
+ 
+ @pytest.mark.parametrize(
+     "change",
+-    ("guardian", "authority_generation", "proposal_version"),
++    ("guardian", "authority_generation"),
+ )
+-async def test_stale_issued_hint_is_denied_after_guardian_authority_or_version_change(
++async def test_stale_issued_hint_is_denied_after_guardian_or_authority_change(
+     migrated_database: Any,
+     change: str,
+ ) -> None:
+     async with _owner_memory_runtime(migrated_database) as h:
+         first = await _reader(h).approvals(h.context, ApprovalFilter())
+         handle = first.items[0].approval_id
+-        if change in {"guardian", "authority_generation"}:
+-            with h.database.engine.begin() as tx:
+-                if change == "guardian":
+-                    other = uuid4()
+-                    _insert_lifecycle_subject(
+-                        tx,
+-                        household_id=h.context.principal.household_id,
+-                        subject_id=other,
+-                    )
+-                    changed = tx.exec_driver_sql(
+-                        "UPDATE subjects SET guardian_id=? WHERE id=?",
+-                        (str(other), str(h.child_id)),
+-                    ).rowcount
+-                else:
+-                    changed = tx.exec_driver_sql(
+-                        "UPDATE subjects SET authority_generation=authority_generation+1 "
+-                        "WHERE id=?",
+-                        (str(h.child_id),),
+-                    ).rowcount
+-                assert changed == 1
+-            historical = await _reader(h).approvals(h.context, ApprovalFilter())
+-            assert historical.items[0].summary != "approval.memory.guardian_review"
+-            assert historical.items[0].requires_step_up is False
+-        else:
+-            # Current producers and authenticated history are version 1 only. This
+-            # privileged fault models a later source version solely to prove that a
+-            # previously sealed version-1 handle cannot follow it; it does not mint
+-            # version-2 approval evidence or claim version-2 reader support.
+-            raw = h.database.engine.raw_connection()
+-            try:
+-                raw.execute("PRAGMA foreign_keys=OFF")
+-                raw.execute("PRAGMA ignore_check_constraints=ON")
+-                changed = raw.execute(
+-                    "UPDATE memory_proposals SET proposal_version=2 WHERE proposal_id=?",
+-                    (str(h.proposal_id),),
++        with h.database.engine.begin() as tx:
++            if change == "guardian":
++                other = uuid4()
++                _insert_lifecycle_subject(
++                    tx,
++                    household_id=h.context.principal.household_id,
++                    subject_id=other,
++                )
++                changed = tx.exec_driver_sql(
++                    "UPDATE subjects SET guardian_id=? WHERE id=?",
++                    (str(other), str(h.child_id)),
+                 ).rowcount
+-                assert changed == 1
+-                raw.commit()
+-            except BaseException:
+-                raw.rollback()
+-                raise
+-            finally:
+-                raw.execute("PRAGMA ignore_check_constraints=OFF")
+-                raw.execute("PRAGMA foreign_keys=ON")
+-                raw.close()
++            else:
++                changed = tx.exec_driver_sql(
++                    "UPDATE subjects SET authority_generation=authority_generation+1 WHERE id=?",
++                    (str(h.child_id),),
++                ).rowcount
++            assert changed == 1
++        historical = await _reader(h).approvals(h.context, ApprovalFilter())
++        assert historical.items[0].summary != "approval.memory.guardian_review"
++        assert historical.items[0].requires_step_up is False
+         async with h.factory() as uow:
+             try:
+                 with pytest.raises(PermissionError):
+                     await h.owner.memory_approvals.resolve_in_uow(uow, h.context, handle)
++            finally:
++                await uow.rollback()
++
++
++async def test_current_schema_rejects_version_two_and_preserves_version_one_handle(
++    migrated_database: Any,
++) -> None:
++    async with _owner_memory_runtime(migrated_database) as h:
++        first = await _reader(h).approvals(h.context, ApprovalFilter())
++        handle = first.items[0].approval_id
++
++        def relational_snapshot() -> tuple[tuple[Any, ...], ...]:
++            with h.database.engine.connect() as tx:
++                return tuple(
++                    tuple(row)
++                    for row in tx.exec_driver_sql(
++                        "SELECT 'proposal',proposal_version FROM memory_proposals "
++                        "WHERE proposal_id=? UNION ALL "
++                        "SELECT 'authority',proposal_version "
++                        "FROM memory_proposal_child_authorities WHERE proposal_id=? UNION ALL "
++                        "SELECT 'evidence',request_version "
++                        "FROM memory_approval_request_evidence WHERE request_id=? "
++                        "ORDER BY 1",
++                        (str(h.proposal_id), str(h.proposal_id), str(h.proposal_id)),
++                    ).all()
++                )
++
++        before = relational_snapshot()
++        assert before == (("authority", 1), ("evidence", 1), ("proposal", 1))
++        with pytest.raises(IntegrityError), h.database.engine.begin() as tx:
++            tx.exec_driver_sql(
++                "UPDATE memory_proposals SET proposal_version=2 WHERE proposal_id=?",
++                (str(h.proposal_id),),
++            )
++        assert relational_snapshot() == before
++
++        invalid_key = object.__new__(ApprovalRequestKey)
++        object.__setattr__(invalid_key, "namespace", "memory")
++        object.__setattr__(invalid_key, "request_id", h.proposal_id)
++        object.__setattr__(invalid_key, "version", 2)
++        with pytest.raises(ValueError):
++            invalid_key.__post_init__()
++        invalid_target = object.__new__(ApprovalHandleTarget)
++        object.__setattr__(invalid_target, "key", invalid_key)
++        object.__setattr__(invalid_target, "target_id", h.child_id)
++        object.__setattr__(invalid_target, "pending_at_issuance", True)
++        object.__setattr__(
++            invalid_target,
++            "expires_at",
++            min(
++                h.clock.now() + timedelta(minutes=1),
++                h.context.principal.idle_expires_at,
++                h.context.principal.absolute_expires_at,
++            ),
++        )
++        with pytest.raises(ValueError):
++            _cipher(h).seal_request(h.context, invalid_target)
++
++        async with h.factory() as uow:
++            try:
++                current = await h.owner.memory_approvals.resolve_in_uow(uow, h.context, handle)
++                assert current.proposal.proposal_id == h.proposal_id
+             finally:
+                 await uow.rollback()
+ 
+@@ -723,6 +836,7 @@
+ 
+         monkeypatch.setattr(AsyncUnitOfWork, "__aexit__", gated_exit)
+         task: asyncio.Task[Any] | None = None
++        handled: set[asyncio.Task[Any]] = set()
+         try:
+             task = asyncio.create_task(
+                 _reader(h).approvals(
+@@ -741,11 +855,14 @@
+             boundary = parse_utc_storage(deadline)
+             monkeypatch.setattr(h.clock, "now", lambda: boundary)
+             release.set()
+-            with pytest.raises(PermissionError):
+-                await task
++            try:
++                with pytest.raises(PermissionError):
++                    await task
++            finally:
++                handled.add(task)
+         finally:
+             release.set()
+-            await _finish_pending_tasks(task)
++            await _finish_pending_tasks(task, handled=handled)
+ 
+ 
+ async def test_consent_next_change_equality_after_actual_exit_never_publishes(
+@@ -754,6 +871,78 @@
+ ) -> None:
+     async with _owner_memory_runtime(migrated_database) as h:
+         assert h.consent.expires_at is not None
++        boundary = h.consent.expires_at
++        assert boundary - h.consent.created_at == timedelta(days=365)
++        current = boundary - timedelta(minutes=1)
++        principal = h.context.principal.model_copy(
++            update={
++                "admin_session_id": uuid4(),
++                "authenticated_at": current,
++                "idle_expires_at": current + timedelta(minutes=15),
++                "absolute_expires_at": current + timedelta(hours=8),
++            }
++        )
++        with h.database.engine.begin() as tx:
++            credential_id, credential_version = tx.exec_driver_sql(
++                "SELECT id,credential_version FROM webauthn_credentials "
++                "WHERE household_id=? AND subject_id=? AND revoked_at IS NULL",
++                (str(principal.household_id), str(principal.subject_id)),
++            ).one()
++            tx.exec_driver_sql(
++                "INSERT INTO admin_sessions "
++                "(id,household_id,subject_id,auth_grant_id,owner_generation,profile_version,"
++                "session_version,access_mode,authenticated_at,idle_expires_at,"
++                "absolute_expires_at,revoked_at) VALUES (?,?,?,?,?,?,?,?,?,?,?,NULL)",
++                (
++                    str(principal.admin_session_id),
++                    str(principal.household_id),
++                    str(principal.subject_id),
++                    None,
++                    principal.owner_generation,
++                    principal.profile_version,
++                    principal.session_version,
++                    principal.access_mode,
++                    utc_storage(principal.authenticated_at),
++                    utc_storage(principal.idle_expires_at),
++                    utc_storage(principal.absolute_expires_at),
++                ),
++            )
++            tx.exec_driver_sql(
++                "INSERT INTO webauthn_session_authorities "
++                "(admin_session_id,credential_id,credential_version,created_at) "
++                "VALUES (?,?,?,?)",
++                (
++                    str(principal.admin_session_id),
++                    str(credential_id),
++                    credential_version,
++                    utc_storage(current),
++                ),
++            )
++        h.context = type(h.context)(principal=principal)
++        monkeypatch.setattr(h.clock, "now", lambda: current)
++        h.proposal_id = await _stage_preference(h)
++        with h.database.engine.connect() as tx:
++            fresh_deadline = parse_utc_storage(
++                tx.exec_driver_sql(
++                    "SELECT expires_at FROM memory_proposals WHERE proposal_id=?",
++                    (str(h.proposal_id),),
++                ).scalar_one()
++            )
++            all_deadlines = tuple(
++                parse_utc_storage(str(row[0]))
++                for row in tx.exec_driver_sql(
++                    "SELECT expires_at FROM memory_proposals WHERE household_id=? "
++                    "UNION ALL SELECT expires_at FROM action_proposals WHERE household_id=?",
++                    (str(principal.household_id), str(principal.household_id)),
++                ).all()
++            )
++        live_request_deadlines = tuple(deadline for deadline in all_deadlines if deadline > current)
++        assert fresh_deadline in live_request_deadlines
++        assert live_request_deadlines
++        assert all(deadline > boundary for deadline in live_request_deadlines)
++        assert principal.idle_expires_at > boundary
++        assert principal.absolute_expires_at > boundary
++
+         entered = asyncio.Event()
+         release = asyncio.Event()
+         original_exit = AsyncUnitOfWork.__aexit__
+@@ -766,17 +955,20 @@
+ 
+         monkeypatch.setattr(AsyncUnitOfWork, "__aexit__", gated_exit)
+         task: asyncio.Task[Any] | None = None
++        handled: set[asyncio.Task[Any]] = set()
+         try:
+             task = asyncio.create_task(_reader(h).approvals(h.context, ApprovalFilter()))
+             await asyncio.wait_for(entered.wait(), 2)
+-            boundary = h.consent.expires_at
+             monkeypatch.setattr(h.clock, "now", lambda: boundary)
+             release.set()
+-            with pytest.raises(PermissionError):
+-                await task
++            try:
++                with pytest.raises(PermissionError):
++                    await task
++            finally:
++                handled.add(task)
+         finally:
+             release.set()
+-            await _finish_pending_tasks(task)
++            await _finish_pending_tasks(task, handled=handled)
+ 
+ 
+ @pytest.mark.parametrize("failure", ("rollback", "exit", "cancel"))
+@@ -811,20 +1003,27 @@
+         monkeypatch.setattr(AsyncUnitOfWork, "rollback", failing_rollback)
+         monkeypatch.setattr(AsyncUnitOfWork, "__aexit__", failing_exit)
+         task: asyncio.Task[Any] | None = None
++        handled: set[asyncio.Task[Any]] = set()
+         try:
+             task = asyncio.create_task(_reader(h).approvals(h.context, ApprovalFilter()))
+             await asyncio.wait_for(entered.wait(), 2)
+             if failure == "cancel":
+                 task.cancel()
+                 release.set()
+-                with pytest.raises(asyncio.CancelledError):
+-                    await task
++                try:
++                    with pytest.raises(asyncio.CancelledError):
++                        await task
++                finally:
++                    handled.add(task)
+             else:
+-                with pytest.raises(RuntimeError, match=f"{failure} gate"):
+-                    await task
++                try:
++                    with pytest.raises(RuntimeError, match=f"{failure} gate"):
++                        await task
++                finally:
++                    handled.add(task)
+         finally:
+             release.set()
+-            await _finish_pending_tasks(task)
++            await _finish_pending_tasks(task, handled=handled)
+ 
+ 
+ @pytest.mark.parametrize(
+@@ -1107,6 +1306,7 @@
+         monkeypatch.setattr(AsyncUnitOfWork, "__aexit__", gated_exit)
+         reader_task: asyncio.Task[Any] | None = None
+         contender_task: asyncio.Task[Any] | None = None
++        handled: set[asyncio.Task[Any]] = set()
+ 
+         async def contend() -> None:
+             contender_started.set()
+@@ -1126,13 +1326,19 @@
+             await asyncio.wait_for(contender_acquired.wait(), 2)
+             assert reader_task is not None and not reader_task.done()
+             allow_publication.set()
+-            result = await reader_task
++            try:
++                result = await reader_task
++            finally:
++                handled.add(reader_task)
+             assert result.items
+-            await contender_task
++            try:
++                await contender_task
++            finally:
++                handled.add(contender_task)
+         finally:
+             allow_exit.set()
+             allow_publication.set()
+-            await _finish_pending_tasks(reader_task, contender_task)
++            await _finish_pending_tasks(reader_task, contender_task, handled=handled)
+ 
+ 
+ async def test_candidate_overflow_at_4097_fails_before_support_loading(
+
+--- .superpowers/sdd/owner-approval-reader-test-v2-before/tests/integration/test_owner_approval_http.py	2026-09-22 03:53:22
++++ tests/integration/test_owner_approval_http.py	2026-09-22 03:57:46
+@@ -451,29 +451,10 @@
+     migrated_database: Any,
+     tmp_path: Any,
+     catalog: Any,
+-    monkeypatch: pytest.MonkeyPatch,
+ ) -> None:
+     async with _runtime(migrated_database, tmp_path, catalog) as runtime:
+-        from tuntun_core.adapters.sqlcipher.async_unit_of_work import (  # noqa: PLC0415
+-            AsyncUnitOfWork,
+-        )
+-
+-        commits = 0
+-        rollbacks = 0
+         writes: list[str] = []
+-        original_commit = AsyncUnitOfWork.commit
+-        original_rollback = AsyncUnitOfWork.rollback
+ 
+-        async def counted_commit(self: Any) -> Any:
+-            nonlocal commits
+-            commits += 1
+-            return await original_commit(self)
+-
+-        async def counted_rollback(self: Any) -> Any:
+-            nonlocal rollbacks
+-            rollbacks += 1
+-            return await original_rollback(self)
+-
+         def observe_write(
+             _connection: Any,
+             _cursor: Any,
+@@ -486,8 +467,6 @@
+             if sql.startswith(("insert ", "update ", "delete ", "replace ")):
+                 writes.append(sql)
+ 
+-        monkeypatch.setattr(AsyncUnitOfWork, "commit", counted_commit)
+-        monkeypatch.setattr(AsyncUnitOfWork, "rollback", counted_rollback)
+         event.listen(runtime.engine, "before_cursor_execute", observe_write)
+         try:
+             response = await runtime.signed()
+@@ -497,8 +476,6 @@
+     assert response.status_code == 200, response.text
+     assert response.headers["cache-control"] == "no-store"
+     assert response.json() == {"items": [], "next_cursor": None}
+-    assert commits >= 1  # route nonce/auth persistence
+-    assert rollbacks >= 1  # approval reader transaction
+     forbidden = (
+         "approval_request_evidence",
+         "approval_event_evidence",
+@@ -508,8 +485,119 @@
+         "audit_events",
+     )
+     assert not any(name in statement for statement in writes for name in forbidden)
++
++
++async def test_signed_empty_source_attributes_reader_rollback_separately_from_route_auth(
++    migrated_database: Any,
++    tmp_path: Any,
++    catalog: Any,
++    monkeypatch: pytest.MonkeyPatch,
++) -> None:
++    async with _runtime(migrated_database, tmp_path, catalog) as runtime:
++        from tuntun_core.adapters.sqlcipher.async_unit_of_work import (  # noqa: PLC0415
++            AsyncUnitOfWork,
++        )
++        from tuntun_core.adapters.sqlcipher.owner_approval_views import (  # noqa: PLC0415
++            SqlOwnerApprovalReader,
++        )
++        from tuntun_core.api.owner_reads import OwnerReadPorts  # noqa: PLC0415
++
++        bound_reader = runtime.owner.reads.approval_list_reader
++        assert type(getattr(bound_reader, "__self__", None)) is SqlOwnerApprovalReader
++        original_approvals = OwnerReadPorts.approvals
++        original_enter = AsyncUnitOfWork.__aenter__
++        original_commit = AsyncUnitOfWork.commit
++        original_rollback = AsyncUnitOfWork.rollback
++        original_exit = AsyncUnitOfWork.__aexit__
++        reader_call_active = False
++        reader_calls = 0
++        reader_uows: set[AsyncUnitOfWork] = set()
++        reader_commits = 0
++        reader_rollbacks = 0
++        reader_exits = 0
++        route_commits = 0
++        reader_writes: list[str] = []
++        events: list[str] = []
++
++        async def observed_approvals(self: Any, *args: Any, **kwargs: Any) -> Any:
++            nonlocal reader_call_active, reader_calls
++            assert self is runtime.owner.reads
++            reader_calls += 1
++            reader_call_active = True
++            events.append("reader_call")
++            try:
++                return await original_approvals(self, *args, **kwargs)
++            finally:
++                reader_call_active = False
++
++        async def observed_enter(self: Any) -> Any:
++            result = await original_enter(self)
++            if reader_call_active:
++                reader_uows.add(self)
++                events.append("reader_enter")
++            return result
+ 
++        async def observed_commit(self: Any) -> Any:
++            nonlocal reader_commits, route_commits
++            if self in reader_uows:
++                reader_commits += 1
++                events.append("reader_commit")
++            else:
++                route_commits += 1
++            return await original_commit(self)
+ 
++        async def observed_rollback(self: Any) -> Any:
++            nonlocal reader_rollbacks
++            if self in reader_uows:
++                reader_rollbacks += 1
++                events.append("reader_rollback")
++            return await original_rollback(self)
++
++        async def observed_exit(self: Any, *args: Any) -> Any:
++            nonlocal reader_exits
++            result = await original_exit(self, *args)
++            if self in reader_uows:
++                reader_exits += 1
++                events.append("reader_exit")
++            return result
++
++        def observe_write(
++            _connection: Any,
++            _cursor: Any,
++            statement: str,
++            _parameters: Any,
++            _context: Any,
++            _many: bool,
++        ) -> None:
++            sql = statement.lower().lstrip()
++            if reader_call_active and sql.startswith(("insert ", "update ", "delete ", "replace ")):
++                reader_writes.append(sql)
++
++        monkeypatch.setattr(OwnerReadPorts, "approvals", observed_approvals)
++        monkeypatch.setattr(AsyncUnitOfWork, "__aenter__", observed_enter)
++        monkeypatch.setattr(AsyncUnitOfWork, "commit", observed_commit)
++        monkeypatch.setattr(AsyncUnitOfWork, "rollback", observed_rollback)
++        monkeypatch.setattr(AsyncUnitOfWork, "__aexit__", observed_exit)
++        event.listen(runtime.engine, "before_cursor_execute", observe_write)
++        try:
++            response = await runtime.signed()
++        finally:
++            event.remove(runtime.engine, "before_cursor_execute", observe_write)
++
++    assert response.status_code == 200, response.text
++    assert response.json() == {"items": [], "next_cursor": None}
++    assert reader_calls == 1
++    assert len(reader_uows) == 1
++    assert reader_commits == 0
++    assert reader_rollbacks == 1
++    assert reader_exits == 1
++    assert route_commits >= 1
++    assert reader_writes == []
++    assert events.index("reader_call") < events.index("reader_enter")
++    assert events.index("reader_enter") < events.index("reader_rollback")
++    assert events.index("reader_rollback") < events.index("reader_exit")
++
++
+ async def test_unsigned_request_is_unauthorized_and_not_cached(
+     migrated_database: Any,
+     tmp_path: Any,
+@@ -687,15 +775,15 @@
+         assert item["summary"] == "approval.memory.guardian_review"
+         new_handle = item["approval_id"]
+         legacy_handle = await runtime.owner.memory_approvals.issue(
+-            harness.context, harness.proposal_id
++            runtime.context, harness.proposal_id
+         )
+         async with harness.factory() as uow:
+             try:
+                 new_target = await runtime.owner.memory_approvals.resolve_in_uow(
+-                    uow, harness.context, new_handle
++                    uow, runtime.context, new_handle
+                 )
+                 legacy_target = await runtime.owner.memory_approvals.resolve_in_uow(
+-                    uow, harness.context, legacy_handle
++                    uow, runtime.context, legacy_handle
+                 )
+                 assert new_target == legacy_target
+             finally:

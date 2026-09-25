@@ -1,0 +1,5 @@
+db3006db52f06c9b820e5950e3455a9412c5f77a76527bf1611738b5405b51a9  tests/integration/search/test_search_status_graph.py
+89c70ec96731407a119b91239b1693ec161dd81693c250ff82556c2be9d72d12  .superpowers/sdd/search-status-graph-preparation-report.md
+13cd997b1e2d764659abe8439d0a7c9a0841c32488ed26b821133eb60d28e998  .superpowers/sdd/search-status-graph-preparation-v2-review.patch
+86e97c11641a131dffd073df586caa9908ec51f07c95d2998f5aec9bcfb766cc  .superpowers/sdd/search-status-graph-preparation-v1-review.patch
+6de2e2378c956144eb6104b33cfd187fbb1297db447bc638708881222b39ed87  .superpowers/sdd/search-status-graph-preparation-v1.sha256

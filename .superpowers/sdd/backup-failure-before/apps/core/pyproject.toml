@@ -1,0 +1,76 @@
+[project]
+name = "tuntun-core"
+version = "0.1.0-beta.1"
+requires-python = "==3.12.*"
+dependencies = [
+  "alembic>=1.16,<2",
+  "cryptography>=49,<50",
+  "fastapi>=0.141.1,<0.142",
+  "keyring>=25.6,<26",
+  "jsonschema>=4.25,<5",
+  "platformdirs>=4.4,<5",
+  "pydantic>=2.11,<3",
+  "PyYAML>=6.0,<7",
+  "sqlcipher3==0.6.2",
+  "SQLAlchemy>=2.0.43,<3",
+  "structlog>=25.4,<26",
+  "tuntun-contracts==0.1.0-beta.1",
+  "tuntun-privacy-atomic==0.1.0.dev0",
+  "typer>=0.16,<1",
+  "vosk==0.3.44",
+  "openai==2.54.0",
+  "httpx==0.28.1",
+  "idna==3.19",
+  "websockets==15.0.1",
+  "webauthn==3.0.0",
+  "pyobjc-framework-LocalAuthentication>=11,<13 ; sys_platform == 'darwin'",
+  "pyobjc-framework-Quartz>=11,<13 ; sys_platform == 'darwin'",
+  "pyobjc-framework-Security>=11,<13 ; sys_platform == 'darwin'",
+  "langgraph==1.0.3",
+]
+
+[project.scripts]
+tuntunctl = "tuntun_core.cli.main:app"
+tuntun-core-service = "tuntun_core.deploy.lifecycle:service_main"
+tuntun-lifecycle-bootstrap = "tuntun_core.deploy.lifecycle_cli:main"
+tuntun-trusted-command = "tuntun_core.deploy.trusted_command_bootstrap:main"
+tuntun-verified-launcher = "tuntun_core.deploy.verified_launcher:main"
+
+[project.optional-dependencies]
+simulation = ["tuntun-testing"]
+
+[tool.uv.sources]
+tuntun-contracts = { workspace = true }
+tuntun-privacy-atomic = { workspace = true }
+tuntun-testing = { workspace = true }
+
+[build-system]
+requires = ["hatchling>=1.27,<2"]
+build-backend = "hatchling.build"
+
+[tool.hatch.build.hooks.custom]
+path = "hatch_build.py"
+
+[tool.hatch.build.targets.wheel.force-include]
+"alembic.ini" = "tuntun_core/_migration_assets/alembic.ini"
+"migrations/env.py" = "tuntun_core/_migration_assets/migrations/env.py"
+"migrations/script.py.mako" = "tuntun_core/_migration_assets/migrations/script.py.mako"
+"migrations/versions/0001_foundation.py" = "tuntun_core/_migration_assets/migrations/versions/0001_foundation.py"
+"migrations/versions/0002_profiles_consent_enrollment.py" = "tuntun_core/_migration_assets/migrations/versions/0002_profiles_consent_enrollment.py"
+"migrations/versions/0003_biometric_template_enrollment_binding.py" = "tuntun_core/_migration_assets/migrations/versions/0003_biometric_template_enrollment_binding.py"
+"migrations/versions/0004_authentication.py" = "tuntun_core/_migration_assets/migrations/versions/0004_authentication.py"
+"migrations/versions/0005_memory.py" = "tuntun_core/_migration_assets/migrations/versions/0005_memory.py"
+"migrations/versions/0006_timers.py" = "tuntun_core/_migration_assets/migrations/versions/0006_timers.py"
+"migrations/versions/0007_privacy_post_response_jobs.py" = "tuntun_core/_migration_assets/migrations/versions/0007_privacy_post_response_jobs.py"
+"migrations/versions/0008_prepared_mutations.py" = "tuntun_core/_migration_assets/migrations/versions/0008_prepared_mutations.py"
+"migrations/versions/0009_lifecycle_action_results.py" = "tuntun_core/_migration_assets/migrations/versions/0009_lifecycle_action_results.py"
+"migrations/versions/0010_production_webauthn.py" = "tuntun_core/_migration_assets/migrations/versions/0010_production_webauthn.py"
+"migrations/versions/0011_local_presence_recovery.py" = "tuntun_core/_migration_assets/migrations/versions/0011_local_presence_recovery.py"
+"migrations/versions/0012_managed_backups.py" = "tuntun_core/_migration_assets/migrations/versions/0012_managed_backups.py"
+"migrations/versions/0013_restore_webauthn_challenge_compat.py" = "tuntun_core/_migration_assets/migrations/versions/0013_restore_webauthn_challenge_compat.py"
+"migrations/versions/0014_argon2id_human_credentials.py" = "tuntun_core/_migration_assets/migrations/versions/0014_argon2id_human_credentials.py"
+"migrations/versions/0015_owner_action_sessions.py" = "tuntun_core/_migration_assets/migrations/versions/0015_owner_action_sessions.py"
+"migrations/versions/0016_private_beta_child_trial_consent.py" = "tuntun_core/_migration_assets/migrations/versions/0016_private_beta_child_trial_consent.py"
+"src/tuntun_core/_preflight_artifacts/native/preflight-bootstrap/main.c" = "tuntun_core/_preflight_artifacts/native/preflight-bootstrap/main.c"
+"src/tuntun_core/_preflight_artifacts/native/preflight-spawn/preflight_spawn.c" = "tuntun_core/_preflight_artifacts/native/preflight-spawn/preflight_spawn.c"
+"src/tuntun_core/_preflight_artifacts/security/phase1-preflight-source-policy-v1.json" = "tuntun_core/_preflight_artifacts/security/phase1-preflight-source-policy-v1.json"

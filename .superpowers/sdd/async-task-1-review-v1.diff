@@ -1,0 +1,1107 @@
+# Async task 1 review package v1
+
+Base and HEAD unchanged: f779ee813929fdcf142d4adc681d2704c83f3a09. No commits. Diff is exact pre-task working-tree copies versus current task-owned files, not HEAD.
+
+--- /dev/null	2026-09-20 10:22:51
++++ scripts/release_async.py	2026-09-20 10:21:08
+@@ -0,0 +1,195 @@
++from __future__ import annotations
++
++import asyncio
++from collections.abc import Awaitable, Callable
++from concurrent.futures import Future, ThreadPoolExecutor
++from threading import Event, Lock, get_ident
++from typing import TypeVar
++
++T = TypeVar("T")
++
++
++async def drain[DrainT](awaitable: Awaitable[DrainT]) -> DrainT:
++    """Await an owned operation to completion without abandoning it on cancellation."""
++
++    operation = asyncio.ensure_future(awaitable)
++    caller = asyncio.current_task()
++    cancellation: asyncio.CancelledError | None = None
++    if caller is not None and caller.cancelling():
++        cancellation = asyncio.CancelledError()
++
++    while not operation.done():
++        try:
++            await asyncio.shield(operation)
++        except asyncio.CancelledError as error:
++            if cancellation is None:
++                cancellation = error
++        except BaseException:
++            # The terminal outcome is retrieved below after the owned operation
++            # is known to be done.
++            pass
++
++    try:
++        result = operation.result()
++    except BaseException as operation_error:
++        if cancellation is not None:
++            raise cancellation from operation_error
++        raise
++
++    if cancellation is None:
++        try:
++            await asyncio.sleep(0)
++        except asyncio.CancelledError as error:
++            cancellation = error
++    if cancellation is not None:
++        raise cancellation
++    return result
++
++
++class SerialWorker:
++    """Own one lazy worker thread and one terminal finalizer operation."""
++
++    def __init__(self, finalizer: Callable[[], None]) -> None:
++        if not callable(finalizer):
++            raise TypeError("serial worker finalizer must be callable")
++        self._finalizer = finalizer
++        self._lock = Lock()
++        self._executor: ThreadPoolExecutor | None = None
++        self._worker_thread_id: int | None = None
++        self._closing = False
++        self._finalizer_future: Future[None] | None = None
++        self._shutdown_started = False
++        self._shutdown_complete = Event()
++        self._shutdown_error: BaseException | None = None
++
++    def call(self, operation: Callable[[], T]) -> T:
++        self._reject_reentrant_call()
++        _reject_active_event_loop()
++        return self._submit(operation).result()
++
++    async def acall(self, operation: Callable[[], T]) -> T:
++        self._reject_reentrant_call()
++        caller = asyncio.current_task()
++        if caller is not None and caller.cancelling():
++            raise asyncio.CancelledError
++        submitted = self._submit(operation)
++        return await drain(asyncio.wrap_future(submitted))
++
++    def close(self) -> None:
++        self._reject_reentrant_call()
++        _reject_active_event_loop()
++        finalizer = self._schedule_finalizer()
++        self._finish_close(finalizer)
++
++    async def aclose(self) -> None:
++        self._reject_reentrant_call()
++        finalizer = self._schedule_finalizer()
++        primary: BaseException | None = None
++        try:
++            await drain(asyncio.wrap_future(finalizer))
++        except BaseException as error:
++            primary = error
++        try:
++            self._shutdown_executor()
++        except BaseException as shutdown_error:
++            if primary is not None:
++                raise primary from shutdown_error
++            raise
++        if primary is not None:
++            raise primary
++
++    def _submit(self, operation: Callable[[], T]) -> Future[T]:
++        if not callable(operation):
++            raise TypeError("serial worker operation must be callable")
++        with self._lock:
++            if self._closing:
++                raise RuntimeError("serial worker is closed")
++            executor = self._require_executor_locked()
++            return executor.submit(self._execute, operation)
++
++    def _schedule_finalizer(self) -> Future[None]:
++        with self._lock:
++            finalizer = self._finalizer_future
++            if finalizer is not None:
++                return finalizer
++            self._closing = True
++            executor = self._require_executor_locked()
++            try:
++                finalizer = executor.submit(self._execute, self._finalizer)
++            except BaseException as error:
++                finalizer = Future()
++                finalizer.set_exception(error)
++            self._finalizer_future = finalizer
++            return finalizer
++
++    def _require_executor_locked(self) -> ThreadPoolExecutor:
++        executor = self._executor
++        if executor is None:
++            executor = ThreadPoolExecutor(
++                max_workers=1,
++                thread_name_prefix="tuntun-release",
++            )
++            self._executor = executor
++        return executor
++
++    def _execute(self, operation: Callable[[], T]) -> T:
++        worker_thread_id = get_ident()
++        with self._lock:
++            if self._worker_thread_id is None:
++                self._worker_thread_id = worker_thread_id
++            elif self._worker_thread_id != worker_thread_id:
++                raise RuntimeError("serial worker thread identity changed")
++        return operation()
++
++    def _reject_reentrant_call(self) -> None:
++        with self._lock:
++            worker_thread_id = self._worker_thread_id
++        if worker_thread_id is not None and worker_thread_id == get_ident():
++            raise RuntimeError("serial worker reentrant call rejected")
++
++    def _finish_close(self, finalizer: Future[None]) -> None:
++        primary: BaseException | None = None
++        try:
++            finalizer.result()
++        except BaseException as error:
++            primary = error
++        try:
++            self._shutdown_executor()
++        except BaseException as shutdown_error:
++            if primary is not None:
++                raise primary from shutdown_error
++            raise
++        if primary is not None:
++            raise primary
++
++    def _shutdown_executor(self) -> None:
++        shutdown_owner = False
++        with self._lock:
++            if not self._shutdown_started:
++                self._shutdown_started = True
++                shutdown_owner = True
++            executor = self._executor
++        if shutdown_owner:
++            shutdown_error: BaseException | None = None
++            try:
++                if executor is not None:
++                    executor.shutdown(wait=True, cancel_futures=False)
++            except BaseException as error:
++                shutdown_error = error
++            with self._lock:
++                self._shutdown_error = shutdown_error
++                self._shutdown_complete.set()
++        else:
++            self._shutdown_complete.wait()
++        with self._lock:
++            shutdown_error = self._shutdown_error
++        if shutdown_error is not None:
++            raise shutdown_error
++
++
++def _reject_active_event_loop() -> None:
++    try:
++        asyncio.get_running_loop()
++    except RuntimeError:
++        return
++    raise RuntimeError("serial worker sync call rejected inside an active event loop")
+
+--- /private/tmp/tuntun-async-repair-before.YUrXuj/release_action_approval.py	2026-09-11 23:38:16
++++ scripts/release_action_approval.py	2026-09-20 10:19:51
+@@ -1,63 +1,64 @@
+ from __future__ import annotations
+ 
+ import asyncio
+ from collections.abc import Mapping
+ from dataclasses import dataclass
+ from datetime import UTC, datetime
+ from pathlib import Path
+ from typing import Any, Protocol, cast
+ from uuid import UUID
+ 
+ import rfc8785
+ from tuntun_contracts.actions import (
+     ActionBinding,
+     ActionReceipt,
+     FamilyStageReviewActionDraft,
+     ReleaseP1R0ActionDraft,
+ )
+ from tuntun_contracts.base import Commitment
+ from tuntun_contracts.commitments import commit_private
+ from tuntun_contracts.policy import AssuranceLevel, AuthContext
+ from tuntun_core.services.actions.claims import ActionExecutionClaim
+ from tuntun_core.services.actions.parameter_binding import ActionParameterBindingVerifier
+ from tuntun_core.services.actions.proposals import StagedActionProposal
+ from tuntun_core.services.actions.providers.external import external_service_action_parameters
+ from tuntun_core.services.actions.receipts import ActionReceiptValidator
+ from tuntun_core.services.policy.action_registry import ActionRegistry
+ 
+ from scripts.evidence import canonical
++from scripts.release_async import SerialWorker
+ 
+ if __package__ in {None, ""}:
+     import sys
+ 
+     sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+     sys.modules.setdefault("scripts.release_action_approval", sys.modules[__name__])
+ 
+ 
+ type ReleaseActionDraftType = type[FamilyStageReviewActionDraft] | type[ReleaseP1R0ActionDraft]
+ 
+ _SUPPORTED_DRAFTS: dict[str, ReleaseActionDraftType] = {
+     "release.family_stage.review": FamilyStageReviewActionDraft,
+     "release.p1r0": ReleaseP1R0ActionDraft,
+ }
+ _RELEASE_ACTION_PROVIDER = "phase1_external_services"
+ 
+ 
+ @dataclass(frozen=True, slots=True, init=False)
+ class ReleaseActionExecution:
+     receipt_id: UUID
+     consumed_at: datetime
+ 
+     def __init__(
+         self,
+         *,
+         receipt_id: UUID,
+         consumed_at: datetime | None = None,
+         approved_at: datetime | None = None,
+     ) -> None:
+         if consumed_at is not None and approved_at is not None:
+             raise ValueError("release action execution timestamp rejected")
+         exact_consumed_at = consumed_at if consumed_at is not None else approved_at
+         object.__setattr__(self, "receipt_id", receipt_id)
+         object.__setattr__(self, "consumed_at", exact_consumed_at)
+         self.__post_init__()
+@@ -125,190 +126,186 @@
+             or type(action_policy_version) is not str
+             or action_policy_version != ActionRegistry.default().version
+             or type(commitment_purposes) is not frozenset
+             or not commitment_purposes
+             or any(type(purpose) is not str or not purpose for purpose in commitment_purposes)
+             or type(action_name) is not str
+             or _SUPPORTED_DRAFTS.get(action_name) is not draft_type
+             or action_name not in commitment_purposes
+             or (
+                 current_candidate is not None
+                 and (
+                     type(current_candidate) is not tuple
+                     or len(current_candidate) != 2
+                     or type(current_candidate[0]) is not str
+                     or type(current_candidate[1]) is not str
+                     or not current_candidate[0]
+                     or not current_candidate[1]
+                 )
+             )
+         ):
+             raise TypeError("production release action receipt verifier dependencies required")
+         self._uow_factory = uow_factory
+         self._proposals = proposals
+         self._authentication = authentication
+         self._parameters = parameter_verifier
+         self._receipts = receipt_validator
+         self._parameter_commitment_root = parameter_commitment_root
+         self._parameter_commitment_key_id = parameter_commitment_key_id
+         self._action_policy_version = action_policy_version
+         self._commitment_purposes = commitment_purposes
+         self._action_name = action_name
+         self._draft_type = draft_type
+         self._current_candidate = current_candidate
+         self._runner: asyncio.Runner | None = None
+         self._closed = False
++        self._worker = SerialWorker(self._close_on_worker)
+ 
+     def commitment(self, purpose: str, parameters: Mapping[str, Any]) -> Commitment:
+         try:
+             if type(purpose) is not str or purpose not in self._commitment_purposes:
+                 raise PermissionError("release_action_receipt_invalid")
+             return commit_private(
+                 self._parameter_commitment_root,
+                 self._parameter_commitment_key_id,
+                 "action.parameters",
+                 rfc8785.dumps(dict(parameters)),
+             )
+         except PermissionError:
+             raise PermissionError("release action receipt invalid") from None
+         except (TypeError, ValueError):
+             raise PermissionError("release action receipt invalid") from None
+ 
+     def verify_owner(
+         self,
+         receipt_id: UUID,
+         expected_binding: ActionBinding,
+         approved_at: datetime,
+     ) -> AuthContext:
+         try:
+             asyncio.get_running_loop()
+         except RuntimeError:
+             try:
+-                return self._require_runner().run(
+-                    self._verify(
++                return self._worker.call(
++                    lambda: self._run_verify_on_runner(
+                         receipt_id,
+-                        expected_binding=expected_binding,
+-                        approved_at=approved_at,
++                        expected_binding,
++                        approved_at,
+                     )
+                 )
+             except PermissionError:
+                 raise PermissionError("release action receipt invalid") from None
+             except (AttributeError, KeyError, RuntimeError, TypeError, ValueError):
+                 raise PermissionError("release action receipt invalid") from None
+         raise PermissionError("release action receipt invalid")
+ 
+     async def verify(
+         self,
+         receipt_id: UUID,
+         expected_binding: ActionBinding,
+         approved_at: datetime,
+     ) -> AuthContext:
+         try:
+-            return await asyncio.to_thread(
+-                self._run_verify_on_runner,
+-                receipt_id,
+-                expected_binding,
+-                approved_at,
++            # Admission and Runner ownership stay one indivisible boundary.
++            return await self._worker.acall(
++                lambda: self._run_verify_on_runner(
++                    receipt_id,
++                    expected_binding,
++                    approved_at,
++                )
+             )
+         except PermissionError:
+             raise PermissionError("release action receipt invalid") from None
+         except (AttributeError, KeyError, RuntimeError, TypeError, ValueError):
+             raise PermissionError("release action receipt invalid") from None
+ 
+     def _run_verify_on_runner(
+         self,
+         receipt_id: UUID,
+         expected_binding: ActionBinding,
+         approved_at: datetime,
+     ) -> AuthContext:
+         return self._require_runner().run(
+             self._verify(
+                 receipt_id,
+                 expected_binding=expected_binding,
+                 approved_at=approved_at,
+             )
+         )
+ 
+     async def aclose(self) -> None:
+-        if self._closed:
+-            return
+-        runner = self._runner
+-        if runner is not None:
+-            await asyncio.to_thread(self._close_runner, runner)
+-            return
+-        await self._close_dependencies()
++        await self._worker.aclose()
+ 
+-    async def _close_dependencies(self) -> asyncio.Runner | None:
+-        if self._closed:
+-            return None
++    async def _close_dependencies(self) -> None:
+         self._closed = True
+         closer = getattr(self._uow_factory, "aclose", None)
+         if callable(closer):
+             await closer()
+-        runner = self._runner
+-        self._runner = None
+-        return runner
+ 
+     def close(self) -> None:
+-        if self._closed:
+-            return
+-        try:
+-            asyncio.get_running_loop()
+-        except RuntimeError:
+-            runner = self._runner
+-            if runner is None:
+-                runner = asyncio.Runner()
+-            self._close_runner(runner)
+-            return
+-        raise RuntimeError("release action verifier close requires aclose inside an event loop")
++        self._worker.close()
+ 
+     def _require_runner(self) -> asyncio.Runner:
+         runner = self._runner
+         if self._closed:
+             raise PermissionError("release_action_receipt_invalid")
+         if runner is None:
+             runner = asyncio.Runner()
+             self._runner = runner
+         return runner
+ 
+-    def _close_runner(self, runner: asyncio.Runner) -> None:
++    def _close_on_worker(self) -> None:
++        runner = self._runner
++        if runner is None:
++            runner = asyncio.Runner()
++            self._runner = runner
++        primary: BaseException | None = None
+         try:
+-            closed_runner = runner.run(self._close_dependencies())
++            runner.run(self._close_dependencies())
++        except BaseException as error:
++            primary = error
+         finally:
+             if self._runner is runner:
+                 self._runner = None
+-        (closed_runner or runner).close()
++        try:
++            runner.close()
++        except BaseException as runner_error:
++            if primary is not None:
++                raise primary from runner_error
++            raise
++        if primary is not None:
++            raise primary
+ 
+     async def _verify(
+         self,
+         receipt_id: UUID,
+         *,
+         expected_binding: ActionBinding,
+         approved_at: datetime,
+     ) -> AuthContext:
+         if self._closed:
+             raise PermissionError("release_action_receipt_invalid")
+         if type(receipt_id) is not UUID or type(expected_binding) is not ActionBinding:
+             raise PermissionError("release_action_receipt_invalid")
+         approved_at = _require_aware(approved_at, name="approved_at")
+         async with self._uow_factory() as uow:
+             proposal_id = await uow.run_sync(lambda tx: _proposal_id_for_receipt(tx, receipt_id))
+             proposal = await self._proposals.reload_validated_in_uow(uow, proposal_id)
+             draft = self._require_exact_draft(proposal, expected_binding=expected_binding)
+             claim = await uow.action_execution_claims.get_by_proposal(proposal_id)
+             receipt = await uow.action_receipts.get_by_proposal(proposal_id)
+             exact_receipt = self._receipts.require_exact(
+                 receipt,
+                 proposal_id=proposal.proposal_id,
+                 household_id=expected_binding.household_id,
+                 action_name=expected_binding.action_name,
+                 resource_scope=proposal.validated.resource_scope,
+                 resource_id=expected_binding.resource_id,
+                 idempotency_key=expected_binding.idempotency_key,
+             )
+             self._require_execution_chain(
+                 proposal,
+                 claim,
+                 exact_receipt,
+                 receipt_id=receipt_id,
+                 approved_at=approved_at,
+             )
+
+--- /dev/null	2026-09-20 10:22:52
++++ tests/unit/test_release_async.py	2026-09-20 10:17:57
+@@ -0,0 +1,309 @@
++from __future__ import annotations
++
++import asyncio
++from collections.abc import Callable
++from contextlib import suppress
++from threading import Event, Lock, Thread, current_thread, get_ident
++from typing import Any
++
++import pytest
++
++from scripts.release_async import SerialWorker
++
++
++async def _wait_for_thread_event(event: Event) -> None:
++    async with asyncio.timeout(2):
++        while not event.is_set():
++            await asyncio.sleep(0.001)
++
++
++@pytest.mark.asyncio
++async def test_acall_repeated_cancellation_drains_admitted_operation() -> None:
++    entered = Event()
++    release = Event()
++    finished = Event()
++    worker = SerialWorker(lambda: None)
++
++    def operation() -> str:
++        entered.set()
++        release.wait()
++        finished.set()
++        return "finished"
++
++    call = asyncio.create_task(worker.acall(operation))
++    try:
++        await _wait_for_thread_event(entered)
++
++        call.cancel("first cancellation")
++        await asyncio.sleep(0)
++        call.cancel("second cancellation")
++        await asyncio.sleep(0)
++
++        assert not call.done()
++        assert not finished.is_set()
++
++        release.set()
++        with pytest.raises(asyncio.CancelledError):
++            await call
++        assert finished.is_set()
++    finally:
++        release.set()
++        if not call.done():
++            with suppress(asyncio.CancelledError):
++                await call
++        await worker.aclose()
++
++
++@pytest.mark.asyncio
++async def test_acall_cancellation_preserves_late_worker_failure() -> None:
++    entered = Event()
++    release = Event()
++    worker_error = RuntimeError("late worker failure")
++    worker = SerialWorker(lambda: None)
++
++    def operation() -> None:
++        entered.set()
++        release.wait()
++        raise worker_error
++
++    call = asyncio.create_task(worker.acall(operation))
++    try:
++        await _wait_for_thread_event(entered)
++        call.cancel("caller cancellation")
++        await asyncio.sleep(0)
++        assert not call.done()
++
++        release.set()
++        with pytest.raises(asyncio.CancelledError) as raised:
++            await call
++
++        assert raised.value.__cause__ is worker_error
++    finally:
++        release.set()
++        if not call.done():
++            with suppress(asyncio.CancelledError, RuntimeError):
++                await call
++        await worker.aclose()
++
++
++@pytest.mark.asyncio
++async def test_pending_cancellation_rejects_acall_before_admission() -> None:
++    effects: list[str] = []
++    worker = SerialWorker(lambda: None)
++
++    async def cancelled_caller() -> None:
++        caller = asyncio.current_task()
++        assert caller is not None
++        caller.cancel("already pending")
++        with suppress(asyncio.CancelledError):
++            await asyncio.sleep(0)
++        await worker.acall(lambda: effects.append("operation"))
++
++    with pytest.raises(asyncio.CancelledError):
++        await asyncio.create_task(cancelled_caller())
++
++    assert effects == []
++    await worker.aclose()
++
++
++@pytest.mark.asyncio
++async def test_worker_serializes_fifo_on_one_thread() -> None:
++    first_entered = Event()
++    release_first = Event()
++    order: list[str] = []
++    thread_ids: list[int] = []
++    worker = SerialWorker(lambda: None)
++
++    def first() -> str:
++        first_entered.set()
++        release_first.wait()
++        order.append("first")
++        thread_ids.append(get_ident())
++        return "one"
++
++    def second() -> str:
++        order.append("second")
++        thread_ids.append(get_ident())
++        return "two"
++
++    first_call = asyncio.create_task(worker.acall(first))
++    second_call: asyncio.Task[str] | None = None
++    try:
++        await _wait_for_thread_event(first_entered)
++        second_call = asyncio.create_task(worker.acall(second))
++        await asyncio.sleep(0)
++
++        assert not second_call.done()
++        release_first.set()
++        assert await asyncio.gather(first_call, second_call) == ["one", "two"]
++        assert order == ["first", "second"]
++        assert len(set(thread_ids)) == 1
++    finally:
++        release_first.set()
++        pending = [task for task in (first_call, second_call) if task is not None]
++        if pending:
++            await asyncio.gather(*pending, return_exceptions=True)
++        await worker.aclose()
++
++
++@pytest.mark.asyncio
++async def test_close_waits_for_admitted_job_and_seals_later_admission() -> None:
++    entered = Event()
++    release = Event()
++    events: list[str] = []
++    worker = SerialWorker(lambda: events.append("finalizer"))
++
++    def operation() -> None:
++        entered.set()
++        release.wait()
++        events.append("operation")
++
++    call = asyncio.create_task(worker.acall(operation))
++    close: asyncio.Task[None] | None = None
++    try:
++        await _wait_for_thread_event(entered)
++        close = asyncio.create_task(worker.aclose())
++        await asyncio.sleep(0)
++
++        with pytest.raises(RuntimeError, match="closed"):
++            await worker.acall(lambda: events.append("late"))
++        assert not close.done()
++        assert events == []
++
++        release.set()
++        await asyncio.gather(call, close)
++        assert events == ["operation", "finalizer"]
++    finally:
++        release.set()
++        await asyncio.gather(call, return_exceptions=True)
++        if close is None:
++            close = asyncio.create_task(worker.aclose())
++        await asyncio.gather(close, return_exceptions=True)
++
++
++@pytest.mark.asyncio
++async def test_concurrent_close_calls_share_one_finalizer() -> None:
++    finalizer_entered = Event()
++    release_finalizer = Event()
++    finalizer_calls = 0
++    finalizer_lock = Lock()
++
++    def finalizer() -> None:
++        nonlocal finalizer_calls
++        with finalizer_lock:
++            finalizer_calls += 1
++        finalizer_entered.set()
++        release_finalizer.wait()
++
++    worker = SerialWorker(finalizer)
++    first = asyncio.create_task(worker.aclose())
++    second: asyncio.Task[None] | None = None
++    try:
++        await _wait_for_thread_event(finalizer_entered)
++        second = asyncio.create_task(worker.aclose())
++        await asyncio.sleep(0)
++
++        assert not first.done()
++        assert not second.done()
++        release_finalizer.set()
++        await asyncio.gather(first, second)
++        assert finalizer_calls == 1
++    finally:
++        release_finalizer.set()
++        pending = [task for task in (first, second) if task is not None]
++        await asyncio.gather(*pending, return_exceptions=True)
++
++
++@pytest.mark.asyncio
++async def test_repeated_cancellation_during_finalizer_still_completes_shutdown() -> None:
++    finalizer_entered = Event()
++    release_finalizer = Event()
++    finalizer_finished = Event()
++    worker_thread: Thread | None = None
++
++    def finalizer() -> None:
++        nonlocal worker_thread
++        worker_thread = current_thread()
++        finalizer_entered.set()
++        release_finalizer.wait()
++        finalizer_finished.set()
++
++    worker = SerialWorker(finalizer)
++    close = asyncio.create_task(worker.aclose())
++    try:
++        await _wait_for_thread_event(finalizer_entered)
++        close.cancel("first close cancellation")
++        await asyncio.sleep(0)
++        close.cancel("second close cancellation")
++        await asyncio.sleep(0)
++
++        assert not close.done()
++        release_finalizer.set()
++        with pytest.raises(asyncio.CancelledError):
++            await close
++        assert finalizer_finished.is_set()
++        assert worker_thread is not None
++        assert not worker_thread.is_alive()
++    finally:
++        release_finalizer.set()
++        if not close.done():
++            with suppress(asyncio.CancelledError):
++                await close
++
++
++@pytest.mark.asyncio
++async def test_finalizer_failure_still_joins_worker_thread() -> None:
++    finalizer_error = RuntimeError("finalizer failed")
++    worker_thread: Thread | None = None
++
++    def finalizer() -> None:
++        nonlocal worker_thread
++        worker_thread = current_thread()
++        raise finalizer_error
++
++    worker = SerialWorker(finalizer)
++
++    with pytest.raises(RuntimeError, match="finalizer failed") as raised:
++        await worker.aclose()
++
++    assert raised.value is finalizer_error
++    assert worker_thread is not None
++    assert not worker_thread.is_alive()
++    with pytest.raises(RuntimeError, match="closed"):
++        await worker.acall(lambda: None)
++
++
++def test_reentrant_worker_calls_reject_instead_of_deadlocking() -> None:
++    worker = SerialWorker(lambda: None)
++
++    def capture(call: Callable[[], Any]) -> str:
++        with pytest.raises(RuntimeError, match="reentrant") as raised:
++            call()
++        return str(raised.value)
++
++    def operation() -> tuple[str, str, str]:
++        return (
++            capture(lambda: worker.call(lambda: None)),
++            capture(lambda: asyncio.run(worker.acall(lambda: None))),
++            capture(worker.close),
++        )
++
++    messages = worker.call(operation)
++    assert len(messages) == 3
++    worker.close()
++
++
++@pytest.mark.asyncio
++async def test_sync_call_and_close_reject_active_loop_before_execution() -> None:
++    effects: list[str] = []
++    worker = SerialWorker(lambda: effects.append("finalizer"))
++
++    with pytest.raises(RuntimeError, match="active event loop"):
++        worker.call(lambda: effects.append("operation"))
++    with pytest.raises(RuntimeError, match="active event loop"):
++        worker.close()
++
++    assert effects == []
++    assert await worker.acall(lambda: "ok") == "ok"
++    await worker.aclose()
++    assert effects == ["finalizer"]
+
+--- /dev/null	2026-09-20 10:22:52
++++ tests/integration/storage/test_release_receipt_async_lifetime.py	2026-09-20 10:21:08
+@@ -0,0 +1,297 @@
++from __future__ import annotations
++
++import asyncio
++from contextlib import suppress
++from threading import get_ident
++from typing import Any
++from uuid import uuid4
++
++import pytest
++
++from tests.acceptance.test_release_action_approval import (
++    APPROVED_AT,
++    _executed_release_authority,
++    _p1r0_draft,
++)
++
++
++def _hold_actual_proposal_reload(
++    state: Any,
++    monkeypatch: pytest.MonkeyPatch,
++) -> asyncio.Future[tuple[asyncio.AbstractEventLoop, asyncio.Event, int]]:
++    caller_loop = asyncio.get_running_loop()
++    started: asyncio.Future[tuple[asyncio.AbstractEventLoop, asyncio.Event, int]] = (
++        caller_loop.create_future()
++    )
++    actual_reload = state.verifier._proposals.reload_validated_in_uow
++
++    async def held_reload(uow: Any, proposal_id: Any) -> Any:
++        proposal = await actual_reload(uow, proposal_id)
++        worker_loop = asyncio.get_running_loop()
++        release = asyncio.Event()
++        worker_thread = get_ident()
++
++        def publish_started() -> None:
++            if not started.done():
++                started.set_result((worker_loop, release, worker_thread))
++
++        caller_loop.call_soon_threadsafe(publish_started)
++        await release.wait()
++        return proposal
++
++    monkeypatch.setattr(
++        state.verifier._proposals,
++        "reload_validated_in_uow",
++        held_reload,
++    )
++    return started
++
++
++@pytest.mark.asyncio
++async def test_cancelled_receipt_verification_drains_real_transaction(
++    migrated_database: Any,
++    monkeypatch: pytest.MonkeyPatch,
++) -> None:
++    state = await _executed_release_authority(migrated_database.engine, _p1r0_draft())
++    caller_loop = asyncio.get_running_loop()
++    caller_thread = get_ident()
++    started = _hold_actual_proposal_reload(state, monkeypatch)
++    verification = asyncio.create_task(
++        state.verifier.verify(
++            state.receipt.receipt_id,
++            state.proposal.validated.binding,
++            APPROVED_AT,
++        )
++    )
++    worker_loop: asyncio.AbstractEventLoop | None = None
++    release: asyncio.Event | None = None
++    try:
++        worker_loop, release, worker_thread = await asyncio.wait_for(
++            asyncio.shield(started),
++            timeout=2,
++        )
++        runner = state.verifier._runner
++        assert runner is not None
++        assert worker_loop is runner.get_loop()
++        assert worker_loop is not caller_loop
++        assert worker_thread != caller_thread
++        assert state.environment.factory._active_owner is not None
++
++        verification.cancel("first receipt cancellation")
++        await asyncio.sleep(0)
++        verification.cancel("second receipt cancellation")
++        await asyncio.sleep(0)
++
++        assert not verification.done()
++        assert state.environment.factory._active_owner is not None
++        worker_loop.call_soon_threadsafe(release.set)
++        with pytest.raises(asyncio.CancelledError):
++            await verification
++        assert verification.cancelled()
++        assert state.environment.factory._active_owner is None
++
++        await state.verifier.aclose()
++        assert state.environment.factory._closed
++        assert state.verifier._runner is None
++    finally:
++        if worker_loop is not None and not worker_loop.is_closed() and release is not None:
++            worker_loop.call_soon_threadsafe(release.set)
++        if not verification.done():
++            verification.cancel()
++            with suppress(asyncio.CancelledError, Exception):
++                await verification
++        if not state.environment.factory._closed:
++            with suppress(asyncio.CancelledError, Exception):
++                await state.verifier.aclose()
++
++
++@pytest.mark.asyncio
++async def test_concurrent_receipt_close_waits_for_admitted_verification(
++    migrated_database: Any,
++    monkeypatch: pytest.MonkeyPatch,
++) -> None:
++    state = await _executed_release_authority(migrated_database.engine, _p1r0_draft())
++    started = _hold_actual_proposal_reload(state, monkeypatch)
++    verification = asyncio.create_task(
++        state.verifier.verify(
++            state.receipt.receipt_id,
++            state.proposal.validated.binding,
++            APPROVED_AT,
++        )
++    )
++    closure: asyncio.Task[None] | None = None
++    worker_loop: asyncio.AbstractEventLoop | None = None
++    release: asyncio.Event | None = None
++    try:
++        worker_loop, release, _ = await asyncio.wait_for(
++            asyncio.shield(started),
++            timeout=2,
++        )
++        closure = asyncio.create_task(state.verifier.aclose())
++        await asyncio.sleep(0)
++
++        assert not verification.done()
++        assert not closure.done()
++        with pytest.raises(PermissionError, match="release action receipt"):
++            await state.verifier.verify(
++                state.receipt.receipt_id,
++                state.proposal.validated.binding,
++                APPROVED_AT,
++            )
++
++        worker_loop.call_soon_threadsafe(release.set)
++        auth = await verification
++        await closure
++        assert auth.binding == state.proposal.validated.binding
++        assert state.environment.factory._active_owner is None
++        assert state.environment.factory._closed
++        assert state.verifier._runner is None
++    finally:
++        if worker_loop is not None and not worker_loop.is_closed() and release is not None:
++            worker_loop.call_soon_threadsafe(release.set)
++        await asyncio.gather(verification, return_exceptions=True)
++        if closure is not None:
++            await asyncio.gather(closure, return_exceptions=True)
++        if not state.environment.factory._closed:
++            with suppress(asyncio.CancelledError, Exception):
++                await state.verifier.aclose()
++
++
++def test_sync_then_async_receipt_verification_retains_worker_and_runner(
++    migrated_database: Any,
++    monkeypatch: pytest.MonkeyPatch,
++) -> None:
++    state = asyncio.run(_executed_release_authority(migrated_database.engine, _p1r0_draft()))
++    verification_threads: list[int] = []
++    verification_loops: list[asyncio.AbstractEventLoop] = []
++    actual_verify = state.verifier._verify
++
++    async def traced_verify(*args: Any, **kwargs: Any) -> Any:
++        verification_threads.append(get_ident())
++        verification_loops.append(asyncio.get_running_loop())
++        return await actual_verify(*args, **kwargs)
++
++    monkeypatch.setattr(state.verifier, "_verify", traced_verify)
++    try:
++        sync_auth = state.verifier.verify_owner(
++            state.receipt.receipt_id,
++            state.proposal.validated.binding,
++            APPROVED_AT,
++        )
++        runner = state.verifier._runner
++        assert runner is not None
++        async_auth = asyncio.run(
++            state.verifier.verify(
++                state.receipt.receipt_id,
++                state.proposal.validated.binding,
++                APPROVED_AT,
++            )
++        )
++
++        assert sync_auth.binding == async_auth.binding
++        assert state.verifier._runner is runner
++        assert verification_loops == [runner.get_loop(), runner.get_loop()]
++        assert len(set(verification_threads)) == 1
++    finally:
++        state.verifier.close()
++    assert state.environment.factory._closed
++
++
++@pytest.mark.asyncio
++async def test_async_denial_does_not_abandon_receipt_worker(
++    migrated_database: Any,
++) -> None:
++    state = await _executed_release_authority(migrated_database.engine, _p1r0_draft())
++    try:
++        with pytest.raises(PermissionError, match="release action receipt"):
++            await state.verifier.verify(
++                uuid4(),
++                state.proposal.validated.binding,
++                APPROVED_AT,
++            )
++
++        auth = await state.verifier.verify(
++            state.receipt.receipt_id,
++            state.proposal.validated.binding,
++            APPROVED_AT,
++        )
++        assert auth.binding == state.proposal.validated.binding
++    finally:
++        await state.verifier.aclose()
++    assert state.environment.factory._closed
++    assert state.verifier._runner is None
++
++
++@pytest.mark.asyncio
++async def test_unused_receipt_close_owns_factory_on_worker(
++    migrated_database: Any,
++    monkeypatch: pytest.MonkeyPatch,
++) -> None:
++    state = await _executed_release_authority(migrated_database.engine, _p1r0_draft())
++    caller_loop = asyncio.get_running_loop()
++    caller_thread = get_ident()
++    close_owners: list[tuple[asyncio.AbstractEventLoop, int]] = []
++    actual_close = state.environment.factory.aclose
++
++    async def traced_close() -> None:
++        close_owners.append((asyncio.get_running_loop(), get_ident()))
++        await actual_close()
++
++    monkeypatch.setattr(state.environment.factory, "aclose", traced_close)
++    assert state.verifier._runner is None
++
++    await state.verifier.aclose()
++
++    assert len(close_owners) == 1
++    worker_loop, worker_thread = close_owners[0]
++    assert worker_loop is not caller_loop
++    assert worker_thread != caller_thread
++    assert state.environment.factory._closed
++    assert state.verifier._runner is None
++
++
++@pytest.mark.asyncio
++async def test_factory_close_failure_still_closes_runner_and_retains_secondary(
++    migrated_database: Any,
++    monkeypatch: pytest.MonkeyPatch,
++) -> None:
++    state = await _executed_release_authority(migrated_database.engine, _p1r0_draft())
++    await state.verifier.verify(
++        state.receipt.receipt_id,
++        state.proposal.validated.binding,
++        APPROVED_AT,
++    )
++    runner = state.verifier._runner
++    assert runner is not None
++    runner_loop = runner.get_loop()
++    factory_error = RuntimeError("synthetic factory close failure")
++    runner_error = RuntimeError("synthetic runner close failure")
++    actual_factory_close = state.environment.factory.aclose
++    actual_runner_close = asyncio.Runner.close
++    runner_close_calls: list[asyncio.Runner] = []
++
++    async def close_factory_then_fail() -> None:
++        await actual_factory_close()
++        raise factory_error
++
++    def close_runner_then_fail(target: asyncio.Runner) -> None:
++        runner_close_calls.append(target)
++        actual_runner_close(target)
++        raise runner_error
++
++    monkeypatch.setattr(state.environment.factory, "aclose", close_factory_then_fail)
++    try:
++        with monkeypatch.context() as runner_patch:
++            runner_patch.setattr(asyncio.Runner, "close", close_runner_then_fail)
++            with pytest.raises(RuntimeError, match="factory close failure") as raised:
++                await state.verifier.aclose()
++
++        assert raised.value is factory_error
++        assert raised.value.__cause__ is runner_error
++        assert runner_close_calls == [runner]
++        assert runner_loop.is_closed()
++        assert state.environment.factory._closed
++        assert state.verifier._runner is None
++    finally:
++        if not runner_loop.is_closed():
++            await asyncio.to_thread(actual_runner_close, runner)

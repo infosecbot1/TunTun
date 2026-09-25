@@ -1,0 +1,531 @@
+diff --git a/.superpowers/sdd/owner-approval-history-metadata-before/apps/core/src/tuntun_core/services/actions/approval_evidence.py b/apps/core/src/tuntun_core/services/actions/approval_evidence.py
+index 50e7105..2a78003 100644
+--- a/.superpowers/sdd/owner-approval-history-metadata-before/apps/core/src/tuntun_core/services/actions/approval_evidence.py
++++ b/apps/core/src/tuntun_core/services/actions/approval_evidence.py
+@@ -131,6 +131,10 @@ class ApprovalRequestEvidence:
+     memory_request: ApprovalRequestKey | None
+     memory_link_kind: Literal["reference", "intended_stage"] | None
+     memory_draft_commitment: CommitmentValue | None
++    memory_target_version: int | None
++    memory_source_sensitivity: (
++        Literal["public", "household", "personal", "sensitive", "restricted"] | None
++    )
+ 
+     def __post_init__(self) -> None:
+         _exact(self.key, ApprovalRequestKey)
+@@ -161,6 +165,19 @@ class ApprovalRequestEvidence:
+         if self.memory_request is not None:
+             _exact(self.memory_request, ApprovalRequestKey)
+         if self.key.namespace == "memory":
++            bands = {
++                "public": "low",
++                "household": "moderate",
++                "personal": "moderate",
++                "sensitive": "high",
++                "restricted": "restricted",
++            }
++            _literal(self.memory_source_sensitivity, tuple(bands))
++            _require(self.sensitivity == bands[cast(str, self.memory_source_sensitivity)])
++            if self.action == "memory.create":
++                _require(self.memory_target_version is None)
++            else:
++                _integer(self.memory_target_version, 1)
+             _require(
+                 self.actor_subject_id is not None
+                 and self.actor_subject_id == self.target_subject_id
+@@ -184,6 +201,7 @@ class ApprovalRequestEvidence:
+                 and self.memory_draft_commitment is not None
+             )
+             return
++        _require(self.memory_target_version is None and self.memory_source_sensitivity is None)
+         if self.actor_subject_id is None:
+             _require(self.actor_authority_generation is None)
+         else:
+@@ -236,6 +254,7 @@ class ApprovalDecisionEvidence:
+     cause: Literal["accepted_action", "memory_decision"]
+     actor_subject_id: UUID | None
+     reviewed_at: datetime
++    grant_consumed_at: datetime
+     grant_id: UUID
+     decision_action_id: UUID
+     claim_id: UUID | None
+@@ -247,6 +266,10 @@ class ApprovalDecisionEvidence:
+         _literal(self.cause, ("accepted_action", "memory_decision"))
+         _require((self.cause == "accepted_action") == (self.key.namespace == "action"))
+         _time(self.reviewed_at)
++        _time(self.grant_consumed_at)
++        _require(self.grant_consumed_at <= self.reviewed_at)
++        if self.cause == "accepted_action":
++            _require(self.grant_consumed_at == self.reviewed_at)
+         for value in (self.grant_id, self.decision_action_id):
+             _exact(value, UUID)
+         for optional_id in (self.claim_id, self.receipt_id):
+@@ -427,7 +450,13 @@ def _decode(cls: type[Any], value: Any) -> Any:
+                     parsed = UUID(item)
+                     _require(str(parsed) == item)
+                     item = parsed
+-            elif name in ("created_at", "expires_at", "reviewed_at", "closed_at"):
++            elif name in (
++                "created_at",
++                "expires_at",
++                "reviewed_at",
++                "grant_consumed_at",
++                "closed_at",
++            ):
+                 item = parse_utc_storage(item)
+             elif name == "required_assurance":
+                 _require(type(item) is str)
+diff --git a/.superpowers/sdd/owner-approval-history-metadata-before/apps/core/src/tuntun_core/services/actions/proposals.py b/apps/core/src/tuntun_core/services/actions/proposals.py
+index f14029c..b898b3e 100644
+--- a/.superpowers/sdd/owner-approval-history-metadata-before/apps/core/src/tuntun_core/services/actions/proposals.py
++++ b/apps/core/src/tuntun_core/services/actions/proposals.py
+@@ -551,6 +551,8 @@ class ActionProposalService:
+             memory_request=memory_request,
+             memory_link_kind=link,
+             memory_draft_commitment=memory_commitment,
++            memory_target_version=None,
++            memory_source_sensitivity=None,
+         )
+ 
+     async def reload_validated_in_uow(
+diff --git a/.superpowers/sdd/owner-approval-history-metadata-before/apps/core/src/tuntun_core/adapters/sqlcipher/local_memory.py b/apps/core/src/tuntun_core/adapters/sqlcipher/local_memory.py
+index 469b442..7f00310 100644
+--- a/.superpowers/sdd/owner-approval-history-metadata-before/apps/core/src/tuntun_core/adapters/sqlcipher/local_memory.py
++++ b/apps/core/src/tuntun_core/adapters/sqlcipher/local_memory.py
+@@ -342,6 +342,8 @@ class LocalMemoryProposalService:
+             memory_request=None,
+             memory_link_kind=None,
+             memory_draft_commitment=self._approval_commitments.commit_memory_draft(draft),
++            memory_target_version=draft.expected_version,
++            memory_source_sensitivity=draft.sensitivity.value,
+         )
+ 
+     async def decide(
+diff --git a/.superpowers/sdd/owner-approval-history-metadata-before/apps/core/src/tuntun_core/adapters/sqlcipher/approval_evidence.py b/apps/core/src/tuntun_core/adapters/sqlcipher/approval_evidence.py
+index dfc4879..2d7236b 100644
+--- a/.superpowers/sdd/owner-approval-history-metadata-before/apps/core/src/tuntun_core/adapters/sqlcipher/approval_evidence.py
++++ b/apps/core/src/tuntun_core/adapters/sqlcipher/approval_evidence.py
+@@ -30,7 +30,7 @@ _ACTION_COLUMNS = (
+ _MEMORY_COLUMNS = (
+     "proposal_id AS request_id,proposal_version,household_id,subject_id,actor_subject_id,"
+     "session_id,turn_id,idempotency_key,target_memory_id,created_at,expires_at,operation,"
+-    "sensitivity,status,approval_evidence_format"
++    "sensitivity,expected_memory_version,status,approval_evidence_format"
+ )
+ 
+ 
+@@ -154,6 +154,11 @@ class ApprovalEvidenceRepository:
+             _require(parent["actor_subject_id"] == parent["subject_id"])
+             _require(parent["operation"] in ("create", "replace", "delete"))
+             _require((parent["target_memory_id"] is None) == (parent["operation"] == "create"))
++            target_version = parent["expected_memory_version"]
++            if parent["operation"] == "create":
++                _require(target_version is None)
++            else:
++                _require(type(target_version) is int and target_version >= 1)
+             _require(parent["status"] in ("pending", "approved", "rejected", "expired"))
+             _text(parent["sensitivity"], 32)
+             Sensitivity(cast(str, parent["sensitivity"]))
+@@ -190,6 +195,8 @@ class ApprovalEvidenceRepository:
+                 actor_subject_id=str(value.actor_subject_id),
+                 operation=value.action.removeprefix("memory."),
+                 target_memory_id=None if value.resource_id is None else str(value.resource_id),
++                expected_memory_version=value.memory_target_version,
++                sensitivity=value.memory_source_sensitivity,
+             )
+             sensitivity = {
+                 "public": "low",
+diff --git a/.superpowers/sdd/owner-approval-history-metadata-before/apps/core/src/tuntun_core/adapters/sqlcipher/owner_approval_history.py b/apps/core/src/tuntun_core/adapters/sqlcipher/owner_approval_history.py
+index b653c08..12b4f44 100644
+--- a/.superpowers/sdd/owner-approval-history-metadata-before/apps/core/src/tuntun_core/adapters/sqlcipher/owner_approval_history.py
++++ b/apps/core/src/tuntun_core/adapters/sqlcipher/owner_approval_history.py
+@@ -2,6 +2,7 @@
+ 
+ from __future__ import annotations
+ 
++import base64
+ from collections.abc import Callable
+ from dataclasses import dataclass
+ from datetime import datetime, timedelta
+@@ -135,6 +136,8 @@ _SCHEMAS: dict[str, dict[str, _Check]] = {
+             "recovery_verified",
+         ),
+         "policy_version": _text(128),
++        "parameter_commitment_key_id": _text(),
++        "parameter_commitment_hmac": _bytes,
+         "created_at": _time,
+         "expires_at": _time,
+         "status": _enum("pending", "executed", "expired"),
+@@ -215,6 +218,13 @@ _SCHEMAS: dict[str, dict[str, _Check]] = {
+ 
+ def _source_shape(table: str, values: dict[str, HistoryScalar]) -> None:
+     if table == "action":
++        mac = values["parameter_commitment_hmac"]
++        _require(type(mac) is bytes and len(mac) == 32)
++        CommitmentValue(
++            "HMAC-SHA-256",
++            cast(str, values["parameter_commitment_key_id"]),
++            base64.b64encode(cast(bytes, mac)).decode("ascii"),
++        )
+         _require(
+             (values["actor_subject_id"] is None) == (values["actor_authority_generation"] is None)
+         )
+diff --git a/.superpowers/sdd/owner-approval-history-metadata-before/tests/unit/actions/test_approval_evidence.py b/tests/unit/actions/test_approval_evidence.py
+index 8f7446c..4cc54b9 100644
+--- a/.superpowers/sdd/owner-approval-history-metadata-before/tests/unit/actions/test_approval_evidence.py
++++ b/tests/unit/actions/test_approval_evidence.py
+@@ -90,6 +90,8 @@ def request():
+         memory_request=None,
+         memory_link_kind=None,
+         memory_draft_commitment=None,
++        memory_target_version=None,
++        memory_source_sensitivity=None,
+     )
+ 
+ 
+@@ -102,6 +104,7 @@ def decision():
+         "accepted_action",
+         UUID(int=3),
+         NOW,
++        NOW,
+         UUID(int=8),
+         UUID(int=0),
+         None,
+@@ -164,6 +167,7 @@ def memory():
+         sensitivity="moderate",
+         direct_target_count=1,
+         memory_draft_commitment=signer().commit_memory_draft(draft()),
++        memory_source_sensitivity="personal",
+     )
+ 
+ 
+@@ -650,7 +654,12 @@ def test_commitment_key_material_requires_alphanumeric_prefix(prefix):
+     [("memory.create", None), ("memory.replace", UUID(int=90)), ("memory.delete", UUID(int=90))],
+ )
+ def test_underlying_memory_exact_operation_target_positive(action, target):
+-    value = replace(memory(), action=action, resource_id=target)
++    value = replace(
++        memory(),
++        action=action,
++        resource_id=target,
++        memory_target_version=None if action == "memory.create" else 1,
++    )
+     assert signer().open_request(signer().seal_request(value)) == value
+ 
+ 
+@@ -773,3 +782,190 @@ def test_generation_nonexact_and_frozen_bypass_revalidated():
+     value = request()
+     object.__setattr__(value, "actor_authority_generation", 2**63 - 1)
+     assert signer().open_request(signer().seal_request(value)) == value
++
++
++@pytest.mark.parametrize(
++    "raw,band",
++    [
++        ("public", "low"),
++        ("household", "moderate"),
++        ("personal", "moderate"),
++        ("sensitive", "high"),
++        ("restricted", "restricted"),
++    ],
++)
++def test_raw_memory_sensitivity_is_mandatory_and_matches_band(raw, band):
++    value = replace(memory(), memory_source_sensitivity=raw, sensitivity=band)
++    assert signer().open_request(signer().seal_request(value)) == value
++    with pytest.raises(ERRORS):
++        replace(value, sensitivity="unavailable")
++    with pytest.raises(ERRORS):
++        replace(value, memory_source_sensitivity=None)
++
++
++@pytest.mark.parametrize(
++    "changes",
++    [
++        {"memory_target_version": 1},
++        {"memory_source_sensitivity": "personal"},
++    ],
++)
++def test_actions_cannot_acquire_underlying_memory_metadata(changes):
++    with pytest.raises(ERRORS):
++        replace(request(), **changes)
++
++
++@pytest.mark.parametrize(
++    "changes",
++    [
++        {"memory_target_version": 1},
++        {"memory_source_sensitivity": "unknown"},
++        {"memory_source_sensitivity": b"personal"},
++        {"memory_source_sensitivity": "public"},
++    ],
++)
++def test_memory_metadata_constructor_and_authenticated_shape_reject_mismatch(changes):
++    with pytest.raises(ERRORS):
++        replace(memory(), **changes)
++    if all(type(value) is not bytes for value in changes.values()):
++        doc = json.loads(signer().seal_request(memory()).payload)
++        doc["payload"].update(changes)
++        with pytest.raises(ERRORS):
++            signer().open_request(reseal(canonical_mapping_bytes(doc)))
++
++
++@pytest.mark.parametrize("version", [1, 2**53 - 1])
++@pytest.mark.parametrize("operation", ["replace", "delete"])
++def test_memory_target_version_roundtrip_and_full_draft_identity(version, operation):
++    data = draft().model_dump(mode="python") | {
++        "operation": operation,
++        "target_memory_id": UUID(int=90),
++        "expected_version": version,
++    }
++    if operation == "delete":
++        data.update(content=None, audience=None)
++    original = MemoryProposalDraft.model_validate(data)
++    before = original.model_dump(mode="python")
++    identity = signer().commit_memory_draft(original)
++    dumped = original.model_dump(mode="json")
++    expected = primitive().commit_private(
++        "owner.approval.memory-draft.identity.v1",
++        canonical_mapping_bytes(dict(format=1, proposal_version=1, draft=dumped)),
++    )
++    assert identity == CommitmentValue(expected.algorithm, expected.key_id, expected.value_b64)
++    assert original.model_dump(mode="python") == before
++    value = replace(
++        memory(),
++        action=f"memory.{operation}",
++        resource_id=UUID(int=90),
++        memory_target_version=version,
++        memory_draft_commitment=identity,
++    )
++    sealed = signer().seal_request(value)
++    assert signer().open_request(sealed) == value
++    assert json.loads(sealed.payload)["payload"]["memory_target_version"] == version
++
++
++@pytest.mark.parametrize("version", [2**53, 2**63 - 1])
++def test_unsafe_target_version_is_rejected_by_evidence_contract_and_draft_revalidation(version):
++    data = draft().model_dump(mode="python") | {
++        "operation": "replace",
++        "target_memory_id": UUID(int=90),
++        "expected_version": version,
++    }
++    with pytest.raises(ValueError):
++        MemoryProposalDraft.model_validate(data)
++    valid = MemoryProposalDraft.model_validate(data | {"expected_version": 1})
++    forged = valid.model_copy(update={"expected_version": version})
++    with pytest.raises(ERRORS):
++        signer().commit_memory_draft(forged)
++    with pytest.raises(ERRORS):
++        replace(
++            memory(),
++            action="memory.replace",
++            resource_id=UUID(int=90),
++            memory_target_version=version,
++        )
++
++
++@pytest.mark.parametrize(
++    "wire",
++    [
++        "1",
++        str(2**53 - 1),
++        "09007199254740992",
++        "+9007199254740992",
++        " 9007199254740992",
++        "9007199254740992 ",
++        "9.007199254740992e15",
++        "９００７１９９２５４７４０９９２",
++        "-9007199254740992",
++        "",
++        2**53,
++        True,
++        1.0,
++    ],
++)
++def test_authenticated_target_version_noncanonical_wire_rejected(wire):
++    value = replace(
++        memory(), action="memory.replace", resource_id=UUID(int=90), memory_target_version=1
++    )
++    doc = json.loads(signer().seal_request(value).payload)
++    doc["payload"]["memory_target_version"] = wire
++    with pytest.raises(ERRORS):
++        signer().open_request(
++            reseal(json.dumps(doc, sort_keys=True, separators=(",", ":")).encode())
++        )
++
++
++@pytest.mark.parametrize("version", [None, True, 0, -1, 1.0, "1"])
++def test_target_version_domain_is_exact_positive_for_replace_delete(version):
++    for operation in ("replace", "delete"):
++        with pytest.raises(ERRORS):
++            replace(
++                memory(),
++                action=f"memory.{operation}",
++                resource_id=UUID(int=90),
++                memory_target_version=version,
++            )
++
++
++@pytest.mark.parametrize(
++    "kind,field",
++    [
++        ("request", "memory_target_version"),
++        ("request", "memory_source_sensitivity"),
++        ("decision", "grant_consumed_at"),
++    ],
++)
++def test_new_signed_members_have_no_legacy_default(kind, field):
++    value = request() if kind == "request" else decision()
++    sealed = getattr(signer(), f"seal_{kind}")(value)
++    doc = json.loads(sealed.payload)
++    del doc["payload"][field]
++    with pytest.raises(ERRORS):
++        getattr(signer(), f"open_{kind}")(reseal(canonical_mapping_bytes(doc), kind))
++
++
++def test_memory_transition_time_is_distinct_from_original_consumed_grant_time():
++    value = replace(
++        decision(),
++        key=memory().key,
++        cause="memory_decision",
++        reviewed_at=NOW + timedelta(seconds=1),
++        grant_consumed_at=NOW,
++    )
++    assert signer().open_decision(signer().seal_decision(value)) == value
++    with pytest.raises(ERRORS):
++        replace(value, grant_consumed_at=value.reviewed_at + timedelta(microseconds=1))
++    with pytest.raises(ERRORS):
++        replace(decision(), grant_consumed_at=NOW - timedelta(microseconds=1))
++
++
++@pytest.mark.parametrize(
++    "stamp",
++    [NOW.replace(tzinfo=None), NOW.isoformat(), NOW.astimezone(timezone(timedelta(hours=1)))],
++)
++def test_original_grant_time_is_exact_utc(stamp):
++    with pytest.raises(ERRORS):
++        replace(decision(), grant_consumed_at=stamp)
+diff --git a/.superpowers/sdd/owner-approval-history-metadata-before/tests/integration/storage/test_owner_approval_evidence_producers.py b/tests/integration/storage/test_owner_approval_evidence_producers.py
+index 9def168..17e9f01 100644
+--- a/.superpowers/sdd/owner-approval-history-metadata-before/tests/integration/storage/test_owner_approval_evidence_producers.py
++++ b/tests/integration/storage/test_owner_approval_evidence_producers.py
+@@ -270,6 +270,7 @@ async def test_real_production_five_kinds_capture_selected_rule_and_scope(
+     assert value.resource_id == draft.resource_id
+     assert value.created_at == staged.created_at and value.expires_at == draft.expires_at
+     assert value.sensitivity == "unavailable" and value.storage_impact == "unavailable"
++    assert value.memory_target_version is None and value.memory_source_sensitivity is None
+ 
+ 
+ @pytest.mark.asyncio
+@@ -287,7 +288,10 @@ async def test_real_underlying_memory_records_exact_facts_and_full_draft(product
+         )
+     result = await production.runtime.memory_proposals.stage(draft, context)
+     assert result.status == "pending"
+-    value = _open(await _sealed(production, "memory", draft.proposal_id))
++    sealed = await _sealed(production, "memory", draft.proposal_id)
++    value = _open(sealed)
++    metadata = json.loads(sealed[0])["payload"]
++    assert not {"content", "reason", "audience", "draft", "source_receipt_ids"} & metadata.keys()
+     assert value.key == ApprovalRequestKey("memory", draft.proposal_id, 1)
+     assert value.action == f"memory.{operation}" and value.actor_subject_id == production.actor
+     assert (
+@@ -296,9 +300,58 @@ async def test_real_underlying_memory_records_exact_facts_and_full_draft(product
+     assert value.required_assurance is None and value.policy_digest is None
+     assert value.risk == value.storage_impact == "unavailable"
+     assert value.sensitivity == "moderate" and value.direct_target_count == 1
++    assert value.memory_target_version == draft.expected_version
++    assert value.memory_source_sensitivity == draft.sensitivity.value
+     assert value.memory_draft_commitment == _signer().commit_memory_draft(draft)
+ 
+ 
++@pytest.mark.asyncio
++@pytest.mark.parametrize("operation", ("create", "replace", "delete"))
++async def test_retained_memory_metadata_drift_is_rejected(production, operation):
++    context = _context_for(production)
++    draft = _memory(production, context, operation)
++    if operation != "create":
++        await production.runtime.memory_proposals._repository.create(
++            _approved_memory(
++                memory_id=draft.target_memory_id,
++                household_id=production.household,
++                subject_id=production.actor,
++            )
++        )
++    await production.runtime.memory_proposals.stage(draft, context)
++    repository = ApprovalEvidenceRepository(commitments=_signer())
++    async with production.factory() as uow:
++        try:
++            if operation == "create":
++                await uow.run_sync(
++                    lambda tx: (
++                        tx.exec_driver_sql(
++                            "UPDATE memory_proposals SET sensitivity='household' "
++                            "WHERE proposal_id=?",
++                            (str(draft.proposal_id),),
++                        ).rowcount
++                    )
++                )
++            else:
++                await uow.run_sync(
++                    lambda tx: (
++                        tx.exec_driver_sql(
++                            "UPDATE memory_proposals SET expected_memory_version=? "
++                            "WHERE proposal_id=?",
++                            (draft.expected_version + 1, str(draft.proposal_id)),
++                        ).rowcount
++                    )
++                )
++            with pytest.raises(ValueError):
++                await repository.require_existing_request_in_uow(
++                    uow,
++                    key=ApprovalRequestKey("memory", draft.proposal_id, 1),
++                    household_id=production.household,
++                )
++        finally:
++            await uow.rollback()
++
++
+ @pytest.mark.asyncio
+ @pytest.mark.parametrize(
+     "action", ("memory.approve", "memory.edit_approve", "memory.reject", "memory.expire")
+diff --git a/.superpowers/sdd/owner-approval-history-metadata-before/tests/unit/api/test_owner_approval_history_snapshot.py b/tests/unit/api/test_owner_approval_history_snapshot.py
+index 93049c9..5c8997d 100644
+--- a/.superpowers/sdd/owner-approval-history-metadata-before/tests/unit/api/test_owner_approval_history_snapshot.py
++++ b/tests/unit/api/test_owner_approval_history_snapshot.py
+@@ -54,6 +54,8 @@ def _fields(table: str) -> dict[str, object]:
+             action="memory.approve",
+             required_assurance="passkey_verified",
+             policy_version="phase1-v1",
++            parameter_commitment_key_id="test-key-v1",
++            parameter_commitment_hmac=b"p" * 32,
+             created_at=NOW,
+             expires_at=LATER,
+             status="pending",
+@@ -581,3 +583,28 @@ def test_output_tuple_layers_are_fresh_without_changing_immutable_scalar_values(
+     for normalized, original in zip(result.rows[0].fields, raw[1], strict=True):
+         assert normalized is not original
+         assert normalized == original
++
++
++@pytest.mark.parametrize(
++    "changes",
++    (
++        {"parameter_commitment_key_id": "short"},
++        {"parameter_commitment_key_id": ".invalid-key"},
++        {"parameter_commitment_key_id": b"test-key-v1"},
++        {"parameter_commitment_hmac": b"p" * 31},
++        {"parameter_commitment_hmac": b"p" * 33},
++        {"parameter_commitment_hmac": bytearray(b"p" * 32)},
++        {"parameter_commitment_hmac": "p" * 32},
++    ),
++)
++def test_action_parameter_commitment_has_exact_existing_envelope_grammar(changes):
++    with pytest.raises(INVALID):
++        _normalize(_row("action", **changes))
++
++
++@pytest.mark.parametrize("field", ("parameter_commitment_key_id", "parameter_commitment_hmac"))
++def test_action_parameter_commitment_fields_cannot_be_omitted(field):
++    fields = _fields("action")
++    del fields[field]
++    with pytest.raises(INVALID):
++        _normalize(("action", tuple(fields.items())))

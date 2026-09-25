@@ -1,0 +1,27 @@
+{
+  "command": "env TMPDIR=/private/tmp .venv/bin/python -m pytest -q -p no:cacheprovider tests/contract/test_dependency_direction.py --tb=long -vv",
+  "start": {
+    "chunk_id": "9e50e5",
+    "wall_time_seconds": 1.00140025,
+    "session_id": 99001,
+    "original_token_count": 0,
+    "output": ""
+  },
+  "final": {
+    "chunk_id": "983b65",
+    "wall_time_seconds": 0.000010292,
+    "exit_code": 1,
+    "original_token_count": 785,
+    "output": "============================= test session starts ==============================\nplatform darwin -- Python 3.12.14, pytest-8.4.2, pluggy-1.6.0 -- /Users/smishra9/Applications/funProj/Projec_TunTun/Project_TunTun/.worktrees/live-cloud-production-composition/.venv/bin/python\nhypothesis profile 'default'\nrootdir: /Users/smishra9/Applications/funProj/Projec_TunTun/Project_TunTun/.worktrees/live-cloud-production-composition\nconfigfile: pyproject.toml\nplugins: langsmith-0.12.1, asyncio-1.4.0, cov-6.3.0, anyio-4.14.2, respx-0.23.1, hypothesis-6.165.10\nasyncio: mode=Mode.STRICT, debug=False, asyncio_default_fixture_loop_scope=None, asyncio_default_test_loop_scope=function\ncollecting ... collected 2 items\n\ntests/contract/test_dependency_direction.py::test_adapter_import_detector_covers_absolute_and_relative_forms PASSED [ 50%]\ntests/contract/test_dependency_direction.py::test_domain_services_and_workflows_do_not_import_adapters FAILED [100%]\n\n=================================== FAILURES ===================================\n__________ test_domain_services_and_workflows_do_not_import_adapters ___________\n\n    def test_domain_services_and_workflows_do_not_import_adapters() -> None:\n        root = Path(\"apps/core/src/tuntun_core\")\n        assert root.is_dir()\n        violations: list[str] = []\n        for area in (\"domain\", \"services\", \"workflows\"):\n            area_root = root / area\n            for path in area_root.rglob(\"*.py\") if area_root.is_dir() else ():\n                for target in _adapter_imports(path, root):\n                    violations.append(f\"{path}: {target}\")\n>       assert violations == []\nE       AssertionError: assert ['apps/core/s...archRouteKey'] == []\nE         \nE         Left contains 6 more items, first extra item: 'apps/core/src/tuntun_core/services/search/two_pass.py: tuntun_core.adapters.sqlcipher.search_status_repository'\nE         \nE         Full diff:\nE         - []\nE         + [\nE         +     'apps/core/src/tuntun_core/services/search/two_pass.py: '...\nE         \nE         ...Full output truncated (12 lines hidden), use '-vv' to show\n\ntests/contract/test_dependency_direction.py:80: AssertionError\n=============================== warnings summary ===============================\n.venv/lib/python3.12/site-packages/langgraph/checkpoint/base/__init__.py:17\n  /Users/smishra9/Applications/funProj/Projec_TunTun/Project_TunTun/.worktrees/live-cloud-production-composition/.venv/lib/python3.12/site-packages/langgraph/checkpoint/base/__init__.py:17: LangChainPendingDeprecationWarning: The default value of `allowed_objects` will change in a future version. Pass an explicit value (e.g., allowed_objects='messages' or allowed_objects='core') to suppress this warning.\n    from langgraph.checkpoint.serde.jsonplus import JsonPlusSerializer\n\n-- Docs: https://docs.pytest.org/en/stable/how-to/capture-warnings.html\n=========================== short test summary info ============================\nFAILED tests/contract/test_dependency_direction.py::test_domain_services_and_workflows_do_not_import_adapters\n==================== 1 failed, 1 passed, 1 warning in 0.77s ====================\n"
+  },
+  "details": {
+    "command": "env TMPDIR=/private/tmp .venv/bin/python -c 'from pathlib import Path; from tests.contract.test_dependency_direction import _adapter_imports; root=Path(\"apps/core/src/tuntun_core\"); print(\"\\n\".join(f\"{path}: {target}\" for area in (\"domain\", \"services\", \"workflows\") for path in (root/area).rglob(\"*.py\") for target in _adapter_imports(path, root)))'",
+    "result": {
+      "chunk_id": "aaad4c",
+      "wall_time_seconds": 0.775707833,
+      "exit_code": 0,
+      "original_token_count": 189,
+      "output": "apps/core/src/tuntun_core/services/search/two_pass.py: tuntun_core.adapters.sqlcipher.search_status_repository\napps/core/src/tuntun_core/services/search/two_pass.py: tuntun_core.adapters.sqlcipher.search_status_repository.SearchStatusTransitionEvent\napps/core/src/tuntun_core/services/search/workflow.py: tuntun_core.adapters.sqlcipher.search_status_repository\napps/core/src/tuntun_core/services/search/workflow.py: tuntun_core.adapters.sqlcipher.search_status_repository.SearchStatusTransitionEvent\napps/core/src/tuntun_core/services/search/status_writes.py: tuntun_core.adapters.sqlcipher.search_status_repository\napps/core/src/tuntun_core/services/search/status_writes.py: tuntun_core.adapters.sqlcipher.search_status_repository.LegacySearchRouteKey\n"
+    }
+  }
+}

@@ -1,0 +1,25 @@
+{
+  "red": {
+    "chunk_id": "0b9c94",
+    "wall_time_seconds": 0.3659265,
+    "exit_code": 1,
+    "original_token_count": 76,
+    "output": "Traceback (most recent call last):\n  File \"/private/tmp/tuntun-views-concurrency.dzudZp/verify-queued.py\", line 11, in <module>\n    assert new.args.args[0].arg==\"lockout_case\",\"legacy unowned fixture remains\"\n           ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^\nAssertionError: legacy unowned fixture remains\n"
+  },
+  "initial": {
+    "chunk_id": "6c0499",
+    "wall_time_seconds": 0.766904916,
+    "exit_code": 1,
+    "original_token_count": 212,
+    "output": "PASS: exact queued target plus2imports; literal gate,6events,4two-secondwaits,sleep0,originalasserts; once settlements/lateoutcomes/sameownerclose; allneighbors unchanged\nAll checks passed!\nunformatted: File would be reformatted\n    --> tests/integration/storage/test_owner_approval_views.py:2673:27\n     |\n2672 |             try:\n     -                 owners = [\n     -                     owner for value, owner in case.custody[\"originals\"] if value is original\n     -                 ]\n2673 +                 owners = [owner for value, owner in case.custody[\"originals\"] if value is original]\n2674 |                 assert len(owners) == 1 and owners[0] is asyncio.current_task()\n--------------------------------------------------------------------------------\n2801 |\n2802 +\n2803 | @pytest.mark.parametrize(\n     |\n\n1 file would be reformatted\n"
+  },
+  "green": {
+    "chunk_id": "94d895",
+    "wall_time_seconds": 0.5258765,
+    "exit_code": 0,
+    "original_token_count": 89,
+    "output": "1 file reformatted\nPASS: exact queued target plus2imports; literal gate,6events,4two-secondwaits,sleep0,originalasserts; once settlements/lateoutcomes/sameownerclose; allneighbors unchanged\nAll checks passed!\n1 file already formatted\nb286d4431a8d1639c5ca0c1cb8ba8d2bf6fa381e14d9805d76e49fd80c286d1a  tests/integration/storage/test_owner_approval_views.py\n"
+  },
+  "importChange": "existingcustody close_owner_original+require_owner_originals_released; removeonlynewlyunused _owner_memory_runtime alias",
+  "formatting": "listcomprehensionlinejoin+blankseparator only"
+}

@@ -1,0 +1,42 @@
+[
+  {
+    "path": "apps/core/src/tuntun_core/adapters/sqlcipher/owner_provider_budget_views.py",
+    "sha256": "a2c4ec807b51dd8492392f0853acceb01243cfac4275f9fc6972dc2f60545a0d"
+  },
+  {
+    "path": "apps/core/src/tuntun_core/adapters/sqlcipher/cloud_activation_evidence.py",
+    "sha256": "5b235d738874dd5a9a6eb822dbbe4a354cf6e9d3c345b25ac70a8164768d1c1f"
+  },
+  {
+    "path": "apps/core/src/tuntun_core/services/providers/openai_speech_activation_commissioning.py",
+    "sha256": "7e4efbd81b6da2915438b0bb182d800db84f3b3fb89be9c14b7a319ba403ed6a"
+  },
+  {
+    "path": "apps/core/src/tuntun_core/bootstrap/installed_live_cloud_production.py",
+    "sha256": "6d1b5143ae3e25ac7d348851efdcdeb5b2d755e0d5ac5806ec18fcf0ca0efce5"
+  },
+  {
+    "path": "apps/core/src/tuntun_core/services/budget/freeze_assessment.py",
+    "sha256": "30ce1a9c1b8a11e732f564181f66624765a6a3577988bce3576566a68a11b5ba"
+  },
+  {
+    "path": "tests/integration/storage/test_owner_provider_budget_views.py",
+    "sha256": "aa77a97362b123137e0f495ab4cd5b77f7a641b6de3d5a79e7f0a7d7114cbd06"
+  },
+  {
+    "path": "tests/unit/budget/test_freeze_assessment.py",
+    "sha256": "3867cbf3318d44b52642e1659b07e1469ea04d35240cd847091e983de9a06251"
+  },
+  {
+    "path": "tests/integration/providers/test_sql_cloud_activation_evidence_store.py",
+    "sha256": "b5bcaeb2a3bc18ed1d7384a71ae423c0041d3774ff952e49191af229267c58f9"
+  },
+  {
+    "path": "tests/integration/storage/test_openai_speech_policy_worker_boundary.py",
+    "sha256": "26550578e60b70fbbe215e3f347c319f9c339a97189c0febb706bb8488bd419f"
+  },
+  {
+    "path": "tests/unit/poc/test_installed_live_cloud_production.py",
+    "sha256": "092c676400d5aa8dab436e5ea1ba0132c1429b7f7211a9a2a47df01c406e8fbe"
+  }
+]

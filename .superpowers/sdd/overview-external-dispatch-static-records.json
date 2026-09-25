@@ -1,0 +1,35 @@
+{
+  "sourceReconstruction": "ROOT exact strings and independent applied review8b953930; no formatter edits",
+  "records": [
+    {
+      "chunk_id": "4826e8",
+      "command": "ruff check --no-cache (two changed files)",
+      "exit_code": 0,
+      "output": "All checks passed!\n"
+    },
+    {
+      "chunk_id": "9ce38f",
+      "command": "ruff format --check --no-cache (two changed files)",
+      "exit_code": 0,
+      "output": "2 files already formatted\n"
+    },
+    {
+      "chunk_id": "4dcfdc",
+      "exit_code": 0,
+      "output": "{\"untouched_snapshot_definitions\": 28, \"untouched_helper_definitions\": 35, \"original_assertions\": 12, \"candidate_assertions\": 13, \"raises\": 4, \"sql_and_matrix\": \"preserved\"}\n"
+    },
+    {
+      "chunk_id": "93eae2",
+      "command": "fresh final ruff check --no-cache (two changed files)",
+      "exit_code": 0,
+      "output": "All checks passed!\n"
+    },
+    {
+      "chunk_id": "d0afa3",
+      "command": "fresh final ruff format --check --no-cache (two changed files)",
+      "exit_code": 0,
+      "output": "2 files already formatted\n"
+    }
+  ],
+  "note": "Result details transcribed from actual ROOT tool records; not a new execution."
+}

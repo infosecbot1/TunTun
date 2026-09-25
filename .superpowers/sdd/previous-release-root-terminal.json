@@ -1,0 +1,80 @@
+{
+  "ownership": {
+    "cmd": "env TMPDIR=/private/tmp .venv/bin/python -m pytest -q -p no:cacheprovider tests/integration/deploy/test_installation_ownership_lifecycle.py -k 'previous_release or installer_failure_after_ready_fences_before_database_removal or installer_fence_failure_preserves_database_and_original_error or install_resume_revalidates_even_when_database_removal_already_complete or real_install_recovery_resume_preserves_fence_and_skips_removed_database or install_resume_recovers_after_transient_fence_failure_without_repeating_remove' --tb=short",
+    "initial": {
+      "chunk_id": "799c7e",
+      "wall_time_seconds": 1.001703834,
+      "session_id": 30570,
+      "original_token_count": 0,
+      "output": ""
+    },
+    "updates": [
+      {
+        "chunk_id": "4c948f",
+        "wall_time_seconds": 0.000013083,
+        "exit_code": 0,
+        "original_token_count": 209,
+        "output": "...................................                                      [100%]\n=============================== warnings summary ===============================\n.venv/lib/python3.12/site-packages/langgraph/checkpoint/base/__init__.py:17\n  /Users/smishra9/Applications/funProj/Projec_TunTun/Project_TunTun/.worktrees/live-cloud-production-composition/.venv/lib/python3.12/site-packages/langgraph/checkpoint/base/__init__.py:17: LangChainPendingDeprecationWarning: The default value of `allowed_objects` will change in a future version. Pass an explicit value (e.g., allowed_objects='messages' or allowed_objects='core') to suppress this warning.\n    from langgraph.checkpoint.serde.jsonplus import JsonPlusSerializer\n\n-- Docs: https://docs.pytest.org/en/stable/how-to/capture-warnings.html\n35 passed, 41 deselected, 1 warning in 15.48s\n"
+      }
+    ]
+  },
+  "core": {
+    "cmd": "env TMPDIR=/private/tmp .venv/bin/python -m pytest -q -p no:cacheprovider tests/integration/deploy/test_core_macos_lifecycle.py -k 'upgrade_drains_providers_backs_up_before_switch_and_rolls_back_on_readiness_failure or repair_same_version_failure_preserves_active_release_and_current_link or upgrade_recovery_attempts_all_inverses_when_recovery_stop_fails or repeated_recovery_resume_does_not_restore_a_verified_backup_twice or recovery_resume_ignores_stale_backup_without_verified_step or recovery_resume_continues_after_completed_recovery_phase or recovery_coordinator_resume_replays_durable_upgrade_inverses' --tb=short",
+    "initial": {
+      "chunk_id": "b7c18e",
+      "wall_time_seconds": 9.139315083,
+      "exit_code": 0,
+      "original_token_count": 209,
+      "output": ".......                                                                  [100%]\n=============================== warnings summary ===============================\n.venv/lib/python3.12/site-packages/langgraph/checkpoint/base/__init__.py:17\n  /Users/smishra9/Applications/funProj/Projec_TunTun/Project_TunTun/.worktrees/live-cloud-production-composition/.venv/lib/python3.12/site-packages/langgraph/checkpoint/base/__init__.py:17: LangChainPendingDeprecationWarning: The default value of `allowed_objects` will change in a future version. Pass an explicit value (e.g., allowed_objects='messages' or allowed_objects='core') to suppress this warning.\n    from langgraph.checkpoint.serde.jsonplus import JsonPlusSerializer\n\n-- Docs: https://docs.pytest.org/en/stable/how-to/capture-warnings.html\n7 passed, 86 deselected, 1 warning in 3.09s\n"
+    },
+    "updates": []
+  },
+  "ruff": {
+    "cmd": ".venv/bin/python -m ruff check --no-cache apps/core/src/tuntun_core/deploy/lifecycle.py tests/integration/deploy/test_core_macos_lifecycle.py tests/integration/deploy/test_installation_ownership_lifecycle.py",
+    "initial": {
+      "chunk_id": "b09e17",
+      "wall_time_seconds": 0.373174083,
+      "exit_code": 0,
+      "original_token_count": 5,
+      "output": "All checks passed!\n"
+    },
+    "updates": []
+  },
+  "format": {
+    "cmd": ".venv/bin/python -m ruff format --check --no-cache apps/core/src/tuntun_core/deploy/lifecycle.py tests/integration/deploy/test_core_macos_lifecycle.py tests/integration/deploy/test_installation_ownership_lifecycle.py",
+    "initial": {
+      "chunk_id": "28e4e3",
+      "wall_time_seconds": 0.682761,
+      "exit_code": 0,
+      "original_token_count": 7,
+      "output": "3 files already formatted\n"
+    },
+    "updates": []
+  },
+  "mypy": {
+    "cmd": "env TMPDIR=/private/tmp MYPYPATH=apps/core/src:apps/edge/src:packages/contracts/src:packages/privacy_atomic/src:packages/testing/src .venv/bin/python -m mypy --strict --no-incremental --cache-dir=/dev/null apps/core/src/tuntun_core/deploy/lifecycle.py",
+    "initial": {
+      "chunk_id": "e869a7",
+      "wall_time_seconds": 1.002306417,
+      "session_id": 93054,
+      "original_token_count": 0,
+      "output": ""
+    },
+    "updates": [
+      {
+        "chunk_id": "148578",
+        "wall_time_seconds": 0.000016625,
+        "exit_code": 0,
+        "original_token_count": 29,
+        "output": "pyproject.toml: note: unused section(s): module = ['LocalAuthentication']\nSuccess: no issues found in 1 source file\n"
+      }
+    ]
+  },
+  "hashes": {
+    "chunk_id": "fbac65",
+    "wall_time_seconds": 0.591181584,
+    "exit_code": 0,
+    "original_token_count": 91,
+    "output": "a636933548d506c62d7804e9bbb4cdf59bc5248cb4755d41e8badfbce7868e04  apps/core/src/tuntun_core/deploy/lifecycle.py\n3360148f682cc348155d4c9c377d811026818a6b5b698086896712878dccbfce  tests/integration/deploy/test_core_macos_lifecycle.py\ne6d1a5e4429bb476986777698fe2b9222590c7b557c727c41052404bd2f62720  tests/integration/deploy/test_installation_ownership_lifecycle.py\n"
+  }
+}

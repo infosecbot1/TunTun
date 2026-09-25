@@ -1,0 +1,3 @@
+5717a2a1719e12c5b81c684b0005c9d3f59f84e33f25e3442909b01d0ade6e8d  .superpowers/sdd/owner-approval-action-event-task1-before/apps/core/src/tuntun_core/services/actions/approval_evidence_port.py
+d49645da8d0aca12826139ac581e68b2e9e9404483d3051348bf6641e28dcd63  .superpowers/sdd/owner-approval-action-event-task1-before/apps/core/src/tuntun_core/adapters/sqlcipher/approval_evidence.py
+50055acc1209faff27c27d30cc3307e03d73f616c42bf6ff1ecdd7bd40e7a32c  .superpowers/sdd/owner-approval-action-event-task1-before/tests/integration/storage/test_owner_approval_event_storage.py

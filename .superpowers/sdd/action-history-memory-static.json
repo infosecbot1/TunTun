@@ -1,0 +1,20 @@
+{
+  "scope": "Single receipt-bound memory acceptance case; no complete legacy module claim",
+  "beforeSha256": "90a48efb957e95309594196fae67f8dfa59209db48ae50c0ab83f4c3a0234f41",
+  "afterSha256": "78f78279b7d29ee07efa16c39831a901b5743200d5fefa0fde53107f59963515",
+  "red": {
+    "chunk_id": "ce582c",
+    "wall_time_seconds": 0.234097375,
+    "exit_code": 1,
+    "original_token_count": 84,
+    "output": "Traceback (most recent call last):\n  File \"/private/tmp/tuntun-action-history.VKgcC4/verify.py\", line 7, in <module>\n    assert target.args.args[0].arg==\"lockout_case\",\"legacy unowned migrated_database fixture remains\"\n           ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^\nAssertionError: legacy unowned migrated_database fixture remains\n"
+  },
+  "green": {
+    "chunk_id": "818f65",
+    "wall_time_seconds": 0.373177917,
+    "exit_code": 0,
+    "original_token_count": 127,
+    "output": "1 file reformatted\nPASS exact actionhistory proposal; publiccalls+6oracles+literalSQL+twoownedrollback reads; approved imports/plugin only; allneighbor bodies unchanged\nAll checks passed!\n1 file already formatted\n78f78279b7d29ee07efa16c39831a901b5743200d5fefa0fde53107f59963515  tests/integration/actions/test_owner_approval_action_history.py\nFilesystem      Size    Used   Avail Capacity iused ifree %iused  Mounted on\n/dev/disk3s5   926Gi   872Gi   2.8Gi   100%     18M   29M   38%   /System/Volumes/Data\n"
+  },
+  "scratch": "/private/tmp/tuntun-action-history.VKgcC4"
+}

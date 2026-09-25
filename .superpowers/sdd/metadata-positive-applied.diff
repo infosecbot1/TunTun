@@ -1,0 +1,172 @@
+--- /private/tmp/tuntun-positive-metadata.pLoLZG/original.py	2026-09-25 04:15:03
++++ tests/integration/storage/test_owner_metadata_views.py	2026-09-25 04:18:04
+@@ -232,28 +232,97 @@
+     assert importlib.util.find_spec(MODULE) is not None, "owner metadata reader is required"
+ 
+ 
+-async def test_detail_exact_unicode_times_and_no_writes(runtime: Runtime) -> None:
+-    rt = runtime
+-    rt.statements.clear()
+-    value = await rt.reader.profile(rt.context, rt.owner)
+-    assert value.display_label == LABEL
+-    assert value.created_at == value.updated_at == auth._NOW
+-    assert value.consent_health == "unavailable"
+-    assert value.profile_id == rt.owner and value.active is True
+-    assert not any(
+-        s.lstrip().upper().startswith(("UPDATE", "INSERT", "DELETE", "COMMIT"))
+-        for s in rt.statements
++@pytest.mark.parametrize("lockout_case", ["identity_base"], indirect=True)
++async def test_detail_exact_unicode_times_and_no_writes(
++    persona_metadata_runtime: Any,
++) -> None:
++    from tests.owner_lockout_support import _canonical_sql
++
++    rt = persona_metadata_runtime
++    assert importlib.util.find_spec(MODULE) is not None, "owner metadata reader is required"
++    reader = importlib.import_module(MODULE).SqlOwnerMetadataReader(
++        household_id=rt.household,
++        async_uow_factory=rt.factory,
++        clock=rt.clock,
++        keys=rt.keys,
++        authority=rt.service,
+     )
+-    sql = _metadata_sql(rt)
+-    assert len(sql) == 1
+-    assert "WHERE household_id=? AND id=?" in sql[0]
+-    assert "persona" not in sql[0] and "consent" not in sql[0]
+ 
++    def seed_original_owner_label(tx: Any) -> None:
++        # Original runtime fixture input, completed before the measured read.
++        tx.exec_driver_sql(
++            "UPDATE subjects SET encrypted_display_label=? WHERE id=?",
++            (
++                rt.crypto.seal_display_label(rt.household, rt.owner, 1, LABEL),
++                str(rt.owner),
++            ),
++        )
+ 
++    await _canonical_await(
++        rt.factory,
++        _canonical_sql(rt.factory, seed_original_owner_label, commit=True),
++    )
++
++    async def exercise() -> None:
++        rt.statements.clear()
++        value = await reader.profile(rt.context, rt.owner)
++        assert value.display_label == LABEL
++        assert value.created_at == value.updated_at == auth._NOW
++        assert value.consent_health == "unavailable"
++        assert value.profile_id == rt.owner and value.active is True
++        assert not any(
++            s.lstrip().upper().startswith(("UPDATE", "INSERT", "DELETE", "COMMIT"))
++            for s in rt.statements
++        )
++        sql = _metadata_sql(rt)
++        assert len(sql) == 1
++        assert "WHERE household_id=? AND id=?" in sql[0]
++        assert "persona" not in sql[0] and "consent" not in sql[0]
++
++    await _canonical_await(rt.factory, exercise())
++
++
++@pytest.mark.parametrize("lockout_case", ["identity_base"], indirect=True)
+ @pytest.mark.parametrize("profile_class", ["owner", "adult", "k2", "n1"])
+-async def test_every_stored_class(runtime: Runtime, profile_class: str) -> None:
+-    subject = runtime.owner if profile_class == "owner" else _profile(runtime, profile_class)
+-    result = await runtime.reader.profile(runtime.context, subject)
++async def test_every_stored_class(
++    persona_metadata_runtime: Any,
++    profile_class: str,
++) -> None:
++    from tests.owner_lockout_support import _canonical_sql
++
++    rt = persona_metadata_runtime
++    assert importlib.util.find_spec(MODULE) is not None, "owner metadata reader is required"
++    reader = importlib.import_module(MODULE).SqlOwnerMetadataReader(
++        household_id=rt.household,
++        async_uow_factory=rt.factory,
++        clock=rt.clock,
++        keys=rt.keys,
++        authority=rt.service,
++    )
++
++    def seed_original_owner_label(tx: Any) -> None:
++        # Preserve the original runtime's owner-label fixture input only.
++        # Owner identity, generations, session and qualification are unchanged.
++        tx.exec_driver_sql(
++            "UPDATE subjects SET encrypted_display_label=? WHERE id=?",
++            (
++                rt.crypto.seal_display_label(rt.household, rt.owner, 1, LABEL),
++                str(rt.owner),
++            ),
++        )
++
++    await _canonical_await(
++        rt.factory,
++        _canonical_sql(rt.factory, seed_original_owner_label, commit=True),
++    )
++    # The reused seed helper owns its canonical worker; do not nest it.
++    # These are existing repository fixture profiles, not family creation grants.
++    subject = (
++        rt.owner
++        if profile_class == "owner"
++        else await consent_support._profile(rt, profile_class)
++    )
++    result = await _canonical_await(rt.factory, reader.profile(rt.context, subject))
+     assert result.profile_class.value == profile_class
+ 
+ 
+@@ -600,15 +669,47 @@
+     assert after.next_reenrollment_reminder_at is after.biometric_hard_expires_at is None
+ 
+ 
+-async def test_exact_decomposed_unicode_label_is_preserved(runtime: Runtime) -> None:
+-    rt = runtime
++@pytest.mark.parametrize("lockout_case", ["identity_base"], indirect=True)
++async def test_exact_decomposed_unicode_label_is_preserved(
++    persona_metadata_runtime: Any,
++) -> None:
++    from tests.owner_lockout_support import _canonical_sql
++
++    rt = persona_metadata_runtime
++    assert importlib.util.find_spec(MODULE) is not None, "owner metadata reader is required"
++    reader = importlib.import_module(MODULE).SqlOwnerMetadataReader(
++        household_id=rt.household,
++        async_uow_factory=rt.factory,
++        clock=rt.clock,
++        keys=rt.keys,
++        authority=rt.service,
++    )
+     label = "Asha 花 e\u0301 🌻"
+-    subject = _profile(rt, label=label)
+-    assert (await rt.reader.profile(rt.context, subject)).display_label == label
+-    page = await rt.reader.profiles(rt.context, ProfileFilter(profile_class=ProfileClass.ADULT))
+-    assert page.profiles[0].display_label == label
++    # Existing adult fixture seed owns its tracked worker; keep it outside reads.
++    subject = await consent_support._profile(rt)
++
++    def seed_original_decomposed_label(tx: Any) -> None:
++        tx.exec_driver_sql(
++            "UPDATE subjects SET encrypted_display_label=? WHERE id=?",
++            (
++                rt.crypto.seal_display_label(rt.household, subject, 1, label),
++                str(subject),
++            ),
++        )
+ 
++    await _canonical_await(
++        rt.factory,
++        _canonical_sql(rt.factory, seed_original_decomposed_label, commit=True),
++    )
+ 
++    async def exercise() -> None:
++        assert (await reader.profile(rt.context, subject)).display_label == label
++        page = await reader.profiles(rt.context, ProfileFilter(profile_class=ProfileClass.ADULT))
++        assert page.profiles[0].display_label == label
++
++    await _canonical_await(rt.factory, exercise())
++
++
+ @pytest.mark.parametrize("lockout_case", ["identity_base"], indirect=True)
+ async def test_genuine_persona_replace_and_clear_preserve_current_version_label(
+     persona_metadata_runtime: Any,

@@ -1,0 +1,1060 @@
+# Privacy observations Task1 frozen before-relative review v1
+
+No commits: base/head f779ee813929fdcf142d4adc681d2704c83f3a09. Existing authority compared to verified exact pre-increment beforecopy; two new files compared to /dev/null. Three owned paths only.
+
+diff --git a/apps/core/src/tuntun_core/services/privacy/observations.py b/apps/core/src/tuntun_core/services/privacy/observations.py
+new file mode 100644
+index 0000000..3327bf7
+--- /dev/null
++++ b/apps/core/src/tuntun_core/services/privacy/observations.py
+@@ -0,0 +1,371 @@
++"""Bounded, best-effort observations of one native privacy authority."""
++
++from __future__ import annotations
++
++from dataclasses import dataclass, replace
++from datetime import UTC, datetime, timedelta
++from threading import Lock
++from typing import TYPE_CHECKING, Literal, Protocol
++from uuid import UUID
++
++if TYPE_CHECKING:
++    from .authority_store import PrivacyAuthorityObservation, PrivacyAuthorityStore
++    from .component_reconciliation import PrivacyComponentAckReceipt, PrivacyComponentAckRequest
++
++AuthorityOrigin = Literal["initial_closed", "activation_close", "verified_owner_reopen"]
++OperationOrigin = Literal["activation", "startup_recovery", "periodic_recovery"]
++
++
++class ObservationClock(Protocol):
++    def now(self) -> datetime: ...
++
++
++@dataclass(frozen=True, slots=True)
++class PrivacyComponentObservation:
++    request: PrivacyComponentAckRequest
++    requested_at: datetime | None
++    acknowledged_at: datetime | None
++    downstream_receipt_id: UUID | None
++
++
++@dataclass(frozen=True, slots=True)
++class PrivacyRuntimeObservation:
++    authority: PrivacyAuthorityObservation
++    origin: AuthorityOrigin
++    authority_observed_at: datetime | None
++    observed_at: datetime | None
++    revision: int
++    clock_healthy: bool
++    closed_monotonic_ns: int | None
++    tick_failure_code: str | None
++    components: tuple[PrivacyComponentObservation | None, ...]
++
++
++@dataclass(frozen=True, slots=True, init=False, eq=False, repr=False)
++class PrivacyObservationOperation:
++    """Identity capability issued only by a source registration."""
++
++    _issuer: PrivacyObservationStore
++    _origin: OperationOrigin
++    _job: UUID
++    _turn: UUID | None
++    _authority: PrivacyAuthorityObservation
++
++    def __init__(self) -> None:
++        raise TypeError("privacy_observation_handle_opaque")
++
++
++@dataclass(frozen=True, slots=True, init=False, eq=False, repr=False)
++class PrivacyObservationRequestHandle:
++    """One invocation's evidence; never retained in a growing source registry."""
++
++    _issuer: PrivacyObservationStore
++    _operation: PrivacyObservationOperation
++    _request: PrivacyComponentAckRequest
++    _stamp: datetime | None
++    _identity: PrivacyObservationRequestHandle
++
++    def __init__(self) -> None:
++        raise TypeError("privacy_observation_handle_opaque")
++
++
++class PrivacyObservationStore:
++    def __init__(self, authority: PrivacyAuthorityStore, clock: ObservationClock) -> None:
++        self._authority = authority
++        self._clock = clock
++        self._lock = Lock()
++        self._current: PrivacyRuntimeObservation | None = None
++        self._operations: dict[OperationOrigin, PrivacyObservationOperation] = {}
++        self._activation_binding: tuple[UUID, UUID | None] | None = None
++
++    def require_authority(self, authority: PrivacyAuthorityStore) -> None:
++        if authority is not self._authority:
++            raise ValueError("privacy_observation_authority_mismatch")
++
++    def _sample(self) -> datetime | None:
++        try:
++            value = self._clock.now()
++            if (
++                type(value) is datetime
++                and value.tzinfo is not None
++                and value.utcoffset() == timedelta(0)
++            ):
++                # Normalize only the UTC tzinfo object, never the observed value.
++                # This keeps user-defined tzinfo callbacks outside the lock.
++                return value.replace(tzinfo=UTC)
++        except BaseException:
++            pass
++        return None
++
++    def _valid_current(self) -> PrivacyRuntimeObservation | None:
++        current = self._current
++        if current is None or self._authority.state_snapshot() != current.authority:
++            return None
++        return current
++
++    @staticmethod
++    def _exact_observation(observation: PrivacyAuthorityObservation) -> bool:
++        from .authority_store import PrivacyAuthorityObservation
++
++        return (
++            type(observation) is PrivacyAuthorityObservation
++            and type(observation.process_epoch) is UUID
++            and type(observation.closed) is bool
++            and type(observation.generation) is int
++            and type(observation.raw_word) is int
++        )
++
++    def _timed(
++        self, current: PrivacyRuntimeObservation, stamp: datetime | None
++    ) -> tuple[PrivacyRuntimeObservation, datetime | None]:
++        healthy = current.clock_healthy and stamp is not None
++        if stamp is not None and current.observed_at is not None and stamp < current.observed_at:
++            healthy = False
++        valid_stamp = stamp if healthy else None
++        return replace(
++            current,
++            revision=current.revision + 1,
++            clock_healthy=healthy,
++            observed_at=valid_stamp if valid_stamp is not None else current.observed_at,
++        ), valid_stamp
++
++    def record_authority(
++        self,
++        origin: AuthorityOrigin,
++        observation: PrivacyAuthorityObservation,
++        *,
++        closed_monotonic_ns: int | None = None,
++        tick_failure_code: str | None = None,
++    ) -> None:
++        try:
++            if (
++                type(origin) is not str
++                or origin not in ("initial_closed", "activation_close", "verified_owner_reopen")
++                or not self._exact_observation(observation)
++            ):
++                return
++            stamp = self._sample()
++            if not self._lock.acquire(blocking=False):
++                return
++            try:
++                if self._authority.state_snapshot() != observation:
++                    return
++                if observation.closed != (origin != "verified_owner_reopen"):
++                    return
++                old = self._current
++                if old is not None and old.authority == observation:
++                    updated, _ = self._timed(old, stamp)
++                    if not updated.clock_healthy and old.clock_healthy:
++                        self._current = replace(old, clock_healthy=False, revision=old.revision + 1)
++                    return
++                self._operations.clear()
++                self._activation_binding = None
++                self._current = PrivacyRuntimeObservation(
++                    observation,
++                    origin,
++                    stamp,
++                    stamp,
++                    1 if old is None else old.revision + 1,
++                    stamp is not None,
++                    closed_monotonic_ns,
++                    tick_failure_code,
++                    (None,) * 9,
++                )
++            finally:
++                self._lock.release()
++        except BaseException:
++            return
++
++    def register_operation(
++        self,
++        *,
++        origin: OperationOrigin,
++        job_id: UUID,
++        turn_id: UUID | None,
++        observation: PrivacyAuthorityObservation,
++    ) -> PrivacyObservationOperation | None:
++        try:
++            if (
++                type(origin) is not str
++                or origin not in ("activation", "startup_recovery", "periodic_recovery")
++                or type(job_id) is not UUID
++                or not self._exact_observation(observation)
++            ):
++                return None
++            if turn_id is not None and type(turn_id) is not UUID:
++                return None
++            if origin != "activation" and turn_id is not None:
++                return None
++            if origin == "activation" and job_id != self._authority.job_id_for(
++                observation.generation
++            ):
++                return None
++            if not self._lock.acquire(blocking=False):
++                return None
++            try:
++                current = self._valid_current()
++                if current is None or not observation.closed or observation != current.authority:
++                    return None
++                if (
++                    origin == "activation"
++                    and self._activation_binding is not None
++                    and self._activation_binding != (job_id, turn_id)
++                ):
++                    return None
++                old = self._operations.get(origin)
++                if old is not None:
++                    return old if old._job == job_id and old._turn == turn_id else None
++                operation = object.__new__(PrivacyObservationOperation)
++                object.__setattr__(operation, "_issuer", self)
++                object.__setattr__(operation, "_origin", origin)
++                object.__setattr__(operation, "_job", job_id)
++                object.__setattr__(operation, "_turn", turn_id)
++                object.__setattr__(operation, "_authority", observation)
++                self._operations[origin] = operation
++                if origin == "activation":
++                    self._activation_binding = (job_id, turn_id)
++                return operation
++            finally:
++                self._lock.release()
++        except BaseException:
++            return None
++
++    def _live(self, operation: PrivacyObservationOperation) -> bool:
++        return (
++            type(operation) is PrivacyObservationOperation
++            and operation._issuer is self
++            and self._operations.get(operation._origin) is operation
++            and self._valid_current() is not None
++        )
++
++    def operation_for_activation(
++        self, *, job_id: UUID, generation: int, turn_id: UUID | None
++    ) -> PrivacyObservationOperation | None:
++        try:
++            if (
++                type(job_id) is not UUID
++                or type(generation) is not int
++                or (turn_id is not None and type(turn_id) is not UUID)
++            ):
++                return None
++            if not self._lock.acquire(blocking=False):
++                return None
++            try:
++                operation = self._operations.get("activation")
++                if (
++                    operation is not None
++                    and self._live(operation)
++                    and operation._job == job_id
++                    and operation._turn == turn_id
++                    and operation._authority.generation == generation
++                ):
++                    return operation
++                return None
++            finally:
++                self._lock.release()
++        except BaseException:
++            return None
++
++    def request_started(
++        self, operation: PrivacyObservationOperation, request: PrivacyComponentAckRequest
++    ) -> PrivacyObservationRequestHandle | None:
++        from .component_reconciliation import ACK_NAMES, PrivacyComponentAckRequest
++
++        try:
++            stamp = self._sample()
++            if not self._lock.acquire(blocking=False):
++                return None
++            try:
++                if not self._live(operation) or type(request) is not PrivacyComponentAckRequest:
++                    return None
++                if (
++                    request.job_id != operation._job
++                    or request.turn_id != operation._turn
++                    or request.authority_generation != operation._authority.generation
++                ):
++                    return None
++                current = self._current
++                assert current is not None
++                updated, stamp = self._timed(current, stamp)
++                handle = object.__new__(PrivacyObservationRequestHandle)
++                object.__setattr__(handle, "_issuer", self)
++                object.__setattr__(handle, "_operation", operation)
++                object.__setattr__(handle, "_request", request)
++                object.__setattr__(handle, "_stamp", stamp)
++                object.__setattr__(handle, "_identity", handle)
++                components = list(updated.components)
++                index = ACK_NAMES.index(request.component_code)
++                if components[index] is None:
++                    components[index] = PrivacyComponentObservation(request, stamp, None, None)
++                self._current = replace(updated, components=tuple(components))
++                return handle
++            finally:
++                self._lock.release()
++        except BaseException:
++            return None
++
++    def acknowledgement_received(
++        self,
++        handle: PrivacyObservationRequestHandle,
++        request: PrivacyComponentAckRequest,
++        receipt: PrivacyComponentAckReceipt,
++    ) -> None:
++        from .component_reconciliation import ACK_NAMES, require_component_receipt_matches_request
++
++        try:
++            if (
++                type(handle) is not PrivacyObservationRequestHandle
++                or handle._identity is not handle
++                or handle._issuer is not self
++                or handle._request != request
++            ):
++                return
++            require_component_receipt_matches_request(request, receipt)
++            stamp = self._sample()
++            if not self._lock.acquire(blocking=False):
++                return
++            try:
++                if not self._live(handle._operation):
++                    return
++                current = self._current
++                assert current is not None
++                updated, stamp = self._timed(current, stamp)
++                components = list(updated.components)
++                index = ACK_NAMES.index(request.component_code)
++                old = components[index]
++                if old is None or old.downstream_receipt_id is None:
++                    components[index] = PrivacyComponentObservation(
++                        request, handle._stamp, stamp, receipt.downstream_receipt_id
++                    )
++                self._current = replace(updated, components=tuple(components))
++            finally:
++                self._lock.release()
++        except BaseException:
++            return
++
++    def finish_operation(self, operation: PrivacyObservationOperation) -> None:
++        try:
++            if not self._lock.acquire(blocking=False):
++                return
++            try:
++                if self._live(operation):
++                    del self._operations[operation._origin]
++            finally:
++                self._lock.release()
++        except BaseException:
++            return
++
++    def snapshot(self) -> PrivacyRuntimeObservation:
++        if not self._lock.acquire(blocking=False):
++            raise RuntimeError("privacy_observation_unavailable")
++        try:
++            current = self._valid_current()
++            if current is None or self._authority.state_snapshot() != current.authority:
++                raise RuntimeError("privacy_observation_unavailable")
++            return current
++        finally:
++            self._lock.release()
++
++    def revalidate(self, snapshot: PrivacyRuntimeObservation) -> None:
++        if self.snapshot() is not snapshot:
++            raise RuntimeError("privacy_observation_unavailable")
+
+diff --git a/.superpowers/sdd/privacy-observations-before/apps/core/src/tuntun_core/services/privacy/authority_store.py b/apps/core/src/tuntun_core/services/privacy/authority_store.py
+index 9ac4b08..b0bb7c7 100644
+--- a/.superpowers/sdd/privacy-observations-before/apps/core/src/tuntun_core/services/privacy/authority_store.py
++++ b/apps/core/src/tuntun_core/services/privacy/authority_store.py
+@@ -1,221 +1,255 @@
+ from __future__ import annotations
+ 
+ import time
+ from contextlib import suppress
+ from dataclasses import dataclass
++from typing import TYPE_CHECKING
+ from uuid import UUID, uuid5
+ 
++if TYPE_CHECKING:
++    from .observations import ObservationClock, PrivacyObservationStore
++
+ from tuntun_contracts.privacy import PrivacyActivation
+ from tuntun_privacy_atomic import (
+     NativeAuthorityWord,
+     PrivacyNativeClosePostCasError,
+     decode_word,
+ )
+ 
+ _POST_CAS_FAILURE_CODES = frozenset(
+     {
+         "privacy_close_tick_unavailable",
+         "privacy_close_return_unavailable",
+     }
+ )
+ _POST_CAS_UNKNOWN_CODE = "privacy_close_post_cas_unavailable"
+ 
+ 
+ @dataclass(frozen=True, slots=True)
+ class ClosedPrivacyActivation:
+     receipt_id: UUID
+     job_id: UUID
+     generation: int
+     request: PrivacyActivation
+     invoked: float
+     deadline: float
+ 
+ 
+ @dataclass(frozen=True, slots=True)
+ class PrivacyClosureSeed:
+     process_epoch: UUID
+     generation: int
+     exhausted: bool
+ 
+     @property
+     def receipt_id(self) -> UUID:
+         return uuid5(self.process_epoch, f"activation-receipt:{self.generation}")
+ 
+     @property
+     def job_id(self) -> UUID:
+         return uuid5(self.process_epoch, f"post-response-job:{self.generation}")
+ 
+     def bind(
+         self,
+         request: PrivacyActivation,
+         invoked: float,
+         deadline: float,
+     ) -> ClosedPrivacyActivation:
+         if not isinstance(request, PrivacyActivation):
+             raise ValueError("invalid privacy activation boundary")
+         if deadline <= invoked or deadline - invoked > 0.500001:
+             raise ValueError("invalid privacy activation boundary")
+         return ClosedPrivacyActivation(
+             receipt_id=self.receipt_id,
+             job_id=self.job_id,
+             generation=self.generation,
+             request=request,
+             invoked=invoked,
+             deadline=deadline,
+         )
+ 
+ 
+ class PrivacyActivationFactory:
+     """Deterministically binds a native close seed to a validated request."""
+ 
+     def bind(
+         self,
+         seed: PrivacyClosureSeed,
+         request: PrivacyActivation,
+         invoked: float,
+         deadline: float,
+     ) -> ClosedPrivacyActivation:
+         return seed.bind(request, invoked, deadline)
+ 
+ 
+ @dataclass(frozen=True, slots=True)
+ class PrivacyNativeClose:
+     seed: PrivacyClosureSeed
+     closed_monotonic_ns: int | None
+     tick_failure_code: str | None
+ 
+     @property
+     def closed_monotonic(self) -> float | None:
+         if self.closed_monotonic_ns is None:
+             return None
+         return self.closed_monotonic_ns / 1_000_000_000
+ 
+ 
+ @dataclass(frozen=True, slots=True)
+ class PrivacyAuthorityObservation:
+     process_epoch: UUID
+     closed: bool
+     generation: int
+     raw_word: int
+ 
+ 
+ def _scrub_post_cas_exception(error: BaseException, code: str) -> None:
+     with suppress(Exception):
+         error.__traceback__ = None
+     with suppress(Exception):
+         error.__context__ = None
+     with suppress(Exception):
+         error.__cause__ = None
+     with suppress(Exception):
+         error.args = (code,)
+ 
+ 
+ def _post_cas_failure_code(error: PrivacyNativeClosePostCasError) -> str:
+     code = _POST_CAS_UNKNOWN_CODE
+     try:
+         arguments = error.args
+         if (
+             isinstance(arguments, tuple)
+             and len(arguments) == 1
+             and isinstance(arguments[0], str)
+             and arguments[0] in _POST_CAS_FAILURE_CODES
+         ):
+             code = arguments[0]
+     except Exception:
+         pass
+     finally:
+         _scrub_post_cas_exception(error, code)
+     return code
+ 
+ 
+ class PrivacyAuthorityStore:
+     """Process-local authority backed by one lock-free native atomic word."""
+ 
+-    def __init__(self, process_epoch: UUID, initial_generation: int = 1) -> None:
++    def __init__(
++        self,
++        process_epoch: UUID,
++        initial_generation: int = 1,
++        *,
++        observation_clock: ObservationClock | None = None,
++    ) -> None:
+         if not isinstance(process_epoch, UUID):
+             raise ValueError("privacy process epoch required")
+         self._process_epoch = process_epoch
+         self._word = NativeAuthorityWord(initial_generation=initial_generation)
+         if not self._word.atomic_is_lock_free():
+             raise RuntimeError("privacy_atomic_word_not_lock_free")
+         self._native_close_count = 0
+         self.database_calls = 0
+         self.filesystem_calls = 0
++        self._observations: PrivacyObservationStore | None = None
++        if observation_clock is not None:
++            try:
++                from .observations import PrivacyObservationStore
++
++                self._observations = PrivacyObservationStore(self, observation_clock)
++                self._observations.record_authority("initial_closed", self.state_snapshot())
++            except BaseException:
++                self._observations = None
++
++    @property
++    def observations(self) -> PrivacyObservationStore | None:
++        return self._observations
+ 
+     @property
+     def is_closed(self) -> bool:
+         return decode_word(self._word.load())[0]
+ 
+     @property
+     def current_generation(self) -> int:
+         return decode_word(self._word.load())[2]
+ 
+     @property
+     def native_close_count(self) -> int:
+         return self._native_close_count
+ 
+     def monotonic(self) -> float:
+         """Read the same CLOCK_MONOTONIC domain used by the native close CAS."""
+ 
+         return time.clock_gettime_ns(time.CLOCK_MONOTONIC) / 1_000_000_000
+ 
+     def state_snapshot(self) -> PrivacyAuthorityObservation:
+         raw = self._word.load()
+         closed, _, generation = decode_word(raw)
+         return PrivacyAuthorityObservation(
+             process_epoch=self._process_epoch,
+             closed=closed,
+             generation=generation,
+             raw_word=raw,
+         )
+ 
+     def require_open(self) -> None:
+         closed, _, _ = decode_word(self._word.load())
+         if closed:
+             raise PermissionError("privacy_authority_closed")
+ 
+     def observe_closed_for_verified_owner(self) -> PrivacyAuthorityObservation:
+         raw = self._word.load()
+         closed, exhausted, generation = decode_word(raw)
+         if not closed:
+             raise PermissionError("privacy_authority_already_open")
+         if exhausted:
+             raise PermissionError("privacy_authority_exhausted")
+         return PrivacyAuthorityObservation(
+             process_epoch=self._process_epoch,
+             closed=True,
+             generation=generation,
+             raw_word=raw,
+         )
+ 
+     def reopen_after_verified_owner(self, observed: PrivacyAuthorityObservation) -> None:
+         if not isinstance(observed, PrivacyAuthorityObservation) or not observed.closed:
+             raise PermissionError("privacy_generation_stale")
+         if observed.process_epoch != self._process_epoch:
+             raise PermissionError("privacy_authority_epoch_stale")
+         if not self._word.reopen(observed.raw_word):
+             raise PermissionError("privacy_generation_stale")
++        with suppress(BaseException):
++            if self._observations is not None:
++                self._observations.record_authority("verified_owner_reopen", self.state_snapshot())
+ 
+     def receipt_id_for(self, generation: int) -> UUID:
+         return PrivacyClosureSeed(self._process_epoch, generation, exhausted=False).receipt_id
+ 
+     def job_id_for(self, generation: int) -> UUID:
+         return PrivacyClosureSeed(self._process_epoch, generation, exhausted=False).job_id
+ 
+     def close_and_capture(self) -> PrivacyNativeClose:
+         try:
+             raw, closed_monotonic_ns = self._word.close_with_monotonic_ns()
+             tick_failure_code = None
+         except PrivacyNativeClosePostCasError as error:
+             tick_failure_code = _post_cas_failure_code(error)
+             closed_monotonic_ns = None
+             raw = self._word.load()
+         self._native_close_count += 1
+         closed, exhausted, generation = decode_word(raw)
+         if not closed:
+             raise AssertionError("native privacy close invariant")
++        with suppress(BaseException):
++            if self._observations is not None:
++                self._observations.record_authority(
++                    "activation_close",
++                    PrivacyAuthorityObservation(self._process_epoch, closed, generation, raw),
++                    closed_monotonic_ns=closed_monotonic_ns,
++                    tick_failure_code=tick_failure_code,
++                )
+         return PrivacyNativeClose(
+             seed=PrivacyClosureSeed(self._process_epoch, generation, exhausted),
+             closed_monotonic_ns=closed_monotonic_ns,
+             tick_failure_code=tick_failure_code,
+         )
+
+diff --git a/tests/unit/privacy/test_runtime_observations.py b/tests/unit/privacy/test_runtime_observations.py
+new file mode 100644
+index 0000000..d2ab0d9
+--- /dev/null
++++ b/tests/unit/privacy/test_runtime_observations.py
+@@ -0,0 +1,409 @@
++from datetime import UTC, datetime, timedelta
++from uuid import UUID
++
++import pytest
++from tuntun_core.services.privacy.authority_store import PrivacyAuthorityStore
++
++
++def test_authority_exposes_optional_observation_source():
++    authority = PrivacyAuthorityStore(UUID(int=1))
++    assert hasattr(authority, "observations")
++    assert authority.observations is None
++
++
++class Clock:
++    value = datetime(2026, 9, 21, tzinfo=UTC)
++
++    def now(self):
++        return self.value
++
++
++def test_real_authority_lifecycle_and_snapshot_invalidation():
++    clock = Clock()
++    authority = PrivacyAuthorityStore(UUID(int=1), observation_clock=clock)
++    source = authority.observations
++    initial = source.snapshot()
++    assert initial.origin == "initial_closed"
++    assert initial.authority_observed_at == clock.value
++    assert len(initial.components) == 9
++    assert authority.native_close_count == 0
++    clock.value += timedelta(seconds=1)
++    close = authority.close_and_capture()
++    closed = source.snapshot()
++    assert closed.origin == "activation_close"
++    assert closed.closed_monotonic_ns == close.closed_monotonic_ns
++    with pytest.raises(RuntimeError):
++        source.revalidate(initial)
++    authority.reopen_after_verified_owner(authority.observe_closed_for_verified_owner())
++    assert source.snapshot().origin == "verified_owner_reopen"
++    assert not source.snapshot().authority.closed
++
++
++def test_paired_ack_first_winner_stale_handles_and_scope():
++    from tuntun_core.services.privacy.component_reconciliation import (
++        PrivacyComponentAckReceipt,
++        PrivacyComponentAckRequest,
++    )
++
++    clock = Clock()
++    authority = PrivacyAuthorityStore(UUID(int=1), observation_clock=clock)
++    authority.close_and_capture()
++    source = authority.observations
++    observation = authority.state_snapshot()
++    job = authority.job_id_for(observation.generation)
++    operation = source.register_operation(
++        origin="activation", job_id=job, turn_id=None, observation=observation
++    )
++    assert operation is not None
++    assert (
++        source.operation_for_activation(job_id=job, generation=observation.generation, turn_id=None)
++        is operation
++    )
++    request = PrivacyComponentAckRequest.for_job(
++        job, "stt", authority_generation=observation.generation, turn_id=None
++    )
++    first = source.request_started(operation, request)
++    clock.value += timedelta(seconds=1)
++    second = source.request_started(operation, request)
++    winning_start = clock.value
++    clock.value += timedelta(seconds=1)
++    receipt = PrivacyComponentAckReceipt(
++        job, "stt", observation.generation, request.idempotency_key, UUID(int=99)
++    )
++    source.acknowledgement_received(second, request, receipt)
++    winning = source.snapshot()
++    assert winning.components[1].requested_at == winning_start
++    assert winning.components[1].acknowledged_at == clock.value
++    source.acknowledgement_received(first, request, receipt)
++    assert source.snapshot().components[1] == winning.components[1]
++    source.finish_operation(operation)
++    assert (
++        source.operation_for_activation(job_id=job, generation=observation.generation, turn_id=None)
++        is None
++    )
++    authority.close_and_capture()
++    source.acknowledgement_received(second, request, receipt)
++    assert source.snapshot().components == (None,) * 9
++
++
++def test_clock_rollback_is_sticky_and_resets_on_new_token():
++    clock = Clock()
++    authority = PrivacyAuthorityStore(UUID(int=1), observation_clock=clock)
++    source = authority.observations
++    authority.close_and_capture()
++    observation = authority.state_snapshot()
++    operation = source.register_operation(
++        origin="activation",
++        job_id=authority.job_id_for(observation.generation),
++        turn_id=None,
++        observation=observation,
++    )
++    from tuntun_core.services.privacy.component_reconciliation import PrivacyComponentAckRequest
++
++    request = PrivacyComponentAckRequest.for_job(
++        authority.job_id_for(observation.generation),
++        "tts",
++        authority_generation=observation.generation,
++        turn_id=None,
++    )
++    clock.value -= timedelta(seconds=1)
++    source.request_started(operation, request)
++    assert not source.snapshot().clock_healthy
++    assert source.snapshot().components[3].requested_at is None
++    clock.value += timedelta(seconds=10)
++    source.request_started(operation, request)
++    assert not source.snapshot().clock_healthy
++    authority.close_and_capture()
++    assert source.snapshot().clock_healthy
++
++
++def test_exhausted_token_preserves_authority_and_activation_family():
++    from tuntun_privacy_atomic import GENERATION_MAX
++
++    clock = Clock()
++    authority = PrivacyAuthorityStore(UUID(int=1), GENERATION_MAX - 1, observation_clock=clock)
++    authority.close_and_capture()
++    source = authority.observations
++    first = source.snapshot()
++    job = authority.job_id_for(GENERATION_MAX)
++    operation = source.register_operation(
++        origin="activation", job_id=job, turn_id=UUID(int=3), observation=first.authority
++    )
++    source.finish_operation(operation)
++    clock.value += timedelta(seconds=1)
++    authority.close_and_capture()
++    assert source.snapshot().authority_observed_at == first.authority_observed_at
++    assert source.snapshot().closed_monotonic_ns == first.closed_monotonic_ns
++    assert (
++        source.register_operation(
++            origin="activation", job_id=job, turn_id=UUID(int=4), observation=first.authority
++        )
++        is None
++    )
++
++
++@pytest.mark.parametrize(
++    "method,code",
++    [
++        ("fail_next_monotonic_capture_for_test", "privacy_close_tick_unavailable"),
++        ("fail_next_return_for_test", "privacy_close_return_unavailable"),
++    ],
++)
++def test_actual_native_post_cas_fault_recorded(method, code):
++    authority = PrivacyAuthorityStore(UUID(int=1), observation_clock=Clock())
++    getattr(authority._word, method)()
++    result = authority.close_and_capture()
++    observed = authority.observations.snapshot()
++    assert result.seed.generation == observed.authority.generation == 2
++    assert observed.tick_failure_code == result.tick_failure_code == code
++    assert observed.closed_monotonic_ns is None
++
++
++def test_bounded_registrations_owner_and_copied_handles_rejected():
++    from copy import copy
++
++    from tuntun_core.services.privacy.component_reconciliation import (
++        PrivacyComponentAckReceipt,
++        PrivacyComponentAckRequest,
++    )
++
++    clock = Clock()
++    authority = PrivacyAuthorityStore(UUID(int=1), observation_clock=clock)
++    source = authority.observations
++    replacement = PrivacyAuthorityStore(UUID(int=1), observation_clock=clock)
++    with pytest.raises(ValueError):
++        source.require_authority(replacement)
++    operations = []
++    for i, origin in enumerate(("activation", "startup_recovery", "periodic_recovery")):
++        job = authority.job_id_for(1) if i == 0 else UUID(int=10 + i)
++        operation = source.register_operation(
++            origin=origin, job_id=job, turn_id=None, observation=authority.state_snapshot()
++        )
++        assert operation is not None
++        operations.append(operation)
++        assert (
++            source.register_operation(
++                origin=origin, job_id=job, turn_id=None, observation=authority.state_snapshot()
++            )
++            is operation
++        )
++        assert (
++            source.register_operation(
++                origin=origin,
++                job_id=UUID(int=100),
++                turn_id=None,
++                observation=authority.state_snapshot(),
++            )
++            is None
++        )
++    request = PrivacyComponentAckRequest.for_job(
++        authority.job_id_for(1), "stt", authority_generation=1, turn_id=None
++    )
++    assert source.request_started(copy(operations[0]), request) is None
++    assert replacement.observations.request_started(operations[0], request) is None
++    handle = source.request_started(operations[0], request)
++    receipt = PrivacyComponentAckReceipt(
++        request.job_id, "stt", 1, request.idempotency_key, UUID(int=9)
++    )
++    source.acknowledgement_received(copy(handle), request, receipt)
++    assert source.snapshot().components[1].acknowledged_at is None
++    source.acknowledgement_received(handle, request, receipt)
++    assert source.snapshot().components[1].downstream_receipt_id == UUID(int=9)
++
++
++@pytest.mark.parametrize("bad_value", [None, datetime(2026, 9, 21), "not-a-time"])
++def test_invalid_clock_keeps_native_policy_and_unknown_times(bad_value):
++    clock = Clock()
++    clock.value = bad_value
++    authority = PrivacyAuthorityStore(UUID(int=1), observation_clock=clock)
++    initial = authority.observations.snapshot()
++    assert not initial.clock_healthy
++    assert initial.authority_observed_at is None
++    assert authority.close_and_capture().seed.generation == 2
++    authority.reopen_after_verified_owner(authority.observe_closed_for_verified_owner())
++    assert not authority.is_closed
++    assert not authority.observations.snapshot().clock_healthy
++
++
++def test_raising_clock_and_hook_failures_do_not_change_native_outcomes(monkeypatch):
++    class RaisingClock:
++        def now(self):
++            raise KeyboardInterrupt
++
++    authority = PrivacyAuthorityStore(UUID(int=1), observation_clock=RaisingClock())
++    assert not authority.observations.snapshot().clock_healthy
++
++    def fail(*args, **kwargs):
++        raise KeyboardInterrupt
++
++    monkeypatch.setattr(authority.observations, "record_authority", fail)
++    assert authority.close_and_capture().seed.generation == 2
++    authority.reopen_after_verified_owner(authority.observe_closed_for_verified_owner())
++    assert not authority.is_closed
++
++
++def test_gated_clock_allows_new_token_and_stale_publisher_cannot_replace_it():
++    from threading import Event, Thread
++
++    entered, release = Event(), Event()
++
++    class GatedClock(Clock):
++        gate = False
++
++        def now(self):
++            if self.gate:
++                self.gate = False
++                entered.set()
++                assert release.wait(3)
++            return self.value
++
++    clock = GatedClock()
++    authority = PrivacyAuthorityStore(UUID(int=1), observation_clock=clock)
++    clock.gate = True
++    thread = Thread(target=authority.close_and_capture)
++    thread.start()
++    try:
++        assert entered.wait(3)
++        assert authority.current_generation == 2
++        latest = authority.close_and_capture()
++        snapshot = authority.observations.snapshot()
++        assert snapshot.authority.generation == latest.seed.generation == 3
++    finally:
++        release.set()
++        thread.join(3)
++    assert not thread.is_alive()
++    assert authority.observations.snapshot() is snapshot
++
++
++def test_publication_contention_drops_writes_and_reads_are_unavailable():
++    from threading import Event, Thread
++
++    authority = PrivacyAuthorityStore(UUID(int=1), observation_clock=Clock())
++    source = authority.observations
++    held, release = Event(), Event()
++
++    def hold():
++        with source._lock:
++            held.set()
++            assert release.wait(3)
++
++    thread = Thread(target=hold)
++    thread.start()
++    try:
++        assert held.wait(3)
++        with pytest.raises(RuntimeError, match="privacy_observation_unavailable"):
++            source.snapshot()
++        assert (
++            source.register_operation(
++                origin="activation",
++                job_id=authority.job_id_for(1),
++                turn_id=None,
++                observation=authority.state_snapshot(),
++            )
++            is None
++        )
++        assert authority.close_and_capture().seed.generation == 2
++    finally:
++        release.set()
++        thread.join(3)
++    with pytest.raises(RuntimeError, match="privacy_observation_unavailable"):
++        source.snapshot()
++    assert authority.close_and_capture().seed.generation == 3
++    assert source.snapshot().authority.generation == 3
++
++
++@pytest.mark.parametrize("bad_receipt", ["generic", "wrong-generation", "incomplete-reachy"])
++def test_invalid_receipts_never_publish(bad_receipt):
++    from tuntun_core.services.privacy.component_reconciliation import (
++        PrivacyComponentAckReceipt,
++        PrivacyComponentAckRequest,
++    )
++
++    authority = PrivacyAuthorityStore(UUID(int=1), observation_clock=Clock())
++    source = authority.observations
++    job = authority.job_id_for(1)
++    operation = source.register_operation(
++        origin="activation", job_id=job, turn_id=None, observation=authority.state_snapshot()
++    )
++    component = "reachy" if bad_receipt == "incomplete-reachy" else "stt"
++    request = PrivacyComponentAckRequest.for_job(
++        job, component, authority_generation=1, turn_id=None
++    )
++    handle = source.request_started(operation, request)
++    before = source.snapshot()
++    receipt = (
++        object()
++        if bad_receipt == "generic"
++        else PrivacyComponentAckReceipt(
++            job,
++            component,
++            2 if bad_receipt == "wrong-generation" else 1,
++            request.idempotency_key,
++            UUID(int=3),
++        )
++    )
++    source.acknowledgement_received(handle, request, receipt)
++    assert source.snapshot() is before
++
++
++def test_handles_cannot_be_mutated_or_constructed():
++    from tuntun_core.services.privacy.component_reconciliation import PrivacyComponentAckRequest
++    from tuntun_core.services.privacy.observations import (
++        PrivacyObservationOperation,
++        PrivacyObservationRequestHandle,
++    )
++
++    authority = PrivacyAuthorityStore(UUID(int=1), observation_clock=Clock())
++    source = authority.observations
++    operation = source.register_operation(
++        origin="activation",
++        job_id=authority.job_id_for(1),
++        turn_id=None,
++        observation=authority.state_snapshot(),
++    )
++    request = PrivacyComponentAckRequest.for_job(
++        authority.job_id_for(1), "stt", authority_generation=1, turn_id=None
++    )
++    handle = source.request_started(operation, request)
++    with pytest.raises(AttributeError):
++        operation._turn = UUID(int=123)
++    with pytest.raises(AttributeError):
++        handle._stamp = datetime(2000, 1, 1, tzinfo=UTC)
++    for handle_type in (PrivacyObservationOperation, PrivacyObservationRequestHandle):
++        with pytest.raises(TypeError):
++            handle_type()
++
++
++def test_registration_requires_exact_native_observation_and_lookup_types():
++    authority = PrivacyAuthorityStore(UUID(int=1), observation_clock=Clock())
++    source = authority.observations
++
++    class PretendObservation:
++        generation = 1
++        closed = True
++
++        def __eq__(self, other):
++            return True
++
++    assert (
++        source.register_operation(
++            origin="activation",
++            job_id=authority.job_id_for(1),
++            turn_id=None,
++            observation=PretendObservation(),
++        )
++        is None
++    )
++    operation = source.register_operation(
++        origin="activation",
++        job_id=authority.job_id_for(1),
++        turn_id=None,
++        observation=authority.state_snapshot(),
++    )
++    assert operation is not None
++    assert (
++        source.operation_for_activation(
++            job_id=authority.job_id_for(1), generation=True, turn_id=None
++        )
++        is None
++    )
+

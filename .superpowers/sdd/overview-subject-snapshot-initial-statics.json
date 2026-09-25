@@ -1,0 +1,23 @@
+{
+  "ruff": {
+    "chunk_id": "01c98c",
+    "wall_time_seconds": 0.422438,
+    "exit_code": 0,
+    "original_token_count": 5,
+    "output": "All checks passed!\n"
+  },
+  "format": {
+    "chunk_id": "07a44d",
+    "wall_time_seconds": 0.716255958,
+    "exit_code": 1,
+    "original_token_count": 259,
+    "output": "unformatted: File would be reformatted\n   --> tests/integration/storage/test_owner_overview_snapshots.py:280:28\n    |\n279 |\n    -     await _canonical_await(\n    -         rt.factory, _canonical_sql(rt.factory, insert_household, commit=True)\n    -     )\n    -     await _canonical_await(\n    -         rt.factory, support._accepted_profile(rt, household=foreign_household)\n    -     )\n280 +     await _canonical_await(rt.factory, _canonical_sql(rt.factory, insert_household, commit=True))\n281 +     await _canonical_await(rt.factory, support._accepted_profile(rt, household=foreign_household))\n282 |\n--------------------------------------------------------------------------------\n649 | @pytest.mark.parametrize(\"extra_subjects\", [0, 15])\n    - async def test_subject_boundaries(\n    -     persona_metadata_runtime: Any, extra_subjects: int\n    - ) -> None:\n650 + async def test_subject_boundaries(persona_metadata_runtime: Any, extra_subjects: int) -> None:\n651 |     rt = persona_metadata_runtime\n    |\n\n1 file would be reformatted\n"
+  },
+  "ast": {
+    "chunk_id": "fd8a43",
+    "wall_time_seconds": 0.345380583,
+    "exit_code": 0,
+    "original_token_count": 34,
+    "output": "All 61 untouched top-level nodes identical; original assertions/decorators/SQL/rollback/raises preserved for five selected definitions\n"
+  }
+}

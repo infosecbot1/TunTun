@@ -1,0 +1,23 @@
+{
+  "ast": {
+    "chunk_id": "8b4f23",
+    "wall_time_seconds": 0.317368042,
+    "exit_code": 0,
+    "original_token_count": 65,
+    "output": "23 untouched non-import top-level nodes identical; exact reviewed import delta; all27 original assertions/matrices/SQL/raises/selector calls and explicit transactions retained (one inlined auth consumption commit); one canonical worker each/no direct engine.\n"
+  },
+  "ruff": {
+    "chunk_id": "4da675",
+    "wall_time_seconds": 0.294120959,
+    "exit_code": 0,
+    "original_token_count": 5,
+    "output": "All checks passed!\n"
+  },
+  "format": {
+    "chunk_id": "5633ce",
+    "wall_time_seconds": 0.240591291,
+    "exit_code": 0,
+    "original_token_count": 7,
+    "output": "3 files already formatted\n"
+  }
+}

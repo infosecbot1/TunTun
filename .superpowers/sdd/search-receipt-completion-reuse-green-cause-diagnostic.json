@@ -1,0 +1,49 @@
+{
+  "reuse29": {
+    "command": "tuntun_reuse29_tmp=$(mktemp -d /private/tmp/tuntun-reuse29-green.XXXXXX) && PYTHONDONTWRITEBYTECODE=1 .venv/bin/python -c '\nimport os, signal, subprocess, sys\ndisk = os.statvfs(\".\")\nif disk.f_bavail * disk.f_frsize < 512 * 1024 * 1024:\n    raise SystemExit(\"insufficient scratch space: test not launched\")\ndef interrupted(signum, frame):\n    raise KeyboardInterrupt\nsignal.signal(signal.SIGTERM, interrupted)\nchild_env = dict(os.environ, TMPDIR=\"/private/tmp\", PYTHONDONTWRITEBYTECODE=\"1\")\nchild = subprocess.Popen(sys.argv[1:], start_new_session=True, env=child_env)\ntry:\n    result = child.wait(timeout=180)\nexcept BaseException:\n    try:\n        os.killpg(child.pid, signal.SIGKILL)\n    except ProcessLookupError:\n        pass\n    child.wait(timeout=10)\n    raise\nraise SystemExit(result)\n'  .venv/bin/python -B -m pytest -q --tb=short -p no:cacheprovider --basetemp=\"$tuntun_reuse29_tmp\" tests/integration/search/test_search_status_receipt_reuse.py",
+    "raw": [
+      {
+        "chunk_id": "d72aed",
+        "wall_time_seconds": 1.001595042,
+        "session_id": 8739,
+        "original_token_count": 0,
+        "output": ""
+      },
+      {
+        "chunk_id": "fcee54",
+        "wall_time_seconds": 5.000689167,
+        "session_id": 8739,
+        "original_token_count": 6,
+        "output": "....................."
+      },
+      {
+        "chunk_id": "037c48",
+        "wall_time_seconds": 0.000056458,
+        "exit_code": 0,
+        "original_token_count": 203,
+        "output": "........                                            [100%]\n=============================== warnings summary ===============================\n.venv/lib/python3.12/site-packages/langgraph/checkpoint/base/__init__.py:17\n  /Users/smishra9/Applications/funProj/Projec_TunTun/Project_TunTun/.worktrees/live-cloud-production-composition/.venv/lib/python3.12/site-packages/langgraph/checkpoint/base/__init__.py:17: LangChainPendingDeprecationWarning: The default value of `allowed_objects` will change in a future version. Pass an explicit value (e.g., allowed_objects='messages' or allowed_objects='core') to suppress this warning.\n    from langgraph.checkpoint.serde.jsonplus import JsonPlusSerializer\n\n-- Docs: https://docs.pytest.org/en/stable/how-to/capture-warnings.html\n29 passed, 1 warning in 86.59s (0:01:26)\n"
+      }
+    ],
+    "session": null
+  },
+  "causeDiagnostic": {
+    "command": "tuntun_cause_diag_tmp=$(mktemp -d /private/tmp/tuntun-cause-diagnostic.XXXXXX) && PYTHONDONTWRITEBYTECODE=1 .venv/bin/python -c '\nimport os, signal, subprocess, sys\ndisk = os.statvfs(\".\")\nif disk.f_bavail * disk.f_frsize < 512 * 1024 * 1024:\n    raise SystemExit(\"insufficient scratch space: test not launched\")\ndef interrupted(signum, frame):\n    raise KeyboardInterrupt\nsignal.signal(signal.SIGTERM, interrupted)\nchild_env = dict(os.environ, TMPDIR=\"/private/tmp\", PYTHONDONTWRITEBYTECODE=\"1\")\nchild = subprocess.Popen(sys.argv[1:], start_new_session=True, env=child_env)\ntry:\n    result = child.wait(timeout=180)\nexcept BaseException:\n    try:\n        os.killpg(child.pid, signal.SIGKILL)\n    except ProcessLookupError:\n        pass\n    child.wait(timeout=10)\n    raise\nraise SystemExit(result)\n'  .venv/bin/python -B -m pytest -q --tb=short -p no:cacheprovider --basetemp=\"$tuntun_cause_diag_tmp\" 'tests/integration/search/test_search_status_completion_native.py::test_actual_close_generations_and_resource_scopes[duplicate]'",
+    "raw": [
+      {
+        "chunk_id": "f7d3f2",
+        "wall_time_seconds": 1.001438083,
+        "session_id": 16409,
+        "original_token_count": 0,
+        "output": ""
+      },
+      {
+        "chunk_id": "8422f7",
+        "wall_time_seconds": 0.000007709,
+        "exit_code": 1,
+        "original_token_count": 467,
+        "output": "F                                                                        [100%]\n=================================== FAILURES ===================================\n_________ test_actual_close_generations_and_resource_scopes[duplicate] _________\ntests/integration/search/test_search_status_completion_native.py:870: in test_actual_close_generations_and_resource_scopes\n    assert not changes, changes\nE   AssertionError: (('runtime_settings', (('search.route.revocation.fe30c890-5679-40b3-af62-64cc85533351', '{\"event_id\":\"fe30c890-5679-40...-route-revocation.v1\",\"subject_id\":\"b4f78a83-430a-426f-b49b-2d2a5b49e644\"}', 1, '2026-09-23T01:02:04.000004Z'),), ()),)\nE   assert not (('runtime_settings', (('search.route.revocation.fe30c890-5679-40b3-af62-64cc85533351', '{\"event_id\":\"fe30c890-5679-40...-route-revocation.v1\",\"subject_id\":\"b4f78a83-430a-426f-b49b-2d2a5b49e644\"}', 1, '2026-09-23T01:02:04.000004Z'),), ()),)\n=============================== warnings summary ===============================\n.venv/lib/python3.12/site-packages/langgraph/checkpoint/base/__init__.py:17\n  /Users/smishra9/Applications/funProj/Projec_TunTun/Project_TunTun/.worktrees/live-cloud-production-composition/.venv/lib/python3.12/site-packages/langgraph/checkpoint/base/__init__.py:17: LangChainPendingDeprecationWarning: The default value of `allowed_objects` will change in a future version. Pass an explicit value (e.g., allowed_objects='messages' or allowed_objects='core') to suppress this warning.\n    from langgraph.checkpoint.serde.jsonplus import JsonPlusSerializer\n\n-- Docs: https://docs.pytest.org/en/stable/how-to/capture-warnings.html\n=========================== short test summary info ============================\nFAILED tests/integration/search/test_search_status_completion_native.py::test_actual_close_generations_and_resource_scopes[duplicate]\n1 failed, 1 warning in 2.90s\n"
+      }
+    ],
+    "session": null
+  }
+}

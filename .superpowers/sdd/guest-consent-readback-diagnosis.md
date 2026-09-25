@@ -1,0 +1,7 @@
+# Guest readback adapter failure and narrow correction
+
+ROOT first selected run3fbcb4 exited1,2failed2.84s. Both failures occur at final read_state returned through _canonical_sql -> AsyncUnitOfWork.run_sync -> _reject_worker_result. Exact error: unit-of-work operations must return a synchronous data value. This is a real observed migration adapter failure, not a passing run or a fabricated old-behavior regression.
+
+Sourcee146f4/46a20c: run_sync inspects worker return graph, permits exact built-in tuple/list recursively plus approved records/contracts, rejects SQLAlchemyRow. Merely fetching Row before original exit does not make it an allowed transfer value. Working auth migration materializes allrows to tuples (967412 passes;3723source). Hypothesis: guestread SQL is valid, but returns disallowedRow shapes. Correct only guest read_state returns: tuple(challenge_state), tuple(tuple(row) for row in receipt_rows), tuple(audit_actions); decline tuple(challenge_state),receipt_count. All SQL, old assertions, real services/keys/times and fixture remain unchanged.
+
+Initial failed process61496 is terminal. Rejection notes retained quarantined result objects; no manual clear/close/callback or forced resource cleanup was invoked. No teardown error was reported. New bounded verification uses a distinct scratch path after the source correction; never restart a live handle. Production return-boundary validation is unchanged.

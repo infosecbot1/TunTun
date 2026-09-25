@@ -1,0 +1,9 @@
+289c2b0617c82cf402bb84b3cd2b9f3564a8b75378f2652af8930678ff50d0a5  .superpowers/sdd/owner-approval-action-event-task2-before/apps/core/src/tuntun_core/services/actions/executor.py
+b57ba75f8494930849e04a196ef83e9fe3ec4672b80c8451eb7a0a7510b28bba  .superpowers/sdd/owner-approval-action-event-task2-before/apps/core/src/tuntun_core/bootstrap/action_memory.py
+841da77fe4d2be5c89a7d98a3f97111504b7027ea6a464d361b349680f5737e0  .superpowers/sdd/owner-approval-action-event-task2-before/tests/unit/actions/test_coordinator.py
+c930047d449d289cfbafe40c3c6f9f1df0cdb562e4b52e7b9166cea11bedd047  .superpowers/sdd/owner-approval-action-event-task2-before/tests/unit/actions/test_external_coordinator.py
+0a05e691ce529b2fb4253d2a1c6c2e7c1b94d7ac677e40b964e849c02578d665  .superpowers/sdd/owner-approval-action-event-task2-before/tests/unit/actions/test_executor.py
+2c0052d1fe2b8e5532df5f3700124e642323188d2e9c1dadf8b71f894cd29827  .superpowers/sdd/owner-approval-action-event-task2-before/tests/integration/actions/test_external_execution.py
+ce36f4c69b2a0bfdbfbf379ac8ecd45f556fe784f05ec6107a2b3f727fe91f16  .superpowers/sdd/owner-approval-action-event-task2-before/tests/integration/actions/test_owner_approval_action_history.py
+1f5c77eb58347c3268569c2d6c6e60fcb1711a8acf5756146cddb61750f321e6  .superpowers/sdd/owner-approval-action-event-task2-before/tests/unit/actions/test_approval_history_coordinator.py
+4ca98e1dde80514d10f044cd731f0b5de71e57890b10e0036d4b19251d5a74da  .superpowers/sdd/owner-approval-action-event-task2-before/tests/integration/identity/test_production_container_wiring.py

@@ -1,0 +1,2082 @@
+Fresh-Mac restore producer exact beforeimage review
+Base/head: f779ee813929fdcf142d4adc681d2704c83f3a09 (uncommitted dirty-worktree task; no Git writes).
+Six saved dispatch beforeimages plus two absent-before new files; only this eight-path task delta.
+
+--- a/apps/core/src/tuntun_core/services/data_lifecycle/recovery.py
++++ b/apps/core/src/tuntun_core/services/data_lifecycle/recovery.py
+@@ -3,25 +3,25 @@
+ import base64
+ import binascii
+ import fcntl
+ import hashlib
+ import hmac
+ import json
+ import os
+ import platform
+ import re
+ import stat
+ import subprocess
+ import threading
+-from collections.abc import Callable, Mapping, Sequence
++from collections.abc import Awaitable, Callable, Mapping, Sequence
+ from contextlib import suppress
+ from dataclasses import dataclass, field
+ from datetime import UTC, datetime, timedelta
+ from pathlib import Path
+ from typing import Any, Protocol
+ from uuid import UUID, uuid4
+ 
+ from sqlalchemy import text
+ from tuntun_core.api.auth_dtos import PasskeyAssertionApi
+ from tuntun_core.config.secure_paths import ensure_private_directory
+ from tuntun_core.services.audit.verifier import AuditVerifier
+ from tuntun_core.services.auth.webauthn import (
+@@ -35,24 +35,25 @@
+ 
+ from .backup import recovery_private_key_to_identity
+ from .backup_format import (
+     BackupFormatError,
+     BackupReader,
+     RecoveryKeyBundle,
+     VerifiedBackup,
+     VerifiedBackupStagedSnapshot,
+     _parse_header,
+     stage_current_verified_backup_snapshot,
+ )
+ from .deletion import ProfileDeletionOutcome
++from .restore_reconciliation import restore_requires_reconciliation
+ 
+ _BACKUP_LABEL = re.compile(r"^backup-[A-Za-z0-9][A-Za-z0-9._-]{0,120}$", flags=re.ASCII)
+ _BOUND_BACKUP_LABEL = re.compile(
+     r"^backup-[0-9a-f]{12}-[0-9a-f]{12}-[0-9a-f]{12}$",
+     flags=re.ASCII,
+ )
+ _STAGING_SERVICE = "tuntun.recovery.staging"
+ _PROHIBITED_SECRET_IDS = (
+     SECRET_IDS["openai"],
+     SECRET_IDS["qwen"],
+     SECRET_IDS["edge_ca"],
+     SECRET_IDS["device_signing"],
+@@ -235,24 +236,43 @@
+     database_restored: bool
+ 
+     def __post_init__(self) -> None:
+         for name, value in (
+             ("provider_credentials_restored", self.provider_credentials_restored),
+             ("tls_credentials_restored", self.tls_credentials_restored),
+             ("database_restored", self.database_restored),
+         ):
+             if type(value) is not bool:
+                 raise TypeError(f"{name} must be an exact bool")
+ 
+ 
++class FreshMacRestoreBoundaryPort(Protocol):
++    async def run(
++        self,
++        *,
++        database: Path,
++        key: bytes,
++        operation_id: UUID,
++        publish: Callable[[], Awaitable[RestoreReceipt]],
++    ) -> RestoreReceipt: ...
++
++    async def replay(
++        self,
++        *,
++        database: Path,
++        journal_exists: Callable[[], bool],
++        rollback: Callable[[], Awaitable[None]],
++    ) -> None: ...
++
++
+ @dataclass(frozen=True, slots=True)
+ class OwnerRecoveryState:
+     phase: str
+     primary_error: str | None = None
+     rollback_errors: tuple[str, ...] = ()
+ 
+     def __post_init__(self) -> None:
+         _require_text(self.phase, "owner recovery phase")
+         if self.primary_error is not None:
+             _require_text(self.primary_error, "owner recovery primary error")
+         if type(self.rollback_errors) is not tuple or any(
+             type(item) is not str or not item for item in self.rollback_errors
+@@ -937,43 +957,56 @@
+                 )
+             return False
+         finally:
+             database.close()
+ 
+ 
+ class KeychainRestoreSwitcher:
+     def __init__(
+         self,
+         *,
+         secret_provider: SecretProvider,
+         database_path: Path,
++        restore_boundary: FreshMacRestoreBoundaryPort,
+         journal_path: Path | None = None,
+         crash_after_phase: str | None = None,
+         local_backup_slot_key_source: Callable[[], bytes] | None = None,
+     ) -> None:
+         self._secrets = secret_provider
+         self._database_path = Path(database_path)
++        self._restore_boundary = restore_boundary
+         self._journal_path = (
+             Path(journal_path)
+             if journal_path is not None
+             else self._database_path.parent / ".tuntun-restore-journal.json"
+         )
+         self._crash_after_phase = crash_after_phase
+         self._local_backup_slot_key_source = local_backup_slot_key_source or (
+             lambda: os.urandom(_LOCAL_BACKUP_SLOT_KEY_BYTES)
+         )
+ 
+     async def atomic_import_without_provider_or_tls(self, temp: object) -> RestoreReceipt:
+         if type(temp) is not KeychainStagedRestore:
+             raise TypeError("keychain staged restore must be exact")
++        operation_id = UUID(temp.restore_id)
++        return await self._restore_boundary.run(
++            database=self._database_path,
++            key=temp.recovery_bundle.sqlcipher_db_key.root_key,
++            operation_id=operation_id,
++            publish=lambda: self._atomic_import_without_provider_or_tls_locked(temp),
++        )
++
++    async def _atomic_import_without_provider_or_tls_locked(
++        self, temp: KeychainStagedRestore
++    ) -> RestoreReceipt:
+         self._require_no_prohibited_credentials()
+         imported: list[tuple[str, str, str]] = []
+         staging_database: VerifiedBackupStagedSnapshot | None = None
+         try:
+             self._write_journal(
+                 phase="prepared",
+                 temp=temp,
+                 staging_database=None,
+                 imported=imported,
+             )
+             staging_database = self._copy_database_to_staging(temp.verified)
+             self._write_journal(
+@@ -1064,44 +1097,51 @@
+             staging_database.unlink_if_named()
+             _fsync_parent(self._database_path)
+             self._delete_journal()
+             return RestoreReceipt(
+                 provider_credentials_restored=False,
+                 tls_credentials_restored=False,
+                 database_restored=True,
+             )
+         except _InjectedRestoreCrash:
+             raise
+         except BaseException:
+             with suppress(BaseException):
+-                await self.rollback_incomplete_restore()
++                await self._rollback_incomplete_restore_locked()
+             raise
+         finally:
+             if staging_database is not None:
+                 with suppress(OSError):
+                     staging_database.close()
+ 
+     async def rollback_temp_keys_and_data(self, temp: object) -> None:
+         if type(temp) is not KeychainStagedRestore:
+             return
+         errors: list[BaseException] = []
+         for secret in temp.staged_secrets:
+             try:
+                 self._secrets.delete(secret.staging_service, secret.staging_account)
+             except BaseException as error:
+                 errors.append(error)
+         if errors:
+             raise RuntimeError(_error_code(errors[0])) from errors[0]
+ 
+     async def rollback_incomplete_restore(self) -> None:
++        await self._restore_boundary.replay(
++            database=self._database_path,
++            journal_exists=lambda: os.path.lexists(self._journal_path),
++            rollback=self._rollback_incomplete_restore_locked,
++        )
++
++    async def _rollback_incomplete_restore_locked(self) -> None:
+         journal = self._read_journal()
+         if journal is None:
+             return
+         phase = _journal_phase(journal)
+         database_path = _journal_path(journal, "database_path")
+         if database_path is None or database_path != self._database_path:
+             raise PermissionError("restore_journal_invalid")
+         journal_hmac_key = _journal_hmac_key(journal, self._secrets)
+         owned_imports: list[tuple[str, str]] = []
+         for service, account, owner_hmac_b64 in _journal_imported_secrets(journal):
+             if _journal_secret_owned(
+                 self._secrets,
+@@ -1413,59 +1453,94 @@
+         switcher: RestoreSwitcherPort,
+         states: OwnerRecoveryStateRecorderPort | None = None,
+         recovery_lock_lease: RecoveryLockLeasePort | None = None,
+     ) -> None:
+         self._temp = temp
+         self._factor_verifier = factor_verifier
+         self._switcher = switcher
+         self._states = states or _NoopOwnerRecoveryStateRecorder()
+         self._recovery_lock_lease = recovery_lock_lease
+         self._closed = False
+ 
+     async def activate(self, factor: object) -> RestoreReceipt:
++        primary: BaseException | None = None
++        completed_import = False
++        receipt: RestoreReceipt | None = None
+         try:
+             if self._closed:
+                 raise PermissionError("restore_stage_closed")
+             if not await self._factor_verifier.verify_restored(factor, self._temp):
+                 error = PermissionError("restored_owner_factor")
+                 await _rollback_preserving(
+                     switcher=self._switcher,
+                     temp=self._temp,
+                     states=self._states,
+                     primary=error,
+                 )
+                 raise error
+             try:
+                 receipt = await self._switcher.atomic_import_without_provider_or_tls(self._temp)
+                 if type(receipt) is not RestoreReceipt:
+                     raise TypeError("restore receipt must be exact")
+                 if (
+                     receipt.provider_credentials_restored
+                     or receipt.tls_credentials_restored
+                     or not receipt.database_restored
+                 ):
+                     raise PermissionError("restore_imported_prohibited_credentials")
++                completed_import = True
+                 await self._states.record(OwnerRecoveryState(phase="activated"))
+-                return receipt
+             except BaseException as error:
+-                await _rollback_preserving(
+-                    switcher=self._switcher,
+-                    temp=self._temp,
+-                    states=self._states,
+-                    primary=error,
+-                )
++                if completed_import or restore_requires_reconciliation(error):
++                    await self._record_pending_preserving(error)
++                else:
++                    await _rollback_preserving(
++                        switcher=self._switcher,
++                        temp=self._temp,
++                        states=self._states,
++                        primary=error,
++                    )
+                 raise
++        except BaseException as error:
++            primary = error
+         finally:
+-            _delete_staging_inventory_for_temp(self._temp)
+-            self._release_recovery_lock()
++            cleanups: tuple[Callable[[], None], ...] = (
++                lambda: _delete_staging_inventory_for_temp(self._temp),
++                self._release_recovery_lock,
++            )
++            for cleanup in cleanups:
++                try:
++                    cleanup()
++                except BaseException as error:
++                    if primary is None:
++                        primary = error
++                        if completed_import:
++                            await self._record_pending_preserving(primary)
++                    else:
++                        _note_recovery_cleanup(primary, error)
++        if primary is not None:
++            raise primary.with_traceback(primary.__traceback__)
++        assert receipt is not None
++        return receipt
++
++    async def _record_pending_preserving(self, primary: BaseException) -> None:
++        try:
++            await self._states.record(
++                OwnerRecoveryState(
++                    phase="restore_closure_pending",
++                    primary_error=_error_code(primary),
++                )
++            )
++        except BaseException as error:
++            _note_recovery_cleanup(primary, error)
+ 
+     async def abort(self) -> None:
+         try:
+             if self._closed:
+                 return
+             await _rollback_preserving(
+                 switcher=self._switcher,
+                 temp=self._temp,
+                 states=self._states,
+                 primary=PermissionError("restore_stage_aborted"),
+             )
+         finally:
+@@ -1488,33 +1563,44 @@
+     *,
+     switcher: RestoreSwitcherPort,
+     temp: object,
+     states: OwnerRecoveryStateRecorderPort,
+     primary: BaseException,
+ ) -> None:
+     rollback_errors: list[str] = []
+     try:
+         await switcher.rollback_temp_keys_and_data(temp)
+     except BaseException as rollback_error:
+         rollback_errors.append(_error_code(rollback_error))
+     phase = "rollback_incomplete" if rollback_errors else "rolled_back"
+-    await states.record(
+-        OwnerRecoveryState(
+-            phase=phase,
+-            primary_error=_error_code(primary),
+-            rollback_errors=tuple(rollback_errors),
++    try:
++        await states.record(
++            OwnerRecoveryState(
++                phase=phase,
++                primary_error=_error_code(primary),
++                rollback_errors=tuple(rollback_errors),
++            )
+         )
+-    )
++    except BaseException as error:
++        _note_recovery_cleanup(primary, error)
+ 
+ 
++def _note_recovery_cleanup(primary: BaseException, secondary: BaseException) -> None:
++    if primary is not secondary:
++        try:  # noqa: SIM105 - diagnostics must not allocate a context manager.
++            BaseException.add_note(primary, "additional recovery cleanup failure")
++        except BaseException:
++            pass
++
++
+ def _restore_targets(bundle: RecoveryKeyBundle) -> tuple[tuple[tuple[str, str], bytes], ...]:
+     result: list[tuple[tuple[str, str], bytes]] = [
+         (SECRET_IDS["database"], bundle.sqlcipher_db_key.root_key),
+     ]
+     _require_exact_material(bundle.sqlcipher_db_key.name, bundle.sqlcipher_db_key.key_id)
+     _require_exact_material(bundle.archive_data_key.name, bundle.archive_data_key.key_id)
+     if (bundle.sqlcipher_db_key.name, bundle.sqlcipher_db_key.key_id) != (
+         "sqlcipher.database",
+         "root-v1",
+     ):
+         raise PermissionError("restore_unknown_key_material")
+     if (bundle.archive_data_key.name, bundle.archive_data_key.key_id) != (
+
+--- a/apps/core/src/tuntun_core/cli/commands/recovery.py
++++ b/apps/core/src/tuntun_core/cli/commands/recovery.py
+@@ -107,24 +107,25 @@
+ 
+ def _runner(recovery: Any) -> Callable[[Any], object]:
+     def run(args: Any) -> object:
+         return recovery.stage(args)
+ 
+     return run
+ 
+ 
+ def build_recovery_cli_runtime() -> RecoveryCliRuntime:
+     from tuntun_core.adapters.keychain.macos import MacOSKeychainSecretProvider
+     from tuntun_core.adapters.sqlcipher.connection import open_sqlcipher
+     from tuntun_core.adapters.sqlcipher.engine import create_sqlcipher_engine
++    from tuntun_core.adapters.sqlcipher.fresh_mac_restore import SqlCipherFreshMacRestoreBoundary
+     from tuntun_core.services.data_lifecycle.recovery import (
+         BackupArchiveLabelVerifier,
+         BackupArchiveRecoveryReader,
+         FileOwnerRecoveryStateRepository,
+         FileRecoveryLock,
+         KeychainRecoveryStager,
+         KeychainRestoreSwitcher,
+         MacOSEmptyInstallDetector,
+         MacOSRecoveryPresenceVerifier,
+         RecoveryBootstrap,
+         RecoveryIntegrityVerifier,
+         RestoredOwnerFactorVerifier,
+@@ -140,25 +141,29 @@
+         presence_verifier=MacOSRecoveryPresenceVerifier(),
+         archive_labels=BackupArchiveLabelVerifier(),
+         reader=BackupArchiveRecoveryReader(quarantine_dir=paths.backups / ".restore-quarantine"),
+         stager=KeychainRecoveryStager(
+             secret_provider=secrets,
+             staging_inventory_path=paths.data / "owner-recovery-staging.json",
+         ),
+         integrity=RecoveryIntegrityVerifier(
+             database_opener=open_sqlcipher,
+             engine_factory=create_sqlcipher_engine,
+         ),
+         factor_verifier=RestoredOwnerFactorVerifier(database_opener=open_sqlcipher),
+-        switcher=KeychainRestoreSwitcher(secret_provider=secrets, database_path=database_path),
++        switcher=KeychainRestoreSwitcher(
++            secret_provider=secrets,
++            database_path=database_path,
++            restore_boundary=SqlCipherFreshMacRestoreBoundary(),
++        ),
+         state_recorder=FileOwnerRecoveryStateRepository(paths.logs / "owner-recovery-state.jsonl"),
+         recovery_lock=FileRecoveryLock(paths.data / "owner-recovery.lock"),
+     )
+     return _ProductionRecoveryCliRuntime(bootstrap)
+ 
+ 
+ class _ProductionRecoveryCliRuntime:
+     def __init__(self, bootstrap: Any) -> None:
+         self._bootstrap = bootstrap
+ 
+     def bootstrap_restore(self, payload: dict[str, object]) -> object:
+         from tuntun_core.services.data_lifecycle.recovery import RecoveryRequest
+
+--- a/apps/core/src/tuntun_core/bootstrap/container.py
++++ b/apps/core/src/tuntun_core/bootstrap/container.py
+@@ -77,24 +77,25 @@
+ )
+ from tuntun_core.adapters.sqlcipher.action_repositories import (
+     SqlEnrollmentActionOwnershipBoundary,
+ )
+ from tuntun_core.adapters.sqlcipher.approval_action_history import (
+     SqlActionApprovalClosureWriter,
+ )
+ from tuntun_core.adapters.sqlcipher.approval_evidence import ApprovalEvidenceRepository
+ from tuntun_core.adapters.sqlcipher.async_unit_of_work import AsyncUnitOfWorkFactory
+ from tuntun_core.adapters.sqlcipher.cloud_activation_evidence import (
+     SqlCloudActivationEvidenceStore,
+ )
++from tuntun_core.adapters.sqlcipher.fresh_mac_restore import SqlCipherFreshMacRestoreBoundary
+ from tuntun_core.adapters.sqlcipher.identity_repositories import (
+     SqlProviderCallsRevocationPort,
+     task1_identity_repository_facades,
+     task1_revocation_accounting_repository_facades,
+ )
+ from tuntun_core.adapters.sqlcipher.owner_auth_repositories import (
+     owner_auth_repository_facades,
+ )
+ from tuntun_core.adapters.sqlcipher.profile_crypto import ProfileCrypto
+ from tuntun_core.adapters.sqlcipher.search_status_repository import SqlSearchStatusRepository
+ from tuntun_core.adapters.sqlcipher.subject_revocation_effect_repository import (
+     SubjectRevocationEffectRepository,
+@@ -2836,24 +2837,25 @@
+                 task1_keys,
+                 receipts=action_memory.action_receipts,
+                 budget_guard=core.budget_guard,
+                 action_results=action_memory.action_results,
+                 memory_queries=action_memory.memory_queries,
+                 subject_revocations=task1_identity.subject_revocation_cascade,
+                 destination_root=configured_state_root / "backups",
+                 secret_provider=secrets,
+                 privacy_authority=privacy_authority,
+             )
+             data_lifecycle_reconciler = DataLifecycleStartupReconciler(
+                 restore_switcher=KeychainRestoreSwitcher(
++                    restore_boundary=SqlCipherFreshMacRestoreBoundary(),
+                     secret_provider=secrets,
+                     database_path=configured_state_root / _PRODUCTION_DATABASE_NAME,
+                 ),
+                 restore_stager=KeychainRecoveryStager(
+                     secret_provider=secrets,
+                     staging_inventory_path=configured_state_root / _RECOVERY_STAGING_INVENTORY_NAME,
+                 ),
+                 profile_deletions=lifecycle_provider.profile_deletions,
+                 action_results=action_memory.action_results,
+             )
+             startup_recovery = StartupTurnRecovery(
+                 reachy_runtime,
+
+--- a/tests/integration/data_lifecycle/test_fresh_mac_restore.py
++++ b/tests/integration/data_lifecycle/test_fresh_mac_restore.py
+@@ -12,27 +12,31 @@
+ import types
+ from dataclasses import dataclass
+ from datetime import UTC, datetime
+ from pathlib import Path
+ from typing import Any
+ from uuid import uuid4
+ 
+ import cbor2
+ import pytest
+ from cryptography.hazmat.primitives import hashes, serialization
+ from cryptography.hazmat.primitives.asymmetric import ec, ed25519, x25519
+ from tuntun_core.adapters.keychain.provider import SECRET_IDS, InMemorySecretProvider
++from tuntun_core.adapters.sqlcipher import restore_ownership
+ from tuntun_core.adapters.sqlcipher.connection import open_sqlcipher
+ from tuntun_core.adapters.sqlcipher.engine import create_sqlcipher_engine
++from tuntun_core.adapters.sqlcipher.fresh_mac_restore import SqlCipherFreshMacRestoreBoundary
++from tuntun_core.adapters.sqlcipher.migrations import upgrade_encrypted
+ from tuntun_core.api.auth_dtos import PasskeyAssertionApi
++from tuntun_core.deploy.ownership_store import OwnershipStore
+ from tuntun_core.services.data_lifecycle import recovery as recovery_module
+ from tuntun_core.services.data_lifecycle.backup import age_secret_key_from_private_bytes
+ from tuntun_core.services.data_lifecycle.backup_format import (
+     BackupKeyBundle,
+     BackupKeyMaterial,
+     BackupManifest,
+     BackupRecipient,
+     BackupWriter,
+     RecoveryKeyBundle,
+     VerifiedBackup,
+     VerifiedBackupStagedSnapshot,
+ )
+@@ -788,24 +792,25 @@
+ async def _crashed_restore_with_signed_journal(
+     tmp_path: Path,
+ ) -> tuple[InMemorySecretProvider, Path, Path]:
+     source_db = tmp_path / "source.sqlcipher"
+     _write_sqlcipher_fixture(source_db)
+     provider = InMemorySecretProvider()
+     temp = await KeychainRecoveryStager(secret_provider=provider).decrypt_private(
+         _verified_restore(source_db, _bundle())
+     )
+     target_db = tmp_path / "fresh" / "database.sqlcipher"
+     journal = tmp_path / "fresh" / "restore-journal.json"
+     switcher = KeychainRestoreSwitcher(
++        restore_boundary=SqlCipherFreshMacRestoreBoundary(),
+         secret_provider=provider,
+         database_path=target_db,
+         journal_path=journal,
+         crash_after_phase="secrets_imported",
+         local_backup_slot_key_source=lambda: b"L" * 32,
+     )
+     with pytest.raises(RuntimeError, match="injected_restore_crash"):
+         await switcher.atomic_import_without_provider_or_tls(temp)
+     return provider, target_db, journal
+ 
+ 
+ def test_archive_label_verifier_binds_label_to_archive_manifest(tmp_path: Path) -> None:
+@@ -1191,39 +1196,41 @@
+ async def test_keychain_restore_switcher_replays_crash_journal_and_wipes_partial_imports(
+     tmp_path: Path,
+ ) -> None:
+     source_db = tmp_path / "source.sqlcipher"
+     _write_sqlcipher_fixture(source_db)
+     provider = InMemorySecretProvider()
+     temp = await KeychainRecoveryStager(secret_provider=provider).decrypt_private(
+         _verified_restore(source_db, _bundle())
+     )
+     target_db = tmp_path / "fresh" / "database.sqlcipher"
+     journal = tmp_path / "fresh" / "restore-journal.json"
+     switcher = KeychainRestoreSwitcher(
++        restore_boundary=SqlCipherFreshMacRestoreBoundary(),
+         secret_provider=provider,
+         database_path=target_db,
+         journal_path=journal,
+         crash_after_phase="secrets_imported",
+         local_backup_slot_key_source=lambda: b"L" * 32,
+     )
+ 
+     with pytest.raises(RuntimeError, match="injected_restore_crash"):
+         await switcher.atomic_import_without_provider_or_tls(temp)
+ 
+     assert journal.exists()
+     assert target_db.exists()
+     assert provider.exists(*SECRET_IDS["database"])
+ 
+     restarted = KeychainRestoreSwitcher(
++        restore_boundary=SqlCipherFreshMacRestoreBoundary(),
+         secret_provider=provider,
+         database_path=target_db,
+         journal_path=journal,
+         local_backup_slot_key_source=lambda: b"L" * 32,
+     )
+     await restarted.rollback_incomplete_restore()
+ 
+     assert not journal.exists()
+     assert not target_db.exists()
+     assert not provider.exists(*SECRET_IDS["database"])
+     assert not provider.exists(*SECRET_IDS["audit"])
+     assert not provider.exists(*SECRET_IDS["records"])
+@@ -1234,24 +1241,25 @@
+     tmp_path: Path,
+     monkeypatch: pytest.MonkeyPatch,
+ ) -> None:
+     source_db = tmp_path / "source.sqlcipher"
+     _write_sqlcipher_fixture(source_db)
+     provider = InMemorySecretProvider()
+     temp = await KeychainRecoveryStager(secret_provider=provider).decrypt_private(
+         _verified_restore(source_db, _bundle())
+     )
+     target_db = tmp_path / "fresh" / "database.sqlcipher"
+     journal = tmp_path / "fresh" / "restore-journal.json"
+     switcher = KeychainRestoreSwitcher(
++        restore_boundary=SqlCipherFreshMacRestoreBoundary(),
+         secret_provider=provider,
+         database_path=target_db,
+         journal_path=journal,
+         local_backup_slot_key_source=lambda: b"L" * 32,
+     )
+     real_unlink_if_named = VerifiedBackupStagedSnapshot.unlink_if_named
+ 
+     def crash_after_staging_unlink(
+         staging_database: VerifiedBackupStagedSnapshot,
+     ) -> None:
+         real_unlink_if_named(staging_database)
+         assert not staging_database.path.exists()
+@@ -1265,24 +1273,25 @@
+ 
+     with pytest.raises(RuntimeError, match="injected_restore_crash"):
+         await switcher.atomic_import_without_provider_or_tls(temp)
+ 
+     payload = json.loads(journal.read_text(encoding="utf-8"))
+     staging_database = Path(str(payload["staging_database"]))
+     assert payload["phase"] == "secrets_imported"
+     assert not staging_database.exists()
+     assert target_db.stat().st_nlink == 1
+     assert provider.exists(*SECRET_IDS["database"])
+ 
+     restarted = KeychainRestoreSwitcher(
++        restore_boundary=SqlCipherFreshMacRestoreBoundary(),
+         secret_provider=provider,
+         database_path=target_db,
+         journal_path=journal,
+         local_backup_slot_key_source=lambda: b"L" * 32,
+     )
+     await restarted.rollback_incomplete_restore()
+ 
+     assert not journal.exists()
+     assert not target_db.exists()
+     assert not provider.exists(*SECRET_IDS["database"])
+     assert not provider.exists(*SECRET_IDS["audit"])
+     assert not provider.exists(*SECRET_IDS["records"])
+@@ -1296,24 +1305,25 @@
+     source_db = tmp_path / "source.sqlcipher"
+     _write_sqlcipher_fixture(source_db)
+     provider = InMemorySecretProvider()
+     provider.set(*SECRET_IDS["database"], b"F" * 32)
+     temp = await KeychainRecoveryStager(secret_provider=provider).decrypt_private(
+         _verified_restore(source_db, _bundle())
+     )
+     target_db = tmp_path / "fresh" / "database.sqlcipher"
+     target_db.parent.mkdir(mode=0o700)
+     target_db.write_bytes(b"foreign database")
+     target_db.chmod(0o600)
+     switcher = KeychainRestoreSwitcher(
++        restore_boundary=SqlCipherFreshMacRestoreBoundary(),
+         secret_provider=provider,
+         database_path=target_db,
+         journal_path=tmp_path / "fresh" / "restore-journal.json",
+     )
+ 
+     await switcher.rollback_temp_keys_and_data(temp)
+ 
+     assert target_db.read_bytes() == b"foreign database"
+     assert provider.get(*SECRET_IDS["database"]) == b"F" * 32
+     assert all(
+         not provider.exists(secret.staging_service, secret.staging_account)
+         for secret in temp.staged_secrets
+@@ -1336,24 +1346,25 @@
+             {
+                 "database_path": str(target_db),
+                 "imported_secrets": [list(SECRET_IDS["database"])],
+                 "phase": "secrets_imported",
+                 "staged_secrets": [],
+                 "staging_database": None,
+             }
+         ),
+         encoding="utf-8",
+     )
+     journal.chmod(0o600)
+     switcher = KeychainRestoreSwitcher(
++        restore_boundary=SqlCipherFreshMacRestoreBoundary(),
+         secret_provider=provider,
+         database_path=target_db,
+         journal_path=journal,
+     )
+ 
+     with pytest.raises(PermissionError, match="restore_journal_invalid"):
+         await switcher.rollback_incomplete_restore()
+ 
+     assert target_db.read_bytes() == b"foreign database"
+     assert provider.get(*SECRET_IDS["database"]) == b"F" * 32
+     assert journal.exists()
+ 
+@@ -1369,61 +1380,64 @@
+     payload = json.loads(journal.read_text(encoding="utf-8"))
+     if tamper == "invalid_phase":
+         payload["phase"] = "activated"
+     else:
+         foreign_db = tmp_path / "fresh" / "foreign.sqlcipher"
+         foreign_db.write_bytes(b"foreign database")
+         foreign_db.chmod(0o600)
+         payload["database_path"] = str(foreign_db)
+     journal.write_text(json.dumps(payload), encoding="utf-8")
+     journal.chmod(0o600)
+ 
+     switcher = KeychainRestoreSwitcher(
++        restore_boundary=SqlCipherFreshMacRestoreBoundary(),
+         secret_provider=provider,
+         database_path=target_db,
+         journal_path=journal,
+     )
+     with pytest.raises(PermissionError, match="restore_journal_invalid"):
+         await switcher.rollback_incomplete_restore()
+ 
+     assert target_db.exists()
+     assert provider.get(*SECRET_IDS["database"]) == original_database_secret
+ 
+ 
+ @pytest.mark.asyncio
+ async def test_rollback_incomplete_restore_rejects_secret_substitution_before_db_unlink(
+     tmp_path: Path,
+ ) -> None:
+     provider, target_db, journal = await _crashed_restore_with_signed_journal(tmp_path)
+     provider.set(*SECRET_IDS["database"], b"F" * 32)
+     switcher = KeychainRestoreSwitcher(
++        restore_boundary=SqlCipherFreshMacRestoreBoundary(),
+         secret_provider=provider,
+         database_path=target_db,
+         journal_path=journal,
+     )
+ 
+     with pytest.raises(PermissionError, match="restore_journal_invalid"):
+         await switcher.rollback_incomplete_restore()
+ 
+     assert target_db.exists()
+     assert provider.get(*SECRET_IDS["database"]) == b"F" * 32
+     assert journal.exists()
+ 
+ 
+ @pytest.mark.asyncio
+ async def test_rollback_incomplete_restore_replay_is_noop_after_owned_cleanup(
+     tmp_path: Path,
+ ) -> None:
+     provider, target_db, journal = await _crashed_restore_with_signed_journal(tmp_path)
+     switcher = KeychainRestoreSwitcher(
++        restore_boundary=SqlCipherFreshMacRestoreBoundary(),
+         secret_provider=provider,
+         database_path=target_db,
+         journal_path=journal,
+     )
+ 
+     await switcher.rollback_incomplete_restore()
+     await switcher.rollback_incomplete_restore()
+ 
+     assert not journal.exists()
+     assert not target_db.exists()
+     assert not provider.exists(*SECRET_IDS["database"])
+ 
+@@ -1433,24 +1447,25 @@
+     tmp_path: Path,
+     monkeypatch: pytest.MonkeyPatch,
+ ) -> None:
+     source_db = tmp_path / "source.sqlcipher"
+     _write_sqlcipher_fixture(source_db)
+     provider = InMemorySecretProvider()
+     temp = await KeychainRecoveryStager(secret_provider=provider).decrypt_private(
+         _verified_restore(source_db, _bundle())
+     )
+     target_db = tmp_path / "fresh" / "database.sqlcipher"
+     journal = tmp_path / "fresh" / "restore-journal.json"
+     switcher = KeychainRestoreSwitcher(
++        restore_boundary=SqlCipherFreshMacRestoreBoundary(),
+         secret_provider=provider,
+         database_path=target_db,
+         journal_path=journal,
+         crash_after_phase="prepared",
+         local_backup_slot_key_source=lambda: b"L" * 32,
+     )
+     real_write = os.write
+ 
+     def partial_write(descriptor: int, data: bytes) -> int:
+         return real_write(descriptor, data[: max(1, min(len(data), 7))])
+ 
+     monkeypatch.setattr(recovery_module.os, "write", partial_write)
+@@ -1470,94 +1485,98 @@
+ @pytest.mark.asyncio
+ async def test_rollback_rejects_symlinked_restore_journal_without_cleanup(
+     tmp_path: Path,
+ ) -> None:
+     provider, target_db, journal = await _crashed_restore_with_signed_journal(tmp_path)
+     linked_payload = tmp_path / "attacker-journal.json"
+     linked_payload.write_bytes(journal.read_bytes())
+     linked_payload.chmod(0o600)
+     journal.unlink()
+     journal.symlink_to(linked_payload)
+     original_database_secret = provider.get(*SECRET_IDS["database"])
+     switcher = KeychainRestoreSwitcher(
++        restore_boundary=SqlCipherFreshMacRestoreBoundary(),
+         secret_provider=provider,
+         database_path=target_db,
+         journal_path=journal,
+     )
+ 
+     with pytest.raises(PermissionError, match="restore_journal_invalid"):
+         await switcher.rollback_incomplete_restore()
+ 
+     assert target_db.exists()
+     assert provider.get(*SECRET_IDS["database"]) == original_database_secret
+     assert journal.is_symlink()
+ 
+ 
+ @pytest.mark.asyncio
+ async def test_rollback_rejects_oversized_restore_journal_without_cleanup(
+     tmp_path: Path,
+     monkeypatch: pytest.MonkeyPatch,
+ ) -> None:
+     provider, target_db, journal = await _crashed_restore_with_signed_journal(tmp_path)
+     original_database_secret = provider.get(*SECRET_IDS["database"])
+     monkeypatch.setattr(recovery_module, "_MAX_RECOVERY_JOURNAL_BYTES", 8, raising=False)
+     switcher = KeychainRestoreSwitcher(
++        restore_boundary=SqlCipherFreshMacRestoreBoundary(),
+         secret_provider=provider,
+         database_path=target_db,
+         journal_path=journal,
+     )
+ 
+     with pytest.raises(PermissionError, match="restore_journal_invalid"):
+         await switcher.rollback_incomplete_restore()
+ 
+     assert target_db.exists()
+     assert provider.get(*SECRET_IDS["database"]) == original_database_secret
+     assert journal.exists()
+ 
+ 
+ @pytest.mark.asyncio
+ async def test_rollback_rejects_signed_journal_with_open_schema_without_cleanup(
+     tmp_path: Path,
+ ) -> None:
+     provider, target_db, journal = await _crashed_restore_with_signed_journal(tmp_path)
+     original_database_secret = provider.get(*SECRET_IDS["database"])
+     payload = json.loads(journal.read_text(encoding="utf-8"))
+     payload["unexpected_field"] = "must fail closed"
+     journal.write_text(json.dumps(_resign_recovery_journal(payload)), encoding="utf-8")
+     journal.chmod(0o600)
+     switcher = KeychainRestoreSwitcher(
++        restore_boundary=SqlCipherFreshMacRestoreBoundary(),
+         secret_provider=provider,
+         database_path=target_db,
+         journal_path=journal,
+     )
+ 
+     with pytest.raises(PermissionError, match="restore_journal_invalid"):
+         await switcher.rollback_incomplete_restore()
+ 
+     assert target_db.exists()
+     assert provider.get(*SECRET_IDS["database"]) == original_database_secret
+     assert journal.exists()
+ 
+ 
+ @pytest.mark.asyncio
+ async def test_rollback_rejects_signed_journal_with_unbounded_identifiers_without_cleanup(
+     tmp_path: Path,
+ ) -> None:
+     provider, target_db, journal = await _crashed_restore_with_signed_journal(tmp_path)
+     original_database_secret = provider.get(*SECRET_IDS["database"])
+     payload = json.loads(journal.read_text(encoding="utf-8"))
+     payload["restore_id"] = "x" * 129
+     journal.write_text(json.dumps(_resign_recovery_journal(payload)), encoding="utf-8")
+     journal.chmod(0o600)
+     switcher = KeychainRestoreSwitcher(
++        restore_boundary=SqlCipherFreshMacRestoreBoundary(),
+         secret_provider=provider,
+         database_path=target_db,
+         journal_path=journal,
+     )
+ 
+     with pytest.raises(PermissionError, match="restore_journal_invalid"):
+         await switcher.rollback_incomplete_restore()
+ 
+     assert target_db.exists()
+     assert provider.get(*SECRET_IDS["database"]) == original_database_secret
+     assert journal.exists()
+ 
+@@ -1674,24 +1693,25 @@
+     journal_path: Path,
+     phase: str,
+ ) -> None:
+     import asyncio
+ 
+     async def run() -> None:
+         provider = _DirectorySecretProvider(secret_root)
+         temp = await KeychainRecoveryStager(
+             secret_provider=provider,
+             staging_inventory_path=inventory_path,
+         ).decrypt_private(_verified_restore(source_db, _bundle()))
+         await KeychainRestoreSwitcher(
++            restore_boundary=SqlCipherFreshMacRestoreBoundary(),
+             secret_provider=provider,
+             database_path=target_db,
+             journal_path=journal_path,
+             crash_after_phase=phase,
+             local_backup_slot_key_source=lambda: b"L" * 32,
+         ).atomic_import_without_provider_or_tls(temp)
+ 
+     asyncio.run(run())
+ 
+ 
+ @pytest.mark.asyncio
+ async def test_keychain_recovery_stager_recovers_process_kill_before_restore_journal(
+@@ -1763,70 +1783,85 @@
+         args=(secret_root, inventory_path, source_db, target_db, journal_path, phase),
+     )
+     process.start()
+     try:
+         process.join(timeout=10)
+     finally:
+         if process.is_alive():
+             process.kill()
+             process.join(timeout=5)
+ 
+     assert process.exitcode not in {None, 0}
+     assert journal_path.exists()
++    marker = OwnershipStore(target_db).root / "closed.json"
++    marker_bytes = marker.read_bytes()
++    with OwnershipStore(target_db).locked() as ownership:
++        ownership.require_fenced()
++        with pytest.raises(PermissionError, match="ownership_closed"):
++            ownership.require_open()
+     assert inventory_path.exists()
+     assert any(secret_root.iterdir())
+ 
+     provider = _DirectorySecretProvider(secret_root)
+     restarted = KeychainRestoreSwitcher(
++        restore_boundary=SqlCipherFreshMacRestoreBoundary(),
+         secret_provider=provider,
+         database_path=target_db,
+         journal_path=journal_path,
+         local_backup_slot_key_source=lambda: b"L" * 32,
+     )
+     stager = KeychainRecoveryStager(
+         secret_provider=provider,
+         staging_inventory_path=inventory_path,
+     )
+ 
+     await restarted.rollback_incomplete_restore()
+     await stager.rollback_incomplete_stage()
+ 
++    assert marker.read_bytes() == marker_bytes
+     assert not journal_path.exists()
+     assert not inventory_path.exists()
+     assert not target_db.exists()
+     assert list(secret_root.iterdir()) == []
+ 
+ 
+ @pytest.mark.asyncio
+ async def test_restore_rollback_cleans_database_published_before_confirm_journal(
+     tmp_path: Path,
+     monkeypatch: pytest.MonkeyPatch,
+ ) -> None:
+     source_db = tmp_path / "source.sqlcipher"
+     _write_sqlcipher_fixture(source_db)
+     provider = InMemorySecretProvider()
+     temp = await KeychainRecoveryStager(secret_provider=provider).decrypt_private(
+         _verified_restore(source_db, _bundle())
+     )
+     target_db = tmp_path / "fresh" / "database.sqlcipher"
+     journal = tmp_path / "fresh" / "restore-journal.json"
+     switcher = KeychainRestoreSwitcher(
++        restore_boundary=SqlCipherFreshMacRestoreBoundary(),
+         secret_provider=provider,
+         database_path=target_db,
+         journal_path=journal,
+         local_backup_slot_key_source=lambda: b"L" * 32,
+     )
+     real_publish = switcher._publish_database_noreplace
+ 
+     def crash_after_publish(source: Path) -> None:
++        holder = next(
++            holder
++            for holder in restore_ownership._PUBLISHER_LEASES
++            if str(holder.reconciliation.operation_id) == temp.restore_id
++        )
++        holder.ownership.require_fenced()
+         real_publish(source)
+         raise RuntimeError("database published before confirm journal")
+ 
+     monkeypatch.setattr(switcher, "_publish_database_noreplace", crash_after_publish)
+ 
+     with pytest.raises(RuntimeError, match="database published before confirm journal"):
+         await switcher.atomic_import_without_provider_or_tls(temp)
+ 
+     assert not journal.exists()
+     assert not target_db.exists()
+     assert not provider.exists(*SECRET_IDS["database"])
+     assert not provider.exists(*SECRET_IDS["audit"])
+@@ -1840,24 +1875,25 @@
+     source_db = tmp_path / "source.sqlcipher"
+     replacement_db = tmp_path / "replacement.sqlcipher"
+     _write_sqlcipher_fixture(source_db, proof_value="restored")
+     _write_sqlcipher_fixture(replacement_db, proof_value="foreign")
+     provider = InMemorySecretProvider()
+     temp = await KeychainRecoveryStager(secret_provider=provider).decrypt_private(
+         _verified_restore(source_db, _bundle())
+     )
+     replacement_db.replace(source_db)
+     target_db = tmp_path / "fresh" / "database.sqlcipher"
+     journal = tmp_path / "fresh" / "restore-journal.json"
+     switcher = KeychainRestoreSwitcher(
++        restore_boundary=SqlCipherFreshMacRestoreBoundary(),
+         secret_provider=provider,
+         database_path=target_db,
+         journal_path=journal,
+         local_backup_slot_key_source=lambda: b"L" * 32,
+     )
+ 
+     with pytest.raises(PermissionError, match="restore_verified_snapshot_invalid"):
+         await switcher.atomic_import_without_provider_or_tls(temp)
+ 
+     assert not target_db.exists()
+     assert not journal.exists()
+     assert _read_sqlcipher_fixture_proof(source_db) == ("foreign",)
+@@ -1871,24 +1907,25 @@
+     foreign_db = tmp_path / "foreign.sqlcipher"
+     _write_sqlcipher_fixture(source_db, proof_value="restored")
+     _write_sqlcipher_fixture(foreign_db, proof_value="foreign")
+     provider = InMemorySecretProvider()
+     temp = await KeychainRecoveryStager(secret_provider=provider).decrypt_private(
+         _verified_restore(source_db, _bundle())
+     )
+     source_db.unlink()
+     source_db.symlink_to(foreign_db)
+     target_db = tmp_path / "fresh" / "database.sqlcipher"
+     journal = tmp_path / "fresh" / "restore-journal.json"
+     switcher = KeychainRestoreSwitcher(
++        restore_boundary=SqlCipherFreshMacRestoreBoundary(),
+         secret_provider=provider,
+         database_path=target_db,
+         journal_path=journal,
+         local_backup_slot_key_source=lambda: b"L" * 32,
+     )
+ 
+     with pytest.raises(PermissionError, match="restore_verified_snapshot_invalid"):
+         await switcher.atomic_import_without_provider_or_tls(temp)
+ 
+     assert source_db.is_symlink()
+     assert not target_db.exists()
+     assert not journal.exists()
+@@ -1903,24 +1940,25 @@
+ ) -> None:
+     source_db = tmp_path / "source.sqlcipher"
+     _write_sqlcipher_fixture(source_db, proof_value="restored")
+     original = source_db.read_bytes()
+     tampered = bytes([original[0] ^ 0xFF]) + original[1:]
+     provider = InMemorySecretProvider()
+     temp = await KeychainRecoveryStager(secret_provider=provider).decrypt_private(
+         _verified_restore(source_db, _bundle())
+     )
+     target_db = tmp_path / "fresh" / "database.sqlcipher"
+     journal = tmp_path / "fresh" / "restore-journal.json"
+     switcher = KeychainRestoreSwitcher(
++        restore_boundary=SqlCipherFreshMacRestoreBoundary(),
+         secret_provider=provider,
+         database_path=target_db,
+         journal_path=journal,
+         local_backup_slot_key_source=lambda: b"L" * 32,
+     )
+     real_read = os.read
+     mutated = False
+ 
+     def mutate_source_after_first_read(descriptor: int, count: int) -> bytes:
+         nonlocal mutated
+         chunk = real_read(descriptor, count)
+         if not mutated and chunk:
+@@ -1949,24 +1987,25 @@
+     source_db = tmp_path / "source.sqlcipher"
+     foreign_db = tmp_path / "foreign.sqlcipher"
+     _write_sqlcipher_fixture(source_db, proof_value="restored")
+     _write_sqlcipher_fixture(foreign_db, proof_value="foreign")
+     foreign_digest = hashlib.sha256(foreign_db.read_bytes()).hexdigest()
+     provider = InMemorySecretProvider()
+     temp = await KeychainRecoveryStager(secret_provider=provider).decrypt_private(
+         _verified_restore(source_db, _bundle())
+     )
+     target_db = tmp_path / "fresh" / "database.sqlcipher"
+     journal = tmp_path / "fresh" / "restore-journal.json"
+     switcher = KeychainRestoreSwitcher(
++        restore_boundary=SqlCipherFreshMacRestoreBoundary(),
+         secret_provider=provider,
+         database_path=target_db,
+         journal_path=journal,
+         local_backup_slot_key_source=lambda: b"L" * 32,
+     )
+     real_link = os.link
+     real_replace = os.replace
+     swapped = False
+ 
+     def swap_staging_before_target_publish(
+         src: str | os.PathLike[str],
+         dst: str | os.PathLike[str],
+@@ -2007,56 +2046,59 @@
+ ) -> None:
+     source_db = tmp_path / "source.sqlcipher"
+     foreign_db = tmp_path / "foreign.sqlcipher"
+     _write_sqlcipher_fixture(source_db, proof_value="restored")
+     _write_sqlcipher_fixture(foreign_db, proof_value="foreign")
+     provider = InMemorySecretProvider()
+     temp = await KeychainRecoveryStager(secret_provider=provider).decrypt_private(
+         _verified_restore(source_db, _bundle())
+     )
+     target_db = tmp_path / "fresh" / "database.sqlcipher"
+     journal = tmp_path / "fresh" / "restore-journal.json"
+     switcher = KeychainRestoreSwitcher(
++        restore_boundary=SqlCipherFreshMacRestoreBoundary(),
+         secret_provider=provider,
+         database_path=target_db,
+         journal_path=journal,
+         crash_after_phase="database_staged",
+         local_backup_slot_key_source=lambda: b"L" * 32,
+     )
+ 
+     with pytest.raises(RuntimeError, match="injected_restore_crash"):
+         await switcher.atomic_import_without_provider_or_tls(temp)
+ 
+     payload = json.loads(journal.read_text(encoding="utf-8"))
+     staging_database = Path(str(payload["staging_database"]))
+     os.replace(foreign_db, staging_database)
+     restarted = KeychainRestoreSwitcher(
++        restore_boundary=SqlCipherFreshMacRestoreBoundary(),
+         secret_provider=provider,
+         database_path=target_db,
+         journal_path=journal,
+         local_backup_slot_key_source=lambda: b"L" * 32,
+     )
+ 
+     await restarted.rollback_incomplete_restore()
+ 
+     assert _read_sqlcipher_fixture_proof(staging_database) == ("foreign",)
+     assert journal.exists()
+     assert not target_db.exists()
+ 
+ 
+ @pytest.mark.asyncio
+ async def test_production_adapters_restore_fresh_mac_and_reopen_db_audit_records(
+     tmp_path: Path,
+ ) -> None:
+     source_db = tmp_path / "source.sqlcipher"
++    upgrade_encrypted(source_db, DB_KEY, backup=None)
+     _write_sqlcipher_fixture(source_db)
+     recipient_private = x25519.X25519PrivateKey.from_private_bytes(bytes(range(32)))
+     recipient_public = recipient_private.public_key().public_bytes(
+         encoding=serialization.Encoding.Raw,
+         format=serialization.PublicFormat.Raw,
+     )
+     archive = tmp_path / "freshmac.ttbk"
+     manifest = BackupWriter(archive).write(
+         source_db,
+         (BackupRecipient.x25519("owner-recovery", "owner-recovery", recipient_public),),
+         BackupKeyBundle(archive_key=ARCHIVE_KEY, recovery_bundle=_bundle()),
+     )
+@@ -2076,27 +2118,32 @@
+             system_name="Darwin",
+             ssh_environ={},
+             console_user="owner",
+             filevault_status="FileVault is On.",
+             os_authenticated=True,
+         ),
+         archive_labels=BackupArchiveLabelVerifier(),
+         reader=BackupArchiveRecoveryReader(quarantine_dir=tmp_path / "quarantine"),
+         stager=KeychainRecoveryStager(secret_provider=provider),
+         integrity=RecoveryIntegrityVerifier(
+             database_opener=open_sqlcipher,
+             engine_factory=create_sqlcipher_engine,
++            clock=lambda: datetime(2026, 1, 1, tzinfo=UTC),
+         ),
+-        factor_verifier=RestoredOwnerFactorVerifier(database_opener=open_sqlcipher),
++        factor_verifier=RestoredOwnerFactorVerifier(
++            database_opener=open_sqlcipher,
++            clock=lambda: datetime(2026, 1, 1, tzinfo=UTC),
++        ),
+         switcher=KeychainRestoreSwitcher(
++            restore_boundary=SqlCipherFreshMacRestoreBoundary(),
+             secret_provider=provider,
+             database_path=target_db,
+             local_backup_slot_key_source=lambda: b"L" * 32,
+         ),
+         state_recorder=state,
+     )
+ 
+     staged = await bootstrap.stage(
+         RecoveryRequest(
+             archive=archive,
+             exact_label=exact_label,
+             recovery_private_key=age_secret_key_from_private_bytes(bytes(range(32))),
+
+--- a/tests/unit/test_cli.py
++++ b/tests/unit/test_cli.py
+@@ -927,31 +927,42 @@
+ 
+     class FakeSecrets:
+         pass
+ 
+     class FakeBootstrap:
+         def __init__(self, **kwargs: object) -> None:
+             captured.update(kwargs)
+ 
+         async def stage(self, request: object) -> object:
+             return request
+ 
+     from tuntun_core.adapters.keychain import macos as macos_keychain
++    from tuntun_core.adapters.sqlcipher import fresh_mac_restore
+ 
++    def forbid_restore_sql(*args: object, **kwargs: object) -> None:
++        raise AssertionError("construction must not open a restore SQL scope")
++
+     monkeypatch.setenv(recovery_commands._STATE_ROOT_ENV, str(tmp_path))
+     monkeypatch.setattr(macos_keychain, "MacOSKeychainSecretProvider", FakeSecrets)
+     monkeypatch.setattr(recovery_service, "RecoveryBootstrap", FakeBootstrap)
++    monkeypatch.setattr(fresh_mac_restore, "create_sqlcipher_engine", forbid_restore_sql)
+ 
+     recovery_commands.build_recovery_cli_runtime()
+ 
++    from tuntun_core.adapters.sqlcipher.fresh_mac_restore import SqlCipherFreshMacRestoreBoundary
++
++    switcher = captured["switcher"]
++    assert type(switcher) is recovery_service.KeychainRestoreSwitcher
++    assert type(switcher._restore_boundary) is SqlCipherFreshMacRestoreBoundary
++    assert switcher._database_path == tmp_path / "data" / "tuntun.db"
+     lock = captured.get("recovery_lock")
+     assert type(lock) is recovery_service.FileRecoveryLock
+     lease = lock.acquire()
+     try:
+         with pytest.raises(PermissionError, match="recovery_already_running"):
+             recovery_service.FileRecoveryLock(tmp_path / "data" / "owner-recovery.lock").acquire()
+     finally:
+         lease.release()
+ 
+ 
+ def test_recovery_cli_never_leaves_a_non_dry_restore_staged_without_a_factor(
+     tmp_path: Path,
+
+--- a/tests/integration/identity/test_production_container_wiring.py
++++ b/tests/integration/identity/test_production_container_wiring.py
+@@ -1513,24 +1513,64 @@
+             for breaker in resilience.provider_circuit_breakers.values()
+         )
+         assert type(resilience.restart_recovery) is RestartRecovery
+         assert resilience.restart_recovery is production.startup_turn_recovery.restart_recovery
+         assert production.core.resilience is resilience
+         assert (
+             production.core.qwen_fallback.router._attempt_runner._provider_circuit_breakers
+             is resilience.provider_circuit_breakers
+         )
+     finally:
+         production.core_process_lease.release_after_shutdown()
+         await async_uow_factory.aclose()
++
++
++@pytest.mark.asyncio
++async def test_production_container_wires_fresh_restore_boundary(
++    migrated_sqlcipher_engine,
++    clock,
++    tmp_path: Path,
++    monkeypatch: pytest.MonkeyPatch,
++) -> None:
++    from tuntun_core.adapters.sqlcipher import fresh_mac_restore
++    from tuntun_core.adapters.sqlcipher.fresh_mac_restore import SqlCipherFreshMacRestoreBoundary
++
++    def forbidden(*args, **kwargs):
++        raise AssertionError("construction must not open a restore SQL scope")
++
++    monkeypatch.setattr(fresh_mac_restore, "create_sqlcipher_engine", forbidden)
++    factory = AsyncUnitOfWorkFactory(migrated_sqlcipher_engine.engine)
++    production = None
++    try:
++        production = _build_production_container(
++            tmp_path=tmp_path,
++            async_uow_factory=factory,
++            clock=clock,
++        )
++        reconciler = production.startup_turn_recovery._data_lifecycle_reconciler
++        assert type(reconciler) is DataLifecycleStartupReconciler
++        switcher = reconciler._restore_switcher
++        assert type(switcher) is KeychainRestoreSwitcher
++        boundary = switcher._restore_boundary
++        assert type(boundary) is SqlCipherFreshMacRestoreBoundary
++        assert vars(boundary) == {}
++        inventory = reconciler._restore_stager._staging_inventory_path
++        assert switcher._database_path == inventory.parent / "tuntun.db"
++        assert switcher._database_path.is_relative_to(tmp_path)
++        assert production.core.sqlcipher_uow_factory is factory
++        assert not factory._closed
++    finally:
++        if production is not None:
++            production.core_process_lease.release_after_shutdown()
++        await factory.aclose()
+ 
+ 
+ @pytest.mark.asyncio
+ async def test_production_container_exposes_action_memory_runtime_and_facades(
+     migrated_sqlcipher_engine,
+     clock,
+     tmp_path: Path,
+ ) -> None:
+     async_uow_factory = AsyncUnitOfWorkFactory(migrated_sqlcipher_engine.engine)
+     production = _build_production_container(
+         tmp_path=tmp_path,
+         async_uow_factory=async_uow_factory,
+
+--- a/apps/core/src/tuntun_core/adapters/sqlcipher/fresh_mac_restore.py
++++ b/apps/core/src/tuntun_core/adapters/sqlcipher/fresh_mac_restore.py
+@@ -0,0 +1,98 @@
++from __future__ import annotations
++
++from collections.abc import Awaitable, Callable
++from pathlib import Path
++from uuid import UUID, uuid4
++
++from tuntun_core.config.secure_paths import ensure_private_directory
++from tuntun_core.deploy.ownership_store import OwnershipStore
++from tuntun_core.services.data_lifecycle.recovery import RestoreReceipt
++
++from .async_unit_of_work import AsyncUnitOfWorkFactory
++from .engine import create_sqlcipher_engine
++from .restore_ownership import PublicationCompletion, PublisherLease, run_fenced_restore
++
++
++def _preserve(primary: BaseException, secondary: BaseException) -> None:
++    if primary is not secondary:
++        try:  # noqa: SIM105 - diagnostics must not allocate a context manager.
++            BaseException.add_note(primary, "additional fresh restore scope cleanup failure")
++        except BaseException:
++            pass
++
++
++class SqlCipherFreshMacRestoreBoundary:
++    """Own one local SQL scope; retain accepted quarantine and admission semantics."""
++
++    async def run(
++        self,
++        *,
++        database: Path,
++        key: bytes,
++        operation_id: UUID,
++        publish: Callable[[], Awaitable[RestoreReceipt]],
++    ) -> RestoreReceipt:
++        if not isinstance(database, Path) or not database.is_absolute():
++            raise TypeError("absolute restore database path required")
++        if type(key) is not bytes or len(key) != 32:
++            raise ValueError("SQLCipher key must be exactly 32 bytes")
++        if type(operation_id) is not UUID or not callable(publish):
++            raise TypeError("exact restore operation and publisher required")
++        ensure_private_directory(database.parent)
++        engine = create_sqlcipher_engine(database, key)
++        try:
++            factory = AsyncUnitOfWorkFactory(engine)
++        except BaseException as primary:
++            try:
++                engine.dispose()
++            except BaseException as secondary:
++                _preserve(primary, secondary)
++            raise
++
++        async def publication(
++            completion: PublicationCompletion, publisher_lease: PublisherLease
++        ) -> RestoreReceipt:
++            receipt = await publish()
++            completion.mark_completed()
++            return receipt
++
++        async def finish_scope() -> None:
++            primary: BaseException | None = None
++            try:
++                await factory.aclose()
++            except BaseException as error:
++                primary = error
++            try:
++                engine.dispose()
++            except BaseException as error:
++                if primary is None:
++                    primary = error
++                else:
++                    _preserve(primary, error)
++            if primary is not None:
++                raise primary.with_traceback(primary.__traceback__)
++
++        return await run_fenced_restore(
++            database=database,
++            factory=factory,
++            operation_id=operation_id,
++            publish=publication,
++            finish_scope=finish_scope,
++        )
++
++    async def replay(
++        self,
++        *,
++        database: Path,
++        journal_exists: Callable[[], bool],
++        rollback: Callable[[], Awaitable[None]],
++    ) -> None:
++        if not isinstance(database, Path) or not database.is_absolute():
++            raise TypeError("absolute restore database path required")
++        if not callable(journal_exists) or not callable(rollback):
++            raise TypeError("restore journal observation and rollback required")
++        ensure_private_directory(database.parent)
++        with OwnershipStore(database).locked() as store:
++            if journal_exists():
++                store.fence("restore", uuid4())
++            await rollback()
+
+--- a/tests/integration/data_lifecycle/test_fresh_mac_restore_continuity.py
++++ b/tests/integration/data_lifecycle/test_fresh_mac_restore_continuity.py
+@@ -0,0 +1,671 @@
++from __future__ import annotations
++
++import asyncio
++from contextlib import suppress
++from datetime import UTC, datetime
++from threading import get_ident
++from uuid import uuid4
++
++import pytest
++from cryptography.hazmat.primitives import serialization
++from cryptography.hazmat.primitives.asymmetric import x25519
++from sqlalchemy import Engine
++from tuntun_core.adapters.keychain.provider import SECRET_IDS, InMemorySecretProvider
++from tuntun_core.adapters.sqlcipher import fresh_mac_restore as boundary_module
++from tuntun_core.adapters.sqlcipher import restore_ownership as projection
++from tuntun_core.adapters.sqlcipher.async_unit_of_work import (
++    AsyncUnitOfWork,
++    AsyncUnitOfWorkFactory,
++)
++from tuntun_core.adapters.sqlcipher.connection import QualifiedSQLCipherConnection, open_sqlcipher
++from tuntun_core.adapters.sqlcipher.engine import create_sqlcipher_engine
++from tuntun_core.adapters.sqlcipher.fresh_mac_restore import SqlCipherFreshMacRestoreBoundary
++from tuntun_core.adapters.sqlcipher.installation_ownership import seed_genesis_in_tx
++from tuntun_core.adapters.sqlcipher.migrations import upgrade_encrypted
++from tuntun_core.adapters.sqlcipher.unit_of_work import UnitOfWork
++from tuntun_core.deploy import installation_ownership, ownership_store
++from tuntun_core.deploy.ownership_store import OwnershipStore
++from tuntun_core.services.data_lifecycle import recovery as recovery_module
++from tuntun_core.services.data_lifecycle.backup import age_secret_key_from_private_bytes
++from tuntun_core.services.data_lifecycle.backup_format import (
++    BackupKeyBundle,
++    BackupRecipient,
++    BackupWriter,
++)
++from tuntun_core.services.data_lifecycle.recovery import (
++    BackupArchiveLabelVerifier,
++    BackupArchiveRecoveryReader,
++    FileRecoveryLock,
++    InMemoryOwnerRecoveryStateRepository,
++    KeychainRecoveryStager,
++    KeychainRestoreSwitcher,
++    MacOSEmptyInstallDetector,
++    MacOSRecoveryPresenceVerifier,
++    RecoveryBootstrap,
++    RecoveryIntegrityVerifier,
++    RecoveryPresenceReceipt,
++    RecoveryRequest,
++    RestoredOwnerFactorVerifier,
++    RestoredPinAndCode,
++)
++
++from tests.integration.data_lifecycle.test_fresh_mac_restore import (
++    ARCHIVE_KEY,
++    AUDIT_KEY,
++    DB_KEY,
++    RECORD_ROOT,
++    _bundle,
++    _crashed_restore_with_signed_journal,
++    _write_sqlcipher_fixture,
++)
++from tests.integration.data_lifecycle.test_restore_ownership_projection import (
++    _assert_factory_denied,
++    _holder_for,
++    _snapshot_restore_paths,
++)
++from tests.integration.storage.test_installation_ownership import fixture_intent
++
++
++@pytest.fixture(autouse=True)
++def _no_installed_authority(monkeypatch):
++    def forbidden(*args, **kwargs):
++        raise AssertionError("installed ownership/signing is forbidden")
++
++    monkeypatch.setattr(installation_ownership, "installed_ownership_context", forbidden)
++    monkeypatch.setattr(ownership_store, "sign_record", forbidden)
++    monkeypatch.setattr(ownership_store.MacOSLocalPresenceSigner, "sign", forbidden)
++
++
++def _capture_scope(monkeypatch):
++    observed = {}
++    real_create = boundary_module.create_sqlcipher_engine
++    real_close = AsyncUnitOfWorkFactory.aclose
++    real_dispose = Engine.dispose
++
++    def create(database, key):
++        engine = real_create(database, key)
++        observed["engine"] = engine
++        return engine
++
++    def factory(engine):
++        instance = AsyncUnitOfWorkFactory(engine)
++        observed["factory"] = instance
++        return instance
++
++    async def close(instance):
++        if instance is observed.get("factory"):
++            holder = _holder_for(instance)
++            assert holder is not None
++            assert holder.projection_original.terminal_release_complete
++            assert holder.projection_original.transaction_outcome.exit_complete
++            assert holder.projection_original.transaction_outcome.state == "committed"
++            holder.ownership.require_fenced()
++            observed["holder"] = holder
++            observed["close"] = True
++        await real_close(instance)
++
++    def dispose(engine, *args, **kwargs):
++        if engine is observed.get("engine"):
++            assert observed["close"]
++            assert _holder_for(observed["factory"]) is observed["holder"]
++            observed["dispose"] = True
++        return real_dispose(engine, *args, **kwargs)
++
++    monkeypatch.setattr(boundary_module, "create_sqlcipher_engine", create)
++    monkeypatch.setattr(boundary_module, "AsyncUnitOfWorkFactory", factory)
++    monkeypatch.setattr(AsyncUnitOfWorkFactory, "aclose", close)
++    monkeypatch.setattr(Engine, "dispose", dispose)
++    return observed
++
++
++async def _pipeline(tmp_path, *, source_state="unavailable"):
++    source = tmp_path / "source.sqlcipher"
++    upgrade_encrypted(source, DB_KEY, backup=None)
++    _write_sqlcipher_fixture(source)
++    engine = create_sqlcipher_engine(source, DB_KEY)
++    try:
++        with UnitOfWork(engine) as tx:
++            if source_state == "eligible":
++                seed_genesis_in_tx(tx, fixture_intent())
++                tx.commit()
++        with engine.connect() as tx:
++            assert (
++                tx.exec_driver_sql("SELECT state FROM installation_ownership").scalar_one()
++                == source_state
++            )
++    finally:
++        engine.dispose()
++    private = x25519.X25519PrivateKey.from_private_bytes(bytes(range(32)))
++    public = private.public_key().public_bytes(
++        serialization.Encoding.Raw, serialization.PublicFormat.Raw
++    )
++    archive = tmp_path / "fresh.ttbk"
++    manifest = BackupWriter(archive).write(
++        source,
++        (BackupRecipient.x25519("owner-recovery", "owner-recovery", public),),
++        BackupKeyBundle(archive_key=ARCHIVE_KEY, recovery_bundle=_bundle()),
++    )
++    label = f"backup-{uuid4().hex[:12]}-{manifest.archive_id[:12]}-{manifest.manifest_sha256[:12]}"
++    provider = InMemorySecretProvider()
++    states = InMemoryOwnerRecoveryStateRepository()
++    target = tmp_path / "fresh" / "database.sqlcipher"
++    inventory = target.parent / "inventory.json"
++    lock = FileRecoveryLock(target.parent / "recovery.lock")
++    switcher = KeychainRestoreSwitcher(
++        restore_boundary=SqlCipherFreshMacRestoreBoundary(),
++        secret_provider=provider,
++        database_path=target,
++        local_backup_slot_key_source=lambda: b"L" * 32,
++    )
++    bootstrap = RecoveryBootstrap(
++        install=MacOSEmptyInstallDetector(secret_provider=provider, database_path=target),
++        presence_verifier=MacOSRecoveryPresenceVerifier(
++            system_name="Darwin",
++            ssh_environ={},
++            console_user="owner",
++            filevault_status="FileVault is On.",
++            os_authenticated=True,
++        ),
++        archive_labels=BackupArchiveLabelVerifier(),
++        reader=BackupArchiveRecoveryReader(quarantine_dir=tmp_path / "quarantine"),
++        stager=KeychainRecoveryStager(secret_provider=provider, staging_inventory_path=inventory),
++        integrity=RecoveryIntegrityVerifier(
++            database_opener=open_sqlcipher,
++            engine_factory=create_sqlcipher_engine,
++            clock=lambda: datetime(2026, 1, 1, tzinfo=UTC),
++        ),
++        factor_verifier=RestoredOwnerFactorVerifier(
++            database_opener=open_sqlcipher, clock=lambda: datetime(2026, 1, 1, tzinfo=UTC)
++        ),
++        switcher=switcher,
++        state_recorder=states,
++        recovery_lock=lock,
++    )
++    staged = await bootstrap.stage(
++        RecoveryRequest(
++            archive=archive,
++            exact_label=label,
++            recovery_private_key=age_secret_key_from_private_bytes(bytes(range(32))),
++            presence=RecoveryPresenceReceipt(local_console=True, filevault=True, os_auth=True),
++        )
++    )
++    return staged, switcher, provider, states, target, inventory, lock
++
++
++def _factor():
++    return RestoredPinAndCode(pin="000000", recovery_code="unused-code-1")
++
++
++def _assert_keys(provider):
++    for name, value in (
++        ("database", DB_KEY),
++        ("audit", AUDIT_KEY),
++        ("records", RECORD_ROOT),
++        ("backup", b"L" * 32),
++    ):
++        assert provider.get(*SECRET_IDS[name]) == value
++    for name in ("openai", "qwen", "edge_ca", "device_signing"):
++        assert not provider.exists(*SECRET_IDS[name])
++
++
++def _assert_import(provider, target):
++    _assert_keys(provider)
++    database = open_sqlcipher(target, DB_KEY)
++    try:
++        assert (
++            database.execute("SELECT value FROM proof WHERE kind='db'").fetchone()[0] == "restored"
++        )
++        return database.execute("SELECT state,closure_id FROM installation_ownership").fetchone()
++    finally:
++        database.close()
++
++
++@pytest.mark.asyncio
++@pytest.mark.parametrize("source_state", ["unavailable", "eligible"])
++async def test_fresh_restore_fences_before_publish_and_returns_after_closure(
++    tmp_path, monkeypatch, source_state
++):
++    staged, switcher, provider, states, target, inventory, lock = await _pipeline(
++        tmp_path, source_state=source_state
++    )
++    scope = _capture_scope(monkeypatch)
++    original = switcher._publish_database_noreplace
++    seen = []
++
++    def publish(snapshot):
++        holder = _holder_for(scope["factory"])
++        assert holder is not None
++        seen.append(holder.ownership.require_fenced())
++        return original(snapshot)
++
++    monkeypatch.setattr(switcher, "_publish_database_noreplace", publish)
++    receipt = await staged.activate(_factor())
++    assert (
++        receipt.database_restored
++        and not receipt.provider_credentials_restored
++        and not receipt.tls_credentials_restored
++    )
++    assert len(seen) == 1
++    assert scope["close"] and scope["dispose"]
++    assert scope["factory"]._closed
++    assert _holder_for(scope["factory"]) is None
++    assert _assert_import(provider, target) == ("closed_restore", seen[0].first_operation_id)
++    assert not switcher._journal_path.exists() and not inventory.exists()
++    assert states.records[-1].phase == "activated"
++    lock.acquire().release()
++    with OwnershipStore(target).locked() as store:
++        assert store.require_fenced() == seen[0]
++        with pytest.raises(PermissionError, match="ownership_closed"):
++            store.require_open()
++
++
++@pytest.mark.asyncio
++@pytest.mark.parametrize("cancel", [False, True])
++async def test_fresh_completed_import_survives_projection_failure(tmp_path, monkeypatch, cancel):
++    staged, switcher, provider, states, target, inventory, lock = await _pipeline(tmp_path)
++    primary = RuntimeError("projection failure")
++    rollbacks = []
++
++    def fail(tx, **kwargs):
++        assert not switcher._journal_path.exists()
++        assert tx.exec_driver_sql("SELECT value FROM proof").scalar_one() == "restored"
++        raise primary
++
++    async def rollback(temp):
++        rollbacks.append(temp)
++
++    if cancel:
++        real_run = AsyncUnitOfWork.run_sync
++        entered = asyncio.Event()
++        release = asyncio.Event()
++        cancellations = []
++
++        async def cancel_projection(original, operation):
++            await real_run(original, operation)
++            assert not switcher._journal_path.exists()
++            entered.set()
++            try:
++                await asyncio.wait_for(release.wait(), timeout=10)
++            except asyncio.CancelledError as error:
++                cancellations.append(error)
++                raise
++
++        monkeypatch.setattr(AsyncUnitOfWork, "run_sync", cancel_projection)
++    else:
++        monkeypatch.setattr(projection, "project_restore_closure_in_tx", fail)
++    monkeypatch.setattr(switcher, "rollback_temp_keys_and_data", rollback)
++    if cancel:
++        task = asyncio.create_task(staged.activate(_factor()))
++        try:
++            await asyncio.wait_for(entered.wait(), timeout=10)
++            task.cancel()
++            with pytest.raises(asyncio.CancelledError) as caught:
++                await task
++            assert len(cancellations) == 1
++            primary = cancellations[0]
++        finally:
++            release.set()
++            if not task.done():
++                task.cancel()
++                with suppress(asyncio.CancelledError):
++                    await task
++    else:
++        with pytest.raises(BaseException) as caught:
++            await staged.activate(_factor())
++    assert caught.value is primary
++    assert not rollbacks
++    assert states.records[-1].phase == "restore_closure_pending"
++    assert _assert_import(provider, target)[0] == "unavailable"
++    assert not inventory.exists()
++    lock.acquire().release()
++
++
++@pytest.mark.asyncio
++@pytest.mark.parametrize("secondary", ["state", "inventory", "recovery_release"])
++async def test_fresh_pending_cleanup_preserves_primary(tmp_path, monkeypatch, secondary):
++    staged, switcher, provider, states, target, inventory, lock = await _pipeline(tmp_path)
++    primary = RuntimeError("projection primary")
++    primary.__notes__ = ()
++    cleanup = RuntimeError("secondary cleanup")
++    observed = []
++    real_delete = recovery_module._delete_staging_inventory_for_temp
++    real_release = staged._recovery_lock_lease.release
++    real_record = states.record
++
++    def fail(tx, **kwargs):
++        assert not switcher._journal_path.exists()
++        raise primary
++
++    async def record(state):
++        observed.append(state.phase)
++        if secondary == "state" and state.phase == "restore_closure_pending":
++            raise cleanup
++        await real_record(state)
++
++    def delete(temp):
++        observed.append("inventory")
++        real_delete(temp)
++        if secondary == "inventory":
++            raise cleanup
++
++    def release():
++        observed.append("release")
++        real_release()
++        if secondary == "recovery_release":
++            raise cleanup
++
++    async def rollback(temp):
++        observed.append("rollback")
++
++    monkeypatch.setattr(projection, "project_restore_closure_in_tx", fail)
++    monkeypatch.setattr(states, "record", record)
++    monkeypatch.setattr(recovery_module, "_delete_staging_inventory_for_temp", delete)
++    monkeypatch.setattr(staged._recovery_lock_lease, "release", release)
++    monkeypatch.setattr(switcher, "rollback_temp_keys_and_data", rollback)
++    with pytest.raises(BaseException) as caught:
++        await staged.activate(_factor())
++    assert caught.value is primary
++    assert primary.__notes__ == ()
++    assert observed == ["restore_closure_pending", "inventory", "release"]
++    _assert_import(provider, target)
++    assert not inventory.exists()
++    lock.acquire().release()
++
++
++@pytest.mark.asyncio
++async def test_fresh_valid_receipt_state_failure_is_not_rollback(tmp_path, monkeypatch):
++    staged, switcher, provider, states, target, inventory, lock = await _pipeline(tmp_path)
++    primary = RuntimeError("activated state unavailable")
++    phases = []
++    real_record = states.record
++
++    async def record(state):
++        phases.append(state.phase)
++        if state.phase == "activated":
++            raise primary
++        await real_record(state)
++
++    async def rollback(temp):
++        phases.append("rollback")
++
++    monkeypatch.setattr(states, "record", record)
++    monkeypatch.setattr(switcher, "rollback_temp_keys_and_data", rollback)
++    with pytest.raises(RuntimeError) as caught:
++        await staged.activate(_factor())
++    assert caught.value is primary
++    assert phases == ["activated", "restore_closure_pending"]
++    assert _assert_import(provider, target)[0] == "closed_restore"
++    assert not inventory.exists()
++    lock.acquire().release()
++
++
++@pytest.mark.asyncio
++@pytest.mark.parametrize("phase", ["factory_close", "engine_dispose", "constructor"])
++async def test_fresh_scope_cleanup_preserves_first_error(tmp_path, monkeypatch, phase):
++    staged, switcher, provider, states, target, inventory, lock = await _pipeline(tmp_path)
++    primary = RuntimeError("first scope failure")
++    primary.__notes__ = ()
++    secondary = RuntimeError("second scope failure")
++    observed = []
++    real_create = boundary_module.create_sqlcipher_engine
++    real_close = AsyncUnitOfWorkFactory.aclose
++    real_dispose = Engine.dispose
++    owned = {}
++
++    def create(database, key):
++        engine = real_create(database, key)
++        owned["engine"] = engine
++        return engine
++
++    def constructor(engine):
++        assert engine is owned["engine"]
++        observed.append("constructor")
++        raise primary
++
++    async def close(factory):
++        if factory._engine is owned.get("engine"):
++            assert not switcher._journal_path.exists()
++            observed.append("close")
++            await real_close(factory)
++            if phase == "factory_close":
++                raise primary
++        else:
++            await real_close(factory)
++
++    def dispose(engine, *args, **kwargs):
++        result = real_dispose(engine, *args, **kwargs)
++        if engine is owned.get("engine"):
++            observed.append("dispose")
++            raise primary if phase == "engine_dispose" else secondary
++        return result
++
++    monkeypatch.setattr(boundary_module, "create_sqlcipher_engine", create)
++    monkeypatch.setattr(AsyncUnitOfWorkFactory, "aclose", close)
++    monkeypatch.setattr(Engine, "dispose", dispose)
++    if phase == "constructor":
++        monkeypatch.setattr(boundary_module, "AsyncUnitOfWorkFactory", constructor)
++    with pytest.raises(RuntimeError) as caught:
++        await staged.activate(_factor())
++    assert caught.value is primary
++    assert primary.__notes__ == ()
++    if phase == "constructor":
++        assert observed == ["constructor", "dispose"]
++        assert not target.exists()
++        assert not (OwnershipStore(target).root / "closed.json").exists()
++        assert states.records[-1].phase == "rolled_back"
++    else:
++        assert observed == ["close", "dispose"]
++        assert states.records[-1].phase == "restore_closure_pending"
++        assert _assert_import(provider, target)[0] == "closed_restore"
++    assert not inventory.exists()
++    lock.acquire().release()
++
++
++@pytest.mark.asyncio
++async def test_fresh_projection_quarantine_retains_exact_original(tmp_path, monkeypatch):
++    staged, switcher, provider, states, target, inventory, lock = await _pipeline(tmp_path)
++    primary = RuntimeError("projection primary")
++    primary.__notes__ = ()
++    secondary = RuntimeError("distinct native close failure")
++    observed = {}
++    real_close = QualifiedSQLCipherConnection._close_sqlcipher_base
++    real_project = projection.project_restore_closure_in_tx
++    real_factory = boundary_module.AsyncUnitOfWorkFactory
++    real_dispose = Engine.dispose
++    disposed = []
++    real_rollback = switcher.rollback_temp_keys_and_data
++
++    async def rollback(temp):
++        observed["rollback"] = True
++        await real_rollback(temp)
++
++    def factory(engine):
++        instance = real_factory(engine)
++        observed["factory"] = instance
++        observed["engine"] = engine
++        return instance
++
++    def project(tx, **kwargs):
++        assert not switcher._journal_path.exists()
++        holder = _holder_for(observed["factory"])
++        observed["holder"] = holder
++        observed["original"] = holder.projection_original
++        observed["terminal"] = tx._native_terminal
++        observed["native"] = tx.connection.connection.driver_connection
++        observed["worker"] = get_ident()
++        assert tx.exec_driver_sql("SELECT value FROM proof").scalar_one() == "restored"
++        raise primary
++
++    def close(native):
++        if native is observed.get("native"):
++            assert get_ident() == observed["worker"]
++            observed.setdefault("snapshot", _snapshot_restore_paths(target))
++            raise secondary
++        return real_close(native)
++
++    def dispose(engine, *args, **kwargs):
++        if engine is observed.get("engine"):
++            disposed.append(engine)
++        return real_dispose(engine, *args, **kwargs)
++
++    monkeypatch.setattr(boundary_module, "AsyncUnitOfWorkFactory", factory)
++    monkeypatch.setattr(projection, "project_restore_closure_in_tx", project)
++    monkeypatch.setattr(QualifiedSQLCipherConnection, "_close_sqlcipher_base", close)
++    monkeypatch.setattr(Engine, "dispose", dispose)
++    monkeypatch.setattr(switcher, "rollback_temp_keys_and_data", rollback)
++    try:
++        with pytest.raises(RuntimeError) as caught:
++            await staged.activate(_factor())
++        assert caught.value is primary
++        assert primary.__notes__ == ()
++        factory = observed["factory"]
++        holder = observed["holder"]
++        original = observed["original"]
++        terminal = observed["terminal"]
++        assert _holder_for(factory) is holder
++        assert holder.projection_original is original
++        assert factory._terminal_quarantine_original is original
++        assert original._sync._native_terminal is terminal
++        assert terminal.native is observed["native"] and terminal.thread == observed["worker"]
++        assert holder.retained and factory.terminal_cleanup_quarantined
++        assert factory._transaction_lock.locked() and not original.terminal_release_complete
++        assert not disposed
++        assert "rollback" not in observed
++        _assert_keys(provider)
++        assert _snapshot_restore_paths(target) == observed["snapshot"]
++        assert states.records[-1].phase == "restore_closure_pending"
++        assert not inventory.exists()
++        lock.acquire().release()
++        with (
++            pytest.raises(PermissionError, match="ownership_busy"),
++            OwnershipStore(target).locked(),
++        ):
++            raise AssertionError("retained installation admission escaped")
++        await _assert_factory_denied(factory)
++        assert not disposed
++        assert _snapshot_restore_paths(target) == observed["snapshot"]
++    finally:
++        monkeypatch.setattr(QualifiedSQLCipherConnection, "_close_sqlcipher_base", real_close)
++        monkeypatch.setattr(projection, "project_restore_closure_in_tx", real_project)
++        if "original" in observed:
++            await observed["original"].aclose()
++            assert observed["original"].terminal_release_complete
++            assert observed["terminal"].complete
++        if "factory" in observed:
++            factory = observed["factory"]
++            await asyncio.get_running_loop().run_in_executor(
++                factory._executor, observed["engine"].dispose
++            )
++            if "holder" in observed:
++                observed["holder"].context.__exit__(None, None, None)
++            if factory.terminal_cleanup_quarantined:
++                factory._executor.shutdown(wait=True, cancel_futures=False)
++            else:
++                await factory.aclose()
++
++
++@pytest.mark.asyncio
++async def test_fresh_replay_fence_failure_preserves_owned_state(tmp_path, monkeypatch):
++    provider, target, journal = await _crashed_restore_with_signed_journal(tmp_path)
++    switcher = KeychainRestoreSwitcher(
++        secret_provider=provider,
++        database_path=target,
++        journal_path=journal,
++        restore_boundary=SqlCipherFreshMacRestoreBoundary(),
++    )
++    snapshot = (target.read_bytes(), journal.read_bytes(), dict(provider._values))
++    primary = RuntimeError("fence failed")
++    callbacks = []
++
++    def fail(store, reason, operation_id):
++        raise primary
++
++    async def rollback():
++        callbacks.append(True)
++
++    monkeypatch.setattr(ownership_store.LockedOwnershipStore, "fence", fail)
++    monkeypatch.setattr(switcher, "_rollback_incomplete_restore_locked", rollback)
++    with pytest.raises(RuntimeError) as caught:
++        await switcher.rollback_incomplete_restore()
++    assert caught.value is primary and not callbacks
++    assert (target.read_bytes(), journal.read_bytes(), dict(provider._values)) == snapshot
++
++
++@pytest.mark.asyncio
++async def test_fresh_replay_preserves_marker_and_foreign_state(tmp_path):
++    provider, target, journal = await _crashed_restore_with_signed_journal(tmp_path)
++    switcher = KeychainRestoreSwitcher(
++        secret_provider=provider,
++        database_path=target,
++        journal_path=journal,
++        restore_boundary=SqlCipherFreshMacRestoreBoundary(),
++    )
++    marker = OwnershipStore(target).root / "closed.json"
++    marker_bytes = marker.read_bytes()
++    signed = journal.read_bytes()
++    secrets = dict(provider._values)
++    journal.write_bytes(b'{"phase":"prepared"}')
++    with pytest.raises(PermissionError):
++        await switcher.rollback_incomplete_restore()
++    assert target.exists() and dict(provider._values) == secrets
++    assert marker.read_bytes() == marker_bytes
++    journal.write_bytes(signed)
++    owned = target.with_name("fixture-owned-original.sqlcipher")
++    target.rename(owned)
++    target.write_bytes(b"foreign database")
++    target.chmod(0o600)
++    await switcher.rollback_incomplete_restore()
++    assert target.read_bytes() == b"foreign database"
++    assert dict(provider._values) == secrets
++    assert marker.read_bytes() == marker_bytes
++    target.unlink()
++    owned.rename(target)
++    await switcher.rollback_incomplete_restore()
++    await switcher.rollback_incomplete_restore()
++    assert not target.exists() and not journal.exists()
++    assert marker.read_bytes() == marker_bytes
++    with (
++        OwnershipStore(target).locked() as store,
++        pytest.raises(PermissionError, match="ownership_closed"),
++    ):
++        store.require_open()
++
++
++@pytest.mark.asyncio
++@pytest.mark.parametrize("phase", ["inventory", "recovery_release"])
++async def test_fresh_completed_receipt_cleanup_failure_returns_no_success(
++    tmp_path, monkeypatch, phase
++):
++    staged, switcher, provider, states, target, inventory, lock = await _pipeline(tmp_path)
++    primary = RuntimeError("final cleanup failed")
++    primary.__notes__ = ()
++    observed = []
++    real_delete = recovery_module._delete_staging_inventory_for_temp
++    real_release = staged._recovery_lock_lease.release
++
++    def delete(temp):
++        observed.append("inventory")
++        real_delete(temp)
++        if phase == "inventory":
++            raise primary
++
++    def release():
++        observed.append("release")
++        real_release()
++        if phase == "recovery_release":
++            raise primary
++
++    async def rollback(temp):
++        observed.append("rollback")
++
++    monkeypatch.setattr(recovery_module, "_delete_staging_inventory_for_temp", delete)
++    monkeypatch.setattr(staged._recovery_lock_lease, "release", release)
++    monkeypatch.setattr(switcher, "rollback_temp_keys_and_data", rollback)
++    with pytest.raises(RuntimeError) as caught:
++        await staged.activate(_factor())
++    assert caught.value is primary
++    assert observed == ["inventory", "release"]
++    assert states.records[-1].phase == "restore_closure_pending"
++    assert _assert_import(provider, target)[0] == "closed_restore"
++    assert not inventory.exists()
++    lock.acquire().release()
+

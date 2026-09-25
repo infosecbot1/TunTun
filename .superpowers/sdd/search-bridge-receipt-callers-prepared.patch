@@ -1,0 +1,377 @@
+*** Begin Patch
+*** Update File: tests/integration/search/test_search_status_bridge_transactions.py
+@@
+ from collections.abc import AsyncIterator
++from contextlib import suppress
+ from copy import copy
+@@
+ from tuntun_core.services.search.status_writes import (
++    SearchStatusMutationPermit,
+     SearchStatusStartPermit,
+     _Candidate,
+     _SearchStatusBridge,
+     _SourceIds,
++    _WorkerFacet,
+ )
+@@
+ from tests.integration.search import test_controlled_search_workflow_composition as plans
+ 
++pytest_plugins = ("tests.fixtures.budget",)
++
+ NOW = datetime(2026, 9, 23, 1, 2, 3, tzinfo=UTC)
+@@
+ def _create_probe(tx: UnitOfWorkProtocol) -> None:
+     tx.exec_driver_sql("CREATE TABLE bridge_probe(value INTEGER NOT NULL)")
+ 
+ 
++@pytest_asyncio.fixture
++async def receipt_database(tmp_path: Path) -> AsyncIterator[_Database]:
++    # Only the receipt-dependent mechanics cases need the actual source schema.
++    from tests.integration.search.test_search_status_budget_writes import _database_at
++
++    async with _database_at(tmp_path) as source_database:
++        async with source_database.factory() as original:
++            await original.run_sync(_create_probe)
++            await original.commit()
++        yield _Database(source_database.engine, source_database.factory)
++
++
+ class _Resources:
+@@
+ async def _receipt_cursor(
+     database: _Database,
+     handoff: _OperationHandoff,
+     bridge: _SearchStatusBridge,
+     record: Any,
++    catalog: Any,
+     reservation_permits: list[Any] | None = None,
+ ) -> _Candidate:
+-    """Test-only repository outputs along accepted events, never real source proof."""
+-    start = handoff.status_start(record)
+-    candidate = _start_candidate(start)
+-    assert (
+-        await _apply_candidate(database, handoff, bridge, record, start, candidate) == "committed"
+-    )
+-    reservation, route, call, ledger, receipt = (uuid4() for _ in range(5))
+-    transitions = (
+-        ("decision_entered", "deciding", False, _SourceIds()),
+-        ("bind_reservation", "reserved", False, _SourceIds(reservation_id=reservation)),
+-        (
+-            "bind_route",
+-            "reserved",
+-            False,
+-            _SourceIds(reservation_id=reservation, route_authorization_id=route),
+-        ),
+-        (
+-            "first_pass_entered",
+-            "first_pass",
+-            False,
+-            _SourceIds(reservation_id=reservation, route_authorization_id=route),
+-        ),
+-        (
+-            "validation_entered",
+-            "validating",
+-            True,
+-            _SourceIds(
+-                reservation_id=reservation,
+-                route_authorization_id=route,
+-                provider_call_id=call,
+-                cost_ledger_id=ledger,
+-            ),
+-        ),
+-        (
+-            "bind_receipt",
+-            "answered",
+-            True,
+-            _SourceIds(
+-                reservation_id=reservation,
+-                route_authorization_id=route,
+-                receipt_id=receipt,
+-                provider_call_id=call,
+-                cost_ledger_id=ledger,
+-            ),
+-        ),
+-    )
+-    for event, phase, validation_entered, sources in transitions:
+-        if event == "bind_reservation":
+-            permit = handoff.status_reservation(
+-                record, reservation_id=reservation, prepared_input=b"mechanics-only-input"
+-            )
+-            if reservation_permits is not None:
+-                reservation_permits.append(permit)
+-        elif event == "bind_route":
+-            # This fixture tests only bridge candidate mechanics, not canonical sources.
+-            assert record.status is not None
+-            permit = bridge._route(
+-                record.status,
+-                route_authorization_id=route,
+-                budget_reservation_id=reservation,
+-                route_input=b"mechanics-only-route-input",
+-            )
+-        else:
+-            permit = handoff.status_mutation(record, event=event, sources=sources)
+-        candidate = replace(
+-            candidate,
+-            revision=permit._expected_revision + 1,
+-            phase=phase,
+-            validation_entered=validation_entered,
+-            sources=sources,
+-            terminal_source_kind="receipt" if phase == "answered" else None,
+-            terminal_source_id=receipt if phase == "answered" else None,
+-        )
+-        assert (
+-            await _apply_candidate(database, handoff, bridge, record, permit, candidate)
+-            == "committed"
+-        )
+-    return candidate
++    """Produce a genuine owned receipt before isolated bridge cleanup mechanics."""
++    from tuntun_core.adapters.sqlcipher.search_status_repository import SqlSearchStatusRepository
++    from tuntun_core.services.budget.evidence import BudgetEvidenceService
++    from tuntun_core.services.budget.guard import BudgetGuard
++    from tuntun_core.services.providers.review import SqlcipherCurrentProviderReviews
++    from tuntun_core.services.search.consent_budget import SearchBudgetService
++
++    from tests.fixtures.search_status_owned import _Owner, _RuntimeIdentities
++    from tests.integration.search import test_search_status_receipt_signing as signing
++
++    # Signing/validation/route helpers import this module's WAIT_SECONDS. Keep
++    # their import local, after this module has finished initialization.
++    handoff.check(record)
++    clock, status = bridge.clock, bridge._worker_facet()
++    evidence = BudgetEvidenceService(b"e" * 32, "budget-evidence-v1", clock)
++    repository = SqlSearchStatusRepository(budget_evidence=evidence, clock=clock, status=status)
++    originals = []
++
++    def original_factory():
++        original = database.factory()
++        originals.append(original)
++        return original
++
++    guard = BudgetGuard(
++        original_factory,
++        clock,
++        catalog,
++        SqlcipherCurrentProviderReviews(_RuntimeIdentities()),
++        evidence,
++        hard_limit=150_000_000,
++        soft_limit=100_000_000,
++    )
++    service = SearchBudgetService(guard, status=status, status_repository=repository)
++    # This is a passive service bundle around the caller's existing authority.
++    # Do not invoke _owner(), admit another turn, or substitute another handoff.
++    owner = _Owner(
++        handoff, record, status, repository, guard, service, clock, evidence, originals
++    )
++    observed: dict[str, Any] = {}
++    record_candidate = _WorkerFacet._record_candidate
++
++    def observe(facet, permit, tx, *, candidate):
++        result = record_candidate(facet, permit, tx, candidate=candidate)
++        if facet is status and type(permit) is SearchStatusMutationPermit:
++            if permit._event == "bind_reservation":
++                observed["reservation"] = permit
++            elif permit._event == "bind_receipt":
++                observed["receipt"] = candidate
++        return result
++
++    primary = None
++    try:
++        with pytest.MonkeyPatch.context() as patch:
++            patch.setattr(_WorkerFacet, "_record_candidate", observe)
++            route, sources = await signing._validated(database, owner)
++            store, _, _, receipt_originals = signing._stores(database, owner)
++            draft = signing._draft(route, clock.now(), "answered_with_citations")
++            permit, prepared = await signing._prepare(
++                owner, store, draft, sources, receipt_originals
++            )
++            result = await signing._record(store, owner, draft, permit)
++            signing._outcome(owner, receipt_originals, permit, "committed")
++            await signing._assert_bound(database, owner, permit, prepared, result)
++        # Return only the exact candidate emitted by the real repository; no
++        # fabricated receipt candidate, owner, task, original or callback escapes.
++        candidate = observed["receipt"]
++        assert type(candidate) is _Candidate
++        assert candidate.key == permit._key and candidate.revision == 6
++        assert candidate.phase == "answered" and candidate.validation_entered
++        assert candidate.sources == permit._sources
++        assert candidate.terminal_source_kind == "receipt"
++        assert candidate.terminal_source_id == result.receipt_id
++        if reservation_permits is not None:
++            reservation_permits.append(observed["reservation"])
++        return candidate
++    except BaseException as error:
++        primary = error
++        raise
++    finally:
++        faults = []
++        for original in originals:
++            try:
++                await original.aclose()
++            except BaseException as error:
++                faults.append(error)
++        if faults:
++            if primary is None:
++                raise faults[0]
++            with suppress(BaseException):
++                BaseException.add_note(primary, "Receipt fixture original drainage also failed.")
++
++
++async def _receipt_sources(database: _Database, record: Any) -> tuple[Any, ...]:
++    """Snapshot SQL independently of the later probe-only cleanup cursor."""
++    household, turn = record.admission.household_id, record.admission.turn_id
++
++    def read(tx: UnitOfWorkProtocol) -> tuple[Any, ...]:
++        receipt = tx.exec_driver_sql(
++            "SELECT value_json FROM runtime_settings WHERE key=?",
++            (f"search.receipt.{turn}",),
++        ).scalar_one()
++        current = tx.exec_driver_sql(
++            "SELECT * FROM search_status_current WHERE household_id=?", (household.bytes,)
++        ).one()
++        index = tx.exec_driver_sql(
++            "SELECT * FROM search_status_route_index WHERE household_id=? AND turn_id=?",
++            (household.bytes, turn.bytes),
++        ).one()
++        return receipt, tuple(current), tuple(index)
++
++    async with database.factory() as original:
++        result = await original.run_sync(read)
++        await original.rollback()
++    return result
+@@
+ async def test_real_finish_seals_one_completion_permit_and_acknowledgment_gates_replacement(
+-    database: _Database,
++    receipt_database: _Database,
++    catalog: Any,
+ ) -> None:
++    database = receipt_database
+     handoff, bridge, admission = _owner()
+     record = handoff.begin(admission.turn_id)
+     stale_start = handoff.status_start(record)
+-    terminal = await _receipt_cursor(database, handoff, bridge, record)
++    terminal = await _receipt_cursor(database, handoff, bridge, record, catalog)
++    durable = await _receipt_sources(database, record)
++    # Completion below is the accepted isolated bridge/probe mechanism. It
++    # must leave the genuine SQL receipt/current/index unchanged, not prove D.
+     completion = handoff.finish(record, "SUCCEEDED")
+@@
+             with pytest.raises(PermissionError):
+                 await original.run_sync(lambda tx: bridge._worker_facet().claim(stale_start, tx))
++        assert await _receipt_sources(database, record) == durable
+     finally:
+         _release_test_body(next_record)
+@@
+-async def test_dead_weak_finish_owner_cannot_be_replaced_or_taken_over(database: _Database) -> None:
++async def test_dead_weak_finish_owner_cannot_be_replaced_or_taken_over(
++    receipt_database: _Database, catalog: Any
++) -> None:
++    database = receipt_database
+     handoff, bridge, admission = _owner()
+     saved: dict[str, Any] = {}
+ 
+     async def finish_owner() -> None:
+         record = handoff.begin(admission.turn_id)
+-        await _receipt_cursor(database, handoff, bridge, record)
++        await _receipt_cursor(database, handoff, bridge, record, catalog)
++        durable = await _receipt_sources(database, record)
+         permit = handoff.finish(record, "SUCCEEDED")
+@@
+-        saved.update(record=record, permit=permit)
++        saved.update(record=record, permit=permit, durable=durable)
+@@
+     replacement = _admit_replacement(handoff)
+     with pytest.raises(PermissionError):
+         handoff.begin(replacement.turn_id)
++    assert await _receipt_sources(database, record) == saved["durable"]
+ 
+ 
+ @pytest.mark.asyncio
+ async def test_real_finish_failure_never_seals_completion(
+-    database: _Database, monkeypatch: pytest.MonkeyPatch
++    receipt_database: _Database, catalog: Any, monkeypatch: pytest.MonkeyPatch
+ ) -> None:
+     from tuntun_core.services.privacy.operation_lifetime import OperationLease
+ 
++    database = receipt_database
+     handoff, bridge, admission = _owner()
+     record = handoff.begin(admission.turn_id)
+-    await _receipt_cursor(database, handoff, bridge, record)
++    await _receipt_cursor(database, handoff, bridge, record, catalog)
++    durable = await _receipt_sources(database, record)
+@@
+     replacement = _admit_replacement(handoff)
+     with pytest.raises(PermissionError):
+         handoff.begin(replacement.turn_id)
++    assert await _receipt_sources(database, record) == durable
+ 
+ 
+ @pytest.mark.asyncio
+ @pytest.mark.parametrize("ordering", ["before", "after"])
+ async def test_receipt_preserved_and_late_close_generation_needs_own_ack(
+-    database: _Database,
++    receipt_database: _Database,
++    catalog: Any,
+     ordering: str,
+ ) -> None:
++    database = receipt_database
+     base, bridge, admission = _owner()
+@@
+     record = handoff.begin(admission.turn_id)
+-    terminal = await _receipt_cursor(database, handoff, bridge, record)
++    terminal = await _receipt_cursor(database, handoff, bridge, record, catalog)
++    durable = await _receipt_sources(database, record)
+     loop = asyncio.get_running_loop()
+@@
+     if cleanup.owner.result().error is not None:
+         raise cleanup.owner.result().error
++    # Scripted close/completion only advances the isolated bridge cursor.
++    assert await _receipt_sources(database, record) == durable
+ 
+ 
+ @pytest.mark.asyncio
+ @pytest.mark.parametrize("blocked_by", ["scope", "generation"])
+ async def test_finish_without_all_scopes_or_cause_ack_keeps_pending(
+-    database: _Database,
++    receipt_database: _Database,
++    catalog: Any,
+     blocked_by: str,
+ ) -> None:
++    database = receipt_database
+     base, bridge, admission = _owner()
+@@
+     record = handoff.begin(admission.turn_id)
+-    terminal = await _receipt_cursor(database, handoff, bridge, record)
++    terminal = await _receipt_cursor(database, handoff, bridge, record, catalog)
++    durable = await _receipt_sources(database, record)
+ 
+     async def script(record: Any, cleanup: Any) -> None:
+@@
+     replacement = _admit_replacement(handoff)
+     with pytest.raises(PermissionError):
+         handoff.begin(replacement.turn_id)
++    assert await _receipt_sources(database, record) == durable
+ 
+ 
+ @pytest.mark.asyncio
+ async def test_bounded_turnover_clears_retired_slot_and_never_revives_stale_permits(
+-    database: _Database,
++    receipt_database: _Database,
++    catalog: Any,
+ ) -> None:
++    database = receipt_database
+     handoff, bridge, admission = _owner()
+@@
+         record = handoff.begin(admission.turn_id)
+         start = handoff.status_start(record)
+-        terminal = await _receipt_cursor(database, handoff, bridge, record, old)
++        terminal = await _receipt_cursor(database, handoff, bridge, record, catalog, old)
++        durable = await _receipt_sources(database, record)
+         completion = handoff.finish(record, "SUCCEEDED")
+@@
+         old.append(start)
+         handoff.operations.seal_turn(record.binding).require_drained()
+         handoff.operations.retire_turn(record.binding)
++        # Bridge retirement does not mark SQL cleanup complete or remove sources.
++        assert await _receipt_sources(database, record) == durable
+         admission = _admit_replacement(handoff)
+*** End Patch

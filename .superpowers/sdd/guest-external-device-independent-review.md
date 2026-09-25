@@ -1,0 +1,15 @@
+# External missing/revoked device plan — independent source review
+
+2026-09-25. Read the complete `guest-external-device-plan.md`, both complete RED/GREEN replacements, original test/helper bodies, actual session receive loop/legality checks, signed ingress, sequence store and SQL schema/connection setup. **No blocking source finding in the bounded two-parameter decision or code.** Runtime outcomes remain ROOT's obligations; no Python/import/runtime/native/Git execution by this reviewer.
+
+The RED keeps the original unconditional active-session seed under the accepted fixture rather than invoking legacy ownership. The expected FK error in `missing` is a prediction, not an observed result. ROOT must retain the actual failing stage and cleanup. `revoked` retains its original valid household/device/session seed and device revocation.
+
+The GREEN skips only the impossible session insert for the missing device, retaining the household and generated session/correlation UUID in the actual signed event. `sessions.device_id` is NOT NULL and references `devices.id`; FK enforcement remains enabled. Nulls, unrelated devices, deletion tricks, disabled constraints and broad exception matchers are not introduced. This is explicitly a seed correction, not a byte-identical migration.
+
+The intended oracle is unchanged: a valid signed presentation reaches the production persistent sequence store and the exact absent/revoked target device fails the first conditional UPDATE with `ValueError("replayed device sequence")`; all three receipt counts remain zero. The actual path performs no SQL session lookup before that UPDATE. Transport `CoreReachySession` is not an SQL session-row requirement. The real frame/envelope signature/HMAC, time and outer-binding checks remain in place and cannot be bypassed by the new seed branch.
+
+The added canonical read asserts actual FK enforcement and exact generated device/session counts: 0/0 for missing and 1/1 for revoked. These are supplemental precondition evidence, not replacements for the production error or zero-receipt oracles. The original revoked UPDATE is unchanged. No fake successful authorization or manufactured receipt appears.
+
+Both versions use one tracked exercise, canonical committed seed and canonical scalar readback; `read_preconditions` and `_receipt_counts` return exact built-in tuples of integers. No Row or deferred object crosses `run_sync`, no new SQL factory/engine/native owner is constructed, and fixture teardown remains sole owner. The sequential signed-ingress helper retains its existing expected socket-closure behavior; the device error propagates before that success-only closure expectation is reached.
+
+ROOT should apply/rerun only the two original parameter cases for this decision and distinguish setup RED from service-path GREEN in evidence. This review does not approve other definitions, whole-module execution, broader matrix expansion or production-home claims described elsewhere in the planning document.

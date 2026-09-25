@@ -1,0 +1,475 @@
+{
+  "source_manifest": "search-route-entry-unknown-source.sha256",
+  "source_manifest_sha256": "d1a0ba1d7cfd691715831d93acd4dcb0910239acd5535692bc759df7a6d2cece",
+  "caller": "267829776a8c5ef427d2e62dc307f15ef951f577a8abd793509876b97d3f7a20",
+  "fixture": "0a51a97dfb01bbab36c6c6d9e06b4f7f7dfd34cb8618a7f3f4b2a2cc3be297f0",
+  "source_review": "6d3d7a29d7bf2108b2c2a905077f4f9b239c0050e4b1b5f0064b9e5187fdfa63",
+  "passing_runs": [
+    {
+      "group": "Factory",
+      "command": "tuntun_entry_unknown_factory=$(mktemp -d /private/tmp/tuntun-entry-unknown-factory.XXXXXX) && PYTHONDONTWRITEBYTECODE=1 .venv/bin/python -c '\nimport os, signal, subprocess, sys\ndisk = os.statvfs(\".\")\nif disk.f_bavail * disk.f_frsize < 512 * 1024 * 1024:\n    raise SystemExit(\"insufficient scratch space: test not launched\")\ndef interrupted(signum, frame):\n    raise KeyboardInterrupt\nsignal.signal(signal.SIGTERM, interrupted)\nchild_env = dict(os.environ, TMPDIR=\"/private/tmp\", PYTHONDONTWRITEBYTECODE=\"1\")\nchild = subprocess.Popen(sys.argv[1:], start_new_session=True, env=child_env)\ntry:\n    result = child.wait(timeout=180)\nexcept BaseException:\n    try:\n        os.killpg(child.pid, signal.SIGKILL)\n    except ProcessLookupError:\n        pass\n    child.wait(timeout=10)\n    raise\nraise SystemExit(result)\n'  .venv/bin/python -B -m pytest -q --tb=short -p no:cacheprovider --basetemp=\"$tuntun_entry_unknown_factory\" 'tests/integration/search/test_search_owned_route_entry_faults.py::test_owned_route_factory_failure_abandons_only_unnoted_attempt'",
+      "nodes": [
+        "tests/integration/search/test_search_owned_route_entry_faults.py::test_owned_route_factory_failure_abandons_only_unnoted_attempt"
+      ],
+      "raw_artifact": "search-route-entry-unknown-factory-terminal.json",
+      "raw": [
+        {
+          "chunk_id": "245f65",
+          "wall_time_seconds": 1.001602,
+          "session_id": 87326,
+          "original_token_count": 0,
+          "output": ""
+        },
+        {
+          "chunk_id": "17c27a",
+          "wall_time_seconds": 0.000008375,
+          "exit_code": 0,
+          "original_token_count": 205,
+          "output": ".                                                                        [100%]\n=============================== warnings summary ===============================\n.venv/lib/python3.12/site-packages/langgraph/checkpoint/base/__init__.py:17\n  /Users/smishra9/Applications/funProj/Projec_TunTun/Project_TunTun/.worktrees/live-cloud-production-composition/.venv/lib/python3.12/site-packages/langgraph/checkpoint/base/__init__.py:17: LangChainPendingDeprecationWarning: The default value of `allowed_objects` will change in a future version. Pass an explicit value (e.g., allowed_objects='messages' or allowed_objects='core') to suppress this warning.\n    from langgraph.checkpoint.serde.jsonplus import JsonPlusSerializer\n\n-- Docs: https://docs.pytest.org/en/stable/how-to/capture-warnings.html\n1 passed, 1 warning in 4.70s\n"
+        }
+      ],
+      "summary": "1 passed, 1 warning in 4.70s"
+    },
+    {
+      "group": "Route14",
+      "command": "tuntun_entry_unknown_route14=$(mktemp -d /private/tmp/tuntun-entry-unknown-route14.XXXXXX) && PYTHONDONTWRITEBYTECODE=1 .venv/bin/python -c '\nimport os, signal, subprocess, sys\ndisk = os.statvfs(\".\")\nif disk.f_bavail * disk.f_frsize < 512 * 1024 * 1024:\n    raise SystemExit(\"insufficient scratch space: test not launched\")\ndef interrupted(signum, frame):\n    raise KeyboardInterrupt\nsignal.signal(signal.SIGTERM, interrupted)\nchild_env = dict(os.environ, TMPDIR=\"/private/tmp\", PYTHONDONTWRITEBYTECODE=\"1\")\nchild = subprocess.Popen(sys.argv[1:], start_new_session=True, env=child_env)\ntry:\n    result = child.wait(timeout=180)\nexcept BaseException:\n    try:\n        os.killpg(child.pid, signal.SIGKILL)\n    except ProcessLookupError:\n        pass\n    child.wait(timeout=10)\n    raise\nraise SystemExit(result)\n'  .venv/bin/python -B -m pytest -q --tb=short -p no:cacheprovider --basetemp=\"$tuntun_entry_unknown_route14\" 'tests/integration/search/test_search_owned_route_empty_released.py' 'tests/integration/search/test_search_route_persistence.py'",
+      "nodes": [
+        "tests/integration/search/test_search_owned_route_empty_released.py::test_owned_empty_route_is_read_only_and_fully_released[never_started]",
+        "tests/integration/search/test_search_owned_route_empty_released.py::test_owned_empty_route_is_read_only_and_fully_released[rolled_back_start]",
+        "tests/integration/search/test_search_owned_route_empty_released.py::test_owned_empty_route_is_read_only_and_fully_released[deciding]",
+        "tests/integration/search/test_search_owned_route_empty_released.py::test_owned_already_released_unsent_route_removes_only_owned_sources[False]",
+        "tests/integration/search/test_search_owned_route_empty_released.py::test_owned_already_released_unsent_route_removes_only_owned_sources[True]",
+        "tests/integration/search/test_search_owned_route_empty_released.py::test_owned_no_cursor_orphan_receipt_rejects_empty_capture[never_started]",
+        "tests/integration/search/test_search_owned_route_empty_released.py::test_owned_no_cursor_orphan_receipt_rejects_empty_capture[rolled_back_start]",
+        "tests/integration/search/test_search_route_persistence.py::test_route_attempt_survives_read_reopen_and_drives_real_consume",
+        "tests/integration/search/test_search_route_persistence.py::test_turn_lifecycle_releases_real_unsent_route_and_preserves_status_integrity[False]",
+        "tests/integration/search/test_search_route_persistence.py::test_turn_lifecycle_releases_real_unsent_route_and_preserves_status_integrity[True]",
+        "tests/integration/search/test_search_route_persistence.py::test_turn_lifecycle_reconciles_real_in_flight_route_without_unsent_release",
+        "tests/integration/search/test_search_route_persistence.py::test_persist_rejects_route_budget_attempt_mismatch",
+        "tests/integration/search/test_search_route_persistence.py::test_consume_rejects_invalid_time_before_real_mutation[naive]",
+        "tests/integration/search/test_search_route_persistence.py::test_consume_rejects_invalid_time_before_real_mutation[expired]"
+      ],
+      "raw_artifact": "search-route-entry-unknown-route14-terminal.json",
+      "raw": [
+        {
+          "chunk_id": "749079",
+          "wall_time_seconds": 1.001545709,
+          "session_id": 10283,
+          "original_token_count": 0,
+          "output": ""
+        },
+        {
+          "chunk_id": "e4a941",
+          "wall_time_seconds": 5.001744125,
+          "session_id": 10283,
+          "original_token_count": 1,
+          "output": "...."
+        },
+        {
+          "chunk_id": "3d5294",
+          "wall_time_seconds": 5.001540042,
+          "session_id": 10283,
+          "original_token_count": 2,
+          "output": "....."
+        },
+        {
+          "chunk_id": "750872",
+          "wall_time_seconds": 0.00000925,
+          "exit_code": 0,
+          "original_token_count": 203,
+          "output": ".....                                                           [100%]\n=============================== warnings summary ===============================\n.venv/lib/python3.12/site-packages/langgraph/checkpoint/base/__init__.py:17\n  /Users/smishra9/Applications/funProj/Projec_TunTun/Project_TunTun/.worktrees/live-cloud-production-composition/.venv/lib/python3.12/site-packages/langgraph/checkpoint/base/__init__.py:17: LangChainPendingDeprecationWarning: The default value of `allowed_objects` will change in a future version. Pass an explicit value (e.g., allowed_objects='messages' or allowed_objects='core') to suppress this warning.\n    from langgraph.checkpoint.serde.jsonplus import JsonPlusSerializer\n\n-- Docs: https://docs.pytest.org/en/stable/how-to/capture-warnings.html\n14 passed, 1 warning in 48.84s\n"
+        }
+      ],
+      "summary": "14 passed, 1 warning in 48.84s"
+    },
+    {
+      "group": "Closing12",
+      "command": "tuntun_entry_unknown_closing12=$(mktemp -d /private/tmp/tuntun-entry-unknown-closing12.XXXXXX) && PYTHONDONTWRITEBYTECODE=1 .venv/bin/python -c '\nimport os, signal, subprocess, sys\ndisk = os.statvfs(\".\")\nif disk.f_bavail * disk.f_frsize < 512 * 1024 * 1024:\n    raise SystemExit(\"insufficient scratch space: test not launched\")\ndef interrupted(signum, frame):\n    raise KeyboardInterrupt\nsignal.signal(signal.SIGTERM, interrupted)\nchild_env = dict(os.environ, TMPDIR=\"/private/tmp\", PYTHONDONTWRITEBYTECODE=\"1\")\nchild = subprocess.Popen(sys.argv[1:], start_new_session=True, env=child_env)\ntry:\n    result = child.wait(timeout=180)\nexcept BaseException:\n    try:\n        os.killpg(child.pid, signal.SIGKILL)\n    except ProcessLookupError:\n        pass\n    child.wait(timeout=10)\n    raise\nraise SystemExit(result)\n'  .venv/bin/python -B -m pytest -q --tb=short -p no:cacheprovider --basetemp=\"$tuntun_entry_unknown_closing12\" 'tests/integration/search/test_search_route_closing_capture_faults.py' 'tests/integration/search/test_search_owned_route_entry_faults.py::test_unowned_indexed_route_callers_fail_closed_without_mutation' 'tests/integration/search/test_search_owned_route_entry_faults.py::test_unowned_mixed_selected_set_rejects_before_first_financial_mutation' 'tests/integration/search/test_search_owned_route_entry_faults.py::test_unowned_route_guard_rejects_incomplete_status_proof_without_mutation' 'tests/integration/search/test_search_owned_route_entry_faults.py::test_privacy_revoke_rolls_back_real_earlier_deletes_on_indexed_route_guard'",
+      "nodes": [
+        "tests/integration/search/test_search_route_closing_capture_faults.py::test_route_and_start_closing_retains_database_until_exact_child_exits[route_committed_read_exit_closing]",
+        "tests/integration/search/test_search_route_closing_capture_faults.py::test_route_and_start_closing_retains_database_until_exact_child_exits[route_rolled_back_superseded]",
+        "tests/integration/search/test_search_route_closing_capture_faults.py::test_route_and_start_closing_retains_database_until_exact_child_exits[route_rolled_back_closing]",
+        "tests/integration/search/test_search_route_closing_capture_faults.py::test_route_and_start_closing_retains_database_until_exact_child_exits[route_committed_closing]",
+        "tests/integration/search/test_search_route_closing_capture_faults.py::test_route_and_start_closing_retains_database_until_exact_child_exits[start_close_between_lookups]",
+        "tests/integration/search/test_search_owned_route_entry_faults.py::test_unowned_indexed_route_callers_fail_closed_without_mutation[direct_helper]",
+        "tests/integration/search/test_search_owned_route_entry_faults.py::test_unowned_indexed_route_callers_fail_closed_without_mutation[turn_lifecycle]",
+        "tests/integration/search/test_search_owned_route_entry_faults.py::test_unowned_indexed_route_callers_fail_closed_without_mutation[subject_purpose]",
+        "tests/integration/search/test_search_owned_route_entry_faults.py::test_unowned_mixed_selected_set_rejects_before_first_financial_mutation",
+        "tests/integration/search/test_search_owned_route_entry_faults.py::test_unowned_route_guard_rejects_incomplete_status_proof_without_mutation[missing_index]",
+        "tests/integration/search/test_search_owned_route_entry_faults.py::test_unowned_route_guard_rejects_incomplete_status_proof_without_mutation[incomplete_coverage]",
+        "tests/integration/search/test_search_owned_route_entry_faults.py::test_privacy_revoke_rolls_back_real_earlier_deletes_on_indexed_route_guard"
+      ],
+      "raw_artifact": "search-route-entry-unknown-closing12-terminal.json",
+      "raw": [
+        {
+          "chunk_id": "778dac",
+          "wall_time_seconds": 1.001384875,
+          "session_id": 68392,
+          "original_token_count": 0,
+          "output": ""
+        },
+        {
+          "chunk_id": "9bb07f",
+          "wall_time_seconds": 5.001799084,
+          "session_id": 68392,
+          "original_token_count": 1,
+          "output": "...."
+        },
+        {
+          "chunk_id": "6bb2a1",
+          "wall_time_seconds": 0.000032166,
+          "exit_code": 0,
+          "original_token_count": 204,
+          "output": "........                                                             [100%]\n=============================== warnings summary ===============================\n.venv/lib/python3.12/site-packages/langgraph/checkpoint/base/__init__.py:17\n  /Users/smishra9/Applications/funProj/Projec_TunTun/Project_TunTun/.worktrees/live-cloud-production-composition/.venv/lib/python3.12/site-packages/langgraph/checkpoint/base/__init__.py:17: LangChainPendingDeprecationWarning: The default value of `allowed_objects` will change in a future version. Pass an explicit value (e.g., allowed_objects='messages' or allowed_objects='core') to suppress this warning.\n    from langgraph.checkpoint.serde.jsonplus import JsonPlusSerializer\n\n-- Docs: https://docs.pytest.org/en/stable/how-to/capture-warnings.html\n12 passed, 1 warning in 33.99s\n"
+        }
+      ],
+      "summary": "12 passed, 1 warning in 33.99s"
+    },
+    {
+      "group": "Policy8",
+      "command": "tuntun_entry_unknown_policy8=$(mktemp -d /private/tmp/tuntun-entry-unknown-policy8.XXXXXX) && PYTHONDONTWRITEBYTECODE=1 .venv/bin/python -c '\nimport os, signal, subprocess, sys\ndisk = os.statvfs(\".\")\nif disk.f_bavail * disk.f_frsize < 512 * 1024 * 1024:\n    raise SystemExit(\"insufficient scratch space: test not launched\")\ndef interrupted(signum, frame):\n    raise KeyboardInterrupt\nsignal.signal(signal.SIGTERM, interrupted)\nchild_env = dict(os.environ, TMPDIR=\"/private/tmp\", PYTHONDONTWRITEBYTECODE=\"1\")\nchild = subprocess.Popen(sys.argv[1:], start_new_session=True, env=child_env)\ntry:\n    result = child.wait(timeout=180)\nexcept BaseException:\n    try:\n        os.killpg(child.pid, signal.SIGKILL)\n    except ProcessLookupError:\n        pass\n    child.wait(timeout=10)\n    raise\nraise SystemExit(result)\n'  .venv/bin/python -B -m pytest -q --tb=short -p no:cacheprovider --basetemp=\"$tuntun_entry_unknown_policy8\" 'tests/integration/search/test_search_status_route_policy.py::test_policy_closed_owner_blocks_release_despite_real_complete_rollback' 'tests/integration/search/test_search_status_route_policy.py::test_policy_nonaffirmative_rollback_never_releases_on_escaped_error'",
+      "nodes": [
+        "tests/integration/search/test_search_status_route_policy.py::test_policy_closed_owner_blocks_release_despite_real_complete_rollback",
+        "tests/integration/search/test_search_status_route_policy.py::test_policy_nonaffirmative_rollback_never_releases_on_escaped_error[committed]",
+        "tests/integration/search/test_search_status_route_policy.py::test_policy_nonaffirmative_rollback_never_releases_on_escaped_error[unknown]",
+        "tests/integration/search/test_search_status_route_policy.py::test_policy_nonaffirmative_rollback_never_releases_on_escaped_error[unknown_incomplete]",
+        "tests/integration/search/test_search_status_route_policy.py::test_policy_nonaffirmative_rollback_never_releases_on_escaped_error[committed_incomplete]",
+        "tests/integration/search/test_search_status_route_policy.py::test_policy_nonaffirmative_rollback_never_releases_on_escaped_error[rollback_incomplete]",
+        "tests/integration/search/test_search_status_route_policy.py::test_policy_nonaffirmative_rollback_never_releases_on_escaped_error[entry]",
+        "tests/integration/search/test_search_status_route_policy.py::test_policy_nonaffirmative_rollback_never_releases_on_escaped_error[bind]"
+      ],
+      "raw_artifact": "search-route-entry-unknown-policy8-terminal.json",
+      "raw": [
+        {
+          "chunk_id": "e60246",
+          "wall_time_seconds": 1.000930125,
+          "session_id": 57121,
+          "original_token_count": 0,
+          "output": ""
+        },
+        {
+          "chunk_id": "7d4eb7",
+          "wall_time_seconds": 0.104828084,
+          "exit_code": 0,
+          "original_token_count": 205,
+          "output": "........                                                                 [100%]\n=============================== warnings summary ===============================\n.venv/lib/python3.12/site-packages/langgraph/checkpoint/base/__init__.py:17\n  /Users/smishra9/Applications/funProj/Projec_TunTun/Project_TunTun/.worktrees/live-cloud-production-composition/.venv/lib/python3.12/site-packages/langgraph/checkpoint/base/__init__.py:17: LangChainPendingDeprecationWarning: The default value of `allowed_objects` will change in a future version. Pass an explicit value (e.g., allowed_objects='messages' or allowed_objects='core') to suppress this warning.\n    from langgraph.checkpoint.serde.jsonplus import JsonPlusSerializer\n\n-- Docs: https://docs.pytest.org/en/stable/how-to/capture-warnings.html\n8 passed, 1 warning in 22.28s\n"
+        }
+      ],
+      "summary": "8 passed, 1 warning in 22.28s"
+    },
+    {
+      "group": "Policy13",
+      "command": "tuntun_entry_unknown_policy13=$(mktemp -d /private/tmp/tuntun-entry-unknown-policy13.XXXXXX) && PYTHONDONTWRITEBYTECODE=1 .venv/bin/python -c '\nimport os, signal, subprocess, sys\ndisk = os.statvfs(\".\")\nif disk.f_bavail * disk.f_frsize < 512 * 1024 * 1024:\n    raise SystemExit(\"insufficient scratch space: test not launched\")\ndef interrupted(signum, frame):\n    raise KeyboardInterrupt\nsignal.signal(signal.SIGTERM, interrupted)\nchild_env = dict(os.environ, TMPDIR=\"/private/tmp\", PYTHONDONTWRITEBYTECODE=\"1\")\nchild = subprocess.Popen(sys.argv[1:], start_new_session=True, env=child_env)\ntry:\n    result = child.wait(timeout=180)\nexcept BaseException:\n    try:\n        os.killpg(child.pid, signal.SIGKILL)\n    except ProcessLookupError:\n        pass\n    child.wait(timeout=10)\n    raise\nraise SystemExit(result)\n'  .venv/bin/python -B -m pytest -q --tb=short -p no:cacheprovider --basetemp=\"$tuntun_entry_unknown_policy13\" 'tests/integration/search/test_search_status_route_policy.py::test_policy_issues_once_after_genuine_reservation_acknowledgment' 'tests/integration/search/test_search_status_route_policy.py::test_policy_cancelled_callback_retains_exact_private_continuation_before_close' 'tests/integration/search/test_search_status_route_policy.py::test_policy_completed_rollback_releases_exact_real_reservation_once_and_abandons' 'tests/integration/search/test_search_status_route_policy.py::test_policy_genuine_denied_reservation_stops_before_route_and_release' 'tests/integration/search/test_search_status_route_policy.py::test_policy_genuine_first_substitution_never_releases_arbitrary_identifier' 'tests/integration/search/test_search_status_route_policy.py::test_policy_valid_substituted_pricing_fails_real_source_proof_before_insert' 'tests/integration/search/test_search_status_route_policy.py::test_policy_real_release_failure_keeps_primary_and_only_opaque_secondary_note'",
+      "nodes": [
+        "tests/integration/search/test_search_status_route_policy.py::test_policy_issues_once_after_genuine_reservation_acknowledgment",
+        "tests/integration/search/test_search_status_route_policy.py::test_policy_cancelled_callback_retains_exact_private_continuation_before_close",
+        "tests/integration/search/test_search_status_route_policy.py::test_policy_completed_rollback_releases_exact_real_reservation_once_and_abandons",
+        "tests/integration/search/test_search_status_route_policy.py::test_policy_genuine_denied_reservation_stops_before_route_and_release",
+        "tests/integration/search/test_search_status_route_policy.py::test_policy_genuine_first_substitution_never_releases_arbitrary_identifier[request_id]",
+        "tests/integration/search/test_search_status_route_policy.py::test_policy_genuine_first_substitution_never_releases_arbitrary_identifier[attempt_id]",
+        "tests/integration/search/test_search_status_route_policy.py::test_policy_genuine_first_substitution_never_releases_arbitrary_identifier[reservation_id]",
+        "tests/integration/search/test_search_status_route_policy.py::test_policy_genuine_first_substitution_never_releases_arbitrary_identifier[uuid]",
+        "tests/integration/search/test_search_status_route_policy.py::test_policy_genuine_first_substitution_never_releases_arbitrary_identifier[duck]",
+        "tests/integration/search/test_search_status_route_policy.py::test_policy_valid_substituted_pricing_fails_real_source_proof_before_insert",
+        "tests/integration/search/test_search_status_route_policy.py::test_policy_real_release_failure_keeps_primary_and_only_opaque_secondary_note[write]",
+        "tests/integration/search/test_search_status_route_policy.py::test_policy_real_release_failure_keeps_primary_and_only_opaque_secondary_note[commit]",
+        "tests/integration/search/test_search_status_route_policy.py::test_policy_real_release_failure_keeps_primary_and_only_opaque_secondary_note[cancel]"
+      ],
+      "raw_artifact": "search-route-entry-unknown-policy13-terminal.json",
+      "raw": [
+        {
+          "chunk_id": "a07f61",
+          "wall_time_seconds": 1.000255958,
+          "session_id": 71189,
+          "original_token_count": 0,
+          "output": ""
+        },
+        {
+          "chunk_id": "a1fb23",
+          "wall_time_seconds": 0.000006791,
+          "exit_code": 0,
+          "original_token_count": 205,
+          "output": ".............                                                            [100%]\n=============================== warnings summary ===============================\n.venv/lib/python3.12/site-packages/langgraph/checkpoint/base/__init__.py:17\n  /Users/smishra9/Applications/funProj/Projec_TunTun/Project_TunTun/.worktrees/live-cloud-production-composition/.venv/lib/python3.12/site-packages/langgraph/checkpoint/base/__init__.py:17: LangChainPendingDeprecationWarning: The default value of `allowed_objects` will change in a future version. Pass an explicit value (e.g., allowed_objects='messages' or allowed_objects='core') to suppress this warning.\n    from langgraph.checkpoint.serde.jsonplus import JsonPlusSerializer\n\n-- Docs: https://docs.pytest.org/en/stable/how-to/capture-warnings.html\n13 passed, 1 warning in 9.08s\n"
+        }
+      ],
+      "summary": "13 passed, 1 warning in 9.08s"
+    },
+    {
+      "group": "Answer9",
+      "command": "tuntun_entry_unknown_answer9=$(mktemp -d /private/tmp/tuntun-entry-unknown-answer9.XXXXXX) && PYTHONDONTWRITEBYTECODE=1 .venv/bin/python -c '\nimport os, signal, subprocess, sys\ndisk = os.statvfs(\".\")\nif disk.f_bavail * disk.f_frsize < 512 * 1024 * 1024:\n    raise SystemExit(\"insufficient scratch space: test not launched\")\ndef interrupted(signum, frame):\n    raise KeyboardInterrupt\nsignal.signal(signal.SIGTERM, interrupted)\nchild_env = dict(os.environ, TMPDIR=\"/private/tmp\", PYTHONDONTWRITEBYTECODE=\"1\")\nchild = subprocess.Popen(sys.argv[1:], start_new_session=True, env=child_env)\ntry:\n    result = child.wait(timeout=180)\nexcept BaseException:\n    try:\n        os.killpg(child.pid, signal.SIGKILL)\n    except ProcessLookupError:\n        pass\n    child.wait(timeout=10)\n    raise\nraise SystemExit(result)\n'  .venv/bin/python -B -m pytest -q --tb=short -p no:cacheprovider --basetemp=\"$tuntun_entry_unknown_answer9\" 'tests/integration/search/test_search_status_answer_path.py'",
+      "nodes": [
+        "tests/integration/search/test_search_status_answer_path.py::test_genuine_policy_review_crosses_native_read_boundary",
+        "tests/integration/search/test_search_status_answer_path.py::test_genuine_subject_projection_crosses_native_read_boundary",
+        "tests/integration/search/test_search_status_answer_path.py::test_actual_dispatch_requires_acknowledged_first_pass",
+        "tests/integration/search/test_search_status_answer_path.py::test_all_actual_two_pass_branches_forward_owned_receipt[answer]",
+        "tests/integration/search/test_search_status_answer_path.py::test_all_actual_two_pass_branches_forward_owned_receipt[no_sources]",
+        "tests/integration/search/test_search_status_answer_path.py::test_all_actual_two_pass_branches_forward_owned_receipt[bad_citation]",
+        "tests/integration/search/test_search_status_answer_path.py::test_actual_source_validation_requires_settled_committed_ack",
+        "tests/integration/search/test_search_status_answer_path.py::test_close_after_validation_commit_prevents_first_resolution",
+        "tests/integration/search/test_search_status_answer_path.py::test_close_during_rejected_source_prevents_next_resolution"
+      ],
+      "raw_artifact": "search-route-entry-unknown-answer9-terminal.json",
+      "raw": [
+        {
+          "chunk_id": "967e42",
+          "wall_time_seconds": 1.00206275,
+          "session_id": 11510,
+          "original_token_count": 0,
+          "output": ""
+        },
+        {
+          "chunk_id": "4b7cb5",
+          "wall_time_seconds": 5.00143325,
+          "session_id": 11510,
+          "original_token_count": 2,
+          "output": "......"
+        },
+        {
+          "chunk_id": "916778",
+          "wall_time_seconds": 0.000004709,
+          "exit_code": 0,
+          "original_token_count": 204,
+          "output": "...                                                                [100%]\n=============================== warnings summary ===============================\n.venv/lib/python3.12/site-packages/langgraph/checkpoint/base/__init__.py:17\n  /Users/smishra9/Applications/funProj/Projec_TunTun/Project_TunTun/.worktrees/live-cloud-production-composition/.venv/lib/python3.12/site-packages/langgraph/checkpoint/base/__init__.py:17: LangChainPendingDeprecationWarning: The default value of `allowed_objects` will change in a future version. Pass an explicit value (e.g., allowed_objects='messages' or allowed_objects='core') to suppress this warning.\n    from langgraph.checkpoint.serde.jsonplus import JsonPlusSerializer\n\n-- Docs: https://docs.pytest.org/en/stable/how-to/capture-warnings.html\n9 passed, 1 warning in 33.65s\n"
+        }
+      ],
+      "summary": "9 passed, 1 warning in 33.65s"
+    },
+    {
+      "group": "Components6",
+      "command": "tuntun_entry_unknown_components6=$(mktemp -d /private/tmp/tuntun-entry-unknown-components6.XXXXXX) && PYTHONDONTWRITEBYTECODE=1 .venv/bin/python -c '\nimport os, signal, subprocess, sys\ndisk = os.statvfs(\".\")\nif disk.f_bavail * disk.f_frsize < 512 * 1024 * 1024:\n    raise SystemExit(\"insufficient scratch space: test not launched\")\ndef interrupted(signum, frame):\n    raise KeyboardInterrupt\nsignal.signal(signal.SIGTERM, interrupted)\nchild_env = dict(os.environ, TMPDIR=\"/private/tmp\", PYTHONDONTWRITEBYTECODE=\"1\")\nchild = subprocess.Popen(sys.argv[1:], start_new_session=True, env=child_env)\ntry:\n    result = child.wait(timeout=180)\nexcept BaseException:\n    try:\n        os.killpg(child.pid, signal.SIGKILL)\n    except ProcessLookupError:\n        pass\n    child.wait(timeout=10)\n    raise\nraise SystemExit(result)\n'  .venv/bin/python -B -m pytest -q --tb=short -p no:cacheprovider --basetemp=\"$tuntun_entry_unknown_components6\" 'tests/integration/search/test_search_status_answer_components.py'",
+      "nodes": [
+        "tests/integration/search/test_search_status_answer_components.py::test_actual_factory_preserves_shared_status_receipt_and_attempt_graph",
+        "tests/integration/search/test_search_status_answer_components.py::test_unregistered_real_registry_stops_actual_factory_before_reasoning",
+        "tests/integration/search/test_search_status_answer_components.py::test_canonical_no_tool_body_produces_real_bound_redaction_row",
+        "tests/integration/search/test_search_status_answer_components.py::test_redaction_commitment_mismatch_writes_no_receipt",
+        "tests/integration/search/test_search_status_answer_components.py::test_native_privacy_id_does_not_supply_redaction_authority",
+        "tests/integration/search/test_search_status_answer_components.py::test_real_attempt_rejects_missing_privacy_receipt_and_releases_unsent_reservation"
+      ],
+      "raw_artifact": "search-route-entry-unknown-components6-terminal.json",
+      "raw": [
+        {
+          "chunk_id": "92c25a",
+          "wall_time_seconds": 1.001091125,
+          "session_id": 61221,
+          "original_token_count": 0,
+          "output": ""
+        },
+        {
+          "chunk_id": "b05db4",
+          "wall_time_seconds": 0.00000925,
+          "exit_code": 0,
+          "original_token_count": 205,
+          "output": "......                                                                   [100%]\n=============================== warnings summary ===============================\n.venv/lib/python3.12/site-packages/langgraph/checkpoint/base/__init__.py:17\n  /Users/smishra9/Applications/funProj/Projec_TunTun/Project_TunTun/.worktrees/live-cloud-production-composition/.venv/lib/python3.12/site-packages/langgraph/checkpoint/base/__init__.py:17: LangChainPendingDeprecationWarning: The default value of `allowed_objects` will change in a future version. Pass an explicit value (e.g., allowed_objects='messages' or allowed_objects='core') to suppress this warning.\n    from langgraph.checkpoint.serde.jsonplus import JsonPlusSerializer\n\n-- Docs: https://docs.pytest.org/en/stable/how-to/capture-warnings.html\n6 passed, 1 warning in 12.14s\n"
+        }
+      ],
+      "summary": "6 passed, 1 warning in 12.14s"
+    },
+    {
+      "group": "Constructor",
+      "command": "tuntun_entry_unknown_constructor_new=$(mktemp -d /private/tmp/tuntun-entry-unknown-constructor-new.XXXXXX) && PYTHONDONTWRITEBYTECODE=1 .venv/bin/python -c '\nimport os, signal, subprocess, sys\ndisk = os.statvfs(\".\")\nif disk.f_bavail * disk.f_frsize < 512 * 1024 * 1024:\n    raise SystemExit(\"insufficient scratch space: test not launched\")\ndef interrupted(signum, frame):\n    raise KeyboardInterrupt\nsignal.signal(signal.SIGTERM, interrupted)\nchild_env = dict(os.environ, TMPDIR=\"/private/tmp\", PYTHONDONTWRITEBYTECODE=\"1\")\nchild = subprocess.Popen(sys.argv[1:], start_new_session=True, env=child_env)\ntry:\n    result = child.wait(timeout=180)\nexcept BaseException:\n    try:\n        os.killpg(child.pid, signal.SIGKILL)\n    except ProcessLookupError:\n        pass\n    child.wait(timeout=10)\n    raise\nraise SystemExit(result)\n'  .venv/bin/python -B -m pytest -q --tb=short -p no:cacheprovider --basetemp=\"$tuntun_entry_unknown_constructor_new\" 'tests/integration/search/test_search_owned_route_entry_faults.py::test_owned_route_constructor_failure_observes_native_no_transaction'",
+      "nodes": [
+        "tests/integration/search/test_search_owned_route_entry_faults.py::test_owned_route_constructor_failure_observes_native_no_transaction"
+      ],
+      "raw_artifact": "search-route-entry-unknown-constructor-terminal.json",
+      "raw": [
+        {
+          "chunk_id": "2bf230",
+          "wall_time_seconds": 1.002053708,
+          "session_id": 94922,
+          "original_token_count": 0,
+          "output": ""
+        },
+        {
+          "chunk_id": "a50c09",
+          "wall_time_seconds": 0.000008125,
+          "exit_code": 0,
+          "original_token_count": 205,
+          "output": ".                                                                        [100%]\n=============================== warnings summary ===============================\n.venv/lib/python3.12/site-packages/langgraph/checkpoint/base/__init__.py:17\n  /Users/smishra9/Applications/funProj/Projec_TunTun/Project_TunTun/.worktrees/live-cloud-production-composition/.venv/lib/python3.12/site-packages/langgraph/checkpoint/base/__init__.py:17: LangChainPendingDeprecationWarning: The default value of `allowed_objects` will change in a future version. Pass an explicit value (e.g., allowed_objects='messages' or allowed_objects='core') to suppress this warning.\n    from langgraph.checkpoint.serde.jsonplus import JsonPlusSerializer\n\n-- Docs: https://docs.pytest.org/en/stable/how-to/capture-warnings.html\n1 passed, 1 warning in 4.79s\n"
+        }
+      ],
+      "summary": "1 passed, 1 warning in 4.79s"
+    },
+    {
+      "group": "Partial",
+      "command": "tuntun_entry_unknown_partial=$(mktemp -d /private/tmp/tuntun-entry-unknown-partial.XXXXXX) && PYTHONDONTWRITEBYTECODE=1 .venv/bin/python -c '\nimport os, signal, subprocess, sys\ndisk = os.statvfs(\".\")\nif disk.f_bavail * disk.f_frsize < 512 * 1024 * 1024:\n    raise SystemExit(\"insufficient scratch space: test not launched\")\ndef interrupted(signum, frame):\n    raise KeyboardInterrupt\nsignal.signal(signal.SIGTERM, interrupted)\nchild_env = dict(os.environ, TMPDIR=\"/private/tmp\", PYTHONDONTWRITEBYTECODE=\"1\")\nchild = subprocess.Popen(sys.argv[1:], start_new_session=True, env=child_env)\ntry:\n    result = child.wait(timeout=180)\nexcept BaseException:\n    try:\n        os.killpg(child.pid, signal.SIGKILL)\n    except ProcessLookupError:\n        pass\n    child.wait(timeout=10)\n    raise\nraise SystemExit(result)\n'  .venv/bin/python -B -m pytest -q --tb=short -p no:cacheprovider --basetemp=\"$tuntun_entry_unknown_partial\" 'tests/integration/search/test_search_owned_route_entry_faults.py::test_owned_route_partial_entry_recovers_before_owner_returns'",
+      "nodes": [
+        "tests/integration/search/test_search_owned_route_entry_faults.py::test_owned_route_partial_entry_recovers_before_owner_returns"
+      ],
+      "raw_artifact": "search-route-entry-unknown-partial-terminal.json",
+      "raw": [
+        {
+          "chunk_id": "f9b1ac",
+          "wall_time_seconds": 1.001481208,
+          "session_id": 90076,
+          "original_token_count": 0,
+          "output": ""
+        },
+        {
+          "chunk_id": "a99c0b",
+          "wall_time_seconds": 0.000003375,
+          "exit_code": 0,
+          "original_token_count": 205,
+          "output": ".                                                                        [100%]\n=============================== warnings summary ===============================\n.venv/lib/python3.12/site-packages/langgraph/checkpoint/base/__init__.py:17\n  /Users/smishra9/Applications/funProj/Projec_TunTun/Project_TunTun/.worktrees/live-cloud-production-composition/.venv/lib/python3.12/site-packages/langgraph/checkpoint/base/__init__.py:17: LangChainPendingDeprecationWarning: The default value of `allowed_objects` will change in a future version. Pass an explicit value (e.g., allowed_objects='messages' or allowed_objects='core') to suppress this warning.\n    from langgraph.checkpoint.serde.jsonplus import JsonPlusSerializer\n\n-- Docs: https://docs.pytest.org/en/stable/how-to/capture-warnings.html\n1 passed, 1 warning in 4.83s\n"
+        }
+      ],
+      "summary": "1 passed, 1 warning in 4.83s"
+    },
+    {
+      "group": "Sql",
+      "command": "tuntun_entry_unknown_sql=$(mktemp -d /private/tmp/tuntun-entry-unknown-sql.XXXXXX) && PYTHONDONTWRITEBYTECODE=1 .venv/bin/python -c '\nimport os, signal, subprocess, sys\ndisk = os.statvfs(\".\")\nif disk.f_bavail * disk.f_frsize < 512 * 1024 * 1024:\n    raise SystemExit(\"insufficient scratch space: test not launched\")\ndef interrupted(signum, frame):\n    raise KeyboardInterrupt\nsignal.signal(signal.SIGTERM, interrupted)\nchild_env = dict(os.environ, TMPDIR=\"/private/tmp\", PYTHONDONTWRITEBYTECODE=\"1\")\nchild = subprocess.Popen(sys.argv[1:], start_new_session=True, env=child_env)\ntry:\n    result = child.wait(timeout=180)\nexcept BaseException:\n    try:\n        os.killpg(child.pid, signal.SIGKILL)\n    except ProcessLookupError:\n        pass\n    child.wait(timeout=10)\n    raise\nraise SystemExit(result)\n'  .venv/bin/python -B -m pytest -q --tb=short -p no:cacheprovider --basetemp=\"$tuntun_entry_unknown_sql\" 'tests/integration/search/test_search_owned_route_entry_faults.py::test_owned_route_sql_fault_rolls_back_every_destructive_stage'",
+      "nodes": [
+        "tests/integration/search/test_search_owned_route_entry_faults.py::test_owned_route_sql_fault_rolls_back_every_destructive_stage[provider_call_close]",
+        "tests/integration/search/test_search_owned_route_entry_faults.py::test_owned_route_sql_fault_rolls_back_every_destructive_stage[reservation_release]",
+        "tests/integration/search/test_search_owned_route_entry_faults.py::test_owned_route_sql_fault_rolls_back_every_destructive_stage[marker_delete]",
+        "tests/integration/search/test_search_owned_route_entry_faults.py::test_owned_route_sql_fault_rolls_back_every_destructive_stage[index_delete]",
+        "tests/integration/search/test_search_owned_route_entry_faults.py::test_owned_route_sql_fault_rolls_back_every_destructive_stage[canonical_delete]",
+        "tests/integration/search/test_search_owned_route_entry_faults.py::test_owned_route_sql_fault_rolls_back_every_destructive_stage[current_cas]",
+        "tests/integration/search/test_search_owned_route_entry_faults.py::test_owned_route_sql_fault_rolls_back_every_destructive_stage[outbox_insert]"
+      ],
+      "raw_artifact": "search-route-entry-unknown-sql-terminal.json",
+      "raw": [
+        {
+          "chunk_id": "d8fbe4",
+          "wall_time_seconds": 1.000911667,
+          "session_id": 49040,
+          "original_token_count": 0,
+          "output": ""
+        },
+        {
+          "chunk_id": "541a41",
+          "wall_time_seconds": 5.001418167,
+          "session_id": 49040,
+          "original_token_count": 1,
+          "output": ".."
+        },
+        {
+          "chunk_id": "3e5c47",
+          "wall_time_seconds": 0.000007375,
+          "exit_code": 0,
+          "original_token_count": 205,
+          "output": ".....                                                                  [100%]\n=============================== warnings summary ===============================\n.venv/lib/python3.12/site-packages/langgraph/checkpoint/base/__init__.py:17\n  /Users/smishra9/Applications/funProj/Projec_TunTun/Project_TunTun/.worktrees/live-cloud-production-composition/.venv/lib/python3.12/site-packages/langgraph/checkpoint/base/__init__.py:17: LangChainPendingDeprecationWarning: The default value of `allowed_objects` will change in a future version. Pass an explicit value (e.g., allowed_objects='messages' or allowed_objects='core') to suppress this warning.\n    from langgraph.checkpoint.serde.jsonplus import JsonPlusSerializer\n\n-- Docs: https://docs.pytest.org/en/stable/how-to/capture-warnings.html\n7 passed, 1 warning in 28.07s\n"
+        }
+      ],
+      "summary": "7 passed, 1 warning in 28.07s"
+    },
+    {
+      "group": "Unknown",
+      "command": "tuntun_entry_unknown_single=$(mktemp -d /private/tmp/tuntun-entry-unknown-single.XXXXXX) && PYTHONDONTWRITEBYTECODE=1 .venv/bin/python -c '\nimport os, signal, subprocess, sys\ndisk = os.statvfs(\".\")\nif disk.f_bavail * disk.f_frsize < 512 * 1024 * 1024:\n    raise SystemExit(\"insufficient scratch space: test not launched\")\ndef interrupted(signum, frame):\n    raise KeyboardInterrupt\nsignal.signal(signal.SIGTERM, interrupted)\nchild_env = dict(os.environ, TMPDIR=\"/private/tmp\", PYTHONDONTWRITEBYTECODE=\"1\")\nchild = subprocess.Popen(sys.argv[1:], start_new_session=True, env=child_env)\ntry:\n    result = child.wait(timeout=180)\nexcept BaseException:\n    try:\n        os.killpg(child.pid, signal.SIGKILL)\n    except ProcessLookupError:\n        pass\n    child.wait(timeout=10)\n    raise\nraise SystemExit(result)\n'  .venv/bin/python -B -m pytest -q --tb=short -p no:cacheprovider --basetemp=\"$tuntun_entry_unknown_single\" 'tests/integration/search/test_search_owned_route_entry_faults.py::test_owned_route_unknown_commit_retains_original_without_finish_or_replay'",
+      "nodes": [
+        "tests/integration/search/test_search_owned_route_entry_faults.py::test_owned_route_unknown_commit_retains_original_without_finish_or_replay"
+      ],
+      "raw_artifact": "search-route-entry-unknown-unknown-terminal.json",
+      "raw": [
+        {
+          "chunk_id": "5692d4",
+          "wall_time_seconds": 1.001017708,
+          "session_id": 56791,
+          "original_token_count": 0,
+          "output": ""
+        },
+        {
+          "chunk_id": "83c3aa",
+          "wall_time_seconds": 0.000009,
+          "exit_code": 0,
+          "original_token_count": 205,
+          "output": ".                                                                        [100%]\n=============================== warnings summary ===============================\n.venv/lib/python3.12/site-packages/langgraph/checkpoint/base/__init__.py:17\n  /Users/smishra9/Applications/funProj/Projec_TunTun/Project_TunTun/.worktrees/live-cloud-production-composition/.venv/lib/python3.12/site-packages/langgraph/checkpoint/base/__init__.py:17: LangChainPendingDeprecationWarning: The default value of `allowed_objects` will change in a future version. Pass an explicit value (e.g., allowed_objects='messages' or allowed_objects='core') to suppress this warning.\n    from langgraph.checkpoint.serde.jsonplus import JsonPlusSerializer\n\n-- Docs: https://docs.pytest.org/en/stable/how-to/capture-warnings.html\n1 passed, 1 warning in 4.60s\n"
+        }
+      ],
+      "summary": "1 passed, 1 warning in 4.60s"
+    }
+  ],
+  "distinct_passed": 73,
+  "collection_command": "tuntun_entry_unknown_collect=$(mktemp -d /private/tmp/tuntun-entry-unknown-collect.XXXXXX) && PYTHONDONTWRITEBYTECODE=1 .venv/bin/python -c '\nimport os, signal, subprocess, sys\ndisk = os.statvfs(\".\")\nif disk.f_bavail * disk.f_frsize < 512 * 1024 * 1024:\n    raise SystemExit(\"insufficient scratch space: test not launched\")\ndef interrupted(signum, frame):\n    raise KeyboardInterrupt\nsignal.signal(signal.SIGTERM, interrupted)\nchild_env = dict(os.environ, TMPDIR=\"/private/tmp\", PYTHONDONTWRITEBYTECODE=\"1\")\nchild = subprocess.Popen(sys.argv[1:], start_new_session=True, env=child_env)\ntry:\n    result = child.wait(timeout=180)\nexcept BaseException:\n    try:\n        os.killpg(child.pid, signal.SIGKILL)\n    except ProcessLookupError:\n        pass\n    child.wait(timeout=10)\n    raise\nraise SystemExit(result)\n'  .venv/bin/python -B -m pytest --collect-only -q -p no:cacheprovider --basetemp=\"$tuntun_entry_unknown_collect\" 'tests/integration/search/test_search_owned_route_entry_faults.py::test_owned_route_factory_failure_abandons_only_unnoted_attempt' 'tests/integration/search/test_search_owned_route_empty_released.py' 'tests/integration/search/test_search_route_persistence.py' 'tests/integration/search/test_search_route_closing_capture_faults.py' 'tests/integration/search/test_search_owned_route_entry_faults.py::test_unowned_indexed_route_callers_fail_closed_without_mutation' 'tests/integration/search/test_search_owned_route_entry_faults.py::test_unowned_mixed_selected_set_rejects_before_first_financial_mutation' 'tests/integration/search/test_search_owned_route_entry_faults.py::test_unowned_route_guard_rejects_incomplete_status_proof_without_mutation' 'tests/integration/search/test_search_owned_route_entry_faults.py::test_privacy_revoke_rolls_back_real_earlier_deletes_on_indexed_route_guard' 'tests/integration/search/test_search_status_route_policy.py::test_policy_closed_owner_blocks_release_despite_real_complete_rollback' 'tests/integration/search/test_search_status_route_policy.py::test_policy_nonaffirmative_rollback_never_releases_on_escaped_error' 'tests/integration/search/test_search_status_route_policy.py::test_policy_issues_once_after_genuine_reservation_acknowledgment' 'tests/integration/search/test_search_status_route_policy.py::test_policy_cancelled_callback_retains_exact_private_continuation_before_close' 'tests/integration/search/test_search_status_route_policy.py::test_policy_completed_rollback_releases_exact_real_reservation_once_and_abandons' 'tests/integration/search/test_search_status_route_policy.py::test_policy_genuine_denied_reservation_stops_before_route_and_release' 'tests/integration/search/test_search_status_route_policy.py::test_policy_genuine_first_substitution_never_releases_arbitrary_identifier' 'tests/integration/search/test_search_status_route_policy.py::test_policy_valid_substituted_pricing_fails_real_source_proof_before_insert' 'tests/integration/search/test_search_status_route_policy.py::test_policy_real_release_failure_keeps_primary_and_only_opaque_secondary_note' 'tests/integration/search/test_search_status_answer_path.py' 'tests/integration/search/test_search_status_answer_components.py' 'tests/integration/search/test_search_owned_route_entry_faults.py::test_owned_route_constructor_failure_observes_native_no_transaction' 'tests/integration/search/test_search_owned_route_entry_faults.py::test_owned_route_partial_entry_recovers_before_owner_returns' 'tests/integration/search/test_search_owned_route_entry_faults.py::test_owned_route_sql_fault_rolls_back_every_destructive_stage' 'tests/integration/search/test_search_owned_route_entry_faults.py::test_owned_route_unknown_commit_retains_original_without_finish_or_replay'",
+  "collection": [
+    {
+      "chunk_id": "2a5617",
+      "wall_time_seconds": 1.000475917,
+      "session_id": 75737,
+      "original_token_count": 0,
+      "output": ""
+    },
+    {
+      "chunk_id": "5eeb20",
+      "wall_time_seconds": 0.000006125,
+      "exit_code": 0,
+      "original_token_count": 2727,
+      "output": "tests/integration/search/test_search_owned_route_entry_faults.py::test_owned_route_factory_failure_abandons_only_unnoted_attempt\ntests/integration/search/test_search_owned_route_empty_released.py::test_owned_empty_route_is_read_only_and_fully_released[never_started]\ntests/integration/search/test_search_owned_route_empty_released.py::test_owned_empty_route_is_read_only_and_fully_released[rolled_back_start]\ntests/integration/search/test_search_owned_route_empty_released.py::test_owned_empty_route_is_read_only_and_fully_released[deciding]\ntests/integration/search/test_search_owned_route_empty_released.py::test_owned_already_released_unsent_route_removes_only_owned_sources[False]\ntests/integration/search/test_search_owned_route_empty_released.py::test_owned_already_released_unsent_route_removes_only_owned_sources[True]\ntests/integration/search/test_search_owned_route_empty_released.py::test_owned_no_cursor_orphan_receipt_rejects_empty_capture[never_started]\ntests/integration/search/test_search_owned_route_empty_released.py::test_owned_no_cursor_orphan_receipt_rejects_empty_capture[rolled_back_start]\ntests/integration/search/test_search_route_persistence.py::test_route_attempt_survives_read_reopen_and_drives_real_consume\ntests/integration/search/test_search_route_persistence.py::test_turn_lifecycle_releases_real_unsent_route_and_preserves_status_integrity[False]\ntests/integration/search/test_search_route_persistence.py::test_turn_lifecycle_releases_real_unsent_route_and_preserves_status_integrity[True]\ntests/integration/search/test_search_route_persistence.py::test_turn_lifecycle_reconciles_real_in_flight_route_without_unsent_release\ntests/integration/search/test_search_route_persistence.py::test_persist_rejects_route_budget_attempt_mismatch\ntests/integration/search/test_search_route_persistence.py::test_consume_rejects_invalid_time_before_real_mutation[naive]\ntests/integration/search/test_search_route_persistence.py::test_consume_rejects_invalid_time_before_real_mutation[expired]\ntests/integration/search/test_search_route_closing_capture_faults.py::test_route_and_start_closing_retains_database_until_exact_child_exits[route_committed_read_exit_closing]\ntests/integration/search/test_search_route_closing_capture_faults.py::test_route_and_start_closing_retains_database_until_exact_child_exits[route_rolled_back_superseded]\ntests/integration/search/test_search_route_closing_capture_faults.py::test_route_and_start_closing_retains_database_until_exact_child_exits[route_rolled_back_closing]\ntests/integration/search/test_search_route_closing_capture_faults.py::test_route_and_start_closing_retains_database_until_exact_child_exits[route_committed_closing]\ntests/integration/search/test_search_route_closing_capture_faults.py::test_route_and_start_closing_retains_database_until_exact_child_exits[start_close_between_lookups]\ntests/integration/search/test_search_owned_route_entry_faults.py::test_unowned_indexed_route_callers_fail_closed_without_mutation[direct_helper]\ntests/integration/search/test_search_owned_route_entry_faults.py::test_unowned_indexed_route_callers_fail_closed_without_mutation[turn_lifecycle]\ntests/integration/search/test_search_owned_route_entry_faults.py::test_unowned_indexed_route_callers_fail_closed_without_mutation[subject_purpose]\ntests/integration/search/test_search_owned_route_entry_faults.py::test_unowned_mixed_selected_set_rejects_before_first_financial_mutation\ntests/integration/search/test_search_owned_route_entry_faults.py::test_unowned_route_guard_rejects_incomplete_status_proof_without_mutation[missing_index]\ntests/integration/search/test_search_owned_route_entry_faults.py::test_unowned_route_guard_rejects_incomplete_status_proof_without_mutation[incomplete_coverage]\ntests/integration/search/test_search_owned_route_entry_faults.py::test_privacy_revoke_rolls_back_real_earlier_deletes_on_indexed_route_guard\ntests/integration/search/test_search_status_route_policy.py::test_policy_closed_owner_blocks_release_despite_real_complete_rollback\ntests/integration/search/test_search_status_route_policy.py::test_policy_nonaffirmative_rollback_never_releases_on_escaped_error[committed]\ntests/integration/search/test_search_status_route_policy.py::test_policy_nonaffirmative_rollback_never_releases_on_escaped_error[unknown]\ntests/integration/search/test_search_status_route_policy.py::test_policy_nonaffirmative_rollback_never_releases_on_escaped_error[unknown_incomplete]\ntests/integration/search/test_search_status_route_policy.py::test_policy_nonaffirmative_rollback_never_releases_on_escaped_error[committed_incomplete]\ntests/integration/search/test_search_status_route_policy.py::test_policy_nonaffirmative_rollback_never_releases_on_escaped_error[rollback_incomplete]\ntests/integration/search/test_search_status_route_policy.py::test_policy_nonaffirmative_rollback_never_releases_on_escaped_error[entry]\ntests/integration/search/test_search_status_route_policy.py::test_policy_nonaffirmative_rollback_never_releases_on_escaped_error[bind]\ntests/integration/search/test_search_status_route_policy.py::test_policy_issues_once_after_genuine_reservation_acknowledgment\ntests/integration/search/test_search_status_route_policy.py::test_policy_cancelled_callback_retains_exact_private_continuation_before_close\ntests/integration/search/test_search_status_route_policy.py::test_policy_completed_rollback_releases_exact_real_reservation_once_and_abandons\ntests/integration/search/test_search_status_route_policy.py::test_policy_genuine_denied_reservation_stops_before_route_and_release\ntests/integration/search/test_search_status_route_policy.py::test_policy_genuine_first_substitution_never_releases_arbitrary_identifier[request_id]\ntests/integration/search/test_search_status_route_policy.py::test_policy_genuine_first_substitution_never_releases_arbitrary_identifier[attempt_id]\ntests/integration/search/test_search_status_route_policy.py::test_policy_genuine_first_substitution_never_releases_arbitrary_identifier[reservation_id]\ntests/integration/search/test_search_status_route_policy.py::test_policy_genuine_first_substitution_never_releases_arbitrary_identifier[uuid]\ntests/integration/search/test_search_status_route_policy.py::test_policy_genuine_first_substitution_never_releases_arbitrary_identifier[duck]\ntests/integration/search/test_search_status_route_policy.py::test_policy_valid_substituted_pricing_fails_real_source_proof_before_insert\ntests/integration/search/test_search_status_route_policy.py::test_policy_real_release_failure_keeps_primary_and_only_opaque_secondary_note[write]\ntests/integration/search/test_search_status_route_policy.py::test_policy_real_release_failure_keeps_primary_and_only_opaque_secondary_note[commit]\ntests/integration/search/test_search_status_route_policy.py::test_policy_real_release_failure_keeps_primary_and_only_opaque_secondary_note[cancel]\ntests/integration/search/test_search_status_answer_path.py::test_genuine_policy_review_crosses_native_read_boundary\ntests/integration/search/test_search_status_answer_path.py::test_genuine_subject_projection_crosses_native_read_boundary\ntests/integration/search/test_search_status_answer_path.py::test_actual_dispatch_requires_acknowledged_first_pass\ntests/integration/search/test_search_status_answer_path.py::test_all_actual_two_pass_branches_forward_owned_receipt[answer]\ntests/integration/search/test_search_status_answer_path.py::test_all_actual_two_pass_branches_forward_owned_receipt[no_sources]\ntests/integration/search/test_search_status_answer_path.py::test_all_actual_two_pass_branches_forward_owned_receipt[bad_citation]\ntests/integration/search/test_search_status_answer_path.py::test_actual_source_validation_requires_settled_committed_ack\ntests/integration/search/test_search_status_answer_path.py::test_close_after_validation_commit_prevents_first_resolution\ntests/integration/search/test_search_status_answer_path.py::test_close_during_rejected_source_prevents_next_resolution\ntests/integration/search/test_search_status_answer_components.py::test_actual_factory_preserves_shared_status_receipt_and_attempt_graph\ntests/integration/search/test_search_status_answer_components.py::test_unregistered_real_registry_stops_actual_factory_before_reasoning\ntests/integration/search/test_search_status_answer_components.py::test_canonical_no_tool_body_produces_real_bound_redaction_row\ntests/integration/search/test_search_status_answer_components.py::test_redaction_commitment_mismatch_writes_no_receipt\ntests/integration/search/test_search_status_answer_components.py::test_native_privacy_id_does_not_supply_redaction_authority\ntests/integration/search/test_search_status_answer_components.py::test_real_attempt_rejects_missing_privacy_receipt_and_releases_unsent_reservation\ntests/integration/search/test_search_owned_route_entry_faults.py::test_owned_route_constructor_failure_observes_native_no_transaction\ntests/integration/search/test_search_owned_route_entry_faults.py::test_owned_route_partial_entry_recovers_before_owner_returns\ntests/integration/search/test_search_owned_route_entry_faults.py::test_owned_route_sql_fault_rolls_back_every_destructive_stage[provider_call_close]\ntests/integration/search/test_search_owned_route_entry_faults.py::test_owned_route_sql_fault_rolls_back_every_destructive_stage[reservation_release]\ntests/integration/search/test_search_owned_route_entry_faults.py::test_owned_route_sql_fault_rolls_back_every_destructive_stage[marker_delete]\ntests/integration/search/test_search_owned_route_entry_faults.py::test_owned_route_sql_fault_rolls_back_every_destructive_stage[index_delete]\ntests/integration/search/test_search_owned_route_entry_faults.py::test_owned_route_sql_fault_rolls_back_every_destructive_stage[canonical_delete]\ntests/integration/search/test_search_owned_route_entry_faults.py::test_owned_route_sql_fault_rolls_back_every_destructive_stage[current_cas]\ntests/integration/search/test_search_owned_route_entry_faults.py::test_owned_route_sql_fault_rolls_back_every_destructive_stage[outbox_insert]\ntests/integration/search/test_search_owned_route_entry_faults.py::test_owned_route_unknown_commit_retains_original_without_finish_or_replay\n\n=============================== warnings summary ===============================\n.venv/lib/python3.12/site-packages/langgraph/checkpoint/base/__init__.py:17\n  /Users/smishra9/Applications/funProj/Projec_TunTun/Project_TunTun/.worktrees/live-cloud-production-composition/.venv/lib/python3.12/site-packages/langgraph/checkpoint/base/__init__.py:17: LangChainPendingDeprecationWarning: The default value of `allowed_objects` will change in a future version. Pass an explicit value (e.g., allowed_objects='messages' or allowed_objects='core') to suppress this warning.\n    from langgraph.checkpoint.serde.jsonplus import JsonPlusSerializer\n\n-- Docs: https://docs.pytest.org/en/stable/how-to/capture-warnings.html\n73 tests collected in 1.29s\n"
+    }
+  ],
+  "collected_nodes": [
+    "tests/integration/search/test_search_owned_route_entry_faults.py::test_owned_route_factory_failure_abandons_only_unnoted_attempt",
+    "tests/integration/search/test_search_owned_route_empty_released.py::test_owned_empty_route_is_read_only_and_fully_released[never_started]",
+    "tests/integration/search/test_search_owned_route_empty_released.py::test_owned_empty_route_is_read_only_and_fully_released[rolled_back_start]",
+    "tests/integration/search/test_search_owned_route_empty_released.py::test_owned_empty_route_is_read_only_and_fully_released[deciding]",
+    "tests/integration/search/test_search_owned_route_empty_released.py::test_owned_already_released_unsent_route_removes_only_owned_sources[False]",
+    "tests/integration/search/test_search_owned_route_empty_released.py::test_owned_already_released_unsent_route_removes_only_owned_sources[True]",
+    "tests/integration/search/test_search_owned_route_empty_released.py::test_owned_no_cursor_orphan_receipt_rejects_empty_capture[never_started]",
+    "tests/integration/search/test_search_owned_route_empty_released.py::test_owned_no_cursor_orphan_receipt_rejects_empty_capture[rolled_back_start]",
+    "tests/integration/search/test_search_route_persistence.py::test_route_attempt_survives_read_reopen_and_drives_real_consume",
+    "tests/integration/search/test_search_route_persistence.py::test_turn_lifecycle_releases_real_unsent_route_and_preserves_status_integrity[False]",
+    "tests/integration/search/test_search_route_persistence.py::test_turn_lifecycle_releases_real_unsent_route_and_preserves_status_integrity[True]",
+    "tests/integration/search/test_search_route_persistence.py::test_turn_lifecycle_reconciles_real_in_flight_route_without_unsent_release",
+    "tests/integration/search/test_search_route_persistence.py::test_persist_rejects_route_budget_attempt_mismatch",
+    "tests/integration/search/test_search_route_persistence.py::test_consume_rejects_invalid_time_before_real_mutation[naive]",
+    "tests/integration/search/test_search_route_persistence.py::test_consume_rejects_invalid_time_before_real_mutation[expired]",
+    "tests/integration/search/test_search_route_closing_capture_faults.py::test_route_and_start_closing_retains_database_until_exact_child_exits[route_committed_read_exit_closing]",
+    "tests/integration/search/test_search_route_closing_capture_faults.py::test_route_and_start_closing_retains_database_until_exact_child_exits[route_rolled_back_superseded]",
+    "tests/integration/search/test_search_route_closing_capture_faults.py::test_route_and_start_closing_retains_database_until_exact_child_exits[route_rolled_back_closing]",
+    "tests/integration/search/test_search_route_closing_capture_faults.py::test_route_and_start_closing_retains_database_until_exact_child_exits[route_committed_closing]",
+    "tests/integration/search/test_search_route_closing_capture_faults.py::test_route_and_start_closing_retains_database_until_exact_child_exits[start_close_between_lookups]",
+    "tests/integration/search/test_search_owned_route_entry_faults.py::test_unowned_indexed_route_callers_fail_closed_without_mutation[direct_helper]",
+    "tests/integration/search/test_search_owned_route_entry_faults.py::test_unowned_indexed_route_callers_fail_closed_without_mutation[turn_lifecycle]",
+    "tests/integration/search/test_search_owned_route_entry_faults.py::test_unowned_indexed_route_callers_fail_closed_without_mutation[subject_purpose]",
+    "tests/integration/search/test_search_owned_route_entry_faults.py::test_unowned_mixed_selected_set_rejects_before_first_financial_mutation",
+    "tests/integration/search/test_search_owned_route_entry_faults.py::test_unowned_route_guard_rejects_incomplete_status_proof_without_mutation[missing_index]",
+    "tests/integration/search/test_search_owned_route_entry_faults.py::test_unowned_route_guard_rejects_incomplete_status_proof_without_mutation[incomplete_coverage]",
+    "tests/integration/search/test_search_owned_route_entry_faults.py::test_privacy_revoke_rolls_back_real_earlier_deletes_on_indexed_route_guard",
+    "tests/integration/search/test_search_status_route_policy.py::test_policy_closed_owner_blocks_release_despite_real_complete_rollback",
+    "tests/integration/search/test_search_status_route_policy.py::test_policy_nonaffirmative_rollback_never_releases_on_escaped_error[committed]",
+    "tests/integration/search/test_search_status_route_policy.py::test_policy_nonaffirmative_rollback_never_releases_on_escaped_error[unknown]",
+    "tests/integration/search/test_search_status_route_policy.py::test_policy_nonaffirmative_rollback_never_releases_on_escaped_error[unknown_incomplete]",
+    "tests/integration/search/test_search_status_route_policy.py::test_policy_nonaffirmative_rollback_never_releases_on_escaped_error[committed_incomplete]",
+    "tests/integration/search/test_search_status_route_policy.py::test_policy_nonaffirmative_rollback_never_releases_on_escaped_error[rollback_incomplete]",
+    "tests/integration/search/test_search_status_route_policy.py::test_policy_nonaffirmative_rollback_never_releases_on_escaped_error[entry]",
+    "tests/integration/search/test_search_status_route_policy.py::test_policy_nonaffirmative_rollback_never_releases_on_escaped_error[bind]",
+    "tests/integration/search/test_search_status_route_policy.py::test_policy_issues_once_after_genuine_reservation_acknowledgment",
+    "tests/integration/search/test_search_status_route_policy.py::test_policy_cancelled_callback_retains_exact_private_continuation_before_close",
+    "tests/integration/search/test_search_status_route_policy.py::test_policy_completed_rollback_releases_exact_real_reservation_once_and_abandons",
+    "tests/integration/search/test_search_status_route_policy.py::test_policy_genuine_denied_reservation_stops_before_route_and_release",
+    "tests/integration/search/test_search_status_route_policy.py::test_policy_genuine_first_substitution_never_releases_arbitrary_identifier[request_id]",
+    "tests/integration/search/test_search_status_route_policy.py::test_policy_genuine_first_substitution_never_releases_arbitrary_identifier[attempt_id]",
+    "tests/integration/search/test_search_status_route_policy.py::test_policy_genuine_first_substitution_never_releases_arbitrary_identifier[reservation_id]",
+    "tests/integration/search/test_search_status_route_policy.py::test_policy_genuine_first_substitution_never_releases_arbitrary_identifier[uuid]",
+    "tests/integration/search/test_search_status_route_policy.py::test_policy_genuine_first_substitution_never_releases_arbitrary_identifier[duck]",
+    "tests/integration/search/test_search_status_route_policy.py::test_policy_valid_substituted_pricing_fails_real_source_proof_before_insert",
+    "tests/integration/search/test_search_status_route_policy.py::test_policy_real_release_failure_keeps_primary_and_only_opaque_secondary_note[write]",
+    "tests/integration/search/test_search_status_route_policy.py::test_policy_real_release_failure_keeps_primary_and_only_opaque_secondary_note[commit]",
+    "tests/integration/search/test_search_status_route_policy.py::test_policy_real_release_failure_keeps_primary_and_only_opaque_secondary_note[cancel]",
+    "tests/integration/search/test_search_status_answer_path.py::test_genuine_policy_review_crosses_native_read_boundary",
+    "tests/integration/search/test_search_status_answer_path.py::test_genuine_subject_projection_crosses_native_read_boundary",
+    "tests/integration/search/test_search_status_answer_path.py::test_actual_dispatch_requires_acknowledged_first_pass",
+    "tests/integration/search/test_search_status_answer_path.py::test_all_actual_two_pass_branches_forward_owned_receipt[answer]",
+    "tests/integration/search/test_search_status_answer_path.py::test_all_actual_two_pass_branches_forward_owned_receipt[no_sources]",
+    "tests/integration/search/test_search_status_answer_path.py::test_all_actual_two_pass_branches_forward_owned_receipt[bad_citation]",
+    "tests/integration/search/test_search_status_answer_path.py::test_actual_source_validation_requires_settled_committed_ack",
+    "tests/integration/search/test_search_status_answer_path.py::test_close_after_validation_commit_prevents_first_resolution",
+    "tests/integration/search/test_search_status_answer_path.py::test_close_during_rejected_source_prevents_next_resolution",
+    "tests/integration/search/test_search_status_answer_components.py::test_actual_factory_preserves_shared_status_receipt_and_attempt_graph",
+    "tests/integration/search/test_search_status_answer_components.py::test_unregistered_real_registry_stops_actual_factory_before_reasoning",
+    "tests/integration/search/test_search_status_answer_components.py::test_canonical_no_tool_body_produces_real_bound_redaction_row",
+    "tests/integration/search/test_search_status_answer_components.py::test_redaction_commitment_mismatch_writes_no_receipt",
+    "tests/integration/search/test_search_status_answer_components.py::test_native_privacy_id_does_not_supply_redaction_authority",
+    "tests/integration/search/test_search_status_answer_components.py::test_real_attempt_rejects_missing_privacy_receipt_and_releases_unsent_reservation",
+    "tests/integration/search/test_search_owned_route_entry_faults.py::test_owned_route_constructor_failure_observes_native_no_transaction",
+    "tests/integration/search/test_search_owned_route_entry_faults.py::test_owned_route_partial_entry_recovers_before_owner_returns",
+    "tests/integration/search/test_search_owned_route_entry_faults.py::test_owned_route_sql_fault_rolls_back_every_destructive_stage[provider_call_close]",
+    "tests/integration/search/test_search_owned_route_entry_faults.py::test_owned_route_sql_fault_rolls_back_every_destructive_stage[reservation_release]",
+    "tests/integration/search/test_search_owned_route_entry_faults.py::test_owned_route_sql_fault_rolls_back_every_destructive_stage[marker_delete]",
+    "tests/integration/search/test_search_owned_route_entry_faults.py::test_owned_route_sql_fault_rolls_back_every_destructive_stage[index_delete]",
+    "tests/integration/search/test_search_owned_route_entry_faults.py::test_owned_route_sql_fault_rolls_back_every_destructive_stage[canonical_delete]",
+    "tests/integration/search/test_search_owned_route_entry_faults.py::test_owned_route_sql_fault_rolls_back_every_destructive_stage[current_cas]",
+    "tests/integration/search/test_search_owned_route_entry_faults.py::test_owned_route_sql_fault_rolls_back_every_destructive_stage[outbox_insert]",
+    "tests/integration/search/test_search_owned_route_entry_faults.py::test_owned_route_unknown_commit_retains_original_without_finish_or_replay"
+  ],
+  "scope": "Actual retained UNKNOWN refusal containment plus72 regression controls; no positive production cleanup, phase, home or release acceptance."
+}

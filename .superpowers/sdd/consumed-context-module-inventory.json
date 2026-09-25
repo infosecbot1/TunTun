@@ -1,0 +1,10 @@
+{
+  "basis": "Static AST e9fecf and focused/combined native passed for accepted selector only; no fullmodule runtime claim",
+  "result": {
+    "chunk_id": "e9fecf",
+    "wall_time_seconds": 0.327374459,
+    "exit_code": 0,
+    "original_token_count": 311,
+    "output": "{\n  \"definitions\": 8,\n  \"cases\": 10,\n  \"rows\": [\n    {\n      \"name\": \"test_direct_enrollment_cannot_leave_a_real_staged_approval_pending\",\n      \"cases\": 1,\n      \"accepted_fixture\": false\n    },\n    {\n      \"name\": \"test_direct_cancellation_cannot_bypass_a_real_staged_approval\",\n      \"cases\": 1,\n      \"accepted_fixture\": false\n    },\n    {\n      \"name\": \"test_public_enrollment_request_rejects_real_consumed_context_for_staged_action\",\n      \"cases\": 2,\n      \"accepted_fixture\": true\n    },\n    {\n      \"name\": \"test_direct_enrollment_fails_closed_when_modern_action_table_is_missing\",\n      \"cases\": 1,\n      \"accepted_fixture\": false\n    },\n    {\n      \"name\": \"test_public_enrollment_preserves_real_sql_unstaged_row_absence\",\n      \"cases\": 1,\n      \"accepted_fixture\": false\n    },\n    {\n      \"name\": \"test_real_prepared_replay_rejects_missing_or_bad_original_decision\",\n      \"cases\": 2,\n      \"accepted_fixture\": false\n    },\n    {\n      \"name\": \"test_real_prepared_replay_rejects_validly_signed_wrong_original_grant\",\n      \"cases\": 1,\n      \"accepted_fixture\": false\n    },\n    {\n      \"name\": \"test_real_prepared_replay_preserves_authenticated_marker_zero_legacy\",\n      \"cases\": 1,\n      \"accepted_fixture\": false\n    }\n  ]\n}\n"
+  }
+}

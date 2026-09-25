@@ -1,0 +1,23 @@
+{
+  "red": {
+    "chunk_id": "fe97ca",
+    "wall_time_seconds": 0.245983208,
+    "exit_code": 1,
+    "original_token_count": 77,
+    "output": "Traceback (most recent call last):\n  File \"/private/tmp/tuntun-views-concurrency.dzudZp/verify-deadline.py\", line 10, in <module>\n    assert new.args.args[0].arg==\"lockout_case\",\"legacy unowned fixture remains\"\n           ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^\nAssertionError: legacy unowned fixture remains\n"
+  },
+  "initialFormatFailure": {
+    "chunk_id": "d6f1c6",
+    "wall_time_seconds": 0.351336625,
+    "exit_code": 1,
+    "original_token_count": 93,
+    "output": "PASS: exact deadline proposal; original SQL/parser/filter/pre-exit wrapper/2s gate/clock/PermissionError; one owned child/settlement; unchanged neighbors\nAll checks passed!\nunformatted: File would be reformatted\n    --> tests/integration/storage/test_owner_approval_views.py:1724:1\n     |\n1723 |\n1724 +\n1725 | @pytest.mark.parametrize(\n     |\n\n1 file would be reformatted\n"
+  },
+  "green": {
+    "chunk_id": "c21bf6",
+    "wall_time_seconds": 0.405204958,
+    "exit_code": 0,
+    "original_token_count": 85,
+    "output": "1 file reformatted\nPASS: exact deadline proposal; original SQL/parser/filter/pre-exit wrapper/2s gate/clock/PermissionError; one owned child/settlement; unchanged neighbors\nAll checks passed!\n1 file already formatted\n28a5309cec3ad56b6e14884edcc19a3e6758fa6d042b2cca6c511ca4b7e2e785  tests/integration/storage/test_owner_approval_views.py\n"
+  }
+}

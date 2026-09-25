@@ -1,0 +1,125 @@
+--- /private/tmp/tuntun-views-concurrency.dzudZp/deadline-before.py	2026-09-25 11:21:23
++++ tests/integration/storage/test_owner_approval_views.py	2026-09-25 11:22:11
+@@ -1613,11 +1613,31 @@
+     require_owner_observation(case.custody)
+ 
+ 
++@pytest.mark.parametrize(
++    "lockout_case",
++    ["guest_identity_services_only_inputs"],
++    indirect=True,
++)
+ async def test_full_projected_pending_deadline_gates_empty_filtered_publication(
+-    migrated_database: Any,
++    lockout_case: Any,
+     monkeypatch: pytest.MonkeyPatch,
+ ) -> None:
+-    async with _owner_memory_runtime(migrated_database) as h:
++    case = lockout_case
++
++    async def exercise() -> None:
++        h = await _accepted_owner_memory_harness(case)
++
++        # Fetch the same setup-persisted scalar before reader launch. The later
++        # reader is read-only and no writer can change this proposal deadline.
++        deadline = await lockout_support._canonical_sql(
++            case.factory,
++            lambda tx: tx.exec_driver_sql(
++                "SELECT expires_at FROM memory_proposals WHERE proposal_id=?",
++                (str(h.proposal_id),),
++            ).scalar_one(),
++        )
++        boundary = parse_utc_storage(deadline)
++
+         entered = asyncio.Event()
+         release = asyncio.Event()
+         original_exit = AsyncUnitOfWork.__aexit__
+@@ -1633,33 +1653,73 @@
+ 
+         monkeypatch.setattr(AsyncUnitOfWork, "__aexit__", gated_exit)
+         task: asyncio.Task[Any] | None = None
+-        handled: set[asyncio.Task[Any]] = set()
++        controller_error: BaseException | None = None
++        operation_error: BaseException | None = None
++        settlement_error: BaseException | None = None
+         try:
+-            task = asyncio.create_task(
++            task = lockout_support._tracked_worker(
++                h.factory,
+                 _reader(h).approvals(
+                     h.context,
+                     ApprovalFilter(state="approved", kind="provider"),
+-                )
++                ),
+             )
+             await asyncio.wait_for(entered.wait(), 2)
+             # The filtered page is empty, but the excluded pending child deadline
+             # belongs to the full projected publication boundary.
+-            with h.database.engine.connect() as tx:
+-                deadline = tx.exec_driver_sql(
+-                    "SELECT expires_at FROM memory_proposals WHERE proposal_id=?",
+-                    (str(h.proposal_id),),
+-                ).scalar_one()
+-            boundary = parse_utc_storage(deadline)
+             monkeypatch.setattr(h.clock, "now", lambda: boundary)
+             release.set()
+-            try:
+-                with pytest.raises(PermissionError):
+-                    await task
+-            finally:
+-                handled.add(task)
++            # Observe completion without cancelling the reader on controller
++            # interruption. The outer canonical wait retains its ten-second bound.
++            await asyncio.wait((task,))
++        except BaseException as error:
++            controller_error = error
+         finally:
+             release.set()
+-            await _finish_pending_tasks(task, handled=handled)
++            if task is not None:
++                try:
++                    await lockout_support._settle_worker(
++                        h.factory,
++                        task,
++                        release,
++                        controller_error,
++                    )
++                except BaseException as error:
++                    settlement_error = error
++                if task.done():
++                    try:
++                        task.result()
++                    except BaseException as error:
++                        operation_error = error
++
++        primary = controller_error
++        for phase, error in (
++            ("controller", controller_error),
++            ("operation", operation_error),
++            ("settlement", settlement_error),
++        ):
++            if error is None:
++                continue
++            case.custody["diagnostics"].append(error)
++            if phase == "operation" and isinstance(error, PermissionError):
++                continue
++            if primary is None:
++                primary = error
++            elif error is not primary:
++                lockout_support._cleanup_note(
++                    primary,
++                    f"projected_deadline_{phase}_secondary:{type(error).__name__}",
++                )
++        if primary is not None:
++            raise primary.with_traceback(primary.__traceback__)
++
++        assert task is not None and task.done()
++        with pytest.raises(PermissionError):
++            if operation_error is not None:
++                raise operation_error.with_traceback(operation_error.__traceback__)
++
++    await lockout_support._canonical_await(case.factory, exercise())
++    require_owner_observation(case.custody)
+ 
+ 
+ @pytest.mark.parametrize(

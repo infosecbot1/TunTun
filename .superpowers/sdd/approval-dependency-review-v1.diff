@@ -1,0 +1,252 @@
+# Exact dependency repair beforecopy-relative packet; no Git range.
+--- .superpowers/sdd/approval-dependency-before/apps/core/src/tuntun_core/services/auth/owner_passkeys.py	2026-09-21 21:28:21
++++ apps/core/src/tuntun_core/services/auth/owner_passkeys.py	2026-09-21 21:31:19
+@@ -9,7 +9,7 @@
+ from collections.abc import Mapping
+ from dataclasses import dataclass, replace
+ from datetime import UTC, datetime, timedelta
+-from typing import TYPE_CHECKING, Any, Protocol, cast
++from typing import Any, Protocol, cast
+ from uuid import UUID, uuid4
+ 
+ from sqlalchemy.exc import IntegrityError
+@@ -65,9 +65,6 @@
+ from tuntun_core.services.storage_time import parse_utc_storage, utc_storage
+ from tuntun_core.services.transactions.protocols import UnitOfWorkProtocol
+ 
+-if TYPE_CHECKING:
+-    from tuntun_core.adapters.sqlcipher.async_unit_of_work import AsyncUnitOfWorkFactory
+-
+ _CEREMONY_SECONDS = 120
+ _LOOPBACK_IDLE_SECONDS = 15 * 60
+ _LOOPBACK_ABSOLUTE_SECONDS = 8 * 60 * 60
+@@ -360,7 +357,7 @@
+             await uow.commit()
+             return current.principal
+ 
+-    def require_uow_factory(self, factory: AsyncUnitOfWorkFactory) -> None:
++    def require_uow_factory(self, factory: object) -> None:
+         if factory is not self._uow_factory:
+             raise TypeError("owner_privacy_factory_mismatch")
+ 
+
+--- .superpowers/sdd/approval-dependency-before/apps/core/src/tuntun_core/services/privacy/reconciliation_boundary.py	2026-09-21 21:28:21
++++ apps/core/src/tuntun_core/services/privacy/reconciliation_boundary.py	2026-09-21 21:31:20
+@@ -8,7 +8,6 @@
+ from typing import TYPE_CHECKING
+ from uuid import UUID
+ 
+-from tuntun_core.adapters.sqlcipher.async_unit_of_work import AsyncUnitOfWorkFactory
+ from tuntun_core.services.budget.guard import BudgetGuard
+ from tuntun_core.services.budget.reconciler import ExpiredBudgetReconciler
+ from tuntun_core.services.privacy.authority_store import (
+@@ -120,7 +119,7 @@
+         authority: PrivacyAuthorityStore,
+         tracker: PrivacyOperationTracker,
+         guard: BudgetGuard,
+-        uow_factory: AsyncUnitOfWorkFactory,
++        uow_factory: object,
+     ) -> None:
+         if key is not _BOUNDARY_KEY:
+             raise TypeError("privacy_reconciliation_boundary_private")
+@@ -182,8 +181,11 @@
+             raise RuntimeError("privacy_reconciliation_boundary_invalid")
+ 
+     def _require_graph(self) -> None:
++        from tuntun_core.bootstrap.container import CoreContainer
++
+         self._sealed()
+         core = self._core
++        CoreContainer.require_sqlcipher_factory_binding(core, self._uow_factory)
+         tracker = self._tracker
+         authority = self._authority
+         if (
+@@ -206,7 +208,6 @@
+             or core.provider_gateway._budget is not self._guard
+             or type(core.provider_call_repository) is not ProviderCallRepository
+             or core.provider_gateway.calls is not core.provider_call_repository
+-            or type(self._uow_factory) is not AsyncUnitOfWorkFactory
+             or core.sqlcipher_uow_factory is not self._uow_factory
+             or self._guard._uow_factory is not self._uow_factory
+             or core.provider_call_repository.uow_factory is not self._uow_factory
+@@ -330,7 +331,7 @@
+     _tracker: PrivacyOperationTracker
+     _reconciler: ExpiredBudgetReconciler
+     _guard: BudgetGuard
+-    _uow_factory: AsyncUnitOfWorkFactory
++    _uow_factory: object
+     _identity: ClosedGlobalQuiescenceProof
+ 
+     def __init__(
+@@ -344,7 +345,7 @@
+         tracker: PrivacyOperationTracker,
+         reconciler: ExpiredBudgetReconciler,
+         guard: BudgetGuard,
+-        uow_factory: AsyncUnitOfWorkFactory,
++        uow_factory: object,
+     ) -> None:
+         if key is not _PROOF_KEY:
+             raise TypeError("privacy_global_proof_private")
+
+--- .superpowers/sdd/approval-dependency-before/apps/core/src/tuntun_core/bootstrap/container.py	2026-09-21 21:28:22
++++ apps/core/src/tuntun_core/bootstrap/container.py	2026-09-21 21:31:20
+@@ -1199,6 +1199,15 @@
+         "operations",
+     )
+ 
++    def require_sqlcipher_factory_binding(self, factory: object) -> None:
++        """Require this production core's exact current transaction owner."""
++        if (
++            type(self) is not CoreContainer
++            or type(factory) is not AsyncUnitOfWorkFactory
++            or self.sqlcipher_uow_factory is not factory
++        ):
++            raise RuntimeError("privacy_reconciliation_composition_invalid")
++
+     def __init__(
+         self,
+         *,
+
+--- .superpowers/sdd/approval-dependency-before/tests/unit/privacy/test_reconciliation_boundary.py	2026-09-21 21:28:23
++++ tests/unit/privacy/test_reconciliation_boundary.py	2026-09-21 21:31:52
+@@ -5,12 +5,15 @@
+ from dataclasses import replace
+ from datetime import UTC, datetime
+ from pathlib import Path
++from types import SimpleNamespace
+ from typing import Any
+ from uuid import UUID, uuid4
+ 
+ import pytest
+ import pytest_asyncio
+ from tuntun_contracts.privacy import PrivacyActivation
++from tuntun_core.adapters.sqlcipher.async_unit_of_work import AsyncUnitOfWorkFactory
++from tuntun_core.bootstrap.container import CoreContainer
+ from tuntun_core.services.privacy.authority_store import (
+     PrivacyAuthorityObservation,
+     PrivacyAuthorityStore,
+@@ -27,7 +30,100 @@
+ from tests.integration.privacy.global_reconciliation_support import NativeCase, make_native_case
+ 
+ pytest_plugins = ("tests.fixtures.provider_routes", "tests.fixtures.budget")
++
++
++@pytest.mark.asyncio
++@pytest.mark.parametrize("replacement", ["duck", "subclass"])
++@pytest.mark.parametrize("check", ["scope", "proof"])
++async def test_current_graph_rejects_substituted_core_even_with_virtual_noop(
++    case: NativeCase,
++    replacement: str,
++    check: str,
++) -> None:
++    observed = case.authority.state_snapshot()
++    scope = case.boundary.issue_scope(
++        target=_job(generation=observed.generation),
++        observation=observed,
++        deadline=asyncio.get_running_loop().time() + 30,
++    )
++    proof = await case.boundary.budget_proof(scope)
++    original = case.boundary._core
++
++    class Derived(CoreContainer):
++        def require_sqlcipher_factory_binding(self, factory: object) -> None:
++            pass
++
++    if replacement == "duck":
++        substitute = SimpleNamespace(
++            **{name: getattr(original, name) for name in CoreContainer.__slots__}
++        )
++        substitute.require_sqlcipher_factory_binding = lambda factory: None
++    else:
++        substitute = object.__new__(Derived)
++        for name in CoreContainer.__slots__:
++            setattr(substitute, name, getattr(original, name))
++    case.boundary._core = substitute
++    try:
++        with pytest.raises(RuntimeError, match="privacy_reconciliation_composition_invalid"):
++            if check == "scope":
++                case.boundary.require_current(scope)
++            else:
++                proof.require_current(reconciler=case.reconciler)
++    finally:
++        case.boundary._core = original
++    case.boundary.require_current(scope)
++    proof.require_current(reconciler=case.reconciler)
++
++
++@pytest.mark.asyncio
++@pytest.mark.parametrize("owner", ["all_duck", "core", "guard", "repository", "reconciler"])
++async def test_current_graph_preserves_exact_factory_and_every_owner_identity(
++    case: NativeCase,
++    owner: str,
++) -> None:
++    observed = case.authority.state_snapshot()
++    scope = case.boundary.issue_scope(
++        target=_job(generation=observed.generation),
++        observation=observed,
++        deadline=asyncio.get_running_loop().time() + 30,
++    )
++    proof = await case.boundary.budget_proof(scope)
++    original = case.core.sqlcipher_uow_factory
++    foreign = AsyncUnitOfWorkFactory(original._engine)
++    holders = {
++        "core": (case.core, "sqlcipher_uow_factory"),
++        "guard": (case.core.budget_guard, "_uow_factory"),
++        "repository": (case.core.provider_call_repository, "_uow_factory"),
++        "reconciler": (case.reconciler, "_uow_factory"),
++        "boundary": (case.boundary, "_uow_factory"),
++        "proof": (proof, "_uow_factory"),
++    }
++    selected = tuple(holders.values()) if owner == "all_duck" else (holders[owner],)
++    changed = []
++    try:
++        substitute = (lambda: original()) if owner == "all_duck" else foreign
++        for obj, attr in selected:
++            previous = getattr(obj, attr)
++            object.__setattr__(obj, attr, substitute)
++            changed.append((obj, attr, previous))
++        with pytest.raises(RuntimeError, match="privacy_reconciliation_composition_invalid"):
++            case.boundary.require_current(scope)
++        with pytest.raises(RuntimeError, match="privacy_reconciliation_composition_invalid"):
++            proof.require_current(reconciler=case.reconciler)
++    finally:
++        for obj, attr, value in reversed(changed):
++            object.__setattr__(obj, attr, value)
++        await foreign.aclose()
++    case.boundary.require_current(scope)
++    proof.require_current(reconciler=case.reconciler)
+ 
++
++def test_exact_core_slots_disallow_instance_checker_override(case: NativeCase) -> None:
++    assert type(case.core) is CoreContainer
++    with pytest.raises(AttributeError):
++        case.core.require_sqlcipher_factory_binding = lambda factory: None
++
++
+ NOW = datetime(2026, 8, 27, 1, 2, 3, 4, tzinfo=UTC)
+ 
+ 
+
+--- .superpowers/sdd/approval-dependency-before/tests/integration/storage/test_production_owner_passkeys.py	2026-09-21 21:28:24
++++ tests/integration/storage/test_production_owner_passkeys.py	2026-09-21 21:30:20
+@@ -446,6 +446,20 @@
+             "(admin_session_id,credential_id,credential_version,created_at) VALUES (?,?,1,?)",
+             (str(principal.admin_session_id), str(_uuid(9403)), utc_storage(_NOW)),
+         )
++
++
++async def test_owner_passkey_factory_identity_binding_is_exact(migrated_database: Any) -> None:
++    factory = AsyncUnitOfWorkFactory(migrated_database.engine, owner_auth_repository_facades())
++    foreign = AsyncUnitOfWorkFactory(migrated_database.engine, owner_auth_repository_facades())
++    try:
++        service = _owner_service(factory, None)
++        service.require_uow_factory(factory)
++        for other in (foreign, lambda: factory(), object()):
++            with pytest.raises(TypeError, match="^owner_privacy_factory_mismatch$"):
++                service.require_uow_factory(other)
++    finally:
++        await foreign.aclose()
++        await factory.aclose()
+ 
+ 
+ async def test_owner_mutation_authority_uses_caller_uow_and_leaves_rollback_available(

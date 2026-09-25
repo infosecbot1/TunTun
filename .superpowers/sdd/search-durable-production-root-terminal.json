@@ -1,0 +1,180 @@
+[
+  {
+    "command": "PYTHONDONTWRITEBYTECODE=1 .venv/bin/python -c '\nimport os, signal, subprocess, sys\ndisk = os.statvfs(\".\")\nif disk.f_bavail * disk.f_frsize < 512 * 1024 * 1024:\n    raise SystemExit(\"insufficient scratch space: test not launched\")\ndef interrupted(signum, frame):\n    raise KeyboardInterrupt\nsignal.signal(signal.SIGTERM, interrupted)\nchild_env = dict(os.environ, TMPDIR=\"/private/tmp\", PYTHONDONTWRITEBYTECODE=\"1\")\nchild = subprocess.Popen(sys.argv[1:], start_new_session=True, env=child_env)\ntry:\n    result = child.wait(timeout=180)\nexcept BaseException:\n    try:\n        os.killpg(child.pid, signal.SIGKILL)\n    except ProcessLookupError:\n        pass\n    child.wait(timeout=10)\n    raise\nraise SystemExit(result)\n' .venv/bin/pytest -p no:cacheprovider -q -x --tb=short tests/integration/search/test_search_durable_subject_binding_baseline.py",
+    "chunk_id": "6e1e31",
+    "wall_time_seconds": 1.000970917,
+    "session_id": 33021,
+    "original_token_count": 0,
+    "output": ""
+  },
+  {
+    "chunk_id": "4c10a2",
+    "wall_time_seconds": 0.000005709,
+    "exit_code": 1,
+    "original_token_count": 401,
+    "output": "F\n=================================== FAILURES ===================================\n___ test_genuine_preroute_current_without_subject_linkage_is_not_projectable ___\ntests/integration/search/test_search_durable_subject_binding_baseline.py:103: in test_genuine_preroute_current_without_subject_linkage_is_not_projectable\n    with pytest.raises(PermissionError, match=\"^search_operation_subject_unavailable$\"):\n         ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^\nE   Failed: DID NOT RAISE <class 'PermissionError'>\n=============================== warnings summary ===============================\n.venv/lib/python3.12/site-packages/langgraph/checkpoint/base/__init__.py:17\n  /Users/smishra9/Applications/funProj/Projec_TunTun/Project_TunTun/.worktrees/live-cloud-production-composition/.venv/lib/python3.12/site-packages/langgraph/checkpoint/base/__init__.py:17: LangChainPendingDeprecationWarning: The default value of `allowed_objects` will change in a future version. Pass an explicit value (e.g., allowed_objects='messages' or allowed_objects='core') to suppress this warning.\n    from langgraph.checkpoint.serde.jsonplus import JsonPlusSerializer\n\n-- Docs: https://docs.pytest.org/en/stable/how-to/capture-warnings.html\n=========================== short test summary info ============================\nFAILED tests/integration/search/test_search_durable_subject_binding_baseline.py::test_genuine_preroute_current_without_subject_linkage_is_not_projectable\n!!!!!!!!!!!!!!!!!!!!!!!!!! stopping after 1 failures !!!!!!!!!!!!!!!!!!!!!!!!!!!\n1 failed, 1 warning in 1.21s\n"
+  },
+  {
+    "command": ".venv/bin/ruff format --no-cache tests/integration/search/test_search_durable_subject_binding.py tests/integration/search/test_search_subject_binding_migration.py",
+    "chunk_id": "6f9d91",
+    "wall_time_seconds": 0.275487666,
+    "exit_code": 0,
+    "original_token_count": 5,
+    "output": "2 files reformatted\n"
+  },
+  {
+    "command": ".venv/bin/ruff check --no-cache --fix --select I tests/integration/search/test_search_durable_subject_binding.py tests/integration/search/test_search_subject_binding_migration.py",
+    "chunk_id": "a90533",
+    "wall_time_seconds": 0.185658334,
+    "exit_code": 0,
+    "original_token_count": 10,
+    "output": "Found 1 error (1 fixed, 0 remaining).\n"
+  },
+  {
+    "command": ".venv/bin/ruff check --no-cache tests/integration/search/test_search_durable_subject_binding.py tests/integration/search/test_search_subject_binding_migration.py",
+    "chunk_id": "dde670",
+    "wall_time_seconds": 0.224226333,
+    "exit_code": 1,
+    "original_token_count": 210,
+    "output": "E501 Line too long (102 > 100)\n   --> tests/integration/search/test_search_durable_subject_binding.py:278:101\n    |\n276 |         def revoke_subject(tx):\n277 |             tx.exec_driver_sql(\n278 |                 \"UPDATE subjects SET authority_generation=authority_generation+1,active=0 WHERE id=?\",\n    |                                                                                                     ^^\n279 |                 (str(c.adult.id),),\n280 |             )\n    |\n\nB023 Function definition does not bind loop variable `sql`\n   --> tests/integration/search/test_search_subject_binding_migration.py:340:32\n    |\n339 |         def forbidden(tx: UnitOfWork) -> None:\n340 |             tx.exec_driver_sql(sql)\n    |                                ^^^\n341 |\n342 |         with pytest.raises(IntegrityError):\n    |\n\nFound 2 errors.\n"
+  },
+  {
+    "command": "PYTHONDONTWRITEBYTECODE=1 .venv/bin/python -c '\nimport os, signal, subprocess, sys\ndisk = os.statvfs(\".\")\nif disk.f_bavail * disk.f_frsize < 512 * 1024 * 1024:\n    raise SystemExit(\"insufficient scratch space: test not launched\")\ndef interrupted(signum, frame):\n    raise KeyboardInterrupt\nsignal.signal(signal.SIGTERM, interrupted)\nchild_env = dict(os.environ, TMPDIR=\"/private/tmp\", PYTHONDONTWRITEBYTECODE=\"1\")\nchild = subprocess.Popen(sys.argv[1:], start_new_session=True, env=child_env)\ntry:\n    result = child.wait(timeout=180)\nexcept BaseException:\n    try:\n        os.killpg(child.pid, signal.SIGKILL)\n    except ProcessLookupError:\n        pass\n    child.wait(timeout=10)\n    raise\nraise SystemExit(result)\n' .venv/bin/pytest -p no:cacheprovider -q -x --tb=short tests/integration/search/test_search_durable_subject_binding_baseline.py tests/integration/search/test_search_durable_subject_binding.py tests/integration/search/test_search_subject_binding_migration.py",
+    "chunk_id": "b0b28f",
+    "wall_time_seconds": 1.001939875,
+    "session_id": 61659,
+    "original_token_count": 0,
+    "output": ""
+  },
+  {
+    "chunk_id": "b465ba",
+    "wall_time_seconds": 3.8705225,
+    "exit_code": 0,
+    "original_token_count": 205,
+    "output": "..............................                                           [100%]\n=============================== warnings summary ===============================\n.venv/lib/python3.12/site-packages/langgraph/checkpoint/base/__init__.py:17\n  /Users/smishra9/Applications/funProj/Projec_TunTun/Project_TunTun/.worktrees/live-cloud-production-composition/.venv/lib/python3.12/site-packages/langgraph/checkpoint/base/__init__.py:17: LangChainPendingDeprecationWarning: The default value of `allowed_objects` will change in a future version. Pass an explicit value (e.g., allowed_objects='messages' or allowed_objects='core') to suppress this warning.\n    from langgraph.checkpoint.serde.jsonplus import JsonPlusSerializer\n\n-- Docs: https://docs.pytest.org/en/stable/how-to/capture-warnings.html\n30 passed, 1 warning in 10.62s\n"
+  },
+  {
+    "command": ".venv/bin/ruff check --no-cache apps/core/migrations/versions/0025_search_operation_subject_binding.py apps/core/src/tuntun_core/adapters/sqlcipher/search_subject_bindings.py apps/core/src/tuntun_core/adapters/sqlcipher/search_status_repository.py tests/integration/search/test_search_status_schema.py tests/integration/search/test_search_durable_subject_binding.py tests/integration/search/test_search_subject_binding_migration.py",
+    "chunk_id": "9059b7",
+    "wall_time_seconds": 0.424312583,
+    "exit_code": 1,
+    "original_token_count": 173,
+    "output": "E501 Line too long (103 > 100)\n  --> apps/core/migrations/versions/0025_search_operation_subject_binding.py:33:101\n   |\n31 |         \"CHECK(typeof(admission_sequence)='integer' AND admission_sequence>=1),\"\n32 |         \"CHECK(typeof(binding_kind)='text' AND binding_kind IN ('verified','guest')),\"\n33 |         \"CHECK(typeof(profile_class)='text' AND profile_class IN ('owner','adult','k2','n1','guest')),\"\n   |                                                                                                     ^^^\n34 |         \"CHECK((binding_kind='guest' AND subject_id IS NULL \"\n35 |         \"AND subject_authority_generation IS NULL AND profile_class='guest') OR \"\n   |\n\nFound 1 error.\n"
+  },
+  {
+    "command": ".venv/bin/ruff format --check --no-cache apps/core/migrations/versions/0025_search_operation_subject_binding.py apps/core/src/tuntun_core/adapters/sqlcipher/search_subject_bindings.py apps/core/src/tuntun_core/adapters/sqlcipher/search_status_repository.py tests/integration/search/test_search_status_schema.py tests/integration/search/test_search_durable_subject_binding.py tests/integration/search/test_search_subject_binding_migration.py",
+    "chunk_id": "906dd3",
+    "wall_time_seconds": 0.219743583,
+    "exit_code": 1,
+    "original_token_count": 392,
+    "output": "unformatted: File would be reformatted\n  --> apps/core/migrations/versions/0025_search_operation_subject_binding.py:72:8\n   |\n71 | def downgrade() -> None:\n   -     if op.get_bind().exec_driver_sql(\n   -         \"SELECT 1 FROM search_operation_subject_bindings LIMIT 1\"\n   -     ).first() is not None:\n72 +     if (\n73 +         op.get_bind()\n74 +         .exec_driver_sql(\"SELECT 1 FROM search_operation_subject_bindings LIMIT 1\")\n75 +         .first()\n76 +         is not None\n77 +     ):\n78 |         raise RuntimeError(\"search_operation_subject_downgrade_has_evidence\")\n   |\n\nunformatted: File would be reformatted\n    --> apps/core/src/tuntun_core/adapters/sqlcipher/search_status_repository.py:1472:16\n     |\n1471 |\n     -     def _index(\n     -         self, uow: UnitOfWorkProtocol, route_id: UUID, now: datetime\n     -     ) -> _StatusRow | None:\n1472 +     def _index(self, uow: UnitOfWorkProtocol, route_id: UUID, now: datetime) -> _StatusRow | None:\n1473 |         raw = _read_mapping(\n     |\n\nunformatted: File would be reformatted\n   --> apps/core/src/tuntun_core/adapters/sqlcipher/search_subject_bindings.py:106:18\n    |\n105 |     ) -> None:\n    -         _require(\n    -             type(subject) is SearchSubjectSnapshot\n    -             and type(epoch) is UUID\n    -             and epoch.int != 0\n    -         )\n106 +         _require(type(subject) is SearchSubjectSnapshot and type(epoch) is UUID and epoch.int != 0)\n107 |         _require(subject.household_id == key.household_id)\n    |\n\n3 files would be reformatted, 3 files already formatted\n"
+  },
+  {
+    "command": ".venv/bin/ruff format --no-cache apps/core/migrations/versions/0025_search_operation_subject_binding.py apps/core/src/tuntun_core/adapters/sqlcipher/search_subject_bindings.py apps/core/src/tuntun_core/adapters/sqlcipher/search_status_repository.py tests/integration/search/test_search_status_schema.py tests/integration/search/test_search_durable_subject_binding.py tests/integration/search/test_search_subject_binding_migration.py",
+    "chunk_id": "16d210",
+    "wall_time_seconds": 0.327223125,
+    "exit_code": 0,
+    "original_token_count": 11,
+    "output": "3 files reformatted, 3 files left unchanged\n"
+  },
+  {
+    "command": ".venv/bin/mypy --strict --no-incremental --cache-dir=/dev/null apps/core/src/tuntun_core/adapters/sqlcipher/search_subject_bindings.py apps/core/src/tuntun_core/adapters/sqlcipher/search_status_repository.py",
+    "chunk_id": "c85455",
+    "wall_time_seconds": 1.0007395,
+    "session_id": 26550,
+    "original_token_count": 0,
+    "output": ""
+  },
+  {
+    "command": "PYTHONDONTWRITEBYTECODE=1 .venv/bin/python -c '\nimport os, signal, subprocess, sys\ndisk = os.statvfs(\".\")\nif disk.f_bavail * disk.f_frsize < 512 * 1024 * 1024:\n    raise SystemExit(\"insufficient scratch space: test not launched\")\ndef interrupted(signum, frame):\n    raise KeyboardInterrupt\nsignal.signal(signal.SIGTERM, interrupted)\nchild_env = dict(os.environ, TMPDIR=\"/private/tmp\", PYTHONDONTWRITEBYTECODE=\"1\")\nchild = subprocess.Popen(sys.argv[1:], start_new_session=True, env=child_env)\ntry:\n    result = child.wait(timeout=180)\nexcept BaseException:\n    try:\n        os.killpg(child.pid, signal.SIGKILL)\n    except ProcessLookupError:\n        pass\n    child.wait(timeout=10)\n    raise\nraise SystemExit(result)\n' .venv/bin/pytest -p no:cacheprovider -q --tb=short tests/integration/search/test_search_durable_subject_binding_baseline.py tests/integration/search/test_search_durable_subject_binding.py tests/integration/search/test_search_subject_binding_migration.py tests/integration/search/test_search_status_schema.py tests/integration/search/test_search_process_binding_baseline.py tests/integration/search/test_search_subject_binding.py tests/integration/search/test_search_subject_capture_fixture.py",
+    "chunk_id": "ca7fad",
+    "wall_time_seconds": 1.001399083,
+    "session_id": 15329,
+    "original_token_count": 0,
+    "output": ""
+  },
+  {
+    "chunk_id": "f1afdf",
+    "wall_time_seconds": 0.000012042,
+    "exit_code": 1,
+    "original_token_count": 100,
+    "output": "apps/core/src/tuntun_core/adapters/sqlcipher/search_subject_bindings.py:44: error: Redundant cast to \"bytes\"  [redundant-cast]\napps/core/src/tuntun_core/adapters/sqlcipher/search_subject_bindings.py:51: error: Redundant cast to \"int\"  [redundant-cast]\npyproject.toml: note: unused section(s): module = ['LocalAuthentication', 'Quartz', 'Security']\nFound 2 errors in 1 file (checked 2 source files)\n"
+  },
+  {
+    "chunk_id": "ebbf4d",
+    "wall_time_seconds": 0.123861167,
+    "exit_code": 1,
+    "original_token_count": 596,
+    "output": "..............................F......................................... [ 20%]\n........................................................................ [ 41%]\n........................................................................ [ 61%]\n........................................................................ [ 82%]\n...............................................................          [100%]\n=================================== FAILURES ===================================\n______ test_upgrade_creates_only_incomplete_schema_and_preserves_sources _______\ntests/integration/search/test_search_status_schema.py:275: in test_upgrade_creates_only_incomplete_schema_and_preserves_sources\n    assert [\nE   assert [('index', 'f...on_id)'), ...] == [('index', 'f...on_id)'), ...]\nE     \nE     At index 37 diff: ('index', 'search_operation_subject_target', 'search_operation_subject_bindings', 'CREATE INDEX search_operation_subject_target ON search_operation_subject_bindings(household_id,subject_id,operation_id)') != ('index', 'sqlite_autoindex_action_approval_event_evidence_1', 'action_approval_event_evidence', None)\nE     Left contains 6 more items, first extra item: ('trigger', 'fixture_search_source_no_update', 'runtime_settings', \"CREATE TRIGGER fixture_search_source_no_update BEFORE UPDATE ON runtime_settings BEGIN SELECT RAISE(ABORT,'fixture source must remain unchanged'); END\")\nE     Use -v to get more diff\n=============================== warnings summary ===============================\n.venv/lib/python3.12/site-packages/langgraph/checkpoint/base/__init__.py:17\n  /Users/smishra9/Applications/funProj/Projec_TunTun/Project_TunTun/.worktrees/live-cloud-production-composition/.venv/lib/python3.12/site-packages/langgraph/checkpoint/base/__init__.py:17: LangChainPendingDeprecationWarning: The default value of `allowed_objects` will change in a future version. Pass an explicit value (e.g., allowed_objects='messages' or allowed_objects='core') to suppress this warning.\n    from langgraph.checkpoint.serde.jsonplus import JsonPlusSerializer\n\n-- Docs: https://docs.pytest.org/en/stable/how-to/capture-warnings.html\n=========================== short test summary info ============================\nFAILED tests/integration/search/test_search_status_schema.py::test_upgrade_creates_only_incomplete_schema_and_preserves_sources\n1 failed, 350 passed, 1 warning in 27.51s\n"
+  },
+  {
+    "cmd": "PYTHONDONTWRITEBYTECODE=1 .venv/bin/python -c '\nimport os, signal, subprocess, sys\ndisk = os.statvfs(\".\")\nif disk.f_bavail * disk.f_frsize < 512 * 1024 * 1024:\n    raise SystemExit(\"insufficient scratch space: test not launched\")\ndef interrupted(signum, frame):\n    raise KeyboardInterrupt\nsignal.signal(signal.SIGTERM, interrupted)\nchild_env = dict(os.environ, TMPDIR=\"/private/tmp\", PYTHONDONTWRITEBYTECODE=\"1\")\nchild = subprocess.Popen(sys.argv[1:], start_new_session=True, env=child_env)\ntry:\n    result = child.wait(timeout=180)\nexcept BaseException:\n    try:\n        os.killpg(child.pid, signal.SIGKILL)\n    except ProcessLookupError:\n        pass\n    child.wait(timeout=10)\n    raise\nraise SystemExit(result)\n' .venv/bin/pytest -p no:cacheprovider -q --tb=short tests/integration/search/test_search_durable_subject_binding_baseline.py tests/integration/search/test_search_durable_subject_binding.py tests/integration/search/test_search_subject_binding_migration.py tests/integration/search/test_search_status_schema.py tests/integration/search/test_search_process_binding_baseline.py tests/integration/search/test_search_subject_binding.py tests/integration/search/test_search_subject_capture_fixture.py",
+    "result": {
+      "chunk_id": "c8d8e3",
+      "wall_time_seconds": 1.001826708,
+      "session_id": 33627,
+      "original_token_count": 0,
+      "output": ""
+    }
+  },
+  {
+    "cmd": "PYTHONDONTWRITEBYTECODE=1 .venv/bin/python -c '\nimport os, signal, subprocess, sys\ndisk = os.statvfs(\".\")\nif disk.f_bavail * disk.f_frsize < 512 * 1024 * 1024:\n    raise SystemExit(\"insufficient scratch space: test not launched\")\ndef interrupted(signum, frame):\n    raise KeyboardInterrupt\nsignal.signal(signal.SIGTERM, interrupted)\nchild_env = dict(os.environ, TMPDIR=\"/private/tmp\", PYTHONDONTWRITEBYTECODE=\"1\")\nchild = subprocess.Popen(sys.argv[1:], start_new_session=True, env=child_env)\ntry:\n    result = child.wait(timeout=180)\nexcept BaseException:\n    try:\n        os.killpg(child.pid, signal.SIGKILL)\n    except ProcessLookupError:\n        pass\n    child.wait(timeout=10)\n    raise\nraise SystemExit(result)\n' .venv/bin/mypy --strict --no-incremental --cache-dir=/dev/null apps/core/src/tuntun_core/adapters/sqlcipher/search_subject_bindings.py apps/core/src/tuntun_core/adapters/sqlcipher/search_status_repository.py",
+    "result": {
+      "chunk_id": "74b6af",
+      "wall_time_seconds": 1.0011985,
+      "session_id": 35331,
+      "original_token_count": 0,
+      "output": ""
+    }
+  },
+  {
+    "poll": "durableFinalSession",
+    "result": {
+      "chunk_id": "81dfd9",
+      "wall_time_seconds": 2.585121333,
+      "exit_code": 0,
+      "original_token_count": 286,
+      "output": "........................................................................ [ 20%]\n........................................................................ [ 41%]\n........................................................................ [ 61%]\n........................................................................ [ 82%]\n...............................................................          [100%]\n=============================== warnings summary ===============================\n.venv/lib/python3.12/site-packages/langgraph/checkpoint/base/__init__.py:17\n  /Users/smishra9/Applications/funProj/Projec_TunTun/Project_TunTun/.worktrees/live-cloud-production-composition/.venv/lib/python3.12/site-packages/langgraph/checkpoint/base/__init__.py:17: LangChainPendingDeprecationWarning: The default value of `allowed_objects` will change in a future version. Pass an explicit value (e.g., allowed_objects='messages' or allowed_objects='core') to suppress this warning.\n    from langgraph.checkpoint.serde.jsonplus import JsonPlusSerializer\n\n-- Docs: https://docs.pytest.org/en/stable/how-to/capture-warnings.html\n351 passed, 1 warning in 27.86s\n"
+    }
+  },
+  {
+    "poll": "durablePendingStatic",
+    "result": {
+      "chunk_id": "347a04",
+      "wall_time_seconds": 0.000006042,
+      "exit_code": 0,
+      "original_token_count": 35,
+      "output": "pyproject.toml: note: unused section(s): module = ['LocalAuthentication', 'Quartz', 'Security']\nSuccess: no issues found in 2 source files\n"
+    }
+  },
+  {
+    "cmd": "PYTHONDONTWRITEBYTECODE=1 .venv/bin/python -c '\nimport os, signal, subprocess, sys\ndisk = os.statvfs(\".\")\nif disk.f_bavail * disk.f_frsize < 512 * 1024 * 1024:\n    raise SystemExit(\"insufficient scratch space: test not launched\")\ndef interrupted(signum, frame):\n    raise KeyboardInterrupt\nsignal.signal(signal.SIGTERM, interrupted)\nchild_env = dict(os.environ, TMPDIR=\"/private/tmp\", PYTHONDONTWRITEBYTECODE=\"1\")\nchild = subprocess.Popen(sys.argv[1:], start_new_session=True, env=child_env)\ntry:\n    result = child.wait(timeout=180)\nexcept BaseException:\n    try:\n        os.killpg(child.pid, signal.SIGKILL)\n    except ProcessLookupError:\n        pass\n    child.wait(timeout=10)\n    raise\nraise SystemExit(result)\n' .venv/bin/ruff check --no-cache apps/core/migrations/versions/0025_search_operation_subject_binding.py apps/core/src/tuntun_core/adapters/sqlcipher/search_subject_bindings.py apps/core/src/tuntun_core/adapters/sqlcipher/search_status_repository.py tests/integration/search/test_search_status_schema.py tests/integration/search/test_search_durable_subject_binding.py tests/integration/search/test_search_subject_binding_migration.py",
+    "result": {
+      "chunk_id": "d59c7a",
+      "wall_time_seconds": 0.455093417,
+      "exit_code": 0,
+      "original_token_count": 5,
+      "output": "All checks passed!\n"
+    }
+  },
+  {
+    "cmd": "PYTHONDONTWRITEBYTECODE=1 .venv/bin/python -c '\nimport os, signal, subprocess, sys\ndisk = os.statvfs(\".\")\nif disk.f_bavail * disk.f_frsize < 512 * 1024 * 1024:\n    raise SystemExit(\"insufficient scratch space: test not launched\")\ndef interrupted(signum, frame):\n    raise KeyboardInterrupt\nsignal.signal(signal.SIGTERM, interrupted)\nchild_env = dict(os.environ, TMPDIR=\"/private/tmp\", PYTHONDONTWRITEBYTECODE=\"1\")\nchild = subprocess.Popen(sys.argv[1:], start_new_session=True, env=child_env)\ntry:\n    result = child.wait(timeout=180)\nexcept BaseException:\n    try:\n        os.killpg(child.pid, signal.SIGKILL)\n    except ProcessLookupError:\n        pass\n    child.wait(timeout=10)\n    raise\nraise SystemExit(result)\n' .venv/bin/ruff format --check --no-cache apps/core/migrations/versions/0025_search_operation_subject_binding.py apps/core/src/tuntun_core/adapters/sqlcipher/search_subject_bindings.py apps/core/src/tuntun_core/adapters/sqlcipher/search_status_repository.py tests/integration/search/test_search_status_schema.py tests/integration/search/test_search_durable_subject_binding.py tests/integration/search/test_search_subject_binding_migration.py",
+    "result": {
+      "chunk_id": "df4bc3",
+      "wall_time_seconds": 0.19766425,
+      "exit_code": 1,
+      "original_token_count": 115,
+      "output": "unformatted: File would be reformatted\n   --> tests/integration/search/test_search_status_schema.py:284:37\n    |\n283 |         assert {\n    -             (row[0], row[1], row[2])\n    -             for row in _schema(connection)\n    -             if row[2] == sidecar_table\n284 +             (row[0], row[1], row[2]) for row in _schema(connection) if row[2] == sidecar_table\n285 |         } == {\n    |\n\n1 file would be reformatted, 5 files already formatted\n"
+    }
+  },
+  {
+    "cmd": "PYTHONDONTWRITEBYTECODE=1 .venv/bin/python -c '\nimport os, signal, subprocess, sys\ndisk = os.statvfs(\".\")\nif disk.f_bavail * disk.f_frsize < 512 * 1024 * 1024:\n    raise SystemExit(\"insufficient scratch space: test not launched\")\ndef interrupted(signum, frame):\n    raise KeyboardInterrupt\nsignal.signal(signal.SIGTERM, interrupted)\nchild_env = dict(os.environ, TMPDIR=\"/private/tmp\", PYTHONDONTWRITEBYTECODE=\"1\")\nchild = subprocess.Popen(sys.argv[1:], start_new_session=True, env=child_env)\ntry:\n    result = child.wait(timeout=180)\nexcept BaseException:\n    try:\n        os.killpg(child.pid, signal.SIGKILL)\n    except ProcessLookupError:\n        pass\n    child.wait(timeout=10)\n    raise\nraise SystemExit(result)\n' .venv/bin/ruff format --check --no-cache apps/core/migrations/versions/0025_search_operation_subject_binding.py apps/core/src/tuntun_core/adapters/sqlcipher/search_subject_bindings.py apps/core/src/tuntun_core/adapters/sqlcipher/search_status_repository.py tests/integration/search/test_search_status_schema.py tests/integration/search/test_search_durable_subject_binding.py tests/integration/search/test_search_subject_binding_migration.py",
+    "result": {
+      "chunk_id": "bdfe20",
+      "wall_time_seconds": 0.589581959,
+      "exit_code": 0,
+      "original_token_count": 7,
+      "output": "6 files already formatted\n"
+    }
+  }
+]

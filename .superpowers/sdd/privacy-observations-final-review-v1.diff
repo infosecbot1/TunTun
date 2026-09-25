@@ -1,0 +1,4119 @@
+# Privacy runtime observations whole-increment review v1
+
+Base is preserved dirty before-copies for five existing source files and /dev/null for five new files; no commits. HEAD unchanged f779ee813929fdcf142d4adc681d2704c83f3a09. This package contains all ten producer source/test diffs, formal spec and current plan. Review current producer increment only, not unrelated historical dirty work. Reader/projection/UI and installed/full Phase1 acceptance remain outside this producer, required next. Task4 cleanup correction included. Root final evidence and task review reports accompany this packet.
+
+diff --git a/apps/core/src/tuntun_core/services/privacy/observations.py b/apps/core/src/tuntun_core/services/privacy/observations.py
+new file mode 100644
+index 0000000..f1dfa16
+--- /dev/null
++++ b/apps/core/src/tuntun_core/services/privacy/observations.py
+@@ -0,0 +1,372 @@
++"""Bounded, best-effort observations of one native privacy authority."""
++
++from __future__ import annotations
++
++from dataclasses import dataclass, replace
++from datetime import UTC, datetime, timedelta
++from threading import Lock
++from typing import TYPE_CHECKING, Literal, Protocol
++from uuid import UUID
++
++if TYPE_CHECKING:
++    from .authority_store import PrivacyAuthorityObservation, PrivacyAuthorityStore
++    from .component_reconciliation import PrivacyComponentAckReceipt, PrivacyComponentAckRequest
++
++AuthorityOrigin = Literal["initial_closed", "activation_close", "verified_owner_reopen"]
++OperationOrigin = Literal["activation", "startup_recovery", "periodic_recovery"]
++
++
++class ObservationClock(Protocol):
++    def now(self) -> datetime: ...
++
++
++@dataclass(frozen=True, slots=True)
++class PrivacyComponentObservation:
++    request: PrivacyComponentAckRequest
++    requested_at: datetime | None
++    acknowledged_at: datetime | None
++    downstream_receipt_id: UUID | None
++
++
++@dataclass(frozen=True, slots=True)
++class PrivacyRuntimeObservation:
++    authority: PrivacyAuthorityObservation
++    origin: AuthorityOrigin
++    authority_observed_at: datetime | None
++    observed_at: datetime | None
++    revision: int
++    clock_healthy: bool
++    closed_monotonic_ns: int | None
++    tick_failure_code: str | None
++    components: tuple[PrivacyComponentObservation | None, ...]
++
++
++@dataclass(frozen=True, slots=True, init=False, eq=False, repr=False)
++class PrivacyObservationOperation:
++    """Identity capability issued only by a source registration."""
++
++    _issuer: PrivacyObservationStore
++    _origin: OperationOrigin
++    _job: UUID
++    _turn: UUID | None
++    _authority: PrivacyAuthorityObservation
++
++    def __init__(self) -> None:
++        raise TypeError("privacy_observation_handle_opaque")
++
++
++@dataclass(frozen=True, slots=True, init=False, eq=False, repr=False)
++class PrivacyObservationRequestHandle:
++    """One invocation's evidence; never retained in a growing source registry."""
++
++    _issuer: PrivacyObservationStore
++    _operation: PrivacyObservationOperation
++    _request: PrivacyComponentAckRequest
++    _stamp: datetime | None
++    _identity: PrivacyObservationRequestHandle
++
++    def __init__(self) -> None:
++        raise TypeError("privacy_observation_handle_opaque")
++
++
++class PrivacyObservationStore:
++    def __init__(self, authority: PrivacyAuthorityStore, clock: ObservationClock) -> None:
++        self._authority = authority
++        self._clock = clock
++        self._lock = Lock()
++        self._current: PrivacyRuntimeObservation | None = None
++        self._operations: dict[OperationOrigin, PrivacyObservationOperation] = {}
++        self._activation_binding: tuple[UUID, UUID | None] | None = None
++
++    def require_authority(self, authority: PrivacyAuthorityStore) -> None:
++        if authority is not self._authority:
++            raise ValueError("privacy_observation_authority_mismatch")
++
++    def _sample(self) -> datetime | None:
++        try:
++            value = self._clock.now()
++            if (
++                type(value) is datetime
++                and value.tzinfo is not None
++                and value.utcoffset() == timedelta(0)
++            ):
++                # Normalize only the UTC tzinfo object, never the observed value.
++                # This keeps user-defined tzinfo callbacks outside the lock.
++                return value.replace(tzinfo=UTC)
++        except BaseException:
++            pass
++        return None
++
++    def _valid_current(self) -> PrivacyRuntimeObservation | None:
++        current = self._current
++        if current is None or self._authority.state_snapshot() != current.authority:
++            return None
++        return current
++
++    @staticmethod
++    def _exact_observation(observation: PrivacyAuthorityObservation) -> bool:
++        from .authority_store import PrivacyAuthorityObservation
++
++        return (
++            type(observation) is PrivacyAuthorityObservation
++            and type(observation.process_epoch) is UUID
++            and type(observation.closed) is bool
++            and type(observation.generation) is int
++            and type(observation.raw_word) is int
++        )
++
++    def _timed(
++        self, current: PrivacyRuntimeObservation, stamp: datetime | None
++    ) -> tuple[PrivacyRuntimeObservation, datetime | None]:
++        healthy = current.clock_healthy and stamp is not None
++        if stamp is not None and current.observed_at is not None and stamp < current.observed_at:
++            healthy = False
++        valid_stamp = stamp if healthy else None
++        return replace(
++            current,
++            revision=current.revision + 1,
++            clock_healthy=healthy,
++            observed_at=valid_stamp if valid_stamp is not None else current.observed_at,
++        ), valid_stamp
++
++    def record_authority(
++        self,
++        origin: AuthorityOrigin,
++        observation: PrivacyAuthorityObservation,
++        *,
++        closed_monotonic_ns: int | None = None,
++        tick_failure_code: str | None = None,
++    ) -> None:
++        try:
++            if (
++                type(origin) is not str
++                or origin not in ("initial_closed", "activation_close", "verified_owner_reopen")
++                or not self._exact_observation(observation)
++            ):
++                return
++            stamp = self._sample()
++            if not self._lock.acquire(blocking=False):
++                return
++            try:
++                if self._authority.state_snapshot() != observation:
++                    return
++                if observation.closed != (origin != "verified_owner_reopen"):
++                    return
++                old = self._current
++                if old is not None and old.authority == observation:
++                    updated, _ = self._timed(old, stamp)
++                    # Keep the first authority event, but advance chronology so a
++                    # later same-token sample can detect rollback from this event.
++                    self._current = updated
++                    return
++                self._operations.clear()
++                self._activation_binding = None
++                self._current = PrivacyRuntimeObservation(
++                    observation,
++                    origin,
++                    stamp,
++                    stamp,
++                    1 if old is None else old.revision + 1,
++                    stamp is not None,
++                    closed_monotonic_ns,
++                    tick_failure_code,
++                    (None,) * 9,
++                )
++            finally:
++                self._lock.release()
++        except BaseException:
++            return
++
++    def register_operation(
++        self,
++        *,
++        origin: OperationOrigin,
++        job_id: UUID,
++        turn_id: UUID | None,
++        observation: PrivacyAuthorityObservation,
++    ) -> PrivacyObservationOperation | None:
++        try:
++            if (
++                type(origin) is not str
++                or origin not in ("activation", "startup_recovery", "periodic_recovery")
++                or type(job_id) is not UUID
++                or not self._exact_observation(observation)
++            ):
++                return None
++            if turn_id is not None and type(turn_id) is not UUID:
++                return None
++            if origin != "activation" and turn_id is not None:
++                return None
++            if origin == "activation" and job_id != self._authority.job_id_for(
++                observation.generation
++            ):
++                return None
++            if not self._lock.acquire(blocking=False):
++                return None
++            try:
++                current = self._valid_current()
++                if current is None or not observation.closed or observation != current.authority:
++                    return None
++                if (
++                    origin == "activation"
++                    and self._activation_binding is not None
++                    and self._activation_binding != (job_id, turn_id)
++                ):
++                    return None
++                old = self._operations.get(origin)
++                if old is not None:
++                    return old if old._job == job_id and old._turn == turn_id else None
++                operation = object.__new__(PrivacyObservationOperation)
++                object.__setattr__(operation, "_issuer", self)
++                object.__setattr__(operation, "_origin", origin)
++                object.__setattr__(operation, "_job", job_id)
++                object.__setattr__(operation, "_turn", turn_id)
++                object.__setattr__(operation, "_authority", observation)
++                self._operations[origin] = operation
++                if origin == "activation":
++                    self._activation_binding = (job_id, turn_id)
++                return operation
++            finally:
++                self._lock.release()
++        except BaseException:
++            return None
++
++    def _live(self, operation: PrivacyObservationOperation) -> bool:
++        return (
++            type(operation) is PrivacyObservationOperation
++            and operation._issuer is self
++            and self._operations.get(operation._origin) is operation
++            and self._valid_current() is not None
++        )
++
++    def operation_for_activation(
++        self, *, job_id: UUID, generation: int, turn_id: UUID | None
++    ) -> PrivacyObservationOperation | None:
++        try:
++            if (
++                type(job_id) is not UUID
++                or type(generation) is not int
++                or (turn_id is not None and type(turn_id) is not UUID)
++            ):
++                return None
++            if not self._lock.acquire(blocking=False):
++                return None
++            try:
++                operation = self._operations.get("activation")
++                if (
++                    operation is not None
++                    and self._live(operation)
++                    and operation._job == job_id
++                    and operation._turn == turn_id
++                    and operation._authority.generation == generation
++                ):
++                    return operation
++                return None
++            finally:
++                self._lock.release()
++        except BaseException:
++            return None
++
++    def request_started(
++        self, operation: PrivacyObservationOperation, request: PrivacyComponentAckRequest
++    ) -> PrivacyObservationRequestHandle | None:
++        from .component_reconciliation import ACK_NAMES, PrivacyComponentAckRequest
++
++        try:
++            stamp = self._sample()
++            if not self._lock.acquire(blocking=False):
++                return None
++            try:
++                if not self._live(operation) or type(request) is not PrivacyComponentAckRequest:
++                    return None
++                if (
++                    request.job_id != operation._job
++                    or request.turn_id != operation._turn
++                    or request.authority_generation != operation._authority.generation
++                ):
++                    return None
++                current = self._current
++                assert current is not None
++                updated, stamp = self._timed(current, stamp)
++                handle = object.__new__(PrivacyObservationRequestHandle)
++                object.__setattr__(handle, "_issuer", self)
++                object.__setattr__(handle, "_operation", operation)
++                object.__setattr__(handle, "_request", request)
++                object.__setattr__(handle, "_stamp", stamp)
++                object.__setattr__(handle, "_identity", handle)
++                components = list(updated.components)
++                index = ACK_NAMES.index(request.component_code)
++                if components[index] is None:
++                    components[index] = PrivacyComponentObservation(request, stamp, None, None)
++                self._current = replace(updated, components=tuple(components))
++                return handle
++            finally:
++                self._lock.release()
++        except BaseException:
++            return None
++
++    def acknowledgement_received(
++        self,
++        handle: PrivacyObservationRequestHandle,
++        request: PrivacyComponentAckRequest,
++        receipt: PrivacyComponentAckReceipt,
++    ) -> None:
++        from .component_reconciliation import ACK_NAMES, require_component_receipt_matches_request
++
++        try:
++            if (
++                type(handle) is not PrivacyObservationRequestHandle
++                or handle._identity is not handle
++                or handle._issuer is not self
++                or handle._request != request
++            ):
++                return
++            require_component_receipt_matches_request(request, receipt)
++            stamp = self._sample()
++            if not self._lock.acquire(blocking=False):
++                return
++            try:
++                if not self._live(handle._operation):
++                    return
++                current = self._current
++                assert current is not None
++                updated, stamp = self._timed(current, stamp)
++                components = list(updated.components)
++                index = ACK_NAMES.index(request.component_code)
++                old = components[index]
++                if old is None or old.downstream_receipt_id is None:
++                    components[index] = PrivacyComponentObservation(
++                        request, handle._stamp, stamp, receipt.downstream_receipt_id
++                    )
++                self._current = replace(updated, components=tuple(components))
++            finally:
++                self._lock.release()
++        except BaseException:
++            return
++
++    def finish_operation(self, operation: PrivacyObservationOperation) -> None:
++        try:
++            if not self._lock.acquire(blocking=False):
++                return
++            try:
++                if self._live(operation):
++                    del self._operations[operation._origin]
++            finally:
++                self._lock.release()
++        except BaseException:
++            return
++
++    def snapshot(self) -> PrivacyRuntimeObservation:
++        if not self._lock.acquire(blocking=False):
++            raise RuntimeError("privacy_observation_unavailable")
++        try:
++            current = self._valid_current()
++            if current is None or self._authority.state_snapshot() != current.authority:
++                raise RuntimeError("privacy_observation_unavailable")
++            return current
++        finally:
++            self._lock.release()
++
++    def revalidate(self, snapshot: PrivacyRuntimeObservation) -> None:
++        if self.snapshot() is not snapshot:
++            raise RuntimeError("privacy_observation_unavailable")
+
+diff --git a/.superpowers/sdd/privacy-observations-before/apps/core/src/tuntun_core/services/privacy/authority_store.py b/apps/core/src/tuntun_core/services/privacy/authority_store.py
+index 9ac4b08..b0bb7c7 100644
+--- a/.superpowers/sdd/privacy-observations-before/apps/core/src/tuntun_core/services/privacy/authority_store.py
++++ b/apps/core/src/tuntun_core/services/privacy/authority_store.py
+@@ -1,42 +1,46 @@
+ from __future__ import annotations
+ 
+ import time
+ from contextlib import suppress
+ from dataclasses import dataclass
++from typing import TYPE_CHECKING
+ from uuid import UUID, uuid5
+ 
++if TYPE_CHECKING:
++    from .observations import ObservationClock, PrivacyObservationStore
++
+ from tuntun_contracts.privacy import PrivacyActivation
+ from tuntun_privacy_atomic import (
+     NativeAuthorityWord,
+     PrivacyNativeClosePostCasError,
+     decode_word,
+ )
+ 
+ _POST_CAS_FAILURE_CODES = frozenset(
+     {
+         "privacy_close_tick_unavailable",
+         "privacy_close_return_unavailable",
+     }
+ )
+ _POST_CAS_UNKNOWN_CODE = "privacy_close_post_cas_unavailable"
+ 
+ 
+ @dataclass(frozen=True, slots=True)
+ class ClosedPrivacyActivation:
+     receipt_id: UUID
+     job_id: UUID
+     generation: int
+     request: PrivacyActivation
+     invoked: float
+     deadline: float
+ 
+ 
+ @dataclass(frozen=True, slots=True)
+ class PrivacyClosureSeed:
+     process_epoch: UUID
+     generation: int
+     exhausted: bool
+ 
+     @property
+     def receipt_id(self) -> UUID:
+         return uuid5(self.process_epoch, f"activation-receipt:{self.generation}")
+@@ -99,123 +103,153 @@ class PrivacyAuthorityObservation:
+     raw_word: int
+ 
+ 
+ def _scrub_post_cas_exception(error: BaseException, code: str) -> None:
+     with suppress(Exception):
+         error.__traceback__ = None
+     with suppress(Exception):
+         error.__context__ = None
+     with suppress(Exception):
+         error.__cause__ = None
+     with suppress(Exception):
+         error.args = (code,)
+ 
+ 
+ def _post_cas_failure_code(error: PrivacyNativeClosePostCasError) -> str:
+     code = _POST_CAS_UNKNOWN_CODE
+     try:
+         arguments = error.args
+         if (
+             isinstance(arguments, tuple)
+             and len(arguments) == 1
+             and isinstance(arguments[0], str)
+             and arguments[0] in _POST_CAS_FAILURE_CODES
+         ):
+             code = arguments[0]
+     except Exception:
+         pass
+     finally:
+         _scrub_post_cas_exception(error, code)
+     return code
+ 
+ 
+ class PrivacyAuthorityStore:
+     """Process-local authority backed by one lock-free native atomic word."""
+ 
+-    def __init__(self, process_epoch: UUID, initial_generation: int = 1) -> None:
++    def __init__(
++        self,
++        process_epoch: UUID,
++        initial_generation: int = 1,
++        *,
++        observation_clock: ObservationClock | None = None,
++    ) -> None:
+         if not isinstance(process_epoch, UUID):
+             raise ValueError("privacy process epoch required")
+         self._process_epoch = process_epoch
+         self._word = NativeAuthorityWord(initial_generation=initial_generation)
+         if not self._word.atomic_is_lock_free():
+             raise RuntimeError("privacy_atomic_word_not_lock_free")
+         self._native_close_count = 0
+         self.database_calls = 0
+         self.filesystem_calls = 0
++        self._observations: PrivacyObservationStore | None = None
++        if observation_clock is not None:
++            try:
++                from .observations import PrivacyObservationStore
++
++                self._observations = PrivacyObservationStore(self, observation_clock)
++                self._observations.record_authority("initial_closed", self.state_snapshot())
++            except BaseException:
++                self._observations = None
++
++    @property
++    def observations(self) -> PrivacyObservationStore | None:
++        return self._observations
+ 
+     @property
+     def is_closed(self) -> bool:
+         return decode_word(self._word.load())[0]
+ 
+     @property
+     def current_generation(self) -> int:
+         return decode_word(self._word.load())[2]
+ 
+     @property
+     def native_close_count(self) -> int:
+         return self._native_close_count
+ 
+     def monotonic(self) -> float:
+         """Read the same CLOCK_MONOTONIC domain used by the native close CAS."""
+ 
+         return time.clock_gettime_ns(time.CLOCK_MONOTONIC) / 1_000_000_000
+ 
+     def state_snapshot(self) -> PrivacyAuthorityObservation:
+         raw = self._word.load()
+         closed, _, generation = decode_word(raw)
+         return PrivacyAuthorityObservation(
+             process_epoch=self._process_epoch,
+             closed=closed,
+             generation=generation,
+             raw_word=raw,
+         )
+ 
+     def require_open(self) -> None:
+         closed, _, _ = decode_word(self._word.load())
+         if closed:
+             raise PermissionError("privacy_authority_closed")
+ 
+     def observe_closed_for_verified_owner(self) -> PrivacyAuthorityObservation:
+         raw = self._word.load()
+         closed, exhausted, generation = decode_word(raw)
+         if not closed:
+             raise PermissionError("privacy_authority_already_open")
+         if exhausted:
+             raise PermissionError("privacy_authority_exhausted")
+         return PrivacyAuthorityObservation(
+             process_epoch=self._process_epoch,
+             closed=True,
+             generation=generation,
+             raw_word=raw,
+         )
+ 
+     def reopen_after_verified_owner(self, observed: PrivacyAuthorityObservation) -> None:
+         if not isinstance(observed, PrivacyAuthorityObservation) or not observed.closed:
+             raise PermissionError("privacy_generation_stale")
+         if observed.process_epoch != self._process_epoch:
+             raise PermissionError("privacy_authority_epoch_stale")
+         if not self._word.reopen(observed.raw_word):
+             raise PermissionError("privacy_generation_stale")
++        with suppress(BaseException):
++            if self._observations is not None:
++                self._observations.record_authority("verified_owner_reopen", self.state_snapshot())
+ 
+     def receipt_id_for(self, generation: int) -> UUID:
+         return PrivacyClosureSeed(self._process_epoch, generation, exhausted=False).receipt_id
+ 
+     def job_id_for(self, generation: int) -> UUID:
+         return PrivacyClosureSeed(self._process_epoch, generation, exhausted=False).job_id
+ 
+     def close_and_capture(self) -> PrivacyNativeClose:
+         try:
+             raw, closed_monotonic_ns = self._word.close_with_monotonic_ns()
+             tick_failure_code = None
+         except PrivacyNativeClosePostCasError as error:
+             tick_failure_code = _post_cas_failure_code(error)
+             closed_monotonic_ns = None
+             raw = self._word.load()
+         self._native_close_count += 1
+         closed, exhausted, generation = decode_word(raw)
+         if not closed:
+             raise AssertionError("native privacy close invariant")
++        with suppress(BaseException):
++            if self._observations is not None:
++                self._observations.record_authority(
++                    "activation_close",
++                    PrivacyAuthorityObservation(self._process_epoch, closed, generation, raw),
++                    closed_monotonic_ns=closed_monotonic_ns,
++                    tick_failure_code=tick_failure_code,
++                )
+         return PrivacyNativeClose(
+             seed=PrivacyClosureSeed(self._process_epoch, generation, exhausted),
+             closed_monotonic_ns=closed_monotonic_ns,
+             tick_failure_code=tick_failure_code,
+         )
+
+diff --git a/.superpowers/sdd/privacy-observations-before/apps/core/src/tuntun_core/services/privacy/component_reconciliation.py b/apps/core/src/tuntun_core/services/privacy/component_reconciliation.py
+index ace131d..6ebc675 100644
+--- a/.superpowers/sdd/privacy-observations-before/apps/core/src/tuntun_core/services/privacy/component_reconciliation.py
++++ b/apps/core/src/tuntun_core/services/privacy/component_reconciliation.py
+@@ -1,45 +1,52 @@
+ from __future__ import annotations
+ 
+ import hmac
+ from collections.abc import Mapping
+ from dataclasses import dataclass
+-from typing import Literal, Protocol
++from typing import TYPE_CHECKING, Literal, Protocol, cast
+ from uuid import UUID, uuid5
+ 
+ from tuntun_contracts.reachy import SafetyReceipt
+ 
++if TYPE_CHECKING:
++    from .observations import (
++        PrivacyObservationOperation,
++        PrivacyObservationRequestHandle,
++        PrivacyObservationStore,
++    )
++
+ PrivacyAckName = Literal[
+     "reachy",
+     "stt",
+     "llm",
+     "tts",
+     "outputs",
+     "graph",
+     "ephemeral",
+     "identity_buffers",
+     "admin_cache",
+ ]
+ 
+ ACK_NAMES: tuple[PrivacyAckName, ...] = (
+     "reachy",
+     "stt",
+     "llm",
+     "tts",
+     "outputs",
+     "graph",
+     "ephemeral",
+     "identity_buffers",
+     "admin_cache",
+ )
+ ACK_NAME_SET = frozenset(ACK_NAMES)
+ 
+ 
+ def require_ack_name(value: str) -> PrivacyAckName:
+     if type(value) is not str or value not in ACK_NAME_SET:
+         raise ValueError("privacy_ack_component_unknown")
+     return value
+ 
+ 
+ def privacy_component_idempotency_key(job_id: UUID, component_code: str) -> str:
+     if type(job_id) is not UUID:
+         raise TypeError("privacy job id must be exact UUID")
+@@ -193,68 +200,90 @@ class ReachyStopAllPort(Protocol):
+ 
+ class ReachyPrivacyAckAdapter:
+     def __init__(self, reachy: ReachyStopAllPort) -> None:
+         self._reachy = reachy
+ 
+     async def acknowledge_privacy_component(
+         self,
+         request: PrivacyComponentAckRequest,
+     ) -> PrivacyComponentAckReceipt:
+         if type(request) is not PrivacyComponentAckRequest:
+             raise TypeError("privacy component ack request must be exact")
+         if request.component_code != "reachy":
+             raise ValueError("reachy privacy adapter can only ack reachy")
+         safety = await self._reachy.stop_all(request.turn_id)
+         if type(safety) is not SafetyReceipt:
+             raise RuntimeError("reachy_safety_receipt_contract_mismatch")
+         if safety.turn_id != request.turn_id:
+             raise RuntimeError("reachy_safety_receipt_binding_mismatch")
+         if not (safety.playback_stopped and safety.motion_stopped and safety.buffers_cleared):
+             raise RuntimeError("reachy_safety_receipt_incomplete")
+         receipt_id = uuid5(
+             request.job_id,
+             f"reachy-safety:{request.authority_generation}:{request.turn_id}",
+         )
+         return PrivacyComponentAckReceipt(
+             job_id=request.job_id,
+             component_code="reachy",
+             authority_generation=request.authority_generation,
+             idempotency_key=request.idempotency_key,
+             downstream_receipt_id=receipt_id,
+             reachy_safety_receipt=safety,
+         )
+ 
+ 
+ class PrivacyComponentReconciler:
+-    def __init__(self, ports: Mapping[PrivacyAckName, PrivacyComponentAckPort]) -> None:
++    def __init__(
++        self,
++        ports: Mapping[PrivacyAckName, PrivacyComponentAckPort],
++        *,
++        observations: PrivacyObservationStore | None = None,
++    ) -> None:
+         seen: set[PrivacyAckName] = set()
+         normalized: dict[PrivacyAckName, PrivacyComponentAckPort] = {}
+         for raw_code in ports:
+             try:
+                 code = require_ack_name(raw_code)
+             except ValueError as error:
+                 raise ValueError("privacy_component_ack_ports_unknown") from error
+             if code in seen:
+                 raise ValueError("privacy_component_ack_ports_duplicate")
+             seen.add(code)
+             normalized[code] = ports[raw_code]
+         if seen != ACK_NAME_SET:
+             raise ValueError("privacy_component_ack_ports_missing")
+         self._ports = normalized
++        self._observations = observations
+ 
+     @property
+     def registered_ack_names(self) -> tuple[PrivacyAckName, ...]:
+         return tuple(code for code in ACK_NAMES if code in self._ports)
+ 
+     async def reconcile(
+         self,
+         request: PrivacyComponentAckRequest,
++        *,
++        observation_operation: PrivacyObservationOperation | None = None,
+     ) -> PrivacyComponentAckReceipt:
+         if type(request) is not PrivacyComponentAckRequest:
+             raise TypeError("privacy component ack request must be exact")
+         try:
+             port = self._ports[request.component_code]
+         except KeyError as error:
+             raise RuntimeError("privacy_component_ack_port_missing") from error
++        request_handle = (
++            self._observations.request_started(
++                cast("PrivacyObservationOperation", observation_operation),
++                request,
++            )
++            if self._observations is not None
++            else None
++        )
+         receipt = await port.acknowledge_privacy_component(request)
+         require_component_receipt_matches_request(request, receipt)
++        if self._observations is not None:
++            self._observations.acknowledgement_received(
++                cast("PrivacyObservationRequestHandle", request_handle),
++                request,
++                receipt,
++            )
+         return receipt
+
+diff --git a/.superpowers/sdd/privacy-observations-before/apps/core/src/tuntun_core/services/privacy/supervisor.py b/apps/core/src/tuntun_core/services/privacy/supervisor.py
+index bd68086..01719aa 100644
+--- a/.superpowers/sdd/privacy-observations-before/apps/core/src/tuntun_core/services/privacy/supervisor.py
++++ b/apps/core/src/tuntun_core/services/privacy/supervisor.py
+@@ -1,55 +1,61 @@
+ from __future__ import annotations
+ 
+ import asyncio
+ import math
+ from collections.abc import Callable
+ from contextlib import suppress
+ from dataclasses import dataclass
+-from typing import Any
++from typing import TYPE_CHECKING, Any
+ from uuid import UUID
+ 
+ from tuntun_contracts.privacy import PrivacyActivation
+ from tuntun_core.services.privacy.component_reconciliation import (
+     ACK_NAMES,
+     PrivacyAckName,
+     PrivacyComponentAckReceipt,
+     PrivacyComponentAckRequest,
+     require_component_receipt_matches_request,
+ )
+ from tuntun_core.services.privacy.finish_registry import PrivacyFinishRegistry
+ 
++if TYPE_CHECKING:
++    from tuntun_core.services.privacy.observations import (
++        PrivacyObservationOperation,
++        PrivacyObservationStore,
++    )
++
+ RECEIPT_TAIL_SECONDS = 0.025
+ PRIVACY_RESPONSE_DEADLINE_SECONDS = 0.500
+ 
+ 
+ @dataclass(frozen=True, slots=True)
+ class PrivacyActivationReceipt:
+     receipt_id: UUID
+     authority_generation: int
+     local_authority_closed: bool
+     edge_acknowledged: bool
+     state: str
+     missing_acknowledgements: tuple[PrivacyAckName, ...]
+     source: str
+     reconciliation_pending: bool
+     recovery_state: str
+ 
+ 
+ class PrivacyActivationLockTicket:
+     def __init__(self, lock: asyncio.Lock) -> None:
+         self._lock = lock
+         self._released = False
+ 
+     def release(self) -> None:
+         if self._released:
+             return
+         self._released = True
+         self._lock.release()
+ 
+ 
+ class CancellationSafePrivacyActivationLock:
+     """Ticket lock that releases acquisitions racing timeout or cancellation."""
+ 
+     def __init__(self, monotonic: object | None = None) -> None:
+         self._lock = asyncio.Lock()
+         self._late_ticket_count = 0
+@@ -91,129 +97,158 @@ class CancellationSafePrivacyActivationLock:
+             waiter = asyncio.create_task(
+                 coroutine,
+                 name="privacy-activation-lock-ticket",
+             )
+         except BaseException:
+             with suppress(BaseException):
+                 coroutine.close()
+             raise
+         try:
+             return await asyncio.wait_for(asyncio.shield(waiter), timeout=remaining)
+         except BaseException:
+             waiter.cancel()
+             ticket: PrivacyActivationLockTicket | None = None
+             with suppress(BaseException):
+                 ticket = await asyncio.shield(waiter)
+             if ticket is not None:
+                 self._late_ticket_count += 1
+                 try:
+                     ticket.release()
+                 finally:
+                     self._late_ticket_count -= 1
+             raise
+ 
+ 
+ class PrivacySupervisor:
+     """Deadline-bound public privacy activation and post-response handoff."""
+ 
+     def __init__(
+         self,
+         *,
+         authority: Any,
+         finish_registry: PrivacyFinishRegistry,
+         post_response: Any,
+         components: Any,
+         activation_lock: CancellationSafePrivacyActivationLock,
++        observation_store: PrivacyObservationStore | None = None,
+     ) -> None:
+         self._authority = authority
+         self._finish_registry = finish_registry
+         self._post_response = post_response
+         self._components = components
+         self._activation_lock = activation_lock
++        self._observation_store = observation_store
+         monotonic = getattr(authority, "monotonic", None)
+         if not callable(monotonic):
+             raise TypeError("privacy_authority_monotonic_required")
+         self._monotonic = monotonic
+         self.last_closed_at: float | None = None
+         self.last_deadline: float | None = None
+ 
+     async def activate(self, request: PrivacyActivation) -> PrivacyActivationReceipt:
+         native_close = self._authority.close_and_capture()
+         seed = native_close.seed
++        observation_operation = None
++        if self._observation_store is not None:
++            try:
++                self._observation_store.require_authority(self._authority)
++                observation_operation = self._observation_store.register_operation(
++                    origin="activation",
++                    job_id=seed.job_id,
++                    turn_id=request.turn_id,
++                    observation=self._authority.state_snapshot(),
++                )
++            except BaseException:
++                observation_operation = None
+         source = self._source(request)
+         closed_at = native_close.closed_monotonic
+         if closed_at is None:
+             return self._last_resort(seed, source)
+         try:
+             observed_at = float(self._monotonic())
+         except BaseException:
+             return self._last_resort(seed, source)
+         if (
+             not math.isfinite(closed_at)
+             or not math.isfinite(observed_at)
+             or closed_at < 0
+             or observed_at < closed_at
+         ):
+             return self._last_resort(seed, source)
+         deadline = closed_at + PRIVACY_RESPONSE_DEADLINE_SECONDS
+         if observed_at >= deadline:
+             return self._last_resort(seed, source)
+         self.last_closed_at = closed_at
+         self.last_deadline = deadline
+         try:
+             barrier = self._finish_registry.start(
+                 seed.receipt_id,
+-                lambda: self._finish(seed, request, source, deadline),
++                lambda: self._finish(
++                    seed,
++                    request,
++                    source,
++                    deadline,
++                    observation_operation=observation_operation,
++                ),
+             )
+         except BaseException:
+-            return await self._finish_without_registry(seed, request, source, deadline)
++            return await self._finish_without_registry(
++                seed,
++                request,
++                source,
++                deadline,
++                observation_operation=observation_operation,
++            )
+         return await self._await_finish(barrier, seed, source)
+ 
+     async def _finish_without_registry(
+         self,
+         seed: Any,
+         request: PrivacyActivation,
+         source: str,
+         deadline: float,
++        *,
++        observation_operation: PrivacyObservationOperation | None = None,
+     ) -> PrivacyActivationReceipt:
+         coroutine = self._finish(
+             seed,
+             request,
+             source,
+             deadline,
+             publish=False,
+             force_degraded=True,
++            observation_operation=observation_operation,
+         )
+         try:
+             barrier = asyncio.create_task(
+                 coroutine,
+                 name=f"privacy-inline-finish:{seed.receipt_id}",
+             )
+         except BaseException:
+             self._request_global_sweep(
+                 "privacy_inline_finish_task_start_failed",
+                 seed.receipt_id,
+             )
+             receipt = await coroutine
+             owner = asyncio.current_task()
+             if owner is not None and owner.cancelling() > 0:
+                 raise asyncio.CancelledError from None
+             return receipt
+         barrier.add_done_callback(_observe_task)
+         return await self._await_finish(barrier, seed, source)
+ 
+     @staticmethod
+     def _source(request: object) -> str:
+         if type(request) is PrivacyActivation:
+             return request.source
+         return "invalid"
+ 
+     def _remaining(self, deadline: float) -> float:
+         now = float(self._monotonic())
+         remaining = deadline - now
+         if (
+             not math.isfinite(remaining)
+             or remaining <= 0
+             or remaining > PRIVACY_RESPONSE_DEADLINE_SECONDS
+         ):
+             return 0.0
+         return remaining
+@@ -231,93 +266,98 @@ class PrivacySupervisor:
+             try:
+                 receipt = await asyncio.shield(barrier)
+                 break
+             except asyncio.CancelledError:
+                 count_value = owner.cancelling() if owner is not None else 0
+                 if count_value > 0:
+                     for _ in range(count_value):
+                         if owner is not None:
+                             owner.uncancel()
+                     drained += count_value
+                     if not barrier.done():
+                         continue
+                 break
+         if receipt is None:
+             try:
+                 receipt = barrier.result()
+             except BaseException:
+                 receipt = self._last_resort(seed, source)
+         if drained and owner is not None:
+             for _ in range(drained):
+                 owner.cancel()
+             raise asyncio.CancelledError
+         if drained:
+             raise asyncio.CancelledError
+         return receipt
+ 
+     async def _finish(
+         self,
+         seed: Any,
+         request: PrivacyActivation,
+         source: str,
+         deadline: float,
+         *,
+         publish: bool = True,
+         force_degraded: bool = False,
++        observation_operation: PrivacyObservationOperation | None = None,
+     ) -> PrivacyActivationReceipt:
+         tail_deadline = deadline - RECEIPT_TAIL_SECONDS
+         ticket = None
+         tasks: dict[PrivacyAckName, asyncio.Task[PrivacyComponentAckReceipt]] = {}
+         requests: dict[PrivacyAckName, PrivacyComponentAckRequest] = {}
+         adopted: set[PrivacyAckName] = set()
+         acknowledged: dict[PrivacyAckName, bool] = {name: False for name in ACK_NAMES}
+         try:
+             ticket = await self._activation_lock.acquire_until(
+                 tail_deadline,
+                 monotonic=self._monotonic,
+             )
+             for name in ACK_NAMES:
+                 if self._remaining(tail_deadline) <= 0:
+                     break
+                 ack_request = PrivacyComponentAckRequest.for_job(
+                     seed.job_id,
+                     name,
+                     authority_generation=seed.generation,
+                     turn_id=request.turn_id,
+                 )
+                 requests[name] = ack_request
+-                task = self._start_ack_task(name, ack_request)
++                task = self._start_ack_task(
++                    name,
++                    ack_request,
++                    observation_operation=observation_operation,
++                )
+                 if task is not None:
+                     tasks[name] = task
+             if tasks and self._remaining(tail_deadline) > 0:
+                 done, pending = await asyncio.wait(
+                     set(tasks.values()),
+                     timeout=self._remaining(tail_deadline),
+                 )
+             else:
+                 done = set()
+                 pending = set(tasks.values())
+             for name, task in tasks.items():
+                 if task in pending or task not in done or task.cancelled():
+                     continue
+                 try:
+                     ack_receipt = task.result()
+                     require_component_receipt_matches_request(requests[name], ack_receipt)
+                     acknowledged[name] = True
+                 except BaseException:
+                     acknowledged[name] = False
+             pending_by_name = {name: task for name, task in tasks.items() if task in pending}
+             if pending_by_name:
+                 try:
+                     self._post_response.adopt_inflight_nowait(seed.receipt_id, pending_by_name)
+                     adopted.update(pending_by_name)
+                 except BaseException:
+                     self._request_global_sweep(
+                         "privacy_ack_adoption_failed",
+                         seed.receipt_id,
+                     )
+             missing = tuple(name for name in ACK_NAMES if not acknowledged[name])
+             receipt = PrivacyActivationReceipt(
+                 receipt_id=seed.receipt_id,
+                 authority_generation=seed.generation,
+                 local_authority_closed=True,
+                 edge_acknowledged=acknowledged["reachy"],
+@@ -349,74 +389,82 @@ class PrivacySupervisor:
+                 queued = False
+             if not queued:
+                 with suppress(BaseException):
+                     self._post_response.mark_adoption_orphaned_nowait(seed.receipt_id)
+                 receipt = self._with_global_sweep(receipt)
+             if publish:
+                 self._finish_registry.publish(receipt)
+             return receipt
+         except BaseException:
+             receipt = self._last_resort(seed, source)
+             if publish:
+                 with suppress(BaseException):
+                     self._finish_registry.publish(receipt)
+             return receipt
+         finally:
+             unfinished = {
+                 name: task
+                 for name, task in tasks.items()
+                 if name not in adopted and not task.done()
+             }
+             if unfinished:
+                 try:
+                     self._post_response.adopt_inflight_nowait(seed.receipt_id, unfinished)
+                 except BaseException:
+                     self._request_global_sweep(
+                         "privacy_ack_adoption_failed",
+                         seed.receipt_id,
+                     )
+             if ticket is not None:
+                 ticket.release()
+ 
+     def _start_ack_task(
+         self,
+         name: PrivacyAckName,
+         request: PrivacyComponentAckRequest,
++        *,
++        observation_operation: PrivacyObservationOperation | None = None,
+     ) -> asyncio.Task[PrivacyComponentAckReceipt] | None:
+         coroutine = None
+         try:
+-            coroutine = self._components.reconcile(request)
++            if observation_operation is None:
++                coroutine = self._components.reconcile(request)
++            else:
++                coroutine = self._components.reconcile(
++                    request,
++                    observation_operation=observation_operation,
++                )
+             task = asyncio.create_task(coroutine, name=f"privacy-ack:{name}")
+         except BaseException:
+             if coroutine is not None:
+                 close = getattr(coroutine, "close", None)
+                 if callable(close):
+                     with suppress(BaseException):
+                         close()
+             self._request_global_sweep("privacy_ack_task_start_failed", request.job_id)
+             return None
+         try:
+             task.add_done_callback(_observe_task)
+         except BaseException:
+             task.cancel()
+             _observe_task(task)
+             self._request_global_sweep("privacy_ack_callback_failed", request.job_id)
+             return None
+         return task
+ 
+     def _last_resort(
+         self,
+         seed: Any,
+         source: str,
+     ) -> PrivacyActivationReceipt:
+         self._request_global_sweep("privacy_activation_degraded")
+         return PrivacyActivationReceipt(
+             receipt_id=seed.receipt_id,
+             authority_generation=seed.generation,
+             local_authority_closed=True,
+             edge_acknowledged=False,
+             state="degraded_local_blocked",
+             missing_acknowledgements=ACK_NAMES,
+             source=source,
+             reconciliation_pending=True,
+             recovery_state="global_sweep_required",
+         )
+
+diff --git a/.superpowers/sdd/privacy-observations-before/apps/core/src/tuntun_core/workers/privacy_post_response_worker.py b/apps/core/src/tuntun_core/workers/privacy_post_response_worker.py
+index 8edbf5b..54a7772 100644
+--- a/.superpowers/sdd/privacy-observations-before/apps/core/src/tuntun_core/workers/privacy_post_response_worker.py
++++ b/apps/core/src/tuntun_core/workers/privacy_post_response_worker.py
+@@ -1,123 +1,131 @@
+ from __future__ import annotations
+ 
+ import asyncio
+ from collections import OrderedDict
+ from collections.abc import Callable, Coroutine
+ from contextlib import suppress
+ from dataclasses import dataclass
+ from itertools import count
+ from typing import Any, Protocol, cast
+ from uuid import UUID, uuid5
+ 
+ from tuntun_contracts.privacy import PrivacyActivation
+ from tuntun_core.adapters.sqlcipher.privacy_post_response_job_repository import (
+     PrivacyJobCorrupt,
+     PrivacyJobLeaseLost,
+ )
+ from tuntun_core.services.privacy.authority_store import PrivacyAuthorityObservation
+ from tuntun_core.services.privacy.component_reconciliation import (
+     ACK_NAMES,
+     PrivacyAckName,
+     PrivacyComponentAckReceipt,
+     PrivacyComponentAckRequest,
+     require_component_receipt_matches_request,
+ )
++from tuntun_core.services.privacy.observations import (
++    OperationOrigin,
++    PrivacyObservationOperation,
++    PrivacyObservationStore,
++)
+ from tuntun_core.services.privacy.post_response_jobs import (
+     PrivacyEffectName,
+     PrivacyPostResponseEffectReceipt,
+     PrivacyPostResponseJobClaim,
+     PrivacyPostResponseJobDraft,
+     PrivacyPostResponseOutstandingJob,
+     privacy_effect_idempotency_key,
+     privacy_global_effect_idempotency_key,
+     require_effect_receipt_matches_job,
+     require_global_effect_receipt_matches,
+ )
+ from tuntun_privacy_atomic import GENERATION_MAX, decode_word
+ 
+ JOB_EFFECT_TIMEOUT_SECONDS = 120.0
+ GLOBAL_EFFECT_TIMEOUT_SECONDS = 15.0
+ HEARTBEAT_INTERVAL_SECONDS = 10.0
+ STARTUP_RECOVERY_WAIT_SECONDS = 35.0
+ 
+ 
+ class PrivacyEffectBatchError(RuntimeError):
+     """One or more independent post-response effects failed or timed out."""
+ 
+ 
+ class PrivacyRecoveryDeferred(RuntimeError):
+     """Startup recovery is waiting on a still-live foreign lease."""
+ 
+ 
+ class ClockPort(Protocol):
+     def now(self) -> Any: ...
+ 
+     def monotonic(self) -> float: ...
+ 
+     async def sleep(self, seconds: float) -> None: ...
+ 
+ 
+ class PrivacyComponentReconcilerPort(Protocol):
+     async def reconcile(
+         self,
+         request: PrivacyComponentAckRequest,
++        *,
++        observation_operation: PrivacyObservationOperation | None = None,
+     ) -> PrivacyComponentAckReceipt: ...
+ 
+ 
+ @dataclass(frozen=True, slots=True)
+ class PrivacyRecoveryReceipt:
+     receipt_id: UUID
+     idempotency_key: str
+     source: str
+     authority_generation: int
+     local_authority_closed: bool
+     created_at: object
+ 
+ 
+ @dataclass(frozen=True, slots=True)
+ class PrivacyPostResponseHealthSnapshot:
+     backlog_size: int
+     durable_state_known: bool
+     durable_corrupt: bool
+     cycle_stalled: bool
+ 
+ 
+ @dataclass(frozen=True, slots=True)
+ class _GlobalPrivacyAttempt:
+     receipt: PrivacyRecoveryReceipt
+     observation: PrivacyAuthorityObservation
++    observation_operation: PrivacyObservationOperation | None = None
+ 
+ 
+ def _observation_is_exact(observation: object) -> bool:
+     if type(observation) is not PrivacyAuthorityObservation:
+         return False
+     if type(observation.process_epoch) is not UUID or type(observation.closed) is not bool:
+         return False
+     if type(observation.generation) is not int or type(observation.raw_word) is not int:
+         return False
+     try:
+         closed, exhausted, generation = decode_word(observation.raw_word)
+     except (OverflowError, RuntimeError, TypeError, ValueError):
+         return False
+     return (
+         generation >= 1
+         and generation == observation.generation
+         and closed is observation.closed
+         and (not exhausted or (closed and generation == GENERATION_MAX))
+     )
+ 
+ 
+ class PrivacyRecoveryReceiptFactory:
+     def __init__(self) -> None:
+         self._sequence = count(1)
+ 
+     def new_global_sweep(
+         self,
+         observation: Any,
+         source: str,
+         created_at: object,
+     ) -> PrivacyRecoveryReceipt:
+         if source not in {"startup_recovery", "periodic_recovery"}:
+             raise ValueError("privacy recovery source")
+         process_epoch = observation.process_epoch
+         generation = observation.generation
+@@ -144,89 +152,96 @@ def _dispose_unobserved(task: asyncio.Task[Any]) -> None:
+         with suppress(BaseException):
+             completed.result()
+ 
+     task.add_done_callback(observe)
+ 
+ 
+ def _create_task(
+     factory: Callable[[], Coroutine[Any, Any, Any]],
+     *,
+     name: str,
+ ) -> asyncio.Task[Any]:
+     coroutine = factory()
+     try:
+         return asyncio.create_task(coroutine, name=name)
+     except BaseException:
+         with suppress(BaseException):
+             coroutine.close()
+         raise
+ 
+ 
+ class PrivacyPostResponseWorker:
+     """Owns durable post-response persistence, effect markers and recovery."""
+ 
+     def __init__(
+         self,
+         *,
+         repository: Any,
+         components: PrivacyComponentReconcilerPort,
+         transport: Any,
+         budget: Any,
+         audit: Any,
+         receipt_factory: PrivacyRecoveryReceiptFactory,
+         clock: ClockPort,
+         reconciliation_boundary: Any,
+         authority: Any | None = None,
++        observation_store: PrivacyObservationStore | None = None,
+         capacity: int = 128,
+         job_effect_timeout_seconds: float = JOB_EFFECT_TIMEOUT_SECONDS,
+         global_effect_timeout_seconds: float = GLOBAL_EFFECT_TIMEOUT_SECONDS,
+         heartbeat_interval_seconds: float = HEARTBEAT_INTERVAL_SECONDS,
+         completed_cache_capacity: int = 1_024,
+     ) -> None:
+         if type(completed_cache_capacity) is not int or completed_cache_capacity < 1:
+             raise ValueError("privacy completed cache capacity must be positive")
+         if getattr(reconciliation_boundary, "authority", object()) is not authority:
+             raise RuntimeError("privacy_reconciliation_authority_mismatch")
+         self.repository = repository
+         self.jobs = repository
+         self._components = components
+         self._transport = transport
+         self._budget = budget
+         self._audit = audit
+         self._receipt_factory = receipt_factory
+         self._clock = clock
+         self._authority = authority
++        self._observation_store = observation_store
++        if self._observation_store is not None:
++            try:
++                self._observation_store.require_authority(cast(Any, self._authority))
++            except BaseException:
++                self._observation_store = None
+         self._reconciliation_boundary = reconciliation_boundary
+         self._mailbox: asyncio.Queue[PrivacyPostResponseJobDraft] = asyncio.Queue(
+             maxsize=capacity,
+         )
+         self._retry_draft: PrivacyPostResponseJobDraft | None = None
+         self._live_ack_tasks: dict[tuple[UUID, str], asyncio.Task[Any]] = {}
+         self._orphaned_ack_keys: set[tuple[UUID, str]] = set()
+         self._owned_tasks: set[asyncio.Task[Any]] = set()
+         self._inflight_processing: set[asyncio.Task[Any]] = set()
+         self._active_claims: set[UUID] = set()
+         self._completed_claims: OrderedDict[UUID, None] = OrderedDict()
+         self._completed_cache_capacity = completed_cache_capacity
+         self._durable_state_known = False
+         self._durable_backlog_size = 0
+         self._durable_corrupt = False
+         self._cycle_started_at: float | None = None
+         self._last_cycle_finished_at: float | None = None
+         self._sweep_requested = False
+         self._sweep_marker: tuple[object, object, str] | None = None
+         self._last_swept_marker: tuple[object, object, str] | None = None
+         self._global_attempts: dict[tuple[str, UUID, int, int], _GlobalPrivacyAttempt] = {}
+         self.global_sweep_count = 0
+         self.startup_global_sweep_count = 0
+         self.available = True
+         self._job_timeout = float(job_effect_timeout_seconds)
+         self._global_timeout = float(global_effect_timeout_seconds)
+         self._heartbeat_interval = float(heartbeat_interval_seconds)
+ 
+     @property
+     def clock(self) -> ClockPort:
+         return self._clock
+ 
+     @property
+     def retry_draft_id(self) -> UUID | None:
+         if self._retry_draft is None:
+@@ -472,126 +487,148 @@ class PrivacyPostResponseWorker:
+                     task.cancel()
+             raise
+         results: dict[str, object] = {}
+         pending_by_name: dict[str, asyncio.Task[object]] = {}
+         cancelled_pending: list[asyncio.Task[object]] = []
+         for task in pending:
+             name = next(item_name for item_name, item_task in tasks.items() if item_task is task)
+             pending_by_name[name] = task
+             if name not in noncancelable:
+                 task.cancel()
+                 if name in drain_cancelled:
+                     cancelled_pending.append(task)
+         if cancelled_pending:
+             await asyncio.gather(*cancelled_pending, return_exceptions=True)
+         for name, task in tasks.items():
+             if task in pending:
+                 errors[name] = TimeoutError(f"privacy_effect_timeout:{name}")
+                 continue
+             try:
+                 results[name] = task.result()
+             except BaseException as error:
+                 errors[name] = error
+         return results, errors, pending_by_name
+ 
+     @staticmethod
+     def _effect_port_name(name: PrivacyEffectName) -> str:
+         return {
+             "transport": "transport_reconcile",
+             "budget": "budget_reconcile",
+             "audit": "audit_append",
+         }[name]
+ 
+     def _component_operation_factory(
+         self,
+         request: PrivacyComponentAckRequest,
++        *,
++        observation_operation: PrivacyObservationOperation | None = None,
+     ) -> Callable[[], Coroutine[Any, Any, object]]:
+         def run() -> Coroutine[Any, Any, object]:
++            if observation_operation is not None:
++                return cast(
++                    Coroutine[Any, Any, object],
++                    self._components.reconcile(
++                        request,
++                        observation_operation=observation_operation,
++                    ),
++                )
+             return cast(Coroutine[Any, Any, object], self._components.reconcile(request))
+ 
+         return run
+ 
+     def _adopted_ack_operation_factory(
+         self,
+         task: asyncio.Task[Any],
+     ) -> Callable[[], Coroutine[Any, Any, object]]:
+         def run() -> Coroutine[Any, Any, object]:
+             return self._await_adopted_ack(task)
+ 
+         return run
+ 
+     async def _run_effects_once(
+         self,
+         claim: PrivacyPostResponseJobClaim,
+         lease_lost: asyncio.Event,
+     ) -> None:
+         job = claim.job
++        operation = (
++            self._observation_store.operation_for_activation(
++                job_id=job.job_id,
++                generation=job.authority_generation,
++                turn_id=job.activation.turn_id,
++            )
++            if self._observation_store is not None
++            else None
++        )
+         pending_components = await self.repository.pending_components(claim, self._clock.now())
+         observation: PrivacyAuthorityObservation | None = None
+         try:
+             captured = (
+                 cast(Any, self._authority).state_snapshot() if self._authority is not None else None
+             )
+             if _observation_is_exact(captured):
+                 observation = cast(PrivacyAuthorityObservation, captured)
+         except Exception:
+             pass
+         deadline = asyncio.get_running_loop().time() + self._job_timeout
+         scope = self._reconciliation_boundary.issue_scope(
+             target=job,
+             observation=observation,
+             deadline=deadline,
+         )
+         operations: dict[str, Callable[[], Coroutine[Any, Any, object]]] = {}
+         component_requests: dict[str, PrivacyComponentAckRequest] = {}
+         adopted_components: set[str] = set()
+         noncancelable: set[str] = set()
+         for component in pending_components:
+             request = PrivacyComponentAckRequest(
+                 job_id=job.job_id,
+                 component_code=component.component_code,
+                 authority_generation=job.authority_generation,
+                 idempotency_key=component.idempotency_key,
+                 turn_id=job.activation.turn_id,
+             )
+             operation_name = f"component:{component.component_code}"
+             component_requests[operation_name] = request
+             adopted = self._live_ack_tasks.get(
+                 (job.activation_receipt_id, component.component_code),
+             )
+             if adopted is None:
+-                operations[operation_name] = self._component_operation_factory(request)
++                operations[operation_name] = self._component_operation_factory(
++                    request,
++                    observation_operation=operation,
++                )
+                 if component.component_code == "reachy":
+                     noncancelable.add(operation_name)
+             else:
+                 adopted_components.add(operation_name)
+                 operations[operation_name] = self._adopted_ack_operation_factory(adopted)
+         if not job.transport_reconciled:
+             operations["transport"] = lambda: self._transport.reconcile_open_once(
+                 job,
+                 idempotency_key=privacy_effect_idempotency_key(job.job_id, "transport"),
+                 scope=scope,
+             )
+         if not job.budget_reconciled:
+             operations["budget"] = lambda: self._budget.reconcile_open_once(
+                 job,
+                 idempotency_key=privacy_effect_idempotency_key(job.job_id, "budget"),
+                 scope=scope,
+             )
+         if not job.audit_appended:
+             operations["audit"] = lambda: self._audit.append_privacy_once(
+                 job,
+                 idempotency_key=privacy_effect_idempotency_key(job.job_id, "audit"),
+             )
+ 
+         def preserve_pending_noncancelable(
+             pending: dict[str, asyncio.Task[object]],
+         ) -> None:
+             for name, task in pending.items():
+                 if name == "component:reachy" and name not in adopted_components:
+                     self.adopt_inflight_nowait(
+                         job.activation_receipt_id,
+                         {"reachy": task},
+                     )
+ 
+         results, errors, pending_tasks = await self._start_and_collect(
+             operations,
+@@ -870,98 +907,115 @@ class PrivacyPostResponseWorker:
+     ) -> PrivacyRecoveryReceipt:
+         self._reconciliation_boundary.require_caller_not_producing(asyncio.current_task())
+         if not self.available:
+             raise RuntimeError("privacy_recovery_worker_unavailable")
+         if authority is not self._authority:
+             raise RuntimeError("privacy_reconciliation_authority_mismatch")
+         observation = cast(Any, authority).state_snapshot()
+         if not _observation_is_exact(observation):
+             raise ValueError("privacy_global_sweep_observation_invalid")
+         observation = cast(PrivacyAuthorityObservation, observation)
+         if observation.closed is not True:
+             raise RuntimeError("privacy_global_sweep_requires_closed_authority")
+         current_scope = (
+             observation.process_epoch,
+             observation.generation,
+             observation.raw_word,
+         )
+         for prior_key in tuple(self._global_attempts):
+             if prior_key[1:] != current_scope:
+                 prior = self._global_attempts.pop(prior_key, None)
+                 if prior is not None:
+                     self.mark_adoption_orphaned_nowait(prior.receipt.receipt_id)
+         attempt_key = (
+             source,
+             observation.process_epoch,
+             observation.generation,
+             observation.raw_word,
+         )
+         attempt = self._global_attempts.get(attempt_key)
+         if attempt is None:
+             receipt = self._receipt_factory.new_global_sweep(
+                 observation,
+                 source,
+                 self._clock.now(),
+             )
+-            attempt = _GlobalPrivacyAttempt(receipt=receipt, observation=observation)
++            operation = (
++                self._observation_store.register_operation(
++                    origin=cast(OperationOrigin, receipt.source),
++                    job_id=receipt.receipt_id,
++                    turn_id=None,
++                    observation=observation,
++                )
++                if self._observation_store is not None
++                else None
++            )
++            attempt = _GlobalPrivacyAttempt(
++                receipt=receipt,
++                observation=observation,
++                observation_operation=operation,
++            )
+             self._global_attempts[attempt_key] = attempt
+         if (
+             self._global_attempts.get(attempt_key) is not attempt
+             or attempt.observation != observation
+         ):
+             raise RuntimeError("privacy_global_attempt_scope_mismatch")
+         receipt = attempt.receipt
+         deadline = asyncio.get_running_loop().time() + self._global_timeout
+         scope = self._reconciliation_boundary.issue_scope(
+             target=receipt,
+             observation=observation,
+             deadline=deadline,
+         )
+         base_key = receipt.idempotency_key
+         operations: dict[str, Callable[[], Coroutine[Any, Any, object]]] = {}
+         adopted_components: set[str] = set()
+         for component in ACK_NAMES:
+             request = PrivacyComponentAckRequest.for_job(
+                 receipt.receipt_id,
+                 component,
+                 authority_generation=receipt.authority_generation,
+                 turn_id=None,
+             )
+             operation_name = f"component:{component}"
+             adopted = self._live_ack_tasks.get((receipt.receipt_id, component))
+             if adopted is None:
+-                operations[operation_name] = self._component_operation_factory(request)
++                operations[operation_name] = self._component_operation_factory(
++                    request,
++                    observation_operation=attempt.observation_operation,
++                )
+             else:
+                 adopted_components.add(operation_name)
+                 operations[operation_name] = self._adopted_ack_operation_factory(adopted)
+         operations["transport"] = lambda: self._transport.reconcile_all_open_once(
+             authority_generation=receipt.authority_generation,
+             idempotency_key=privacy_global_effect_idempotency_key(base_key, "transport"),
+             scope=scope,
+         )
+         operations["budget"] = lambda: self._budget.reconcile_all_open_once(
+             authority_generation=receipt.authority_generation,
+             idempotency_key=privacy_global_effect_idempotency_key(base_key, "budget"),
+             scope=scope,
+         )
+         operations["audit"] = lambda: self._audit.append_global_privacy_recovery_once(
+             receipt,
+             idempotency_key=privacy_global_effect_idempotency_key(base_key, "audit"),
+         )
+ 
+         def preserve_global_reachy(pending: dict[str, asyncio.Task[object]]) -> None:
+             task = pending.get("component:reachy")
+             if task is not None and "component:reachy" not in adopted_components:
+                 self.adopt_inflight_nowait(receipt.receipt_id, {"reachy": task})
+ 
+         results, errors, pending_tasks = await self._start_and_collect(
+             operations,
+             deadline=deadline,
+             noncancelable=(
+                 frozenset()
+                 if "component:reachy" in adopted_components
+                 else frozenset({"component:reachy"})
+             ),
+             drain_cancelled=frozenset(adopted_components),
+             preserve_noncancelable=preserve_global_reachy,
+         )
+         preserve_global_reachy(pending_tasks)
+@@ -973,70 +1027,72 @@ class PrivacyPostResponseWorker:
+                         name.removeprefix("component:"),
+                     )
+                     require_component_receipt_matches_request(
+                         PrivacyComponentAckRequest.for_job(
+                             receipt.receipt_id,
+                             component_code,
+                             authority_generation=receipt.authority_generation,
+                             turn_id=None,
+                         ),
+                         cast(PrivacyComponentAckReceipt, completed),
+                     )
+                     self._forget_ack((receipt.receipt_id, component_code))
+                 else:
+                     require_global_effect_receipt_matches(
+                         cast(PrivacyPostResponseEffectReceipt, completed),
+                         effect_name=name,
+                         authority_generation=receipt.authority_generation,
+                         idempotency_key=privacy_global_effect_idempotency_key(base_key, name),
+                     )
+             except BaseException as error:
+                 errors[name] = error
+                 if name in adopted_components:
+                     self._forget_ack((receipt.receipt_id, name.removeprefix("component:")))
+         if errors:
+             codes = ",".join(sorted(errors))
+             raise PrivacyEffectBatchError(f"privacy_global_sweep_partial:{codes}")
+         try:
+             if self._global_attempts.get(attempt_key) is not attempt:
+                 raise RuntimeError("privacy_global_attempt_consumed")
+             if attempt.receipt is not scope.target or attempt.observation != scope.observation:
+                 raise RuntimeError("privacy_global_attempt_scope_mismatch")
+             self._reconciliation_boundary.require_current(scope)
+         except (RuntimeError, PermissionError, TimeoutError, TypeError, ValueError) as error:
+             raise PrivacyEffectBatchError("privacy_global_sweep_partial:scope") from error
+         self._global_attempts.pop(attempt_key)
++        if self._observation_store is not None and attempt.observation_operation is not None:
++            self._observation_store.finish_operation(attempt.observation_operation)
+         self.global_sweep_count += 1
+         if source == "startup_recovery":
+             self.startup_global_sweep_count += 1
+         return receipt
+ 
+     async def global_reconcile_before_ready(self, authority: Any) -> PrivacyRecoveryReceipt:
+         receipt = await self.global_reconcile_once(authority, "startup_recovery")
+         self._sweep_requested = False
+         self._last_swept_marker = self._sweep_marker
+         self._sweep_marker = None
+         return receipt
+ 
+     async def recover_before_ready(
+         self,
+         authority: Any | None = None,
+     ) -> PrivacyRecoveryReceipt | None:
+         if not self.available:
+             raise RuntimeError("privacy_recovery_worker_unavailable")
+         receipt = None
+         target_authority = authority if authority is not None else self._authority
+         if target_authority is None:
+             self._durable_state_known = False
+             raise RuntimeError("privacy_recovery_authority_required")
+         receipt = await self.global_reconcile_before_ready(target_authority)
+         await self.drain_until_quiescent()
+         return receipt
+ 
+     async def run_one_periodic_cycle(self) -> None:
+         self._cycle_started_at = self._clock.monotonic()
+         try:
+             await self.repository.recover_stale(self._clock.now())
+             await self.persist_accepted_drafts()
+             await self.drain_once()
+         except PrivacyJobCorrupt:
+             raise
+
+diff --git a/.superpowers/sdd/privacy-observations-before/apps/core/src/tuntun_core/bootstrap/container.py b/apps/core/src/tuntun_core/bootstrap/container.py
+index 8d2e7e8..bd319c3 100644
+--- a/.superpowers/sdd/privacy-observations-before/apps/core/src/tuntun_core/bootstrap/container.py
++++ b/apps/core/src/tuntun_core/bootstrap/container.py
+@@ -2284,70 +2284,71 @@ class ProductionContainer:
+         lease = CoreProcessLease.acquire(
+             configured_state_root / "core-process.lock",
+         )
+         try:
+             required_reachy_transport_parts = (
+                 reachy_endpoint,
+                 reachy_tls_context,
+                 reachy_device_registry,
+                 reachy_pairing_keys,
+                 reachy_duplex_state,
+                 reachy_handler,
+                 reachy_time_issuer,
+             )
+             owns_reachy_transport = all(
+                 component is not None for component in required_reachy_transport_parts
+             )
+             if any(component is not None for component in required_reachy_transport_parts) and (
+                 not owns_reachy_transport
+             ):
+                 raise TypeError("production reachy transport composition incomplete")
+             secrets = MacOSKeychainSecretProvider()
+             controlled_search_provider_secret_provider = _production_provider_secret_provider(
+                 None,
+                 enabled=True,
+                 allow_test_provider_secret_provider=False,
+             )
+             privacy_authority: Any | None = None
+             if privacy_post_response_enabled:
+                 from tuntun_core.services.privacy.authority_store import PrivacyAuthorityStore
+ 
+                 privacy_authority = PrivacyAuthorityStore(
+                     process_epoch=uuid4()
+                     if privacy_process_epoch is None
+                     else privacy_process_epoch,
+                     initial_generation=1,
++                    observation_clock=clock,
+                 )
+             operations = PrivacyOperationTracker(privacy_authority)
+             task1_keys = task1_identity_key_provider.current_keys()
+             install_task1_sqlcipher_repository_facades(
+                 sqlcipher_uow_factory,
+                 clock,
+                 task1_keys,
+             )
+             task1_identity = build_task1_identity_container(
+                 sqlcipher_uow_factory,
+                 clock,
+                 task1_keys,
+                 capability_stage=task1_capability_stage,
+                 search_feature_state=task1_search_feature_state,
+                 action_authorities_installed=True,
+                 privacy_authority=privacy_authority,
+             )
+             action_memory = build_sqlcipher_action_memory_runtime(
+                 sqlcipher_uow_factory,
+                 clock,
+                 task1_keys,
+                 identity_services=task1_identity.identity_services,
+                 budget_evidence=budget_evidence,
+                 privacy_authority=privacy_authority,
+             )
+             identity_lifecycle = Task1IdentityRuntimeSupervisor(
+                 task1_identity,
+                 prepared_mutations=ExpiredPreparedMutationReconciler(
+                     cast(PreparedExpiryUnitOfWorkFactoryPort, sqlcipher_uow_factory), clock
+                 ),
+             )
+             timer_runtime = build_sqlcipher_timer_runtime(
+                 sqlcipher_uow_factory,
+                 clock,
+                 task1_keys,
+@@ -2973,90 +2974,94 @@ class ProductionContainer:
+             )
+         if component_ports is None:
+             raise AssertionError("unreachable")
+         provided = frozenset(component_ports)
+         required = frozenset(ACK_NAMES)
+         if provided != required:
+             raise RuntimeError("privacy_post_response_ack_adapters_incomplete")
+         for name in ACK_NAMES:
+             method = getattr(component_ports[name], "acknowledge_privacy_component", None)
+             if not callable(method) or not inspect.iscoroutinefunction(method):
+                 raise TypeError("privacy_ack_port_must_be_async")
+         from tuntun_core.adapters.sqlcipher.privacy_post_response_job_repository import (
+             PrivacyPostResponseJobRepository,
+         )
+         from tuntun_core.services.privacy.finish_registry import PrivacyFinishRegistry
+         from tuntun_core.services.privacy.supervisor import (
+             CancellationSafePrivacyActivationLock,
+             PrivacySupervisor,
+         )
+ 
+         boundary = PrivacyReconciliationBoundary.from_production_core(
+             core=core,
+             sessions=sessions,
+             coordinator=coordinator,
+             reconciler=reconciler,
+         )
+         authority = boundary.authority
+         transport = PrivacyTransportReconciliationAdapter(boundary)
+         budget = PrivacyBudgetReconciliationAdapter(
+             core.budget_guard,
+             reconciliation_boundary=boundary,
+             reconciler=reconciler,
+         )
+         finish_registry = PrivacyFinishRegistry()
+         job_repository = PrivacyPostResponseJobRepository(core.sqlcipher_uow_factory)
++        observations = authority.observations
+         component_reconciler = PrivacyComponentReconciler(
+             cast(Mapping[Any, Any], component_ports),
++            observations=observations,
+         )
+         worker = PrivacyPostResponseWorker(
+             repository=job_repository,
+             components=component_reconciler,
+             transport=transport,
+             budget=budget,
+             audit=audit_appender,
+             receipt_factory=PrivacyRecoveryReceiptFactory(),
+             clock=_PrivacyRuntimeClock(clock),
+             reconciliation_boundary=boundary,
+             authority=authority,
++            observation_store=observations,
+         )
+         supervisor = PrivacySupervisor(
+             authority=authority,
+             finish_registry=finish_registry,
+             post_response=worker,
+             components=component_reconciler,
+             activation_lock=CancellationSafePrivacyActivationLock(),
++            observation_store=observations,
+         )
+         lifecycle = PrivacyPostResponseLifecycle(worker=worker)
+         return PrivacyPostResponseProductionRuntime(
+             authority=authority,
+             finish_registry=finish_registry,
+             job_repository=job_repository,
+             component_reconciler=component_reconciler,
+             worker=worker,
+             supervisor=supervisor,
+             lifecycle=lifecycle,
+         )
+ 
+     async def start(self) -> None:
+         # The process lease and shared storage belong to one lifetime startup.
+         # Reject duplicate/concurrent calls before they can enter owned cleanup.
+         if self._start_claimed or self._stop_requested:
+             raise RuntimeError("production_container_already_started")
+         self._start_claimed = True
+         identity_started = False
+         privacy_started = False
+         timer_started = False
+         offline_asr_start_attempted = False
+         foundation_started = False
+         if self.identity_lifecycle is not None:
+             try:
+                 await self.identity_lifecycle.start()
+             except BaseException:
+                 # No later runtime has started or accepted traffic. A concurrent
+                 # stop owns lease release and deferred shared-storage finalization.
+                 if not self._stop_requested:
+                     self.core_process_lease.release_after_shutdown()
+                 raise
+             identity_started = True
+         try:
+             if self.reachy_transport_lifecycle is not None:
+
+diff --git a/tests/unit/privacy/test_runtime_observations.py b/tests/unit/privacy/test_runtime_observations.py
+new file mode 100644
+index 0000000..75aa4fa
+--- /dev/null
++++ b/tests/unit/privacy/test_runtime_observations.py
+@@ -0,0 +1,468 @@
++from datetime import UTC, datetime, timedelta
++from uuid import UUID
++
++import pytest
++from tuntun_core.services.privacy.authority_store import PrivacyAuthorityStore
++
++
++def test_authority_exposes_optional_observation_source():
++    authority = PrivacyAuthorityStore(UUID(int=1))
++    assert hasattr(authority, "observations")
++    assert authority.observations is None
++
++
++class Clock:
++    value = datetime(2026, 9, 21, tzinfo=UTC)
++
++    def now(self):
++        return self.value
++
++
++def test_real_authority_lifecycle_and_snapshot_invalidation():
++    clock = Clock()
++    authority = PrivacyAuthorityStore(UUID(int=1), observation_clock=clock)
++    source = authority.observations
++    initial = source.snapshot()
++    assert initial.origin == "initial_closed"
++    assert initial.authority_observed_at == clock.value
++    assert len(initial.components) == 9
++    assert authority.native_close_count == 0
++    clock.value += timedelta(seconds=1)
++    close = authority.close_and_capture()
++    closed = source.snapshot()
++    assert closed.origin == "activation_close"
++    assert closed.closed_monotonic_ns == close.closed_monotonic_ns
++    with pytest.raises(RuntimeError):
++        source.revalidate(initial)
++    authority.reopen_after_verified_owner(authority.observe_closed_for_verified_owner())
++    assert source.snapshot().origin == "verified_owner_reopen"
++    assert not source.snapshot().authority.closed
++
++
++def test_paired_ack_first_winner_stale_handles_and_scope():
++    from tuntun_core.services.privacy.component_reconciliation import (
++        PrivacyComponentAckReceipt,
++        PrivacyComponentAckRequest,
++    )
++
++    clock = Clock()
++    authority = PrivacyAuthorityStore(UUID(int=1), observation_clock=clock)
++    authority.close_and_capture()
++    source = authority.observations
++    observation = authority.state_snapshot()
++    job = authority.job_id_for(observation.generation)
++    operation = source.register_operation(
++        origin="activation", job_id=job, turn_id=None, observation=observation
++    )
++    assert operation is not None
++    assert (
++        source.operation_for_activation(job_id=job, generation=observation.generation, turn_id=None)
++        is operation
++    )
++    request = PrivacyComponentAckRequest.for_job(
++        job, "stt", authority_generation=observation.generation, turn_id=None
++    )
++    first = source.request_started(operation, request)
++    clock.value += timedelta(seconds=1)
++    second = source.request_started(operation, request)
++    winning_start = clock.value
++    clock.value += timedelta(seconds=1)
++    receipt = PrivacyComponentAckReceipt(
++        job, "stt", observation.generation, request.idempotency_key, UUID(int=99)
++    )
++    source.acknowledgement_received(second, request, receipt)
++    winning = source.snapshot()
++    assert winning.components[1].requested_at == winning_start
++    assert winning.components[1].acknowledged_at == clock.value
++    source.acknowledgement_received(first, request, receipt)
++    assert source.snapshot().components[1] == winning.components[1]
++    source.finish_operation(operation)
++    assert (
++        source.operation_for_activation(job_id=job, generation=observation.generation, turn_id=None)
++        is None
++    )
++    authority.close_and_capture()
++    source.acknowledgement_received(second, request, receipt)
++    assert source.snapshot().components == (None,) * 9
++
++
++def test_clock_rollback_is_sticky_and_resets_on_new_token():
++    clock = Clock()
++    authority = PrivacyAuthorityStore(UUID(int=1), observation_clock=clock)
++    source = authority.observations
++    authority.close_and_capture()
++    observation = authority.state_snapshot()
++    operation = source.register_operation(
++        origin="activation",
++        job_id=authority.job_id_for(observation.generation),
++        turn_id=None,
++        observation=observation,
++    )
++    from tuntun_core.services.privacy.component_reconciliation import PrivacyComponentAckRequest
++
++    request = PrivacyComponentAckRequest.for_job(
++        authority.job_id_for(observation.generation),
++        "tts",
++        authority_generation=observation.generation,
++        turn_id=None,
++    )
++    clock.value -= timedelta(seconds=1)
++    source.request_started(operation, request)
++    assert not source.snapshot().clock_healthy
++    assert source.snapshot().components[3].requested_at is None
++    clock.value += timedelta(seconds=10)
++    source.request_started(operation, request)
++    assert not source.snapshot().clock_healthy
++    authority.close_and_capture()
++    assert source.snapshot().clock_healthy
++
++
++def test_exhausted_token_preserves_authority_and_activation_family():
++    from tuntun_privacy_atomic import GENERATION_MAX
++
++    clock = Clock()
++    authority = PrivacyAuthorityStore(UUID(int=1), GENERATION_MAX - 1, observation_clock=clock)
++    authority.close_and_capture()
++    source = authority.observations
++    first = source.snapshot()
++    job = authority.job_id_for(GENERATION_MAX)
++    operation = source.register_operation(
++        origin="activation", job_id=job, turn_id=UUID(int=3), observation=first.authority
++    )
++    source.finish_operation(operation)
++    clock.value += timedelta(seconds=1)
++    authority.close_and_capture()
++    assert source.snapshot().authority_observed_at == first.authority_observed_at
++    assert source.snapshot().closed_monotonic_ns == first.closed_monotonic_ns
++    assert (
++        source.register_operation(
++            origin="activation", job_id=job, turn_id=UUID(int=4), observation=first.authority
++        )
++        is None
++    )
++
++
++def test_repeated_exhausted_close_retains_clock_watermark_and_sticky_fault():
++    from tuntun_core.services.privacy.component_reconciliation import PrivacyComponentAckRequest
++    from tuntun_privacy_atomic import GENERATION_MAX
++
++    clock = Clock()
++    start = clock.value
++    authority = PrivacyAuthorityStore(UUID(int=1), GENERATION_MAX - 1, observation_clock=clock)
++    authority.close_and_capture()
++    source = authority.observations
++    job = authority.job_id_for(GENERATION_MAX)
++    operation = source.register_operation(
++        origin="activation",
++        job_id=job,
++        turn_id=UUID(int=3),
++        observation=authority.state_snapshot(),
++    )
++    request = PrivacyComponentAckRequest.for_job(
++        job, "stt", authority_generation=GENERATION_MAX, turn_id=UUID(int=3)
++    )
++    assert source.request_started(operation, request) is not None
++    first = source.snapshot()
++    clock.value = start + timedelta(seconds=10)
++    authority.close_and_capture()
++    later = source.snapshot()
++    assert later.observed_at == clock.value
++    assert later.clock_healthy
++    clock.value = start + timedelta(seconds=5)
++    authority.close_and_capture()
++    rolled_back = source.snapshot()
++    assert not rolled_back.clock_healthy
++    assert rolled_back.observed_at == later.observed_at
++    clock.value = start + timedelta(seconds=20)
++    authority.close_and_capture()
++    sticky = source.snapshot()
++    assert not sticky.clock_healthy
++    assert sticky.observed_at == later.observed_at
++    assert first.revision < later.revision < rolled_back.revision < sticky.revision
++    for snapshot in (later, rolled_back, sticky):
++        assert snapshot.authority == first.authority
++        assert snapshot.origin == first.origin
++        assert snapshot.authority_observed_at == first.authority_observed_at
++        assert snapshot.closed_monotonic_ns == first.closed_monotonic_ns
++        assert snapshot.tick_failure_code == first.tick_failure_code
++        assert snapshot.components == first.components
++    assert (
++        source.operation_for_activation(job_id=job, generation=GENERATION_MAX, turn_id=UUID(int=3))
++        is operation
++    )
++    assert (
++        source.register_operation(
++            origin="activation",
++            job_id=job,
++            turn_id=UUID(int=4),
++            observation=authority.state_snapshot(),
++        )
++        is None
++    )
++
++
++@pytest.mark.parametrize(
++    "method,code",
++    [
++        ("fail_next_monotonic_capture_for_test", "privacy_close_tick_unavailable"),
++        ("fail_next_return_for_test", "privacy_close_return_unavailable"),
++    ],
++)
++def test_actual_native_post_cas_fault_recorded(method, code):
++    authority = PrivacyAuthorityStore(UUID(int=1), observation_clock=Clock())
++    getattr(authority._word, method)()
++    result = authority.close_and_capture()
++    observed = authority.observations.snapshot()
++    assert result.seed.generation == observed.authority.generation == 2
++    assert observed.tick_failure_code == result.tick_failure_code == code
++    assert observed.closed_monotonic_ns is None
++
++
++def test_bounded_registrations_owner_and_copied_handles_rejected():
++    from copy import copy
++
++    from tuntun_core.services.privacy.component_reconciliation import (
++        PrivacyComponentAckReceipt,
++        PrivacyComponentAckRequest,
++    )
++
++    clock = Clock()
++    authority = PrivacyAuthorityStore(UUID(int=1), observation_clock=clock)
++    source = authority.observations
++    replacement = PrivacyAuthorityStore(UUID(int=1), observation_clock=clock)
++    with pytest.raises(ValueError):
++        source.require_authority(replacement)
++    operations = []
++    for i, origin in enumerate(("activation", "startup_recovery", "periodic_recovery")):
++        job = authority.job_id_for(1) if i == 0 else UUID(int=10 + i)
++        operation = source.register_operation(
++            origin=origin, job_id=job, turn_id=None, observation=authority.state_snapshot()
++        )
++        assert operation is not None
++        operations.append(operation)
++        assert (
++            source.register_operation(
++                origin=origin, job_id=job, turn_id=None, observation=authority.state_snapshot()
++            )
++            is operation
++        )
++        assert (
++            source.register_operation(
++                origin=origin,
++                job_id=UUID(int=100),
++                turn_id=None,
++                observation=authority.state_snapshot(),
++            )
++            is None
++        )
++    request = PrivacyComponentAckRequest.for_job(
++        authority.job_id_for(1), "stt", authority_generation=1, turn_id=None
++    )
++    assert source.request_started(copy(operations[0]), request) is None
++    assert replacement.observations.request_started(operations[0], request) is None
++    handle = source.request_started(operations[0], request)
++    receipt = PrivacyComponentAckReceipt(
++        request.job_id, "stt", 1, request.idempotency_key, UUID(int=9)
++    )
++    source.acknowledgement_received(copy(handle), request, receipt)
++    assert source.snapshot().components[1].acknowledged_at is None
++    source.acknowledgement_received(handle, request, receipt)
++    assert source.snapshot().components[1].downstream_receipt_id == UUID(int=9)
++
++
++@pytest.mark.parametrize("bad_value", [None, datetime(2026, 9, 21), "not-a-time"])
++def test_invalid_clock_keeps_native_policy_and_unknown_times(bad_value):
++    clock = Clock()
++    clock.value = bad_value
++    authority = PrivacyAuthorityStore(UUID(int=1), observation_clock=clock)
++    initial = authority.observations.snapshot()
++    assert not initial.clock_healthy
++    assert initial.authority_observed_at is None
++    assert authority.close_and_capture().seed.generation == 2
++    authority.reopen_after_verified_owner(authority.observe_closed_for_verified_owner())
++    assert not authority.is_closed
++    assert not authority.observations.snapshot().clock_healthy
++
++
++def test_raising_clock_and_hook_failures_do_not_change_native_outcomes(monkeypatch):
++    class RaisingClock:
++        def now(self):
++            raise KeyboardInterrupt
++
++    authority = PrivacyAuthorityStore(UUID(int=1), observation_clock=RaisingClock())
++    assert not authority.observations.snapshot().clock_healthy
++
++    def fail(*args, **kwargs):
++        raise KeyboardInterrupt
++
++    monkeypatch.setattr(authority.observations, "record_authority", fail)
++    assert authority.close_and_capture().seed.generation == 2
++    authority.reopen_after_verified_owner(authority.observe_closed_for_verified_owner())
++    assert not authority.is_closed
++
++
++def test_gated_clock_allows_new_token_and_stale_publisher_cannot_replace_it():
++    from threading import Event, Thread
++
++    entered, release = Event(), Event()
++
++    class GatedClock(Clock):
++        gate = False
++
++        def now(self):
++            if self.gate:
++                self.gate = False
++                entered.set()
++                assert release.wait(3)
++            return self.value
++
++    clock = GatedClock()
++    authority = PrivacyAuthorityStore(UUID(int=1), observation_clock=clock)
++    clock.gate = True
++    thread = Thread(target=authority.close_and_capture)
++    thread.start()
++    try:
++        assert entered.wait(3)
++        assert authority.current_generation == 2
++        latest = authority.close_and_capture()
++        snapshot = authority.observations.snapshot()
++        assert snapshot.authority.generation == latest.seed.generation == 3
++    finally:
++        release.set()
++        thread.join(3)
++    assert not thread.is_alive()
++    assert authority.observations.snapshot() is snapshot
++
++
++def test_publication_contention_drops_writes_and_reads_are_unavailable():
++    from threading import Event, Thread
++
++    authority = PrivacyAuthorityStore(UUID(int=1), observation_clock=Clock())
++    source = authority.observations
++    held, release = Event(), Event()
++
++    def hold():
++        with source._lock:
++            held.set()
++            assert release.wait(3)
++
++    thread = Thread(target=hold)
++    thread.start()
++    try:
++        assert held.wait(3)
++        with pytest.raises(RuntimeError, match="privacy_observation_unavailable"):
++            source.snapshot()
++        assert (
++            source.register_operation(
++                origin="activation",
++                job_id=authority.job_id_for(1),
++                turn_id=None,
++                observation=authority.state_snapshot(),
++            )
++            is None
++        )
++        assert authority.close_and_capture().seed.generation == 2
++    finally:
++        release.set()
++        thread.join(3)
++    with pytest.raises(RuntimeError, match="privacy_observation_unavailable"):
++        source.snapshot()
++    assert authority.close_and_capture().seed.generation == 3
++    assert source.snapshot().authority.generation == 3
++
++
++@pytest.mark.parametrize("bad_receipt", ["generic", "wrong-generation", "incomplete-reachy"])
++def test_invalid_receipts_never_publish(bad_receipt):
++    from tuntun_core.services.privacy.component_reconciliation import (
++        PrivacyComponentAckReceipt,
++        PrivacyComponentAckRequest,
++    )
++
++    authority = PrivacyAuthorityStore(UUID(int=1), observation_clock=Clock())
++    source = authority.observations
++    job = authority.job_id_for(1)
++    operation = source.register_operation(
++        origin="activation", job_id=job, turn_id=None, observation=authority.state_snapshot()
++    )
++    component = "reachy" if bad_receipt == "incomplete-reachy" else "stt"
++    request = PrivacyComponentAckRequest.for_job(
++        job, component, authority_generation=1, turn_id=None
++    )
++    handle = source.request_started(operation, request)
++    before = source.snapshot()
++    receipt = (
++        object()
++        if bad_receipt == "generic"
++        else PrivacyComponentAckReceipt(
++            job,
++            component,
++            2 if bad_receipt == "wrong-generation" else 1,
++            request.idempotency_key,
++            UUID(int=3),
++        )
++    )
++    source.acknowledgement_received(handle, request, receipt)
++    assert source.snapshot() is before
++
++
++def test_handles_cannot_be_mutated_or_constructed():
++    from tuntun_core.services.privacy.component_reconciliation import PrivacyComponentAckRequest
++    from tuntun_core.services.privacy.observations import (
++        PrivacyObservationOperation,
++        PrivacyObservationRequestHandle,
++    )
++
++    authority = PrivacyAuthorityStore(UUID(int=1), observation_clock=Clock())
++    source = authority.observations
++    operation = source.register_operation(
++        origin="activation",
++        job_id=authority.job_id_for(1),
++        turn_id=None,
++        observation=authority.state_snapshot(),
++    )
++    request = PrivacyComponentAckRequest.for_job(
++        authority.job_id_for(1), "stt", authority_generation=1, turn_id=None
++    )
++    handle = source.request_started(operation, request)
++    with pytest.raises(AttributeError):
++        operation._turn = UUID(int=123)
++    with pytest.raises(AttributeError):
++        handle._stamp = datetime(2000, 1, 1, tzinfo=UTC)
++    for handle_type in (PrivacyObservationOperation, PrivacyObservationRequestHandle):
++        with pytest.raises(TypeError):
++            handle_type()
++
++
++def test_registration_requires_exact_native_observation_and_lookup_types():
++    authority = PrivacyAuthorityStore(UUID(int=1), observation_clock=Clock())
++    source = authority.observations
++
++    class PretendObservation:
++        generation = 1
++        closed = True
++
++        def __eq__(self, other):
++            return True
++
++    assert (
++        source.register_operation(
++            origin="activation",
++            job_id=authority.job_id_for(1),
++            turn_id=None,
++            observation=PretendObservation(),
++        )
++        is None
++    )
++    operation = source.register_operation(
++        origin="activation",
++        job_id=authority.job_id_for(1),
++        turn_id=None,
++        observation=authority.state_snapshot(),
++    )
++    assert operation is not None
++    assert (
++        source.operation_for_activation(
++            job_id=authority.job_id_for(1), generation=True, turn_id=None
++        )
++        is None
++    )
+
+diff --git a/tests/unit/privacy/test_supervisor_observations.py b/tests/unit/privacy/test_supervisor_observations.py
+new file mode 100644
+index 0000000..9358e18
+--- /dev/null
++++ b/tests/unit/privacy/test_supervisor_observations.py
+@@ -0,0 +1,399 @@
++# mypy: disable-error-code="no-untyped-def"
++from __future__ import annotations
++
++import asyncio
++from datetime import UTC, datetime, timedelta
++from typing import cast
++from uuid import UUID
++
++import pytest
++from tuntun_contracts.privacy import PrivacyActivation
++from tuntun_contracts.reachy import SafetyReceipt
++from tuntun_core.services.privacy import supervisor as supervisor_module
++from tuntun_core.services.privacy.authority_store import PrivacyAuthorityStore
++from tuntun_core.services.privacy.component_reconciliation import (
++    ACK_NAMES,
++    PrivacyAckName,
++    PrivacyComponentAckPort,
++    PrivacyComponentAckReceipt,
++    PrivacyComponentAckRequest,
++    PrivacyComponentReconciler,
++)
++from tuntun_core.services.privacy.finish_registry import PrivacyFinishRegistry
++from tuntun_core.services.privacy.supervisor import (
++    CancellationSafePrivacyActivationLock,
++    PrivacyActivationReceipt,
++    PrivacySupervisor,
++)
++
++PROCESS_EPOCH = UUID("aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee")
++TURN_ID = UUID("11111111-2222-3333-4444-555555555555")
++WAIT_SECONDS = 1.0
++
++
++class UtcClock:
++    def __init__(self, *, fail_after: int | None = None) -> None:
++        self.value = datetime(2026, 9, 21, tzinfo=UTC)
++        self.calls = 0
++        self.fail_after = fail_after
++
++    def now(self) -> datetime:
++        self.calls += 1
++        if self.fail_after is not None and self.calls > self.fail_after:
++            raise RuntimeError("diagnostic clock unavailable")
++        result = self.value
++        self.value += timedelta(microseconds=1)
++        return result
++
++
++class AckPort(PrivacyComponentAckPort):
++    def __init__(self, name: PrivacyAckName, mode: str = "ok") -> None:
++        self.name = name
++        self.mode = mode
++        self.calls = 0
++        self.started = asyncio.Event()
++        self.release = asyncio.Event()
++
++    async def acknowledge_privacy_component(
++        self,
++        request: PrivacyComponentAckRequest,
++    ) -> PrivacyComponentAckReceipt:
++        self.calls += 1
++        self.started.set()
++        if self.mode == "gate":
++            await self.release.wait()
++        safety = None
++        if request.component_code == "reachy":
++            safety = SafetyReceipt(
++                turn_id=request.turn_id,
++                playback_stopped=True,
++                motion_stopped=True,
++                buffers_cleared=True,
++            )
++        generation = request.authority_generation
++        if self.mode == "wrong_generation":
++            generation += 1
++        return PrivacyComponentAckReceipt(
++            job_id=request.job_id,
++            component_code=request.component_code,
++            authority_generation=generation,
++            idempotency_key=request.idempotency_key,
++            downstream_receipt_id=UUID(int=50_000 + ACK_NAMES.index(request.component_code)),
++            reachy_safety_receipt=safety,
++        )
++
++
++class CapturingPostResponse:
++    def __init__(self) -> None:
++        self.offers: list[tuple[object, PrivacyActivation, PrivacyActivationReceipt]] = []
++        self.adopted: dict[UUID, dict[str, asyncio.Task[object]]] = {}
++        self.orphaned: list[UUID] = []
++        self.sweeps: list[tuple[str, object | None]] = []
++
++    def offer_nowait(
++        self,
++        seed: object,
++        activation: PrivacyActivation,
++        receipt: PrivacyActivationReceipt,
++    ) -> bool:
++        self.offers.append((seed, activation, receipt))
++        return True
++
++    def adopt_inflight_nowait(
++        self,
++        receipt_id: UUID,
++        tasks: dict[str, asyncio.Task[object]],
++    ) -> None:
++        self.adopted.setdefault(receipt_id, {}).update(tasks)
++
++    def mark_adoption_orphaned_nowait(self, receipt_id: UUID) -> None:
++        self.orphaned.append(receipt_id)
++
++    def request_global_sweep_nowait(
++        self,
++        reason: str,
++        incident_id: object | None = None,
++    ) -> None:
++        self.sweeps.append((reason, incident_id))
++
++
++class FailingStartRegistry(PrivacyFinishRegistry):
++    def start(self, receipt_id: UUID, finish_factory: object) -> asyncio.Task[object]:
++        del receipt_id, finish_factory
++        raise MemoryError("task allocation failed")
++
++    def publish(self, receipt: object) -> None:
++        raise AssertionError("inline fallback must not publish")
++
++
++def build_supervisor(
++    *,
++    modes: dict[PrivacyAckName, str] | None = None,
++    clock: UtcClock | None = None,
++    registry: PrivacyFinishRegistry | None = None,
++) -> tuple[
++    PrivacyAuthorityStore,
++    object,
++    dict[PrivacyAckName, AckPort],
++    CapturingPostResponse,
++    PrivacyFinishRegistry,
++    PrivacySupervisor,
++]:
++    selected_clock = clock or UtcClock()
++    authority = PrivacyAuthorityStore(PROCESS_EPOCH, observation_clock=selected_clock)
++    authority.reopen_after_verified_owner(authority.observe_closed_for_verified_owner())
++    source = authority.observations
++    assert source is not None
++    selected_modes = modes or {}
++    ports = {name: AckPort(name, selected_modes.get(name, "ok")) for name in ACK_NAMES}
++    components = PrivacyComponentReconciler(ports, observations=source)
++    post_response = CapturingPostResponse()
++    selected_registry = registry or PrivacyFinishRegistry()
++    supervisor = PrivacySupervisor(
++        authority=authority,
++        finish_registry=selected_registry,
++        post_response=post_response,
++        components=components,
++        activation_lock=CancellationSafePrivacyActivationLock(),
++        observation_store=source,
++    )
++    return authority, source, ports, post_response, selected_registry, supervisor
++
++
++def activation() -> PrivacyActivation:
++    return PrivacyActivation(source="owner_console", turn_id=TURN_ID)
++
++
++def observed_by_name(snapshot):
++    return dict(zip(ACK_NAMES, snapshot.components, strict=True))
++
++
++def assert_one_winning_ack_per_component(snapshot, ports) -> None:
++    assert len(snapshot.components) == len(ACK_NAMES) == 9
++    assert (
++        tuple(None if item is None else item.request.component_code for item in snapshot.components)
++        == ACK_NAMES
++    )
++    assert all(item is not None for item in snapshot.components)
++    assert all(ports[name].calls == 1 for name in ACK_NAMES)
++    assert (
++        len({item.downstream_receipt_id for item in snapshot.components if item is not None}) == 9
++    )
++
++
++@pytest.mark.asyncio
++async def test_supervisor_immediate_acks_publish_exact_canonical_observations() -> None:
++    authority, source, ports, post_response, _registry, supervisor = build_supervisor()
++
++    receipt = await supervisor.activate(activation())
++
++    assert authority.is_closed is True
++    assert authority.native_close_count == 1
++    assert receipt.state == "active"
++    assert receipt.edge_acknowledged is True
++    assert receipt.missing_acknowledgements == ()
++    assert len(post_response.offers) == 1
++    assert post_response.adopted == {}
++    snapshot = source.snapshot()
++    assert snapshot.origin == "activation_close"
++    assert snapshot.authority == authority.state_snapshot()
++    assert_one_winning_ack_per_component(snapshot, ports)
++    for name, item in observed_by_name(snapshot).items():
++        assert item is not None
++        assert item.request.job_id == post_response.offers[0][0].job_id
++        assert item.request.authority_generation == receipt.authority_generation
++        assert item.request.turn_id == TURN_ID
++        assert item.request.idempotency_key.endswith(f":component:{name}")
++        assert item.requested_at is not None
++        assert item.acknowledged_at is not None
++        assert item.downstream_receipt_id == UUID(int=50_000 + ACK_NAMES.index(name))
++
++
++@pytest.mark.asyncio
++async def test_supervisor_invalid_receipt_keeps_request_fact_without_ack_fact() -> None:
++    authority, source, ports, post_response, _registry, supervisor = build_supervisor(
++        modes={"graph": "wrong_generation"}
++    )
++
++    receipt = await supervisor.activate(activation())
++
++    assert authority.native_close_count == 1
++    assert receipt.state == "degraded_local_blocked"
++    assert receipt.missing_acknowledgements == ("graph",)
++    assert len(post_response.offers) == 1
++    assert all(port.calls == 1 for port in ports.values())
++    records = observed_by_name(source.snapshot())
++    graph = records["graph"]
++    assert graph is not None
++    assert graph.requested_at is not None
++    assert graph.acknowledged_at is None
++    assert graph.downstream_receipt_id is None
++    assert all(
++        records[name] is not None and records[name].downstream_receipt_id is not None
++        for name in ACK_NAMES
++        if name != "graph"
++    )
++
++
++@pytest.mark.asyncio
++async def test_supervisor_registry_failure_runs_one_observed_inline_finish() -> None:
++    registry = FailingStartRegistry()
++    authority, source, ports, post_response, _registry, supervisor = build_supervisor(
++        registry=registry
++    )
++
++    receipt = await supervisor.activate(activation())
++
++    assert authority.native_close_count == 1
++    assert receipt.state == "degraded_local_blocked"
++    assert receipt.recovery_state == "global_sweep_required"
++    assert receipt.missing_acknowledgements == ()
++    assert receipt.edge_acknowledged is True
++    assert len(post_response.offers) == 1
++    assert post_response.sweeps
++    assert_one_winning_ack_per_component(source.snapshot(), ports)
++
++
++@pytest.mark.asyncio
++async def test_supervisor_adopted_late_ack_uses_original_handle_once(
++    monkeypatch: pytest.MonkeyPatch,
++) -> None:
++    monkeypatch.setattr(supervisor_module, "RECEIPT_TAIL_SECONDS", 0.450)
++    authority, source, ports, post_response, _registry, supervisor = build_supervisor(
++        modes={"identity_buffers": "gate"}
++    )
++    activation_task = asyncio.create_task(supervisor.activate(activation()))
++    try:
++        await asyncio.wait_for(ports["identity_buffers"].started.wait(), WAIT_SECONDS)
++        receipt = await asyncio.wait_for(activation_task, WAIT_SECONDS)
++        assert authority.native_close_count == 1
++        assert receipt.state == "degraded_local_blocked"
++        assert receipt.missing_acknowledgements == ("identity_buffers",)
++        adopted = post_response.adopted[receipt.receipt_id]["identity_buffers"]
++        before = source.snapshot()
++        pending = before.components[ACK_NAMES.index("identity_buffers")]
++        assert pending is not None
++        assert pending.acknowledged_at is None
++        assert pending.downstream_receipt_id is None
++
++        ports["identity_buffers"].release.set()
++        await asyncio.wait_for(asyncio.shield(adopted), WAIT_SECONDS)
++
++        after = source.snapshot()
++        completed = after.components[ACK_NAMES.index("identity_buffers")]
++        assert completed is not None
++        assert completed.request == pending.request
++        assert completed.requested_at == pending.requested_at
++        assert completed.acknowledged_at is not None
++        assert completed.downstream_receipt_id == UUID(
++            int=50_000 + ACK_NAMES.index("identity_buffers")
++        )
++        for index, name in enumerate(ACK_NAMES):
++            if name != "identity_buffers":
++                assert after.components[index] == before.components[index]
++        assert all(port.calls == 1 for port in ports.values())
++        assert receipt.state == "degraded_local_blocked"
++    finally:
++        ports["identity_buffers"].release.set()
++        if not activation_task.done():
++            activation_task.cancel()
++        await asyncio.gather(activation_task, return_exceptions=True)
++
++
++@pytest.mark.asyncio
++async def test_supervisor_completion_after_real_native_reclose_cannot_publish_stale_ack() -> None:
++    authority, source, ports, _post_response, _registry, supervisor = build_supervisor(
++        modes={"graph": "gate"}
++    )
++    activation_task = asyncio.create_task(supervisor.activate(activation()))
++    try:
++        await asyncio.wait_for(ports["graph"].started.wait(), WAIT_SECONDS)
++        await asyncio.sleep(0)
++        operation_snapshot = source.snapshot()
++        graph = operation_snapshot.components[ACK_NAMES.index("graph")]
++        assert graph is not None
++        assert graph.downstream_receipt_id is None
++
++        replacement = authority.close_and_capture()
++        assert replacement.seed.generation != operation_snapshot.authority.generation
++        assert authority.state_snapshot().raw_word != operation_snapshot.authority.raw_word
++        ports["graph"].release.set()
++        receipt = await asyncio.wait_for(activation_task, WAIT_SECONDS)
++
++        assert receipt.state == "active"
++        assert receipt.missing_acknowledgements == ()
++        assert ports["graph"].calls == 1
++        assert source.snapshot().components == (None,) * 9
++    finally:
++        ports["graph"].release.set()
++        if not activation_task.done():
++            activation_task.cancel()
++        await asyncio.gather(activation_task, return_exceptions=True)
++
++
++@pytest.mark.asyncio
++async def test_supervisor_caller_cancellation_preserves_original_observation_handle(
++    monkeypatch: pytest.MonkeyPatch,
++) -> None:
++    monkeypatch.setattr(supervisor_module, "RECEIPT_TAIL_SECONDS", 0.450)
++    authority, source, ports, post_response, registry, supervisor = build_supervisor(
++        modes={"identity_buffers": "gate"}
++    )
++    request = asyncio.create_task(supervisor.activate(activation()))
++    try:
++        await asyncio.wait_for(ports["identity_buffers"].started.wait(), WAIT_SECONDS)
++        request.cancel()
++        with pytest.raises(asyncio.CancelledError):
++            await asyncio.wait_for(request, WAIT_SECONDS)
++        await asyncio.wait_for(registry.wait_finished(authority.receipt_id_for(2)), WAIT_SECONDS)
++        receipt = cast(
++            PrivacyActivationReceipt,
++            registry.query(authority.receipt_id_for(2)),
++        )
++        assert receipt.state == "degraded_local_blocked"
++        assert len(post_response.offers) == 1
++        pending = source.snapshot().components[ACK_NAMES.index("identity_buffers")]
++        assert pending is not None
++        assert pending.downstream_receipt_id is None
++
++        adopted = post_response.adopted[receipt.receipt_id]["identity_buffers"]
++        ports["identity_buffers"].release.set()
++        await asyncio.wait_for(asyncio.shield(adopted), WAIT_SECONDS)
++        completed = source.snapshot().components[ACK_NAMES.index("identity_buffers")]
++        assert completed is not None
++        assert completed.request == pending.request
++        assert completed.requested_at == pending.requested_at
++        assert completed.downstream_receipt_id == UUID(
++            int=50_000 + ACK_NAMES.index("identity_buffers")
++        )
++        assert ports["identity_buffers"].calls == 1
++    finally:
++        ports["identity_buffers"].release.set()
++        if not request.done():
++            request.cancel()
++        await asyncio.gather(request, return_exceptions=True)
++
++
++@pytest.mark.asyncio
++async def test_supervisor_clock_fault_marks_timeline_unhealthy_but_preserves_valid_receipts() -> (
++    None
++):
++    clock = UtcClock(fail_after=3)
++    authority, source, ports, post_response, _registry, supervisor = build_supervisor(clock=clock)
++
++    receipt = await supervisor.activate(activation())
++
++    assert authority.native_close_count == 1
++    assert receipt.state == "active"
++    assert receipt.edge_acknowledged is True
++    assert receipt.missing_acknowledgements == ()
++    assert len(post_response.offers) == 1
++    assert all(port.calls == 1 for port in ports.values())
++    snapshot = source.snapshot()
++    assert snapshot.clock_healthy is False
++    assert snapshot.authority_observed_at == datetime(2026, 9, 21, 0, 0, 0, 2, tzinfo=UTC)
++    for name, item in observed_by_name(snapshot).items():
++        assert item is not None
++        assert item.requested_at is None
++        assert item.acknowledged_at is None
++        assert item.downstream_receipt_id == UUID(int=50_000 + ACK_NAMES.index(name))
+
+diff --git a/tests/unit/privacy/test_worker_observations.py b/tests/unit/privacy/test_worker_observations.py
+new file mode 100644
+index 0000000..241eb90
+--- /dev/null
++++ b/tests/unit/privacy/test_worker_observations.py
+@@ -0,0 +1,588 @@
++from __future__ import annotations
++
++import asyncio
++from datetime import UTC, datetime
++from types import SimpleNamespace
++from uuid import UUID
++
++import pytest
++from tuntun_contracts.privacy import PrivacyActivation
++from tuntun_contracts.reachy import SafetyReceipt
++from tuntun_core.services.privacy.authority_store import PrivacyAuthorityStore
++from tuntun_core.services.privacy.component_reconciliation import (
++    ACK_NAMES,
++    PrivacyComponentAckReceipt,
++    PrivacyComponentAckRequest,
++    PrivacyComponentReconciler,
++)
++from tuntun_core.services.privacy.post_response_jobs import (
++    PrivacyPostResponseComponentRow,
++    PrivacyPostResponseEffectReceipt,
++    PrivacyPostResponseJobClaim,
++    PrivacyPostResponseJobRow,
++)
++from tuntun_core.workers.privacy_post_response_worker import (
++    PrivacyEffectBatchError,
++    PrivacyPostResponseWorker,
++    PrivacyRecoveryReceiptFactory,
++)
++
++NOW = datetime(2026, 9, 21, tzinfo=UTC)
++
++
++class Clock:
++    def now(self):
++        return NOW
++
++    def monotonic(self):
++        return asyncio.get_running_loop().time()
++
++    async def sleep(self, seconds):
++        await asyncio.sleep(seconds)
++
++
++class Port:
++    def __init__(self):
++        self.calls = []
++        self.entered = asyncio.Event()
++        self.release = asyncio.Event()
++        self.release.set()
++        self.cancelled = False
++
++    async def acknowledge_privacy_component(self, request):
++        self.calls.append(request)
++        self.entered.set()
++        try:
++            await self.release.wait()
++        except asyncio.CancelledError:
++            self.cancelled = True
++            raise
++        return PrivacyComponentAckReceipt(
++            job_id=request.job_id,
++            component_code=request.component_code,
++            authority_generation=request.authority_generation,
++            idempotency_key=request.idempotency_key,
++            downstream_receipt_id=UUID(int=900),
++            reachy_safety_receipt=(
++                SafetyReceipt(
++                    turn_id=request.turn_id,
++                    playback_stopped=True,
++                    motion_stopped=True,
++                    buffers_cleared=True,
++                )
++                if request.component_code == "reachy"
++                else None
++            ),
++        )
++
++
++class Repository:
++    def __init__(self):
++        self.pending_entered = asyncio.Event()
++        self.pending_release = asyncio.Event()
++        self.pending_release.set()
++        self.marker_entered = asyncio.Event()
++        self.marker_release = asyncio.Event()
++        self.marker_release.set()
++        self.marked = []
++        self.completed = []
++        self.fail_marker = False
++        self.persisted = False
++
++    async def pending_components(self, claim, now):
++        self.pending_entered.set()
++        await self.pending_release.wait()
++        if self.persisted:
++            return ()
++        request = request_for(claim)
++        return (
++            PrivacyPostResponseComponentRow(
++                request.job_id,
++                request.component_code,
++                request.idempotency_key,
++                "pending",
++                None,
++                None,
++                None,
++            ),
++        )
++
++    async def mark_component_once(self, claim, receipt, now):
++        self.marker_entered.set()
++        await self.marker_release.wait()
++        if self.fail_marker:
++            raise RuntimeError("marker failed")
++        self.marked.append(receipt)
++
++    async def complete(self, claim, now):
++        self.completed.append(claim.job.job_id)
++
++
++class Boundary:
++    def __init__(self, authority):
++        self.authority = authority
++
++    def require_caller_not_producing(self, task):
++        pass
++
++    def issue_scope(self, *, target, observation, deadline):
++        return SimpleNamespace(target=target, observation=observation, deadline=deadline)
++
++    def require_current(self, scope):
++        if scope.observation != self.authority.state_snapshot():
++            raise RuntimeError("stale scope")
++
++
++class Effect:
++    def __init__(self, name):
++        self.name = name
++        self.fail = False
++        self.entered = asyncio.Event()
++        self.release = asyncio.Event()
++        self.release.set()
++        self.calls = 0
++
++    async def reconcile_all_open_once(self, *, authority_generation, idempotency_key, scope):
++        return await self.make(authority_generation, idempotency_key)
++
++    async def append_global_privacy_recovery_once(self, receipt, *, idempotency_key):
++        return await self.make(receipt.authority_generation, idempotency_key)
++
++    async def make(self, generation, key):
++        self.calls += 1
++        self.entered.set()
++        await self.release.wait()
++        if self.fail:
++            raise RuntimeError("audit failed")
++        return PrivacyPostResponseEffectReceipt(
++            UUID(int=901),
++            self.name,
++            generation,
++            key,
++            UUID(int=902),
++        )
++
++
++def fixture(*, central=True):
++    clock = Clock()
++    authority = PrivacyAuthorityStore(UUID(int=100), observation_clock=clock)
++    seed = authority.close_and_capture().seed
++    store = authority.observations
++    assert store is not None
++    ports = {code: Port() for code in ACK_NAMES}
++    repo = Repository()
++    effects = {name: Effect(name) for name in ("transport", "budget", "audit")}
++    reconciler = PrivacyComponentReconciler(ports, observations=store if central else None)
++    worker = PrivacyPostResponseWorker(
++        repository=repo,
++        components=reconciler,
++        **effects,
++        receipt_factory=PrivacyRecoveryReceiptFactory(),
++        clock=clock,
++        reconciliation_boundary=Boundary(authority),
++        authority=authority,
++        observation_store=store,
++        global_effect_timeout_seconds=0.05,
++    )
++    job = PrivacyPostResponseJobRow(
++        job_id=seed.job_id,
++        activation_receipt_id=seed.receipt_id,
++        authority_generation=seed.generation,
++        activation=PrivacyActivation(source="owner_console", turn_id=UUID(int=200)),
++        receipt_state="degraded_local_blocked",
++        local_authority_closed=True,
++        edge_acknowledged=False,
++        missing_ack_codes=("identity_buffers",),
++        state="processing",
++        lease_owner=UUID(int=300),
++        lease_fence=1,
++        lease_heartbeat_at=NOW,
++        leased_until=NOW,
++        attempt_count=1,
++        transport_reconciled=True,
++        transport_receipt_id=UUID(int=301),
++        budget_reconciled=True,
++        budget_receipt_id=UUID(int=302),
++        audit_appended=True,
++        audit_receipt_id=UUID(int=303),
++        recovery_state="queued_job",
++        created_at=NOW,
++        completed_at=None,
++        last_error=None,
++    )
++    claim = PrivacyPostResponseJobClaim(job, UUID(int=300), 1, NOW)
++    return SimpleNamespace(
++        authority=authority,
++        store=store,
++        ports=ports,
++        repo=repo,
++        effects=effects,
++        reconciler=reconciler,
++        worker=worker,
++        claim=claim,
++    )
++
++
++def register(f):
++    return f.store.register_operation(
++        origin="activation",
++        job_id=f.claim.job.job_id,
++        turn_id=f.claim.job.activation.turn_id,
++        observation=f.authority.state_snapshot(),
++    )
++
++
++def request_for(claim):
++    return PrivacyComponentAckRequest.for_job(
++        claim.job.job_id,
++        "identity_buffers",
++        authority_generation=claim.job.authority_generation,
++        turn_id=claim.job.activation.turn_id,
++    )
++
++
++def records(f):
++    return tuple(x for x in f.store.snapshot().components if x is not None)
++
++
++@pytest.mark.asyncio
++@pytest.mark.parametrize("global_recovery", [False, True])
++async def test_replacement_authority_cannot_publish_into_original_store(global_recovery):
++    f = fixture()
++    assert register(f) is not None
++    replacement = PrivacyAuthorityStore(UUID(int=100), observation_clock=Clock())
++    replacement.close_and_capture()
++    assert replacement is not f.authority
++    assert replacement.state_snapshot() == f.authority.state_snapshot()
++    worker = PrivacyPostResponseWorker(
++        repository=f.repo,
++        components=f.reconciler,
++        **f.effects,
++        receipt_factory=PrivacyRecoveryReceiptFactory(),
++        clock=Clock(),
++        reconciliation_boundary=Boundary(replacement),
++        authority=replacement,
++        observation_store=f.store,
++    )
++    original_snapshot = f.store.snapshot()
++    if global_recovery:
++        await worker.global_reconcile_once(replacement, "startup_recovery")
++        assert worker.global_sweep_count == worker.startup_global_sweep_count == 1
++        assert all(len(port.calls) == 1 for port in f.ports.values())
++        assert all(effect.calls == 1 for effect in f.effects.values())
++    else:
++        await worker._run_effects_once(f.claim, asyncio.Event())
++        assert f.ports["identity_buffers"].calls == [request_for(f.claim)]
++        assert len(f.repo.marked) == len(f.repo.completed) == 1
++    assert not records(f)
++    assert f.store.snapshot() is original_snapshot
++
++
++async def drain(f, *tasks):
++    f.repo.pending_release.set()
++    f.repo.marker_release.set()
++    for port in (*f.ports.values(), *f.effects.values()):
++        port.release.set()
++    owned = set(tasks) | set(f.worker._owned_tasks) | set(f.worker._live_ack_tasks.values())
++    if owned:
++        await asyncio.wait_for(asyncio.gather(*owned, return_exceptions=True), 2)
++    assert all(task.done() for task in owned)
++
++
++@pytest.mark.asyncio
++@pytest.mark.parametrize("registered", [True, False])
++async def test_current_retry_requires_existing_registration(registered):
++    f = fixture()
++    if registered:
++        assert register(f) is not None
++    revision = f.store.snapshot().revision
++    await f.worker._run_effects_once(f.claim, asyncio.Event())
++    assert len(f.repo.marked) == len(f.repo.completed) == 1
++    assert f.ports["identity_buffers"].calls == [request_for(f.claim)]
++    if registered:
++        assert records(f)[0].acknowledged_at == NOW
++        assert records(f)[0].request == request_for(f.claim)
++    else:
++        assert not records(f)
++        assert f.store.snapshot().revision == revision
++
++
++@pytest.mark.asyncio
++@pytest.mark.parametrize("change_generation", [False, True])
++async def test_capture_precedes_pending_components_await(change_generation):
++    f = fixture()
++    if change_generation:
++        assert register(f) is not None
++    f.repo.pending_release.clear()
++    task = asyncio.create_task(f.worker._run_effects_once(f.claim, asyncio.Event()))
++    try:
++        await asyncio.wait_for(f.repo.pending_entered.wait(), 1)
++        if change_generation:
++            f.authority.close_and_capture()
++        else:
++            assert register(f) is not None
++        f.repo.pending_release.set()
++        await asyncio.wait_for(task, 1)
++        assert f.ports["identity_buffers"].calls == [request_for(f.claim)]
++        assert len(f.repo.marked) == len(f.repo.completed) == 1
++        assert not records(f)
++    finally:
++        await drain(f, task)
++
++
++@pytest.mark.asyncio
++async def test_central_ack_precedes_and_survives_failed_marker():
++    f = fixture()
++    assert register(f) is not None
++    f.repo.marker_release.clear()
++    f.repo.fail_marker = True
++    task = asyncio.create_task(f.worker._run_effects_once(f.claim, asyncio.Event()))
++    try:
++        await asyncio.wait_for(f.repo.marker_entered.wait(), 1)
++        accepted = records(f)
++        assert accepted[0].acknowledged_at == NOW
++        f.repo.marker_release.set()
++        with pytest.raises(PrivacyEffectBatchError):
++            await asyncio.wait_for(task, 1)
++        assert records(f) == accepted
++        assert not f.repo.completed
++    finally:
++        await drain(f, task)
++
++
++@pytest.mark.asyncio
++async def test_adopted_receipt_marker_does_not_publish():
++    f = fixture(central=False)
++    assert register(f) is not None
++    port = f.ports["identity_buffers"]
++    port.release.clear()
++    underlying = asyncio.create_task(f.reconciler.reconcile(request_for(f.claim)))
++    f.worker.adopt_inflight_nowait(
++        f.claim.job.activation_receipt_id,
++        {"identity_buffers": underlying},
++    )
++    task = asyncio.create_task(f.worker._run_effects_once(f.claim, asyncio.Event()))
++    try:
++        await asyncio.wait_for(port.entered.wait(), 1)
++        port.release.set()
++        await asyncio.wait_for(task, 1)
++        assert len(port.calls) == len(f.repo.marked) == 1
++        assert not records(f)
++    finally:
++        await drain(f, task, underlying)
++
++
++@pytest.mark.asyncio
++async def test_persisted_completed_component_does_not_publish():
++    f = fixture()
++    assert register(f) is not None
++    f.repo.persisted = True
++    revision = f.store.snapshot().revision
++    await f.worker._run_effects_once(f.claim, asyncio.Event())
++    assert not f.ports["identity_buffers"].calls
++    assert f.store.snapshot().revision == revision
++
++
++@pytest.mark.asyncio
++async def test_global_partial_retry_retains_exact_attempt_and_winning_pairs():
++    f = fixture()
++    f.effects["audit"].fail = True
++    with pytest.raises(PrivacyEffectBatchError):
++        await f.worker.global_reconcile_once(f.authority, "startup_recovery")
++    attempt = next(iter(f.worker._global_attempts.values()))
++    accepted = records(f)
++    assert len(accepted) == 9
++    assert all(r.request.job_id == attempt.receipt.receipt_id for r in accepted)
++    assert all(r.request.turn_id is None and r.acknowledged_at == NOW for r in accepted)
++    assert attempt.observation_operation is not None
++    assert f.worker.global_sweep_count == f.worker.startup_global_sweep_count == 0
++    f.effects["audit"].fail = False
++    receipt = await f.worker.global_reconcile_once(f.authority, "startup_recovery")
++    assert receipt is attempt.receipt
++    assert records(f) == accepted
++    assert f.worker.global_sweep_count == f.worker.startup_global_sweep_count == 1
++    assert not f.worker._global_attempts
++    assert f.store.request_started(attempt.observation_operation, accepted[0].request) is None
++
++
++@pytest.mark.asyncio
++async def test_global_sources_keep_separate_live_registrations():
++    f = fixture()
++    activation = register(f)
++    assert activation is not None
++    f.effects["audit"].fail = True
++    for source in ("startup_recovery", "periodic_recovery"):
++        with pytest.raises(PrivacyEffectBatchError):
++            await f.worker.global_reconcile_once(f.authority, source)
++    attempts = tuple(f.worker._global_attempts.values())
++    assert len(attempts) == 2
++    assert attempts[0].observation_operation is not attempts[1].observation_operation
++    assert all(a.observation_operation is not None for a in attempts)
++    assert (
++        f.store.register_operation(
++            origin="startup_recovery",
++            job_id=UUID(int=999),
++            turn_id=None,
++            observation=f.authority.state_snapshot(),
++        )
++        is None
++    )
++    f.effects["audit"].fail = False
++    for attempt in attempts:
++        receipt = await f.worker.global_reconcile_once(f.authority, attempt.receipt.source)
++        assert receipt is attempt.receipt
++    assert f.worker.global_sweep_count == 2
++    assert f.worker.startup_global_sweep_count == 1
++    assert (
++        f.store.operation_for_activation(
++            job_id=f.claim.job.job_id,
++            generation=f.claim.job.authority_generation,
++            turn_id=f.claim.job.activation.turn_id,
++        )
++        is activation
++    )
++
++
++@pytest.mark.asyncio
++@pytest.mark.parametrize("occupied", [False, True])
++async def test_global_immediate_success_and_registration_capacity(occupied):
++    f = fixture()
++    if occupied:
++        assert (
++            f.store.register_operation(
++                origin="startup_recovery",
++                job_id=UUID(int=999),
++                turn_id=None,
++                observation=f.authority.state_snapshot(),
++            )
++            is not None
++        )
++    receipt = await f.worker.global_reconcile_once(f.authority, "startup_recovery")
++    assert f.worker.global_sweep_count == f.worker.startup_global_sweep_count == 1
++    assert all(len(port.calls) == 1 for port in f.ports.values())
++    assert all(effect.calls == 1 for effect in f.effects.values())
++    assert not f.worker._global_attempts
++    if occupied:
++        assert not records(f)
++    else:
++        assert len(records(f)) == 9
++        assert all(r.request.job_id == receipt.receipt_id for r in records(f))
++
++
++@pytest.mark.asyncio
++async def test_retry_records_invocation_before_ack():
++    f = fixture()
++    assert register(f) is not None
++    port = f.ports["identity_buffers"]
++    port.release.clear()
++    task = asyncio.create_task(f.worker._run_effects_once(f.claim, asyncio.Event()))
++    try:
++        await asyncio.wait_for(port.entered.wait(), 1)
++        pending = records(f)
++        assert len(pending) == 1
++        assert pending[0].requested_at == NOW
++        assert pending[0].acknowledged_at is None
++        assert not f.repo.marked
++        port.release.set()
++        await asyncio.wait_for(task, 1)
++        assert records(f)[0].acknowledged_at == NOW
++        assert records(f)[0].downstream_receipt_id == UUID(int=900)
++    finally:
++        await drain(f, task)
++
++
++@pytest.mark.asyncio
++async def test_global_final_scope_validation_prevents_success():
++    f = fixture()
++    audit = f.effects["audit"]
++    audit.release.clear()
++    task = asyncio.create_task(f.worker.global_reconcile_once(f.authority, "startup_recovery"))
++    try:
++        await asyncio.wait_for(audit.entered.wait(), 1)
++        attempt = next(iter(f.worker._global_attempts.values()))
++        assert attempt.observation_operation is not None
++        f.authority.close_and_capture()
++        audit.release.set()
++        with pytest.raises(PrivacyEffectBatchError, match="scope"):
++            await asyncio.wait_for(task, 1)
++        assert next(iter(f.worker._global_attempts.values())) is attempt
++        assert f.worker.global_sweep_count == 0
++        assert not records(f)
++    finally:
++        await drain(f, task)
++
++
++@pytest.mark.asyncio
++async def test_global_cancelled_caller_preserves_reachy_capture():
++    f = fixture()
++    reachy = f.ports["reachy"]
++    reachy.release.clear()
++    task = asyncio.create_task(f.worker.global_reconcile_once(f.authority, "startup_recovery"))
++    underlying = None
++    try:
++        await asyncio.wait_for(reachy.entered.wait(), 1)
++        task.cancel()
++        with pytest.raises(asyncio.CancelledError):
++            await task
++        attempt = next(iter(f.worker._global_attempts.values()))
++        underlying = f.worker._live_ack_tasks[(attempt.receipt.receipt_id, "reachy")]
++        assert not reachy.cancelled
++        reachy.release.set()
++        await asyncio.wait_for(underlying, 1)
++        assert records(f)[0].acknowledged_at == NOW
++        assert records(f)[0].request.job_id == attempt.receipt.receipt_id
++        assert f.worker.global_sweep_count == 0
++        assert (
++            await f.worker.global_reconcile_once(
++                f.authority,
++                "startup_recovery",
++            )
++            is attempt.receipt
++        )
++        assert len(reachy.calls) == 1
++    finally:
++        await drain(f, *(t for t in (task, underlying) if t is not None))
++
++
++@pytest.mark.asyncio
++@pytest.mark.parametrize("stale", [False, True])
++async def test_global_late_reachy_reuses_capture(stale):
++    f = fixture()
++    reachy = f.ports["reachy"]
++    reachy.release.clear()
++    retry = None
++    underlying = None
++    try:
++        with pytest.raises(PrivacyEffectBatchError):
++            await f.worker.global_reconcile_once(f.authority, "startup_recovery")
++        attempt = next(iter(f.worker._global_attempts.values()))
++        underlying = f.worker._live_ack_tasks[(attempt.receipt.receipt_id, "reachy")]
++        assert len(records(f)) == 9
++        assert records(f)[0].acknowledged_at is None
++        with pytest.raises(PrivacyEffectBatchError):
++            await f.worker.global_reconcile_once(f.authority, "startup_recovery")
++        assert next(iter(f.worker._global_attempts.values())) is attempt
++        assert len(reachy.calls) == 1 and not reachy.cancelled
++        if stale:
++            f.authority.close_and_capture()
++            reachy.release.set()
++            await asyncio.wait_for(underlying, 1)
++            assert not records(f)
++        else:
++            audit = f.effects["audit"]
++            audit.entered.clear()
++            audit.release.clear()
++            retry = asyncio.create_task(
++                f.worker.global_reconcile_once(f.authority, "startup_recovery")
++            )
++            await asyncio.wait_for(audit.entered.wait(), 1)
++            reachy.release.set()
++            await asyncio.wait_for(underlying, 1)
++            assert records(f)[0].acknowledged_at == NOW
++            audit.release.set()
++            assert await asyncio.wait_for(retry, 1) is attempt.receipt
++            assert f.worker.global_sweep_count == 1
++            assert not f.worker._live_ack_tasks
++        assert len(reachy.calls) == 1
++    finally:
++        await drain(f, *(t for t in (retry, underlying) if t is not None))
+
+diff --git a/tests/integration/privacy/test_runtime_observation_composition.py b/tests/integration/privacy/test_runtime_observation_composition.py
+new file mode 100644
+index 0000000..315e51f
+--- /dev/null
++++ b/tests/integration/privacy/test_runtime_observation_composition.py
+@@ -0,0 +1,320 @@
++from __future__ import annotations
++
++import asyncio
++import dataclasses
++from contextlib import suppress
++from pathlib import Path
++from typing import Any
++from uuid import UUID, uuid5
++
++import pytest
++from tuntun_contracts.privacy import PrivacyActivation
++from tuntun_contracts.reachy import SafetyReceipt
++from tuntun_core.bootstrap import container as container_module
++from tuntun_core.bootstrap.container import ProductionContainer
++from tuntun_core.config.paths import ApplicationPaths
++from tuntun_core.services.audit.ledger import AsyncAuditLedger, AuditLedger
++from tuntun_core.services.audit.privacy_receipts import PrivacyAuditReceiptAdapter
++from tuntun_core.services.privacy.component_reconciliation import (
++    ACK_NAMES,
++    PrivacyComponentAckReceipt,
++    PrivacyComponentAckRequest,
++)
++from tuntun_core.services.privacy.post_response_jobs import (
++    PrivacyPostResponseEffectReceipt,
++    privacy_global_effect_idempotency_key,
++)
++from tuntun_testing.openai_runtime_identity import (
++    installed_test_production_openai_runtime_identity,
++)
++
++from tests.fixtures.provider_egress import (
++    _copy_provider_defaults_to_private_path,
++    _ProductionReachySafety,
++    _UnusedTimerPromptPlayer,
++)
++from tests.identity_support import StaticTask1IdentityKeyProvider
++
++pytest_plugins = ("tests.fixtures.provider_egress",)
++
++
++class _RecordingAckPort:
++    def __init__(self, component: str) -> None:
++        self._component = component
++        self.requests: list[PrivacyComponentAckRequest] = []
++
++    async def acknowledge_privacy_component(
++        self,
++        request: PrivacyComponentAckRequest,
++    ) -> PrivacyComponentAckReceipt:
++        assert request.component_code == self._component
++        self.requests.append(request)
++        safety = None
++        if request.component_code == "reachy":
++            safety = SafetyReceipt(
++                turn_id=request.turn_id,
++                playback_stopped=True,
++                motion_stopped=True,
++                buffers_cleared=True,
++            )
++        return PrivacyComponentAckReceipt(
++            job_id=request.job_id,
++            component_code=request.component_code,
++            authority_generation=request.authority_generation,
++            idempotency_key=request.idempotency_key,
++            downstream_receipt_id=uuid5(request.job_id, request.idempotency_key),
++            reachy_safety_receipt=safety,
++        )
++
++
++class _GlobalAudit:
++    """Use concrete job audit plus the existing scope-free global receipt seam."""
++
++    def __init__(self, concrete: PrivacyAuditReceiptAdapter) -> None:
++        self._concrete = concrete
++
++    async def append_privacy_once(
++        self,
++        job: Any,
++        *,
++        idempotency_key: str,
++    ) -> PrivacyPostResponseEffectReceipt:
++        return await self._concrete.append_privacy_once(job, idempotency_key=idempotency_key)
++
++    async def append_global_privacy_recovery_once(
++        self,
++        receipt: Any,
++        *,
++        idempotency_key: str,
++    ) -> PrivacyPostResponseEffectReceipt:
++        assert idempotency_key == privacy_global_effect_idempotency_key(
++            receipt.idempotency_key,
++            "audit",
++        )
++        return PrivacyPostResponseEffectReceipt(
++            job_id=receipt.receipt_id,
++            effect_name="audit",
++            authority_generation=receipt.authority_generation,
++            idempotency_key=idempotency_key,
++            downstream_receipt_id=uuid5(receipt.receipt_id, idempotency_key),
++        )
++
++
++def _privacy_audit(factory: Any, clock: Any) -> _GlobalAudit:
++    concrete = PrivacyAuditReceiptAdapter(
++        factory,
++        AsyncAuditLedger(AuditLedger("runtime-privacy-v1", bytes(range(32, 64)), clock)),
++        clock=clock,
++        audit_commitment_root=bytes(range(32)),
++        audit_commitment_key_id="runtime-privacy-payload-v1",
++    )
++    return _GlobalAudit(concrete)
++
++
++def _build_container(
++    tmp_path: Path,
++    async_uow_factory: Any,
++    route_clock: Any,
++    catalog: Any,
++    budget_evidence: Any,
++    *,
++    enabled: bool,
++) -> tuple[ProductionContainer, dict[str, _RecordingAckPort]]:
++    state_root = tmp_path / ("privacy-enabled" if enabled else "privacy-disabled")
++    application_paths = ApplicationPaths.create(state_root)
++    defaults = _copy_provider_defaults_to_private_path(state_root)
++    ports = {name: _RecordingAckPort(name) for name in ACK_NAMES}
++    with installed_test_production_openai_runtime_identity(
++        container_module,
++        application_paths,
++    ):
++        production = ProductionContainer.build(
++            reachy=_ProductionReachySafety(),
++            sqlcipher_uow_factory=async_uow_factory,
++            timer_prompt_player=_UnusedTimerPromptPlayer(),
++            task1_identity_key_provider=StaticTask1IdentityKeyProvider(),
++            clock=route_clock,
++            price_catalog=catalog,
++            budget_evidence=budget_evidence,
++            provider_defaults_path=defaults,
++            privacy_post_response_enabled=enabled,
++            privacy_component_ports=ports if enabled else None,
++            privacy_audit_appender=(
++                _privacy_audit(async_uow_factory, route_clock) if enabled else None
++            ),
++        )
++    return production, ports
++
++
++def test_enabled_graph_retains_prospective_initial_closed_and_shares_one_source(
++    tmp_path: Path,
++    async_uow_factory: Any,
++    route_clock: Any,
++    catalog: Any,
++    budget_evidence: Any,
++) -> None:
++    expected_initial = route_clock.now()
++    production, _ports = _build_container(
++        tmp_path,
++        async_uow_factory,
++        route_clock,
++        catalog,
++        budget_evidence,
++        enabled=True,
++    )
++    try:
++        runtime = production.privacy_post_response
++        assert runtime is not None
++        source = runtime.authority.observations
++        assert source is not None
++        initial = source.snapshot()
++        assert initial.origin == "initial_closed"
++        assert initial.authority == runtime.authority.state_snapshot()
++        assert initial.authority_observed_at == expected_initial
++        route_clock.advance(5)
++        assert source.snapshot().authority_observed_at == expected_initial
++        source.require_authority(runtime.authority)
++        assert runtime.component_reconciler._observations is source
++        assert runtime.worker._observation_store is source
++        assert runtime.supervisor._observation_store is source
++        assert tuple(field.name for field in dataclasses.fields(type(runtime))) == (
++            "authority",
++            "finish_registry",
++            "job_repository",
++            "component_reconciler",
++            "worker",
++            "supervisor",
++            "lifecycle",
++        )
++    finally:
++        production.core_process_lease.release_after_shutdown()
++
++
++def test_disabled_graph_has_no_authority_or_observation_source(
++    tmp_path: Path,
++    async_uow_factory: Any,
++    route_clock: Any,
++    catalog: Any,
++    budget_evidence: Any,
++) -> None:
++    production, _ports = _build_container(
++        tmp_path,
++        async_uow_factory,
++        route_clock,
++        catalog,
++        budget_evidence,
++        enabled=False,
++    )
++    try:
++        assert production.privacy_post_response is None
++        assert production.core.operations.authority is None
++    finally:
++        production.core_process_lease.release_after_shutdown()
++
++
++@pytest.mark.asyncio
++async def test_real_supervisor_then_startup_and_periodic_global_flows_update_shared_source(
++    tmp_path: Path,
++    async_uow_factory: Any,
++    route_clock: Any,
++    catalog: Any,
++    budget_evidence: Any,
++) -> None:
++    sentinel = asyncio.create_task(
++        asyncio.Event().wait(),
++        name="privacy-unrelated-test-sentinel",
++    )
++    await asyncio.sleep(0)
++    assert not sentinel.done()
++    try:
++        production, ports = _build_container(
++            tmp_path,
++            async_uow_factory,
++            route_clock,
++            catalog,
++            budget_evidence,
++            enabled=True,
++        )
++        runtime = production.privacy_post_response
++        body_error: BaseException | None = None
++        try:
++            assert runtime is not None
++            source = runtime.authority.observations
++            assert source is not None
++            before = source.snapshot()
++
++            receipt = await runtime.supervisor.activate(
++                PrivacyActivation(source="owner_console", turn_id=UUID(int=404))
++            )
++            await runtime.finish_registry.wait_finished(receipt.receipt_id)
++            assert runtime.finish_registry.query(receipt.receipt_id) is receipt
++            after_activation = source.snapshot()
++            assert receipt.local_authority_closed is True
++            assert after_activation.revision > before.revision
++            assert all(
++                item is not None and item.downstream_receipt_id is not None
++                for item in after_activation.components
++            )
++            assert {
++                item.request.job_id for item in after_activation.components if item is not None
++            } == {runtime.authority.job_id_for(after_activation.authority.generation)}
++
++            startup = await runtime.worker.recover_before_ready()
++            assert startup is not None
++            after_startup = source.snapshot()
++            assert runtime.worker.startup_global_sweep_count == 1
++            assert after_startup.revision > after_activation.revision
++
++            periodic = await runtime.worker.global_reconcile_once(
++                runtime.authority,
++                "periodic_recovery",
++            )
++            after_periodic = source.snapshot()
++            assert periodic.authority_generation == after_periodic.authority.generation
++            assert after_periodic.revision > after_startup.revision
++            assert source is runtime.authority.observations
++            assert runtime.worker.unsafe_backlog_size() == 0
++            assert runtime.finish_registry.unobserved_barrier_errors == ()
++
++            assert all(len(port.requests) == 3 for port in ports.values())
++            batches = tuple(
++                tuple(ports[name].requests[index] for name in ACK_NAMES) for index in range(3)
++            )
++            activation_job_id = runtime.authority.job_id_for(receipt.authority_generation)
++            assert {request.job_id for request in batches[0]} == {activation_job_id}
++            assert {request.job_id for request in batches[1]} == {startup.receipt_id}
++            assert startup.receipt_id != receipt.receipt_id
++            assert {request.job_id for request in batches[2]} == {periodic.receipt_id}
++            assert all(
++                tuple(request.component_code for request in batch) == ACK_NAMES for batch in batches
++            )
++        except BaseException as error:
++            body_error = error
++
++        cleanup_error: BaseException | None = None
++        lease_error: BaseException | None = None
++        try:
++            if runtime is not None:
++                await runtime.lifecycle.stop()
++                assert runtime.worker.unsafe_backlog_size() == 0
++                assert runtime.finish_registry.unobserved_barrier_errors == ()
++        except BaseException as error:
++            cleanup_error = error
++        finally:
++            try:
++                production.core_process_lease.release_after_shutdown()
++            except BaseException as error:
++                lease_error = error
++
++        failures = tuple(
++            error for error in (body_error, cleanup_error, lease_error) if error is not None
++        )
++        if len(failures) == 1:
++            raise failures[0]
++        if failures:
++            raise BaseExceptionGroup("privacy composition test and cleanup failed", failures)
++        assert not sentinel.done()
++    finally:
++        sentinel.cancel()
++        with suppress(asyncio.CancelledError):
++            await sentinel
+
+# Requirements
+
+# Current Privacy runtime observations design
+
+Date:2026-09-21. This is the producer prerequisite for the unfinished owner Privacy
+page, not a replacement for its reader, UI, installed acceptance or full Phase1.
+
+## Decision and scope
+
+Use one bounded process-local observation store owned by the actual native
+PrivacyAuthorityStore. Instrument actual construction, close/reopen, component
+invocation and centrally validated acknowledgement. Share the store through
+existing production composition. Preserve all authority, cancellation, response
+deadline, accounting, audit and worker outcomes. No public DTO or route changes.
+
+Alternatives considered:
+1. Selected: shared authority-owned store and central ACK producer. One event owner
+   covers immediate, adopted, retried and global work with exact captured scope.
+2. Supervisor/worker separate aggregation: duplicates ACK ownership and misses
+   direct authority transitions. Rejected.
+3. Reconstruct during GET from durable jobs: cannot recover immediate ACK times or
+   startup/close history and lacks process/household lineage. Rejected.
+
+This is an internal instrumentation/composition choice under the user's small
+design-change authorization. No new authority, deployment, dependency or durable
+schema. Root main-read all source maps and producer integration analysis.
+Initialization genuinely creates the canonical CLOSED native word. Capture its
+time prospectively before publishing the authority object, with initial_closed
+origin; never invent that time when attaching later. No activation, extra native
+close, generation increment, receipt or fanout is created for instrumentation.
+
+## Exact internal interfaces
+
+New services/privacy/observations.py provides:
+- PrivacyObservationStore(authority,clock), bound to one exact authority object.
+- Frozen PrivacyRuntimeObservation with authority (exact native observation),
+  origin (initial_closed, activation_close, verified_owner_reopen),
+  authority_observed_at (datetime|None), observed_at (datetime|None),
+  revision (positive int), clock_healthy (bool), closed_monotonic_ns (int|None),
+  tick_failure_code (str|None), components (canonical tuple of9 optional records).
+- Frozen PrivacyComponentObservation with exact request, requested_at
+  (datetime|None), acknowledged_at (datetime|None), downstream_receipt_id
+  (UUID|None). Request carries canonical component, job, generation,
+  idempotency and turn identity. No physical-verification field.
+- Opaque issuer-bound PrivacyObservationOperation and
+  PrivacyObservationRequestHandle; callers cannot construct accepted handles
+  by copying field values.
+- record_authority(origin,observation,*,closed_monotonic_ns=None,
+  tick_failure_code=None)->None.
+- register_operation(*,origin,job_id,turn_id,observation)
+  ->PrivacyObservationOperation|None.
+- operation_for_activation(*,job_id,generation,turn_id)
+  ->PrivacyObservationOperation|None, lookup only.
+- request_started(operation,request)->PrivacyObservationRequestHandle|None.
+- acknowledgement_received(handle,request,receipt)->None.
+- finish_operation(operation)->None, retires registration but keeps observations.
+- snapshot()->PrivacyRuntimeObservation and revalidate(snapshot)->None.
+- require_authority(authority)->None checks exact owner identity.
+
+Authority constructor adds optional keyword observation_clock=None and read-only
+observations property. None preserves existing behavior without source creation.
+Enabled construction creates and records the initial source. Native close records
+the exact resulting word even on post-CAS tick/return fault. Successful reopen
+records its OPEN word only after native success. No supervisor duplicate producer.
+
+## Scope, boundedness and publication
+
+Keep one current-token immutable snapshot,9winning component records and at most
+3operation registrations: activation,startup_recovery,periodic_recovery. The exact
+native token includes process epoch, closed flag, generation and raw word; exact
+authority-object ownership additionally defeats replacement-instance ABA.
+
+Reuse an exact live registration. A different operation occupying the same origin
+slot cannot evict live work: decline new telemetry registration without changing
+execution. Global terminal success retires its handle; partial/retry/adopted work
+retains it. Activation registration remains available for genuine same-instance
+current-token retries. Token replacement clears registrations and component facts.
+Repeated exhausted close of the identical token does not overwrite its original
+authority event or grant a different request family.
+
+Every request handle captures the exact operation and request before the adapter
+await. Completion must validate that same captured scope; never look up a new
+generation on completion. Publication validates the exact receipt again or invokes
+the existing strict matcher; no raw/generic/wrong-generation/incomplete Reachy
+receipt can publish. An acknowledged component retains a winning invocation/ACK
+pair from ONE request handle. Never mix timestamps from distinct invocations.
+First valid acknowledgement wins for a component under the current closed token;
+later pending retries cannot erase accepted evidence. Before any ACK, retain the
+first known invocation. No growing event history or unbounded job map.
+
+Use an internal nonblocking lock for bounded publication/snapshot ownership. Never
+wait for telemetry lock contention; write paths drop an observation, reads return
+unavailable. Sample the injected clock outside the lock, recheck exact native token
+inside the publication critical section, and do no I/O/await/arbitrary callback
+while holding it. Publication replaces an immutable snapshot. snapshot checks
+native token before/after copying; revalidate requires exact retained snapshot
+identity and the same authority token, so a same-generation update also invalidates
+a prepared read. Do not change native atomic implementation or its lock-free rules.
+
+## Clock and failure semantics
+
+Require exact aware UTC datetime samples. Samples mean this process observed the
+event at that time, not exact simultaneous CAS time or downstream physical time.
+No ambient clock substitute, monotonic-to-UTC conversion, guessed deadline,
+GET-time timestamp, timestamp clamping or persistent-row borrowing.
+A raising/invalid/rollback clock marks the current timeline unhealthy and retains
+unknown optional times. Clock health is sticky for that token and resets only with
+a genuinely different authority token. Preserve a known authority timestamp; do
+not rewrite it with a later sample. Clock health failure never means authority
+closure failed. No failure object/raw message is retained.
+
+All observation write hooks contain their own failures and cannot alter native
+close/reopen, component success/error/cancellation, response or worker accounting.
+Do not wrap the adapter await/receipt matcher in this diagnostic exception boundary.
+Source construction failure leaves native policy intact; expose missing/unhealthy
+telemetry truthfully, never successful fabricated observations.
+
+## Actual integration
+
+Supervisor registers one captured activation operation immediately after native
+close and before its first await. Thread it through registry and no-registry finish
+paths and per-component task creation. Preserve early deadline/last-resort behavior.
+
+Central PrivacyComponentReconciler.reconcile adds optional
+observation_operation=None. With the configured store, record invocation immediately
+before the actual adapter call and publish ACK only after the existing matcher.
+Observer None uses legacy calls, without signature inspection/TypeError retry.
+
+Worker captures ONLY an existing activation handle from claim.job BEFORE awaiting
+pending_components. Genuine later retries may emit new invocation/ACK facts;
+persisted receipt loading/SQL marker/adoption itself cannot emit them.
+A global attempt registers using the actual recovery receipt ID as job ID, turn=None,
+exact native observation and source. Store the captured handle on the attempt and
+reuse it for retries. Existing adopted coroutine keeps its original request handle.
+No receipt/ID/generation-only lookup creates provenance. All current scope,
+accounting, cancellation, idempotency, durable markers and counters stay unchanged.
+There is no need for a global-accounting observation in this increment.
+
+Production creates source at the existing authority constructor, using its existing
+clock, then injects that identical source into reconciler, supervisor and worker.
+Disabled composition creates no source and requires no new adapter.
+Expose through authority.observations; do not change runtime's7required fields.
+
+## Tests and acceptance
+
+Test real native authority, real central matcher and real production graph, with
+synthetic component ports/clock and existing private SQL fixtures only.
+Cover initialization,no instrumentation default,normal close/reopen,post-CAS faults,
+exhaustion,clock failure/rollback,contention,exact same-epoch replacement rejection,
+bounded registrations,snapshot invalidation,paired invocation/ACK,invalid receipts,
+immediate/adopted/retried completion,stale completion,old job identity,global retry/
+partial failure,disabled production and shared source identity. Deterministic gates,
+not sleeps, control races. Existing authority/worker/global/SQL tests remain intact.
+
+Root runs connected regression, scoped Ruff/format/strict mypy, baseline preservation
+and independent task/final reviews. No Git writes, installs, network/listeners,
+browser, SSH/VPN, hardware/providers, real DB/Keychain/credentials or commissioning.
+
+## Remaining actual delivery after this producer
+
+The authenticated household/core-bound rollback-only reader, synchronous post-auth
+snapshot finalizer, seven-effect projection, truthful English/Hindi owner display
+and installed application remain required. Their design inputs are preserved in
+owner-privacy-reader-design-options.md. No unavailable stub counts as their
+completion, and no producer test proves physical/home/fullPhase1 readiness.
+
+## Self-review
+
+The four implementation tasks below own disjoint files after Task1 establishes the
+API. No public schema/authority decision is delegated silently. Clock faults,
+registration capacity and stale provenance have explicit outcomes; facts are never
+promoted to physical verification. This producer is necessary real functionality
+for the requested full Privacy page; that broader finish line remains unchanged.
+
+# Current Privacy Runtime Observations Implementation Plan
+
+> **For agentic workers:** REQUIRED SUB-SKILL: Use superpowers:subagent-driven-development. Steps use checkbox syntax for tracking.
+
+**Goal:** Retain truthful bounded current-authority events from the actual runtime for the unfinished owner Privacy page.
+**Architecture:** Authority owns one immutable observation source; actual central component calls carry captured opaque operation/request handles through supervisor and worker. Composition injects one source without changing native/cancellation/accounting outcomes.
+**Tech Stack:** Existing Python3.12,native atomic extension,pytest,Ruff,mypy and private synthetic SQLCipher fixtures. No new dependencies.
+
+## Global Constraints
+
+- One exact authority instance and exact native epoch/raw word/generation scope.
+- At most3operation registrations and9canonical winning component observations; no event history.
+- Prospective initial_closed capture at construction, no synthetic activation or generation increment.
+- UTC timestamps are real process observations; no clamping, GET clock, historical borrowing or physical-success inference.
+- Clock faults are contained and unhealthy for that token; native/adapter/worker outcomes remain unchanged.
+- Nonblocking telemetry locks; no I/O,await or external callback in the publication critical section.
+- No new public DTO,route,authority,dependency,durable schema or response deadline.
+- Preserve existing dirty work. apply_patch only; no Git writes/worktree creation/install/network/live actions.
+- Use exact baseline beforecopies and existing runtimes; record behavioral RED before production edits.
+- User-requested parallelism allows Tasks2/3 and then Task4 on disjoint files after Task1 API review.
+- Full Privacy reader/projection/UI and fullPhase1 remain required outside this producer increment.
+
+### Task 1: Bounded source and actual authority events
+
+**Files:**
+- Create: apps/core/src/tuntun_core/services/privacy/observations.py
+- Modify: apps/core/src/tuntun_core/services/privacy/authority_store.py
+- Create: tests/unit/privacy/test_runtime_observations.py
+
+**Interfaces:** Implement every exact interface in the selected design. The source is optional at authority construction and owns immutable current-token observations. Runtime imports between authority/observations/reconciler must be localized or TYPE_CHECKING-only to avoid cycles.
+
+- [x] Write behavioral RED using the real current PrivacyAuthorityStore. The first witness can instantiate the existing constructor and assert that construction-time observation support is present before adding its new keyword:
+
+~~~python
+def test_authority_exposes_optional_observation_source():
+    authority = PrivacyAuthorityStore(UUID(int=1))
+    assert hasattr(authority, "observations")
+    assert authority.observations is None
+~~~
+
+  Then exercise actual UTC-injected construction,close,reopen and all scope/clock/bounds
+  requirements with real requests/receipts. Use gated clocks/threads for contention;
+  never add production test-only helpers.
+- [x] Run .venv/bin/pytest tests/unit/privacy/test_runtime_observations.py -q and
+  record the intended missing-behavior failure; import-only failure is insufficient.
+- [x] Implement frozen snapshot/component records and opaque issuer-bound handles.
+  Required data shape:
+
+~~~python
+@dataclass(frozen=True, slots=True)
+class PrivacyComponentObservation:
+    request: PrivacyComponentAckRequest
+    requested_at: datetime | None
+    acknowledged_at: datetime | None
+    downstream_receipt_id: UUID | None
+
+@dataclass(frozen=True, slots=True)
+class PrivacyRuntimeObservation:
+    authority: PrivacyAuthorityObservation
+    origin: Literal["initial_closed", "activation_close", "verified_owner_reopen"]
+    authority_observed_at: datetime | None
+    observed_at: datetime | None
+    revision: int
+    clock_healthy: bool
+    closed_monotonic_ns: int | None
+    tick_failure_code: str | None
+    components: tuple[PrivacyComponentObservation | None, ...]
+~~~
+
+  Store exact source identity in private opaque handles and retain accepted snapshot
+  identity for revalidate. Maintain3origin slots,9canonical component positions,
+  sticky per-token clock health and nonblocking publication. register_operation
+  validates origin/job/turn/exact native observation and returns None on mismatch;
+  activation lookup only returns a previously registered matching handle.
+  request_started captures one invocation's stamp. acknowledgement_received uses
+  that handle and exact matcher; first valid ACK keeps its own paired request time.
+  finish_operation removes only the exact registration, retaining published facts.
+- [x] Instrument actual authority lifecycle while preserving native outputs:
+
+~~~python
+def __init__(self, process_epoch, initial_generation=1, *, observation_clock=None):
+    # Existing validation/native creation and lock-free check remain.
+    # After existing fields are initialized, construct optional bound store.
+    self._observations = None
+    if observation_clock is not None:
+        try:
+            self._observations = PrivacyObservationStore(self, observation_clock)
+            self._observations.record_authority("initial_closed", self.state_snapshot())
+        except BaseException:
+            self._observations = None
+
+@property
+def observations(self):
+    return self._observations
+~~~
+
+  In close_and_capture record decoded resulting token and native tick/failure before
+  returning existing PrivacyNativeClose. On successful reopen record the new OPEN
+  token. Hook failures cannot escape or alter the policy result. Same exhausted
+  token preserves first authority evidence; stale callbacks cannot replace it.
+- [x] GREEN: .venv/bin/pytest tests/unit/privacy/test_runtime_observations.py tests/unit/privacy/test_authority_store.py tests/unit/privacy/test_native_atomic.py -q.
+  Run Ruff/format on3files and strict mypy on2sources. Preserve inherited warnings.
+- [x] Self-review/report .superpowers/sdd/privacy-observations-task-1-report.md:
+  commands,RED/GREEN,hashes,bounds/concurrency reasoning,all terminal handles,concerns.
+  Independent Spec+Quality review before consumers. No commit.
+
+### Task 2: Real component/supervisor observation ownership
+
+**Files:**
+- Modify: apps/core/src/tuntun_core/services/privacy/component_reconciliation.py
+- Modify: apps/core/src/tuntun_core/services/privacy/supervisor.py
+- Create: tests/unit/privacy/test_supervisor_observations.py
+
+**Consumes:** Task1 store/opaque operations. **Produces:** optional observation-enabled
+central reconcile and supervisor without changing existing return values.
+
+- [x] Write RED exercising actual central reconciler and real native supervisor:
+  immediate ACK, invalid receipt, post-await stale generation, late adopted ACK,
+  registry fallback,caller cancellation,clock failure. Test native outcomes as well
+  as source facts. Record RED before production edits.
+- [x] Central constructor takes observations=None; reconcile takes keyword
+  observation_operation=None and preserves the actual adapter/strict matcher:
+
+~~~python
+request_handle = observations.request_started(observation_operation, request) if observations is not None else None
+receipt = await port.acknowledge_privacy_component(request)
+require_component_receipt_matches_request(request, receipt)
+if observations is not None:
+    observations.acknowledgement_received(request_handle, request, receipt)
+return receipt
+~~~
+
+  The store's hooks contain failures; adapter/matcher exceptions stay outside that
+  boundary. Absent handles do not disable real execution or retry an invocation.
+- [x] Supervisor optional observation_store=None; register after native close
+  before await, and thread handle through finish-registry lambda,
+  _finish_without_registry,_finish and _start_ack_task:
+
+~~~python
+if observation_operation is None:
+    coroutine = self._components.reconcile(request)
+else:
+    coroutine = self._components.reconcile(request, observation_operation=observation_operation)
+~~~
+
+  Read exact call propagation in privacy-observation-integration-plan-input.md.
+  Never look up a new operation after waiting for the activation lock.
+- [x] GREEN new module plus test_post_response_worker_supervisor.py and
+  tests/security/test_privacy_end_to_end.py. Scoped Ruff/format/strictmypy.
+- [x] Self-review/report task-2-report and independent Spec+Quality review.
+  No commits or unrelated fixture edits.
+
+### Task 3: Actual worker retry/global captured scope
+
+**Files:**
+- Modify: apps/core/src/tuntun_core/workers/privacy_post_response_worker.py
+- Create: tests/unit/privacy/test_worker_observations.py
+
+**Consumes:** Task1 store/handles and Task2 optional reconcile keyword.
+**Produces:** actual same-instance retry/global observation provenance.
+
+- [x] RED real reconciler tests: current retry,unregistered historical row,DBawait
+  generation race,global immediate/partial/late success,reused attempt,source
+  slots and stale completion. Existing marker alone must produce no new ACK.
+- [x] Add observation_store=None and optional protocol/factory keyword. Capture
+  lookup BEFORE pending_components await:
+
+~~~python
+job = claim.job
+operation = (
+    self._observation_store.operation_for_activation(
+        job_id=job.job_id, generation=job.authority_generation,
+        turn_id=job.activation.turn_id,
+    )
+    if self._observation_store is not None else None
+)
+pending_components = await self.repository.pending_components(claim, self._clock.now())
+~~~
+
+  Preserve the repository call signature. Thread only captured operation to fresh
+  component factories. No observer call in adoption,SQL marker or harvested receipt.
+- [x] Add optional observation_operation field to _GlobalPrivacyAttempt. Register
+  only in its existing new-attempt branch from actual receipt/current observation;
+  exact receipt.receipt_id is component job ID, turn=None. Reuse stored handle on
+  retries, retain through partial/timeouts, retire only after existing final scope
+  validation succeeds. Preserve all12operation semantics and counters.
+- [x] GREEN new module plus test_post_response_worker_supervisor.py and connected
+  tests/integration/privacy/test_global_reconciliation_runtime.py.
+  Scoped Ruff/format/strictmypy; record any inherited fixture typing qualifications.
+- [x] Self-review/report task-3-report and independent Spec+Quality review.
+
+### Task 4: Production composition, connected proof and acceptance
+
+**Files:**
+- Modify: apps/core/src/tuntun_core/bootstrap/container.py
+- Create: tests/integration/privacy/test_runtime_observation_composition.py
+- Root evidence/spec/plan/checkpoint documents only.
+
+**Consumes:** Tasks1–3 exact interfaces.
+**Produces:** enabled real production graph owns one source; disabled graph none.
+
+- [ ] RED in real container tests: constructor-time initial_closed time retained;
+  source same object for authority/reconciler/supervisor/worker; disabled source
+  absent; actual supervisor and startup/global flows update that source.
+- [ ] Pass observation_clock=clock at actual authority creation near2314, not
+  after construction at the later runtime builder. Later wire one shared source:
+
+~~~python
+observations = authority.observations
+component_reconciler = PrivacyComponentReconciler(
+    cast(Mapping[Any, Any], component_ports), observations=observations,
+)
+~~~
+
+  Add this exact keyword to the existing worker and supervisor calls without
+  replacing their existing arguments:
+
+~~~python
+observation_store=observations,
+~~~
+
+  Retain runtime's7required fields; no disabled-path new requirements.
+- [ ] GREEN connected new module, all3newunitmodules, original authority/native/
+  worker/supervisor, privacy end-to-end/e2e, global runtime/SQL lifetime and
+  production wiring privacy selection. No real I/O or installed probes.
+- [ ] Root runs scoped Ruff/format/strictmypy,fullgitdiffcheck and preservation:
+ 456baseline paths,exact authorized overlaps,new files,HEAD/index unchanged.
+  Existing accepted validation10hashes stay unchanged.
+- [ ] Independent whole-increment review of frozen before-relative packet;
+  resolve findings with RED/GREEN and rereview, then close proven plan items.
+- [ ] Keep branch/worktree uncommitted and intact. Update fullPhase1 ledger with
+  producer scope only. Actual authenticated reader/projection/UI remains next.
+
+## Self-review
+
+All source events have one owner; optional defaults preserve existing structural
+tests, and consumers never recreate provenance from durable data. Tasks2/3 can run
+in parallel only after Task1 interface review; Task4 owns container alone.
+Read/public state semantics are explicitly not claimed by these producer tests.
+No major design approval, Git, installation or live-system authority is assumed.
+

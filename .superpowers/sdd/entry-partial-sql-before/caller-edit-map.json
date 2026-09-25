@@ -1,0 +1,92 @@
+[
+  {
+    "label": "imports",
+    "oldText": "from tests.fixtures.search_status_owned import _cursor",
+    "newText": "from tests.fixtures.search_route_entry_partial_capture_probe import (\n    run_capture_child as run_partial_capture_child,\n)\nfrom tests.fixtures.search_route_entry_sql_capture_probe import (\n    run_capture_child as run_sql_capture_child,\n)\nfrom tests.fixtures.search_status_owned import _cursor"
+  },
+  {
+    "label": "partial header",
+    "oldText": "async def test_owned_route_partial_entry_recovers_before_owner_returns(\n    database, route_clock, catalog, budget_evidence, monkeypatch\n):\n    async with _entry_case(database, route_clock, catalog, budget_evidence, monkeypatch) as case:",
+    "newText": "async def test_owned_route_partial_entry_recovers_before_owner_returns(tmp_path):\n    run_partial_capture_child(tmp_path, \"partial_entry\")\n\n\nasync def _run_owned_route_partial_entry_recovers_before_owner_returns(\n    database, route_clock, catalog, budget_evidence, monkeypatch, *, capture_evidence=None\n):\n    async with _entry_case(\n        database,\n        route_clock,\n        catalog,\n        budget_evidence,\n        monkeypatch,\n        capture_evidence=capture_evidence,\n    ) as case:"
+  },
+  {
+    "label": "partial faults",
+    "oldText": "        )\n\n        def enter_then_fail(unit):",
+    "newText": "        )\n        if capture_evidence is not None:\n            capture_evidence[\"partial_faults\"] = dict(\n                primary=primary,\n                secondary=secondary,\n                entered=entered,\n                exit_calls=exit_calls,\n                recovered=recovered,\n                probe_errors=probe_errors,\n                paused=paused,\n                resume=resume,\n                methods=(native_enter, native_exit, native_aclose),\n            )\n\n        def enter_then_fail(unit):"
+  },
+  {
+    "label": "partial active",
+    "oldText": "                probe_errors.append(error)\n            paused.set()",
+    "newText": "                probe_errors.append(error)\n            if capture_evidence is not None:\n                capture_evidence[\"partial_active\"] = dict(\n                    original=original,\n                    native=original._sync,\n                    task=asyncio.current_task(),\n                    cleanup=cleanup,\n                    attempt=attempt,\n                    outcome=active,\n                    transaction_id=attempt.transaction_id,\n                    original_owner=original._task_owner,\n                    factory_owner=database.factory._active_owner,\n                    owns_lock=original._owns_lock,\n                    owner_claimed=original._owner_claimed,\n                    locked=database.factory._transaction_lock.locked(),\n                    released=original.terminal_release_complete,\n                    noted=attempt.original,\n                    entry_settled=attempt.entry_settled,\n                    bound=attempt.bound,\n                    claimed=attempt.claimed,\n                    candidate=attempt.candidate,\n                    settlement=attempt.settlement,\n                    settlement_done=attempt.settlement.done(),\n                    pending=case.owner.handoff.status._pending(case.slot),\n                    record=(case.owner.record.lease, case.owner.record.cleanup,\n                            case.owner.record.producer_quiescent, case.owner.record.phase),\n                    finish_attempted=case.slot.finish_attempted,\n                    finish_permit=case.slot.finish_permit,\n                    factory_tasks=tuple(case.factory_tasks),\n                    probes=tuple(case.pending_probes),\n                    paused=paused.is_set(),\n                    resume=resume.is_set(),\n                    recovered=tuple(recovered),\n                )\n            paused.set()"
+  },
+  {
+    "label": "partial cleanup",
+    "oldText": "            cleanup = _request_cleanup(case)\n            try:",
+    "newText": "            cleanup = _request_cleanup(case)\n            if capture_evidence is not None:\n                capture_evidence[\"cleanup\"] = dict(\n                    case=case,\n                    cleanup=cleanup,\n                    cleanup_owner=cleanup.owner,\n                    cleanup_settlement=cleanup.settlement,\n                    primary=primary,\n                    body_primary=case.body_primary,\n                )\n            try:"
+  },
+  {
+    "label": "partial pause",
+    "oldText": "                assert not case.slot.finish_attempted\n            finally:",
+    "newText": "                assert not case.slot.finish_attempted\n                if capture_evidence is not None:\n                    capture_evidence[\"partial_pause\"] = dict(\n                        task=asyncio.current_task(),\n                        originals=tuple(case.originals),\n                        entered=tuple(entered),\n                        exit_calls=tuple(exit_calls),\n                        attempt=case.slot.route_removal,\n                        noted=case.slot.route_removal.original,\n                        released=case.originals[0].terminal_release_complete,\n                        record=(case.owner.record.lease, case.owner.record.cleanup,\n                                case.owner.record.producer_quiescent,\n                                case.owner.record.phase),\n                        finish_attempted=case.slot.finish_attempted,\n                        paused=paused.is_set(),\n                        resume=resume.is_set(),\n                        recovered=tuple(recovered),\n                    )\n            finally:"
+  },
+  {
+    "label": "partial body",
+    "oldText": "        assert await _snapshot(database) == before",
+    "newText": "        assert await _snapshot(database) == before\n        if capture_evidence is not None:\n            capture_evidence[\"body\"] = dict(\n                case=case,\n                before=before,\n                primary=primary,\n                original=original,\n                outcome=original.transaction_outcome,\n                attempt=attempt,\n                cursor=case.slot.cursor,\n                phase=case.owner.record.phase,\n                owner_result=cleanup.owner.result(),\n                settlement_result=cleanup.settlement.result(),\n                primary_notes=tuple(getattr(case.body_primary, \"__notes__\", ())),\n            )\n            capture_evidence[\"partial_restored\"] = (\n                UnitOfWork.__enter__, UnitOfWork.__exit__, AsyncUnitOfWork.aclose\n            )\n            capture_evidence[\"body_complete\"] = True"
+  },
+  {
+    "label": "install signature",
+    "oldText": "async def _install_owned_sql_fault(database, case, stage: _OwnedSqlStage):",
+    "newText": "async def _install_owned_sql_fault(database, case, stage: _OwnedSqlStage, *, capture_evidence=None):"
+  },
+  {
+    "label": "install evidence",
+    "oldText": "        await original.commit()\n    return result",
+    "newText": "        await original.commit()\n    if capture_evidence is not None:\n        capture_evidence[\"sql_transactions\"].append(dict(\n            role=\"install\", original=original,\n            outcome=original.transaction_outcome, task=asyncio.current_task(),\n        ))\n    return result"
+  },
+  {
+    "label": "drop signature",
+    "oldText": "async def _drop_owned_sql_fault(database, trigger):",
+    "newText": "async def _drop_owned_sql_fault(database, trigger, *, capture_evidence=None):"
+  },
+  {
+    "label": "drop evidence",
+    "oldText": "        await original.commit()",
+    "newText": "        await original.commit()\n    if capture_evidence is not None:\n        capture_evidence[\"sql_transactions\"].append(dict(\n            role=\"drop\", original=original,\n            outcome=original.transaction_outcome, task=asyncio.current_task(),\n        ))\n        capture_evidence[\"sql_drop\"] = dict(\n            trigger=trigger, original=original, outcome=original.transaction_outcome,\n            task=asyncio.current_task(),\n        )"
+  },
+  {
+    "label": "SQL header",
+    "oldText": "async def test_owned_route_sql_fault_rolls_back_every_destructive_stage(\n    database,\n    route_clock,\n    catalog,\n    budget_evidence,\n    monkeypatch,\n    stage,\n):\n    async with _entry_case(database, route_clock, catalog, budget_evidence, monkeypatch) as case:",
+    "newText": "async def test_owned_route_sql_fault_rolls_back_every_destructive_stage(tmp_path, stage):\n    run_sql_capture_child(tmp_path, stage)\n\n\nasync def _run_owned_route_sql_fault_rolls_back_every_destructive_stage(\n    database, route_clock, catalog, budget_evidence, monkeypatch, stage,\n    *, capture_evidence=None,\n):\n    async with _entry_case(\n        database,\n        route_clock,\n        catalog,\n        budget_evidence,\n        monkeypatch,\n        capture_evidence=capture_evidence,\n    ) as case:\n        if capture_evidence is not None:\n            capture_evidence[\"sql_stage\"] = stage\n            capture_evidence[\"sql_transactions\"] = []"
+  },
+  {
+    "label": "SQL consume",
+    "oldText": "            await original.commit()\n\n        before = await _snapshot(database)",
+    "newText": "            await original.commit()\n        if capture_evidence is not None:\n            capture_evidence[\"sql_transactions\"].append(dict(\n                role=\"consume\", original=original,\n                outcome=original.transaction_outcome, task=asyncio.current_task(),\n            ))\n\n        before = await _snapshot(database)"
+  },
+  {
+    "label": "SQL install call",
+    "oldText": "        trigger, tag, fragment = await _install_owned_sql_fault(database, case, stage)",
+    "newText": "        trigger, tag, fragment = await _install_owned_sql_fault(\n            database, case, stage, capture_evidence=capture_evidence\n        )"
+  },
+  {
+    "label": "SQL listener registration",
+    "oldText": "        event.listen(database.engine, \"handle_error\", observe_handle_error)\n        try:",
+    "newText": "        event.listen(database.engine, \"handle_error\", observe_handle_error)\n        if capture_evidence is not None:\n            capture_evidence[\"sql_fault\"] = dict(\n                stage=stage, trigger=trigger, tag=tag, fragment=fragment,\n                handled=handled, listener=observe_handle_error,\n                engine=database.engine, body_thread=get_ident(),\n                installed=event.contains(database.engine, \"handle_error\", observe_handle_error),\n            )\n        try:"
+  },
+  {
+    "label": "SQL listener removal",
+    "oldText": "            event.remove(database.engine, \"handle_error\", observe_handle_error)",
+    "newText": "            event.remove(database.engine, \"handle_error\", observe_handle_error)\n            if capture_evidence is not None:\n                capture_evidence[\"sql_listener_after_remove\"] = dict(\n                    listener=observe_handle_error,\n                    engine=database.engine,\n                    present=event.contains(database.engine, \"handle_error\", observe_handle_error),\n                    task=asyncio.current_task(),\n                )"
+  },
+  {
+    "label": "SQL cleanup",
+    "oldText": "        primary = case.route_errors[0]\n        _assert_cleanup_error(case, primary)",
+    "newText": "        primary = case.route_errors[0]\n        if capture_evidence is not None:\n            capture_evidence[\"cleanup\"] = dict(\n                case=case, cleanup=cleanup, cleanup_owner=cleanup.owner,\n                cleanup_settlement=cleanup.settlement, primary=primary,\n                body_primary=case.body_primary,\n            )\n        _assert_cleanup_error(case, primary)"
+  },
+  {
+    "label": "SQL drop call",
+    "oldText": "        await _drop_owned_sql_fault(database, trigger)",
+    "newText": "        await _drop_owned_sql_fault(database, trigger, capture_evidence=capture_evidence)\n        if capture_evidence is not None:\n            capture_evidence[\"body\"] = dict(\n                case=case,\n                before=before,\n                primary=primary,\n                original=faulted,\n                outcome=faulted.transaction_outcome,\n                attempt=attempt,\n                cursor=case.slot.cursor,\n                phase=case.owner.record.phase,\n                owner_result=cleanup.owner.result(),\n                settlement_result=cleanup.settlement.result(),\n                primary_notes=tuple(getattr(case.body_primary, \"__notes__\", ())),\n            )\n            capture_evidence[\"body_complete\"] = True"
+  }
+]

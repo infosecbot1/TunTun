@@ -1,0 +1,16 @@
+{
+  "red": {
+    "chunk_id": "d009b5",
+    "wall_time_seconds": 0.415140167,
+    "exit_code": 1,
+    "original_token_count": 105,
+    "output": "e5469a59bdfd9e36bda24f158a7c42b41b716bc080183faef95daa6e57253b7c  /private/tmp/tuntun-approval-views.uUCZTk/b-before.py\nTraceback (most recent call last):\n  File \"/private/tmp/tuntun-approval-views.uUCZTk/verify-b.py\", line 27, in <module>\n    assert b.args.args[0].arg == \"lockout_case\", \"legacy unowned fixture remains\"\n           ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^\nAssertionError: legacy unowned fixture remains\n"
+  },
+  "green": {
+    "chunk_id": "6dda15",
+    "wall_time_seconds": 0.90159675,
+    "exit_code": 0,
+    "original_token_count": 73,
+    "output": "PASS: seven complete normalized original bodies, original matrices, zero new direct originals, all other top-level nodes exact\nAll checks passed!\n1 file already formatted\n67b734df84055fe0cde0e1ba77c1857870e8a742d9dfefe27dcf417a0cdb70a1  tests/integration/storage/test_owner_approval_views.py\n"
+  }
+}

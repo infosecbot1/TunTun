@@ -1,0 +1,56 @@
+{
+  "ruff": {
+    "chunk_id": "35393e",
+    "wall_time_seconds": 0.431501833,
+    "exit_code": 0,
+    "original_token_count": 5,
+    "output": "All checks passed!\n"
+  },
+  "format": {
+    "chunk_id": "2e7096",
+    "wall_time_seconds": 0.526721625,
+    "exit_code": 0,
+    "original_token_count": 7,
+    "output": "2 files already formatted\n"
+  },
+  "ruffCommand": "PYTHONDONTWRITEBYTECODE=1 .venv/bin/python -c '\nimport os, signal, subprocess, sys\ndisk = os.statvfs(\".\")\nif disk.f_bavail * disk.f_frsize < 512 * 1024 * 1024:\n    raise SystemExit(\"insufficient scratch space: test not launched\")\ndef interrupted(signum, frame):\n    raise KeyboardInterrupt\nsignal.signal(signal.SIGTERM, interrupted)\nchild_env = dict(os.environ, TMPDIR=\"/private/tmp\", PYTHONDONTWRITEBYTECODE=\"1\")\nchild = subprocess.Popen(sys.argv[1:], start_new_session=True, env=child_env)\ntry:\n    result = child.wait(timeout=180)\nexcept BaseException:\n    try:\n        os.killpg(child.pid, signal.SIGKILL)\n    except ProcessLookupError:\n        pass\n    child.wait(timeout=10)\n    raise\nraise SystemExit(result)\n' .venv/bin/python -B -m ruff check --no-cache tests/owner_lockout_support.py tests/integration/identity/test_profile_consent_migration.py",
+  "formatCommand": "PYTHONDONTWRITEBYTECODE=1 .venv/bin/python -c '\nimport os, signal, subprocess, sys\ndisk = os.statvfs(\".\")\nif disk.f_bavail * disk.f_frsize < 512 * 1024 * 1024:\n    raise SystemExit(\"insufficient scratch space: test not launched\")\ndef interrupted(signum, frame):\n    raise KeyboardInterrupt\nsignal.signal(signal.SIGTERM, interrupted)\nchild_env = dict(os.environ, TMPDIR=\"/private/tmp\", PYTHONDONTWRITEBYTECODE=\"1\")\nchild = subprocess.Popen(sys.argv[1:], start_new_session=True, env=child_env)\ntry:\n    result = child.wait(timeout=180)\nexcept BaseException:\n    try:\n        os.killpg(child.pid, signal.SIGKILL)\n    except ProcessLookupError:\n        pass\n    child.wait(timeout=10)\n    raise\nraise SystemExit(result)\n' .venv/bin/python -B -m ruff format --check --no-cache tests/owner_lockout_support.py tests/integration/identity/test_profile_consent_migration.py",
+  "preformat": {
+    "chunk_id": "80be75",
+    "wall_time_seconds": 0.386397958,
+    "exit_code": 1,
+    "original_token_count": 340,
+    "output": "unformatted: File would be reformatted\n    --> tests/integration/identity/test_profile_consent_migration.py:809:1\n     |\n808  |\n809  +\n810  | @pytest.mark.asyncio\n--------------------------------------------------------------------------------\n900  |\n901  +\n902  | @pytest.mark.asyncio\n--------------------------------------------------------------------------------\n976  |\n977  +\n978  | async def _seed_accepted_guest_consent_context(\n--------------------------------------------------------------------------------\n1289 |\n1290 +\n1291 | @pytest.mark.asyncio\n--------------------------------------------------------------------------------\n1377 |\n1378 +\n1379 | @pytest.mark.asyncio\n--------------------------------------------------------------------------------\n1533 |\n1534 +\n1535 | @pytest.mark.asyncio\n--------------------------------------------------------------------------------\n1617 |\n1618 +\n1619 | @pytest.mark.asyncio\n--------------------------------------------------------------------------------\n1700 |\n1701 +\n1702 | @pytest.mark.asyncio\n--------------------------------------------------------------------------------\n1769 |\n1770 +\n1771 | @pytest.mark.asyncio\n--------------------------------------------------------------------------------\n1884 |\n1885 +\n1886 | @pytest.mark.asyncio\n     |\n\n1 file would be reformatted, 1 file already formatted\n"
+  },
+  "formatFix": {
+    "chunk_id": "28e106",
+    "wall_time_seconds": 0.310806041,
+    "exit_code": 0,
+    "original_token_count": 5,
+    "output": "1 file reformatted\n"
+  },
+  "unchangedPriorPins": {
+    "priorConsumerAuth": 3,
+    "priorScript": 12,
+    "total": 15
+  },
+  "allFinalPins": {
+    "tests/owner_lockout_support.py": "ce255d68bbab394bfef1325172627efd0d00bdab41c75bc9d2e5705632676c10",
+    "tests/integration/identity/test_profile_consent_migration.py": "f2102aa9cd05beff74afafc342720506f5976da03b93c54c1316b2c86f839e00",
+    "tests/integration/identity/test_local_authentication.py": "a1e2064a22b989ed2a4bf80d79a98a4b73772200661fe7f04f0483d35be2ffc2",
+    "tests/security/test_persisted_suppression_receipts.py": "1b584981bcfa0dab9f55094f117cfa6a119fb4cc51345145304968fcd83461e7",
+    "tests/integration/identity/test_subject_revocation_handlers.py": "fc0a6614b01a5563f51ea3b553f82800e326d0529bbfdfcb90d1e3415318ded7",
+    "apps/core/src/tuntun_core/services/identity/consent.py": "4f70cc7d34031d2df6ee6c0574a2da971961a42e4a4749b3000b31eef28e8786",
+    "apps/core/src/tuntun_core/bootstrap/action_memory.py": "a39aa75c91df1ac856701c1e26d6d056e877cd9647088464e5db9bba7fbaeb8d",
+    "scripts/security_gate.py": "30a53e9b555381081fdb4437b7200733eddd266ae408a02f1b57c5784e59e7cd",
+    "tests/unit/identity/test_consent_read_service.py": "e384b556ef7c6228d87fcfcc48061d50599fd1f842b1036e3696416c25159e2f",
+    "tests/unit/actions/test_action_evidence_composition.py": "b3575927a9a6f1051be4c7f9d868c16c166e50d701d42093a956163353bcf451",
+    "tests/integration/actions/test_action_evidence_accepted.py": "496b2aa70d3fe6d8c351ced7699db9c6f78ffb2b13111e460e0f7e70f424f31f",
+    "tests/integration/storage/test_consent_read_service_accepted.py": "ad89b72e334a064ae06f13c39cb9dfd65591fbd58e141dcb45b2362216efa996",
+    "tests/unit/test_security_capability_composition.py": "3c09e8c1c8d20cce71dd68f7cf6a8075f6331e755c4448f1917b1fb6a179e98f",
+    "scripts/release_ceremony_composition.py": "dd112f58fee8c114eb0333d292e74d3aec32d965ba88eb100bf25955381ce239",
+    "tests/unit/test_release_capability_composition.py": "6ef2012cb7bdfddbe2b968275e1fb0cd9d6a8c793cb95761d063d265a832ff3a",
+    "tests/integration/storage/test_release_partial_runtime_lifetime.py": "92f18b2fc15f8c481016c714efdfb55fc17fa212a44f73160399b2f48b82d2d8",
+    "tests/integration/storage/test_release_evidence_async_lifetime.py": "2588f6b57c59413605852109724bf15bd5e42646353a4b1c68faa970db11468c"
+  }
+}

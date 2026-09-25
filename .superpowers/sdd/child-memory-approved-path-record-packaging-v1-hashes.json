@@ -1,0 +1,50 @@
+[
+  {
+    "path": "apps/core/migrations/versions/0020_child_memory_record_auth.py",
+    "sha256": "fc28f1a0a3b9b312b36cd8b604e85b94b879b5df9fb7077cc3b0948df9b04682"
+  },
+  {
+    "path": "apps/core/pyproject.toml",
+    "sha256": "f0f73c68d97617e5abcf2c824294f493ca9e847ea0a8f6783288077e4f1a31a8"
+  },
+  {
+    "path": "Makefile",
+    "sha256": "8914d8629f19337edab8cf4ccfdb194c131b8246fcb07d0301dd6515ac296f61"
+  },
+  {
+    "path": "tests/integration/storage/test_child_memory_record_authority_migration.py",
+    "sha256": "c8857b5043d71c98a93a8012f92107bdb9f0b8d6f3eb849b881abc6f6aebcf11"
+  },
+  {
+    "path": "tests/integration/storage/test_migrations.py",
+    "sha256": "5c7c7880acc88c53daaa7e5c21d614d92835b73ca4079911c17eec204b543254"
+  },
+  {
+    "path": "tests/integration/storage/test_owner_action_sessions.py",
+    "sha256": "048dd92af49ca16c5bf309810371d145fe41848e94ba5f5de3ccfc93729bd8ff"
+  },
+  {
+    "path": "tests/integration/storage/test_durable_face_liveness.py",
+    "sha256": "b1e55d61d3e597e59a672da49cb8e09dea2cdcb41a9b4544bd1c48989afdfda4"
+  },
+  {
+    "path": "tests/integration/storage/test_enrolled_face_templates.py",
+    "sha256": "7638daa87be368afeb0d8e59657d12c3a1625abc28ca687e9f7c00b9b1a61abe"
+  },
+  {
+    "path": "tests/integration/deploy/test_core_macos_lifecycle.py",
+    "sha256": "a4f71c59afc55fe6dc0959b5e8c07648720dcd98fc526fe7f2c8ea6652d86c3a"
+  },
+  {
+    "path": "tests/security/test_identity_negative_reachability.py",
+    "sha256": "ef25867f4a88c3b2070339777daca5b5f409ab9418242e9f90d3373ea4dce306"
+  },
+  {
+    "path": "tests/security/test_scenario_guard.py",
+    "sha256": "0edfb22cc8dd18c0cec00bd17e5efe138ea8688c4237fd79432cafc3cb6a1680"
+  },
+  {
+    "path": "tests/unit/test_package_smoke.py",
+    "sha256": "2033bbeec80dff6915d3ee76a8f439752a26992d75db630f8e2753eeb1ca63e8"
+  }
+]

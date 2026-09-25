@@ -1,0 +1,56 @@
+{
+  "positive5": {
+    "command": "tuntun_positive5_tmp=$(mktemp -d /private/tmp/tuntun-receipt-positive5.XXXXXX) && PYTHONDONTWRITEBYTECODE=1 .venv/bin/python -c '\nimport os, signal, subprocess, sys\ndisk = os.statvfs(\".\")\nif disk.f_bavail * disk.f_frsize < 512 * 1024 * 1024:\n    raise SystemExit(\"insufficient scratch space: test not launched\")\ndef interrupted(signum, frame):\n    raise KeyboardInterrupt\nsignal.signal(signal.SIGTERM, interrupted)\nchild_env = dict(os.environ, TMPDIR=\"/private/tmp\", PYTHONDONTWRITEBYTECODE=\"1\")\nchild = subprocess.Popen(sys.argv[1:], start_new_session=True, env=child_env)\ntry:\n    result = child.wait(timeout=180)\nexcept BaseException:\n    try:\n        os.killpg(child.pid, signal.SIGKILL)\n    except ProcessLookupError:\n        pass\n    child.wait(timeout=10)\n    raise\nraise SystemExit(result)\n'  .venv/bin/python -B -m pytest -q --tb=short -p no:cacheprovider --basetemp=\"$tuntun_positive5_tmp\" 'tests/integration/search/test_search_receipts.py::test_completed_receipt_survives_ordinary_turn_close' 'tests/integration/search/test_search_status_answer_path.py::test_all_actual_two_pass_branches_forward_owned_receipt'",
+    "raw": [
+      {
+        "chunk_id": "095a5a",
+        "wall_time_seconds": 1.002535833,
+        "session_id": 20259,
+        "original_token_count": 0,
+        "output": ""
+      },
+      {
+        "chunk_id": "551691",
+        "wall_time_seconds": 5.10789,
+        "session_id": 20259,
+        "original_token_count": 1,
+        "output": ".."
+      },
+      {
+        "chunk_id": "de7522",
+        "wall_time_seconds": 0.0000105,
+        "exit_code": 0,
+        "original_token_count": 305,
+        "output": "...                                                                    [100%]\n=============================== warnings summary ===============================\n.venv/lib/python3.12/site-packages/langgraph/checkpoint/base/__init__.py:17\n  /Users/smishra9/Applications/funProj/Projec_TunTun/Project_TunTun/.worktrees/live-cloud-production-composition/.venv/lib/python3.12/site-packages/langgraph/checkpoint/base/__init__.py:17: LangChainPendingDeprecationWarning: The default value of `allowed_objects` will change in a future version. Pass an explicit value (e.g., allowed_objects='messages' or allowed_objects='core') to suppress this warning.\n    from langgraph.checkpoint.serde.jsonplus import JsonPlusSerializer\n\n.venv/lib/python3.12/site-packages/_pytest/config/__init__.py:833\n  /Users/smishra9/Applications/funProj/Projec_TunTun/Project_TunTun/.worktrees/live-cloud-production-composition/.venv/lib/python3.12/site-packages/_pytest/config/__init__.py:833: PytestAssertRewriteWarning: Module already imported so cannot be rewritten; tests.fixtures.provider_routes\n    self.import_plugin(import_spec)\n\n-- Docs: https://docs.pytest.org/en/stable/how-to/capture-warnings.html\n5 passed, 2 warnings in 76.54s (0:01:16)\n"
+      }
+    ],
+    "session": null
+  },
+  "witness15": {
+    "command": "tuntun_witness_green_tmp=$(mktemp -d /private/tmp/tuntun-receipt-witness-green.XXXXXX) && PYTHONDONTWRITEBYTECODE=1 .venv/bin/python -c '\nimport os, signal, subprocess, sys\ndisk = os.statvfs(\".\")\nif disk.f_bavail * disk.f_frsize < 512 * 1024 * 1024:\n    raise SystemExit(\"insufficient scratch space: test not launched\")\ndef interrupted(signum, frame):\n    raise KeyboardInterrupt\nsignal.signal(signal.SIGTERM, interrupted)\nchild_env = dict(os.environ, TMPDIR=\"/private/tmp\", PYTHONDONTWRITEBYTECODE=\"1\")\nchild = subprocess.Popen(sys.argv[1:], start_new_session=True, env=child_env)\ntry:\n    result = child.wait(timeout=180)\nexcept BaseException:\n    try:\n        os.killpg(child.pid, signal.SIGKILL)\n    except ProcessLookupError:\n        pass\n    child.wait(timeout=10)\n    raise\nraise SystemExit(result)\n'  .venv/bin/python -B -m pytest -q --tb=short -p no:cacheprovider --basetemp=\"$tuntun_witness_green_tmp\" tests/integration/search/test_search_status_receipt_witness.py",
+    "raw": [
+      {
+        "chunk_id": "dc5b75",
+        "wall_time_seconds": 1.1712548329999999,
+        "session_id": 24078,
+        "original_token_count": 0,
+        "output": ""
+      },
+      {
+        "chunk_id": "42813e",
+        "wall_time_seconds": 5.002181208,
+        "session_id": 24078,
+        "original_token_count": 2,
+        "output": "....."
+      },
+      {
+        "chunk_id": "543246",
+        "wall_time_seconds": 0.000021875,
+        "exit_code": 0,
+        "original_token_count": 207,
+        "output": "..........                                                          [100%]\n=============================== warnings summary ===============================\n.venv/lib/python3.12/site-packages/langgraph/checkpoint/base/__init__.py:17\n  /Users/smishra9/Applications/funProj/Projec_TunTun/Project_TunTun/.worktrees/live-cloud-production-composition/.venv/lib/python3.12/site-packages/langgraph/checkpoint/base/__init__.py:17: LangChainPendingDeprecationWarning: The default value of `allowed_objects` will change in a future version. Pass an explicit value (e.g., allowed_objects='messages' or allowed_objects='core') to suppress this warning.\n    from langgraph.checkpoint.serde.jsonplus import JsonPlusSerializer\n\n-- Docs: https://docs.pytest.org/en/stable/how-to/capture-warnings.html\n15 passed, 1 warning in 77.65s (0:01:17)\n"
+      }
+    ],
+    "session": null
+  }
+}

@@ -1,0 +1,247 @@
+--- .superpowers/sdd/search-status-dependency-direction-task-before/apps/core/src/tuntun_core/services/search/status_lifecycle.py	2026-09-24 02:16:42
++++ apps/core/src/tuntun_core/services/search/status_lifecycle.py	2026-09-24 02:22:24
+@@ -15,18 +15,36 @@
+     "first_pass",
+     "validating",
+     "answered",
+     "rejected",
+     "no_web",
+     "closing",
+     "interrupted",
+     "failed",
++]
++
++SearchStatusTransitionEvent = Literal[
++    "decision_entered",
++    "first_pass_entered",
++    "validation_entered",
++    "active_phase_refresh",
++    "close_requested",
++    "no_web_decided",
++    "failure_finalized",
++    "interruption_finalized",
+ ]
++
++
++@dataclass(frozen=True, slots=True)
++class LegacySearchRouteKey:
++    household_id: UUID
++    route_authorization_id: UUID
+ 
++
+ _PHASES = frozenset(
+     {
+         "starting",
+         "deciding",
+         "reserved",
+         "first_pass",
+         "validating",
+         "answered",
+--- .superpowers/sdd/search-status-dependency-direction-task-before/apps/core/src/tuntun_core/adapters/sqlcipher/search_status_repository.py	2026-09-24 02:16:46
++++ apps/core/src/tuntun_core/adapters/sqlcipher/search_status_repository.py	2026-09-24 02:23:53
+@@ -29,17 +29,26 @@
+     SqlSearchRouteAuthoritativePrerequisites,
+     _prove_unsent_search_route_budget_in_transaction,
+     _release_proven_unsent_search_route_budget_in_transaction,
+     _require_route_input,
+     _search_route_consume_markers,
+     _search_route_provider_calls,
+     parse_persisted_search_route_authorization,
+ )
+-from tuntun_core.services.search.status_lifecycle import SearchOperationKey, SearchOperationPhase
++from tuntun_core.services.search.status_lifecycle import (
++    LegacySearchRouteKey as LegacySearchRouteKey,
++)
++from tuntun_core.services.search.status_lifecycle import (
++    SearchOperationKey,
++    SearchOperationPhase,
++)
++from tuntun_core.services.search.status_lifecycle import (
++    SearchStatusTransitionEvent as SearchStatusTransitionEvent,
++)
+ from tuntun_core.services.search.status_writes import (
+     SearchStatusMutationPermit,
+     SearchStatusStartPermit,
+     _Candidate,
+     _RouteAccounting12,
+     _RouteBudget13,
+     _RouteCall19,
+     _RouteCanonical,
+@@ -61,35 +70,19 @@
+ )
+ from tuntun_core.services.storage_time import parse_utc_storage, utc_storage
+ from tuntun_core.services.transactions.protocols import UnitOfWorkProtocol
+ 
+ _MAX_INT = (1 << 63) - 1
+ _ROUTE_PREFIX = "search.route.authorization."
+ _RECEIPT_PREFIX = "search.receipt."
+ _TERMINAL = {"answered", "rejected", "no_web", "interrupted", "failed"}
+-SearchStatusTransitionEvent = Literal[
+-    "decision_entered",
+-    "first_pass_entered",
+-    "validation_entered",
+-    "active_phase_refresh",
+-    "close_requested",
+-    "no_web_decided",
+-    "failure_finalized",
+-    "interruption_finalized",
+-]
+ 
+ 
+ @dataclass(frozen=True, slots=True)
+-class LegacySearchRouteKey:
+-    household_id: UUID
+-    route_authorization_id: UUID
+-
+-
+-@dataclass(frozen=True, slots=True)
+ class SearchStatusEvidence:
+     ordering_kind: Literal["legacy_issue_time", "admission_sequence"]
+     operation_key: SearchOperationKey | None
+     legacy_route_key: LegacySearchRouteKey | None
+     admission_sequence: int | None
+     revision: int
+     phase: SearchOperationPhase | None
+     validation_entered: bool | None
+--- .superpowers/sdd/search-status-dependency-direction-task-before/apps/core/src/tuntun_core/services/search/two_pass.py	2026-09-24 02:16:51
++++ apps/core/src/tuntun_core/services/search/two_pass.py	2026-09-24 02:22:25
+@@ -40,18 +40,18 @@
+     _AsyncOutcomeUoW,
+     _SourceIds,
+ )
+ from tuntun_core.services.transactions.protocols import UnitOfWorkProtocol
+ 
+ SearchDecisionCode = Literal["answered_with_citations", "no_accepted_public_sources"]
+ 
+ if TYPE_CHECKING:
+-    from tuntun_core.adapters.sqlcipher.search_status_repository import SearchStatusTransitionEvent
+     from tuntun_core.services.search.operation_handoff import _OperationHandoff, _Record
++    from tuntun_core.services.search.status_lifecycle import SearchStatusTransitionEvent
+ 
+ 
+ class _StatusOriginalUoW(_AsyncOutcomeUoW, Protocol):
+     async def __aenter__(self) -> Self: ...
+     async def __aexit__(
+         self,
+         exc_type: type[BaseException] | None,
+         exc: BaseException | None,
+--- .superpowers/sdd/search-status-dependency-direction-task-before/apps/core/src/tuntun_core/services/search/workflow.py	2026-09-24 02:16:54
++++ apps/core/src/tuntun_core/services/search/workflow.py	2026-09-24 02:22:26
+@@ -65,18 +65,18 @@
+     ControlledSearchAnswerBranch,
+     ControlledSearchPlannedBranch,
+     OfflineOnlyBranch,
+     SearchBranchDecision,
+     SearchCloseReason,
+ )
+ 
+ if TYPE_CHECKING:
+-    from tuntun_core.adapters.sqlcipher.search_status_repository import SearchStatusTransitionEvent
+     from tuntun_core.services.search.operation_handoff import _Cleanup
++    from tuntun_core.services.search.status_lifecycle import SearchStatusTransitionEvent
+     from tuntun_core.services.search.status_writes import _RouteRemovalToken
+ 
+ 
+ class _StatusOriginalUoW(_RouteOriginalUoW, Protocol):
+     async def __aenter__(self) -> Self: ...
+ 
+     async def __aexit__(
+         self,
+--- .superpowers/sdd/search-status-dependency-direction-task-before/apps/core/src/tuntun_core/services/search/status_writes.py	2026-09-24 02:16:56
++++ apps/core/src/tuntun_core/services/search/status_writes.py	2026-09-24 02:22:26
+@@ -16,17 +16,17 @@
+     AsyncUnitOfWorkProtocol,
+     AsyncUnitOfWorkReleaseSource,
+     TransactionOutcome,
+     TransactionOutcomeSource,
+     UnitOfWorkProtocol,
+ )
+ 
+ if TYPE_CHECKING:
+-    from tuntun_core.adapters.sqlcipher.search_status_repository import LegacySearchRouteKey
++    from tuntun_core.services.search.status_lifecycle import LegacySearchRouteKey
+     from tuntun_core.workflows.conversation import SearchCloseReason
+ 
+ _WriteEvent = Literal[
+     "decision_entered",
+     "first_pass_entered",
+     "validation_entered",
+     "active_phase_refresh",
+     "close_requested",
+--- .superpowers/sdd/search-status-dependency-direction-task-before/tests/unit/search/test_status_lifecycle.py	2026-09-24 02:17:01
++++ tests/unit/search/test_status_lifecycle.py	2026-09-24 02:23:53
+@@ -1,19 +1,28 @@
+ from __future__ import annotations
+ 
+ from dataclasses import FrozenInstanceError, fields
+ from datetime import UTC, datetime, timedelta, timezone, tzinfo
++from typing import get_args
+ from uuid import UUID, uuid4
+ 
+ import pytest
++from tuntun_core.adapters.sqlcipher.search_status_repository import (
++    LegacySearchRouteKey as RepositoryLegacySearchRouteKey,
++)
++from tuntun_core.adapters.sqlcipher.search_status_repository import (
++    SearchStatusTransitionEvent as RepositorySearchStatusTransitionEvent,
++)
+ from tuntun_core.services.search.status_lifecycle import (
++    LegacySearchRouteKey,
+     SearchOperationKey,
+     SearchOperationObservation,
+     SearchStatusLifecycle,
++    SearchStatusTransitionEvent,
+     _SearchOperationPublication,
+     citation_from_evidence,
+     legacy_display_key,
+ )
+ 
+ NIL_UUID = UUID(int=0)
+ 
+ 
+@@ -118,18 +127,45 @@
+ def test_citation_from_evidence_rejects_non_boolean_legacy_flag(
+     validation_entered: object,
+ ) -> None:
+     with pytest.raises(TypeError):
+         citation_from_evidence(
+             receipt_outcome=None,
+             validation_entered=validation_entered,  # type: ignore[arg-type]
+         )
++
++
++def test_repository_legacy_exports_preserve_service_type_identity() -> None:
++    assert RepositoryLegacySearchRouteKey is LegacySearchRouteKey
++    assert RepositorySearchStatusTransitionEvent is SearchStatusTransitionEvent
++    assert tuple(field.name for field in fields(LegacySearchRouteKey)) == (
++        "household_id",
++        "route_authorization_id",
++    )
++    assert LegacySearchRouteKey.__dataclass_params__.frozen
++    assert LegacySearchRouteKey.__slots__ == ("household_id", "route_authorization_id")
++    assert "__post_init__" not in vars(LegacySearchRouteKey)
+ 
++    key = LegacySearchRouteKey(uuid4(), uuid4())
++    with pytest.raises(FrozenInstanceError):
++        key.household_id = uuid4()  # type: ignore[misc]
+ 
++    assert get_args(SearchStatusTransitionEvent) == (
++        "decision_entered",
++        "first_pass_entered",
++        "validation_entered",
++        "active_phase_refresh",
++        "close_requested",
++        "no_web_decided",
++        "failure_finalized",
++        "interruption_finalized",
++    )
++
++
+ def test_public_values_have_only_the_prescribed_frozen_fields() -> None:
+     assert [field.name for field in fields(SearchOperationKey)] == [
+         "household_id",
+         "operation_id",
+         "admission_sequence",
+     ]
+     assert [field.name for field in fields(SearchOperationObservation)] == [
+         "process_epoch",

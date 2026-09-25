@@ -1,0 +1,18 @@
+[
+  {
+    "path": "apps/core/src/tuntun_core/services/search/workflow.py",
+    "sha256": "805083a59856bc32f66a6cd3365541b6e53b43a483d1af40b2a0d0e51c72ee8f"
+  },
+  {
+    "path": "apps/core/src/tuntun_core/services/search/operation_handoff.py",
+    "sha256": "e6907c696612d41dc72df0ee2b5b4b28f0f37fc9bb47998af89f260e9af9f0d3"
+  },
+  {
+    "path": "tests/integration/search/test_controlled_search_workflow_composition.py",
+    "sha256": "9abf2a06b78de5a672bed0f5e0e4f2e9f63ab4c7412019028de05a20e1d45768"
+  },
+  {
+    "path": "tests/integration/search/test_search_operation_handoff.py",
+    "sha256": "ea06d4f98218938476f59ae28944ed5d960e3ae7c3e3c0cddd5756084608f0e8"
+  }
+]

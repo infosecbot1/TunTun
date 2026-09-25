@@ -1,0 +1,6 @@
+<?xml version="1.0" encoding="utf-8"?><testsuites name="pytest tests"><testsuite name="pytest" errors="0" failures="1" skipped="0" tests="1" time="4.403" timestamp="2026-09-21T08:23:21.203235+08:00" hostname="SGWL-OLM-057969"><testcase classname="tests.integration.budget.test_provider_operation_drain" name="test_unregistered_runner_drain_discovers_commit_after_cancelled_reserve" time="3.975"><failure message="AssertionError: assert ([False], ('r...not_claimed')) == ([True], ('re..., 'finished'))&#10;  &#10;  At index 0 diff: [False] != [True]&#10;  Use -v to get more diff">tests/integration/budget/test_provider_operation_drain.py:148: in test_unregistered_runner_drain_discovers_commit_after_cancelled_reserve
+    assert (budget.scans_after_terminal, after[0][:2]) == (
+E   AssertionError: assert ([False], ('r...not_claimed')) == ([True], ('re..., 'finished'))
+E     
+E     At index 0 diff: [False] != [True]
+E     Use -v to get more diff</failure></testcase></testsuite></testsuites>

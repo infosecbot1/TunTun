@@ -1,0 +1,1412 @@
+Owner Privacy read Task2 review package
+Seven uncommitted paths, exact before-relative change. Base/HEAD f779ee813929fdcf142d4adc681d2704c83f3a09. No Git writes.
+diff --git a/apps/core/src/tuntun_core/api/owner_privacy_read.py b/apps/core/src/tuntun_core/api/owner_privacy_read.py
+new file mode 100644
+index 0000000..91c3b19
+--- /dev/null
++++ b/apps/core/src/tuntun_core/api/owner_privacy_read.py
+@@ -0,0 +1,19 @@
++"""Internal one-shot Privacy publication envelope; never a wire DTO."""
++
++from collections.abc import Awaitable, Callable
++from dataclasses import dataclass
++
++from tuntun_core.api.operational_dtos import PrivacyView
++
++
++@dataclass(frozen=True, slots=True, repr=False)
++class OwnerPrivacyReadResult:
++    revalidate: Callable[[], Awaitable[None]]
++    finalize: Callable[[], PrivacyView]
++
++    def __post_init__(self) -> None:
++        if not callable(self.revalidate) or not callable(self.finalize):
++            raise TypeError("owner privacy callbacks must be callable")
++
++    def __repr__(self) -> str:
++        return "OwnerPrivacyReadResult()"
+
+diff --git a/apps/core/src/tuntun_core/adapters/sqlcipher/owner_privacy_views.py b/apps/core/src/tuntun_core/adapters/sqlcipher/owner_privacy_views.py
+new file mode 100644
+index 0000000..c1149fb
+--- /dev/null
++++ b/apps/core/src/tuntun_core/adapters/sqlcipher/owner_privacy_views.py
+@@ -0,0 +1,177 @@
++"""Current-process owner Privacy reads."""
++
++from datetime import datetime, timedelta
++from threading import Lock
++from uuid import UUID
++
++from tuntun_contracts.policy import AdminSessionPrincipal
++from tuntun_contracts.ports import ClockPort
++from tuntun_core.api.operational_dtos import PrivacyView
++from tuntun_core.api.owner_auth import OwnerRequestContext
++from tuntun_core.api.owner_privacy_projection import project_owner_privacy
++from tuntun_core.api.owner_privacy_read import OwnerPrivacyReadResult
++from tuntun_core.bootstrap.owner_privacy_sources import OwnerPrivacyReadSources
++from tuntun_core.services.auth.owner_passkeys import ProductionOwnerPasskeyAuthService
++
++from .async_unit_of_work import AsyncUnitOfWorkFactory
++
++_UNAVAILABLE = "owner_privacy_read_unavailable"
++
++
++def _utc(value: datetime) -> datetime:
++    if type(value) is not datetime or value.tzinfo is None or value.utcoffset() != timedelta(0):
++        raise PermissionError(_UNAVAILABLE)
++    return value
++
++
++class OwnerPrivacyReader:
++    def __init__(
++        self,
++        *,
++        household_id: UUID,
++        async_uow_factory: AsyncUnitOfWorkFactory,
++        clock: ClockPort,
++        authority: ProductionOwnerPasskeyAuthService,
++        sources: OwnerPrivacyReadSources,
++    ) -> None:
++        if (
++            type(household_id) is not UUID
++            or household_id.int == 0
++            or type(async_uow_factory) is not AsyncUnitOfWorkFactory
++            or not callable(getattr(clock, "now", None))
++            or type(authority) is not ProductionOwnerPasskeyAuthService
++            or type(sources) is not OwnerPrivacyReadSources
++        ):
++            raise TypeError("owner privacy read composition is incomplete")
++        self._household_id = household_id
++        self._factory = async_uow_factory
++        self._clock = clock
++        self._authority = authority
++        self._sources = sources
++        self._boundary = sources.boundary
++        self._require_sources()
++
++    def _require_sources(self) -> None:
++        if (
++            type(self._authority) is not ProductionOwnerPasskeyAuthService
++            or type(self._sources) is not OwnerPrivacyReadSources
++        ):
++            raise TypeError("owner privacy read composition is incomplete")
++        self._authority.require_uow_factory(self._factory)
++        self._sources.require_binding(
++            factory=self._factory, clock=self._clock, boundary=self._boundary
++        )
++
++    def _context(self, context: OwnerRequestContext) -> None:
++        if (
++            type(context) is not OwnerRequestContext
++            or type(context.principal) is not AdminSessionPrincipal
++        ):
++            raise TypeError("owner privacy read requires exact context")
++        principal = context.principal
++        if set(principal.__dict__) != set(AdminSessionPrincipal.model_fields):
++            raise TypeError("owner privacy read requires exact principal fields")
++        AdminSessionPrincipal.model_validate(dict(principal.__dict__), strict=True)
++        context.__post_init__()
++        if any(
++            type(value) is not UUID or value.int == 0
++            for value in (
++                principal.household_id,
++                principal.subject_id,
++                principal.admin_session_id,
++            )
++        ) or any(
++            type(value) is not int or value < 1
++            for value in (
++                principal.owner_generation,
++                principal.profile_version,
++                principal.session_version,
++            )
++        ):
++            raise TypeError("owner privacy read requires exact principal values")
++        for stamp in (
++            principal.authenticated_at,
++            principal.idle_expires_at,
++            principal.absolute_expires_at,
++        ):
++            _utc(stamp)
++        if principal.household_id != self._household_id or principal.access_mode != "loopback":
++            raise PermissionError(_UNAVAILABLE)
++
++    def _tick(self, context: OwnerRequestContext, previous: datetime | None) -> datetime:
++        now = _utc(self._clock.now())
++        principal = context.principal
++        if (previous is not None and now < previous) or not (
++            principal.authenticated_at
++            <= now
++            < min(principal.idle_expires_at, principal.absolute_expires_at)
++        ):
++            raise PermissionError(_UNAVAILABLE)
++        return now
++
++    async def _authorize(self, context: OwnerRequestContext, previous: datetime) -> datetime:
++        self._context(context)
++        self._require_sources()
++        async with self._factory() as uow:
++            now = self._tick(context, previous)
++            current = await self._authority.require_sole_current_owner_in_uow(uow, context, now)
++            if type(current) is not OwnerRequestContext or current != context:
++                raise PermissionError(_UNAVAILABLE)
++            await uow.rollback()
++        self._context(context)
++        now = self._tick(context, now)
++        self._require_sources()
++        return now
++
++    async def privacy(self, context: OwnerRequestContext) -> OwnerPrivacyReadResult:
++        self._context(context)
++        previous = await self._authorize(context, self._tick(context, None))
++        snapshot = self._sources.snapshot()
++
++        def validate_observation() -> datetime:
++            self._context(context)
++            self._require_sources()
++            now = self._tick(context, previous)
++            self._sources.revalidate(snapshot)
++            if snapshot.observed_at is None or _utc(snapshot.observed_at) > now:
++                raise PermissionError(_UNAVAILABLE)
++            return self._tick(context, now)
++
++        previous = validate_observation()
++        state = "prepared"
++        claim = Lock()
++
++        async def revalidate() -> None:
++            nonlocal state, previous
++            with claim:
++                if state != "prepared":
++                    state = "poisoned"
++                    raise PermissionError(_UNAVAILABLE)
++                state = "validating"
++            try:
++                previous = await self._authorize(context, previous)
++                previous = validate_observation()
++                with claim:
++                    if state != "validating":
++                        raise PermissionError(_UNAVAILABLE)
++                    state = "authorized"
++            except BaseException:
++                with claim:
++                    state = "poisoned"
++                raise
++
++        def finalize() -> PrivacyView:
++            nonlocal state, previous
++            with claim:
++                authorized = state == "authorized"
++                state = "consumed"
++            if not authorized:
++                raise PermissionError(_UNAVAILABLE)
++            from tuntun_core.api.owner_reads import _reconstruct_exact_privacy
++
++            previous = validate_observation()
++            result = _reconstruct_exact_privacy(project_owner_privacy(snapshot))
++            previous = validate_observation()
++            return result
++
++        return OwnerPrivacyReadResult(revalidate=revalidate, finalize=finalize)
+
+diff --git a/apps/core/src/tuntun_core/services/auth/owner_passkeys.py b/apps/core/src/tuntun_core/services/auth/owner_passkeys.py
+index 9ea3b47..d147924 100644
+--- a/apps/core/src/tuntun_core/services/auth/owner_passkeys.py
++++ b/apps/core/src/tuntun_core/services/auth/owner_passkeys.py
+@@ -2,21 +2,21 @@ from __future__ import annotations
+ 
+ import base64
+ import binascii
+ import hashlib
+ import hmac
+ import json
+ import secrets
+ from collections.abc import Mapping
+ from dataclasses import dataclass, replace
+ from datetime import UTC, datetime, timedelta
+-from typing import Any, Protocol, cast
++from typing import TYPE_CHECKING, Any, Protocol, cast
+ from uuid import UUID, uuid4
+ 
+ from sqlalchemy.exc import IntegrityError
+ from tuntun_contracts.actions import ActionBinding
+ from tuntun_contracts.base import (
+     Commitment,
+     canonical_bytes,
+     canonical_mapping_bytes,
+     parse_contract_json,
+ )
+@@ -58,20 +58,23 @@ from tuntun_core.services.auth.persistence import (
+ from tuntun_core.services.auth.webauthn import (
+     StoredWebAuthnCredential,
+     WebAuthnCeremonyRejected,
+     WebAuthnCeremonyVerifier,
+     WebAuthnRelyingParty,
+ )
+ from tuntun_core.services.policy.assurance import assurance_satisfies
+ from tuntun_core.services.storage_time import parse_utc_storage, utc_storage
+ from tuntun_core.services.transactions.protocols import UnitOfWorkProtocol
+ 
++if TYPE_CHECKING:
++    from tuntun_core.adapters.sqlcipher.async_unit_of_work import AsyncUnitOfWorkFactory
++
+ _CEREMONY_SECONDS = 120
+ _LOOPBACK_IDLE_SECONDS = 15 * 60
+ _LOOPBACK_ABSOLUTE_SECONDS = 8 * 60 * 60
+ _TOKEN_BYTES = 48
+ _NONCE_BYTES = 48
+ _USER_HANDLE_BYTES = 32
+ _MAX_PASSKEYS_PER_SUBJECT = 32
+ _AUTH_RATE_LIMIT = 10
+ _AUTH_RATE_WINDOW = timedelta(seconds=60)
+ _AUTH_RATE_ROW_RETENTION = timedelta(hours=24)
+@@ -350,20 +353,46 @@ class ProductionOwnerPasskeyAuthService:
+         async with self._uow_factory() as uow:
+             context = OwnerRequestContext(principal=principal)
+             current = await self.require_current_in_uow(
+                 uow,
+                 context,
+                 now,
+             )
+             await uow.commit()
+             return current.principal
+ 
++    def require_uow_factory(self, factory: AsyncUnitOfWorkFactory) -> None:
++        if factory is not self._uow_factory:
++            raise TypeError("owner_privacy_factory_mismatch")
++
++    async def require_sole_current_owner_in_uow(
++        self, uow: object, context: OwnerRequestContext, now: datetime
++    ) -> OwnerRequestContext:
++        current = await self.require_current_in_uow(uow, context, now)
++        if type(current) is not OwnerRequestContext or current != context:
++            raise PermissionError("owner_privacy_authority_mismatch")
++        owner = await cast(Any, uow).run_sync(lambda tx: _single_current_owner(tx, now))
++        principal = current.principal
++        if (
++            owner.household_id,
++            owner.subject_id,
++            owner.owner_generation,
++            owner.profile_version,
++        ) != (
++            principal.household_id,
++            principal.subject_id,
++            principal.owner_generation,
++            principal.profile_version,
++        ):
++            raise PermissionError("owner_privacy_authority_mismatch")
++        return current
++
+     async def require_current_in_uow(
+         self,
+         uow: object,
+         context: OwnerRequestContext,
+         now: datetime,
+     ) -> OwnerRequestContext:
+         _require_context(context)
+         now = _require_utc_time(now)
+         current = await cast(Any, uow).admin_sessions.require_principal_in_uow(
+             context.principal,
+
+diff --git a/apps/core/src/tuntun_core/api/owner_reads.py b/apps/core/src/tuntun_core/api/owner_reads.py
+index de07ef0..c1efe07 100644
+--- a/apps/core/src/tuntun_core/api/owner_reads.py
++++ b/apps/core/src/tuntun_core/api/owner_reads.py
+@@ -21,34 +21,39 @@ from tuntun_core.api.identity_memory_dtos import (
+     MemoryView,
+     OpaqueAdminMemoryView,
+ )
+ from tuntun_core.api.lifecycle_dtos import (
+     AuditFilter,
+     AuditListView,
+     BackupFilter,
+     BackupListView,
+ )
+ from tuntun_core.api.middleware import OwnerApiBoundaryConfig
+-from tuntun_core.api.operational_dtos import OfflinePromptOptionView, PrivacyView
++from tuntun_core.api.operational_dtos import (
++    OfflinePromptOptionView,
++    PrivacyEffectStatusView,
++    PrivacyView,
++)
+ from tuntun_core.api.operational_read_dtos import (
+     OwnerAccessStatusView,
+     OwnerOfflineStatusView,
+     OwnerReachyStatusView,
+ )
+ from tuntun_core.api.owner_admin_dtos import (
+     ApprovalFilter,
+     ApprovalListView,
+     OwnerSearchFilter,
+     OwnerSearchView,
+ )
+ from tuntun_core.api.owner_auth import OwnerRequestContext, revalidate_owner_request_context
+ from tuntun_core.api.owner_offline_read import OwnerOfflineReadResult
++from tuntun_core.api.owner_privacy_read import OwnerPrivacyReadResult
+ from tuntun_core.api.profile_consent_dtos import (
+     ConsentListView,
+     ConsentView,
+     OverviewView,
+     ProfileFilter,
+     ProfileListView,
+     ProfileView,
+ )
+ from tuntun_core.api.provider_budget_read_dtos import OwnerBudgetView, OwnerProviderListView
+ from tuntun_core.api.search_dtos import SearchStatusV1
+@@ -76,21 +81,21 @@ type CanonicalUuidPath = Annotated[UUID, BeforeValidator(_parse_canonical_uuid_p
+ type OpaqueMemoryHandlePath = Annotated[
+     str,
+     Field(min_length=16, max_length=128, pattern=r"^memh_v1_[A-Za-z0-9_]+$"),
+ ]
+ 
+ type OverviewReader = Callable[[OwnerRequestContext], Awaitable[OverviewView]]
+ type ProviderListReader = Callable[[OwnerRequestContext], Awaitable[OwnerProviderListView]]
+ type BudgetReader = Callable[[OwnerRequestContext], Awaitable[OwnerBudgetView]]
+ type ReachyReader = Callable[[OwnerRequestContext], Awaitable[OwnerReachyStatusView]]
+ type OfflineCapabilityReader = Callable[[OwnerRequestContext], Awaitable[OwnerOfflineReadResult]]
+-type PrivacyReader = Callable[[OwnerRequestContext], Awaitable[PrivacyView]]
++type PrivacyReader = Callable[[OwnerRequestContext], Awaitable[OwnerPrivacyReadResult]]
+ type AccessConfigReader = Callable[[OwnerRequestContext], Awaitable[OwnerAccessStatusView]]
+ type PasskeyListReader = Callable[[OwnerRequestContext], Awaitable[PasskeyListView]]
+ type ProfileReader = Callable[[OwnerRequestContext, UUID], Awaitable[ProfileView]]
+ type ConsentListReader = Callable[[OwnerRequestContext, UUID], Awaitable[ConsentListView]]
+ type EnrollmentReader = Callable[[OwnerRequestContext, UUID], Awaitable[EnrollmentView]]
+ type MemoryReader = Callable[[OwnerRequestContext, str], Awaitable[MemoryView]]
+ type BackupListReader = Callable[[OwnerRequestContext, BackupFilter], Awaitable[BackupListView]]
+ type ProfileListReader = Callable[[OwnerRequestContext, ProfileFilter], Awaitable[ProfileListView]]
+ type MemoryListReader = Callable[[OwnerRequestContext, MemoryFilter], Awaitable[MemoryListView]]
+ type ApprovalListReader = Callable[
+@@ -148,21 +153,21 @@ class OwnerReadPorts:
+ 
+     async def budget(self, context: OwnerRequestContext) -> OwnerBudgetView:
+         return await self.budget_reader(context)
+ 
+     async def reachy(self, context: OwnerRequestContext) -> OwnerReachyStatusView:
+         return await self.reachy_reader(context)
+ 
+     async def offline(self, context: OwnerRequestContext) -> OwnerOfflineReadResult:
+         return await self.offline_capability_reader(context)
+ 
+-    async def privacy(self, context: OwnerRequestContext) -> PrivacyView:
++    async def privacy(self, context: OwnerRequestContext) -> OwnerPrivacyReadResult:
+         return await self.privacy_reader(context)
+ 
+     async def access(self, context: OwnerRequestContext) -> OwnerAccessStatusView:
+         return await self.access_config_reader(context)
+ 
+     async def passkeys(self, context: OwnerRequestContext) -> PasskeyListView:
+         return await self.passkey_list_reader(context)
+ 
+     async def profile(self, context: OwnerRequestContext, profile_id: UUID) -> ProfileView:
+         return await self.profile_reader(context, profile_id)
+@@ -286,20 +291,60 @@ async def require_exact_owner_filter_query[
+ 
+     try:
+         result = model_type.model_validate(query.model_dump(mode="python"), strict=True)
+     except Exception as error:
+         raise owner_read_request_invalid() from error
+     if type(result) is not model_type:
+         raise owner_read_request_invalid()
+     return result
+ 
+ 
++def _reconstruct_exact_privacy(result: object) -> PrivacyView:
++    if inspect.iscoroutine(result):
++        result.close()
++    if type(result) is not PrivacyView:
++        raise TypeError("exact privacy status required")
++    if set(result.__dict__) != set(PrivacyView.model_fields) or result.__pydantic_extra__:
++        raise ValueError("exact privacy fields required")
++    if type(result.privacy_effects) is not tuple or any(
++        type(row) is not PrivacyEffectStatusView
++        or set(row.__dict__) != set(PrivacyEffectStatusView.model_fields)
++        or row.__pydantic_extra__
++        for row in result.privacy_effects
++    ):
++        raise ValueError("exact privacy effect fields required")
++    payload = dict(result.__dict__)
++    payload["privacy_effects"] = tuple(
++        PrivacyEffectStatusView.model_validate(dict(row.__dict__), strict=True)
++        for row in result.privacy_effects
++    )
++    return PrivacyView.model_validate(payload, strict=True)
++
++
++async def require_exact_owner_privacy_read(
++    request: Request, reader: PrivacyReader, context: OwnerRequestContext
++) -> PrivacyView:
++    try:
++        pending = await reader(context)
++        if type(pending) is not OwnerPrivacyReadResult:
++            raise TypeError("exact privacy read result required")
++        pending.__post_init__()
++    except Exception as error:
++        raise owner_read_unavailable() from error
++    await revalidate_owner_request_context(request, context)
++    try:
++        await pending.revalidate()
++        return _reconstruct_exact_privacy(pending.finalize())
++    except Exception as error:
++        raise owner_read_unavailable() from error
++
++
+ async def require_exact_owner_offline_read(
+     request: Request,
+     reader: OfflineCapabilityReader,
+     context: OwnerRequestContext,
+ ) -> OwnerOfflineStatusView:
+     try:
+         pending = await reader(context)
+         if type(pending) is not OwnerOfflineReadResult:
+             raise TypeError("exact offline read result required")
+         pending.__post_init__()
+
+diff --git a/apps/core/src/tuntun_core/api/routes/owner_reads.py b/apps/core/src/tuntun_core/api/routes/owner_reads.py
+index ef36514..9116f7a 100644
+--- a/apps/core/src/tuntun_core/api/routes/owner_reads.py
++++ b/apps/core/src/tuntun_core/api/routes/owner_reads.py
+@@ -44,20 +44,21 @@ from tuntun_core.api.owner_reads import (
+     CanonicalUuidPath,
+     OpaqueMemoryHandlePath,
+     owner_read_ports_from_request,
+     reject_owner_read_request_authority,
+     require_exact_owner_argument_read_model,
+     require_exact_owner_consent_read,
+     require_exact_owner_filter_query,
+     require_exact_owner_filtered_read_model,
+     require_exact_owner_memory_read,
+     require_exact_owner_offline_read,
++    require_exact_owner_privacy_read,
+     require_exact_owner_read_model,
+ )
+ from tuntun_core.api.profile_consent_dtos import (
+     ConsentListView,
+     OverviewView,
+     ProfileFilter,
+     ProfileListView,
+     ProfileSummaryView,
+     ProfileView,
+ )
+@@ -187,21 +188,21 @@ def register_owner_read_routes(app: FastAPI) -> None:
+             ports.offline,
+             context,
+         )
+ 
+     async def privacy(
+         request: Request,
+         context: OwnerRequestContext = _OWNER_CONTEXT_DEPENDENCY,
+     ) -> PrivacyView:
+         await reject_owner_read_request_authority(request)
+         ports = owner_read_ports_from_request(request)
+-        return await require_exact_owner_read_model(request, ports.privacy, context, PrivacyView)
++        return await require_exact_owner_privacy_read(request, ports.privacy, context)
+ 
+     async def access(
+         request: Request,
+         context: OwnerRequestContext = _OWNER_CONTEXT_DEPENDENCY,
+     ) -> OwnerAccessStatusView:
+         await reject_owner_read_request_authority(request)
+         ports = owner_read_ports_from_request(request)
+         return await require_exact_owner_read_model(
+             request, ports.access, context, OwnerAccessStatusView
+         )
+
+diff --git a/tests/integration/storage/test_owner_privacy_views.py b/tests/integration/storage/test_owner_privacy_views.py
+new file mode 100644
+index 0000000..f9ec7f9
+--- /dev/null
++++ b/tests/integration/storage/test_owner_privacy_views.py
+@@ -0,0 +1,677 @@
++from __future__ import annotations
++
++import asyncio
++import threading
++from contextlib import asynccontextmanager
++from copy import copy
++from dataclasses import dataclass
++from datetime import timedelta, timezone
++from typing import Any
++from uuid import UUID
++
++import pytest
++import sqlalchemy as sa
++from cryptography.hazmat.primitives.asymmetric import ec
++from tuntun_core.adapters.sqlcipher.async_unit_of_work import (
++    AsyncUnitOfWork,
++    AsyncUnitOfWorkFactory,
++)
++from tuntun_core.adapters.sqlcipher.owner_privacy_views import OwnerPrivacyReader
++from tuntun_core.adapters.sqlcipher.profile_crypto import ProfileCrypto
++from tuntun_core.adapters.sqlcipher.unit_of_work import UnitOfWork
++from tuntun_core.api.middleware import OwnerApiBoundaryConfig
++from tuntun_core.api.owner_auth import OwnerRequestContext
++from tuntun_core.bootstrap.owner_privacy_sources import OwnerPrivacyReadSources
++from tuntun_core.services.auth.owner_passkeys import ProductionOwnerPasskeyAuthService
++from tuntun_core.services.budget.catalog import PriceCatalog, PriceRecord
++from tuntun_core.services.budget.evidence import BudgetEvidenceService
++from tuntun_core.services.storage_time import utc_storage
++
++from tests.integration.storage import test_production_owner_passkeys as auth
++
++pytestmark = pytest.mark.asyncio
++
++
++class Clock:
++    current = auth._NOW
++
++    def now(self):
++        return self.current
++
++    def monotonic(self):
++        return 0.0
++
++
++@dataclass
++class Runtime:
++    factory: Any
++    clock: Any
++    production: Any
++    authority: Any
++    sources: Any
++    context: Any
++    reader: Any
++
++
++@asynccontextmanager
++async def runtime(database, tmp_path):
++    from tests.integration.privacy.test_runtime_observation_composition import _build_container
++
++    clock = Clock()
++    household, subject = auth._seed_owner_and_passkey(
++        database.engine, ec.generate_private_key(ec.SECP256R1())
++    )
++    principal = auth._principal(household, subject)
++    auth._seed_admin_session(database.engine, principal)
++    auth._seed_webauthn_session_authority(database.engine, principal)
++    # Production installs the actual identity/auth repository facades on this one factory.
++    factory = AsyncUnitOfWorkFactory(database.engine)
++    production = None
++    try:
++        production, _ = _build_container(
++            tmp_path,
++            factory,
++            clock,
++            PriceCatalog(
++                prices=(
++                    PriceRecord(
++                        provider="openai",
++                        model="gpt-5.6-sol",
++                        category="llm",
++                        native_currency="USD",
++                        input_micro_usd_per_million=1,
++                        output_micro_usd_per_million=1,
++                        audio_micro_usd_per_minute=0,
++                        web_search_micro_usd_per_call=0,
++                        primary_accounting_basis="provider_reported_exact",
++                        missing_evidence_policy="freeze_unknown_overage",
++                        pricing_version="test-v1",
++                        effective_at=auth._NOW - timedelta(days=1),
++                        expires_at=auth._NOW + timedelta(days=1),
++                        source_url="https://example.invalid/synthetic",
++                        source_sha256="d" * 64,
++                    ),
++                ),
++                fx=None,
++            ),
++            BudgetEvidenceService(b"b" * 32, "privacy-reader-test", clock),
++            enabled=True,
++        )
++        authority = auth._owner_service(factory, None, clock)
++        boundary = OwnerApiBoundaryConfig(
++            access_mode="loopback",
++            allowed_host="127.0.0.1:8787",
++            allowed_origin="http://127.0.0.1:8787",
++        )
++        sources = OwnerPrivacyReadSources.from_production(production, boundary)
++        context = OwnerRequestContext(principal=principal)
++        reader = OwnerPrivacyReader(
++            household_id=household,
++            async_uow_factory=factory,
++            clock=clock,
++            authority=authority,
++            sources=sources,
++        )
++        yield Runtime(factory, clock, production, authority, sources, context, reader)
++    finally:
++        try:
++            if production is not None:
++                production.core_process_lease.release_after_shutdown()
++        finally:
++            await factory.aclose()
++
++
++def extra_owner(database, *, eligible=True, future=False, revoked=False):
++    household, subject = UUID(int=801), UUID(int=802)
++    now = utc_storage(auth._NOW)
++    changed = utc_storage(auth._NOW + timedelta(days=1)) if future else now
++    with database.engine.begin() as tx:
++        tx.exec_driver_sql(
++            "INSERT INTO households(id,display_label_ciphertext,timezone,created_at)"
++            " VALUES(?,?,?,?)",
++            (str(household), b"synthetic", "Asia/Singapore", now),
++        )
++        tx.exec_driver_sql(
++            "INSERT INTO subjects(id,household_id,guardian_id,guardian_generation,profile_class,"
++            "encrypted_display_label,encrypted_persona_traits,current_consent_receipt_ids,active,"
++            "authority_generation,version,next_reenrollment_reminder_at,created_at,updated_at,revoked_at)"
++            " VALUES(?,?,NULL,0,'owner',?,NULL,?, ?,1,1,NULL,?,?,?)",
++            (
++                str(subject),
++                str(household),
++                b"synthetic",
++                b"[]",
++                int(eligible and not revoked),
++                now,
++                now,
++                now if revoked else None,
++            ),
++        )
++        tx.exec_driver_sql(
++            "INSERT INTO current_owner_authority"
++            "(household_id,subject_id,owner_generation,changed_at)"
++            " VALUES(?,?,1,?)",
++            (str(household), str(subject), changed),
++        )
++
++
++async def test_real_auth_preparation_is_not_publication(migrated_database, tmp_path):
++    async with runtime(migrated_database, tmp_path) as rt:
++        pending = await rt.reader.privacy(rt.context)
++        with pytest.raises(PermissionError):
++            pending.finalize()
++        with pytest.raises(PermissionError):
++            await pending.revalidate()
++
++
++async def test_second_eligible_owner_after_preparation_denies_publication(
++    migrated_database, tmp_path
++):
++    async with runtime(migrated_database, tmp_path) as rt:
++        pending = await rt.reader.privacy(rt.context)
++        extra_owner(migrated_database)
++        with pytest.raises(PermissionError):
++            await pending.revalidate()
++        with pytest.raises(PermissionError):
++            pending.finalize()
++
++
++async def test_read_only_real_authority_and_single_use_success(
++    migrated_database, tmp_path, monkeypatch
++):
++    async with runtime(migrated_database, tmp_path) as rt:
++        statements = []
++
++        def record(conn, cursor, statement, parameters, context, executemany):
++            statements.append(statement.lstrip().upper())
++
++        def forbidden(*args, **kwargs):
++            raise AssertionError("reader must not commit or decrypt profiles")
++
++        monkeypatch.setattr(AsyncUnitOfWork, "commit", forbidden)
++        monkeypatch.setattr(ProfileCrypto, "open_display_label", forbidden)
++        monkeypatch.setattr(ProfileCrypto, "open_traits", forbidden)
++        sa.event.listen(migrated_database.engine, "before_cursor_execute", record)
++        try:
++            pending = await rt.reader.privacy(rt.context)
++            await pending.revalidate()
++            assert rt.factory._active_owner is None
++            view = pending.finalize()
++            assert view.state == "degraded_local_blocked"
++            assert len(view.privacy_effects) == 7
++            assert view.updated_at == rt.sources.snapshot().observed_at
++            with pytest.raises(PermissionError):
++                pending.finalize()
++            with pytest.raises(PermissionError):
++                await pending.revalidate()
++        finally:
++            sa.event.remove(migrated_database.engine, "before_cursor_execute", record)
++        assert statements and any(s.startswith("SELECT") for s in statements)
++        assert not any(s.startswith(("INSERT", "UPDATE", "DELETE", "COMMIT")) for s in statements)
++
++
++@pytest.mark.parametrize("kind", ["future", "inactive", "revoked"])
++async def test_ineligible_extra_owner_preserves_existing_eligibility(
++    migrated_database, tmp_path, kind
++):
++    async with runtime(migrated_database, tmp_path) as rt:
++        extra_owner(
++            migrated_database,
++            future=kind == "future",
++            eligible=kind != "inactive",
++            revoked=kind == "revoked",
++        )
++        pending = await rt.reader.privacy(rt.context)
++        await pending.revalidate()
++        assert pending.finalize().local_authority_closed
++
++
++@pytest.mark.parametrize(
++    "change", ["zero", "foreign_only", "generation", "profile", "session", "credential"]
++)
++async def test_actual_authority_revocation_between_phases(migrated_database, tmp_path, change):
++    async with runtime(migrated_database, tmp_path) as rt:
++        pending = await rt.reader.privacy(rt.context)
++        if change == "foreign_only":
++            extra_owner(migrated_database)
++        sql = {
++            "zero": "DELETE FROM current_owner_authority",
++            "foreign_only": "DELETE FROM current_owner_authority WHERE household_id=?",
++            "generation": "UPDATE current_owner_authority SET owner_generation=2",
++            "profile": "UPDATE subjects SET version=2",
++            "session": "UPDATE admin_sessions SET revoked_at='2026-09-05T12:00:00.000000Z'",
++            "credential": (
++                "UPDATE webauthn_credentials SET revoked_at='2026-09-05T12:00:00.000000Z'"
++            ),
++        }[change]
++        with migrated_database.engine.begin() as tx:
++            tx.exec_driver_sql(
++                sql, (str(rt.context.principal.household_id),) if change == "foreign_only" else ()
++            )
++        with pytest.raises(PermissionError):
++            await pending.revalidate()
++        with pytest.raises(PermissionError):
++            pending.finalize()
++
++
++@pytest.mark.parametrize("stage", ["authorization", "rollback", "exit"])
++@pytest.mark.parametrize("drift", ["revision", "native", "graph"])
++async def test_source_drift_at_terminal_awaits(
++    migrated_database, tmp_path, monkeypatch, stage, drift
++):
++    async with runtime(migrated_database, tmp_path) as rt:
++        pending = await rt.reader.privacy(rt.context)
++        original_clock = rt.production.core.clock
++
++        def mutate():
++            authority = rt.sources.privacy_authority
++            if drift == "revision":
++                authority.observations.record_authority(
++                    "initial_closed", authority.state_snapshot()
++                )
++            elif drift == "native":
++                authority.close_and_capture()
++            else:
++                rt.production.core.clock = copy(original_clock)
++
++        if stage == "authorization":
++            original = ProductionOwnerPasskeyAuthService.require_current_in_uow
++
++            async def hook(self, *args):
++                result = await original(self, *args)
++                if self is rt.authority:
++                    mutate()
++                return result
++
++            monkeypatch.setattr(ProductionOwnerPasskeyAuthService, "require_current_in_uow", hook)
++        else:
++            name = "rollback" if stage == "rollback" else "__aexit__"
++            original = getattr(AsyncUnitOfWork, name)
++
++            async def hook(self, *args):
++                result = await original(self, *args)
++                if self._transaction_lock is rt.factory._transaction_lock:
++                    mutate()
++                return result
++
++            monkeypatch.setattr(AsyncUnitOfWork, name, hook)
++        try:
++            with pytest.raises((PermissionError, RuntimeError)):
++                await pending.revalidate()
++                pending.finalize()
++        finally:
++            rt.production.core.clock = original_clock
++
++
++@pytest.mark.parametrize("misuse", ["duplicate", "early_finalize", "cancel"])
++async def test_inflight_misuse_poisoning_is_permanent(
++    migrated_database, tmp_path, monkeypatch, misuse
++):
++    async with runtime(migrated_database, tmp_path) as rt:
++        pending = await rt.reader.privacy(rt.context)
++        entered, release = asyncio.Event(), asyncio.Event()
++        original = ProductionOwnerPasskeyAuthService.require_current_in_uow
++
++        async def gated(self, *args):
++            result = await original(self, *args)
++            if self is rt.authority:
++                entered.set()
++                await release.wait()
++            return result
++
++        monkeypatch.setattr(ProductionOwnerPasskeyAuthService, "require_current_in_uow", gated)
++        task = asyncio.create_task(pending.revalidate())
++        try:
++            await asyncio.wait_for(entered.wait(), 3)
++            if misuse == "cancel":
++                task.cancel()
++            elif misuse == "early_finalize":
++                with pytest.raises(PermissionError):
++                    pending.finalize()
++            else:
++                with pytest.raises(PermissionError):
++                    await pending.revalidate()
++            release.set()
++            with pytest.raises(asyncio.CancelledError if misuse == "cancel" else PermissionError):
++                await task
++            with pytest.raises(PermissionError):
++                pending.finalize()
++        finally:
++            release.set()
++            if not task.done():
++                task.cancel()
++            await asyncio.gather(task, return_exceptions=True)
++
++
++@pytest.mark.parametrize("stage", ["lock", "rollback", "exit"])
++@pytest.mark.parametrize("fault", ["expired", "backward", "invalid"])
++async def test_clock_fault_after_await_prevents_publication(
++    migrated_database, tmp_path, monkeypatch, stage, fault
++):
++    async with runtime(migrated_database, tmp_path) as rt:
++        rt.clock.current += timedelta(seconds=2)
++        pending = await rt.reader.privacy(rt.context)
++
++        def mutate():
++            if fault == "expired":
++                rt.clock.current += timedelta(hours=1)
++            elif fault == "backward":
++                rt.clock.current -= timedelta(seconds=1)
++            else:
++                rt.clock.current = rt.clock.current.replace(tzinfo=timezone(timedelta(hours=1)))
++
++        entered, release = asyncio.Event(), asyncio.Event()
++        holder = None
++        if stage == "lock":
++
++            async def hold():
++                async with rt.factory() as uow:
++                    entered.set()
++                    await release.wait()
++                    await uow.rollback()
++
++            holder = asyncio.create_task(hold())
++            await asyncio.wait_for(entered.wait(), 3)
++            original = AsyncUnitOfWork.__aenter__
++            waiting = asyncio.Event()
++
++            async def enter(self):
++                waiting.set()
++                return await original(self)
++
++            monkeypatch.setattr(AsyncUnitOfWork, "__aenter__", enter)
++            task = asyncio.create_task(pending.revalidate())
++            await asyncio.wait_for(waiting.wait(), 3)
++            mutate()
++            release.set()
++            await holder
++        else:
++            name = "rollback" if stage == "rollback" else "__aexit__"
++            original = getattr(AsyncUnitOfWork, name)
++
++            async def hook(self, *args):
++                result = await original(self, *args)
++                mutate()
++                return result
++
++            monkeypatch.setattr(AsyncUnitOfWork, name, hook)
++            task = asyncio.create_task(pending.revalidate())
++        try:
++            with pytest.raises((PermissionError, ValueError)):
++                await task
++            with pytest.raises(PermissionError):
++                pending.finalize()
++        finally:
++            release.set()
++            if holder is not None:
++                await asyncio.gather(holder, return_exceptions=True)
++            await asyncio.gather(task, return_exceptions=True)
++
++
++@pytest.mark.parametrize("method", ["rollback", "__aexit__"])
++async def test_terminal_cleanup_failure_poisoned(migrated_database, tmp_path, monkeypatch, method):
++    async with runtime(migrated_database, tmp_path) as rt:
++        pending = await rt.reader.privacy(rt.context)
++        original = getattr(AsyncUnitOfWork, method)
++
++        async def fail(self, *args):
++            await original(self, *args)
++            raise RuntimeError("synthetic cleanup failure")
++
++        with monkeypatch.context() as patch:
++            patch.setattr(AsyncUnitOfWork, method, fail)
++            with pytest.raises(RuntimeError):
++                await pending.revalidate()
++            assert rt.factory._active_owner is None
++            with pytest.raises(PermissionError):
++                pending.finalize()
++
++
++async def test_preexisting_clock_rollback_rejects_future_producer_time(migrated_database, tmp_path):
++    async with runtime(migrated_database, tmp_path) as rt:
++        rt.clock.current += timedelta(seconds=10)
++        rt.sources.privacy_authority.close_and_capture()
++        rt.clock.current -= timedelta(seconds=5)
++        with pytest.raises(PermissionError):
++            pending = await rt.reader.privacy(rt.context)
++            await pending.revalidate()
++            pending.finalize()
++
++
++async def test_equal_factory_and_wrong_context_are_rejected(migrated_database, tmp_path):
++    async with runtime(migrated_database, tmp_path) as rt:
++        other = AsyncUnitOfWorkFactory(migrated_database.engine)
++        try:
++            with pytest.raises((TypeError, RuntimeError)):
++                OwnerPrivacyReader(
++                    household_id=rt.context.principal.household_id,
++                    async_uow_factory=other,
++                    clock=rt.clock,
++                    authority=rt.authority,
++                    sources=rt.sources,
++                )
++        finally:
++            await other.aclose()
++        with pytest.raises(TypeError):
++            await rt.reader.privacy(object())
++        with pytest.raises(TypeError):
++            OwnerPrivacyReader(
++                household_id=rt.context.principal.household_id,
++                async_uow_factory=rt.factory,
++                clock=rt.clock,
++                authority=object(),
++                sources=rt.sources,
++            )
++
++
++@pytest.mark.parametrize("drift", [False, True])
++async def test_full_exit_precedes_finalize_and_queued_factory_user(
++    migrated_database, tmp_path, monkeypatch, drift
++):
++    async with runtime(migrated_database, tmp_path) as rt:
++        pending = await rt.reader.privacy(rt.context)
++        exiting, release, contender_waiting = asyncio.Event(), asyncio.Event(), asyncio.Event()
++        order = []
++        original = AsyncUnitOfWork.__aexit__
++        gated = False
++
++        async def exit_hook(self, *args):
++            nonlocal gated
++            selected = not gated and self._transaction_lock is rt.factory._transaction_lock
++            if selected:
++                gated = True
++                exiting.set()
++                await release.wait()
++            result = await original(self, *args)
++            if selected:
++                order.append("exit_done")
++            return result
++
++        monkeypatch.setattr(AsyncUnitOfWork, "__aexit__", exit_hook)
++
++        async def publish():
++            await pending.revalidate()
++            result = pending.finalize()
++            assert rt.factory._active_owner is None
++            order.append("finalized")
++            return result
++
++        async def contend():
++            contender_waiting.set()
++            async with rt.factory() as uow:
++                order.append("contender_acquired")
++                await uow.rollback()
++
++        publisher = asyncio.create_task(publish())
++        contender = None
++        try:
++            await asyncio.wait_for(exiting.wait(), 3)
++            assert "finalized" not in order
++            contender = asyncio.create_task(contend())
++            await asyncio.wait_for(contender_waiting.wait(), 3)
++            assert order == []
++            if drift:
++                rt.sources.privacy_authority.close_and_capture()
++            release.set()
++            if drift:
++                with pytest.raises(RuntimeError):
++                    await publisher
++            else:
++                assert (await publisher).local_authority_closed
++            await contender
++            assert order == (
++                ["exit_done", "contender_acquired"]
++                if drift
++                else ["exit_done", "finalized", "contender_acquired"]
++            )
++        finally:
++            release.set()
++            tasks = [publisher] + ([] if contender is None else [contender])
++            for task in tasks:
++                if not task.done():
++                    task.cancel()
++            await asyncio.gather(*tasks, return_exceptions=True)
++
++
++@pytest.mark.parametrize("change", ["second_owner", "native", "revision"])
++async def test_actual_ordinary_auth_then_last_reader_check(
++    migrated_database, tmp_path, monkeypatch, change
++):
++    from fastapi import HTTPException
++    from tuntun_core.api import owner_reads
++
++    async with runtime(migrated_database, tmp_path) as rt:
++
++        async def ordinary(request, context):
++            assert (
++                await rt.authority.require_current_loopback_principal(context.principal)
++                == context.principal
++            )
++            if change == "second_owner":
++                extra_owner(migrated_database)
++            elif change == "native":
++                rt.sources.privacy_authority.close_and_capture()
++            else:
++                authority = rt.sources.privacy_authority
++                authority.observations.record_authority(
++                    "initial_closed", authority.state_snapshot()
++                )
++
++        monkeypatch.setattr(owner_reads, "revalidate_owner_request_context", ordinary)
++        with pytest.raises(HTTPException) as caught:
++            await owner_reads.require_exact_owner_privacy_read(
++                object(), rt.reader.privacy, rt.context
++            )
++        assert caught.value.status_code == 503
++
++
++@pytest.mark.parametrize("change", ["native", "clock", "poison"])
++async def test_synchronous_projection_is_surrounded_by_final_checks(
++    migrated_database, tmp_path, monkeypatch, change
++):
++    from tuntun_core.adapters.sqlcipher import owner_privacy_views
++
++    async with runtime(migrated_database, tmp_path) as rt:
++        pending = await rt.reader.privacy(rt.context)
++        await pending.revalidate()
++        original = owner_privacy_views.project_owner_privacy
++
++        def project(snapshot):
++            result = original(snapshot)
++            if change == "native":
++                rt.sources.privacy_authority.close_and_capture()
++            elif change == "clock":
++                rt.clock.current += timedelta(hours=1)
++            else:
++                result.privacy_effects[0].__dict__["privacy_generation"] = True
++            return result
++
++        monkeypatch.setattr(owner_privacy_views, "project_owner_privacy", project)
++        with pytest.raises((RuntimeError, PermissionError, ValueError)):
++            pending.finalize()
++        with pytest.raises(PermissionError):
++            pending.finalize()
++
++
++@pytest.mark.parametrize(
++    "field,value",
++    [
++        ("owner_generation", True),
++        ("household_id", UUID(int=900)),
++        ("subject_id", "not-uuid"),
++        ("authenticated_at", auth._NOW.replace(tzinfo=None)),
++    ],
++)
++async def test_malformed_context_values_rejected(migrated_database, tmp_path, field, value):
++    async with runtime(migrated_database, tmp_path) as rt:
++        object.__setattr__(rt.context.principal, field, value)
++        with pytest.raises((TypeError, ValueError, PermissionError)):
++            await rt.reader.privacy(rt.context)
++
++
++async def test_authority_factory_swap_after_preparation_rejected(migrated_database, tmp_path):
++    async with runtime(migrated_database, tmp_path) as rt:
++        pending = await rt.reader.privacy(rt.context)
++        replacement = AsyncUnitOfWorkFactory(migrated_database.engine)
++        rt.authority._uow_factory = replacement
++        try:
++            with pytest.raises(TypeError):
++                await pending.revalidate()
++            with pytest.raises(PermissionError):
++                pending.finalize()
++        finally:
++            rt.authority._uow_factory = rt.factory
++            await replacement.aclose()
++
++
++async def test_native_change_during_actual_worker_exit_is_not_published(
++    migrated_database, tmp_path, monkeypatch
++):
++    async with runtime(migrated_database, tmp_path) as rt:
++        pending = await rt.reader.privacy(rt.context)
++        entered = asyncio.Event()
++        release = threading.Event()
++        loop = asyncio.get_running_loop()
++        original = UnitOfWork.__exit__
++
++        def worker_exit(self, *args):
++            if self.engine is migrated_database.engine:
++                loop.call_soon_threadsafe(entered.set)
++                if not release.wait(5):
++                    raise AssertionError("worker exit gate not released")
++            return original(self, *args)
++
++        monkeypatch.setattr(UnitOfWork, "__exit__", worker_exit)
++
++        async def publish():
++            await pending.revalidate()
++            return pending.finalize()
++
++        task = asyncio.create_task(publish())
++        try:
++            await asyncio.wait_for(entered.wait(), 3)
++            assert not task.done()
++            rt.sources.privacy_authority.close_and_capture()
++            release.set()
++            with pytest.raises(RuntimeError):
++                await task
++            assert rt.factory._active_owner is None
++            with pytest.raises(PermissionError):
++                pending.finalize()
++        finally:
++            release.set()
++            if not task.done():
++                task.cancel()
++            await asyncio.gather(task, return_exceptions=True)
++
++
++async def test_duplicate_validation_after_authorization_poisons_publication(
++    migrated_database, tmp_path
++):
++    async with runtime(migrated_database, tmp_path) as rt:
++        pending = await rt.reader.privacy(rt.context)
++        await pending.revalidate()
++        with pytest.raises(PermissionError):
++            await pending.revalidate()
++        with pytest.raises(PermissionError):
++            pending.finalize()
+
+diff --git a/tests/unit/api/test_owner_privacy_read.py b/tests/unit/api/test_owner_privacy_read.py
+new file mode 100644
+index 0000000..b3d9906
+--- /dev/null
++++ b/tests/unit/api/test_owner_privacy_read.py
+@@ -0,0 +1,207 @@
++import asyncio
++import inspect
++from dataclasses import FrozenInstanceError
++from datetime import UTC, datetime
++from uuid import UUID
++
++import pytest
++from fastapi import HTTPException
++from tuntun_core.api import owner_reads
++from tuntun_core.api.operational_dtos import PrivacyEffectStatusView, PrivacyView
++from tuntun_core.api.owner_privacy_projection import project_owner_privacy
++from tuntun_core.api.owner_privacy_read import OwnerPrivacyReadResult
++from tuntun_core.services.privacy.authority_store import PrivacyAuthorityStore
++
++
++def view():
++    class Clock:
++        def now(self):
++            return datetime(2026, 9, 21, tzinfo=UTC)
++
++    authority = PrivacyAuthorityStore(UUID(int=1), observation_clock=Clock())
++    return project_owner_privacy(authority.observations.snapshot())
++
++
++@pytest.mark.asyncio
++async def test_route_preserves_order_and_reconstructs_exact_fields(monkeypatch):
++    calls = []
++    result = view()
++
++    async def ordinary(*args):
++        calls.append("ordinary")
++
++    async def revalidate():
++        calls.append("final_auth")
++
++    def finalize():
++        calls.append("finalize")
++        return result
++
++    async def reader(context):
++        calls.append("prepare")
++        return OwnerPrivacyReadResult(revalidate, finalize)
++
++    monkeypatch.setattr(owner_reads, "revalidate_owner_request_context", ordinary)
++    returned = await owner_reads.require_exact_owner_privacy_read(object(), reader, object())
++    assert calls == ["prepare", "ordinary", "final_auth", "finalize"]
++    assert returned == result and returned is not result
++    assert all(
++        a is not b for a, b in zip(returned.privacy_effects, result.privacy_effects, strict=True)
++    )
++
++
++@pytest.mark.asyncio
++@pytest.mark.parametrize("stage", ["prepare", "ordinary", "final_auth", "finalize"])
++async def test_errors_map_only_reader_errors_and_preserve_cancellation(monkeypatch, stage):
++    for error in (PermissionError("denied"), asyncio.CancelledError()):
++        calls = []
++
++        async def ordinary(*args, calls=calls, error=error):
++            calls.append("ordinary")
++            if stage == "ordinary":
++                raise error
++
++        async def revalidate(calls=calls, error=error):
++            calls.append("final_auth")
++            if stage == "final_auth":
++                raise error
++
++        def finalize(calls=calls, error=error):
++            calls.append("finalize")
++            if stage == "finalize":
++                raise error
++            return view()
++
++        async def reader(context, calls=calls, error=error):
++            calls.append("prepare")
++            if stage == "prepare":
++                raise error
++            return OwnerPrivacyReadResult(revalidate, finalize)
++
++        monkeypatch.setattr(owner_reads, "revalidate_owner_request_context", ordinary)
++        expected = (
++            type(error)
++            if stage == "ordinary" or isinstance(error, asyncio.CancelledError)
++            else HTTPException
++        )
++        with pytest.raises(expected) as caught:
++            await owner_reads.require_exact_owner_privacy_read(object(), reader, object())
++        if isinstance(caught.value, HTTPException):
++            assert caught.value.status_code == 503
++            assert caught.value.detail == {"code": "owner_read_unavailable"}
++        assert calls[-1] == stage
++
++
++@pytest.mark.asyncio
++@pytest.mark.parametrize(
++    "poison",
++    [
++        "subclass",
++        "extra",
++        "missing",
++        "list",
++        "row_subclass",
++        "row_extra",
++        "row_missing",
++        "row_value",
++        "outer_value",
++        "async",
++    ],
++)
++async def test_exact_reconstruction_rejects_poison(monkeypatch, poison):
++    result = view()
++    coroutine = None
++    if poison == "subclass":
++
++        class Alternate(PrivacyView):
++            pass
++
++        result = Alternate.model_construct(**result.__dict__)
++    elif poison == "extra":
++        result.__dict__["surprise"] = True
++    elif poison == "missing":
++        del result.__dict__["updated_at"]
++    elif poison == "list":
++        result.__dict__["privacy_effects"] = list(result.privacy_effects)
++    elif poison == "row_subclass":
++
++        class Alternate(PrivacyEffectStatusView):
++            pass
++
++        result.__dict__["privacy_effects"] = (
++            Alternate.model_construct(**result.privacy_effects[0].__dict__),
++            *result.privacy_effects[1:],
++        )
++    elif poison == "row_extra":
++        result.privacy_effects[0].__dict__["surprise"] = True
++    elif poison == "row_missing":
++        del result.privacy_effects[0].__dict__["controller"]
++    elif poison == "row_value":
++        result.privacy_effects[0].__dict__["privacy_generation"] = True
++    elif poison == "outer_value":
++        result.__dict__["edge_acknowledged"] = "no"
++    else:
++
++        async def unexpected():
++            return result
++
++        coroutine = unexpected()
++
++    async def ordinary(*args):
++        pass
++
++    async def revalidate():
++        pass
++
++    async def reader(context):
++        return OwnerPrivacyReadResult(
++            revalidate, lambda: coroutine if coroutine is not None else result
++        )
++
++    monkeypatch.setattr(owner_reads, "revalidate_owner_request_context", ordinary)
++    with pytest.raises(HTTPException) as caught:
++        await owner_reads.require_exact_owner_privacy_read(object(), reader, object())
++    assert caught.value.status_code == 503
++    if coroutine is not None:
++        assert inspect.getcoroutinestate(coroutine) == inspect.CORO_CLOSED
++
++
++@pytest.mark.asyncio
++@pytest.mark.parametrize("bad", ["old_dto", "subclass", "callback"])
++async def test_bad_envelope_is_rejected_before_ordinary_auth(monkeypatch, bad):
++    async def revalidate():
++        pass
++
++    pending = OwnerPrivacyReadResult(revalidate, view)
++    if bad == "old_dto":
++        pending = view()
++    elif bad == "subclass":
++
++        class Alternate(OwnerPrivacyReadResult):
++            pass
++
++        pending = Alternate(revalidate, view)
++    else:
++        object.__setattr__(pending, "revalidate", None)
++
++    async def reader(context):
++        return pending
++
++    async def forbidden(*args):
++        raise AssertionError("ordinary auth should not run")
++
++    monkeypatch.setattr(owner_reads, "revalidate_owner_request_context", forbidden)
++    with pytest.raises(HTTPException):
++        await owner_reads.require_exact_owner_privacy_read(object(), reader, object())
++
++
++def test_envelope_is_frozen_and_redacted():
++    async def revalidate():
++        pass
++
++    pending = OwnerPrivacyReadResult(revalidate, view)
++    assert repr(pending) == "OwnerPrivacyReadResult()"
++    with pytest.raises(FrozenInstanceError):
++        pending.finalize = None
++    with pytest.raises(TypeError):
++        OwnerPrivacyReadResult(None, view)
+

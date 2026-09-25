@@ -1,0 +1,48 @@
+{
+  "task": "managed restore continuity completion",
+  "commands": [
+    {
+      "label": "inherited partial focused checkpoint",
+      "command": "env TMPDIR=/private/tmp .venv/bin/python -m pytest -q -p no:cacheprovider tests/integration/data_lifecycle/test_restore_ownership_projection.py --tb=short",
+      "exit_code": 0,
+      "chunk_id": "15a2a5",
+      "output": "....                                                                     [100%]\n=============================== warnings summary ===============================\n.venv/lib/python3.12/site-packages/langgraph/checkpoint/base/__init__.py:17\n  /Users/smishra9/Applications/funProj/Projec_TunTun/Project_TunTun/.worktrees/live-cloud-production-composition/.venv/lib/python3.12/site-packages/langgraph/checkpoint/base/__init__.py:17: LangChainPendingDeprecationWarning: The default value of `allowed_objects` will change in a future version. Pass an explicit value (e.g., allowed_objects='messages' or allowed_objects='core') to suppress this warning.\n    from langgraph.checkpoint.serde.jsonplus import JsonPlusSerializer\n\n-- Docs: https://docs.pytest.org/en/stable/how-to/capture-warnings.html\n4 passed, 1 warning in 6.53s\n"
+    },
+    {
+      "label": "final focused managed acceptance suite",
+      "command": "env TMPDIR=/private/tmp .venv/bin/python -m pytest -q -p no:cacheprovider tests/integration/data_lifecycle/test_restore_ownership_projection.py --tb=short",
+      "exit_code": 0,
+      "chunk_id": "db7590",
+      "output": "...........................................................              [100%]\n=============================== warnings summary ===============================\n.venv/lib/python3.12/site-packages/langgraph/checkpoint/base/__init__.py:17\n  /Users/smishra9/Applications/funProj/Projec_TunTun/Project_TunTun/.worktrees/live-cloud-production-composition/.venv/lib/python3.12/site-packages/langgraph/checkpoint/base/__init__.py:17: LangChainPendingDeprecationWarning: The default value of `allowed_objects` will change in a future version. Pass an explicit value (e.g., allowed_objects='messages' or allowed_objects='core') to suppress this warning.\n    from langgraph.checkpoint.serde.jsonplus import JsonPlusSerializer\n\n-- Docs: https://docs.pytest.org/en/stable/how-to/capture-warnings.html\n59 passed, 1 warning in 16.68s\n"
+    },
+    {
+      "label": "final bounded compatibility gate",
+      "command": "env TMPDIR=/private/tmp .venv/bin/python -m pytest -q -p no:cacheprovider tests/integration/data_lifecycle/test_restore_ownership_projection.py tests/integration/data_lifecycle/test_backup_restore.py tests/integration/storage/test_prebind_native_terminal.py tests/integration/storage/test_native_terminal_lifetime.py tests/integration/storage/test_transactions.py tests/integration/storage/test_transaction_outcomes.py tests/integration/identity/test_production_container_wiring.py::test_production_container_build_registers_timer_provider_once_on_action_registry tests/contract/test_dependency_direction.py --tb=short",
+      "exit_code": 1,
+      "chunk_id": "3fd2b9",
+      "output": "........................................................................ [ 43%]\n........................................................................ [ 87%]\n...................F                                                     [100%]\n=================================== FAILURES ===================================\n__________ test_domain_services_and_workflows_do_not_import_adapters ___________\ntests/contract/test_dependency_direction.py:80: in test_domain_services_and_workflows_do_not_import_adapters\n    assert violations == []\nE   AssertionError: assert ['apps/core/s...archRouteKey'] == []\nE     \nE     Left contains 6 more items, first extra item: 'apps/core/src/tuntun_core/services/search/two_pass.py: tuntun_core.adapters.sqlcipher.search_status_repository'\nE     Use -v to get more diff\n=============================== warnings summary ===============================\n.venv/lib/python3.12/site-packages/langgraph/checkpoint/base/__init__.py:17\n  /Users/smishra9/Applications/funProj/Projec_TunTun/Project_TunTun/.worktrees/live-cloud-production-composition/.venv/lib/python3.12/site-packages/langgraph/checkpoint/base/__init__.py:17: LangChainPendingDeprecationWarning: The default value of `allowed_objects` will change in a future version. Pass an explicit value (e.g., allowed_objects='messages' or allowed_objects='core') to suppress this warning.\n    from langgraph.checkpoint.serde.jsonplus import JsonPlusSerializer\n\n-- Docs: https://docs.pytest.org/en/stable/how-to/capture-warnings.html\n=========================== short test summary info ============================\nFAILED tests/contract/test_dependency_direction.py::test_domain_services_and_workflows_do_not_import_adapters\n1 failed, 163 passed, 1 warning in 23.83s\n"
+    },
+    {
+      "label": "ruff check exact 11 paths",
+      "command": "env TMPDIR=/private/tmp .venv/bin/python -m ruff check --no-cache apps/core/src/tuntun_core/adapters/sqlcipher/native_terminal.py apps/core/src/tuntun_core/adapters/sqlcipher/async_unit_of_work.py apps/core/src/tuntun_core/adapters/sqlcipher/restore_ownership.py apps/core/src/tuntun_core/adapters/sqlcipher/data_lifecycle.py apps/core/src/tuntun_core/services/data_lifecycle/restore_reconciliation.py apps/core/src/tuntun_core/services/data_lifecycle/backup.py apps/core/src/tuntun_core/bootstrap/action_memory.py apps/core/src/tuntun_core/bootstrap/container.py tests/integration/data_lifecycle/test_restore_ownership_projection.py tests/integration/data_lifecycle/test_backup_restore.py tests/integration/identity/test_production_container_wiring.py",
+      "exit_code": 0,
+      "chunk_id": "788ca7",
+      "output": "All checks passed!\n"
+    },
+    {
+      "label": "ruff format check exact 11 paths",
+      "command": "env TMPDIR=/private/tmp .venv/bin/python -m ruff format --check --no-cache apps/core/src/tuntun_core/adapters/sqlcipher/native_terminal.py apps/core/src/tuntun_core/adapters/sqlcipher/async_unit_of_work.py apps/core/src/tuntun_core/adapters/sqlcipher/restore_ownership.py apps/core/src/tuntun_core/adapters/sqlcipher/data_lifecycle.py apps/core/src/tuntun_core/services/data_lifecycle/restore_reconciliation.py apps/core/src/tuntun_core/services/data_lifecycle/backup.py apps/core/src/tuntun_core/bootstrap/action_memory.py apps/core/src/tuntun_core/bootstrap/container.py tests/integration/data_lifecycle/test_restore_ownership_projection.py tests/integration/data_lifecycle/test_backup_restore.py tests/integration/identity/test_production_container_wiring.py",
+      "exit_code": 0,
+      "chunk_id": "563dfd",
+      "output": "11 files already formatted\n"
+    },
+    {
+      "label": "strict mypy exact 8 production paths",
+      "command": "env TMPDIR=/private/tmp MYPYPATH=apps/core/src:apps/edge/src:packages/contracts/src:packages/privacy_atomic/src:packages/testing/src .venv/bin/python -m mypy --strict --no-incremental --cache-dir=/dev/null apps/core/src/tuntun_core/adapters/sqlcipher/native_terminal.py apps/core/src/tuntun_core/adapters/sqlcipher/async_unit_of_work.py apps/core/src/tuntun_core/adapters/sqlcipher/restore_ownership.py apps/core/src/tuntun_core/adapters/sqlcipher/data_lifecycle.py apps/core/src/tuntun_core/services/data_lifecycle/restore_reconciliation.py apps/core/src/tuntun_core/services/data_lifecycle/backup.py apps/core/src/tuntun_core/bootstrap/action_memory.py apps/core/src/tuntun_core/bootstrap/container.py",
+      "exit_code": 0,
+      "chunk_id": "a2c5de",
+      "output": "pyproject.toml: note: unused section(s): module = ['LocalAuthentication']\nSuccess: no issues found in 8 source files\n"
+    }
+  ],
+  "live_handles": []
+}

@@ -1,0 +1,84 @@
+--- /private/tmp/tuntun-metadata-retirement.wznayJ/before.py	2026-09-25 05:29:04
++++ tests/integration/storage/test_owner_metadata_views.py	2026-09-25 05:32:14
+@@ -185,81 +185,6 @@
+     return subject
+ 
+ 
+-def _enrollment(
+-    rt: Runtime,
+-    subject: UUID,
+-    *,
+-    state: str = "approved",
+-    modality: str = "face",
+-    child: bool = True,
+-    days: int = 180,
+-    offset: int = 0,
+-    linked: bool = True,
+-) -> tuple[UUID, UUID, UUID]:
+-    enrollment, template, consent = uuid4(), uuid4(), uuid4()
+-    created = auth._NOW + timedelta(seconds=offset)
+-    expiry = created + timedelta(minutes=10)
+-    closed = expiry if state == "expired" else created + timedelta(minutes=1)
+-    with rt.engine.begin() as tx:
+-        tx.exec_driver_sql(
+-            "INSERT INTO consent_receipts (id,household_id,subject_id,actor_id,guardian_id,"
+-            "guardian_generation,purpose,granted,policy_version,disclosure_version,commitment_key_id,"
+-            "receipt_hmac,created_at,expires_at) "
+-            "VALUES(?,?,?,?,NULL,NULL,?,1,'p','d','k',?,?,NULL)",
+-            (
+-                str(consent),
+-                str(rt.household),
+-                str(subject),
+-                str(rt.owner),
+-                modality,
+-                b"c" * 32,
+-                utc_storage(created),
+-            ),
+-        )
+-        tx.exec_driver_sql(
+-            "INSERT INTO enrollment_sessions (id,subject_id,modality,state,auth_receipt_id,"
+-            "consent_receipt_id,reenrollment_days,created_at,expires_at,closed_at,"
+-            "synthetic_template_id) "
+-            "VALUES(?,?,?,?,?,?,?,?,?,?,?)",
+-            (
+-                str(enrollment),
+-                str(subject),
+-                modality,
+-                state,
+-                str(uuid4()),
+-                str(consent),
+-                days,
+-                utc_storage(created),
+-                utc_storage(expiry),
+-                utc_storage(closed) if state in {"approved", "cancelled", "expired"} else None,
+-                str(template) if linked else None,
+-            ),
+-        )
+-        if linked:
+-            tx.exec_driver_sql(
+-                "INSERT INTO biometric_templates (id,subject_id,modality,model_version,ciphertext,"
+-                "nonce,wrapped_dek,root_key_id,consent_receipt_id,created_at,expires_at,revoked_at,"
+-                "enrollment_session_id) VALUES(?,?,?,?,?,?,?,?,?,?,?,NULL,?)",
+-                (
+-                    str(template),
+-                    str(subject),
+-                    modality,
+-                    str(template),
+-                    b"not-read",
+-                    b"not-read",
+-                    b"not-read",
+-                    "not-read",
+-                    str(consent),
+-                    utc_storage(created),
+-                    utc_storage(closed + timedelta(days=365))
+-                    if child and state == "approved"
+-                    else None,
+-                    str(enrollment),
+-                ),
+-            )
+-    return enrollment, template, consent
+-
+-
+ async def _accepted_enrollment(
+     rt: Any,
+     subject: UUID,

@@ -1,0 +1,30 @@
+{
+  "formatApply": {
+    "chunk_id": "d1d184",
+    "wall_time_seconds": 0.203492375,
+    "exit_code": 0,
+    "original_token_count": 5,
+    "output": "1 file reformatted\n"
+  },
+  "ruff": {
+    "chunk_id": "d593ba",
+    "wall_time_seconds": 0.2669685,
+    "exit_code": 0,
+    "original_token_count": 5,
+    "output": "All checks passed!\n"
+  },
+  "format": {
+    "chunk_id": "73d088",
+    "wall_time_seconds": 0.364135667,
+    "exit_code": 0,
+    "original_token_count": 7,
+    "output": "1 file already formatted\n"
+  },
+  "ast": {
+    "chunk_id": "ac2b2e",
+    "wall_time_seconds": 0.326762708,
+    "exit_code": 0,
+    "original_token_count": 75,
+    "output": "All 51 neighboring top-level nodes/imports/helpers unchanged\nAll original parameter matrices, assertions, exact read/SQL/seed/revoke/commit/exception/decoder call expressions retained\nAll eight tables/order and SELECT-all snapshot calls retained; nested tuples eagerly materialize inside callback\n"
+  }
+}

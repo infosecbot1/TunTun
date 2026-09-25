@@ -1,0 +1,335 @@
+# Task1 final I1/I2/I3 corrective review packet
+
+Exact original-v1 test to final8c4339a6. This cumulative correction supersedes v2; the only change since reviewedv2 is explicit physical transactions and post-cleanup restoration assertions for I3. Production unchanged639b0469. Root read author I3 RED3fail/GREEN3pass reporta88c7a and verifiedhashesb9d6da. Root final11module gate83894 running; no source/test edits permitted.
+
+diff --git a/.superpowers/sdd/owner-overview-read-task-1-v1-test.py b/tests/integration/storage/test_owner_overview_snapshots.py
+index 9191d66..04f3ddd 100644
+--- a/.superpowers/sdd/owner-overview-read-task-1-v1-test.py
++++ b/tests/integration/storage/test_owner_overview_snapshots.py
+@@ -1,12 +1,20 @@
+ from __future__ import annotations
+ 
++import asyncio
+ from dataclasses import replace
+ from datetime import timedelta
++from types import SimpleNamespace
+ from typing import Any
+ from uuid import UUID, uuid4
+ 
+ import pytest
++from tuntun_contracts.actions import DiagnosticActionDraft
+ from tuntun_contracts.base import Commitment
++from tuntun_contracts.policy import (
++    AssuranceLevel,
++    AuthenticationRequest,
++    AuthenticationResponse,
++)
+ from tuntun_core.adapters.sqlcipher import owner_overview_snapshots as snapshots
+ from tuntun_core.adapters.sqlcipher.action_proposal_crypto import ActionProposalCrypto
+ from tuntun_core.adapters.sqlcipher.action_repositories import action_repository_facades
+@@ -33,6 +41,7 @@ from tuntun_core.services.auth.persistence import PreparedMutationRecord
+ from tuntun_core.services.storage_time import parse_utc_storage, utc_storage
+ from tuntun_core.services.transactions.mutation_scope import AtomicMutationScope
+ 
++from tests.integration.actions import test_external_execution as external_support
+ from tests.integration.actions.test_action_repository import (
+     _claim_factory,
+     _confirmed_consumed_grant,
+@@ -41,6 +50,7 @@ from tests.integration.actions.test_action_repository import (
+     _receipt,
+ )
+ from tests.integration.actions.test_external_execution import (
++    _build_environment,
+     _ProposalAuditMapper,
+     _RecordingAudit,
+ )
+@@ -92,6 +102,22 @@ class _UnusedProviderSource:
+         raise AssertionError("provider evidence is not used for an admin proposal")
+ 
+ 
++class _PauseAfterExternalDispatch:
++    def __init__(self, delegate: Any) -> None:
++        self.delegate = delegate
++        self.completed = asyncio.Event()
++        self.release = asyncio.Event()
++
++    async def execute_in_uow(self, uow: object, proposal_id: UUID, grant_id: UUID) -> object:
++        return await self.delegate.execute_in_uow(uow, proposal_id, grant_id)
++
++    async def complete_post_commit(self, claim_id: UUID) -> object:
++        receipt = await self.delegate.complete_post_commit(claim_id)
++        self.completed.set()
++        await self.release.wait()
++        return receipt
++
++
+ async def _prepared_pair(
+     rt: Any,
+     uow: Any,
+@@ -228,6 +254,266 @@ async def test_foreign_subjects_are_excluded_and_zero_uuid_is_canonical(
+     assert {subject.subject_id for subject in result.subjects} == {rt.owner, zero}
+ 
+ 
++async def test_zero_subject_scope_is_successful_empty_snapshot(migrated_database) -> None:
++    household_id = uuid4()
++    with migrated_database.engine.connect() as connection:
++        result = overview_snapshot_from_data(
++            select_owner_overview(connection, household_id, support.auth._NOW)
++        )
++    assert result == OverviewSnapshot((), 0, None)
++
++
++@pytest.mark.parametrize("missing", ["proposal", "session"])
++async def test_selector_rejects_dangling_operation_join(metadata_runtime, missing: str) -> None:
++    rt = metadata_runtime
++    rt.factory.register_repository_facades(action_repository_facades())
++    async with rt.factory() as uow:
++        proposal, prepared = await _prepared_pair(rt, uow, 1)
++        await uow.commit()
++    with rt.engine.connect() as connection:
++        connection.exec_driver_sql("PRAGMA foreign_keys=OFF")
++        connection.commit()
++        connection.exec_driver_sql("BEGIN IMMEDIATE")
++        try:
++            if missing == "proposal":
++                connection.exec_driver_sql(
++                    "DELETE FROM action_proposals WHERE id=?", (str(proposal.proposal_id),)
++                )
++            else:
++                connection.exec_driver_sql(
++                    "DELETE FROM admin_sessions WHERE id=?",
++                    (str(prepared.admin_session_id),),
++                )
++            with pytest.raises(ValueError, match="operation_binding_invalid"):
++                select_owner_overview(connection, rt.household, rt.clock.now())
++        finally:
++            try:
++                connection.exec_driver_sql("ROLLBACK")
++                connection.rollback()
++            finally:
++                connection.exec_driver_sql("PRAGMA foreign_keys=ON")
++                connection.commit()
++        table = "action_proposals" if missing == "proposal" else "admin_sessions"
++        row_id = proposal.proposal_id if missing == "proposal" else prepared.admin_session_id
++        assert (
++            connection.exec_driver_sql(
++                f"SELECT count(*) FROM {table} WHERE id=?", (str(row_id),)
++            ).scalar_one()
++            == 1
++        )
++        assert connection.exec_driver_sql("PRAGMA foreign_keys").scalar_one() == 1
++
++
++async def test_selector_excludes_fully_linked_foreign_operation_and_rejects_disagreement(
++    metadata_runtime,
++) -> None:
++    rt = metadata_runtime
++    foreign_household, foreign_owner, foreign_session = uuid4(), uuid4(), uuid4()
++    with rt.engine.begin() as connection:
++        connection.exec_driver_sql(
++            "INSERT INTO households "
++            "(id,display_label_ciphertext,timezone,created_at) VALUES (?,?,?,?)",
++            (
++                str(foreign_household),
++                b"overview-foreign-operation",
++                "Asia/Singapore",
++                utc_storage(rt.clock.now()),
++            ),
++        )
++    support._profile(rt, household=foreign_household, subject=foreign_owner)
++    foreign_principal = rt.context.principal.model_copy(
++        update={
++            "admin_session_id": foreign_session,
++            "household_id": foreign_household,
++            "subject_id": foreign_owner,
++        }
++    )
++    support.auth._seed_admin_session(rt.engine, foreign_principal)
++    foreign_runtime = SimpleNamespace(
++        household=foreign_household,
++        owner=foreign_owner,
++        context=SimpleNamespace(principal=foreign_principal),
++        clock=rt.clock,
++    )
++    rt.factory.register_repository_facades(action_repository_facades())
++    async with rt.factory() as uow:
++        foreign_proposal, _ = await _prepared_pair(foreign_runtime, uow, 1)
++        await uow.commit()
++    async with rt.factory() as uow:
++        excluded = await uow.run_sync(
++            lambda tx: select_owner_overview(tx, rt.household, rt.clock.now())
++        )
++        await uow.rollback()
++    assert overview_snapshot_from_data(excluded).pending_operation_count == 0
++
++    with rt.engine.connect() as connection:
++        original_trigger_sql = connection.exec_driver_sql(
++            "SELECT sql FROM sqlite_master WHERE type='trigger' "
++            "AND name='action_proposals_session_binding_immutable'"
++        ).scalar_one()
++        connection.commit()
++        connection.exec_driver_sql("BEGIN IMMEDIATE")
++        try:
++            connection.exec_driver_sql("DROP TRIGGER action_proposals_session_binding_immutable")
++            connection.exec_driver_sql(
++                "UPDATE action_proposals SET household_id=? WHERE id=?",
++                (str(rt.household), str(foreign_proposal.proposal_id)),
++            )
++            with pytest.raises(ValueError, match="operation_binding_invalid"):
++                select_owner_overview(connection, rt.household, rt.clock.now())
++        finally:
++            connection.exec_driver_sql("ROLLBACK")
++            connection.rollback()
++        assert connection.exec_driver_sql(
++            "SELECT household_id FROM action_proposals WHERE id=?",
++            (str(foreign_proposal.proposal_id),),
++        ).scalar_one() == str(foreign_household)
++        assert (
++            connection.exec_driver_sql(
++                "SELECT sql FROM sqlite_master WHERE type='trigger' "
++                "AND name='action_proposals_session_binding_immutable'"
++            ).scalar_one()
++            == original_trigger_sql
++        )
++        assert connection.exec_driver_sql("PRAGMA foreign_keys").scalar_one() == 1
++
++
++async def test_actual_external_dispatch_counts_before_owner_finalization(
++    metadata_runtime,
++    monkeypatch,
++) -> None:
++    rt = metadata_runtime
++    monkeypatch.setattr(
++        external_support,
++        "_OWNER_GENERATION",
++        rt.context.principal.owner_generation,
++    )
++    environment = _build_environment(rt.engine)
++    # The reference environment exposes one shared mutable test clock through its
++    # proposal service. Align it with the already-persisted owner authority.
++    environment.proposals._clock._now = rt.clock.now()
++    resource_id, idempotency_key, turn_id = uuid4(), uuid4(), uuid4()
++    proposal_context = ProposalContext(
++        household_id=rt.household,
++        subject_id=rt.owner,
++        actor_subject_id=rt.owner,
++        session_id=rt.context.principal.admin_session_id,
++        turn_id=turn_id,
++    )
++    draft = DiagnosticActionDraft(
++        proposal_id=uuid4(),
++        schema_version="1.0",
++        action_name="reachy.gesture_test",
++        resource_type="reachy",
++        resource_id=resource_id,
++        parameters_commitment=Commitment(
++            algorithm="HMAC-SHA-256",
++            key_id="overview-external-parameters-v1",
++            value_b64="AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=",
++        ),
++        uncertainty_micros=0,
++        expires_at=rt.clock.now() + timedelta(minutes=5),
++        idempotency_key=idempotency_key,
++        registered_asset_id="fixture-wave-v1",
++    )
++    intent_commitment = Commitment(
++        algorithm="HMAC-SHA-256",
++        key_id="overview-external-intent-v1",
++        value_b64="AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=",
++    )
++    mapped = MappedOwnerMutation(
++        draft=draft,
++        context=proposal_context,
++        resource_scope=f"reachy:{resource_id}",
++        intent_commitment=intent_commitment,
++        display_text="Run overview external gesture test",
++    )
++    paused_actions = _PauseAfterExternalDispatch(environment.coordinator)
++    coordinator = MutationCoordinator(
++        proposals=environment.proposals,
++        prepared_display=PreparedMutationDisplayCipher(
++            bytes(range(32)),
++            source_key_id="overview-external-display-v1",
++            household_id=rt.household,
++        ),
++        mapper=_ChronologyMapper(mapped),
++        authority=rt.service,
++        clock=rt.clock,
++        ids=_Ids(),
++        uow_factory=AtomicMutationScope(environment.factory),
++        actions=paused_actions,
++    )
++    task: asyncio.Task[Any] | None = None
++    try:
++        async with environment.factory() as uow:
++            source_receipt_id = await environment.source_receipts.issue_in_uow(
++                uow, proposal_context, origin="admin"
++            )
++            await uow.commit()
++        environment.provenance.attach_local(
++            draft,
++            proposal_context,
++            source_receipt_id=source_receipt_id,
++            origin="admin",
++        )
++        prepared = await coordinator.prepare(rt.context, object(), idempotency_key)
++        challenge = await environment.authentication.start(
++            AuthenticationRequest(
++                subject_id=rt.owner,
++                binding=prepared.binding,
++                requested_assurance=AssuranceLevel.CONFIRMED,
++            )
++        )
++        grant = await environment.authentication.verify(
++            AuthenticationResponse(
++                challenge_id=challenge.challenge_id,
++                response="CONFIRM",
++                occurred_at=rt.clock.now(),
++            )
++        )
++        task = asyncio.create_task(
++            coordinator.execute(
++                rt.context,
++                object(),
++                idempotency_key,
++                grant.grant_id,
++            )
++        )
++        await asyncio.wait_for(paused_actions.completed.wait(), timeout=5)
++        async with environment.factory() as uow:
++            during_dispatch = await uow.run_sync(
++                lambda tx: select_owner_overview(tx, rt.household, rt.clock.now())
++            )
++            await uow.rollback()
++        snapshot = overview_snapshot_from_data(during_dispatch)
++        assert snapshot.pending_operation_count == 1
++        assert snapshot.next_operation_change_at is None
++        assert len(environment.provider.calls) == 1
++        with rt.engine.connect() as connection:
++            durable_state = connection.exec_driver_sql(
++                "SELECT pm.state,p.status,c.state,p.execution_receipt_id,c.receipt_id "
++                "FROM prepared_mutations pm "
++                "JOIN action_proposals p ON p.id=pm.proposal_id "
++                "JOIN action_execution_claims c ON c.id=pm.claim_id "
++                "WHERE pm.id=?",
++                (str(prepared.id),),
++            ).one()
++        assert durable_state[:3] == ("external_pending", "executed", "succeeded")
++        assert durable_state[3] == durable_state[4]
++
++        paused_actions.release.set()
++        receipt = await asyncio.wait_for(task, timeout=5)
++        task = None
++        assert receipt.proposal_id == prepared.proposal.draft.proposal_id
++    finally:
++        paused_actions.release.set()
++        try:
++            if task is not None:
++                await asyncio.wait_for(task, timeout=5)
++        finally:
++            await environment.factory.aclose()
++
++
+ async def test_selector_returns_exact_detached_snapshot(metadata_runtime) -> None:
+     rt = metadata_runtime
+     with rt.engine.connect() as tx:

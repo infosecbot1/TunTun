@@ -1,0 +1,529 @@
+--- /private/tmp/tuntun-approval-views.uUCZTk/before.py	2026-09-25 10:13:42
++++ tests/integration/storage/test_owner_approval_views.py	2026-09-25 10:16:58
+@@ -16,12 +16,19 @@
+ from uuid import uuid4
+ 
+ import pytest
++from cryptography.hazmat.primitives.asymmetric import ec
+ from sqlalchemy import event
+ from sqlalchemy.exc import IntegrityError
+ from tuntun_contracts.actions import IdentityActionDraft, MemoryActionDraft
++from tuntun_contracts.base import Sensitivity, canonical_bytes
++from tuntun_contracts.commitments import commit_private
++from tuntun_contracts.provider import RouteAuthorization
+ from tuntun_core.adapters.sqlcipher.approval_action_history import SqlActionApprovalClosureWriter
+ from tuntun_core.adapters.sqlcipher.approval_evidence import ApprovalEvidenceRepository
+ from tuntun_core.adapters.sqlcipher.async_unit_of_work import AsyncUnitOfWork
++from tuntun_core.adapters.sqlcipher.identity_repositories import (
++    task1_revocation_accounting_repository_facades,
++)
+ from tuntun_core.adapters.sqlcipher.owner_approval_history import (
+     ApprovalHistoryVerificationKeys,
+ )
+@@ -29,26 +36,394 @@
+     ApprovalHandleTarget,
+     OwnerApprovalTokenCipher,
+ )
++from tuntun_core.adapters.sqlcipher.profile_crypto import ProfileCrypto
+ from tuntun_core.api.memory_action_mapper import MemoryApproveIntent, MemoryRejectIntent
+ from tuntun_core.api.owner_admin_dtos import ApprovalFilter
++from tuntun_core.api.owner_auth import OwnerRequestContext
++from tuntun_core.bootstrap.action_memory import (
++    build_sqlcipher_action_memory_runtime,
++    build_sqlcipher_lifecycle_external_action_provider,
++    install_lifecycle_external_action_provider,
++)
++from tuntun_core.bootstrap.container import build_task1_identity_container
++from tuntun_core.bootstrap.owner_mutations import build_owner_profile_mutation_runtime
++from tuntun_core.domain.profile import ConsentPurpose
+ from tuntun_core.services.actions.approval_closures import ApprovalClosureHistory
+ from tuntun_core.services.actions.approval_evidence import ApprovalRequestKey
++from tuntun_core.services.auth.webauthn import WebAuthnRelyingParty
++from tuntun_core.services.budget.evidence import BudgetEvidenceService
+ from tuntun_core.services.identity.consent import ConsentService
++from tuntun_core.services.providers.output_pipeline import OutputContext, ValidatedAssistantOutput
++from tuntun_core.services.providers.output_validator import AssistantTurn
++from tuntun_core.services.providers.response_receipts import VerifiedProviderResponseReceipt
+ from tuntun_core.services.storage_time import parse_utc_storage, utc_storage
+ 
++from tests import owner_lockout_support as lockout_support
++from tests.fixtures.owner_lockout_custody import (
++    owner_original,
++    owner_sync_connection,
++    require_owner_observation,
++)
++from tests.identity_support import build_test_budget_guard
++from tests.integration.data_lifecycle.test_export_delete import (
++    _CompletingManagedBackupCatalog,
++    _profile_export_verifier,
++    _profile_export_writer,
++)
+ from tests.integration.storage import test_child_trial_consent as consent_support
+ from tests.integration.storage import test_owner_approval_evidence_producers as evidence
++from tests.integration.storage import test_production_owner_passkeys as passkeys
+ from tests.integration.storage.test_owner_memory_mutations import (
++    OwnerMemoryHarness,
+     _insert_lifecycle_subject,
+     _owner_memory_runtime,
+     _prepare,
++    _provider_budget_sources,
+     _stage_preference,
+     _verify,
+ )
++from tests.owner_privacy_read_support import disabled_owner_privacy_read_bundles
++from tests.unit.api.test_owner_reachy_access_sources import sources as _reachy_access_sources
+ 
++pytest_plugins = ("tests.owner_lockout_support",)
++
+ pytestmark = pytest.mark.asyncio
++
++
++async def _accepted_owner_memory_harness(case: Any, profile_class: str = "k2") -> Any:
++    assert case.phase == "guest_identity_services_only_inputs"
++    assert case.custody["factory"] is case.factory
++    assert case.custody["originals"] == []
++    assert not case.factory._registration_closed
++    assert case.factory._commit_signals == {}
++    before_facades = set(case.factory._repository_facades)
++    assert (
++        not {
++            "provider_calls",
++            "owner_lockout",
++            "action_proposals",
++            "action_receipts",
++            "action_execution_claims",
++            "action_results",
++        }
++        & before_facades
++    )
++    case.scope_authority.require_uow_factory(case.factory)
++    assert case.clock.now() == passkeys._NOW
++
++    engine = case.custody["engine"]
++    database = SimpleNamespace(engine=engine, path=case.custody["paths"][0])
++    private_key = ec.generate_private_key(ec.SECP256R1())
++    household_id, owner_id = passkeys._seed_owner_and_passkey(
++        engine,
++        private_key,
++        custody=case.custody,
++    )
++    principal = passkeys._principal(household_id, owner_id)
++    context = OwnerRequestContext(principal=principal)
++    passkeys._seed_admin_session(engine, principal, custody=case.custody)
++    passkeys._seed_webauthn_session_authority(engine, principal, custody=case.custody)
++    child_id = uuid4()
++    with owner_sync_connection(case.custody, commit=True) as connection:
++        connection.exec_driver_sql(
++            "UPDATE subjects SET encrypted_display_label=? WHERE id=?",
++            (
++                ProfileCrypto(
++                    case.keys.profile.root_key,
++                    key_id=case.keys.profile.key_id,
++                ).seal_display_label(household_id, owner_id, 1, "Owner"),
++                str(owner_id),
++            ),
++        )
++        _insert_lifecycle_subject(
++            connection,
++            household_id=household_id,
++            subject_id=child_id,
++            profile_class=profile_class,
++            guardian_id=owner_id,
++            guardian_generation=1,
++            authority_generation=1,
++            version=1,
++        )
++    assert case.custody["originals"] == []
++    require_owner_observation(case.custody)
++
++    budget_guard = build_test_budget_guard(case.factory, case.clock, case.keys)
++    assert budget_guard._uow_factory is case.factory
++    case.factory.register_repository_facades(
++        task1_revocation_accounting_repository_facades(case.clock.now, budget_guard)
++    )
++    assert set(case.factory._repository_facades) - before_facades == {"provider_calls"}
++    identity = build_task1_identity_container(
++        case.factory,
++        case.clock,
++        case.keys,
++        owner_lockout_authority=case.scope_authority,
++        budget_guard=budget_guard,
++        action_authorities_installed=True,
++    )
++    assert identity.uow_factory is case.factory
++    assert identity.budget_guard is budget_guard
++    services = identity.identity_services
++    services.authentication.require_uow_factory(case.factory)
++    services.enrollment_mutations.mutation_scope.require_uow_factory(case.factory)
++    assert set(case.factory._repository_facades) - before_facades == {
++        "provider_calls",
++        "owner_lockout",
++    }
++    assert set(case.factory._commit_signals) == {
++        "subject_revocation",
++        "search_route_revocation",
++    }
++
++    before_action_facades = set(case.factory._repository_facades)
++    actions = build_sqlcipher_action_memory_runtime(
++        case.factory,
++        case.clock,
++        case.keys,
++        identity_services=services,
++        budget_evidence=BudgetEvidenceService(
++            bytes(range(32)),
++            "budget-evidence-v1",
++            case.clock,
++        ),
++    )
++    assert set(case.factory._repository_facades) - before_action_facades == {
++        "action_proposals",
++        "action_receipts",
++        "action_execution_claims",
++        "action_results",
++    }
++    assert actions.memory_proposals._authentication is services.authentication
++    assert actions.child_memory_consents is services.consents
++    assert actions.action_mutations._scope is services.enrollment_mutations.mutation_scope
++    assert case.custody["originals"] == []
++    assert not case.factory._registration_closed
++
++    command = consent_support._runtime_grant_command(
++        case.keys,
++        household_id=household_id,
++        guardian_id=owner_id,
++        child_id=child_id,
++        purpose=ConsentPurpose.CHILD_DURABLE_MEMORY,
++    )
++    consent = await services.consents.grant(
++        command,
++        consent_support._runtime_auth(command, case.clock.now()),
++    )
++    assert (
++        await services.consents.require_current(
++            child_id,
++            ConsentPurpose.CHILD_DURABLE_MEMORY,
++            case.clock.now(),
++        )
++        == consent
++    )
++
++    lifecycle = build_sqlcipher_lifecycle_external_action_provider(
++        case.factory,
++        case.clock,
++        case.keys,
++        budget_guard=budget_guard,
++        receipts=actions.action_receipts,
++        action_results=actions.action_results,
++        memory_queries=actions.memory_queries,
++        subject_revocations=identity.subject_revocation_cascade,
++        backups=_CompletingManagedBackupCatalog(),
++        profile_export_verifier=_profile_export_verifier(),
++        profile_export_writer=_profile_export_writer(database.path.parent),
++    )
++    install_lifecycle_external_action_provider(actions.action_provider_registry, lifecycle)
++    privacy_sources = disabled_owner_privacy_read_bundles(
++        factory=case.factory,
++        clock=case.clock,
++        boundary=_reachy_access_sources(privacy_authority=None).boundary,
++    )
++    owner = build_owner_profile_mutation_runtime(
++        household_id=household_id,
++        async_uow_factory=case.factory,
++        clock=case.clock,
++        keys=case.keys,
++        action_memory=actions,
++        authentication=services.authentication,
++        relying_party=WebAuthnRelyingParty(
++            rp_id=passkeys._RP_ID,
++            origin=passkeys._ORIGIN,
++            rp_name="Tuntun",
++        ),
++        provider_budget_read_sources=_provider_budget_sources(),
++        reachy_access_read_sources=privacy_sources.reachy_access,
++        offline_read_sources=privacy_sources.offline,
++        privacy_read_sources=privacy_sources.privacy,
++    )
++    harness = OwnerMemoryHarness(
++        database,
++        private_key,
++        context,
++        child_id,
++        case.keys,
++        case.clock,
++        case.factory,
++        identity,
++        actions,
++        owner,
++        consent,
++        None,
++    )
++    harness.custody = case.custody
++    harness.proposal_id = await _accepted_stage_preference(harness)
++    with owner_sync_connection(case.custody) as connection:
++        assert (
++            connection.exec_driver_sql("SELECT count(*) FROM authentication_grants").scalar_one()
++            == 0
++        )
++        assert connection.exec_driver_sql("SELECT count(*) FROM memory_records").scalar_one() == 0
++    require_owner_observation(case.custody)
++    return harness
+ 
+ 
++async def _accepted_stage_preference(harness: Any) -> Any:
++    principal = harness.context.principal
++    session_id, turn_id = uuid4(), uuid4()
++    route = RouteAuthorization(
++        authorization_id=uuid4(),
++        request_id=uuid4(),
++        attempt_id=uuid4(),
++        purpose="cloud_reasoning",
++        household_id=principal.household_id,
++        subject_id=harness.child_id,
++        session_id=session_id,
++        turn_id=turn_id,
++        provider="openai",
++        model="gpt-5.6-sol",
++        request_commitment=commit_private(
++            harness.keys.action_parameters.root_key,
++            harness.keys.action_parameters.key_id,
++            "test.request",
++            b"request",
++        ),
++        max_input_bytes=32000,
++        max_input_units=8000,
++        privacy_receipt_id=uuid4(),
++        consent_receipt_ids=(harness.consent.id,),
++        budget_reservation_id=uuid4(),
++        maximum_sensitivity=Sensitivity.PERSONAL,
++        expires_at=harness.clock.now() + timedelta(minutes=5),
++    )
++    turn = AssistantTurn.model_validate(
++        {
++            "answer_text": "Okay",
++            "answer_language": "en",
++            "memory_proposals": (
++                {
++                    "kind": "remember_preference",
++                    "subject_ref": "subject:current",
++                    "category": "voice",
++                    "key": "detail",
++                    "value": "brief",
++                    "confidence_micros": 900000,
++                    "reason": "asked",
++                },
++            ),
++            "action_proposals": (),
++            "uncertainty_micros": 100000,
++        }
++    )
++    commitment = commit_private(
++        harness.keys.receipt.root_key,
++        harness.keys.receipt.key_id,
++        "provider.response.assistant-turn.v1",
++        canonical_bytes(turn),
++    )
++    receipt = harness.actions.provider_response_receipts._build_receipt(
++        route,
++        commitment,
++        harness.clock.now(),
++    )
++    evidence._accepted_child_store_receipt(harness.custody, receipt)
++    staged = await harness.actions.proposal_stager.stage(
++        ValidatedAssistantOutput(
++            turn=turn,
++            route=route,
++            response_receipt=VerifiedProviderResponseReceipt(receipt),
++        ),
++        OutputContext(
++            household_id=principal.household_id,
++            subject_id=harness.child_id,
++            session_id=session_id,
++            turn_id=turn_id,
++        ),
++    )
++    (proposal_id,) = staged.memory_proposal_ids
++    return proposal_id
++
++
++def _accepted_producer(harness: Any) -> Any:
++    principal = harness.context.principal
++    session_id = getattr(harness, "owner_approval_action_session_id", None)
++    if session_id is None:
++        device_id, session_id = uuid4(), uuid4()
++        with owner_sync_connection(harness.custody, commit=True) as connection:
++            connection.exec_driver_sql(
++                "INSERT INTO devices "
++                "(id,household_id,kind,certificate_fingerprint,signing_public_key,"
++                "signing_key_id,last_sequence,paired_at,revoked_at) "
++                "VALUES(?,?,?,?,?,?,0,?,NULL)",
++                (
++                    str(device_id),
++                    str(principal.household_id),
++                    "reachy-mini",
++                    f"owner-approval-{device_id}",
++                    b"o" * 32,
++                    "owner-approval-action-test-v1",
++                    utc_storage(harness.clock.now()),
++                ),
++            )
++            connection.exec_driver_sql(
++                "INSERT INTO sessions "
++                "(id,household_id,device_id,state,speaker_subject_id,opened_at,"
++                "last_activity_at,closed_at) VALUES(?,?,?,'active',?,?,?,NULL)",
++                (
++                    str(session_id),
++                    str(principal.household_id),
++                    str(device_id),
++                    str(principal.subject_id),
++                    utc_storage(harness.clock.now()),
++                    utc_storage(harness.clock.now()),
++                ),
++            )
++        harness.owner_approval_action_session_id = session_id
++    return SimpleNamespace(
++        factory=harness.factory,
++        identity=harness.identity,
++        runtime=harness.actions,
++        clock=harness.clock,
++        household=principal.household_id,
++        actor=principal.subject_id,
++        session=session_id,
++    )
++
++
++async def _accepted_stage_action(harness: Any, kind: str) -> Any:
++    producer = _accepted_producer(harness)
++    async with owner_original(harness.factory) as uow:
++        try:
++            draft = await _stage_action_in_uow(
++                harness,
++                uow,
++                kind,
++                producer=producer,
++            )
++            await uow.commit()
++        except BaseException:
++            await uow.rollback()
++            raise
++    outcome = uow.transaction_outcome
++    assert outcome is not None and outcome.state == "committed"
++    assert outcome.exit_complete and uow.terminal_release_complete
++    return draft
++
++
+ def _history_keys(harness: Any) -> ApprovalHistoryVerificationKeys:
+     return ApprovalHistoryVerificationKeys(harness.keys.action_parameters)
+ 
+@@ -484,12 +859,20 @@
+         assert not any(word in sql for word in (" insert ", " update ", " delete ", " replace "))
+ 
+ 
++@pytest.mark.parametrize(
++    "lockout_case",
++    ["guest_identity_services_only_inputs"],
++    indirect=True,
++)
+ async def test_actual_staging_projects_all_five_kinds_and_exact_filters_and_cursor(
+-    migrated_database: Any,
++    lockout_case: Any,
+ ) -> None:
+-    async with _owner_memory_runtime(migrated_database) as h:
++    case = lockout_case
++
++    async def exercise() -> None:
++        h = await _accepted_owner_memory_harness(case)
+         for kind in ("identity_enrollment", "budget", "provider", "sensitive_change"):
+-            await _stage_action(h, kind)
++            await _accepted_stage_action(h, kind)
+ 
+         reader = _reader(h)
+         page = await reader.approvals(h.context, ApprovalFilter(limit=100))
+@@ -539,7 +922,11 @@
+                 now=h.clock.now(),
+             )
+             signed = evidence._open(
+-                await evidence._sealed(_producer(h), target.key.namespace, target.key.request_id)
++                await evidence._accepted_action_sealed(
++                    _accepted_producer(h),
++                    target.key.namespace,
++                    target.key.request_id,
++                )
+             )
+             assert (item.risk, item.sensitivity, item.storage_impact) == (
+                 signed.risk,
+@@ -612,7 +999,8 @@
+         assert approved.items == ()
+         known_risk = next(item.risk for item in page.items if item.risk != "unavailable")
+         selected_risk = await reader.approvals(
+-            h.context, ApprovalFilter(risk=known_risk, limit=100)
++            h.context,
++            ApprovalFilter(risk=known_risk, limit=100),
+         )
+         assert selected_risk.items
+         assert {item.risk for item in selected_risk.items} == {known_risk}
+@@ -635,7 +1023,8 @@
+             selected = await reader.approvals(h.context, ApprovalFilter(kind=kind, limit=100))
+             assert selected.items and {item.kind for item in selected.items} == {kind}
+         unavailable = await reader.approvals(
+-            h.context, ApprovalFilter(risk="unavailable", limit=100)
++            h.context,
++            ApprovalFilter(risk="unavailable", limit=100),
+         )
+         assert unavailable.items and all(item.risk == "unavailable" for item in unavailable.items)
+         unfiltered = await reader.approvals(h.context, ApprovalFilter(limit=100))
+@@ -646,12 +1035,23 @@
+                 ApprovalFilter(kind="provider", limit=1, cursor=first.next_cursor),
+             )
+ 
++    await lockout_support._canonical_await(case.factory, exercise())
++    require_owner_observation(case.custody)
+ 
+-async def test_identity_enrollment_create_and_cancellation_remain_distinct(
+-    migrated_database: Any,
++
++@pytest.mark.parametrize(
++    "lockout_case",
++    ["guest_identity_services_only_inputs"],
++    indirect=True,
++)
++async def test_identity_enrollment_create_and_cancellation_remain_distinct(
++    lockout_case: Any,
+ ) -> None:
+-    async with _owner_memory_runtime(migrated_database) as h:
+-        producer = _producer(h)
++    case = lockout_case
++
++    async def exercise() -> None:
++        h = await _accepted_owner_memory_harness(case)
++        producer = _accepted_producer(h)
+         context = evidence._context_for(producer)
+         create = IdentityActionDraft(
+             proposal_id=uuid4(),
+@@ -669,12 +1069,13 @@
+             expected_consent_receipt_id=h.consent.id,
+             reenrollment_days=365,
+         )
+-        await evidence._attach(producer, create, context)
++        await evidence._accepted_action_attach(producer, create, context)
+         await h.actions.action_proposals.stage(create, context)
+-        await _stage_action(h, "identity_enrollment")
++        await _accepted_stage_action(h, "identity_enrollment")
+ 
+         page = await _reader(h).approvals(
+-            h.context, ApprovalFilter(kind="identity_enrollment", limit=100)
++            h.context,
++            ApprovalFilter(kind="identity_enrollment", limit=100),
+         )
+ 
+         assert len(page.items) == 2
+@@ -682,6 +1083,9 @@
+             "approval.identity.enroll",
+             "approval.identity.cancel",
+         }
++
++    await lockout_support._canonical_await(case.factory, exercise())
++    require_owner_observation(case.custody)
+ 
+ 
+ @pytest.mark.parametrize("reject", (False, True))

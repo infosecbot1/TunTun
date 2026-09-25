@@ -1,0 +1,12 @@
+{
+  "sourceProposal": "f5a9532185fca56a4cf076c73ff2ffb034680331ad2e528d2025adcf8954bc8d",
+  "command": "PYTHONDONTWRITEBYTECODE=1 .venv/bin/python -B /private/tmp/tuntun-views-concurrency.dzudZp/model-consent.py",
+  "result": {
+    "chunk_id": "b0fbd8",
+    "wall_time_seconds": 0.391479833,
+    "exit_code": 0,
+    "original_token_count": 211,
+    "output": "PASS normal denial\nPASS unexpected return\nPASS unexpected operation\nPASS reader cancellation\nPASS entered wait failure\nPASS boundary patch failure\nPASS boundary PermissionError is not reader denial\nPASS controller cancellation during completion\nPASS expected denial plus proof failure\nPASS settlement PermissionError is not reader denial\nPASS unexpected operation plus proof failure\nPASS unexpected return plus proof failure\nPASS controller operation and proof failure\nPASS second interruption during settlement\nPASS settlement interruption without controller\nPASS operation plus settlement interruption\nPASS unresolved retained child\nPASS reader failure before entered\nPASS reader construction failure\nPASS entered timeout\nPASS: 20 exact-controller/actual-helper real-asyncio models; no native, canonical outer-timeout, or authority coverage\n"
+  },
+  "scope": "actual extracted controller/helpers with real asyncio and explicit model seams; no native/outercanonical/authority coverage"
+}

@@ -1,0 +1,189 @@
+{
+  "canonical_examples": {
+    "ApprovedMemory": "{\"approved_proposal_id\":\"00000000-0000-0000-0000-00000000012a\",\"audience\":\"subject_private\",\"content\":{\"category\":\"x\",\"key\":\"x\",\"kind\":\"preference\",\"strength_micros\":0,\"value\":\"x\"},\"household_id\":\"00000000-0000-0000-0000-000000000128\",\"memory_id\":\"00000000-0000-0000-0000-000000000127\",\"sensitivity\":\"public\",\"source_receipt_ids\":[\"00000000-0000-0000-0000-000000000126\"],\"subject_id\":\"00000000-0000-0000-0000-000000000129\",\"valid_until\":\"2026-08-27T00:00:00.000000Z\"}",
+    "DecideMemoryProposal": "{\"decision\":\"reject\",\"decision_parameter_commitment\":null,\"edited_content\":null,\"expected_version\":1,\"proposal_id\":\"00000000-0000-0000-0000-00000000012c\"}",
+    "EpisodicContent": "{\"event_summary\":\"x\",\"kind\":\"episodic\",\"occurred_at\":\"2026-08-27T00:00:00.000000Z\",\"participant_ids\":[]}",
+    "MemoryProposal": "{\"draft\":{\"audience\":\"subject_private\",\"claim_commitment\":{\"algorithm\":\"HMAC-SHA-256\",\"key_id\":\"fixture-v1\",\"value_b64\":\"AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=\"},\"confidence_micros\":0,\"content\":{\"category\":\"x\",\"key\":\"x\",\"kind\":\"preference\",\"strength_micros\":0,\"value\":\"x\"},\"expected_version\":null,\"expires_at\":\"2026-08-27T00:00:00.000000Z\",\"household_id\":\"00000000-0000-0000-0000-00000000012e\",\"idempotency_key\":\"00000000-0000-0000-0000-000000000132\",\"operation\":\"create\",\"proposal_id\":\"00000000-0000-0000-0000-00000000012d\",\"reason\":\"x\",\"schema_version\":\"1.0\",\"sensitivity\":\"public\",\"session_id\":\"00000000-0000-0000-0000-000000000130\",\"source_receipt_ids\":[\"00000000-0000-0000-0000-000000000136\"],\"subject_id\":\"00000000-0000-0000-0000-000000000135\",\"target_memory_id\":null,\"turn_id\":\"00000000-0000-0000-0000-000000000131\"},\"status\":\"pending\"}",
+    "MemoryProposalDraft": "{\"audience\":null,\"claim_commitment\":{\"algorithm\":\"HMAC-SHA-256\",\"key_id\":\"fixture-v1\",\"value_b64\":\"AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=\"},\"confidence_micros\":0,\"content\":null,\"expected_version\":1,\"expires_at\":\"2026-08-27T00:00:00.000000Z\",\"household_id\":\"00000000-0000-0000-0000-00000000014b\",\"idempotency_key\":\"00000000-0000-0000-0000-00000000014f\",\"operation\":\"delete\",\"proposal_id\":\"00000000-0000-0000-0000-00000000014a\",\"reason\":\"x\",\"schema_version\":\"1.0\",\"sensitivity\":\"public\",\"session_id\":\"00000000-0000-0000-0000-00000000014d\",\"source_receipt_ids\":[\"00000000-0000-0000-0000-000000000153\"],\"subject_id\":\"00000000-0000-0000-0000-000000000152\",\"target_memory_id\":\"00000000-0000-0000-0000-000000000154\",\"turn_id\":\"00000000-0000-0000-0000-00000000014e\"}",
+    "MemoryQuery": "{\"household_id\":\"00000000-0000-0000-0000-00000000015d\",\"kinds\":[\"working\"],\"limit\":6,\"maximum_sensitivity\":\"public\",\"subject_id\":\"00000000-0000-0000-0000-00000000015e\"}",
+    "MemoryReadContext": "{\"actor_subject_id\":\"00000000-0000-0000-0000-000000000160\",\"household_id\":\"00000000-0000-0000-0000-00000000015f\"}",
+    "MemoryRecord": "{\"audience\":\"subject_private\",\"content\":{\"category\":\"x\",\"key\":\"x\",\"kind\":\"preference\",\"strength_micros\":0,\"value\":\"x\"},\"household_id\":\"00000000-0000-0000-0000-000000000164\",\"memory_id\":\"00000000-0000-0000-0000-000000000163\",\"sensitivity\":\"public\",\"subject_id\":\"00000000-0000-0000-0000-000000000165\",\"valid_until\":\"2026-08-27T00:00:00.000000Z\",\"version\":1}",
+    "PolicyContent": "{\"key\":\"x\",\"kind\":\"policy\",\"value\":\"x\"}",
+    "PreferenceContent": "{\"category\":\"x\",\"key\":\"x\",\"kind\":\"preference\",\"strength_micros\":0,\"value\":\"x\"}",
+    "ProceduralContent": "{\"kind\":\"procedural\",\"name\":\"x\",\"steps\":[\"x\"],\"tool_label\":null}",
+    "ProposalContext": "{\"actor_subject_id\":\"00000000-0000-0000-0000-00000000016a\",\"household_id\":\"00000000-0000-0000-0000-000000000166\",\"session_id\":\"00000000-0000-0000-0000-000000000168\",\"subject_id\":\"00000000-0000-0000-0000-000000000167\",\"turn_id\":\"00000000-0000-0000-0000-000000000169\"}",
+    "RelationalContent": "{\"kind\":\"relational\",\"note\":null,\"object_subject_id\":\"00000000-0000-0000-0000-00000000016c\",\"relation\":\"x\",\"subject_id\":\"00000000-0000-0000-0000-00000000016b\"}",
+    "SemanticContent": "{\"kind\":\"semantic\",\"object\":\"x\",\"predicate\":\"x\",\"subject\":\"x\"}",
+    "WorkingContent": "{\"kind\":\"working\",\"state_summary\":\"x\",\"unresolved_intents\":[]}"
+  },
+  "examples": {
+    "ApprovedMemory": {
+      "approved_proposal_id": "00000000-0000-0000-0000-00000000012a",
+      "audience": "subject_private",
+      "content": {
+        "category": "x",
+        "key": "x",
+        "kind": "preference",
+        "strength_micros": 0,
+        "value": "x"
+      },
+      "household_id": "00000000-0000-0000-0000-000000000128",
+      "memory_id": "00000000-0000-0000-0000-000000000127",
+      "sensitivity": "public",
+      "source_receipt_ids": [
+        "00000000-0000-0000-0000-000000000126"
+      ],
+      "subject_id": "00000000-0000-0000-0000-000000000129",
+      "valid_until": "2026-08-27T00:00:00Z"
+    },
+    "DecideMemoryProposal": {
+      "decision": "reject",
+      "decision_parameter_commitment": null,
+      "edited_content": null,
+      "expected_version": 1,
+      "proposal_id": "00000000-0000-0000-0000-00000000012c"
+    },
+    "EpisodicContent": {
+      "event_summary": "x",
+      "kind": "episodic",
+      "occurred_at": "2026-08-27T00:00:00Z",
+      "participant_ids": []
+    },
+    "MemoryProposal": {
+      "draft": {
+        "audience": "subject_private",
+        "claim_commitment": {
+          "algorithm": "HMAC-SHA-256",
+          "key_id": "fixture-v1",
+          "value_b64": "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA="
+        },
+        "confidence_micros": 0,
+        "content": {
+          "category": "x",
+          "key": "x",
+          "kind": "preference",
+          "strength_micros": 0,
+          "value": "x"
+        },
+        "expected_version": null,
+        "expires_at": "2026-08-27T00:00:00Z",
+        "household_id": "00000000-0000-0000-0000-00000000012e",
+        "idempotency_key": "00000000-0000-0000-0000-000000000132",
+        "operation": "create",
+        "proposal_id": "00000000-0000-0000-0000-00000000012d",
+        "reason": "x",
+        "schema_version": "1.0",
+        "sensitivity": "public",
+        "session_id": "00000000-0000-0000-0000-000000000130",
+        "source_receipt_ids": [
+          "00000000-0000-0000-0000-000000000136"
+        ],
+        "subject_id": "00000000-0000-0000-0000-000000000135",
+        "target_memory_id": null,
+        "turn_id": "00000000-0000-0000-0000-000000000131"
+      },
+      "status": "pending"
+    },
+    "MemoryProposalDraft": {
+      "audience": null,
+      "claim_commitment": {
+        "algorithm": "HMAC-SHA-256",
+        "key_id": "fixture-v1",
+        "value_b64": "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA="
+      },
+      "confidence_micros": 0,
+      "content": null,
+      "expected_version": 1,
+      "expires_at": "2026-08-27T00:00:00Z",
+      "household_id": "00000000-0000-0000-0000-00000000014b",
+      "idempotency_key": "00000000-0000-0000-0000-00000000014f",
+      "operation": "delete",
+      "proposal_id": "00000000-0000-0000-0000-00000000014a",
+      "reason": "x",
+      "schema_version": "1.0",
+      "sensitivity": "public",
+      "session_id": "00000000-0000-0000-0000-00000000014d",
+      "source_receipt_ids": [
+        "00000000-0000-0000-0000-000000000153"
+      ],
+      "subject_id": "00000000-0000-0000-0000-000000000152",
+      "target_memory_id": "00000000-0000-0000-0000-000000000154",
+      "turn_id": "00000000-0000-0000-0000-00000000014e"
+    },
+    "MemoryQuery": {
+      "household_id": "00000000-0000-0000-0000-00000000015d",
+      "kinds": [
+        "working"
+      ],
+      "limit": 6,
+      "maximum_sensitivity": "public",
+      "subject_id": "00000000-0000-0000-0000-00000000015e"
+    },
+    "MemoryReadContext": {
+      "actor_subject_id": "00000000-0000-0000-0000-000000000160",
+      "household_id": "00000000-0000-0000-0000-00000000015f"
+    },
+    "MemoryRecord": {
+      "audience": "subject_private",
+      "content": {
+        "category": "x",
+        "key": "x",
+        "kind": "preference",
+        "strength_micros": 0,
+        "value": "x"
+      },
+      "household_id": "00000000-0000-0000-0000-000000000164",
+      "memory_id": "00000000-0000-0000-0000-000000000163",
+      "sensitivity": "public",
+      "subject_id": "00000000-0000-0000-0000-000000000165",
+      "valid_until": "2026-08-27T00:00:00Z",
+      "version": 1
+    },
+    "PolicyContent": {
+      "key": "x",
+      "kind": "policy",
+      "value": "x"
+    },
+    "PreferenceContent": {
+      "category": "x",
+      "key": "x",
+      "kind": "preference",
+      "strength_micros": 0,
+      "value": "x"
+    },
+    "ProceduralContent": {
+      "kind": "procedural",
+      "name": "x",
+      "steps": [
+        "x"
+      ],
+      "tool_label": null
+    },
+    "ProposalContext": {
+      "actor_subject_id": "00000000-0000-0000-0000-00000000016a",
+      "household_id": "00000000-0000-0000-0000-000000000166",
+      "session_id": "00000000-0000-0000-0000-000000000168",
+      "subject_id": "00000000-0000-0000-0000-000000000167",
+      "turn_id": "00000000-0000-0000-0000-000000000169"
+    },
+    "RelationalContent": {
+      "kind": "relational",
+      "note": null,
+      "object_subject_id": "00000000-0000-0000-0000-00000000016c",
+      "relation": "x",
+      "subject_id": "00000000-0000-0000-0000-00000000016b"
+    },
+    "SemanticContent": {
+      "kind": "semantic",
+      "object": "x",
+      "predicate": "x",
+      "subject": "x"
+    },
+    "WorkingContent": {
+      "kind": "working",
+      "state_summary": "x",
+      "unresolved_intents": []
+    }
+  },
+  "schema_version": "1.0"
+}

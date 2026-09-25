@@ -1,0 +1,54 @@
+[
+  {
+    "path": "apps/core/src/tuntun_core/bootstrap/owner_provider_budget_sources.py",
+    "sha256": "5b4d9a077270441c8b7b9cc8ccc21c1b26601c25c27189f8c6deeec4fbbff8e9"
+  },
+  {
+    "path": "apps/core/src/tuntun_core/bootstrap/container.py",
+    "sha256": "9f4d450be4adc2482163be4a7feb347149450d849d3ed35d6d43f8dfc032213e"
+  },
+  {
+    "path": "apps/core/src/tuntun_core/bootstrap/owner_mutations.py",
+    "sha256": "102973a8762206af3714aec963a3b53678fa0f1db2cf67ae64b8ef7315313331"
+  },
+  {
+    "path": "apps/core/src/tuntun_core/bootstrap/owner_read_views.py",
+    "sha256": "f659a4a7b2f8ea8b3f85dc24086fd287a1d879969ae6c90b40614ebd6f3ee964"
+  },
+  {
+    "path": "tests/unit/api/test_owner_provider_budget_sources.py",
+    "sha256": "99bcc754a1bd97dc46d3edfbf8774e7c0717a017f3089c58bc9da1d26eb84776"
+  },
+  {
+    "path": "tests/unit/api/test_owner_read_composition.py",
+    "sha256": "d8876656e5bc2b492f0beaf7123caed5a1de8826b562e1bb9a2e44f596b85239"
+  },
+  {
+    "path": "tests/unit/api/test_owner_profile_composition.py",
+    "sha256": "011794ff13af905351c03b0a640618b1502da97d95acfb0232131c09fa537ba5"
+  },
+  {
+    "path": "tests/integration/providers/test_gateway_runtime_wiring.py",
+    "sha256": "ce84c4292003edf74f49d1b8bb4c331a96be86d974314d8c5ab75dbc36382b36"
+  },
+  {
+    "path": "tests/integration/storage/test_owner_profile_results.py",
+    "sha256": "9065fd168a74f241e526cd5f4db5f46033de7642a843bd423699831330a0c35d"
+  },
+  {
+    "path": "tests/integration/storage/test_owner_memory_mutations.py",
+    "sha256": "effb2dbd8a8d50d2931a54fc56df9cb3bb6158e78b6f04d869c8db8bf8b601d7"
+  },
+  {
+    "path": "tests/integration/storage/test_owner_profile_mutations.py",
+    "sha256": "0ca053e38d2b195a74de30299cf36b44a32adb6bc318ec43e45d6cd3f54319db"
+  },
+  {
+    "path": "tests/integration/storage/test_owner_read_runtime.py",
+    "sha256": "ca49bcf92f0dba09e13276fbeda575c974abc090b3c0196e07a99da1ccf1be4c"
+  },
+  {
+    "path": "tests/integration/test_owner_provider_budget_http.py",
+    "sha256": "2223a83cce024ca55d29ee4e55913e9a8aba1170a31c48acbcfeaaac32075e36"
+  }
+]

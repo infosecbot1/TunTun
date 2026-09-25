@@ -1,0 +1,2648 @@
+# Durable face-liveness scoped review v1
+
+Base HEAD and current HEAD: f779ee813929fdcf142d4adc681d2704c83f3a09 (no commits).
+Changes remain uncommitted. Tracked file delta is against preserved pre-task snapshots at /private/tmp/tuntun-durable-liveness-before.TZRKZU, including the already accepted prior transaction repair. New files are compared with /dev/null. This package contains only this task's seven source/test/governance files, with full surrounding context; unrelated dirty changes are excluded.
+
+Files:
+- apps/core/src/tuntun_core/services/identity/face_liveness.py
+- tests/unit/identity/test_face_liveness.py
+- docs/privacy/biometric-model-governance.md
+- apps/core/src/tuntun_core/adapters/sqlcipher/face_liveness_crypto.py
+- apps/core/src/tuntun_core/adapters/sqlcipher/face_liveness.py
+- apps/core/src/tuntun_core/bootstrap/face_liveness.py
+- tests/integration/storage/test_durable_face_liveness.py
+
+diff --git a/private/tmp/tuntun-durable-liveness-before.TZRKZU/face_liveness.py b/apps/core/src/tuntun_core/services/identity/face_liveness.py
+index 0603c1b..0ba3136 100644
+--- a/private/tmp/tuntun-durable-liveness-before.TZRKZU/face_liveness.py
++++ b/apps/core/src/tuntun_core/services/identity/face_liveness.py
+@@ -1,372 +1,393 @@
+ from __future__ import annotations
+ 
++import hmac
+ from collections.abc import Sequence
+ from contextlib import AbstractAsyncContextManager
+ from dataclasses import dataclass
+ from datetime import datetime, timedelta
+ from typing import Literal, Protocol, cast
+ from uuid import UUID
+ 
+ from tuntun_contracts.actions import ActionBinding
+ 
+ FACE_LIVENESS_STEPS = ("blink", "left", "right")
+ FACE_LIVENESS_SECONDS = 10
+ FACE_CHALLENGE_KIND = "face_liveness_v1"
+ MAX_LIVENESS_OBSERVATIONS = 32
+ MAX_LIVENESS_OBSERVATION_CHARS = 32
+ FaceChallengeState = Literal["open", "succeeded", "failed"]
+ 
+ 
+ @dataclass(frozen=True, slots=True)
+ class LivenessAcceptance:
+     model_manifest_accepted: bool
+     calibration_passed: bool
+     printed_face_passed: bool
+     screen_face_passed: bool
+     injected_frame_passed: bool
+     two_step_liveness_passed: bool
+ 
+     @property
+     def accepted(self) -> bool:
+         return all(
+             (
+                 self.model_manifest_accepted,
+                 self.calibration_passed,
+                 self.printed_face_passed,
+                 self.screen_face_passed,
+                 self.injected_frame_passed,
+                 self.two_step_liveness_passed,
+             )
+         )
+ 
+ 
+ @dataclass(frozen=True, slots=True)
+ class LivenessEvidence:
+     accepted: bool
+     challenge_id: UUID
+     binding: ActionBinding
+     observations: tuple[str, ...]
+     observed_at: datetime
+     expires_at: datetime
+ 
+ 
+ @dataclass(frozen=True, slots=True)
+ class FaceChallenge:
+     id: UUID
+     kind: str
+     binding: ActionBinding
+     steps: tuple[str, str]
+     state: FaceChallengeState
+     issued_at: datetime
+     expires_at: datetime
+     snapshot_commitment: bytes
+     consumed_at: datetime | None = None
+ 
+     def __post_init__(self) -> None:
+         _validate_challenge_fields(
+             challenge_id=self.id,
+             kind=self.kind,
+             binding=self.binding,
+             steps=self.steps,
+             issued_at=self.issued_at,
+             expires_at=self.expires_at,
+             snapshot_commitment=self.snapshot_commitment,
+             state=self.state,
+             consumed_at=self.consumed_at,
+         )
+ 
+     def with_state(self, state: FaceChallengeState, consumed_at: datetime) -> FaceChallenge:
+         return FaceChallenge(
+             id=self.id,
+             kind=self.kind,
+             binding=self.binding,
+             steps=self.steps,
+             state=state,
+             issued_at=self.issued_at,
+             expires_at=self.expires_at,
+             snapshot_commitment=self.snapshot_commitment,
+             consumed_at=consumed_at,
+         )
+ 
+ 
+ @dataclass(frozen=True, slots=True)
+ class FaceChallengeSnapshot:
+     id: UUID
+     kind: str
+     binding: ActionBinding
+     steps: tuple[str, str]
+     issued_at: datetime
+     expires_at: datetime
+     snapshot_commitment: bytes
+ 
+     def __post_init__(self) -> None:
+         _validate_challenge_fields(
+             challenge_id=self.id,
+             kind=self.kind,
+             binding=self.binding,
+             steps=self.steps,
+             issued_at=self.issued_at,
+             expires_at=self.expires_at,
+             snapshot_commitment=self.snapshot_commitment,
+             state="open",
+             consumed_at=None,
+         )
+ 
+     @classmethod
+     def from_challenge(cls, challenge: FaceChallenge) -> FaceChallengeSnapshot:
+         if challenge.state != "open":
+             raise ValueError("face_challenge_invalid")
+         return cls(
+             id=challenge.id,
+             kind=challenge.kind,
+             binding=challenge.binding,
+             steps=challenge.steps,
+             issued_at=challenge.issued_at,
+             expires_at=challenge.expires_at,
+             snapshot_commitment=challenge.snapshot_commitment,
+         )
+ 
+ 
++class FaceChallengeBindingMismatch(PermissionError):
++    """Authenticated challenge metadata does not match the supplied binding."""
++
++
+ class FaceChallengeRepositoryPort(Protocol):
+     async def create(
+         self,
+         *,
+         kind: str,
+         binding: ActionBinding,
+-        steps: tuple[str, str],
+         issued_at: datetime,
+         expires_at: datetime,
+     ) -> FaceChallenge: ...
+ 
+     async def get_open_snapshot(
+-        self, challenge_id: UUID, now: datetime
++        self, challenge_id: UUID, binding: ActionBinding, now: datetime
+     ) -> FaceChallengeSnapshot: ...
+ 
+-    async def lock_open(self, challenge_id: UUID, now: datetime) -> FaceChallenge: ...
++    async def lock_open(
++        self, challenge_id: UUID, binding: ActionBinding, now: datetime
++    ) -> FaceChallenge: ...
+ 
+-    async def consume_success(self, challenge_id: UUID, now: datetime) -> None: ...
++    async def consume_success(
++        self,
++        challenge_id: UUID,
++        binding: ActionBinding,
++        now: datetime,
++        *,
++        expected_snapshot_commitment: bytes,
++    ) -> None: ...
+ 
+     async def consume_failed(self, challenge_id: UUID, reason: str, now: datetime) -> None: ...
+ 
+ 
+-class FaceStepGeneratorPort(Protocol):
+-    def two_distinct(self, allowed: Sequence[str]) -> tuple[str, str]: ...
+-
+-
+ class LandmarkClassifierPort(Protocol):
+     def classify_ordered_steps(self, observations: Sequence[str]) -> tuple[str, ...]: ...
+ 
+ 
+ class ClockPort(Protocol):
+     def now(self) -> datetime: ...
+ 
+ 
+ class FaceLivenessUnitOfWorkPort(Protocol):
+     identity_challenges: FaceChallengeRepositoryPort
+ 
+     async def commit(self) -> None: ...
+ 
+ 
+ class FaceLivenessUnitOfWorkFactoryPort(Protocol):
+     def __call__(self) -> AbstractAsyncContextManager[FaceLivenessUnitOfWorkPort]: ...
+ 
+ 
+ class FaceLivenessService:
+     def __init__(
+         self,
+         uow_factory: FaceLivenessUnitOfWorkFactoryPort,
+         landmark_model: LandmarkClassifierPort,
+-        step_generator: FaceStepGeneratorPort,
+         clock: ClockPort,
+     ) -> None:
+         self._uow_factory = uow_factory
+         self._landmarks = landmark_model
+-        self._steps = step_generator
+         self._clock = _require_clock(clock)
+ 
+     async def start(self, binding: ActionBinding, *, now: datetime) -> FaceChallenge:
+         del now
+-        issued_at = self._trusted_now()
+-        steps = self._steps.two_distinct(FACE_LIVENESS_STEPS)
+-        _require_two_distinct_steps(steps)
+         async with self._uow_factory() as uow:
++            issued_at = self._trusted_now()
+             challenges = _require_challenge_repository(uow)
+             challenge = await challenges.create(
+                 kind=FACE_CHALLENGE_KIND,
+                 binding=binding,
+-                steps=steps,
+                 issued_at=issued_at,
+                 expires_at=issued_at + timedelta(seconds=FACE_LIVENESS_SECONDS),
+             )
+             await uow.commit()
+             return challenge
+ 
+     async def verify(
+         self,
+         challenge_id: UUID,
+         binding: ActionBinding,
+         observations: Sequence[str],
+         now: datetime,
+     ) -> LivenessEvidence:
+         del now
+-        read_now = self._trusted_now()
+-        async with self._uow_factory() as read_uow:
+-            read_challenges = _require_challenge_repository(read_uow)
+-            snapshot = await read_challenges.get_open_snapshot(challenge_id, read_now)
+-
+-        if snapshot.binding != binding:
++        try:
++            async with self._uow_factory() as read_uow:
++                read_now = self._trusted_now()
++                read_challenges = _require_challenge_repository(read_uow)
++                snapshot = await read_challenges.get_open_snapshot(
++                    challenge_id,
++                    binding,
++                    read_now,
++                )
++        except FaceChallengeBindingMismatch:
+             await self._consume_failed(challenge_id, "face_challenge_binding")
+-            raise PermissionError("face_challenge_binding")
++            raise PermissionError("face_challenge_binding") from None
+         if read_now >= snapshot.expires_at:
+             await self._consume_failed(challenge_id, "face_challenge_expired")
+             raise PermissionError("face_challenge_expired")
+ 
+         bounded_observations = _canonical_liveness_observations(observations)
+         observed = self._landmarks.classify_ordered_steps(bounded_observations)
+ 
+         async with self._uow_factory() as uow:
+             final_now = self._trusted_now()
+             challenges = _require_challenge_repository(uow)
+-            challenge = await challenges.lock_open(challenge_id, final_now)
+-            if (
+-                challenge.binding != binding
+-                or challenge.snapshot_commitment != snapshot.snapshot_commitment
++            try:
++                challenge = await challenges.lock_open(challenge_id, binding, final_now)
++            except FaceChallengeBindingMismatch:
++                await challenges.consume_failed(
++                    challenge_id,
++                    "face_challenge_changed",
++                    final_now,
++                )
++                await uow.commit()
++                raise PermissionError("face_challenge_changed") from None
++            if challenge.binding != binding or not hmac.compare_digest(
++                challenge.snapshot_commitment,
++                snapshot.snapshot_commitment,
+             ):
+                 await challenges.consume_failed(challenge.id, "face_challenge_changed", final_now)
+                 await uow.commit()
+                 raise PermissionError("face_challenge_changed")
+             if final_now >= challenge.expires_at:
+                 await challenges.consume_failed(challenge.id, "face_challenge_expired", final_now)
+                 await uow.commit()
+                 raise PermissionError("face_challenge_expired")
+             if observed != challenge.steps:
+                 await challenges.consume_failed(challenge.id, "face_challenge_sequence", final_now)
+                 await uow.commit()
+                 raise PermissionError("face_challenge_sequence")
+ 
+-            await challenges.consume_success(challenge.id, final_now)
++            await challenges.consume_success(
++                challenge.id,
++                binding,
++                final_now,
++                expected_snapshot_commitment=snapshot.snapshot_commitment,
++            )
+             await uow.commit()
+             return LivenessEvidence(
+                 accepted=True,
+                 challenge_id=challenge.id,
+                 binding=binding,
+                 observations=observed,
+                 observed_at=final_now,
+                 expires_at=min(
+                     challenge.expires_at,
+                     final_now + timedelta(seconds=FACE_LIVENESS_SECONDS),
+                 ),
+             )
+ 
+     async def _consume_failed(self, challenge_id: UUID, reason: str) -> None:
+         async with self._uow_factory() as uow:
+             failure_now = self._trusted_now()
+             challenges = _require_challenge_repository(uow)
+-            challenge = await challenges.lock_open(challenge_id, failure_now)
+-            await challenges.consume_failed(challenge.id, reason, failure_now)
++            await challenges.consume_failed(challenge_id, reason, failure_now)
+             await uow.commit()
+ 
+     def _trusted_now(self) -> datetime:
+         value = self._clock.now()
+         return _aware_datetime(value)
+ 
+ 
+ def _require_challenge_repository(uow: object) -> FaceChallengeRepositoryPort:
+     repository = getattr(uow, "identity_challenges", None)
+     required = (
+         getattr(repository, "create", None),
+         getattr(repository, "get_open_snapshot", None),
+         getattr(repository, "lock_open", None),
+         getattr(repository, "consume_success", None),
+         getattr(repository, "consume_failed", None),
+     )
+     if repository is None or any(not callable(item) for item in required):
+         raise RuntimeError("face_challenge_repository_missing")
+     return cast(FaceChallengeRepositoryPort, repository)
+ 
+ 
+ def _require_clock(clock: object) -> ClockPort:
+     now = getattr(clock, "now", None)
+     if not callable(now):
+         raise TypeError("face_clock_required")
+     return cast(ClockPort, clock)
+ 
+ 
+ def _require_two_distinct_steps(steps: tuple[str, str]) -> None:
+     allowed = set(FACE_LIVENESS_STEPS)
+     if (
+         type(steps) is not tuple
+         or len(steps) != 2
+         or steps[0] == steps[1]
+         or any(type(step) is not str or step not in allowed for step in steps)
+     ):
+         raise ValueError("face_challenge_steps_distinct")
+ 
+ 
+ def _canonical_liveness_observations(observations: Sequence[str]) -> tuple[str, ...]:
+     items: list[str] = []
+     for item in observations:
+         if len(items) >= MAX_LIVENESS_OBSERVATIONS:
+             raise ValueError("face_liveness_observation_bounds")
+         if (
+             type(item) is not str
+             or not 1 <= len(item) <= MAX_LIVENESS_OBSERVATION_CHARS
+             or item not in FACE_LIVENESS_STEPS
+         ):
+             raise ValueError("face_liveness_observation_bounds")
+         items.append(item)
+     if not items:
+         raise ValueError("face_liveness_observation_bounds")
+     return tuple(items)
+ 
+ 
+ def _validate_challenge_fields(
+     *,
+     challenge_id: UUID,
+     kind: str,
+     binding: ActionBinding,
+     steps: tuple[str, str],
+     issued_at: datetime,
+     expires_at: datetime,
+     snapshot_commitment: bytes,
+     state: str,
+     consumed_at: datetime | None,
+ ) -> None:
+     if (
+         type(challenge_id) is not UUID
+         or type(kind) is not str
+         or kind != FACE_CHALLENGE_KIND
+         or type(binding) is not ActionBinding
+         or type(state) is not str
+         or state not in {"open", "succeeded", "failed"}
+         or type(snapshot_commitment) is not bytes
+         or len(snapshot_commitment) != 32
+         or not _is_aware(issued_at)
+         or not _is_aware(expires_at)
+         or not issued_at < expires_at <= issued_at + timedelta(seconds=FACE_LIVENESS_SECONDS)
+     ):
+         raise ValueError("face_challenge_invalid")
+     try:
+         _require_two_distinct_steps(steps)
+     except ValueError as exc:
+         raise ValueError("face_challenge_invalid") from exc
+     if state == "open":
+         if consumed_at is not None:
+             raise ValueError("face_challenge_invalid")
+         return
+     if consumed_at is None or not _is_aware(consumed_at):
+         raise ValueError("face_challenge_invalid")
+     if consumed_at < issued_at:
+         raise ValueError("face_challenge_invalid")
+     if state == "succeeded" and consumed_at >= expires_at:
+         raise ValueError("face_challenge_invalid")
+ 
+ 
+ def _aware_datetime(value: datetime) -> datetime:
+     if not _is_aware(value):
+         raise ValueError("face_challenge_invalid")
+     return value
+ 
+ 
+ def _is_aware(value: datetime | None) -> bool:
+     return type(value) is datetime and value.tzinfo is not None and value.utcoffset() is not None
+
+diff --git a/private/tmp/tuntun-durable-liveness-before.TZRKZU/test_face_liveness.py b/tests/unit/identity/test_face_liveness.py
+index 51d9170..21750ee 100644
+--- a/private/tmp/tuntun-durable-liveness-before.TZRKZU/test_face_liveness.py
++++ b/tests/unit/identity/test_face_liveness.py
+@@ -1,594 +1,643 @@
+ # mypy: disable-error-code="no-untyped-def"
+ from __future__ import annotations
+ 
+ import asyncio
+ import hashlib
+ from collections.abc import AsyncIterator, Sequence
+ from contextlib import asynccontextmanager
+ from datetime import UTC, datetime, timedelta
+ from typing import cast
+ from uuid import UUID, uuid4
+ 
+ import pytest
+ from tuntun_contracts.actions import ActionBinding
+ from tuntun_contracts.base import Commitment, canonical_bytes, canonical_mapping_bytes
+ from tuntun_core.services.identity.face_liveness import (
+     FACE_LIVENESS_SECONDS,
+     FaceChallenge,
++    FaceChallengeBindingMismatch,
+     FaceChallengeSnapshot,
+     FaceLivenessService,
+     FaceLivenessUnitOfWorkFactoryPort,
+ )
+ 
+ NOW = datetime(2026, 8, 27, 8, 45, tzinfo=UTC)
+ COMMITMENT = b"c" * 32
+ 
+ 
+ def binding(*, session_id: UUID | None = None, subject_id: UUID | None = None) -> ActionBinding:
+     return ActionBinding(
+         household_id=UUID("11111111-1111-4111-8111-111111111111"),
+         proposal_id=UUID("22222222-2222-4222-8222-222222222222"),
+         turn_id=UUID("33333333-3333-4333-8333-333333333333"),
+         idempotency_key=UUID("44444444-4444-4444-8444-444444444444"),
+         action_name="identity.face_liveness",
+         resource_type="identity",
+         resource_id=subject_id,
+         parameter_commitment=Commitment(
+             algorithm="HMAC-SHA-256",
+             key_id="test-key-v1",
+             value_b64="A" * 43 + "=",
+         ),
+         policy_version="phase1-v1",
+         session_id=session_id or UUID("55555555-5555-4555-8555-555555555555"),
+         subject_id=subject_id,
+     )
+ 
+ 
+ class SequenceSteps:
+     def __init__(self, *values: tuple[str, str]) -> None:
+         self._values = list(values)
+ 
+     def two_distinct(self, allowed: Sequence[str]) -> tuple[str, str]:
+         del allowed
+         if not self._values:
+             return ("blink", "left")
+         return self._values.pop(0)
+ 
+ 
+ class Landmarks:
+     def __init__(self) -> None:
+         self.calls = 0
+ 
+     def classify_ordered_steps(self, observations: Sequence[str]) -> tuple[str, ...]:
+         self.calls += 1
+         return tuple(observations)
+ 
+ 
+ class Clock:
+     def __init__(self, *values: datetime) -> None:
+         self._values = list(values)
+ 
+     def now(self) -> datetime:
+         if self._values:
+             return self._values.pop(0)
+         return NOW
+ 
+ 
+ class ChallengeRepository:
+-    def __init__(self) -> None:
++    def __init__(self, steps: SequenceSteps | None = None) -> None:
+         self.challenges: dict[UUID, FaceChallenge] = {}
+         self.failures: dict[UUID, str] = {}
+         self.successes = 0
++        self.steps = steps or SequenceSteps()
+ 
+     async def create(
+         self,
+         *,
+         kind: str,
+         binding: ActionBinding,
+-        steps: tuple[str, str],
+         issued_at: datetime,
+         expires_at: datetime,
+     ) -> FaceChallenge:
+         challenge_id = uuid4()
++        steps = self.steps.two_distinct(("blink", "left", "right"))
++        if (
++            type(steps) is not tuple
++            or len(steps) != 2
++            or steps[0] == steps[1]
++            or any(step not in {"blink", "left", "right"} for step in steps)
++        ):
++            raise ValueError("face_challenge_steps_distinct")
+         challenge = FaceChallenge(
+             id=challenge_id,
+             kind=kind,
+             binding=binding,
+             steps=steps,
+             state="open",
+             issued_at=issued_at,
+             expires_at=expires_at,
+             snapshot_commitment=snapshot_commitment(
+                 challenge_id=challenge_id,
+                 kind=kind,
+                 binding=binding,
+                 steps=steps,
+                 issued_at=issued_at,
+                 expires_at=expires_at,
+             ),
+         )
+         self.challenges[challenge.id] = challenge
+         return challenge
+ 
+-    async def get_open_snapshot(self, challenge_id: UUID, now: datetime) -> FaceChallengeSnapshot:
+-        challenge = await self.lock_open(challenge_id, now)
++    async def get_open_snapshot(
++        self, challenge_id: UUID, supplied_binding: ActionBinding, now: datetime
++    ) -> FaceChallengeSnapshot:
++        challenge = await self.lock_open(challenge_id, supplied_binding, now)
+         return FaceChallengeSnapshot.from_challenge(challenge)
+ 
+-    async def lock_open(self, challenge_id: UUID, now: datetime) -> FaceChallenge:
++    async def lock_open(
++        self, challenge_id: UUID, supplied_binding: ActionBinding, now: datetime
++    ) -> FaceChallenge:
+         del now
+         challenge = self.challenges[challenge_id]
+         if challenge.state != "open":
+             raise PermissionError("face_challenge_consumed")
++        if challenge.binding != supplied_binding:
++            raise FaceChallengeBindingMismatch("face_challenge_binding")
+         return challenge
+ 
+-    async def consume_success(self, challenge_id: UUID, now: datetime) -> None:
++    async def consume_success(
++        self,
++        challenge_id: UUID,
++        supplied_binding: ActionBinding,
++        now: datetime,
++        *,
++        expected_snapshot_commitment: bytes,
++    ) -> None:
+         challenge = self.challenges[challenge_id]
+         if challenge.state != "open":
+             raise PermissionError("face_challenge_consumed")
++        if (
++            challenge.binding != supplied_binding
++            or challenge.snapshot_commitment != expected_snapshot_commitment
++        ):
++            raise PermissionError("face_challenge_changed")
+         self.successes += 1
+         self.challenges[challenge_id] = challenge.with_state("succeeded", now)
+ 
+     async def consume_failed(self, challenge_id: UUID, reason: str, now: datetime) -> None:
+         challenge = self.challenges[challenge_id]
+         if challenge.state != "open":
+             raise PermissionError("face_challenge_consumed")
+         self.failures[challenge_id] = reason
+         self.challenges[challenge_id] = challenge.with_state("failed", now)
+ 
+ 
+ class ChallengeUow:
+     def __init__(self, repository: ChallengeRepository) -> None:
+         self.identity_challenges = repository
+         self.commits = 0
+ 
+     async def __aenter__(self) -> ChallengeUow:
+         return self
+ 
+     async def __aexit__(self, exc_type: object, exc: object, tb: object) -> None:
+         return None
+ 
+     async def commit(self) -> None:
+         self.commits += 1
+ 
+ 
+ class ChallengeUowFactory:
+     def __init__(self, repository: ChallengeRepository) -> None:
+         self.repository = repository
+         self.uows: list[ChallengeUow] = []
+ 
+     def __call__(self) -> ChallengeUow:
+         uow = ChallengeUow(self.repository)
+         self.uows.append(uow)
+         return uow
+ 
+ 
+ def service(
+     repository: ChallengeRepository,
+     steps: SequenceSteps | None = None,
+     clock: Clock | None = None,
+     landmarks: Landmarks | None = None,
+ ) -> FaceLivenessService:
++    repository.steps = steps or SequenceSteps()
+     return FaceLivenessService(
+         cast(FaceLivenessUnitOfWorkFactoryPort, ChallengeUowFactory(repository)),
+         landmarks or Landmarks(),
+-        steps or SequenceSteps(),
+         clock or Clock(NOW),
+     )
+ 
+ 
+ def test_face_liveness_requires_trusted_clock() -> None:
+     factory = cast(FaceLivenessUnitOfWorkFactoryPort, ChallengeUowFactory(ChallengeRepository()))
+     with pytest.raises(TypeError):
+-        FaceLivenessService(factory, Landmarks(), SequenceSteps())  # type: ignore[call-arg]
++        FaceLivenessService(factory, Landmarks())  # type: ignore[call-arg]
+     with pytest.raises(TypeError, match="face_clock_required"):
+-        FaceLivenessService(factory, Landmarks(), SequenceSteps(), None)  # type: ignore[arg-type]
++        FaceLivenessService(factory, Landmarks(), None)  # type: ignore[arg-type]
+ 
+ 
+ @pytest.mark.asyncio
+ async def test_face_challenge_is_two_distinct_bound_ordered_and_single_use() -> None:
+     repository = ChallengeRepository()
+     challenge = await service(repository, SequenceSteps(("blink", "left"))).start(
+         binding(subject_id=UUID("66666666-6666-4666-8666-666666666666")),
+         now=NOW,
+     )
+ 
+     evidence = await service(repository).verify(
+         challenge.id,
+         challenge.binding,
+         ("blink", "left"),
+         NOW + timedelta(seconds=4),
+     )
+ 
+     assert challenge.steps == ("blink", "left")
+     assert challenge.expires_at == NOW + timedelta(seconds=FACE_LIVENESS_SECONDS)
+     assert evidence.accepted is True
+     assert evidence.expires_at <= NOW + timedelta(seconds=14)
+     with pytest.raises(PermissionError, match="face_challenge_consumed"):
+         await service(repository).verify(
+             challenge.id,
+             challenge.binding,
+             ("blink", "left"),
+             NOW + timedelta(seconds=5),
+         )
+ 
+ 
+ @pytest.mark.asyncio
+ async def test_stale_reordered_replay_and_binding_mismatch_fail_closed() -> None:
+     repository = ChallengeRepository()
+     live = service(
+         repository,
+         SequenceSteps(("left", "right"), ("blink", "right"), ("blink", "left")),
+         clock=Clock(
+             NOW,
+             NOW + timedelta(seconds=2),
+             NOW + timedelta(seconds=2),
+             NOW,
+             NOW + timedelta(seconds=10),
+             NOW + timedelta(seconds=10),
+             NOW,
+             NOW + timedelta(seconds=2),
+             NOW + timedelta(seconds=2),
+         ),
+     )
+ 
+     reordered = await live.start(binding(), now=NOW)
+     with pytest.raises(PermissionError, match="face_challenge_sequence"):
+         await live.verify(
+             reordered.id, reordered.binding, ("right", "left"), NOW + timedelta(seconds=2)
+         )
+     assert repository.failures[reordered.id] == "face_challenge_sequence"
+ 
+     expired = await live.start(binding(), now=NOW)
+     with pytest.raises(PermissionError, match="face_challenge_expired"):
+         await live.verify(expired.id, expired.binding, ("blink", "right"), expired.expires_at)
+     assert repository.failures[expired.id] == "face_challenge_expired"
+ 
+     mismatched = await live.start(
+         binding(subject_id=UUID("66666666-6666-4666-8666-666666666666")), now=NOW
+     )
+     other_binding = mismatched.binding.model_copy(update={"session_id": uuid4()})
+     with pytest.raises(PermissionError, match="face_challenge_binding"):
+         await live.verify(
+             mismatched.id, other_binding, ("blink", "left"), NOW + timedelta(seconds=2)
+         )
+     assert repository.failures[mismatched.id] == "face_challenge_binding"
+ 
+ 
+ @pytest.mark.asyncio
+ @pytest.mark.parametrize("reason", ["face_challenge_binding", "face_challenge_expired"])
+ async def test_early_denial_closes_read_transaction_before_consuming_failure(reason: str) -> None:
+     repository = ChallengeRepository()
+     landmarks = Landmarks()
+     active = False
+     transactions: list[ChallengeUow] = []
+ 
+     @asynccontextmanager
+     async def exclusive_uow() -> AsyncIterator[ChallengeUow]:
+         nonlocal active
+         # Model the shared production transaction lease without waiting on a
+         # nested acquisition: a sequencing regression must fail, not hang.
+         assert not active, "face liveness attempted a nested transaction"
+         active = True
+         try:
+             async with ChallengeUow(repository) as uow:
+                 transactions.append(uow)
+                 yield uow
+         finally:
+             active = False
+ 
+     read_at = NOW + timedelta(seconds=10 if reason == "face_challenge_expired" else 2)
+     consumed_at = NOW + timedelta(seconds=11)
+     live = FaceLivenessService(
+         exclusive_uow,
+         landmarks,
+-        SequenceSteps(),
+         Clock(NOW, read_at, consumed_at),
+     )
+     challenge = await live.start(binding(), now=NOW)
+     supplied_binding = (
+         binding(session_id=UUID("77777777-7777-4777-8777-777777777777"))
+         if reason == "face_challenge_binding"
+         else challenge.binding
+     )
+ 
+     with pytest.raises(PermissionError, match=f"^{reason}$"):
+         await live.verify(challenge.id, supplied_binding, ("blink", "left"), NOW)
+ 
+     assert not active
+     assert [uow.commits for uow in transactions] == [1, 0, 1]
+     assert repository.failures == {challenge.id: reason}
+     assert repository.challenges[challenge.id].state == "failed"
+     assert repository.challenges[challenge.id].consumed_at == consumed_at
+     assert repository.successes == 0
+     assert landmarks.calls == 0
+ 
+ 
+ @pytest.mark.asyncio
+ async def test_invalid_generator_cannot_create_replayable_challenge() -> None:
+     with pytest.raises(ValueError, match="face_challenge_steps_distinct"):
+         await service(ChallengeRepository(), SequenceSteps(("blink", "blink"))).start(
+             binding(), now=NOW
+         )
+ 
+ 
+ @pytest.mark.asyncio
+ async def test_concurrent_verify_consumes_challenge_exactly_once() -> None:
+     repository = InterleavingChallengeRepository()
+     live = service(repository, SequenceSteps(("blink", "left")))
+     challenge = await live.start(binding(), now=NOW)
+ 
+     results = await asyncio.gather(
+         live.verify(challenge.id, challenge.binding, ("blink", "left"), NOW + timedelta(seconds=2)),
+         live.verify(challenge.id, challenge.binding, ("blink", "left"), NOW + timedelta(seconds=2)),
+         return_exceptions=True,
+     )
+ 
+     accepted = [item for item in results if not isinstance(item, BaseException)]
+     rejected = [item for item in results if isinstance(item, PermissionError)]
+     assert len(accepted) == 1
+     assert len(rejected) == 1
+     assert str(rejected[0]) == "face_challenge_consumed"
+     assert repository.successes == 1
+ 
+ 
+ @pytest.mark.asyncio
+ async def test_snapshot_commitment_change_between_inference_and_consume_fails_closed() -> None:
+     repository = MutatingSnapshotRepository()
+     live = service(repository, SequenceSteps(("blink", "left")))
+     challenge = await live.start(binding(), now=NOW)
+ 
+     with pytest.raises(PermissionError, match="face_challenge_changed"):
+         await live.verify(
+             challenge.id, challenge.binding, ("blink", "left"), NOW + timedelta(seconds=2)
+         )
+ 
+     assert repository.successes == 0
+ 
+ 
+ @pytest.mark.asyncio
+ async def test_final_expiry_is_reread_inside_consume_transaction() -> None:
+     repository = ExpiringOnRelockRepository()
+     live = service(
+         repository,
+         SequenceSteps(("blink", "left")),
+         clock=Clock(NOW, NOW + timedelta(seconds=2), NOW + timedelta(seconds=2)),
+     )
+     challenge = await live.start(binding(), now=NOW)
+ 
+     with pytest.raises(PermissionError, match="face_challenge_expired"):
+         await live.verify(
+             challenge.id, challenge.binding, ("blink", "left"), NOW + timedelta(seconds=2)
+         )
+ 
+     assert repository.failures[challenge.id] == "face_challenge_expired"
+ 
+ 
+ @pytest.mark.asyncio
+ async def test_verify_uses_fresh_clock_at_final_relock_not_caller_time() -> None:
+     repository = ChallengeRepository()
+     live = service(
+         repository,
+         SequenceSteps(("blink", "left")),
+         clock=Clock(NOW, NOW + timedelta(seconds=2), NOW + timedelta(seconds=11)),
+     )
+     challenge = await live.start(binding(), now=NOW - timedelta(days=365))
+ 
+     with pytest.raises(PermissionError, match="face_challenge_expired"):
+         await live.verify(
+             challenge.id,
+             challenge.binding,
+             ("blink", "left"),
+             NOW - timedelta(days=365),
+         )
+ 
+     assert repository.failures[challenge.id] == "face_challenge_expired"
+ 
+ 
+ @pytest.mark.asyncio
+ async def test_verify_ignores_forged_caller_now_when_trusted_clock_is_current() -> None:
+     repository = ChallengeRepository()
+     live = service(
+         repository,
+         SequenceSteps(("blink", "left")),
+         clock=Clock(NOW, NOW + timedelta(seconds=2), NOW + timedelta(seconds=2)),
+     )
+     challenge = await live.start(binding(), now=NOW + timedelta(days=365))
+ 
+     evidence = await live.verify(
+         challenge.id,
+         challenge.binding,
+         ("blink", "left"),
+         NOW + timedelta(days=365),
+     )
+ 
+     assert evidence.accepted is True
+     assert evidence.observed_at == NOW + timedelta(seconds=2)
+ 
+ 
+ @pytest.mark.asyncio
+ async def test_liveness_rejects_unbounded_observations_before_classifier() -> None:
+     repository = ChallengeRepository()
+     landmarks = Landmarks()
+     live = service(repository, SequenceSteps(("blink", "left")), landmarks=landmarks)
+     challenge = await live.start(binding(), now=NOW)
+ 
+     with pytest.raises(ValueError, match="face_liveness_observation_bounds"):
+         await live.verify(
+             challenge.id,
+             challenge.binding,
+             tuple("blink" for _ in range(33)),
+             NOW + timedelta(seconds=2),
+         )
+ 
+     assert landmarks.calls == 0
+ 
+ 
+ @pytest.mark.asyncio
+ async def test_missing_challenge_repository_seam_fails_closed() -> None:
+     class MissingChallengeUow:
+         async def __aenter__(self) -> MissingChallengeUow:
+             return self
+ 
+         async def __aexit__(self, exc_type: object, exc: object, tb: object) -> None:
+             return None
+ 
+         async def commit(self) -> None:
+             raise AssertionError("commit must not run without challenge repository")
+ 
+     with pytest.raises(RuntimeError, match="face_challenge_repository_missing"):
+         await FaceLivenessService(
+             cast(FaceLivenessUnitOfWorkFactoryPort, MissingChallengeUow),
+             Landmarks(),
+-            SequenceSteps(),
+             Clock(NOW),
+         ).start(binding(), now=NOW)
+ 
+ 
+ def test_face_challenge_runtime_invariants_reject_corrupt_rows() -> None:
+     valid = {
+         "id": uuid4(),
+         "kind": "face_liveness_v1",
+         "binding": binding(),
+         "steps": ("blink", "left"),
+         "state": "open",
+         "issued_at": NOW,
+         "expires_at": NOW + timedelta(seconds=10),
+         "snapshot_commitment": COMMITMENT,
+         "consumed_at": None,
+     }
+     corruptions: tuple[dict[str, object], ...] = (
+         {"kind": "other"},
+         {"binding": object()},
+         {"steps": ["blink", "left"]},
+         {"steps": ("blink", "blink")},
+         {"steps": ("blink", "jump")},
+         {"steps": ("blink", 1)},
+         {"state": b"open"},
+         {"issued_at": datetime(2026, 8, 27, 8, 45)},
+         {"expires_at": NOW + timedelta(seconds=11)},
+         {"snapshot_commitment": b"short"},
+         {"state": "open", "consumed_at": NOW},
+         {"state": "succeeded", "consumed_at": None},
+         {"state": "succeeded", "consumed_at": NOW + timedelta(seconds=10)},
+     )
+ 
+     for corruption in corruptions:
+         with pytest.raises(ValueError, match="face_challenge_invalid"):
+             FaceChallenge(**(valid | corruption))  # type: ignore[arg-type]
+ 
+     failed_at_expiry = FaceChallenge(
+         **(
+             valid
+             | {  # type: ignore[arg-type]
+                 "state": "failed",
+                 "consumed_at": NOW + timedelta(seconds=10),
+             }
+         )
+     )
+     assert failed_at_expiry.state == "failed"
+ 
+ 
+ class InterleavingChallengeRepository(ChallengeRepository):
+     def __init__(self) -> None:
+         super().__init__()
+         self._lock_calls = 0
+         self._both_locked = asyncio.Event()
+         self._consume_lock = asyncio.Lock()
+ 
+-    async def get_open_snapshot(self, challenge_id: UUID, now: datetime) -> FaceChallengeSnapshot:
+-        challenge = await ChallengeRepository.lock_open(self, challenge_id, now)
++    async def get_open_snapshot(
++        self, challenge_id: UUID, supplied_binding: ActionBinding, now: datetime
++    ) -> FaceChallengeSnapshot:
++        challenge = await ChallengeRepository.lock_open(self, challenge_id, supplied_binding, now)
+         return FaceChallengeSnapshot.from_challenge(challenge)
+ 
+-    async def lock_open(self, challenge_id: UUID, now: datetime) -> FaceChallenge:
++    async def lock_open(
++        self, challenge_id: UUID, supplied_binding: ActionBinding, now: datetime
++    ) -> FaceChallenge:
+         self._lock_calls += 1
+         if self._lock_calls in {1, 2}:
+             if self._lock_calls == 1:
+                 await self._both_locked.wait()
+             else:
+                 self._both_locked.set()
+-        return await super().lock_open(challenge_id, now)
++        return await super().lock_open(challenge_id, supplied_binding, now)
+ 
+-    async def consume_success(self, challenge_id: UUID, now: datetime) -> None:
++    async def consume_success(
++        self,
++        challenge_id: UUID,
++        supplied_binding: ActionBinding,
++        now: datetime,
++        *,
++        expected_snapshot_commitment: bytes,
++    ) -> None:
+         async with self._consume_lock:
+-            await super().consume_success(challenge_id, now)
++            await super().consume_success(
++                challenge_id,
++                supplied_binding,
++                now,
++                expected_snapshot_commitment=expected_snapshot_commitment,
++            )
+ 
+ 
+ class MutatingSnapshotRepository(ChallengeRepository):
+     def __init__(self) -> None:
+         super().__init__()
+         self._snapshotted: set[UUID] = set()
+ 
+-    async def get_open_snapshot(self, challenge_id: UUID, now: datetime) -> FaceChallengeSnapshot:
+-        snapshot = await super().get_open_snapshot(challenge_id, now)
++    async def get_open_snapshot(
++        self, challenge_id: UUID, supplied_binding: ActionBinding, now: datetime
++    ) -> FaceChallengeSnapshot:
++        snapshot = await super().get_open_snapshot(challenge_id, supplied_binding, now)
+         self._snapshotted.add(challenge_id)
+         return snapshot
+ 
+-    async def lock_open(self, challenge_id: UUID, now: datetime) -> FaceChallenge:
+-        challenge = await super().lock_open(challenge_id, now)
++    async def lock_open(
++        self, challenge_id: UUID, supplied_binding: ActionBinding, now: datetime
++    ) -> FaceChallenge:
++        challenge = await super().lock_open(challenge_id, supplied_binding, now)
+         if challenge_id in self._snapshotted:
+             changed = FaceChallenge(
+                 id=challenge.id,
+                 kind=challenge.kind,
+                 binding=challenge.binding,
+                 steps=("left", "right"),
+                 state=challenge.state,
+                 issued_at=challenge.issued_at,
+                 expires_at=challenge.expires_at,
+                 snapshot_commitment=b"x" * 32,
+                 consumed_at=challenge.consumed_at,
+             )
+             self.challenges[challenge_id] = changed
+             return changed
+         return challenge
+ 
+ 
+ class ExpiringOnRelockRepository(ChallengeRepository):
+     def __init__(self) -> None:
+         super().__init__()
+         self._snapshotted: set[UUID] = set()
+ 
+-    async def get_open_snapshot(self, challenge_id: UUID, now: datetime) -> FaceChallengeSnapshot:
+-        snapshot = await super().get_open_snapshot(challenge_id, now)
++    async def get_open_snapshot(
++        self, challenge_id: UUID, supplied_binding: ActionBinding, now: datetime
++    ) -> FaceChallengeSnapshot:
++        snapshot = await super().get_open_snapshot(challenge_id, supplied_binding, now)
+         self._snapshotted.add(challenge_id)
+         return snapshot
+ 
+-    async def lock_open(self, challenge_id: UUID, now: datetime) -> FaceChallenge:
+-        challenge = await super().lock_open(challenge_id, now)
++    async def lock_open(
++        self, challenge_id: UUID, supplied_binding: ActionBinding, now: datetime
++    ) -> FaceChallenge:
++        challenge = await super().lock_open(challenge_id, supplied_binding, now)
+         if challenge_id in self._snapshotted:
+             expired = FaceChallenge(
+                 id=challenge.id,
+                 kind=challenge.kind,
+                 binding=challenge.binding,
+                 steps=challenge.steps,
+                 state=challenge.state,
+                 issued_at=challenge.issued_at,
+                 expires_at=now,
+                 snapshot_commitment=challenge.snapshot_commitment,
+                 consumed_at=challenge.consumed_at,
+             )
+             self.challenges[challenge_id] = expired
+             return expired
+         return challenge
+ 
+ 
+ def snapshot_commitment(
+     *,
+     challenge_id: UUID,
+     kind: str,
+     binding: ActionBinding,
+     steps: tuple[str, str],
+     issued_at: datetime,
+     expires_at: datetime,
+ ) -> bytes:
+     return hashlib.sha256(
+         canonical_mapping_bytes(
+             {
+                 "binding": canonical_bytes(binding),
+                 "challenge_id": challenge_id,
+                 "expires_at": expires_at,
+                 "issued_at": issued_at,
+                 "kind": kind,
+                 "steps": steps,
+             }
+         )
+     ).digest()
+
+diff --git a/private/tmp/tuntun-durable-liveness-before.TZRKZU/biometric-model-governance.md b/docs/privacy/biometric-model-governance.md
+index 82f0071..14cc2c6 100644
+--- a/private/tmp/tuntun-durable-liveness-before.TZRKZU/biometric-model-governance.md
++++ b/docs/privacy/biometric-model-governance.md
+@@ -1,21 +1,26 @@
+ # Biometric Model Governance
+ 
+ Phase 1 face personalization is offline-only and blocked for production until the owner
+ accepts complete model, calibration, and presentation-attack evidence.
+ 
+ The `face-yunet-sface` manifest entry records YuNet detector and SFace embedder
+ metadata without committing weights. It is not production-ready: redistribution is not
+ accepted, the runtime remains blocked, and activation requires an owner acceptance
+ record plus calibration evidence showing at least 500 held-out comparisons, zero false
+ personalizations, at least a 90 percent genuine completion rate for accepted-quality
+ samples, zero accepted printed/screen/injected-frame attacks, and no raw media in
+ durable evidence.
+ 
+ Face and voice evidence personalize only. They never authorize actions.
+ 
+-This slice does not activate production face liveness. The current liveness service is
+-a pure typed foundation over an injected unit-of-work port. Production wiring remains
+-blocked until a durable adapter stores restart-safe challenge/idempotency state in the
+-foundation `idempotency_receipts` boundary, derives HMAC-authenticated deterministic
+-challenge steps/scope, and appends start/consume audit receipts in the same SQLCipher
+-transaction.
++This slice does not activate production face liveness. An internal durable prerequisite
++now stores restart-safe, single-use challenge state in the existing
++`idempotency_receipts` boundary, derives purpose-separated HMAC-authenticated binding
++scope, ordered steps, snapshots, and row envelopes, and appends controlled start and
++consume audit receipts in the same SQLCipher transaction. It stores no raw binding,
++observations, steps, frames, media, candidate templates, or unknown-person evidence.
++
++Production activation remains `blocked_owner_acceptance`. This prerequisite does not
++complete the governed model/calibration/presentation-attack evidence, physical
++acceptance, enrolled-template reads, current-turn handoff, or active context-admission
++work, and it grants no authorization authority to face evidence.
+
+diff --git a/apps/core/src/tuntun_core/adapters/sqlcipher/face_liveness_crypto.py b/apps/core/src/tuntun_core/adapters/sqlcipher/face_liveness_crypto.py
+new file mode 100644
+index 0000000..4ac3f31
+--- /dev/null
++++ b/apps/core/src/tuntun_core/adapters/sqlcipher/face_liveness_crypto.py
+@@ -0,0 +1,337 @@
++from __future__ import annotations
++
++import base64
++import binascii
++import hmac
++from dataclasses import dataclass
++from datetime import datetime, timedelta
++from typing import Literal, cast
++from uuid import UUID
++
++from tuntun_contracts.actions import ActionBinding
++from tuntun_contracts.base import canonical_bytes, canonical_mapping_bytes
++from tuntun_contracts.commitments import commit_private
++from tuntun_core.services.storage_time import parse_utc_storage, utc_storage
++
++FACE_LIVENESS_OPERATION = "identity.face_liveness"
++FACE_LIVENESS_KIND = "face_liveness_v1"
++FACE_LIVENESS_SCOPE_PREFIX = f"{FACE_LIVENESS_KIND}:"
++FACE_LIVENESS_SECONDS = 10
++
++_BINDING_PURPOSE = "identity.face-liveness.binding-scope.v1"
++_STEPS_PURPOSE = "identity.face-liveness.steps.v1"
++_SNAPSHOT_PURPOSE = "identity.face-liveness.snapshot.v1"
++_ROW_PURPOSE = "identity.face-liveness.row-envelope.v1"
++_KEY_ID_CHARS = frozenset("abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789_.:-")
++_LOWER_HEX = frozenset("0123456789abcdef")
++_STEPS: tuple[tuple[str, str], ...] = (
++    ("blink", "left"),
++    ("blink", "right"),
++    ("left", "blink"),
++    ("left", "right"),
++    ("right", "blink"),
++    ("right", "left"),
++)
++FaceChallengeState = Literal["open", "succeeded", "failed"]
++
++
++@dataclass(frozen=True, slots=True)
++class FaceLivenessDescriptor:
++    challenge_id: UUID
++    operation: str
++    scope: str
++    key_id: str
++    issued_at: datetime
++    expires_at: datetime
++
++    def __post_init__(self) -> None:
++        if (
++            type(self.challenge_id) is not UUID
++            or self.operation != FACE_LIVENESS_OPERATION
++            or not _valid_scope(self.scope)
++        ):
++            raise ValueError("face_challenge_invalid")
++        _require_key_id(self.key_id)
++        _validate_window(self.issued_at, self.expires_at)
++
++
++@dataclass(frozen=True, slots=True)
++class FaceLivenessRow:
++    id: str
++    operation: str
++    scope: str
++    idempotency_key: str
++    state: str
++    result_hmac_key_id: str
++    result_hmac_b64: str
++    first_seen_at: str
++    last_seen_at: str
++    expires_at: str
++
++
++@dataclass(frozen=True, slots=True)
++class AuthenticatedFaceLivenessRow:
++    challenge_id: UUID
++    operation: str
++    scope: str
++    idempotency_key: UUID
++    state: FaceChallengeState
++    key_id: str
++    row_hmac_b64: str
++    issued_at: datetime
++    last_seen_at: datetime
++    expires_at: datetime
++    steps: tuple[str, str]
++    snapshot_commitment: bytes
++
++
++class FaceLivenessCrypto:
++    def __init__(self, root_key: bytes, *, key_id: str) -> None:
++        if type(root_key) is not bytes or len(root_key) != 32:
++            raise ValueError("face challenge root must be exact 32 bytes")
++        self._root_key = root_key
++        self.key_id = _require_key_id(key_id)
++
++    def binding_scope(self, binding: ActionBinding) -> str:
++        if type(binding) is not ActionBinding:
++            raise TypeError("face challenge binding must be exact")
++        digest = self._commit_bytes(_BINDING_PURPOSE, canonical_bytes(binding))
++        return f"{FACE_LIVENESS_SCOPE_PREFIX}{digest.hex()}"
++
++    def descriptor(
++        self,
++        challenge_id: UUID,
++        scope: str,
++        issued_at: datetime,
++        expires_at: datetime,
++    ) -> FaceLivenessDescriptor:
++        return FaceLivenessDescriptor(
++            challenge_id=challenge_id,
++            operation=FACE_LIVENESS_OPERATION,
++            scope=scope,
++            key_id=self.key_id,
++            issued_at=issued_at,
++            expires_at=expires_at,
++        )
++
++    def derive_steps(self, descriptor: FaceLivenessDescriptor) -> tuple[str, str]:
++        digest = self._commit_bytes(_STEPS_PURPOSE, _descriptor_bytes(descriptor))
++        for candidate in digest:
++            if candidate < 252:
++                return _STEPS[candidate % len(_STEPS)]
++        raise ValueError("face_challenge_step_derivation_failed")
++
++    def snapshot_commitment(
++        self,
++        descriptor: FaceLivenessDescriptor,
++        steps: tuple[str, str],
++    ) -> bytes:
++        _require_steps(steps)
++        return self._commit_bytes(
++            _SNAPSHOT_PURPOSE,
++            canonical_mapping_bytes(
++                {
++                    "descriptor": _descriptor_mapping(descriptor),
++                    "steps": steps,
++                }
++            ),
++        )
++
++    def seal_row(
++        self,
++        *,
++        challenge_id: UUID,
++        scope: str,
++        state: FaceChallengeState,
++        issued_at: datetime,
++        last_seen_at: datetime,
++        expires_at: datetime,
++    ) -> FaceLivenessRow:
++        descriptor = self.descriptor(challenge_id, scope, issued_at, expires_at)
++        steps = self.derive_steps(descriptor)
++        _validate_state_times(state, issued_at, last_seen_at, expires_at)
++        challenge_id_text = str(challenge_id)
++        issued_at_text = utc_storage(issued_at)
++        last_seen_at_text = utc_storage(last_seen_at)
++        expires_at_text = utc_storage(expires_at)
++        persisted = {
++            "id": challenge_id_text,
++            "operation": FACE_LIVENESS_OPERATION,
++            "scope": scope,
++            "idempotency_key": challenge_id_text,
++            "state": state,
++            "result_hmac_key_id": self.key_id,
++            "first_seen_at": issued_at_text,
++            "last_seen_at": last_seen_at_text,
++            "expires_at": expires_at_text,
++            "steps": steps,
++        }
++        row_mac = self._commit_bytes(_ROW_PURPOSE, canonical_mapping_bytes(persisted))
++        return FaceLivenessRow(
++            id=challenge_id_text,
++            operation=FACE_LIVENESS_OPERATION,
++            scope=scope,
++            idempotency_key=challenge_id_text,
++            state=state,
++            result_hmac_key_id=self.key_id,
++            result_hmac_b64=base64.b64encode(row_mac).decode("ascii"),
++            first_seen_at=issued_at_text,
++            last_seen_at=last_seen_at_text,
++            expires_at=expires_at_text,
++        )
++
++    def authenticate_row(self, row: FaceLivenessRow) -> AuthenticatedFaceLivenessRow:
++        if type(row) is not FaceLivenessRow:
++            raise TypeError("face challenge row must be owned scalar data")
++        try:
++            challenge_id = _canonical_uuid(row.id)
++            idempotency_key = _canonical_uuid(row.idempotency_key)
++            if challenge_id != idempotency_key:
++                raise ValueError("face_challenge_invalid")
++            if row.operation != FACE_LIVENESS_OPERATION or not _valid_scope(row.scope):
++                raise ValueError("face_challenge_invalid")
++            if row.result_hmac_key_id != self.key_id:
++                raise PermissionError("face_challenge_invalid")
++            _require_key_id(row.result_hmac_key_id)
++            state = _require_state(row.state)
++            issued_at = parse_utc_storage(row.first_seen_at)
++            last_seen_at = parse_utc_storage(row.last_seen_at)
++            expires_at = parse_utc_storage(row.expires_at)
++            _validate_window(issued_at, expires_at)
++            _validate_state_times(state, issued_at, last_seen_at, expires_at)
++            supplied_mac = _canonical_hmac(row.result_hmac_b64)
++            descriptor = self.descriptor(challenge_id, row.scope, issued_at, expires_at)
++            steps = self.derive_steps(descriptor)
++            expected = self.seal_row(
++                challenge_id=challenge_id,
++                scope=row.scope,
++                state=state,
++                issued_at=issued_at,
++                last_seen_at=last_seen_at,
++                expires_at=expires_at,
++            )
++            expected_mac = _canonical_hmac(expected.result_hmac_b64)
++            if not hmac.compare_digest(supplied_mac, expected_mac):
++                raise PermissionError("face_challenge_invalid")
++            snapshot = self.snapshot_commitment(descriptor, steps)
++        except PermissionError:
++            raise
++        except (TypeError, ValueError, binascii.Error) as error:
++            raise PermissionError("face_challenge_invalid") from error
++        return AuthenticatedFaceLivenessRow(
++            challenge_id=challenge_id,
++            operation=row.operation,
++            scope=row.scope,
++            idempotency_key=idempotency_key,
++            state=state,
++            key_id=row.result_hmac_key_id,
++            row_hmac_b64=row.result_hmac_b64,
++            issued_at=issued_at,
++            last_seen_at=last_seen_at,
++            expires_at=expires_at,
++            steps=steps,
++            snapshot_commitment=snapshot,
++        )
++
++    def scope_matches(self, authenticated_scope: str, binding: ActionBinding) -> bool:
++        supplied = self.binding_scope(binding)
++        return hmac.compare_digest(authenticated_scope.encode("ascii"), supplied.encode("ascii"))
++
++    def _commit_bytes(self, purpose: str, body: bytes) -> bytes:
++        commitment = commit_private(self._root_key, self.key_id, purpose, body)
++        return base64.b64decode(commitment.value_b64, validate=True)
++
++
++def _descriptor_mapping(descriptor: FaceLivenessDescriptor) -> dict[str, object]:
++    if type(descriptor) is not FaceLivenessDescriptor:
++        raise TypeError("face challenge descriptor must be exact")
++    return {
++        "challenge_id": descriptor.challenge_id,
++        "operation": descriptor.operation,
++        "scope": descriptor.scope,
++        "key_id": descriptor.key_id,
++        "issued_at": descriptor.issued_at,
++        "expires_at": descriptor.expires_at,
++    }
++
++
++def _descriptor_bytes(descriptor: FaceLivenessDescriptor) -> bytes:
++    return canonical_mapping_bytes(_descriptor_mapping(descriptor))
++
++
++def _require_key_id(value: object) -> str:
++    if (
++        type(value) is not str
++        or not 8 <= len(value) <= 128
++        or any(character not in _KEY_ID_CHARS for character in value)
++    ):
++        raise ValueError("face challenge key id must be bounded canonical ASCII")
++    return value
++
++
++def _canonical_uuid(value: object) -> UUID:
++    if type(value) is not str:
++        raise ValueError("face_challenge_invalid")
++    parsed = UUID(value)
++    if str(parsed) != value:
++        raise ValueError("face_challenge_invalid")
++    return parsed
++
++
++def _canonical_hmac(value: object) -> bytes:
++    if type(value) is not str:
++        raise ValueError("face_challenge_invalid")
++    decoded = base64.b64decode(value, validate=True)
++    if len(decoded) != 32 or base64.b64encode(decoded).decode("ascii") != value:
++        raise ValueError("face_challenge_invalid")
++    return decoded
++
++
++def _valid_scope(value: object) -> bool:
++    return (
++        type(value) is str
++        and len(value) == len(FACE_LIVENESS_SCOPE_PREFIX) + 64
++        and value.startswith(FACE_LIVENESS_SCOPE_PREFIX)
++        and all(character in _LOWER_HEX for character in value[len(FACE_LIVENESS_SCOPE_PREFIX) :])
++    )
++
++
++def _require_state(value: object) -> FaceChallengeState:
++    if type(value) is not str or value not in {"open", "succeeded", "failed"}:
++        raise ValueError("face_challenge_invalid")
++    return cast(FaceChallengeState, value)
++
++
++def _require_steps(value: tuple[str, str]) -> None:
++    if type(value) is not tuple or len(value) != 2 or value not in _STEPS:
++        raise ValueError("face_challenge_invalid")
++
++
++def _validate_window(issued_at: datetime, expires_at: datetime) -> None:
++    if (
++        type(issued_at) is not datetime
++        or issued_at.tzinfo is None
++        or issued_at.utcoffset() is None
++        or type(expires_at) is not datetime
++        or expires_at.tzinfo is None
++        or expires_at.utcoffset() is None
++        or not issued_at < expires_at <= issued_at + timedelta(seconds=FACE_LIVENESS_SECONDS)
++    ):
++        raise ValueError("face_challenge_invalid")
++
++
++def _validate_state_times(
++    state: FaceChallengeState,
++    issued_at: datetime,
++    last_seen_at: datetime,
++    expires_at: datetime,
++) -> None:
++    if (
++        type(last_seen_at) is not datetime
++        or last_seen_at.tzinfo is None
++        or last_seen_at.utcoffset() is None
++        or last_seen_at < issued_at
++        or (state == "open" and last_seen_at != issued_at)
++        or (state == "succeeded" and last_seen_at >= expires_at)
++    ):
++        raise ValueError("face_challenge_invalid")
+
+diff --git a/apps/core/src/tuntun_core/adapters/sqlcipher/face_liveness.py b/apps/core/src/tuntun_core/adapters/sqlcipher/face_liveness.py
+new file mode 100644
+index 0000000..1005ee7
+--- /dev/null
++++ b/apps/core/src/tuntun_core/adapters/sqlcipher/face_liveness.py
+@@ -0,0 +1,429 @@
++from __future__ import annotations
++
++import hmac
++from collections.abc import Mapping
++from datetime import datetime
++from typing import cast
++from uuid import UUID, uuid4
++
++from sqlalchemy import text
++from tuntun_contracts.actions import ActionBinding
++from tuntun_contracts.audit import AuditDraft
++from tuntun_contracts.base import canonical_mapping_bytes
++from tuntun_contracts.commitments import commit_private
++from tuntun_core.services.audit.ledger import AsyncAuditLedger
++from tuntun_core.services.identity.face_liveness import (
++    FACE_CHALLENGE_KIND,
++    FaceChallenge,
++    FaceChallengeBindingMismatch,
++    FaceChallengeSnapshot,
++)
++from tuntun_core.services.storage_time import utc_storage
++from tuntun_core.services.transactions.protocols import (
++    AsyncUnitOfWorkProtocol,
++    UnitOfWorkProtocol,
++)
++
++from .face_liveness_crypto import (
++    FACE_LIVENESS_OPERATION,
++    AuthenticatedFaceLivenessRow,
++    FaceLivenessCrypto,
++    FaceLivenessRow,
++)
++
++_FAILURE_REASONS = frozenset(
++    {
++        "face_challenge_binding",
++        "face_challenge_changed",
++        "face_challenge_expired",
++        "face_challenge_sequence",
++    }
++)
++_ROW_COLUMNS = (
++    "id",
++    "operation",
++    "scope",
++    "idempotency_key",
++    "state",
++    "result_hmac_key_id",
++    "result_hmac_b64",
++    "first_seen_at",
++    "last_seen_at",
++    "expires_at",
++)
++_SELECT = (
++    "SELECT id,operation,scope,idempotency_key,state,result_hmac_key_id,"
++    "result_hmac_b64,first_seen_at,last_seen_at,expires_at "
++    "FROM idempotency_receipts WHERE id=:id AND operation=:operation"
++)
++FaceLivenessScalarRow = tuple[str, str, str, str, str, str, str, str, str, str]
++
++
++class FaceLivenessAuditDrafts:
++    def __init__(self, root_key: bytes, *, key_id: str) -> None:
++        if type(root_key) is not bytes or len(root_key) != 32:
++            raise ValueError("face liveness audit payload root must be exact 32 bytes")
++        if type(key_id) is not str:
++            raise ValueError("face liveness audit payload key id required")
++        # Validate the key ID through the canonical Commitment boundary now,
++        # before any storage transaction can start.
++        commit_private(root_key, key_id, "identity.face-liveness.audit-payload.v1", b"{}")
++        self._root_key = root_key
++        self._key_id = key_id
++
++    def started(self, challenge_id: UUID, occurred_at: datetime) -> AuditDraft:
++        return self._draft(challenge_id, occurred_at, "started", "face_challenge_started")
++
++    def succeeded(self, challenge_id: UUID, occurred_at: datetime) -> AuditDraft:
++        return self._draft(challenge_id, occurred_at, "succeeded", "ok")
++
++    def failed(self, challenge_id: UUID, occurred_at: datetime, reason: str) -> AuditDraft:
++        if reason not in _FAILURE_REASONS:
++            raise ValueError("face challenge failure reason invalid")
++        return self._draft(challenge_id, occurred_at, "failed", reason)
++
++    def _draft(
++        self,
++        challenge_id: UUID,
++        occurred_at: datetime,
++        outcome: str,
++        reason: str,
++    ) -> AuditDraft:
++        payload = canonical_mapping_bytes(
++            {
++                "challenge_correlation": challenge_id,
++                "event": outcome,
++                "reason": reason,
++            }
++        )
++        return AuditDraft(
++            event_id=uuid4(),
++            occurred_at=occurred_at,
++            actor_pseudonym="actor:face_liveness",
++            action_code=FACE_LIVENESS_OPERATION,
++            outcome=outcome,
++            reason_code=reason,
++            correlation_id=challenge_id,
++            payload_commitment=commit_private(
++                self._root_key,
++                self._key_id,
++                "identity.face-liveness.audit-payload.v1",
++                payload,
++            ),
++        )
++
++
++class FaceLivenessRepositoryFacadeFactory:
++    def __init__(
++        self,
++        crypto: FaceLivenessCrypto,
++        audit: AsyncAuditLedger,
++        audit_drafts: FaceLivenessAuditDrafts,
++    ) -> None:
++        if type(crypto) is not FaceLivenessCrypto:
++            raise TypeError("face liveness crypto must be exact")
++        if type(audit) is not AsyncAuditLedger:
++            raise TypeError("face liveness audit ledger must be exact")
++        if type(audit_drafts) is not FaceLivenessAuditDrafts:
++            raise TypeError("face liveness audit drafts must be exact")
++        self._crypto = crypto
++        self._audit = audit
++        self._audit_drafts = audit_drafts
++
++    def bind(self, uow: object) -> SqlFaceChallengeRepository:
++        run_sync = getattr(uow, "run_sync", None)
++        if not callable(run_sync):
++            raise TypeError("face liveness requires async unit of work")
++        return SqlFaceChallengeRepository(
++            cast(AsyncUnitOfWorkProtocol, uow),
++            self._crypto,
++            self._audit,
++            self._audit_drafts,
++        )
++
++
++def face_liveness_repository_facades(
++    crypto: FaceLivenessCrypto,
++    audit: AsyncAuditLedger,
++    audit_drafts: FaceLivenessAuditDrafts,
++) -> Mapping[str, FaceLivenessRepositoryFacadeFactory]:
++    return {
++        "identity_challenges": FaceLivenessRepositoryFacadeFactory(
++            crypto,
++            audit,
++            audit_drafts,
++        )
++    }
++
++
++class SqlFaceChallengeRepository:
++    def __init__(
++        self,
++        uow: AsyncUnitOfWorkProtocol,
++        crypto: FaceLivenessCrypto,
++        audit: AsyncAuditLedger,
++        audit_drafts: FaceLivenessAuditDrafts,
++    ) -> None:
++        self._uow = uow
++        self._crypto = crypto
++        self._audit = audit
++        self._audit_drafts = audit_drafts
++
++    async def create(
++        self,
++        *,
++        kind: str,
++        binding: ActionBinding,
++        issued_at: datetime,
++        expires_at: datetime,
++    ) -> FaceChallenge:
++        if kind != FACE_CHALLENGE_KIND:
++            raise ValueError("face_challenge_invalid")
++        challenge_id = uuid4()
++        scope = self._crypto.binding_scope(binding)
++        open_row = self._crypto.seal_row(
++            challenge_id=challenge_id,
++            scope=scope,
++            state="open",
++            issued_at=issued_at,
++            last_seen_at=issued_at,
++            expires_at=expires_at,
++        )
++        await self._uow.run_sync(lambda transaction: _insert_row(transaction, open_row))
++        await self._audit.append(
++            self._uow,
++            self._audit_drafts.started(challenge_id, issued_at),
++        )
++        authenticated = self._crypto.authenticate_row(open_row)
++        return _challenge(authenticated, binding)
++
++    async def get_open_snapshot(
++        self,
++        challenge_id: UUID,
++        binding: ActionBinding,
++        now: datetime,
++    ) -> FaceChallengeSnapshot:
++        authenticated = await self._read_authenticated(challenge_id)
++        self._require_binding(authenticated, binding)
++        _require_not_before_issue(authenticated, now)
++        _require_open(authenticated)
++        return FaceChallengeSnapshot.from_challenge(_challenge(authenticated, binding))
++
++    async def lock_open(
++        self,
++        challenge_id: UUID,
++        binding: ActionBinding,
++        now: datetime,
++    ) -> FaceChallenge:
++        authenticated = await self._read_authenticated(challenge_id)
++        self._require_binding(authenticated, binding)
++        _require_not_before_issue(authenticated, now)
++        _require_open(authenticated)
++        return _challenge(authenticated, binding)
++
++    async def consume_success(
++        self,
++        challenge_id: UUID,
++        binding: ActionBinding,
++        now: datetime,
++        *,
++        expected_snapshot_commitment: bytes,
++    ) -> None:
++        authenticated = await self._read_authenticated(challenge_id)
++        self._require_binding(authenticated, binding)
++        _require_open(authenticated)
++        _require_not_before_issue(authenticated, now)
++        if now >= authenticated.expires_at:
++            raise PermissionError("face_challenge_expired")
++        if (
++            type(expected_snapshot_commitment) is not bytes
++            or len(expected_snapshot_commitment) != 32
++            or not _constant_time_bytes(
++                authenticated.snapshot_commitment,
++                expected_snapshot_commitment,
++            )
++        ):
++            raise PermissionError("face_challenge_changed")
++        terminal = self._crypto.seal_row(
++            challenge_id=authenticated.challenge_id,
++            scope=authenticated.scope,
++            state="succeeded",
++            issued_at=authenticated.issued_at,
++            last_seen_at=now,
++            expires_at=authenticated.expires_at,
++        )
++        await self._cas_transition(authenticated, terminal)
++        await self._audit.append(
++            self._uow,
++            self._audit_drafts.succeeded(challenge_id, now),
++        )
++
++    async def consume_failed(self, challenge_id: UUID, reason: str, now: datetime) -> None:
++        if reason not in _FAILURE_REASONS:
++            raise ValueError("face challenge failure reason invalid")
++        authenticated = await self._read_authenticated(challenge_id)
++        _require_open(authenticated)
++        _require_not_before_issue(authenticated, now)
++        terminal = self._crypto.seal_row(
++            challenge_id=authenticated.challenge_id,
++            scope=authenticated.scope,
++            state="failed",
++            issued_at=authenticated.issued_at,
++            last_seen_at=now,
++            expires_at=authenticated.expires_at,
++        )
++        await self._cas_transition(authenticated, terminal)
++        await self._audit.append(
++            self._uow,
++            self._audit_drafts.failed(challenge_id, now, reason),
++        )
++
++    async def _read_authenticated(self, challenge_id: UUID) -> AuthenticatedFaceLivenessRow:
++        if type(challenge_id) is not UUID:
++            raise PermissionError("face_challenge_invalid")
++        row = await self._uow.run_sync(lambda transaction: _select_row(transaction, challenge_id))
++        if row is None:
++            raise PermissionError("face_challenge_invalid")
++        return self._crypto.authenticate_row(FaceLivenessRow(*row))
++
++    async def _cas_transition(
++        self,
++        old: AuthenticatedFaceLivenessRow,
++        terminal: FaceLivenessRow,
++    ) -> None:
++        changed = await self._uow.run_sync(
++            lambda transaction: _transition_row(transaction, old, terminal)
++        )
++        if changed != 1:
++            raise PermissionError("face_challenge_consumed")
++
++    def _require_binding(
++        self,
++        authenticated: AuthenticatedFaceLivenessRow,
++        binding: ActionBinding,
++    ) -> None:
++        if not self._crypto.scope_matches(authenticated.scope, binding):
++            raise FaceChallengeBindingMismatch("face_challenge_binding")
++
++
++def _insert_row(transaction: UnitOfWorkProtocol, row: FaceLivenessRow) -> None:
++    transaction.execute(
++        text(
++            "INSERT INTO idempotency_receipts"
++            "(id,operation,scope,idempotency_key,state,result_hmac_key_id,"
++            "result_hmac_b64,first_seen_at,last_seen_at,expires_at) "
++            "VALUES(:id,:operation,:scope,:idempotency_key,:state,:result_hmac_key_id,"
++            ":result_hmac_b64,:first_seen_at,:last_seen_at,:expires_at)"
++        ),
++        _row_parameters(row),
++    )
++
++
++def _select_row(
++    transaction: UnitOfWorkProtocol,
++    challenge_id: UUID,
++) -> FaceLivenessScalarRow | None:
++    result = transaction.execute(
++        text(_SELECT),
++        {"id": str(challenge_id), "operation": FACE_LIVENESS_OPERATION},
++    )
++    mapping = result.mappings().one_or_none()
++    if mapping is None:
++        return None
++    values = dict(mapping)
++    if tuple(values) != _ROW_COLUMNS:
++        raise PermissionError("face_challenge_invalid")
++    if any(type(values[name]) is not str for name in _ROW_COLUMNS):
++        raise PermissionError("face_challenge_invalid")
++    return cast(
++        FaceLivenessScalarRow,
++        tuple(cast(str, values[name]) for name in _ROW_COLUMNS),
++    )
++
++
++def _transition_row(
++    transaction: UnitOfWorkProtocol,
++    old: AuthenticatedFaceLivenessRow,
++    terminal: FaceLivenessRow,
++) -> int:
++    result = transaction.execute(
++        text(
++            "UPDATE idempotency_receipts SET state=:new_state,last_seen_at=:new_last_seen_at,"
++            "result_hmac_key_id=:new_result_hmac_key_id,"
++            "result_hmac_b64=:new_result_hmac_b64 "
++            "WHERE id=:id AND operation=:operation AND scope=:scope "
++            "AND idempotency_key=:idempotency_key AND state=:state "
++            "AND result_hmac_key_id=:result_hmac_key_id "
++            "AND result_hmac_b64=:result_hmac_b64 "
++            "AND first_seen_at=:first_seen_at AND last_seen_at=:last_seen_at "
++            "AND expires_at=:expires_at"
++        ),
++        {
++            "new_state": terminal.state,
++            "new_last_seen_at": terminal.last_seen_at,
++            "new_result_hmac_key_id": terminal.result_hmac_key_id,
++            "new_result_hmac_b64": terminal.result_hmac_b64,
++            "id": str(old.challenge_id),
++            "operation": old.operation,
++            "scope": old.scope,
++            "idempotency_key": str(old.idempotency_key),
++            "state": old.state,
++            "result_hmac_key_id": old.key_id,
++            "result_hmac_b64": old.row_hmac_b64,
++            "first_seen_at": terminal.first_seen_at,
++            "last_seen_at": _utc_text(old.last_seen_at),
++            "expires_at": terminal.expires_at,
++        },
++    )
++    rowcount = result.rowcount
++    if type(rowcount) is not int:
++        raise RuntimeError("face challenge transition count unavailable")
++    return rowcount
++
++
++def _row_parameters(row: FaceLivenessRow) -> dict[str, str]:
++    return {name: cast(str, getattr(row, name)) for name in _ROW_COLUMNS}
++
++
++def _challenge(
++    authenticated: AuthenticatedFaceLivenessRow,
++    binding: ActionBinding,
++) -> FaceChallenge:
++    consumed_at = None if authenticated.state == "open" else authenticated.last_seen_at
++    return FaceChallenge(
++        id=authenticated.challenge_id,
++        kind=FACE_CHALLENGE_KIND,
++        binding=binding,
++        steps=authenticated.steps,
++        state=authenticated.state,
++        issued_at=authenticated.issued_at,
++        expires_at=authenticated.expires_at,
++        snapshot_commitment=authenticated.snapshot_commitment,
++        consumed_at=consumed_at,
++    )
++
++
++def _require_open(authenticated: AuthenticatedFaceLivenessRow) -> None:
++    if authenticated.state != "open":
++        raise PermissionError("face_challenge_consumed")
++
++
++def _require_not_before_issue(
++    authenticated: AuthenticatedFaceLivenessRow,
++    now: datetime,
++) -> None:
++    if (
++        type(now) is not datetime
++        or now.tzinfo is None
++        or now.utcoffset() is None
++        or now < authenticated.issued_at
++    ):
++        raise PermissionError("face_challenge_invalid")
++
++
++def _constant_time_bytes(left: bytes, right: bytes) -> bool:
++    return hmac.compare_digest(left, right)
++
++
++def _utc_text(value: datetime) -> str:
++    return utc_storage(value)
+
+diff --git a/apps/core/src/tuntun_core/bootstrap/face_liveness.py b/apps/core/src/tuntun_core/bootstrap/face_liveness.py
+new file mode 100644
+index 0000000..36c8635
+--- /dev/null
++++ b/apps/core/src/tuntun_core/bootstrap/face_liveness.py
+@@ -0,0 +1,60 @@
++from __future__ import annotations
++
++from typing import cast
++
++from tuntun_contracts.ports import ClockPort as AuditClockPort
++from tuntun_core.adapters.sqlcipher.async_unit_of_work import AsyncUnitOfWorkFactory
++from tuntun_core.adapters.sqlcipher.face_liveness import (
++    FaceLivenessAuditDrafts,
++    face_liveness_repository_facades,
++)
++from tuntun_core.adapters.sqlcipher.face_liveness_crypto import FaceLivenessCrypto
++from tuntun_core.services.audit.ledger import AsyncAuditLedger, AuditLedger
++from tuntun_core.services.identity.face_liveness import (
++    ClockPort,
++    FaceLivenessService,
++    FaceLivenessUnitOfWorkFactoryPort,
++    LandmarkClassifierPort,
++)
++from tuntun_core.services.identity.runtime import Task1IdentityKeyBundle
++
++
++def build_face_liveness_service(
++    *,
++    async_uow_factory: AsyncUnitOfWorkFactory,
++    clock: ClockPort,
++    keys: Task1IdentityKeyBundle,
++    landmark_model: LandmarkClassifierPort,
++) -> FaceLivenessService:
++    if type(async_uow_factory) is not AsyncUnitOfWorkFactory:
++        raise TypeError("face liveness requires application async unit-of-work factory")
++    if type(keys) is not Task1IdentityKeyBundle:
++        raise TypeError("face liveness identity keys must be exact")
++    if not callable(getattr(clock, "now", None)):
++        raise TypeError("face_clock_required")
++    if not callable(getattr(landmark_model, "classify_ordered_steps", None)):
++        raise TypeError("face landmark classifier required")
++
++    crypto = FaceLivenessCrypto(
++        keys.receipt.root_key,
++        key_id=keys.receipt.key_id,
++    )
++    audit = AsyncAuditLedger(
++        AuditLedger(
++            keys.audit_chain.key_id,
++            keys.audit_chain.root_key,
++            cast(AuditClockPort, clock),
++        )
++    )
++    drafts = FaceLivenessAuditDrafts(
++        keys.audit_payload.root_key,
++        key_id=keys.audit_payload.key_id,
++    )
++    async_uow_factory.register_repository_facades(
++        face_liveness_repository_facades(crypto, audit, drafts)
++    )
++    return FaceLivenessService(
++        cast(FaceLivenessUnitOfWorkFactoryPort, async_uow_factory),
++        landmark_model,
++        clock,
++    )
+
+diff --git a/tests/integration/storage/test_durable_face_liveness.py b/tests/integration/storage/test_durable_face_liveness.py
+new file mode 100644
+index 0000000..afcbb33
+--- /dev/null
++++ b/tests/integration/storage/test_durable_face_liveness.py
+@@ -0,0 +1,642 @@
++from __future__ import annotations
++
++import asyncio
++import base64
++from collections.abc import Sequence
++from dataclasses import replace
++from datetime import UTC, datetime, timedelta
++from typing import cast
++from uuid import UUID
++
++import pytest
++from sqlalchemy import Engine, text
++from tuntun_contracts.actions import ActionBinding
++from tuntun_contracts.base import Commitment
++from tuntun_core.adapters.sqlcipher.async_unit_of_work import AsyncUnitOfWorkFactory
++from tuntun_core.adapters.sqlcipher.engine import create_sqlcipher_engine
++from tuntun_core.adapters.sqlcipher.face_liveness_crypto import FaceLivenessCrypto
++from tuntun_core.bootstrap.face_liveness import build_face_liveness_service
++from tuntun_core.services.audit.ledger import AsyncAuditLedger
++from tuntun_core.services.identity.face_liveness import FaceLivenessUnitOfWorkPort
++from tuntun_core.services.identity.runtime import Task1IdentityKeyMaterial
++
++from tests.identity_support import task1_test_identity_keys
++from tests.integration.storage.conftest import MigratedDatabase
++
++NOW = datetime(2026, 9, 20, 4, 30, tzinfo=UTC)
++
++
++def _binding() -> ActionBinding:
++    return ActionBinding(
++        household_id=UUID("11111111-1111-4111-8111-111111111111"),
++        proposal_id=UUID("22222222-2222-4222-8222-222222222222"),
++        turn_id=UUID("33333333-3333-4333-8333-333333333333"),
++        idempotency_key=UUID("44444444-4444-4444-8444-444444444444"),
++        action_name="identity.face_liveness",
++        resource_type="identity",
++        resource_id=UUID("66666666-6666-4666-8666-666666666666"),
++        parameter_commitment=Commitment(
++            algorithm="HMAC-SHA-256",
++            key_id="test-key-v1",
++            value_b64="A" * 43 + "=",
++        ),
++        policy_version="phase1-v1",
++        session_id=UUID("55555555-5555-4555-8555-555555555555"),
++        subject_id=UUID("66666666-6666-4666-8666-666666666666"),
++    )
++
++
++class _Clock:
++    def __init__(self, *values: datetime) -> None:
++        self._values = list(values)
++
++    def now(self) -> datetime:
++        if not self._values:
++            raise AssertionError("unexpected trusted-clock read")
++        return self._values.pop(0)
++
++
++class _MutableClock:
++    def __init__(self, value: datetime) -> None:
++        self.value = value
++        self.calls = 0
++
++    def now(self) -> datetime:
++        self.calls += 1
++        return self.value
++
++
++class _Landmarks:
++    def __init__(
++        self,
++        clock: _MutableClock | None = None,
++        advance_to: datetime | None = None,
++    ) -> None:
++        self.calls = 0
++        self._clock = clock
++        self._advance_to = advance_to
++
++    def classify_ordered_steps(self, observations: Sequence[str]) -> tuple[str, ...]:
++        self.calls += 1
++        if self._clock is not None and self._advance_to is not None:
++            self._clock.value = self._advance_to
++        return tuple(observations)
++
++
++def _receipt(engine: Engine, challenge_id: UUID) -> tuple[str, str, str]:
++    with engine.connect() as connection:
++        row = connection.execute(
++            text(
++                "SELECT state,last_seen_at,result_hmac_key_id FROM idempotency_receipts "
++                "WHERE id=:id"
++            ),
++            {"id": str(challenge_id)},
++        ).one()
++    return row.state, row.last_seen_at, row.result_hmac_key_id
++
++
++def _counts(engine: Engine) -> tuple[int, int]:
++    with engine.connect() as connection:
++        receipt_count = connection.execute(
++            text("SELECT count(*) FROM idempotency_receipts")
++        ).scalar_one()
++        audit_count = connection.execute(text("SELECT count(*) FROM audit_receipts")).scalar_one()
++    return receipt_count, audit_count
++
++
++def test_binding_scope_commits_every_action_binding_field() -> None:
++    original = _binding()
++    keys = task1_test_identity_keys()
++    crypto = FaceLivenessCrypto(keys.receipt.root_key, key_id=keys.receipt.key_id)
++    replacements = {
++        "household_id": UUID("71111111-1111-4111-8111-111111111111"),
++        "proposal_id": UUID("72222222-2222-4222-8222-222222222222"),
++        "turn_id": UUID("73333333-3333-4333-8333-333333333333"),
++        "idempotency_key": UUID("74444444-4444-4444-8444-444444444444"),
++        "action_name": "identity.face_liveness.changed",
++        "resource_type": "identity_changed",
++        "resource_id": UUID("76666666-6666-4666-8666-666666666666"),
++        "parameter_commitment": Commitment(
++            algorithm="HMAC-SHA-256",
++            key_id="test-key-v2",
++            value_b64=base64.b64encode(b"b" * 32).decode("ascii"),
++        ),
++        "policy_version": "phase1-v2",
++        "session_id": UUID("75555555-5555-4555-8555-555555555555"),
++        "subject_id": UUID("76666666-6666-4666-8666-666666666666"),
++    }
++    original_scope = crypto.binding_scope(original)
++    changed_scopes = {
++        crypto.binding_scope(original.model_copy(update={field: value}))
++        for field, value in replacements.items()
++    }
++
++    assert len(original_scope) == 81
++    assert original_scope.startswith("face_liveness_v1:")
++    assert original_scope not in changed_scopes
++    assert len(changed_scopes) == len(replacements)
++
++
++@pytest.mark.asyncio
++async def test_face_challenge_survives_factory_restart_and_consumes_once(
++    migrated_database: MigratedDatabase,
++) -> None:
++    engine = migrated_database.engine
++    path = migrated_database.path
++    sqlcipher_key = migrated_database.key
++    keys = task1_test_identity_keys()
++    supplied_binding = _binding()
++
++    first_factory = AsyncUnitOfWorkFactory(engine)
++    first_service = build_face_liveness_service(
++        async_uow_factory=first_factory,
++        clock=_Clock(NOW),
++        keys=keys,
++        landmark_model=_Landmarks(),
++    )
++    challenge = await first_service.start(supplied_binding, now=NOW - timedelta(days=1))
++    await first_factory.aclose()
++
++    restarted_engine = create_sqlcipher_engine(path, sqlcipher_key)
++    restarted_factory = AsyncUnitOfWorkFactory(restarted_engine)
++    restarted_service = build_face_liveness_service(
++        async_uow_factory=restarted_factory,
++        clock=_Clock(
++            NOW + timedelta(seconds=1),
++            NOW + timedelta(seconds=2),
++            NOW + timedelta(seconds=3),
++        ),
++        keys=keys,
++        landmark_model=_Landmarks(),
++    )
++    try:
++        evidence = await restarted_service.verify(
++            challenge.id,
++            supplied_binding,
++            challenge.steps,
++            NOW + timedelta(days=1),
++        )
++        assert evidence.accepted is True
++
++        with restarted_engine.connect() as connection:
++            receipt = connection.execute(
++                text(
++                    "SELECT state FROM idempotency_receipts "
++                    "WHERE id=:id AND operation='identity.face_liveness'"
++                ),
++                {"id": str(challenge.id)},
++            ).one()
++            audit_count = connection.execute(
++                text("SELECT count(*) FROM audit_receipts")
++            ).scalar_one()
++        assert receipt.state == "succeeded"
++        assert audit_count == 2
++
++        with pytest.raises(PermissionError, match="face_challenge_consumed"):
++            await restarted_service.verify(
++                challenge.id,
++                supplied_binding,
++                challenge.steps,
++                NOW,
++            )
++        assert _counts(restarted_engine) == (1, 2)
++    finally:
++        await restarted_factory.aclose()
++        restarted_engine.dispose()
++
++
++@pytest.mark.asyncio
++async def test_complete_binding_mismatch_consumes_authenticated_original_before_inference(
++    migrated_database: MigratedDatabase,
++) -> None:
++    engine = migrated_database.engine
++    clock = _MutableClock(NOW)
++    landmarks = _Landmarks()
++    factory = AsyncUnitOfWorkFactory(engine)
++    service = build_face_liveness_service(
++        async_uow_factory=factory,
++        clock=clock,
++        keys=task1_test_identity_keys(),
++        landmark_model=landmarks,
++    )
++    original = _binding()
++    try:
++        challenge = await service.start(original, now=NOW - timedelta(days=1))
++        clock.value = challenge.expires_at
++        mismatched = original.model_copy(
++            update={"idempotency_key": UUID("77777777-7777-4777-8777-777777777777")}
++        )
++        with pytest.raises(PermissionError, match="^face_challenge_binding$"):
++            await service.verify(challenge.id, mismatched, challenge.steps, NOW)
++
++        assert landmarks.calls == 0
++        assert _receipt(engine, challenge.id)[0] == "failed"
++        assert _counts(engine) == (1, 2)
++        with engine.connect() as connection:
++            body = connection.execute(
++                text("SELECT canonical_body_json FROM audit_receipts ORDER BY ordinal DESC LIMIT 1")
++            ).scalar_one()
++        assert '"reason_code":"face_challenge_binding"' in body
++    finally:
++        await factory.aclose()
++
++
++@pytest.mark.asyncio
++@pytest.mark.parametrize("boundary", ["initial", "final"])
++async def test_half_open_expiry_boundary_consumes_failure_without_acceptance(
++    migrated_database: MigratedDatabase,
++    boundary: str,
++) -> None:
++    engine = migrated_database.engine
++    clock = _MutableClock(NOW)
++    landmarks = _Landmarks(
++        clock if boundary == "final" else None,
++        NOW + timedelta(seconds=10) if boundary == "final" else None,
++    )
++    factory = AsyncUnitOfWorkFactory(engine)
++    service = build_face_liveness_service(
++        async_uow_factory=factory,
++        clock=clock,
++        keys=task1_test_identity_keys(),
++        landmark_model=landmarks,
++    )
++    try:
++        challenge = await service.start(_binding(), now=NOW - timedelta(days=1))
++        clock.value = challenge.expires_at if boundary == "initial" else NOW + timedelta(seconds=1)
++        with pytest.raises(PermissionError, match="^face_challenge_expired$"):
++            await service.verify(challenge.id, challenge.binding, challenge.steps, NOW)
++
++        assert landmarks.calls == (0 if boundary == "initial" else 1)
++        assert _receipt(engine, challenge.id)[0] == "failed"
++        assert _counts(engine) == (1, 2)
++    finally:
++        await factory.aclose()
++
++
++@pytest.mark.asyncio
++async def test_concurrent_verify_allows_exactly_one_success_and_success_audit(
++    migrated_database: MigratedDatabase,
++) -> None:
++    engine = migrated_database.engine
++    clock = _MutableClock(NOW)
++    factory = AsyncUnitOfWorkFactory(engine)
++    service = build_face_liveness_service(
++        async_uow_factory=factory,
++        clock=clock,
++        keys=task1_test_identity_keys(),
++        landmark_model=_Landmarks(),
++    )
++    try:
++        challenge = await service.start(_binding(), now=NOW)
++        clock.value = NOW + timedelta(seconds=1)
++        results = await asyncio.gather(
++            service.verify(challenge.id, challenge.binding, challenge.steps, NOW),
++            service.verify(challenge.id, challenge.binding, challenge.steps, NOW),
++            return_exceptions=True,
++        )
++        assert len([item for item in results if not isinstance(item, BaseException)]) == 1
++        denied = [item for item in results if isinstance(item, PermissionError)]
++        assert len(denied) == 1
++        assert str(denied[0]) == "face_challenge_consumed"
++        assert _receipt(engine, challenge.id)[0] == "succeeded"
++        assert _counts(engine) == (1, 2)
++    finally:
++        await factory.aclose()
++
++
++@pytest.mark.asyncio
++async def test_reordered_steps_consume_failure_and_do_not_reopen(
++    migrated_database: MigratedDatabase,
++) -> None:
++    engine = migrated_database.engine
++    clock = _MutableClock(NOW)
++    factory = AsyncUnitOfWorkFactory(engine)
++    service = build_face_liveness_service(
++        async_uow_factory=factory,
++        clock=clock,
++        keys=task1_test_identity_keys(),
++        landmark_model=_Landmarks(),
++    )
++    try:
++        challenge = await service.start(_binding(), now=NOW)
++        clock.value = NOW + timedelta(seconds=1)
++        with pytest.raises(PermissionError, match="^face_challenge_sequence$"):
++            await service.verify(
++                challenge.id,
++                challenge.binding,
++                tuple(reversed(challenge.steps)),
++                NOW,
++            )
++        with pytest.raises(PermissionError, match="face_challenge_consumed"):
++            await service.verify(challenge.id, challenge.binding, challenge.steps, NOW)
++        assert _receipt(engine, challenge.id)[0] == "failed"
++        assert _counts(engine) == (1, 2)
++    finally:
++        await factory.aclose()
++
++
++@pytest.mark.asyncio
++async def test_steps_and_snapshot_are_stable_across_new_factory(
++    migrated_database: MigratedDatabase,
++) -> None:
++    engine = migrated_database.engine
++    keys = task1_test_identity_keys()
++    first_factory = AsyncUnitOfWorkFactory(engine)
++    service = build_face_liveness_service(
++        async_uow_factory=first_factory,
++        clock=_MutableClock(NOW),
++        keys=keys,
++        landmark_model=_Landmarks(),
++    )
++    challenge = await service.start(_binding(), now=NOW)
++    await first_factory.aclose()
++
++    restarted_engine = create_sqlcipher_engine(
++        migrated_database.path,
++        migrated_database.key,
++    )
++    restarted_factory = AsyncUnitOfWorkFactory(restarted_engine)
++    build_face_liveness_service(
++        async_uow_factory=restarted_factory,
++        clock=_MutableClock(NOW + timedelta(seconds=1)),
++        keys=keys,
++        landmark_model=_Landmarks(),
++    )
++    try:
++        async with restarted_factory() as uow:
++            challenges = cast(FaceLivenessUnitOfWorkPort, uow).identity_challenges
++            snapshot = await challenges.get_open_snapshot(
++                challenge.id,
++                challenge.binding,
++                NOW + timedelta(seconds=1),
++            )
++        assert snapshot.steps == challenge.steps
++        assert snapshot.snapshot_commitment == challenge.snapshot_commitment
++    finally:
++        await restarted_factory.aclose()
++        restarted_engine.dispose()
++
++
++@pytest.mark.asyncio
++async def test_rotated_receipt_key_denies_without_fallback_or_transition(
++    migrated_database: MigratedDatabase,
++) -> None:
++    engine = migrated_database.engine
++    keys = task1_test_identity_keys()
++    first_factory = AsyncUnitOfWorkFactory(engine)
++    first_service = build_face_liveness_service(
++        async_uow_factory=first_factory,
++        clock=_MutableClock(NOW),
++        keys=keys,
++        landmark_model=_Landmarks(),
++    )
++    challenge = await first_service.start(_binding(), now=NOW)
++    await first_factory.aclose()
++
++    rotated_keys = replace(
++        keys,
++        receipt=Task1IdentityKeyMaterial(
++            bytes(range(32, 0, -1)),
++            "rotated-receipt-v1",
++        ),
++    )
++    landmarks = _Landmarks()
++    restarted_engine = create_sqlcipher_engine(
++        migrated_database.path,
++        migrated_database.key,
++    )
++    restarted_factory = AsyncUnitOfWorkFactory(restarted_engine)
++    restarted_service = build_face_liveness_service(
++        async_uow_factory=restarted_factory,
++        clock=_MutableClock(NOW + timedelta(seconds=1)),
++        keys=rotated_keys,
++        landmark_model=landmarks,
++    )
++    try:
++        with pytest.raises(PermissionError, match="face_challenge_invalid"):
++            await restarted_service.verify(
++                challenge.id,
++                challenge.binding,
++                challenge.steps,
++                NOW,
++            )
++        assert landmarks.calls == 0
++        assert _receipt(restarted_engine, challenge.id)[0] == "open"
++        assert _counts(restarted_engine) == (1, 1)
++    finally:
++        await restarted_factory.aclose()
++        restarted_engine.dispose()
++
++
++@pytest.mark.asyncio
++async def test_start_samples_trusted_time_only_after_shared_lock_wait(
++    migrated_database: MigratedDatabase,
++) -> None:
++    engine = migrated_database.engine
++    clock = _MutableClock(NOW)
++    factory = AsyncUnitOfWorkFactory(engine)
++    service = build_face_liveness_service(
++        async_uow_factory=factory,
++        clock=clock,
++        keys=task1_test_identity_keys(),
++        landmark_model=_Landmarks(),
++    )
++    try:
++        async with factory():
++            pending = asyncio.create_task(service.start(_binding(), now=NOW))
++            for _ in range(8):
++                await asyncio.sleep(0)
++            assert not pending.done()
++            clock.value = NOW + timedelta(seconds=4)
++        challenge = await pending
++        assert challenge.issued_at == NOW + timedelta(seconds=4)
++    finally:
++        await factory.aclose()
++
++
++@pytest.mark.asyncio
++@pytest.mark.parametrize("phase", ["start", "terminal"])
++async def test_audit_failure_rolls_back_challenge_mutation(
++    migrated_database: MigratedDatabase,
++    monkeypatch: pytest.MonkeyPatch,
++    phase: str,
++) -> None:
++    engine = migrated_database.engine
++    clock = _MutableClock(NOW)
++    factory = AsyncUnitOfWorkFactory(engine)
++    service = build_face_liveness_service(
++        async_uow_factory=factory,
++        clock=clock,
++        keys=task1_test_identity_keys(),
++        landmark_model=_Landmarks(),
++    )
++    challenge = None
++    if phase == "terminal":
++        challenge = await service.start(_binding(), now=NOW)
++        clock.value = NOW + timedelta(seconds=1)
++
++    async def fail_append(*_args: object, **_kwargs: object) -> None:
++        raise RuntimeError("synthetic audit failure")
++
++    monkeypatch.setattr(AsyncAuditLedger, "append", fail_append)
++    try:
++        with pytest.raises(RuntimeError, match="synthetic audit failure"):
++            if phase == "start":
++                await service.start(_binding(), now=NOW)
++            else:
++                assert challenge is not None
++                await service.verify(challenge.id, challenge.binding, challenge.steps, NOW)
++
++        if phase == "start":
++            assert _counts(engine) == (0, 0)
++        else:
++            assert challenge is not None
++            assert _receipt(engine, challenge.id)[0] == "open"
++            assert _counts(engine) == (1, 1)
++    finally:
++        await factory.aclose()
++
++
++@pytest.mark.asyncio
++@pytest.mark.parametrize(
++    "tamper_sql,params",
++    [
++        (
++            "UPDATE idempotency_receipts SET result_hmac_key_id=:value WHERE id=:id",
++            {"value": "unknown-key-v1"},
++        ),
++        (
++            "UPDATE idempotency_receipts SET result_hmac_b64=:value WHERE id=:id",
++            {"value": "A" * 43 + "="},
++        ),
++        (
++            "UPDATE idempotency_receipts SET operation=:value WHERE id=:id",
++            {"value": "identity.foreign_operation"},
++        ),
++    ],
++)
++async def test_untrusted_or_foreign_metadata_denies_without_inference_or_transition(
++    migrated_database: MigratedDatabase,
++    tamper_sql: str,
++    params: dict[str, str],
++) -> None:
++    engine = migrated_database.engine
++    clock = _MutableClock(NOW)
++    landmarks = _Landmarks()
++    factory = AsyncUnitOfWorkFactory(engine)
++    service = build_face_liveness_service(
++        async_uow_factory=factory,
++        clock=clock,
++        keys=task1_test_identity_keys(),
++        landmark_model=landmarks,
++    )
++    try:
++        challenge = await service.start(_binding(), now=NOW)
++        with engine.begin() as connection:
++            connection.execute(text(tamper_sql), params | {"id": str(challenge.id)})
++        clock.value = NOW + timedelta(seconds=1)
++
++        with pytest.raises(PermissionError, match="face_challenge_invalid"):
++            await service.verify(challenge.id, challenge.binding, challenge.steps, NOW)
++        assert landmarks.calls == 0
++        assert _counts(engine) == (1, 1)
++        assert _receipt(engine, challenge.id)[0] == "open"
++    finally:
++        await factory.aclose()
++
++
++@pytest.mark.asyncio
++async def test_builder_uses_supplied_factory_closes_registration_and_performs_no_io(
++    migrated_database: MigratedDatabase,
++) -> None:
++    engine = migrated_database.engine
++    clock = _MutableClock(NOW)
++    landmarks = _Landmarks()
++    factory = AsyncUnitOfWorkFactory(engine)
++    service = build_face_liveness_service(
++        async_uow_factory=factory,
++        clock=clock,
++        keys=task1_test_identity_keys(),
++        landmark_model=landmarks,
++    )
++    assert service._uow_factory is factory
++    assert clock.calls == 0
++    assert landmarks.calls == 0
++    with pytest.raises(ValueError, match="invalid repository facade registration"):
++        build_face_liveness_service(
++            async_uow_factory=factory,
++            clock=clock,
++            keys=task1_test_identity_keys(),
++            landmark_model=landmarks,
++        )
++    pending = factory()
++    with pytest.raises(RuntimeError, match="repository facade registration closed"):
++        build_face_liveness_service(
++            async_uow_factory=factory,
++            clock=clock,
++            keys=task1_test_identity_keys(),
++            landmark_model=landmarks,
++        )
++    del pending
++    await factory.aclose()
++
++
++@pytest.mark.asyncio
++async def test_storage_and_public_audit_retain_no_observations_or_raw_binding(
++    migrated_database: MigratedDatabase,
++) -> None:
++    engine = migrated_database.engine
++    clock = _MutableClock(NOW)
++    factory = AsyncUnitOfWorkFactory(engine)
++    service = build_face_liveness_service(
++        async_uow_factory=factory,
++        clock=clock,
++        keys=task1_test_identity_keys(),
++        landmark_model=_Landmarks(),
++    )
++    supplied = _binding()
++    try:
++        challenge = await service.start(supplied, now=NOW)
++        clock.value = NOW + timedelta(seconds=1)
++        await service.verify(challenge.id, supplied, challenge.steps, NOW)
++        with engine.connect() as connection:
++            receipt = connection.execute(
++                text(
++                    "SELECT operation,scope,idempotency_key,state,result_hmac_key_id,"
++                    "result_hmac_b64,first_seen_at,last_seen_at,expires_at "
++                    "FROM idempotency_receipts WHERE id=:id"
++                ),
++                {"id": str(challenge.id)},
++            ).one()
++            audit_bodies = (
++                connection.execute(
++                    text("SELECT canonical_body_json FROM audit_receipts ORDER BY ordinal")
++                )
++                .scalars()
++                .all()
++            )
++            revision = connection.execute(
++                text("SELECT version_num FROM alembic_version")
++            ).scalar_one()
++            tables = set(
++                connection.execute(
++                    text("SELECT name FROM sqlite_master WHERE type='table'")
++                ).scalars()
++            )
++        retained = "\n".join([*(str(value) for value in receipt), *audit_bodies])
++        for raw_id in (
++            supplied.household_id,
++            supplied.proposal_id,
++            supplied.turn_id,
++            supplied.idempotency_key,
++            supplied.session_id,
++            supplied.subject_id,
++        ):
++            assert raw_id is not None
++            assert str(raw_id) not in retained
++        assert '"steps"' not in retained
++        assert "blink" not in retained
++        assert revision == "0015_owner_action_sessions"
++        assert "identity_challenges" not in tables
++    finally:
++        await factory.aclose()

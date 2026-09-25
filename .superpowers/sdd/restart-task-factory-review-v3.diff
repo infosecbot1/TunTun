@@ -1,0 +1,299 @@
+# Restart task-factory review packet v3
+
+Base/HEAD unchanged: f779ee813929fdcf142d4adc681d2704c83f3a09. Both files clean pre-turn. Production unchanged from v2; test now clears retained cancellation traceback before garbage collection within warning capture. No commits.
+
+diff --git a/apps/core/src/tuntun_core/services/resilience/recovery.py b/apps/core/src/tuntun_core/services/resilience/recovery.py
+index 2e2a771..39b4ee5 100644
+--- a/apps/core/src/tuntun_core/services/resilience/recovery.py
++++ b/apps/core/src/tuntun_core/services/resilience/recovery.py
+@@ -1,48 +1,74 @@
+ from __future__ import annotations
+ 
+ import asyncio
+ import math
+ from collections.abc import Awaitable, Callable
++from contextlib import suppress
+ from dataclasses import dataclass
+ from typing import Literal, Protocol
+ 
+ RecoveryOperation = Callable[[], Awaitable[None]]
+ RecoveryOperationName = Literal[
+     "settle_ambiguous",
+     "reconcile_idempotency",
+     "discard_stale_media",
+     "preserve_unapproved_proposals",
+ ]
+ _DEFAULT_OPERATION_ORDER: tuple[RecoveryOperationName, ...] = (
+     "settle_ambiguous",
+     "reconcile_idempotency",
+     "discard_stale_media",
+     "preserve_unapproved_proposals",
+ )
+ 
+ 
++def _spawn_recovery_operation(operation: RecoveryOperation) -> asyncio.Task[None]:
++    async def invoke() -> None:
++        await operation()
++
++    coroutine = invoke()
++    try:
++        return asyncio.create_task(coroutine, name="restart-recovery-operation")
++    except BaseException as error:
++        with suppress(BaseException):
++            coroutine.close()
++        if not isinstance(error, Exception):
++            raise
++        fallback = invoke()
++        try:
++            return asyncio.Task(
++                fallback,
++                loop=asyncio.get_running_loop(),
++                name="restart-recovery-operation",
++            )
++        except BaseException:
++            with suppress(BaseException):
++                fallback.close()
++            raise
++
++
+ class ErrorSafePort(Protocol):
+     async def enter_error_safe(self, reason: str) -> None: ...
+ 
+ 
+ @dataclass(frozen=True, slots=True)
+ class RestartRecoveryReport:
+     completed_steps: tuple[str, ...]
+     failed_steps: tuple[str, ...]
+     error_safe_latched: bool
+ 
+ 
+ class RestartRecoveryError(RuntimeError):
+     def __init__(self, failed_steps: tuple[str, ...]) -> None:
+         super().__init__("restart_reconciliation_failed")
+         self.failed_steps = failed_steps
+ 
+ 
+ class RestartRecovery:
+     """Reconcile ambiguous durable effects and discard ephemeral work after restart."""
+ 
+     _REASON = "restart_reconciliation_failed"
+ 
+     def __init__(
+         self,
+         *,
+@@ -93,79 +119,79 @@ class RestartRecovery:
+             if (
+                 queued_attempt_token is not None
+                 and queued_attempt_token == self._last_failed_attempt_token
+                 and self._last_failed_attempt_error is not None
+             ):
+                 raise self._last_failed_attempt_error
+             self._attempt_token += 1
+             attempt_token = self._attempt_token
+             try:
+                 report = await self._run_once_locked()
+             except BaseException as error:
+                 self._last_failed_attempt_token = attempt_token
+                 self._last_failed_attempt_error = error
+                 raise
+             self._completed_report = report
+             self._last_failed_attempt_token = None
+             self._last_failed_attempt_error = None
+             return report
+ 
+     async def _run_once_locked(self) -> RestartRecoveryReport:
+         completed: list[str] = []
+         failed: list[str] = []
+         cancellation: asyncio.CancelledError | None = None
+         for name, operation in self._operations:
+             try:
+-                await self._run_bounded(operation())
++                await self._run_bounded(operation)
+             except asyncio.CancelledError as error:
+                 failed.append(name)
+                 if cancellation is None:
+                     cancellation = error
+             except Exception:
+                 failed.append(name)
+             else:
+                 completed.append(name)
+ 
+         if failed:
+             try:
+-                await self._run_bounded(self._error_safe.enter_error_safe(self._REASON))
++                await self._run_bounded(lambda: self._error_safe.enter_error_safe(self._REASON))
+             except asyncio.CancelledError as error:
+                 failed.append("enter_error_safe")
+                 if cancellation is None:
+                     cancellation = error
+             except Exception:
+                 failed.append("enter_error_safe")
+             if cancellation is not None:
+                 raise cancellation
+             raise RestartRecoveryError(tuple(failed))
+ 
+         return RestartRecoveryReport(
+             completed_steps=tuple(completed),
+             failed_steps=(),
+             error_safe_latched=False,
+         )
+ 
+-    async def _run_bounded(self, awaitable: Awaitable[None]) -> None:
+-        task = asyncio.ensure_future(awaitable)
++    async def _run_bounded(self, operation: RecoveryOperation) -> None:
++        task = _spawn_recovery_operation(operation)
+         try:
+             done, _ = await asyncio.wait({task}, timeout=self._step_timeout_seconds)
+         except asyncio.CancelledError:
+             if not task.done():
+                 task.cancel()
+                 self._observe_detached(task)
+             raise
+         if not done:
+             task.cancel()
+             self._observe_detached(task)
+             raise TimeoutError
+         await task
+ 
+     def _observe_detached(self, task: asyncio.Future[None]) -> None:
+         self._detached_observations.add(task)
+         task.add_done_callback(self._finish_detached_observation)
+ 
+     def _finish_detached_observation(self, task: asyncio.Future[None]) -> None:
+         self._detached_observations.discard(task)
+         try:
+             task.exception()
+         except asyncio.CancelledError:
+             return
+diff --git a/tests/integration/faults/test_disk_and_key_failures.py b/tests/integration/faults/test_disk_and_key_failures.py
+index 1f52d8b..c713d81 100644
+--- a/tests/integration/faults/test_disk_and_key_failures.py
++++ b/tests/integration/faults/test_disk_and_key_failures.py
+@@ -1,29 +1,33 @@
+ from __future__ import annotations
+ 
+ import asyncio
++import gc
++import warnings
++from collections.abc import Coroutine
+ from dataclasses import dataclass, field
++from typing import Any
+ 
+ import pytest
+ from tuntun_core.services.resilience.faults import (
+     AuditIntegrityFailure,
+     ClockRegressionFailure,
+     FaultCategory,
+     FaultPolicy,
+     KeyUnavailableFailure,
+     QueueSaturatedFailure,
+     StorageUnavailableFailure,
+     TransientProviderFailure,
+ )
+ from tuntun_core.services.resilience.recovery import RestartRecovery, RestartRecoveryError
+ 
+ 
+ @pytest.mark.parametrize(
+     ("error", "category"),
+     (
+         (StorageUnavailableFailure(), FaultCategory.STORAGE_UNAVAILABLE),
+         (KeyUnavailableFailure(), FaultCategory.KEY_UNAVAILABLE),
+         (AuditIntegrityFailure(), FaultCategory.AUDIT_INTEGRITY),
+         (ClockRegressionFailure(), FaultCategory.CLOCK_REGRESSION),
+     ),
+ )
+ def test_storage_key_and_audit_failures_require_error_safe_without_plaintext_fallback(
+@@ -112,50 +116,92 @@ async def test_restart_recovery_runs_every_cleanup_and_latches_error_safe_on_any
+ @pytest.mark.asyncio
+ async def test_successful_restart_recovery_reports_only_content_free_step_names() -> None:
+     events: list[str] = []
+     error_safe = ErrorSafe(events)
+     recovery = RestartRecovery(
+         settle_ambiguous=Step("settle", events).run,
+         reconcile_idempotency=Step("idempotency", events).run,
+         discard_stale_media=Step("media", events).run,
+         preserve_unapproved_proposals=Step("proposals", events).run,
+         error_safe=error_safe,
+     )
+ 
+     report = await recovery.reconcile()
+ 
+     assert report.completed_steps == (
+         "settle_ambiguous",
+         "reconcile_idempotency",
+         "discard_stale_media",
+         "preserve_unapproved_proposals",
+     )
+     assert report.failed_steps == ()
+     assert report.error_safe_latched is False
+     assert events == ["settle", "idempotency", "media", "proposals"]
+ 
+ 
++@pytest.mark.asyncio
++async def test_task_factory_cancellation_remains_primary_without_invoking_recovery() -> None:
++    events: list[str] = []
++    operation = Step("operation", events).run
++    recovery = RestartRecovery(
++        settle_ambiguous=operation,
++        reconcile_idempotency=operation,
++        discard_stale_media=operation,
++        preserve_unapproved_proposals=operation,
++        error_safe=ErrorSafe(events),
++    )
++    cancellation = asyncio.CancelledError("synthetic_task_factory_cancellation")
++
++    def cancelling_factory(
++        loop: asyncio.AbstractEventLoop,
++        coroutine: Coroutine[Any, Any, Any],
++        **kwargs: Any,
++    ) -> asyncio.Task[Any]:
++        del loop, coroutine, kwargs
++        raise cancellation
++
++    loop = asyncio.get_running_loop()
++    previous_factory = loop.get_task_factory()
++    caught: BaseException | None = None
++    with warnings.catch_warnings(record=True) as captured:
++        warnings.simplefilter("always")
++        loop.set_task_factory(cancelling_factory)
++        try:
++            try:
++                await recovery.reconcile()
++            except BaseException as error:
++                caught = error
++        finally:
++            loop.set_task_factory(previous_factory)
++        cancellation.__traceback__ = None
++        gc.collect()
++
++    assert caught is cancellation
++    assert events == []
++    assert not any("was never awaited" in str(item.message) for item in captured)
++
++
+ @pytest.mark.asyncio
+ async def test_concurrent_restart_callers_share_one_successful_reconciliation() -> None:
+     events: list[str] = []
+     entered = asyncio.Event()
+     release = asyncio.Event()
+ 
+     async def settle() -> None:
+         events.append("settle")
+         entered.set()
+         await release.wait()
+ 
+     error_safe = ErrorSafe(events)
+     recovery = RestartRecovery(
+         settle_ambiguous=settle,
+         reconcile_idempotency=Step("idempotency", events).run,
+         discard_stale_media=Step("media", events).run,
+         preserve_unapproved_proposals=Step("proposals", events).run,
+         error_safe=error_safe,
+     )
+ 
+     first = asyncio.create_task(recovery.reconcile())
+     await entered.wait()
+     second = asyncio.create_task(recovery.reconcile())
+     release.set()
+ 
+

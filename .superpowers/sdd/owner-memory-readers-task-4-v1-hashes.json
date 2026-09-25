@@ -1,0 +1,14 @@
+[
+  {
+    "path": "apps/core/src/tuntun_core/adapters/sqlcipher/owner_memory_views.py",
+    "sha256": "d0a388131005f330b2faaed1d8afe34f9295c5b529b3f8313e7ba5629f75a42b"
+  },
+  {
+    "path": "tests/integration/storage/test_owner_memory_views.py",
+    "sha256": "fe18ba228af537b0a492e7321c0af6c230fcbae0b3e0cc3306f13b72917e2ba5"
+  },
+  {
+    "path": "tests/integration/storage/test_owner_memory_read_races.py",
+    "sha256": "d0f602e350f167ee5f0fac4719864ecddae2ddbe9adfe7038f8285d38d1cec05"
+  }
+]

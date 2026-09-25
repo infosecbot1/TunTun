@@ -1,0 +1,2480 @@
+diff --git a/tests/fixtures/search_status_owned.py b/tests/fixtures/search_status_owned.py
+index 7fdd522..9f50ba0 100644
+--- a/tests/fixtures/search_status_owned.py
++++ b/tests/fixtures/search_status_owned.py
+@@ -1,12 +1,12 @@
+ """Actual same-task owner setup shared by owned search budget tests."""
+ 
+ from __future__ import annotations
+ 
+ import hashlib
+-from contextlib import contextmanager
++from contextlib import asynccontextmanager
+ from dataclasses import dataclass
+ from datetime import datetime, timedelta
+ from typing import Any
+ from uuid import UUID, uuid4
+ 
+ from tuntun_contracts.base import canonical_mapping_bytes
+@@ -20,18 +20,21 @@ from tuntun_core.services.providers.review import (
+     RuntimeProviderIdentity,
+     SqlcipherCurrentProviderReviews,
+ )
+ from tuntun_core.services.search.consent_budget import SearchBudgetService
+ from tuntun_core.services.search.operation_handoff import _Cleanup, _OperationHandoff, _Record
+ from tuntun_core.services.search.status_writes import _SearchStatusBridge, _SourceIds, _WorkerFacet
++from tuntun_core.services.search.subject_binding import SearchSubjectSnapshot
+ from tuntun_core.services.sessions.manager import SessionAdmission
+ from tuntun_core.services.storage_time import utc_storage
+ from tuntun_core.services.transactions.protocols import UnitOfWorkProtocol
+ from tuntun_core.workflows.conversation import SearchCloseReason
+ from tuntun_testing.fake_clock import FakeClock
+ 
++from tests.fixtures.search_subject_capture import search_subject_capture
++
+ 
+ def _review(now: datetime) -> dict[str, Any]:
+     # Same canonical reviewed fixture recipe as unit/budget/test_boundaries.py.
+     hard: dict[str, Any] = {
+         "project_id_commitment_sha256": "a" * 64,
+         "threshold_micros_usd": 100_000_000,
+@@ -125,23 +128,28 @@ class _Owner:
+     repository: SqlSearchStatusRepository
+     guard: BudgetGuard
+     service: SearchBudgetService
+     clock: FakeClock
+     evidence: BudgetEvidenceService
+     originals: list[AsyncUnitOfWork]
++    subject: SearchSubjectSnapshot
+ 
+ 
+-@contextmanager
+-def _owner(
++@asynccontextmanager
++async def _owner(
+     database, clock, catalog, evidence, *, hard=150_000_000, soft=100_000_000, admission=None
+ ):
+-    # Invoked inside each TEST TASK; no body is entered by an async fixture task.
++    # Async generator body executes inline in the actual TEST TASK.
+     if admission is None:
+-        admission = SessionAdmission(uuid4(), uuid4(), context_session_id=uuid4())
++        admission = SessionAdmission(
++            uuid4(),
++            uuid4(),
++            context_session_id=uuid4(),
++            one_turn_context=False,
++        )
+     tracker = PrivacyOperationTracker(None, max_turns=2)
+-    tracker.admit_turn(household_id=admission.household_id, turn_id=admission.turn_id, permit=None)
+     bridge = _SearchStatusBridge(process_epoch=database.process_epoch, clock=clock)
+     bridge._configure_process_binding(
+         _SearchProcessBinding(
+             lease=database.process_lease,
+             factory=database.factory,
+             database=database.path,
+@@ -150,46 +158,63 @@ def _owner(
+     )
+     status = bridge._worker_facet()
+     repository = SqlSearchStatusRepository(budget_evidence=evidence, clock=clock, status=status)
+     originals: list[AsyncUnitOfWork] = []
+ 
+     def original_factory() -> AsyncUnitOfWork:
+-        # Observe identity only; return the actual original, never an ownership wrapper.
+         original = database.factory()
+         originals.append(original)
+         return original
+ 
+-    handoff = _OperationHandoff(
+-        tracker,
+-        lambda _: admission,
+-        _NoResources(),
+-        _NoResources(),
+-        status=bridge,
+-        uow_factory=original_factory,
+-        status_repository=repository,
+-    )
+-
+     guard = BudgetGuard(
+         original_factory,
+         clock,
+         catalog,
+         SqlcipherCurrentProviderReviews(_RuntimeIdentities()),
+         evidence,
+         hard_limit=hard,
+         soft_limit=soft,
+     )
+     service = SearchBudgetService(guard, status=status, status_repository=repository)
+-    record = handoff.begin(admission.turn_id)
+-    try:
++    async with search_subject_capture(
++        database,
++        clock,
++        bridge,
++        tracker,
++        admission,
++        originals=originals,
++    ) as capture:
++
++        def resolve_admission(turn_id):
++            active = capture.sessions.active
++            return active if active is not None and active.turn_id == turn_id else None
++
++        handoff = _OperationHandoff(
++            tracker,
++            resolve_admission,
++            _NoResources(),
++            _NoResources(),
++            status=bridge,
++            uow_factory=original_factory,
++            status_repository=repository,
++        )
++        record = handoff.begin(capture.admission.turn_id, provider_context=capture.context)
++        capture.record = record
++        assert record.admission == capture.sessions.active
+         yield _Owner(
+-            handoff, record, status, repository, guard, service, clock, evidence, originals
++            handoff,
++            record,
++            status,
++            repository,
++            guard,
++            service,
++            clock,
++            evidence,
++            originals,
++            capture.subject,
+         )
+-    finally:
+-        # Lifetime release only, never durable cleanup completion or handoff.finish.
+-        if record.lease is not None:
+-            record.lease.finish_body()
+ 
+ 
+ def _cursor(owner: _Owner) -> tuple[Any, ...] | None:
+     assert owner.record.status is not None
+     value = owner.record.status.cursor
+     if value is None:
+
+diff --git a/tests/integration/search/test_search_status_budget_writes.py b/tests/integration/search/test_search_status_budget_writes.py
+index d742761..dae6389 100644
+--- a/tests/integration/search/test_search_status_budget_writes.py
++++ b/tests/integration/search/test_search_status_budget_writes.py
+@@ -524,13 +524,13 @@ async def test_public_service_binds_every_real_financial_outcome(
+     catalog,
+     budget_evidence,
+     outcome,
+ ):
+     if outcome == "deny_unknown_price":
+         catalog = PriceCatalog(prices=(), fx=catalog.fx)
+-    with _owner(
++    async with _owner(
+         database,
+         route_clock,
+         catalog,
+         budget_evidence,
+         hard=1 if outcome == "deny_hard_limit" else 150_000_000,
+         soft=1 if outcome == "allow_soft_warning" else 100_000_000,
+@@ -565,13 +565,13 @@ async def test_public_service_binds_every_real_financial_outcome(
+ async def test_status_cas_failure_rolls_back_already_written_source_binding_and_warning(
+     database,
+     route_clock,
+     catalog,
+     budget_evidence,
+ ):
+-    with _owner(database, route_clock, catalog, budget_evidence, soft=1) as owner:
++    async with _owner(database, route_clock, catalog, budget_evidence, soft=1) as owner:
+         await _ready(database, owner)
+         before, prior = await _snapshot(database), _cursor(owner)
+         request = _request(owner)
+         with _fail_after_source(database) as observed, pytest.raises(_InjectedCASFailure):
+             await owner.service.reserve_one_call(
+                 context=request,
+@@ -592,13 +592,13 @@ async def test_financial_cursor_advances_only_after_actual_original_commit_exit_
+     database,
+     route_clock,
+     catalog,
+     budget_evidence,
+     monkeypatch,
+ ):
+-    with _owner(database, route_clock, catalog, budget_evidence) as owner:
++    async with _owner(database, route_clock, catalog, budget_evidence) as owner:
+         await _ready(database, owner)
+         prior = _cursor(owner)
+         committed, exited = AsyncUnitOfWork.commit, AsyncUnitOfWork.__aexit__
+         boundaries = []
+ 
+         async def observe_commit(original):
+@@ -640,13 +640,13 @@ async def test_real_source_rowcount_failure_rolls_back_whole_transaction(
+     database,
+     route_clock,
+     catalog,
+     budget_evidence,
+     target,
+ ):
+-    with _owner(database, route_clock, catalog, budget_evidence, soft=1) as owner:
++    async with _owner(database, route_clock, catalog, budget_evidence, soft=1) as owner:
+         await _ready(database, owner)
+         before, prior = await _snapshot(database), _cursor(owner)
+         prepared, permit, _ = _prepare(owner, _request(owner))
+         async with _ignored_source_insert(database, target):
+             with (
+                 _source_inserts(database) as inserts,
+@@ -677,13 +677,13 @@ async def _rolled_back(database, owner, request):
+ async def test_immutable_same_owner_retry_preserves_signed_source_uuid_and_times(
+     database,
+     route_clock,
+     catalog,
+     budget_evidence,
+ ):
+-    with _owner(database, route_clock, catalog, budget_evidence, soft=1) as owner:
++    async with _owner(database, route_clock, catalog, budget_evidence, soft=1) as owner:
+         await _ready(database, owner)
+         request = _request(owner)
+         prepared, permit, reservation_id, original_row = await _rolled_back(
+             database, owner, request
+         )
+         route_clock.advance(1)
+@@ -708,13 +708,13 @@ async def test_rollback_retry_rejects_changed_input_or_token_before_source_inser
+     database,
+     route_clock,
+     catalog,
+     budget_evidence,
+     alteration,
+ ):
+-    with _owner(database, route_clock, catalog, budget_evidence) as owner:
++    async with _owner(database, route_clock, catalog, budget_evidence) as owner:
+         await _ready(database, owner)
+         request = _request(owner)
+         prepared, permit, reservation_id, _ = await _rolled_back(database, owner, request)
+         owner.handoff.status_retry(owner.record, permit)
+         if alteration in {"request_id", "attempt_id"}:
+             changed = request.model_copy(update={alteration: uuid4()})
+@@ -756,13 +756,13 @@ async def test_same_prepared_retry_rechecks_current_authorization_and_budget(
+         expires = datetime(2026, 11, 1, tzinfo=UTC)
+         catalog = replace(
+             catalog,
+             prices=tuple(replace(row, expires_at=expires) for row in catalog.prices),
+             fx=replace(catalog.fx, expires_at=expires),
+         )
+-    with _owner(database, route_clock, catalog, budget_evidence, hard=20_000) as owner:
++    async with _owner(database, route_clock, catalog, budget_evidence, hard=20_000) as owner:
+         await _ready(database, owner)
+         request = _request(owner)
+         prepared, permit, reservation_id, original_row = await _rolled_back(
+             database, owner, request
+         )
+         if constraint == "expired_reservation":
+@@ -830,15 +830,15 @@ async def test_malformed_actual_ownership_rejects_before_any_source_insert(
+     database,
+     route_clock,
+     catalog,
+     budget_evidence,
+     mismatch,
+ ):
+-    with _owner(database, route_clock, catalog, budget_evidence) as owner:
++    async with _owner(database, route_clock, catalog, budget_evidence) as owner:
+         await _ready(database, owner)
+-        with _owner(database, route_clock, catalog, budget_evidence) as other:
++        async with _owner(database, route_clock, catalog, budget_evidence) as other:
+             request = _request(owner)
+             prepared, permit, _ = _prepare(owner, request)
+             before, prior = await _snapshot(database), _cursor(owner)
+             overrides = {}
+             if mismatch == "copied_permit":
+                 permit = copy(permit)
+@@ -866,13 +866,13 @@ async def test_malformed_actual_ownership_rejects_before_any_source_insert(
+             assert _cursor(owner) == prior
+ 
+ 
+ async def test_rollback_retry_is_rejected_in_another_task(
+     database, route_clock, catalog, budget_evidence
+ ):
+-    with _owner(database, route_clock, catalog, budget_evidence) as owner:
++    async with _owner(database, route_clock, catalog, budget_evidence) as owner:
+         await _ready(database, owner)
+         prepared, permit, _, _ = await _rolled_back(database, owner, _request(owner))
+         before, prior = await _snapshot(database), _cursor(owner)
+ 
+         async def foreign_retry():
+             owner.handoff.status_retry(owner.record, permit)
+@@ -907,13 +907,13 @@ async def test_sealed_retry_rejects_independently_valid_changed_preparation(
+     alternate_database,
+     route_clock,
+     catalog,
+     budget_evidence,
+     alteration,
+ ):
+-    with _owner(database, route_clock, catalog, budget_evidence) as owner:
++    async with _owner(database, route_clock, catalog, budget_evidence) as owner:
+         await _ready(database, owner)
+         request = _request(owner)
+         baseline, permit, reservation_id, original = await _rolled_back(database, owner, request)
+         changed_request, changed_catalog = request, catalog
+         prepared_clock = FakeClock(route_clock.now())
+         expiry_seconds = 900
+@@ -960,13 +960,13 @@ async def test_sealed_retry_rejects_independently_valid_changed_preparation(
+         baseline_input = owner.guard._prepared_reservation_input(baseline)
+         assert owner.guard._prepared_reservation_input(changed) != baseline_input
+         before, prior = await _snapshot(database), _cursor(owner)
+         # Independent isolated database, same real admission identities, actual
+         # fresh tracker/body/bridge and mandatory wrapper: prove this exact
+         # alternate input is financially valid without superseding the baseline.
+-        with _owner(
++        async with _owner(
+             alternate_database,
+             route_clock,
+             changed_catalog,
+             budget_evidence,
+             admission=owner.record.admission,
+         ) as alternate_owner:
+@@ -1074,13 +1074,13 @@ async def test_prepared_codec_rejects_noncanonical_or_malformed_complete_input(
+     database,
+     route_clock,
+     catalog,
+     budget_evidence,
+     damage,
+ ):
+-    with _owner(database, route_clock, catalog, budget_evidence) as owner:
++    async with _owner(database, route_clock, catalog, budget_evidence) as owner:
+         prepared = owner.guard._prepare_reservation(_request(owner), reservation_id=uuid4())
+         encoded = owner.guard._prepared_reservation_input(prepared)
+         value = json.loads(encoded)
+         if damage == "version":
+             value["version"] = "next"
+         elif damage == "extra":
+@@ -1132,13 +1132,13 @@ async def test_prepared_codec_round_trips_genuine_signed_schedule_above_32_tiers
+                 tier_min_input_tokens=index * 100,
+                 tier_max_input_tokens=index * 100 + 99,
+             )
+             for index in range(33)
+         ),
+     )
+-    with _owner(database, route_clock, tiered, budget_evidence) as owner:
++    async with _owner(database, route_clock, tiered, budget_evidence) as owner:
+         request = _request(owner).model_copy(
+             update={
+                 "category": "llm",
+                 "usage_ceiling": LlmUsageUnits(category="llm", input_tokens=3201, output_tokens=1),
+             }
+         )
+@@ -1161,13 +1161,13 @@ async def test_resume_rollback_decodes_sealed_input_and_reuses_authentic_attempt
+     database,
+     route_clock,
+     catalog,
+     budget_evidence,
+     monkeypatch,
+ ):
+-    with _owner(database, route_clock, catalog, budget_evidence, soft=1) as owner:
++    async with _owner(database, route_clock, catalog, budget_evidence, soft=1) as owner:
+         await _ready(database, owner)
+         request = _request(owner)
+         _, permit, reservation_id, original_row = await _rolled_back(database, owner, request)
+         retained, outcome = owner.handoff._status_reservation_attempt(owner.record)
+         assert retained is permit and outcome == "rolled_back"
+         route_clock.advance(1)
+@@ -1207,13 +1207,13 @@ async def test_resume_committed_rebuilds_exact_result_without_writes_or_claims(
+     budget_evidence,
+     monkeypatch,
+     outcome,
+ ):
+     if outcome == "deny_unknown_price":
+         catalog = PriceCatalog(prices=(), fx=catalog.fx)
+-    with _owner(
++    async with _owner(
+         database,
+         route_clock,
+         catalog,
+         budget_evidence,
+         hard=1 if outcome == "deny_hard_limit" else 150_000_000,
+         soft=1 if outcome == "allow_soft_warning" else 100_000_000,
+@@ -1298,13 +1298,13 @@ async def test_resume_requires_current_deciding_body_and_unsuperseded_ack(
+     route_clock,
+     catalog,
+     budget_evidence,
+     outcome,
+     rejection,
+ ):
+-    with _owner(database, route_clock, catalog, budget_evidence) as owner:
++    async with _owner(database, route_clock, catalog, budget_evidence) as owner:
+         await _ready(database, owner)
+         request = _request(owner)
+         if outcome == "rolled_back":
+             _, permit, reservation_id, _ = await _rolled_back(database, owner, request)
+         else:
+             prepared, permit, reservation_id = _prepare(owner, request)
+@@ -1379,13 +1379,13 @@ async def test_resume_requires_current_deciding_body_and_unsuperseded_ack(
+ async def test_generic_bind_reservation_issuance_rejects_unsealed_input(
+     database,
+     route_clock,
+     catalog,
+     budget_evidence,
+ ):
+-    with _owner(database, route_clock, catalog, budget_evidence) as owner:
++    async with _owner(database, route_clock, catalog, budget_evidence) as owner:
+         await _ready(database, owner)
+         before, prior = await _snapshot(database), _cursor(owner)
+         with _source_inserts(database) as inserts, pytest.raises(PermissionError):
+             owner.handoff.status_mutation(
+                 owner.record,
+                 event="bind_reservation",
+@@ -1401,13 +1401,13 @@ async def test_resume_rechecks_exact_committed_ack_after_read_exit(
+     route_clock,
+     catalog,
+     budget_evidence,
+     monkeypatch,
+     fence,
+ ):
+-    with _owner(database, route_clock, catalog, budget_evidence) as owner:
++    async with _owner(database, route_clock, catalog, budget_evidence) as owner:
+         await _ready(database, owner)
+         request = _request(owner)
+         prepared, permit, reservation_id = _prepare(owner, request)
+         result = await _reserve(owner, prepared, permit)
+         source = await _assert_bound(database, owner, request, result)
+         original_count, exited = len(owner.originals), AsyncUnitOfWork.__aexit__
+@@ -1473,13 +1473,13 @@ async def test_resume_rechecks_exact_committed_ack_after_read_exit(
+ async def test_committed_resume_rejects_changed_expiry_despite_authentic_signed_source(
+     database,
+     route_clock,
+     catalog,
+     budget_evidence,
+ ):
+-    with _owner(database, route_clock, catalog, budget_evidence) as owner:
++    async with _owner(database, route_clock, catalog, budget_evidence) as owner:
+         await _ready(database, owner)
+         request = _request(owner)
+         prepared, permit, reservation_id = _prepare(owner, request)
+         result = await _reserve(owner, prepared, permit)
+         source = await _assert_bound(database, owner, request, result)
+         changed_expiry = utc_storage(parse_utc_storage(source["expires_at"]) - timedelta(seconds=1))
+@@ -1510,13 +1510,13 @@ async def test_committed_resume_rejects_changed_expiry_despite_authentic_signed_
+         assert await _snapshot(database) == before and _cursor(owner) == prior
+ 
+ 
+ async def test_generic_search_reserve_cannot_bypass_owned_status(
+     database, route_clock, catalog, budget_evidence
+ ):
+-    with _owner(database, route_clock, catalog, budget_evidence) as owner:
++    async with _owner(database, route_clock, catalog, budget_evidence) as owner:
+         await _ready(database, owner)
+         before, prior = await _snapshot(database), _cursor(owner)
+         with _source_inserts(database) as inserts, pytest.raises(PermissionError):
+             await owner.guard.reserve(_request(owner))
+         assert inserts == []
+         assert await _snapshot(database) == before
+@@ -1526,13 +1526,13 @@ async def test_generic_search_reserve_cannot_bypass_owned_status(
+ async def test_generic_non_search_reserve_preserves_authentic_finance_without_status_mutation(
+     database,
+     route_clock,
+     catalog,
+     budget_evidence,
+ ):
+-    with _owner(database, route_clock, catalog, budget_evidence) as owner:
++    async with _owner(database, route_clock, catalog, budget_evidence) as owner:
+         await _ready(database, owner)
+         before, prior = dict(await _snapshot(database)), _cursor(owner)
+         request = _request(owner, category="llm")
+         result = await owner.guard.reserve(request)
+         assert result.outcome == "allow" and result.amount_micros_sgd == 36
+         assert result.pricing_commitment is not None
+@@ -1592,13 +1592,13 @@ async def test_same_phase_refresh_preserves_real_bound_reservation_and_advances_
+     database,
+     route_clock,
+     catalog,
+     budget_evidence,
+     denied,
+ ):
+-    with _owner(
++    async with _owner(
+         database, route_clock, catalog, budget_evidence, hard=1 if denied else 150_000_000
+     ) as owner:
+         await _ready(database, owner)
+         request = _request(owner)
+         prepared, permit, reservation_id = _prepare(owner, request)
+         result = await _reserve(owner, prepared, permit)
+@@ -1631,13 +1631,13 @@ async def test_known_committed_exact_verifier_is_read_only_and_never_repairs_sou
+     database,
+     route_clock,
+     catalog,
+     budget_evidence,
+     damage,
+ ):
+-    with _owner(database, route_clock, catalog, budget_evidence, soft=1) as owner:
++    async with _owner(database, route_clock, catalog, budget_evidence, soft=1) as owner:
+         await _ready(database, owner)
+         request = _request(owner)
+         prepared, permit, reservation_id = _prepare(owner, request)
+         result = await _reserve(owner, prepared, permit)
+         row = await _assert_bound(database, owner, request, result)
+         assert owner.handoff.status_acknowledge(owner.record, permit) == "committed"
+@@ -1706,13 +1706,13 @@ async def test_fresh_service_invocation_cannot_rebind_an_existing_reservation(
+     database,
+     route_clock,
+     catalog,
+     budget_evidence,
+     denied,
+ ):
+-    with _owner(
++    async with _owner(
+         database, route_clock, catalog, budget_evidence, hard=1 if denied else 150_000_000
+     ) as owner:
+         await _ready(database, owner)
+         request = _request(owner)
+         result = await owner.service.reserve_one_call(
+             context=request,
+
+diff --git a/tests/integration/search/test_search_status_budget_shell.py b/tests/integration/search/test_search_status_budget_shell.py
+index 7b214e0..fefd864 100644
+--- a/tests/integration/search/test_search_status_budget_shell.py
++++ b/tests/integration/search/test_search_status_budget_shell.py
+@@ -139,13 +139,13 @@ async def test_actual_owner_cancellation_waits_for_original_worker_and_acknowled
+     catalog,
+     budget_evidence,
+     monkeypatch,
+     stage,
+ ):
+     """cancel while genuine financial callback/commit is in flight."""
+-    with _owner(database, route_clock, catalog, budget_evidence) as owner:
++    async with _owner(database, route_clock, catalog, budget_evidence) as owner:
+         await _ready(database, owner)
+         request = _request(owner)
+         prepared, permit, reservation_id = _prepare(owner, request)
+         before, prior = await _snapshot(database), _cursor(owner)
+         task = asyncio.current_task()
+         assert task is not None
+@@ -206,13 +206,13 @@ async def test_original_result_delivery_loss_keeps_genuine_outcome(
+     budget_evidence,
+     monkeypatch,
+     stage,
+     kind,
+ ):
+     """lose callback/commit return after the real method completed."""
+-    with _owner(database, route_clock, catalog, budget_evidence) as owner:
++    async with _owner(database, route_clock, catalog, budget_evidence) as owner:
+         await _ready(database, owner)
+         request = _request(owner)
+         prepared, permit, reservation_id = _prepare(owner, request)
+         before, prior = await _snapshot(database), _cursor(owner)
+         primary = _primary(kind)
+         run, commit = AsyncUnitOfWork.run_sync, AsyncUnitOfWork.commit
+@@ -263,13 +263,13 @@ async def test_secondary_failure_never_replaces_primary_or_invents_outcome(
+     monkeypatch,
+     stage,
+     kind,
+     secondary,
+ ):
+     """real source/commit followed by primary plus exit/ack fault."""
+-    with _owner(database, route_clock, catalog, budget_evidence) as owner:
++    async with _owner(database, route_clock, catalog, budget_evidence) as owner:
+         await _ready(database, owner)
+         request = _request(owner)
+         prepared, permit, reservation_id = _prepare(owner, request)
+         before, prior = await _snapshot(database), _cursor(owner)
+         primary = _primary(kind)
+         kernel, commit = BudgetGuard._reserve_prepared_in_uow, AsyncUnitOfWork.commit
+@@ -327,13 +327,13 @@ async def test_secondary_failure_never_replaces_primary_or_invents_outcome(
+ 
+ 
+ @pytest.mark.parametrize("path", ("write", "committed_read"))
+ async def test_partial_entry_recovers_same_original_before_propagating(
+     database, route_clock, catalog, budget_evidence, monkeypatch, path
+ ):
+-    with _owner(database, route_clock, catalog, budget_evidence) as owner:
++    async with _owner(database, route_clock, catalog, budget_evidence) as owner:
+         await _ready(database, owner)
+         request = _request(owner)
+         prepared, permit, reservation_id = _prepare(owner, request)
+         if path == "committed_read":
+             result = await _reserve(owner, prepared, permit)
+             await _assert_bound(database, owner, request, result)
+@@ -445,13 +445,13 @@ async def test_preclaim_failure_exits_original_without_granting_rollback_retry(
+     budget_evidence,
+     monkeypatch,
+     stage,
+     kind,
+ ):
+     """absent binding/claim is not affirmative rollback authority."""
+-    with _owner(database, route_clock, catalog, budget_evidence) as owner:
++    async with _owner(database, route_clock, catalog, budget_evidence) as owner:
+         await _ready(database, owner)
+         prepared, permit, _ = _prepare(owner, _request(owner))
+         before, prior = await _snapshot(database), _cursor(owner)
+         primary = _primary(kind)
+         ack_calls, exits = [], []
+         exit_original = AsyncUnitOfWork.__aexit__
+@@ -504,13 +504,13 @@ async def test_actual_unknown_and_incomplete_exit_are_fenced_until_original_clos
+     budget_evidence,
+     monkeypatch,
+     outcome,
+     pending_exit,
+ ):
+     """actual driver ambiguity survives even successful later close."""
+-    with _owner(database, route_clock, catalog, budget_evidence) as owner:
++    async with _owner(database, route_clock, catalog, budget_evidence) as owner:
+         await _ready(database, owner)
+         request = _request(owner)
+         prepared, permit, reservation_id = _prepare(owner, request)
+         prior = _cursor(owner)
+         commit = Connection.commit
+         primary = _PrimaryFailure("driver commit delivery")
+@@ -598,13 +598,13 @@ async def test_close_linearizes_at_actual_worker_claim_without_later_body_write(
+     catalog,
+     budget_evidence,
+     monkeypatch,
+     ordering,
+ ):
+     """drain real failed cleanup without asserting cleanup success."""
+-    with _owner(database, route_clock, catalog, budget_evidence) as owner:
++    async with _owner(database, route_clock, catalog, budget_evidence) as owner:
+         await _ready(database, owner)
+         request = _request(owner)
+         prepared, permit, reservation_id = _prepare(owner, request)
+         before, prior = await _snapshot(database), _cursor(owner)
+         claim = _WorkerFacet.claim
+         cleanup = None
+@@ -707,13 +707,13 @@ async def test_failed_committed_read_preserves_primary_and_exact_write_eligibili
+     budget_evidence,
+     monkeypatch,
+     kind,
+     exit_failure,
+ ):
+     """genuine read/exit failures never deliver or replace write owner."""
+-    with _owner(database, route_clock, catalog, budget_evidence) as owner:
++    async with _owner(database, route_clock, catalog, budget_evidence) as owner:
+         await _ready(database, owner)
+         request = _request(owner)
+         prepared, permit, reservation_id = _prepare(owner, request)
+         expected = await _reserve(owner, prepared, permit)
+         await _assert_bound(database, owner, request, expected)
+         before, prior = await _snapshot(database), _cursor(owner)
+@@ -772,13 +772,13 @@ async def test_actual_committed_read_worker_cancellation_preserves_write_ack(
+     catalog,
+     budget_evidence,
+     monkeypatch,
+     exit_failure,
+ ):
+     """cancellation while the real read callback is still in flight."""
+-    with _owner(database, route_clock, catalog, budget_evidence) as owner:
++    async with _owner(database, route_clock, catalog, budget_evidence) as owner:
+         await _ready(database, owner)
+         request = _request(owner)
+         prepared, permit, reservation_id = _prepare(owner, request)
+         expected = await _reserve(owner, prepared, permit)
+         before, prior = await _snapshot(database), _cursor(owner)
+         write_original = owner.originals[0]
+@@ -841,13 +841,13 @@ async def test_worker_barrier_assertion_failure_still_exits_original(
+     database,
+     route_clock,
+     catalog,
+     budget_evidence,
+     monkeypatch,
+ ):
+-    with _owner(database, route_clock, catalog, budget_evidence) as owner:
++    async with _owner(database, route_clock, catalog, budget_evidence) as owner:
+         await _ready(database, owner)
+         prepared, permit, _ = _prepare(owner, _request(owner))
+         before, prior = await _snapshot(database), _cursor(owner)
+         kernel = BudgetGuard._reserve_prepared_in_uow
+         failure = AssertionError("intentional barrier assertion")
+ 
+
+diff --git a/tests/integration/search/test_search_status_route_writes.py b/tests/integration/search/test_search_status_route_writes.py
+index f480d84..e9491ad 100644
+--- a/tests/integration/search/test_search_status_route_writes.py
++++ b/tests/integration/search/test_search_status_route_writes.py
+@@ -67,13 +67,13 @@ async def test_handoff_rejects_invalid_sealed_route_before_consuming_slot(
+     database,
+     route_clock,
+     catalog,
+     budget_evidence,
+     bad,
+ ):
+-    with _owner(database, route_clock, catalog, budget_evidence) as owner:
++    async with _owner(database, route_clock, catalog, budget_evidence) as owner:
+         route = await _reserved_route(database, owner)
+         raw = canonical_bytes(route)
+         if bad == "text":
+             raw = raw.decode()
+         elif bad == "mutable":
+             raw = bytearray(raw)
+@@ -114,13 +114,13 @@ async def test_initial_route_bind_enforces_genuine_source_time_and_live_expiry(
+     database,
+     route_clock,
+     catalog,
+     budget_evidence,
+     barrier,
+ ):
+-    with _owner(database, route_clock, catalog, budget_evidence) as owner:
++    async with _owner(database, route_clock, catalog, budget_evidence) as owner:
+         route = await _reserved_route(database, owner)
+         if barrier != "expired":
+             delta = timedelta(seconds=-1 if barrier == "before_reservation" else 1)
+             route = _changed(
+                 route, issued_at=route.issued_at + delta, expires_at=route.expires_at + delta
+             )
+@@ -205,14 +205,14 @@ async def _reserved_route(database, owner):
+     route = SearchRouteAuthorization(
+         schema_version="1.0",
+         route_authorization_id=uuid4(),
+         request_id=request.request_id,
+         attempt_id=request.attempt_id,
+         household_id=request.household_id,
+-        subject_id=uuid4(),
+-        subject_authority_generation=1,
++        subject_id=owner.subject.subject_id,
++        subject_authority_generation=owner.subject.subject_authority_generation,
+         session_id=owner.record.admission.context_session_id,
+         turn_id=request.turn_id,
+         pass_number=1,
+         consent_receipt_id=uuid4(),
+         consent_generation=1,
+         privacy_generation=1,
+@@ -433,13 +433,13 @@ async def test_route_source_index_current_commit_and_exit_before_delivery(
+     route_clock,
+     catalog,
+     budget_evidence,
+     monkeypatch,
+ ):
+     """genuine source bytes and r2->r3 require original commit AND exit."""
+-    with _owner(database, route_clock, catalog, budget_evidence) as owner:
++    async with _owner(database, route_clock, catalog, budget_evidence) as owner:
+         route = await _reserved_route(database, owner)
+         permit = _seal(owner, route)
+         adapter, originals = _adapter(database, owner)
+         prior = _cursor(owner)
+         commit, exit_uow = AsyncUnitOfWork.commit, AsyncUnitOfWork.__aexit__
+         boundaries = []
+@@ -475,13 +475,13 @@ async def test_source_insert_then_cas_fault_is_complete_rollback_and_same_token_
+     route_clock,
+     catalog,
+     budget_evidence,
+     monkeypatch,
+ ):
+     """original rollback then actual adapter continuation, unchanged input."""
+-    with _owner(database, route_clock, catalog, budget_evidence) as owner:
++    async with _owner(database, route_clock, catalog, budget_evidence) as owner:
+         route = await _reserved_route(database, owner)
+         permit = _seal(owner, route)
+         adapter, originals = _adapter(database, owner)
+         await _rolled_back(database, owner, adapter, originals, route, permit)
+         write, issued = _SqlSearchRoutePersistence.persist_issued, []
+ 
+@@ -537,13 +537,13 @@ async def test_exact_real_driver_rowcount_zero_rolls_back_all_route_writes(
+     route_clock,
+     catalog,
+     budget_evidence,
+     target,
+ ):
+     """actual SQLCipher trigger produces zero, never a fake Result/Db."""
+-    with _owner(database, route_clock, catalog, budget_evidence) as owner:
++    async with _owner(database, route_clock, catalog, budget_evidence) as owner:
+         route = await _reserved_route(database, owner)
+         permit = _seal(owner, route)
+         adapter, originals = _adapter(database, owner)
+         before, prior = await _snapshot(database), _cursor(owner)
+         observed = []
+         prefix = {
+@@ -599,13 +599,13 @@ async def test_independently_valid_changed_canonical_input_rejects_before_open_o
+     route_clock,
+     catalog,
+     budget_evidence,
+     field,
+ ):
+     """valid full contracts cannot replace the rollback's sealed input."""
+-    with _owner(database, route_clock, catalog, budget_evidence) as owner:
++    async with _owner(database, route_clock, catalog, budget_evidence) as owner:
+         route = await _reserved_route(database, owner)
+         permit = _seal(owner, route)
+         adapter, originals = _adapter(database, owner)
+         await _rolled_back(database, owner, adapter, originals, route, permit)
+         if field == "times":
+             changes = {
+@@ -637,17 +637,17 @@ async def test_wrong_authentic_owner_or_forged_capability_rejects_without_source
+     route_clock,
+     catalog,
+     budget_evidence,
+     bad,
+ ):
+     """copied/changed capabilities and genuine foreign owners confer no route right."""
+-    with _owner(database, route_clock, catalog, budget_evidence) as owner:
++    async with _owner(database, route_clock, catalog, budget_evidence) as owner:
+         route = await _reserved_route(database, owner)
+         permit = _seal(owner, route)
+         adapter, _ = _adapter(database, owner)
+-        with _owner(database, route_clock, catalog, budget_evidence) as other:
++        async with _owner(database, route_clock, catalog, budget_evidence) as other:
+             argument, record = permit, owner.record
+             if bad in {"copy", "revision"}:
+                 argument = copy(permit)
+                 if bad == "revision":
+                     object.__setattr__(argument, "_expected_revision", 3)
+             elif bad == "foreign_token":
+@@ -683,13 +683,13 @@ async def test_actual_source_entry_rechecks_sealed_bytes_before_insert(
+     database,
+     route_clock,
+     catalog,
+     budget_evidence,
+ ):
+     """the actual inner source entry independently rejects valid substitution."""
+-    with _owner(database, route_clock, catalog, budget_evidence) as owner:
++    async with _owner(database, route_clock, catalog, budget_evidence) as owner:
+         route = await _reserved_route(database, owner)
+         permit = _seal(owner, route)
+         changed = _changed(route, policy_version="independently-valid-source-v2")
+         before, prior = await _snapshot(database), _cursor(owner)
+         original = database.factory()
+         with _sql(database) as statements:
+@@ -722,13 +722,13 @@ async def test_committed_adapter_continuation_reads_only_exact_source_and_revisi
+     route_clock,
+     catalog,
+     budget_evidence,
+     monkeypatch,
+ ):
+     """committed continuation never claims/binds/acks or first-writes again."""
+-    with _owner(database, route_clock, catalog, budget_evidence) as owner:
++    async with _owner(database, route_clock, catalog, budget_evidence) as owner:
+         route = await _reserved_route(database, owner)
+         permit = _seal(owner, route)
+         adapter, originals = _adapter(database, owner)
+         await _persist(adapter, owner, route, permit)
+         before, prior = await _snapshot(database), _cursor(owner)
+         reader, reads = _SqlSearchRoutePersistence._read_committed_issued, []
+@@ -776,13 +776,13 @@ async def test_committed_resume_rejects_source_or_index_damage_without_repair(
+     route_clock,
+     catalog,
+     budget_evidence,
+     damage,
+ ):
+     """damage follows an authentic commit, and replay cannot recreate it."""
+-    with _owner(database, route_clock, catalog, budget_evidence) as owner:
++    async with _owner(database, route_clock, catalog, budget_evidence) as owner:
+         route = await _reserved_route(database, owner)
+         permit = _seal(owner, route)
+         adapter, _ = _adapter(database, owner)
+         await _persist(adapter, owner, route, permit)
+         key = SqlSearchRouteAuthorizations._key(route.route_authorization_id)
+         if damage == "missing_source":
+@@ -821,13 +821,13 @@ async def test_equal_preexisting_source_is_not_adopted_by_first_write(
+     route_clock,
+     catalog,
+     budget_evidence,
+     existing,
+ ):
+     """equal bytes, with or without an index, cannot authorize first-write adoption."""
+-    with _owner(database, route_clock, catalog, budget_evidence) as owner:
++    async with _owner(database, route_clock, catalog, budget_evidence) as owner:
+         route = await _reserved_route(database, owner)
+         permit = _seal(owner, route)
+         adapter, originals = _adapter(database, owner)
+         if existing == "unindexed":
+             await _rolled_back(database, owner, adapter, originals, route, permit)
+             await _negative_sql(
+@@ -856,13 +856,13 @@ async def test_committed_read_exit_rechecks_exact_retained_route_attempt(
+     catalog,
+     budget_evidence,
+     monkeypatch,
+     fence,
+ ):
+     """valid historical read cannot deliver after its owner/ack changes at exit."""
+-    with _owner(database, route_clock, catalog, budget_evidence) as owner:
++    async with _owner(database, route_clock, catalog, budget_evidence) as owner:
+         route = await _reserved_route(database, owner)
+         permit = _seal(owner, route)
+         adapter, originals = _adapter(database, owner)
+         await _persist(adapter, owner, route, permit)
+         count, exit_uow = len(originals), AsyncUnitOfWork.__aexit__
+         cleanup, read_exits = None, []
+@@ -925,13 +925,13 @@ async def test_generic_route_issuance_cannot_bypass_sealed_input(
+     database,
+     route_clock,
+     catalog,
+     budget_evidence,
+ ):
+     """generic status_mutation must reject the bind_route event."""
+-    with _owner(database, route_clock, catalog, budget_evidence) as owner:
++    async with _owner(database, route_clock, catalog, budget_evidence) as owner:
+         route = await _reserved_route(database, owner)
+         before, prior = await _snapshot(database), _cursor(owner)
+         with pytest.raises((PermissionError, TypeError)):
+             owner.handoff.status_mutation(
+                 owner.record,
+                 event="bind_route",
+@@ -962,13 +962,13 @@ async def test_route_lookup_requires_current_unsuperseded_deciding_body(
+     catalog,
+     budget_evidence,
+     outcome,
+     fence,
+ ):
+     """no post-plan, answer-body, close or superseded continuation."""
+-    with _owner(database, route_clock, catalog, budget_evidence) as owner:
++    async with _owner(database, route_clock, catalog, budget_evidence) as owner:
+         route = await _reserved_route(database, owner)
+         permit = _seal(owner, route)
+         adapter, originals = _adapter(database, owner)
+         if outcome == "rolled_back":
+             await _rolled_back(database, owner, adapter, originals, route, permit)
+         else:
+@@ -1060,13 +1060,13 @@ async def test_rolled_back_route_attempt_blocks_plan_publication(
+     database,
+     route_clock,
+     catalog,
+     budget_evidence,
+ ):
+     """rollback cannot reach PENDING_PLAN/ANSWERING by publishing a plan."""
+-    with _owner(database, route_clock, catalog, budget_evidence) as owner:
++    async with _owner(database, route_clock, catalog, budget_evidence) as owner:
+         route = await _reserved_route(database, owner)
+         permit = _seal(owner, route)
+         adapter, originals = _adapter(database, owner)
+         await _rolled_back(database, owner, adapter, originals, route, permit)
+         plan = ControlledSearchPlannedBranch(
+             decision=WebModeDecision(
+@@ -1100,13 +1100,13 @@ async def test_unchanged_rollback_input_cannot_insert_after_expiry_or_real_budge
+     catalog,
+     budget_evidence,
+     monkeypatch,
+     barrier,
+ ):
+     """sealed replay cannot bypass live source validity or proven-unsent release."""
+-    with _owner(database, route_clock, catalog, budget_evidence) as owner:
++    async with _owner(database, route_clock, catalog, budget_evidence) as owner:
+         route = await _reserved_route(database, owner)
+         permit = _seal(owner, route)
+         adapter, originals = _adapter(database, owner)
+         await _rolled_back(database, owner, adapter, originals, route, permit)
+         if barrier == "expired":
+             owner.clock.advance(timedelta(seconds=31))
+
+diff --git a/tests/integration/search/test_search_status_route_shell.py b/tests/integration/search/test_search_status_route_shell.py
+index a94e538..e29f8fb 100644
+--- a/tests/integration/search/test_search_status_route_shell.py
++++ b/tests/integration/search/test_search_status_route_shell.py
+@@ -65,13 +65,13 @@ def _forbidden(*args, **kwargs):
+ 
+ 
+ @asynccontextmanager
+ async def _case(database, route_clock, catalog, budget_evidence):
+     # Async generators execute inline in the calling test task, never a fixture task.
+     task = asyncio.current_task()
+-    with _owner(database, route_clock, catalog, budget_evidence) as owner:
++    async with _owner(database, route_clock, catalog, budget_evidence) as owner:
+         originals = []
+         try:
+             route = await _reserved_route(database, owner)
+             permit = _seal(owner, route)
+             adapter, originals = _adapter(database, owner)
+             yield owner, route, permit, adapter, originals
+
+diff --git a/tests/integration/search/test_search_status_route_policy.py b/tests/integration/search/test_search_status_route_policy.py
+index 9f3bc9e..1aa0b01 100644
+--- a/tests/integration/search/test_search_status_route_policy.py
++++ b/tests/integration/search/test_search_status_route_policy.py
+@@ -74,13 +74,13 @@ def _forbidden(*args, **kwargs):
+     raise AssertionError("unexpected new policy, review, route or financial work")
+ 
+ 
+ @asynccontextmanager
+ async def _case(database, route_clock, catalog, budget_evidence, monkeypatch, *, hard=150_000_000):
+     task = asyncio.current_task()
+-    with _owner(database, route_clock, catalog, budget_evidence, hard=hard) as owner:
++    async with _owner(database, route_clock, catalog, budget_evidence, hard=hard) as owner:
+         originals = []
+         state = SimpleNamespace(
+             owner=owner,
+             routes=[],
+             reservations=[],
+             reserve_calls=[],
+@@ -102,12 +102,14 @@ async def _case(database, route_clock, catalog, budget_evidence, monkeypatch, *,
+             consents = ConsentRepo(expected_now=entry)
+             reviews = ProviderReviews(review_version=17)
+             citation = compliance_store(now=entry)
+             state.consents, state.reviews, state.citation = consents, reviews, citation
+             state.context = context(
+                 household_id=owner.record.admission.household_id,
++                subject_id=owner.subject.subject_id,
++                subject_authority_generation=owner.subject.subject_authority_generation,
+                 turn_id=owner.record.admission.turn_id,
+                 session_id=owner.record.admission.context_session_id,
+                 request_commitment=_commitment("actual-policy"),
+                 input_token_ceiling=1,
+                 output_token_ceiling=1,
+             )
+
+diff --git a/tests/integration/search/test_search_status_validation_transitions.py b/tests/integration/search/test_search_status_validation_transitions.py
+index 3893f92..f2f9a69 100644
+--- a/tests/integration/search/test_search_status_validation_transitions.py
++++ b/tests/integration/search/test_search_status_validation_transitions.py
+@@ -53,16 +53,16 @@ pytest_plugins = ("tests.fixtures.budget",)
+ pytestmark = pytest.mark.asyncio
+ __all__ = ["database", "route_clock"]
+ 
+ 
+ @asynccontextmanager
+ async def _lifetime(database, clock, catalog, evidence):
+-    # The synchronous fixture enters the body in this actual test task.
++    # The inline async fixture enters the body in this actual test task.
+     # Only lifetime/native-resource drainage is performed here. Its deliberately
+     # failing _NoResources is never replaced with a successful cleanup double.
+-    with _owner(database, clock, catalog, evidence) as owner:
++    async with _owner(database, clock, catalog, evidence) as owner:
+         primary = None
+         try:
+             yield owner
+         except BaseException as error:
+             primary = error
+             raise
+
+diff --git a/tests/integration/search/test_search_status_start_replay.py b/tests/integration/search/test_search_status_start_replay.py
+index 13e35a5..1237273 100644
+--- a/tests/integration/search/test_search_status_start_replay.py
++++ b/tests/integration/search/test_search_status_start_replay.py
+@@ -96,13 +96,13 @@ def _assert_read_sql(statements):
+ 
+ 
+ @asynccontextmanager
+ async def _case(database, route_clock, catalog, budget_evidence):
+     """Own originals in the test task; finalization supplies no success evidence."""
+     task, primary = asyncio.current_task(), None
+-    with _owner(database, route_clock, catalog, budget_evidence) as owner:
++    async with _owner(database, route_clock, catalog, budget_evidence) as owner:
+         originals = []
+         try:
+             yield owner, originals
+         except BaseException as error:
+             primary = error
+             raise
+@@ -296,13 +296,13 @@ async def test_exact_record_and_start_identity_rejects_without_read(
+     budget_evidence,
+     monkeypatch,
+     bad,
+ ):
+     async with _case(database, route_clock, catalog, budget_evidence) as (owner, originals):
+         start = await _start(database, owner, originals)
+-        with _owner(database, route_clock, catalog, budget_evidence) as foreign:
++        async with _owner(database, route_clock, catalog, budget_evidence) as foreign:
+             record, token = owner.record, start
+             if bad == "copied_start":
+                 token = copy(start)
+             elif bad == "forged_start":
+                 token = object.__new__(SearchStatusStartPermit)
+                 for field in fields(start):
+
+diff --git a/tests/integration/search/test_search_route_persistence.py b/tests/integration/search/test_search_route_persistence.py
+index 35aeae4..1a1503e 100644
+--- a/tests/integration/search/test_search_route_persistence.py
++++ b/tests/integration/search/test_search_route_persistence.py
+@@ -1025,13 +1025,13 @@ async def test_persist_rejects_route_budget_attempt_mismatch(
+         _persist,
+         _reserved_route,
+         _seal,
+         _snapshot,
+     )
+ 
+-    with _owner(database, route_clock, catalog, budget_evidence) as owner:
++    async with _owner(database, route_clock, catalog, budget_evidence) as owner:
+         original_route = await _reserved_route(database, owner)
+         authorized_route = _changed(original_route, attempt_id=uuid4())
+         permit = _seal(owner, authorized_route)
+         adapter, originals = _adapter(database, owner)
+         before = await _snapshot(database)
+         with pytest.raises(PermissionError, match="search_route_budget_attempt_mismatch"):
+@@ -1088,13 +1088,13 @@ async def _real_route(database, route_clock, catalog, budget_evidence):
+ 
+     class SignalSink:
+         def offer_nowait(self):
+             signals.append("search_route_revocation")
+ 
+     database.factory.register_commit_signal("search_route_revocation", SignalSink())
+-    with _owner(database, route_clock, catalog, budget_evidence) as owner:
++    async with _owner(database, route_clock, catalog, budget_evidence) as owner:
+         authorized_route = await _reserved_route(database, owner)
+         permit = _seal(owner, authorized_route)
+         adapter, originals = _adapter(database, owner)
+         try:
+             await _persist(adapter, owner, authorized_route, permit)
+             await _assert_bound(database, owner, authorized_route, permit)
+
+diff --git a/tests/integration/search/test_search_owned_route_empty_released.py b/tests/integration/search/test_search_owned_route_empty_released.py
+index c348133..b99ce38 100644
+--- a/tests/integration/search/test_search_owned_route_empty_released.py
++++ b/tests/integration/search/test_search_owned_route_empty_released.py
+@@ -34,13 +34,13 @@ __all__ = ["database", "route_clock"]
+ 
+ 
+ @pytest.mark.parametrize("stage", ("never_started", "rolled_back_start", "deciding"))
+ async def test_owned_empty_route_is_read_only_and_fully_released(
+     database, route_clock, catalog, budget_evidence, monkeypatch, stage
+ ):
+-    with _owner(database, route_clock, catalog, budget_evidence) as owner:
++    async with _owner(database, route_clock, catalog, budget_evidence) as owner:
+         if stage == "deciding":
+             await start_deciding(database, owner)
+         else:
+             async with database.factory() as original:
+                 await original.run_sync(owner.repository.install_legacy_index_in_uow)
+                 await original.commit()
+@@ -190,13 +190,13 @@ async def test_owned_already_released_unsent_route_removes_only_owned_sources(
+ 
+ 
+ @pytest.mark.parametrize("stage", ("never_started", "rolled_back_start"))
+ async def test_owned_no_cursor_orphan_receipt_rejects_empty_capture(
+     database, route_clock, catalog, budget_evidence, monkeypatch, stage
+ ):
+-    with _owner(database, route_clock, catalog, budget_evidence) as owner:
++    async with _owner(database, route_clock, catalog, budget_evidence) as owner:
+         handoff, record = owner.handoff, owner.record
+         slot = record.status
+         assert slot is not None
+         async with database.factory() as original:
+             await original.run_sync(owner.repository.install_legacy_index_in_uow)
+             await original.commit()
+
+diff --git a/tests/integration/search/test_search_owned_route_entry_faults.py b/tests/integration/search/test_search_owned_route_entry_faults.py
+index 0cacfca..72d1d56 100644
+--- a/tests/integration/search/test_search_owned_route_entry_faults.py
++++ b/tests/integration/search/test_search_owned_route_entry_faults.py
+@@ -662,26 +662,23 @@ async def test_owned_route_sql_fault_rolls_back_every_destructive_stage(
+ @asynccontextmanager
+ async def _another_real_route(
+     database,
+     route_clock,
+     catalog,
+     budget_evidence,
+-    *,
+-    subject_id,
+ ):
+     from tests.fixtures.search_status_owned import _owner
+     from tests.integration.search.test_search_status_route_writes import (
+         _adapter,
+-        _changed,
+         _persist,
+         _reserved_route,
+         _seal,
+     )
+ 
+-    with _owner(database, route_clock, catalog, budget_evidence) as owner:
+-        route = _changed(await _reserved_route(database, owner), subject_id=subject_id)
++    async with _owner(database, route_clock, catalog, budget_evidence) as owner:
++        route = await _reserved_route(database, owner)
+         permit = _seal(owner, route)
+         adapter, originals = _adapter(database, owner)
+         try:
+             await _persist(adapter, owner, route, permit)
+             await _assert_second_bound(database, owner, route, permit)
+             yield owner, route
+@@ -796,15 +793,16 @@ async def test_unowned_mixed_selected_set_rejects_before_first_financial_mutatio
+         ),
+         _another_real_route(
+             database,
+             route_clock,
+             catalog,
+             budget_evidence,
+-            subject_id=first_route.subject_id,
+         ) as (second_owner, second_route),
+     ):
++        assert first_route.subject_id != second_route.subject_id
++        assert first_route.household_id != second_route.household_id
+         consumed = min(
+             (first_route, second_route),
+             key=lambda route: str(route.route_authorization_id),
+         )
+         async with database.factory() as original:
+             route, claim = await SqlSearchRouteAuthorizations().consume_for_adapter_in_uow(
+@@ -824,13 +822,13 @@ async def test_unowned_mixed_selected_set_rejects_before_first_financial_mutatio
+                 match="^search_route_removal_owner_required$",
+             ):
+                 await original.run_sync(
+                     lambda tx: release_and_delete_proven_unsent_search_routes_in_transaction(
+                         tx,
+                         now=route_clock.now(),
+-                        subject_id=first_route.subject_id,
++                        subject_id=None,
+                         purpose="web_search",
+                     )
+                 )
+             await original.rollback()
+ 
+         assert writes == []
+
+diff --git a/tests/integration/search/test_search_accounting_verification.py b/tests/integration/search/test_search_accounting_verification.py
+index 324742c..c5c09b4 100644
+--- a/tests/integration/search/test_search_accounting_verification.py
++++ b/tests/integration/search/test_search_accounting_verification.py
+@@ -202,12 +202,14 @@ async def source_case(search_database, route_clock, catalog, budget_evidence):
+         values = route_fixture().model_dump(mode="python")
+         values.update(
+             route_authorization_id=uuid4(),
+             request_id=request.request_id,
+             attempt_id=request.attempt_id,
+             household_id=request.household_id,
++            subject_id=owner.subject.subject_id,
++            subject_authority_generation=owner.subject.subject_authority_generation,
+             turn_id=request.turn_id,
+             session_id=owner.record.admission.context_session_id,
+             budget_reservation_id=reservation.reservation_id,
+             pricing_version=reservation.pricing_version,
+             issued_at=now,
+             expires_at=now + timedelta(seconds=30),
+@@ -311,13 +313,13 @@ async def source_case(search_database, route_clock, catalog, budget_evidence):
+         if stage == "deny_unknown_price":
+             active_catalog = replace(
+                 catalog, prices=tuple(p for p in catalog.prices if p.category != "web_search")
+             )
+         # Entered by the calling TEST TASK, never by this async fixture task.
+         # Repository-level setup proves owned finance, not speaker/route policy.
+-        with _owner(
++        async with _owner(
+             database,
+             route_clock,
+             active_catalog,
+             budget_evidence,
+             hard=0 if stage == "deny_hard_limit" else 150_000_000,
+             soft=0 if stage == "deny_hard_limit" else 100_000_000,
+
+diff --git a/tests/integration/search/test_search_budget.py b/tests/integration/search/test_search_budget.py
+index 01e146e..a66ce73 100644
+--- a/tests/integration/search/test_search_budget.py
++++ b/tests/integration/search/test_search_budget.py
+@@ -31,13 +31,13 @@ async def test_search_call_count_is_server_issued_and_exactly_one(
+     route_clock,
+     catalog,
+     budget_evidence,
+ ) -> None:
+     async_uow_factory = search_database.factory
+     database = search_database
+-    with _owner(database, route_clock, catalog, budget_evidence) as owner:
++    async with _owner(database, route_clock, catalog, budget_evidence) as owner:
+         await _setting(
+             database, "provider.review.openai", _review(route_clock.now()), route_clock.now()
+         )
+         await start_deciding(database, owner)
+         service = owner.service
+         assert "web_search_calls" not in inspect.signature(service.reserve_one_call).parameters
+
+diff --git a/tests/unit/budget/test_boundaries.py b/tests/unit/budget/test_boundaries.py
+index 8d93100..72a0e12 100644
+--- a/tests/unit/budget/test_boundaries.py
++++ b/tests/unit/budget/test_boundaries.py
+@@ -332,14 +332,21 @@ async def test_web_search_budget_requires_exact_current_provider_review_purpose(
+             output_tokens=1,
+             web_search_calls=1,
+         ),
+         month_key="2026-08",
+     )
+     database = search_database
+-    admission = SessionAdmission(request.household_id, request.turn_id, context_session_id=uuid4())
+-    with _owner(database, route_clock, catalog, budget_evidence, admission=admission) as owner:
++    admission = SessionAdmission(
++        request.household_id,
++        request.turn_id,
++        context_session_id=uuid4(),
++        one_turn_context=False,
++    )
++    async with _owner(
++        database, route_clock, catalog, budget_evidence, admission=admission
++    ) as owner:
+         await start_deciding(database, owner)
+         with pytest.raises(PermissionError, match="provider_review_not_current"):
+             await owner.service.reserve_one_call(
+                 context=request,
+                 input_token_ceiling=1,
+                 output_token_ceiling=1,
+@@ -387,14 +394,21 @@ async def test_web_search_budget_uses_real_provider_review_price_and_inserts_res
+             web_search_calls=1,
+         ),
+         month_key="2026-08",
+     )
+ 
+     database = search_database
+-    admission = SessionAdmission(request.household_id, request.turn_id, context_session_id=uuid4())
+-    with _owner(database, route_clock, catalog, budget_evidence, admission=admission) as owner:
++    admission = SessionAdmission(
++        request.household_id,
++        request.turn_id,
++        context_session_id=uuid4(),
++        one_turn_context=False,
++    )
++    async with _owner(
++        database, route_clock, catalog, budget_evidence, admission=admission
++    ) as owner:
+         await start_deciding(database, owner)
+         reservation = await owner.service.reserve_one_call(
+             context=request,
+             input_token_ceiling=1,
+             output_token_ceiling=1,
+             handoff=owner.handoff,
+
+diff --git a/tests/integration/search/test_search_status_mutations.py b/tests/integration/search/test_search_status_mutations.py
+index 17a5f76..ff5e789 100644
+--- a/tests/integration/search/test_search_status_mutations.py
++++ b/tests/integration/search/test_search_status_mutations.py
+@@ -1,24 +1,25 @@
+ """Real admitted source-less mutations in the bound original SQLCipher UoW."""
+ 
+ from __future__ import annotations
+ 
+ import asyncio
+ import os
+-from collections.abc import AsyncIterator, Callable, Iterator
+-from contextlib import asynccontextmanager, contextmanager
++from collections.abc import AsyncIterator, Callable
++from contextlib import asynccontextmanager
+ from copy import copy
+ from dataclasses import dataclass, fields, replace
+ from datetime import UTC, datetime, timedelta, timezone
+ from pathlib import Path
+ from typing import Any
+ from uuid import UUID, uuid4
+ 
+ import pytest
+ import pytest_asyncio
+ from sqlalchemy import event
++from tuntun_core.adapters.sqlcipher.async_unit_of_work import AsyncUnitOfWork
+ from tuntun_core.adapters.sqlcipher.search_status_repository import (
+     SearchStatusEvidence,
+     SearchStatusSourceUnavailable,
+     SearchStatusWriteConflict,
+     SqlSearchStatusRepository,
+ )
+@@ -30,18 +31,20 @@ from tuntun_core.services.search.status_lifecycle import SearchOperationKey
+ from tuntun_core.services.search.status_writes import (
+     SearchStatusMutationPermit,
+     SearchStatusStartPermit,
+     _SearchStatusBridge,
+     _SourceIds,
+ )
++from tuntun_core.services.search.subject_binding import SearchSubjectSnapshot
+ from tuntun_core.services.sessions.manager import SessionAdmission
+ from tuntun_core.services.storage_time import utc_storage
+ from tuntun_core.services.transactions.protocols import UnitOfWorkProtocol
+ from tuntun_core.workflows.conversation import SearchCloseReason
+ from tuntun_testing.fake_clock import FakeClock  # type: ignore[import-untyped]
+ 
++from tests.fixtures.search_subject_capture import search_subject_capture
+ from tests.integration.search.test_search_status_budget_writes import _Database, _database_at
+ 
+ pytest_plugins = ("tests.fixtures.budget",)
+ pytestmark = pytest.mark.asyncio
+ 
+ _NOW = datetime(2026, 9, 23, 1, 2, 3, 4, tzinfo=UTC)
+@@ -101,25 +104,30 @@ def _forbidden_receipt_factory():
+ class _Owner:
+     handoff: _OperationHandoff
+     record: _Record
+     repository: SqlSearchStatusRepository
+     clock: FakeClock
+     start: SearchStatusStartPermit
++    originals: list[AsyncUnitOfWork]
++    subject: SearchSubjectSnapshot
+ 
+ 
+-@contextmanager
+-def _owner(
++@asynccontextmanager
++async def _owner(
+     database: _Database,
+     budget_evidence: BudgetEvidenceService,
+     *,
+     household_id: UUID | None = None,
+-) -> Iterator[_Owner]:
+-    # This context runs inside the test task, not an async fixture's other task.
+-    admission = SessionAdmission(household_id or uuid4(), uuid4(), context_session_id=uuid4())
++) -> AsyncIterator[_Owner]:
++    admission = SessionAdmission(
++        household_id or uuid4(),
++        uuid4(),
++        context_session_id=uuid4(),
++        one_turn_context=False,
++    )
+     tracker = PrivacyOperationTracker(None, max_turns=2)
+-    tracker.admit_turn(household_id=admission.household_id, turn_id=admission.turn_id, permit=None)
+     clock = FakeClock(_NOW)
+     bridge = _SearchStatusBridge(process_epoch=database.process_epoch, clock=clock)
+     bridge._configure_process_binding(
+         _SearchProcessBinding(
+             lease=database.process_lease,
+             factory=database.factory,
+@@ -127,28 +135,49 @@ def _owner(
+             epoch=database.process_epoch,
+         )
+     )
+     repository = SqlSearchStatusRepository(
+         budget_evidence=budget_evidence, clock=clock, status=bridge._worker_facet()
+     )
+-    handoff = _OperationHandoff(
+-        tracker,
+-        lambda _: admission,
+-        _UnusedResources(),
+-        _UnusedResources(),
+-        status=bridge,
+-        uow_factory=_forbidden_receipt_factory,
+-        status_repository=repository,
+-    )
+-    record = handoff.begin(admission.turn_id)
+-    try:
+-        yield _Owner(handoff, record, repository, clock, handoff.status_start(record))
+-    finally:
+-        # Fixture lifetime release only: never handoff.finish or durable completion.
+-        if record.lease is not None:
+-            record.lease.finish_body()
++    originals: list[AsyncUnitOfWork] = []
++    # Inline in the test task. No manual admission or private slot reset.
++    async with search_subject_capture(
++        database, clock, bridge, tracker, admission, originals=originals
++    ) as capture:
++        assert capture.context is not None and capture.subject is not None
++
++        def resolve(turn_id):
++            active = capture.sessions.active
++            return active if active is not None and active.turn_id == turn_id else None
++
++        handoff = _OperationHandoff(
++            tracker,
++            resolve,
++            _UnusedResources(),
++            _UnusedResources(),
++            status=bridge,
++            uow_factory=_forbidden_receipt_factory,
++            status_repository=repository,
++        )
++        record = handoff.begin(admission.turn_id, provider_context=capture.context)
++        capture.record = record
++        yield _Owner(
++            handoff,
++            record,
++            repository,
++            clock,
++            handoff.status_start(record),
++            originals,
++            capture.subject,
++        )
++
++
++def _owned_original(database: _Database, owner: _Owner) -> AsyncUnitOfWork:
++    original = database.factory()
++    owner.originals.append(original)
++    return original
+ 
+ 
+ def _snapshot_in_uow(tx: UnitOfWorkProtocol) -> tuple[Any, ...]:
+     """Whole scratch data inventory, including settings/accounting/source tables."""
+     names = tx.exec_driver_sql(
+         "SELECT name FROM sqlite_master WHERE type='table' "
+@@ -167,13 +196,13 @@ def _snapshot_in_uow(tx: UnitOfWorkProtocol) -> tuple[Any, ...]:
+ async def _snapshot(database: _Database) -> tuple[Any, ...]:
+     async with database.factory() as original:
+         return await original.run_sync(_snapshot_in_uow)
+ 
+ 
+ async def _install(database: _Database, owner: _Owner) -> None:
+-    async with database.factory() as original:
++    async with _owned_original(database, owner) as original:
+         await original.run_sync(owner.repository.install_legacy_index_in_uow)
+         await original.commit()
+     rows = dict(await _snapshot(database))
+     assert rows["search_status_coverage"] == ((1, 1, 1, "complete", 0, 0, 0),)
+ 
+ 
+@@ -251,13 +280,13 @@ async def _commit(
+     database: _Database,
+     owner: _Owner,
+     permit: SearchStatusStartPermit | SearchStatusMutationPermit,
+     write: Callable[[UnitOfWorkProtocol], Any],
+ ) -> Any:
+     previous = _cursor(owner)
+-    original = database.factory()
++    original = _owned_original(database, owner)
+     try:
+         async with original:
+             owner.handoff.status_bind_transaction(owner.record, permit, original)
+             result = await original.run_sync(write)
+             assert _cursor(owner) == previous
+             assert owner.handoff.status_acknowledge(owner.record, permit) == "unresolved"
+@@ -289,13 +318,13 @@ async def _reject(
+         immediate_before = _snapshot_in_uow(tx)
+         with pytest.raises(error):
+             write(tx)
+         # Check before outer rollback too: rejection must precede any SQL mutation.
+         assert _snapshot_in_uow(tx) == immediate_before
+ 
+-    original = database.factory()
++    original = _owned_original(database, owner)
+     try:
+         async with original:
+             owner.handoff.status_bind_transaction(owner.record, permit, original)
+             await original.run_sync(reject_in_worker)
+     finally:
+         acknowledgment = owner.handoff.status_acknowledge(owner.record, permit)
+@@ -357,13 +386,13 @@ async def _assert_status(
+             else getattr(evidence, field.name)
+             for field in fields(evidence)
+         )
+         assert tx.exec_driver_sql("SELECT total_changes()").scalar_one() == changes
+         return values
+ 
+-    async with database.factory() as original:
++    async with _owned_original(database, owner) as original:
+         values = await original.run_sync(select)
+         # Commit the observer transaction, so its no-write assertion is substantive.
+         await original.commit()
+     observed = dict(
+         zip((field.name for field in fields(SearchStatusEvidence)), values, strict=True)
+     )
+@@ -380,14 +409,52 @@ async def _assert_status(
+         transitioned_at=transitioned_at,
+     )
+     assert observed == expected
+     assert await _snapshot(database) == before
+ 
+ 
++async def _assert_binding(database: _Database, owner: _Owner, key: SearchOperationKey) -> None:
++    before = await _snapshot(database)
++
++    def verify(tx: UnitOfWorkProtocol) -> None:
++        changes = tx.exec_driver_sql("SELECT total_changes()").scalar_one()
++        bound = owner.repository._subject_bindings.require(
++            tx,
++            key=key,
++            turn_id=owner.start._turn_id,
++            admitted_at=owner.start._admitted_at,
++        )
++        assert bound.key == key
++        assert bound.turn_id == owner.subject.turn_id == owner.start._turn_id
++        assert bound.kind == owner.subject.kind == "verified"
++        assert bound.subject_id == owner.subject.subject_id
++        assert bound.generation == owner.subject.subject_authority_generation
++        assert bound.profile_class is owner.subject.profile_class
++        assert bound.process_epoch == database.process_epoch
++        assert bound.admitted_at == owner.start._admitted_at
++        assert (
++            tx.exec_driver_sql(
++                "SELECT COUNT(*) FROM search_operation_subject_bindings WHERE operation_id=?",
++                (key.operation_id.bytes,),
++            ).scalar_one()
++            == 1
++        )
++        assert tx.exec_driver_sql("SELECT total_changes()").scalar_one() == changes
++
++    original = _owned_original(database, owner)
++    async with original:
++        await original.run_sync(verify)
++        await original.commit()
++    assert original.terminal_release_complete
++    assert original.transaction_outcome.state == "committed"
++    assert original.transaction_outcome.exit_complete
++    assert await _snapshot(database) == before
++
++
+ async def test_start_before_install_rejects_without_allocating(database, budget_evidence):
+-    with _owner(database, budget_evidence) as owner:
++    async with _owner(database, budget_evidence) as owner:
+         before = dict(await _snapshot(database))
+         assert before["search_status_coverage"] == ((1, 1, 1, "incomplete", 0, None, None),)
+         await _reject(
+             database,
+             owner,
+             owner.start,
+@@ -399,23 +466,30 @@ async def test_start_before_install_rejects_without_allocating(database, budget_
+ 
+ 
+ async def test_real_admitted_start_allocates_once_and_selection_is_read_only(
+     database,
+     budget_evidence,
+ ):
+-    with _owner(database, budget_evidence) as owner:
++    async with _owner(database, budget_evidence) as owner:
+         await _install(database, owner)
+         before = dict(await _snapshot(database))
+         key = await _start(database, owner)
+         assert key == SearchOperationKey(owner.start._household_id, owner.start._operation_id, 1)
+         await _assert_status(
+             database, owner, key, revision=0, phase="starting", transitioned_at=_NOW
+         )
+         after = dict(await _snapshot(database))
+-        for table in before.keys() - {"search_status_household", "search_status_current"}:
++        for table in before.keys() - {
++            "search_status_household",
++            "search_status_current",
++            "search_operation_subject_bindings",
++        }:
+             assert after[table] == before[table]
++        assert before["search_operation_subject_bindings"] == ()
++        assert len(after["search_operation_subject_bindings"]) == 1
++        await _assert_binding(database, owner, key)
+         next_permit = _mutation(owner)
+         assert next_permit._key == key and next_permit._expected_revision == 0
+ 
+ 
+ class _ForcedRollback(Exception):
+     pass
+@@ -426,13 +500,13 @@ async def _rollback(
+     owner: _Owner,
+     permit: SearchStatusStartPermit | SearchStatusMutationPermit,
+     write: Callable[[UnitOfWorkProtocol], Any],
+ ) -> None:
+     before = await _snapshot(database)
+     cursor = _cursor(owner)
+-    original = database.factory()
++    original = _owned_original(database, owner)
+     with pytest.raises(_ForcedRollback):
+         try:
+             async with original:
+                 owner.handoff.status_bind_transaction(owner.record, permit, original)
+                 await original.run_sync(write)
+                 assert _cursor(owner) == cursor
+@@ -443,13 +517,13 @@ async def _rollback(
+     assert acknowledgment == "rolled_back"
+     assert _cursor(owner) == cursor
+     assert await _snapshot(database) == before
+ 
+ 
+ async def test_start_rollback_same_permit_retry_allocates_sequence_one(database, budget_evidence):
+-    with _owner(database, budget_evidence) as owner:
++    async with _owner(database, budget_evidence) as owner:
+         await _install(database, owner)
+         await _rollback(database, owner, owner.start, lambda tx: _start_write(tx, owner))
+         assert _cursor(owner) is None
+         with pytest.raises(PermissionError):
+             _mutation(owner)
+         owner.handoff.status_retry(owner.record, owner.start)
+@@ -469,13 +543,13 @@ async def test_start_rollback_same_permit_retry_allocates_sequence_one(database,
+         "turn_id",
+         "context_session_id",
+         "admitted_at",
+     ],
+ )
+ async def test_start_rejects_each_changed_admission_argument(database, budget_evidence, field):
+-    with _owner(database, budget_evidence) as owner:
++    async with _owner(database, budget_evidence) as owner:
+         await _install(database, owner)
+         replacement = (
+             owner.start._admitted_at - timedelta(microseconds=1)
+             if field == "admitted_at"
+             else uuid4()
+         )
+@@ -485,13 +559,13 @@ async def test_start_rejects_each_changed_admission_argument(database, budget_ev
+             owner.start,
+             lambda tx: _start_write(tx, owner, changes={field: replacement}),
+         )
+ 
+ 
+ async def test_copied_start_permit_cannot_reach_first_repository_write(database, budget_evidence):
+-    with _owner(database, budget_evidence) as owner:
++    async with _owner(database, budget_evidence) as owner:
+         await _install(database, owner)
+         copied = copy(owner.start)
+         assert copied is not owner.start
+         await _reject(
+             database, owner, owner.start, lambda tx: _start_write(tx, owner, permit=copied)
+         )
+@@ -499,18 +573,18 @@ async def test_copied_start_permit_cannot_reach_first_repository_write(database,
+ 
+ async def test_worker_of_other_real_transaction_cannot_allocate(
+     database,
+     other_database,
+     budget_evidence,
+ ):
+-    with _owner(database, budget_evidence) as owner:
++    async with _owner(database, budget_evidence) as owner:
+         await _install(database, owner)
+         await _install(other_database, owner)
+         before = await _snapshot(database)
+         other_before = await _snapshot(other_database)
+-        original = database.factory()
++        original = _owned_original(database, owner)
+         try:
+             async with original:
+                 owner.handoff.status_bind_transaction(owner.record, owner.start, original)
+                 # Distinct factory/database avoids the original factory's serial
+                 # transaction lock while exercising actual worker identity.
+                 async with other_database.factory() as wrong:
+@@ -535,22 +609,22 @@ async def test_worker_of_other_real_transaction_cannot_allocate(
+         assert await _snapshot(database) == before
+         assert await _snapshot(other_database) == other_before
+ 
+ 
+ @pytest.mark.parametrize("phase", ["starting", "deciding"])
+ async def test_second_actual_owner_cannot_replace_active_current(database, budget_evidence, phase):
+-    with _owner(database, budget_evidence) as first:
++    async with _owner(database, budget_evidence) as first:
+         await _install(database, first)
+         key = await _start(database, first)
+         revision = 0
+         if phase == "deciding":
+             permit = _mutation(first)
+             revision = await _commit(
+                 database, first, permit, lambda tx: _transition_write(tx, first, permit)
+             )
+-        with _owner(database, budget_evidence, household_id=key.household_id) as second:
++        async with _owner(database, budget_evidence, household_id=key.household_id) as second:
+             assert second.start._operation_id != first.start._operation_id
+             await _reject(
+                 database,
+                 second,
+                 second.start,
+                 lambda tx: _start_write(tx, second),
+@@ -565,13 +639,13 @@ async def test_second_actual_owner_cannot_replace_active_current(database, budge
+ @pytest.mark.parametrize("last_sequence", [9, _MAX_SEQUENCE])
+ async def test_empty_pointer_preserves_allocation_watermark(
+     database,
+     budget_evidence,
+     last_sequence,
+ ):
+-    with _owner(database, budget_evidence) as owner:
++    async with _owner(database, budget_evidence) as owner:
+         await _install(database, owner)
+ 
+         def watermark_only(tx):
+             # Mechanical allocation arithmetic, NOT an authorized deletion workflow.
+             tx.exec_driver_sql(
+                 "INSERT INTO search_status_household VALUES(?,?,NULL,NULL)",
+@@ -592,13 +666,13 @@ async def test_empty_pointer_preserves_allocation_watermark(
+ 
+ 
+ async def test_decision_transition_advances_real_sql_and_acknowledged_cursor(
+     database,
+     budget_evidence,
+ ):
+-    with _owner(database, budget_evidence) as owner:
++    async with _owner(database, budget_evidence) as owner:
+         await _install(database, owner)
+         key = await _start(database, owner)
+         permit = _mutation(owner)
+         assert permit._key == key and permit._expected_revision == 0
+         before = dict(await _snapshot(database))
+         owner.clock.advance(2)
+@@ -624,13 +698,13 @@ async def test_decision_transition_advances_real_sql_and_acknowledged_cursor(
+ @pytest.mark.parametrize("phase", ["starting", "deciding"])
+ async def test_equal_active_refresh_advances_only_revision_and_time(
+     database,
+     budget_evidence,
+     phase,
+ ):
+-    with _owner(database, budget_evidence) as owner:
++    async with _owner(database, budget_evidence) as owner:
+         await _install(database, owner)
+         key = await _start(database, owner)
+         revision = 0
+         if phase == "deciding":
+             decision = _mutation(owner)
+             revision = await _commit(
+@@ -677,13 +751,13 @@ async def test_legitimate_permit_rejects_illegal_source_less_phase_request(
+     database,
+     budget_evidence,
+     event,
+     phase,
+     validation,
+ ):
+-    with _owner(database, budget_evidence) as owner:
++    async with _owner(database, budget_evidence) as owner:
+         await _install(database, owner)
+         await _start(database, owner)
+         permit = _mutation(owner, event)
+         await _reject(
+             database,
+             owner,
+@@ -696,13 +770,13 @@ async def test_legitimate_permit_rejects_illegal_source_less_phase_request(
+ async def test_deciding_refresh_cannot_change_phase_or_validation(
+     database,
+     budget_evidence,
+     phase,
+     validation,
+ ):
+-    with _owner(database, budget_evidence) as owner:
++    async with _owner(database, budget_evidence) as owner:
+         await _install(database, owner)
+         await _start(database, owner)
+         decision = _mutation(owner)
+         await _commit(database, owner, decision, lambda tx: _transition_write(tx, owner, decision))
+         refresh = _mutation(owner, "active_phase_refresh")
+         await _reject(
+@@ -711,13 +785,13 @@ async def test_deciding_refresh_cannot_change_phase_or_validation(
+             refresh,
+             lambda tx: _transition_write(tx, owner, refresh, phase=phase, validation=validation),
+         )
+ 
+ 
+ async def test_transition_event_must_equal_captured_permit_event(database, budget_evidence):
+-    with _owner(database, budget_evidence) as owner:
++    async with _owner(database, budget_evidence) as owner:
+         await _install(database, owner)
+         await _start(database, owner)
+         permit = _mutation(owner)
+         await _reject(
+             database,
+             owner,
+@@ -741,13 +815,13 @@ async def test_transition_event_must_equal_captured_permit_event(database, budge
+ )
+ async def test_unavailable_source_or_cleanup_event_rejects_at_owner_issuance(
+     database,
+     budget_evidence,
+     event,
+ ):
+-    with _owner(database, budget_evidence) as owner:
++    async with _owner(database, budget_evidence) as owner:
+         await _install(database, owner)
+         await _start(database, owner)
+         before = await _snapshot(database)
+         cursor = _cursor(owner)
+         # Explicit owner boundary; this test makes NO repository CAS claim.
+         with pytest.raises(PermissionError):
+@@ -761,13 +835,13 @@ async def test_unavailable_source_or_cleanup_event_rejects_at_owner_issuance(
+ )
+ async def test_transition_rejects_inputs_differing_from_captured_cas(
+     database,
+     budget_evidence,
+     field,
+ ):
+-    with _owner(database, budget_evidence) as owner:
++    async with _owner(database, budget_evidence) as owner:
+         await _install(database, owner)
+         key = await _start(database, owner)
+         permit = _mutation(owner)
+         if field == "revision":
+             changes = {"expected_revision": permit._expected_revision + 1}
+         else:
+@@ -780,13 +854,13 @@ async def test_transition_rejects_inputs_differing_from_captured_cas(
+             lambda tx: _transition_write(tx, owner, permit, **changes),
+             SearchStatusWriteConflict,
+         )
+ 
+ 
+ async def test_stale_earlier_token_rejects_before_repository_cas(database, budget_evidence):
+-    with _owner(database, budget_evidence) as owner:
++    async with _owner(database, budget_evidence) as owner:
+         await _install(database, owner)
+         await _start(database, owner)
+         earlier = _mutation(owner)
+         await _commit(database, owner, earlier, lambda tx: _transition_write(tx, owner, earlier))
+         current = _mutation(owner, "active_phase_refresh")
+         # Bind the genuine current token, then present the consumed earlier token
+@@ -798,13 +872,13 @@ async def test_stale_earlier_token_rejects_before_repository_cas(database, budge
+             lambda tx: _transition_write(tx, owner, earlier),
+         )
+         assert earlier._expected_revision == 0 and current._expected_revision == 1
+ 
+ 
+ async def test_transition_rollback_same_owner_retry_succeeds_once(database, budget_evidence):
+-    with _owner(database, budget_evidence) as owner:
++    async with _owner(database, budget_evidence) as owner:
+         await _install(database, owner)
+         key = await _start(database, owner)
+         permit = _mutation(owner)
+         await _rollback(database, owner, permit, lambda tx: _transition_write(tx, owner, permit))
+         await _assert_status(
+             database, owner, key, revision=0, phase="starting", transitioned_at=_NOW
+@@ -838,13 +912,13 @@ async def test_transition_rollback_same_owner_retry_succeeds_once(database, budg
+             owner.handoff.status_retry(owner.record, permit)
+         assert await _snapshot(database) == committed
+ 
+ 
+ @pytest.mark.parametrize("boundary", ["admission", "previous_transition"])
+ async def test_backward_trusted_clock_rejects_without_mutation(database, budget_evidence, boundary):
+-    with _owner(database, budget_evidence) as owner:
++    async with _owner(database, budget_evidence) as owner:
+         await _install(database, owner)
+         if boundary == "admission":
+             # FakeClock forbids negative advance; move its mutable start value.
+             # This changes only the clock, never any transaction/source authority.
+             owner.clock._start = _NOW - timedelta(microseconds=1)
+             await _reject(database, owner, owner.start, lambda tx: _start_write(tx, owner))
+@@ -876,24 +950,24 @@ async def test_backward_trusted_clock_rejects_without_mutation(database, budget_
+         ("admitted_at", _NOW.replace(tzinfo=None)),
+         ("admitted_at", _NOW.astimezone(timezone(timedelta(hours=8)))),
+         ("admitted_at", _NOW.replace(fold=1)),
+     ],
+ )
+ async def test_start_rejects_noncanonical_input(database, budget_evidence, field, value):
+-    with _owner(database, budget_evidence) as owner:
++    async with _owner(database, budget_evidence) as owner:
+         await _install(database, owner)
+         await _reject(
+             database,
+             owner,
+             owner.start,
+             lambda tx: _start_write(tx, owner, changes={field: value}),
+         )
+ 
+ 
+ async def test_start_rejects_preexisting_unbound_turn_receipt(database, budget_evidence):
+-    with _owner(database, budget_evidence) as owner:
++    async with _owner(database, budget_evidence) as owner:
+         await _install(database, owner)
+         # Corruption only: this is not a positive terminal/source fixture.
+         async with database.factory() as original:
+             await original.run_sync(
+                 lambda tx: (
+                     tx.exec_driver_sql(
+@@ -911,13 +985,13 @@ async def test_start_rejects_preexisting_unbound_turn_receipt(database, budget_e
+             lambda tx: _start_write(tx, owner),
+             SearchStatusSourceUnavailable,
+         )
+ 
+ 
+ async def test_committed_start_cannot_be_rebound_or_reclaimed(database, budget_evidence):
+-    with _owner(database, budget_evidence) as owner:
++    async with _owner(database, budget_evidence) as owner:
+         await _install(database, owner)
+         key = await _start(database, owner)
+         before = await _snapshot(database)
+         async with database.factory() as original:
+             with pytest.raises(PermissionError):
+                 owner.handoff.status_bind_transaction(owner.record, owner.start, original)
+@@ -933,13 +1007,13 @@ async def test_committed_start_cannot_be_rebound_or_reclaimed(database, budget_e
+         await _assert_status(
+             database, owner, key, revision=0, phase="starting", transitioned_at=_NOW
+         )
+ 
+ 
+ async def test_second_start_call_in_same_worker_is_rejected(database, budget_evidence):
+-    with _owner(database, budget_evidence) as owner:
++    async with _owner(database, budget_evidence) as owner:
+         await _install(database, owner)
+ 
+         def write(tx):
+             result = _start_write(tx, owner)
+             before = _snapshot_in_uow(tx)
+             with pytest.raises(PermissionError):
+@@ -957,13 +1031,16 @@ async def test_second_start_call_in_same_worker_is_rejected(database, budget_evi
+             transitioned_at=_NOW,
+         )
+ 
+ 
+ @pytest.mark.parametrize("table", ["search_status_current", "search_status_route_index"])
+ async def test_operation_conflict_rejects_before_first_insert(database, budget_evidence, table):
+-    with _owner(database, budget_evidence) as first, _owner(database, budget_evidence) as owner:
++    async with (
++        _owner(database, budget_evidence) as first,
++        _owner(database, budget_evidence) as owner,
++    ):
+         await _install(database, first)
+         await _start(database, first)
+ 
+         def corrupt_conflict(tx):
+             # Adversarial identity collision, never authentic retained-source evidence.
+             if table == "search_status_current":
+@@ -996,13 +1073,13 @@ async def test_operation_conflict_rejects_before_first_insert(database, budget_e
+             SearchStatusWriteConflict,
+         )
+ 
+ 
+ @pytest.mark.parametrize("damage", ["pointer", "revision", "turn", "session", "coverage", "source"])
+ async def test_transition_reopens_exact_current_state(database, budget_evidence, damage):
+-    with _owner(database, budget_evidence) as owner:
++    async with _owner(database, budget_evidence) as owner:
+         await _install(database, owner)
+         await _start(database, owner)
+         permit = _mutation(owner)
+ 
+         def corrupt(tx):
+             if damage == "pointer":
+@@ -1038,13 +1115,13 @@ async def test_transition_reopens_exact_current_state(database, budget_evidence,
+ )
+ async def test_zero_affected_rows_rolls_back_original_attempt(
+     database,
+     budget_evidence,
+     statement_prefix,
+ ):
+-    with _owner(database, budget_evidence) as owner:
++    async with _owner(database, budget_evidence) as owner:
+         await _install(database, owner)
+         transition = statement_prefix == "UPDATE search_status_current"
+         if transition:
+             await _start(database, owner)
+         permit = _mutation(owner) if transition else owner.start
+         before, cursor = await _snapshot(database), _cursor(owner)
+@@ -1054,13 +1131,13 @@ async def test_zero_affected_rows_rolls_back_original_attempt(
+             if statement.startswith(statement_prefix):
+                 intercepted.append(statement)
+                 return "UPDATE search_status_household SET last_sequence=last_sequence WHERE 0", ()
+             return statement, parameters
+ 
+         event.listen(database.engine, "before_cursor_execute", zero_rows, retval=True)
+-        original = database.factory()
++        original = _owned_original(database, owner)
+         try:
+             with pytest.raises(SearchStatusWriteConflict):
+                 try:
+                     async with original:
+                         owner.handoff.status_bind_transaction(owner.record, permit, original)
+                         if transition:
+@@ -1090,13 +1167,13 @@ async def test_zero_affected_rows_rolls_back_original_attempt(
+ @pytest.mark.parametrize("watermark", [None, 9, 10], ids=["absent", "behind", "active_unowned"])
+ async def test_start_rejects_retained_new_index_without_valid_owner(
+     database,
+     budget_evidence,
+     watermark,
+ ):
+-    with _owner(database, budget_evidence) as owner:
++    async with _owner(database, budget_evidence) as owner:
+         await _install(database, owner)
+ 
+         def corrupt_retained_index(tx):
+             # Negative-only retained metadata: no route/source/terminal success
+             # is fabricated. A different operation ID isolates this from the
+             # separate cross-table UUID collision guard.
+@@ -1134,13 +1211,13 @@ async def test_start_rejects_retained_new_index_without_valid_owner(
+ 
+ 
+ async def test_actual_start_requires_configured_process_guard_before_sql_mutation(
+     database,
+     budget_evidence,
+ ):
+-    with _owner(database, budget_evidence) as owner:
++    async with _owner(database, budget_evidence) as owner:
+         await _install(database, owner)
+         bridge = owner.handoff.status
+         retained = bridge._process_binding
+         assert type(retained) is _SearchProcessBinding
+         # Negative-only adversarial removal, not synthetic positive authority.
+         bridge._process_binding = None
+@@ -1153,13 +1230,13 @@ async def test_actual_start_requires_configured_process_guard_before_sql_mutatio
+ 
+ 
+ async def test_live_process_guard_cannot_be_reconfigured_by_current_owner(
+     database,
+     budget_evidence,
+ ):
+-    with _owner(database, budget_evidence) as owner:
++    async with _owner(database, budget_evidence) as owner:
+         bridge = owner.handoff.status
+         retained = bridge._process_binding
+         with pytest.raises(PermissionError):
+             bridge._configure_process_binding(
+                 _SearchProcessBinding(
+                     lease=database.process_lease,
+
+diff --git a/tests/integration/search/test_search_durable_subject_projections.py b/tests/integration/search/test_search_durable_subject_projections.py
+new file mode 100644
+index 0000000..ad62ea3
+--- /dev/null
++++ b/tests/integration/search/test_search_durable_subject_projections.py
+@@ -0,0 +1,339 @@
++from __future__ import annotations
++
++from contextlib import contextmanager
++from uuid import uuid4
++
++import pytest
++from sqlalchemy import event
++from tuntun_core.adapters.sqlcipher.search_status_repository import _status_row
++
++from tests.fixtures.search_status_owned import _cursor, _owner, start_deciding
++from tests.integration.search.test_search_route_persistence import _real_route
++from tests.integration.search.test_search_status_budget_writes import (
++    _snapshot,
++    database,
++    route_clock,
++)
++
++pytest_plugins = ("tests.fixtures.budget",)
++pytestmark = pytest.mark.asyncio
++__all__ = ["database", "route_clock"]
++
++
++@contextmanager
++def _sql_reads(database):
++    statements = []
++
++    def observe(connection, cursor, statement, parameters, context, executemany):
++        statements.append(" ".join(statement.upper().split()))
++
++    event.listen(database.engine, "before_cursor_execute", observe)
++    try:
++        yield statements
++    finally:
++        event.remove(database.engine, "before_cursor_execute", observe)
++
++
++def _read_only_statements(statements):
++    assert statements
++    assert all(statement.startswith("SELECT ") for statement in statements)
++
++
++async def _read(database, owner, callback):
++    before = await _snapshot(database)
++    original = database.factory()
++    owner.originals.append(original)  # Retain before native entry/first await.
++    async with original:
++        with _sql_reads(database) as statements:
++            result = await original.run_sync(callback)
++            assert result is None
++        await original.rollback()
++    assert original.terminal_release_complete
++    assert original.transaction_outcome.state == "rolled_back"
++    assert original.transaction_outcome.exit_complete
++    _read_only_statements(statements)
++    assert await _snapshot(database) == before
++    return None
++
++
++async def _negative_mutation(database, owner, callback):
++    # Only corruption/setup writes use this helper. It supplies no admission,
++    # capture, MAC, status permit, completion or rollback evidence to production.
++    original = database.factory()
++    owner.originals.append(original)
++    async with original:
++        await original.run_sync(callback)
++        await original.commit()
++    assert original.terminal_release_complete
++    assert original.transaction_outcome.state == "committed"
++    assert original.transaction_outcome.exit_complete
++
++
++def _damage_link(tx, operation, damage):
++    row = tx.exec_driver_sql(
++        "SELECT integrity_hmac FROM search_operation_subject_bindings WHERE operation_id=?",
++        (operation.bytes,),
++    ).one()
++    digest = row[0]
++    assert type(digest) is bytes and len(digest) == 32
++    if damage == "missing":
++        tx.exec_driver_sql("DROP TRIGGER search_operation_subject_owned_no_delete")
++        assert (
++            tx.exec_driver_sql(
++                "DELETE FROM search_operation_subject_bindings WHERE operation_id=?",
++                (operation.bytes,),
++            ).rowcount
++            == 1
++        )
++    else:
++        assert damage == "mac"
++        tx.exec_driver_sql("DROP TRIGGER search_operation_subject_no_update")
++        changed = bytes([digest[0] ^ 1]) + digest[1:]
++        assert changed != digest
++        assert (
++            tx.exec_driver_sql(
++                "UPDATE search_operation_subject_bindings SET integrity_hmac=? "
++                "WHERE operation_id=?",
++                (changed, operation.bytes),
++            ).rowcount
++            == 1
++        )
++
++
++async def _deny_read_unchanged(database, owner, callback):
++    before, cursor = await _snapshot(database), _cursor(owner)
++    record, slot = owner.record, owner.record.status
++    lease = record.lease
++    assert lease is not None and record.cleanup is None
++    assert slot.route_removal is None and owner.handoff.operations._fault is None
++    original = database.factory()
++    owner.originals.append(original)
++    async with original:
++        with (
++            _sql_reads(database) as statements,
++            pytest.raises(
++                PermissionError, match="^search_operation_subject_unavailable$"
++            ) as denied,
++        ):
++            await original.run_sync(callback)
++        await original.rollback()
++    assert type(denied.value) is PermissionError
++    assert original.terminal_release_complete
++    assert original.transaction_outcome.state == "rolled_back"
++    assert original.transaction_outcome.exit_complete
++    assert original._sync is None and original._task_owner is None
++    _read_only_statements(statements)
++    assert any("FROM SEARCH_OPERATION_SUBJECT_BINDINGS " in sql for sql in statements)
++    assert await _snapshot(database) == before
++    assert _cursor(owner) == cursor
++    assert record.lease is lease and record.cleanup is None
++    assert slot.route_removal is None and owner.handoff.operations._fault is None
++    database.process_lease.require_held()
++    return statements
++
++
++@pytest.mark.parametrize("damage", ["missing", "mac"])
++async def test_nonselected_current_authenticates_before_newer_untrusted_index(
++    database, route_clock, catalog, budget_evidence, damage
++):
++    async with _owner(database, route_clock, catalog, budget_evidence) as owner:
++        await start_deciding(database, owner)
++        key = _cursor(owner)[0]
++
++        def current_control(tx):
++            control = owner.repository.select_in_uow(tx, household_id=key.household_id)
++            assert control.operation_key == key and control.route_authorization_id is None
++
++        await _read(database, owner, current_control)
++        current_before = dict(await _snapshot(database))["search_status_current"]
++        competing_operation, competing_route, competing_reservation = (uuid4(), uuid4(), uuid4())
++
++        def corrupt(tx):
++            # Schema-shape-only conflict, not an authenticated second operation.
++            # No terminal phase/receipt is fabricated and no positive MAC is made.
++            assert (
++                tx.exec_driver_sql(
++                    "UPDATE search_status_household SET last_sequence=? WHERE household_id=?",
++                    (key.admission_sequence + 1, key.household_id.bytes),
++                ).rowcount
++                == 1
++            )
++            assert (
++                tx.exec_driver_sql(
++                    "INSERT INTO search_status_route_index "
++                    "(route_authorization_id,household_id,turn_id,reservation_id,issued_at,"
++                    "receipt_id,ordering_kind,operation_id,admission_sequence,revision,"
++                    "phase,validation_entered) "
++                    "SELECT ?,household_id,turn_id,?,admitted_at,NULL,'admission_sequence',"
++                    "?,?,0,'reserved',0 FROM search_status_current WHERE operation_id=?",
++                    (
++                        competing_route.bytes,
++                        competing_reservation.bytes,
++                        competing_operation.bytes,
++                        key.admission_sequence + 1,
++                        key.operation_id.bytes,
++                    ),
++                ).rowcount
++                == 1
++            )
++            _damage_link(tx, key.operation_id, damage)
++
++        await _negative_mutation(database, owner, corrupt)
++        assert dict(await _snapshot(database))["search_status_current"] == current_before
++
++        def select_for_denial(tx):
++            owner.repository.select_in_uow(tx, household_id=key.household_id)
++
++        statements = await _deny_read_unchanged(database, owner, select_for_denial)
++        assert any("FROM SEARCH_STATUS_CURRENT WHERE HOUSEHOLD_ID=" in sql for sql in statements)
++        assert not any("FROM SEARCH_STATUS_ROUTE_INDEX" in sql for sql in statements)
++
++
++@pytest.mark.parametrize("damage", ["missing", "mac"])
++@pytest.mark.parametrize("boundary", ["index", "index_owner"])
++async def test_admission_index_reader_and_owner_check_authenticate_original_link(
++    database, route_clock, catalog, budget_evidence, damage, boundary
++):
++    async with _real_route(database, route_clock, catalog, budget_evidence) as (
++        owner,
++        route,
++        _adapter,
++        signals,
++    ):
++        key = _cursor(owner)[0]
++
++        def index_read(tx):
++            indexed = owner.repository._index(
++                tx,
++                route.route_authorization_id,
++                route_clock.now(),
++            )
++            assert indexed.key == key and indexed.ordering_kind == "admission_sequence"
++
++        def index_owner_read(tx):
++            # Same actual parser as the reverse inventory, inside the worker.
++            # Do not first use _index: that would hide a missing owner check.
++            raw = (
++                tx.exec_driver_sql(
++                    "SELECT * FROM search_status_route_index WHERE route_authorization_id=?",
++                    (route.route_authorization_id.bytes,),
++                )
++                .mappings()
++                .one()
++            )
++            indexed = _status_row(raw, route_clock.now(), current=False)
++            assert indexed.key == key and indexed.ordering_kind == "admission_sequence"
++            owner.repository._validate_index_owner(tx, indexed, route_clock.now())
++
++        await _read(database, owner, index_read)
++        await _read(database, owner, index_owner_read)
++        await _negative_mutation(
++            database,
++            owner,
++            lambda tx: _damage_link(tx, key.operation_id, damage),
++        )
++        callback = index_read if boundary == "index" else index_owner_read
++        statements = await _deny_read_unchanged(database, owner, callback)
++        if boundary == "index":
++            assert any(
++                "FROM SEARCH_STATUS_ROUTE_INDEX WHERE ROUTE_AUTHORIZATION_ID=" in sql
++                for sql in statements
++            )
++        assert signals == []
++
++
++@pytest.mark.parametrize("damage", ["missing", "mac"])
++async def test_reverse_inventory_authenticates_orphaned_admitted_index_before_source_lookup(
++    database, route_clock, catalog, budget_evidence, damage
++):
++    async with _real_route(database, route_clock, catalog, budget_evidence) as (
++        owner,
++        route,
++        _adapter,
++        signals,
++    ):
++        assert (
++            await _read(
++                database,
++                owner,
++                owner.repository.install_legacy_index_in_uow,
++            )
++            is None
++        )
++        key = _cursor(owner)[0]
++        index_before = dict(await _snapshot(database))["search_status_route_index"]
++
++        def corrupt(tx):
++            assert (
++                tx.exec_driver_sql(
++                    "DELETE FROM runtime_settings WHERE key=?",
++                    (f"search.route.authorization.{route.route_authorization_id}",),
++                ).rowcount
++                == 1
++            )
++            _damage_link(tx, key.operation_id, damage)
++
++        await _negative_mutation(database, owner, corrupt)
++        assert dict(await _snapshot(database))["search_status_route_index"] == index_before
++        statements = await _deny_read_unchanged(
++            database,
++            owner,
++            owner.repository.install_legacy_index_in_uow,
++        )
++        assert any(
++            "SELECT * FROM SEARCH_STATUS_ROUTE_INDEX ORDER BY ROUTE_AUTHORIZATION_ID LIMIT 256"
++            in sql
++            for sql in statements
++        )
++        # Forward source traversal is empty; the real reverse scan reached the
++        # admitted row and its linkage check, rather than a test-raised error.
++        assert not any(
++            "SELECT VALUE_JSON FROM RUNTIME_SETTINGS WHERE KEY=" in sql for sql in statements
++        )
++        assert signals == []
++
++
++@pytest.mark.parametrize("damage", ["missing", "mac"])
++@pytest.mark.parametrize("boundary", ["current_snapshot", "index_inventory"])
++async def test_route_removal_sql_readers_authenticate_without_acquiring_cleanup_owner(
++    database, route_clock, catalog, budget_evidence, damage, boundary
++):
++    async with _real_route(database, route_clock, catalog, budget_evidence) as (
++        owner,
++        route,
++        _adapter,
++        signals,
++    ):
++        key = _cursor(owner)[0]
++
++        def current_read(tx):
++            control = owner.repository._route_current_snapshot(
++                tx,
++                key.household_id,
++                route_clock.now(),
++            )
++            assert control[1] == key.operation_id.bytes
++
++        def index_read(tx):
++            control = owner.repository._route_index_inventory(
++                tx,
++                route.turn_id,
++                route_clock.now(),
++            )
++            assert len(control) == 1 and control[0][7] == key.operation_id.bytes
++
++        callback = current_read if boundary == "current_snapshot" else index_read
++        await _read(database, owner, callback)
++        await _negative_mutation(
++            database,
++            owner,
++            lambda tx: _damage_link(tx, key.operation_id, damage),
++        )
++        statements = await _deny_read_unchanged(database, owner, callback)
++        expected = (
++            "FROM SEARCH_STATUS_CURRENT WHERE HOUSEHOLD_ID="
++            if boundary == "current_snapshot"
++            else "FROM SEARCH_STATUS_ROUTE_INDEX WHERE TURN_ID="
++        )
++        assert any(expected in sql for sql in statements)
++        assert signals == []
+
+diff --git a/tests/integration/search/test_search_durable_subject_routes.py b/tests/integration/search/test_search_durable_subject_routes.py
+new file mode 100644
+index 0000000..2ce3e85
+--- /dev/null
++++ b/tests/integration/search/test_search_durable_subject_routes.py
+@@ -0,0 +1,82 @@
++from __future__ import annotations
++
++from uuid import uuid4
++
++import pytest
++
++from tests.fixtures.search_status_owned import _cursor, _owner
++from tests.integration.search.test_search_status_budget_writes import (
++    _snapshot,
++    database,
++    route_clock,
++)
++from tests.integration.search.test_search_status_route_writes import (
++    _adapter,
++    _changed,
++    _persist,
++    _reserved_route,
++    _seal,
++)
++
++pytest_plugins = ("tests.fixtures.budget",)
++pytestmark = pytest.mark.asyncio
++__all__ = ["database", "route_clock"]
++
++
++@pytest.mark.parametrize("damage", [None, "subject", "generation"])
++async def test_actual_route_writer_matches_original_admitted_subject(
++    database, route_clock, catalog, budget_evidence, damage
++):
++    async with _owner(database, route_clock, catalog, budget_evidence) as owner:
++        route = await _reserved_route(database, owner)
++        assert route.subject_id == owner.subject.subject_id
++        assert route.subject_authority_generation == owner.subject.subject_authority_generation
++        if damage == "subject":
++            route = _changed(route, subject_id=uuid4())
++        elif damage == "generation":
++            route = _changed(
++                route,
++                subject_authority_generation=owner.subject.subject_authority_generation + 1,
++            )
++        permit = _seal(owner, route)
++        adapter, originals = _adapter(database, owner)
++        before, cursor = await _snapshot(database), _cursor(owner)
++        try:
++            if damage is None:
++                await _persist(adapter, owner, route, permit)
++
++                def verify(tx):
++                    observed = owner.repository.select_in_uow(tx, household_id=route.household_id)
++                    assert observed.route_authorization_id == route.route_authorization_id
++                    bound = owner.repository._subject_bindings.require(
++                        tx,
++                        key=observed.operation_key,
++                        turn_id=route.turn_id,
++                        admitted_at=observed.admitted_at,
++                        route=route,
++                    )
++                    assert bound.subject_id == owner.subject.subject_id
++                    assert bound.generation == owner.subject.subject_authority_generation
++
++                original = database.factory()
++                owner.originals.append(original)
++                written = await _snapshot(database)
++                async with original:
++                    assert await original.run_sync(verify) is None
++                    await original.rollback()
++                assert original.terminal_release_complete
++                assert original.transaction_outcome.state == "rolled_back"
++                assert await _snapshot(database) == written
++            else:
++                with pytest.raises(PermissionError, match="^search_operation_subject_unavailable$"):
++                    await _persist(adapter, owner, route, permit)
++                assert await _snapshot(database) == before
++                assert _cursor(owner) == cursor
++            assert len(originals) == 1
++            assert originals[0].terminal_release_complete
++            assert originals[0].transaction_outcome.state == (
++                "committed" if damage is None else "rolled_back"
++            )
++        finally:
++            for original in originals:
++                await original.aclose()

@@ -1,0 +1,1284 @@
+# Previous-release rollback — exact uncommitted increment review
+
+Base and HEAD: f779ee813929fdcf142d4adc681d2704c83f3a09 (no commits authorized).
+Diffs below compare task-dispatch beforeimages with frozen current files, not the entire dirty branch.
+Only these three paths belong to this increment. Prior accepted changes are present in the beforeimages.
+
+--- before/apps/core/src/tuntun_core/deploy/lifecycle.py
++++ after/apps/core/src/tuntun_core/deploy/lifecycle.py
+@@ -176,45 +176,49 @@
+     _ISSUED_LOCAL_BOOTSTRAP_PREFLIGHTS.add(preflight)
+     return preflight
+ 
+ 
+ class DeploymentOps(Protocol):
+     def verify_candidate_bundle(self, bundle: Path, version: str, release: Path) -> None: ...
+ 
+     def prepare_installation_ownership(
+         self,
+         preflight: object,
+         claim: object,
+         record_id: UUID,
+     ) -> None: ...
+ 
+     def stop_service(self) -> None: ...
+ 
+     def start_service(self) -> None: ...
+ 
+     def check_readiness(self) -> bool: ...
+ 
++    def verify_recovery_storage(self) -> None: ...
+ 
++
+ _UPGRADE_RECOVERY_INTENTS: tuple[tuple[str, str], ...] = (
++    ("ownership:close", "storage:migrate"),
+     ("service:stop", "service:start"),
+     ("link:restore", "link:switch"),
+     ("database:restore", "storage:migrate"),
++    ("storage:verify", "storage:migrate"),
+     ("candidate:remove", "bundle:verify"),
+     ("staging:remove", "bundle:verify"),
+     ("service:start", "service:stop"),
+     ("protocol:verify", "service:start"),
+ )
+ _INSTALL_RECOVERY_INTENTS: tuple[tuple[str, str], ...] = (
+     ("ownership:close", "ownership:prepare"),
+     ("service:stop", "service:load"),
+     ("link:remove", "link:switch"),
+     ("candidate:remove", "bundle:verify"),
+     ("staging:remove", "bundle:verify"),
+     ("launch_agent:remove", "launch_agent:install"),
+     ("installed_authority:remove", "installed_authority:publish"),
+     ("backup_recipient:remove", "backup_recipient:init"),
+     ("household_ca:remove", "household_ca:init"),
+     ("audit_genesis:remove", "audit_genesis:init"),
+     ("database:remove", "sqlcipher:init"),
+     ("keychain:rollback", "keychain:init"),
+     ("roots:rollback", "roots:init"),
+ )
+@@ -993,41 +997,43 @@
+         backup: Path | None,
+         candidate: Path,
+         primary: BaseException,
+     ) -> None:
+         steps: tuple[tuple[str, Callable[[], None]], ...] = (
+             ("service:stop", self.ops.stop_service),
+             (
+                 "link:restore",
+                 lambda: self.layout.publish_current(
+                     previous,
+                     _events(self.ops),
+                     event="link:restore",
+                 ),
+             ),
+             ("database:restore", lambda: self._restore_database(record, backup)),
+             ("candidate:remove", lambda: _remove_owned_tree(candidate)),
+             ("staging:remove", lambda: None),
+             ("service:start", self.ops.start_service),
+             ("protocol:verify", lambda: _call_optional_or_event(self.ops, "verify_protocol")),
+         )
+-        _attempt_recovery_steps(self.journal, record, steps)
++        _attempt_recovery_steps(
++            self.journal, record, steps, verify_storage=lambda: self.ops.verify_recovery_storage()
++        )
+         state = "needs_owner_recovery" if _recovery_failed(record) else "recovered"
+         self.journal.finish(record, state, primary_error=_public_error(primary))
+ 
+     def _restore_database(self, record: LifecycleRecord, backup: Path | None) -> None:
+         if backup is None or not record.step_completed("backup:verify"):
+             return
+         method = getattr(self.ops, "restore_encrypted_backup", None)
+         if method is None:
+             raise InstallationError("encrypted backup restore unavailable")
+         method(backup)
+ 
+     def _candidate_path(self, version: str, *, mode: str) -> Path:
+         candidate = self.layout.release_path(version)
+         if mode == "repair" and candidate.exists():
+             return self.layout.releases / f".{version}.{uuid4()}.repair"
+         return candidate
+ 
+ 
+ class RepairCoordinator:
+     def __init__(self, layout: ReleaseLayout, ops: DeploymentOps) -> None:
+@@ -1037,41 +1043,50 @@
+         return self._upgrade.repair(bundle, version)
+ 
+ 
+ class RecoveryCoordinator:
+     def __init__(self, layout: ReleaseLayout, ops: DeploymentOps) -> None:
+         self.layout = layout
+         self.ops = ops
+         self.journal = LifecycleJournal(layout)
+ 
+     def resume(self, record_id: UUID) -> None:
+         record = self.journal.load(record_id)
+         if record.state not in {"started", "needs_owner_recovery", "recovered"}:
+             raise InstallationError("lifecycle record is not recoverable")
+         if record.mode in {"upgrade", "repair"}:
+             steps = self._upgrade_recovery_steps(record)
+         elif record.mode == "install":
+             steps = self._install_recovery_steps(record)
+         else:
+             raise InstallationError("lifecycle record is not recoverable")
+ 
+-        _attempt_recovery_steps(self.journal, record, steps)
++        _attempt_recovery_steps(
++            self.journal,
++            record,
++            steps,
++            verify_storage=(
++                (lambda: self.ops.verify_recovery_storage())
++                if record.mode in {"upgrade", "repair"}
++                else None
++            ),
++        )
+         state = "needs_owner_recovery" if _recovery_failed(record) else "recovered"
+         self.journal.finish(record, state, primary_error=record.primary_error)
+         if state == "needs_owner_recovery":
+             raise InstallationError("lifecycle recovery needs owner recovery")
+ 
+     def _upgrade_recovery_steps(
+         self, record: LifecycleRecord
+     ) -> tuple[tuple[str, Callable[[], None]], ...]:
+         previous = Path(record.previous_current) if record.previous_current is not None else None
+         backup = (
+             Path(record.backup)
+             if record.backup is not None and record.step_completed("backup:verify")
+             else None
+         )
+         candidate = Path(record.candidate) if record.candidate is not None else None
+         return (
+             ("service:stop", self.ops.stop_service),
+             ("link:restore", lambda: self._restore_link(previous)),
+             ("database:restore", lambda: self._restore_database(backup)),
+             ("candidate:remove", lambda: self._remove_tree(candidate)),
+@@ -1274,42 +1289,66 @@
+         self._last_verified_backup = backup
+ 
+     def stop_service(self) -> None:
+         self._launchctl("bootout")
+ 
+     def start_service(self) -> None:
+         self._launchctl("bootstrap")
+ 
+     def migrate_storage(self) -> None:
+         if self._last_verified_backup is None:
+             raise InstallationError("verified backup unavailable for migration")
+         self._run_tuntunctl(
+             "storage",
+             "migrate",
+             "--backup",
+             str(self._last_verified_backup),
+             "--json",
+         )
+ 
+     def restore_encrypted_backup(self, backup: Path) -> None:
++        fence_installation(self.layout.database, "rollback", uuid4())
+         self._run_tuntunctl("storage", "restore", "--backup", str(backup), "--json")
+ 
++    def verify_recovery_storage(self) -> None:
++        from tuntun_core.adapters.keychain.macos import MacOSKeychainSecretProvider
++        from tuntun_core.adapters.sqlcipher.restore_ownership import restore_with_sql_closure
++
++        first = require_installation_fenced(self.layout.database)
++        self._run_tuntunctl("storage", "verify-migration-graph", "--database-state", "--json")
++        if require_installation_fenced(self.layout.database) != first:
++            raise InstallationError("ownership recovery fence changed")
++        try:
++            key = MacOSKeychainSecretProvider().get("tuntun.database", "root-v1")
++        except Exception:
++            raise InstallationError("ownership_database_key_unavailable") from None
++        if type(key) is not bytes or len(key) != 32:
++            raise InstallationError("ownership_database_key_unavailable")
++        restore_with_sql_closure(
++            database=self.layout.database,
++            key=key,
++            operation_id=UUID(first.first_operation_id),
++            publish=lambda: None,
++        )
++        if require_installation_fenced(self.layout.database) != first:
++            raise InstallationError("ownership recovery fence changed")
++
+     def verify_storage_compatibility(self) -> None:
+         self._run_tuntunctl("storage", "probe", "--path", str(self.layout.database), "--json")
+ 
+     def verify_candidate_storage_compatibility(self) -> None:
+         self._run_candidate_tuntunctl(
+             "storage",
+             "probe",
+             "--path",
+             str(self.layout.database),
+             "--json",
+         )
+ 
+     def verify_audit_compatibility(self) -> None:
+         self._run_tuntunctl("audit", "verify", "--json")
+ 
+     def verify_candidate_audit_compatibility(self) -> None:
+         self._run_candidate_tuntunctl("audit", "verify", "--json")
+ 
+     def verify_model_compatibility(self) -> None:
+         self._run_tuntunctl("models", "verify")
+@@ -1851,55 +1890,138 @@
+                 journal.mark_recovery(record, name, ok=True, error=None)
+             continue
+         try:
+             operation()
+         except BaseException as error:
+             journal.mark_recovery(record, name, ok=False, error=_public_error(error))
+         else:
+             journal.mark_recovery(record, name, ok=True, error=None)
+     try:
+         if fence_error is not None:
+             raise InstallationError("ownership recovery closure unavailable")
+         require_installation_fenced(journal.layout.database)
+     except BaseException as error:
+         journal.mark_recovery(record, "ownership:close", ok=False, error=_public_error(error))
+ 
+ 
+ def _attempt_recovery_steps(
+     journal: LifecycleJournal,
+     record: LifecycleRecord,
+     steps: Sequence[tuple[str, Callable[[], None]]],
++    *,
++    verify_storage: Callable[[], None] | None = None,
+ ) -> None:
+     if record.mode == "install":
+         _attempt_install_recovery_steps(journal, record, steps)
+         return
+-    for name, operation in steps:
+-        if _recovery_completed(record, name):
+-            continue
+-        try:
+-            operation()
+-        except BaseException as error:
+-            journal.mark_recovery(record, name, ok=False, error=_public_error(error))
++    if record.mode not in {"upgrade", "repair"}:
++        raise InstallationError("previous release recovery required")
++
++    attempted: dict[str, tuple[bool, str | None]] = {}
++
++    def mark(name: str, error: BaseException | None = None) -> None:
++        result = (error is None, _public_error(error) if error is not None else None)
++        if attempted.get(name) != result:
++            journal.mark_recovery(record, name, ok=result[0], error=result[1])
++            attempted[name] = result
++
++    fence_error: BaseException | None = None
++    try:
++        fence_installation(journal.layout.database, "rollback", record.record_id)
++    except BaseException as error:
++        fence_error = error
++    mark("ownership:close", fence_error)
++
++    def require_fence() -> None:
++        if fence_error is not None:
++            raise InstallationError("ownership recovery closure unavailable")
++        require_installation_fenced(journal.layout.database)
++
++    def require_previous() -> None:
++        if record.previous_current is None:
++            raise InstallationError("previous release recovery target unavailable")
++        previous = Path(record.previous_current)
++        _validate_record_path(previous, journal.layout.releases, expect_directory=True)
++        if _current_release_path(journal.layout) != previous:
++            raise InstallationError("previous release recovery target changed")
++
++    def storage_gate() -> BaseException | None:
++        try:
++            require_fence()
++            require_previous()
++            if (
++                record.backup is not None
++                and record.step_completed("backup:verify")
++                and not _recovery_completed(record, "database:restore")
++            ):
++                raise InstallationError("verified backup recovery incomplete")
++            if verify_storage is None:
++                raise InstallationError("recovery storage verification unavailable")
++            verify_storage()
++            require_previous()
++            require_fence()
++        except BaseException as error:
++            mark("storage:verify", error)
++            return error
++        mark("storage:verify")
++        return None
++
++    for name, operation in steps:
++        completed = _recovery_completed(record, name)
++        try:
++            if name == "link:restore":
++                require_fence()
++                if not completed:
++                    operation()
++                require_previous()
++            elif name == "database:restore":
++                require_fence()
++                require_previous()
++                if not completed:
++                    operation()
++                    # Persist the child effect before any fallible validity check.
++                    # Later False entries must never make an acknowledged restore replay.
++                    mark(name)
++                gate_error = storage_gate()
++                if gate_error is not None:
++                    raise gate_error
++            elif name in {"service:start", "protocol:verify"}:
++                gate_error = storage_gate()
++                if gate_error is not None:
++                    raise gate_error
++                if not completed:
++                    operation()
++            elif completed:
++                continue
++            else:
++                operation()
++        except BaseException as error:
++            mark(name, error)
+         else:
+-            journal.mark_recovery(record, name, ok=True, error=None)
++            mark(name)
+ 
++    final_error = storage_gate()
++    for name in ("database:restore", "service:start", "protocol:verify"):
++        if final_error is not None or _recovery_completed(record, name):
++            mark(name, final_error)
+ 
++
+ def _recovery_completed(record: LifecycleRecord, name: str) -> bool:
+     return any(
+         item.get("name") == name
+         and item.get("state", "attempted") != "planned"
+         and item.get("ok") is True
+         for item in record.recovery
+     )
+ 
+ 
+ def _recovery_failed(record: LifecycleRecord) -> bool:
+     latest: dict[str, bool] = {}
+     for item in record.recovery:
+         if item.get("state", "attempted") == "planned":
+             continue
+         latest[str(item.get("name"))] = item.get("ok") is True
+     return any(ok is False for ok in latest.values())
+ 
+ 
+ def _preflight_approval(preflight: object) -> object:
+     approval = getattr(preflight, "approval", None)
+
+--- before/tests/integration/deploy/test_core_macos_lifecycle.py
++++ after/tests/integration/deploy/test_core_macos_lifecycle.py
+@@ -50,40 +50,41 @@
+     serialization.PublicFormat.Raw,
+ )
+ RELEASE_MANIFEST_TEST_PUBLIC_KEY_SHA256 = hashlib.sha256(
+     RELEASE_MANIFEST_TEST_PUBLIC_KEY_RAW
+ ).hexdigest()
+ 
+ 
+ class FakeOps:
+     def __init__(
+         self,
+         *,
+         readiness_ok: bool = True,
+         fail_recovery_stop: bool = False,
+     ) -> None:
+         self.events: list[str] = []
+         self.readiness_ok = readiness_ok
+         self.backup_path: Path | None = None
+         self.fail_recovery_stop = fail_recovery_stop
+         self.stop_calls = 0
+         self.resume_calls: list[UUID] = []
++        self.recovery_storage_error: Exception | None = None
+ 
+     def activate_privacy_shield(self) -> None:
+         self.events.append("privacy:activate")
+ 
+     def disable_new_provider_attempts(self) -> None:
+         self.events.append("providers:disable-new")
+ 
+     def drain_provider_calls(self) -> None:
+         self.events.append("providers:drain-zero")
+ 
+     def create_encrypted_backup(self, destination: Path) -> Path:
+         self.events.append("backup:create")
+         destination.parent.mkdir(parents=True, exist_ok=True)
+         destination.write_text("encrypted-backup\n", encoding="utf-8")
+         destination.chmod(0o600)
+         self.backup_path = destination
+         return destination
+ 
+     def verify_encrypted_backup(self, backup: Path) -> None:
+         self.events.append("backup:verify")
+@@ -111,40 +112,45 @@
+ 
+     def stop_service(self) -> None:
+         self.stop_calls += 1
+         self.events.append("service:stop")
+         if self.fail_recovery_stop and self.stop_calls == 2:
+             raise RuntimeError("recovery stop failed")
+ 
+     def migrate_storage(self) -> None:
+         self.events.append("storage:migrate")
+ 
+     def start_service(self) -> None:
+         self.events.append("service:start")
+ 
+     def check_readiness(self) -> bool:
+         self.events.append("readiness:check")
+         return self.readiness_ok
+ 
+     def restore_encrypted_backup(self, backup: Path) -> None:
+         self.events.append("backup:restore")
+         assert backup == self.backup_path
++
++    def verify_recovery_storage(self) -> None:
++        self.events.append("storage:verify")
++        if self.recovery_storage_error is not None:
++            raise self.recovery_storage_error
+ 
+     def resume_recovery(self, record_id: UUID) -> None:
+         self.resume_calls.append(record_id)
+         self.events.append("recovery:resume")
+ 
+     def prepare_installation_ownership(
+         self,
+         preflight: object,
+         claim: object,
+         record_id: UUID,
+     ) -> None:
+         self.events.append("ownership:prepare")
+ 
+ 
+ class _AuthorityOrderingOps(ProductionLifecycleOps):
+     def prepare_installation_ownership(
+         self,
+         preflight: object,
+         claim: object,
+         record_id: UUID,
+@@ -1463,100 +1469,111 @@
+         "bundle:verify",
+         "candidate:storage:compatibility",
+         "candidate:audit:compatibility",
+         "candidate:model:compatibility",
+         "candidate:migration:graph",
+         "candidate:protocol:compatibility",
+         "service:stop",
+         "link:switch",
+         "storage:migrate",
+         "database:head:verify",
+         "service:start",
+         "candidate:privacy_probe",
+         "candidate:listener_probe",
+         "candidate:storage_probe",
+         "candidate:network_probe",
+         "candidate:device_probe",
+         "readiness:check",
+         "service:stop",
+         "link:restore",
+         "backup:restore",
++        "storage:verify",
++        "storage:verify",
+         "service:start",
++        "storage:verify",
+         "protocol:verify",
++        "storage:verify",
+     ]
+ 
+ 
+ def test_repair_same_version_failure_preserves_active_release_and_current_link(
+     tmp_path: Path,
+ ) -> None:
+     layout = ReleaseLayout.for_home(tmp_path)
+     active = _release(layout, "0.1.0-beta.1")
+     marker = active / "active-runtime-marker"
+     marker.write_text("must survive repair rollback\n", encoding="utf-8")
+     marker.chmod(0o400)
+     layout.publish_current(active)
+     bundle = _candidate_bundle(tmp_path)
+     ops = FakeOps(readiness_ok=False)
+ 
+     with pytest.raises(InstallationError, match="candidate readiness unavailable"):
+         UpgradeCoordinator(layout, ops).repair(bundle, "0.1.0-beta.1")
+ 
+     assert marker.read_text(encoding="utf-8") == "must survive repair rollback\n"
+     assert layout.current.is_symlink()
+     assert layout.current.resolve(strict=True) == active
+ 
+ 
+ def test_upgrade_recovery_attempts_all_inverses_when_recovery_stop_fails(tmp_path: Path) -> None:
+     layout = ReleaseLayout.for_home(tmp_path)
+     prior = _release(layout, "0.1.0-alpha.1")
+     layout.publish_current(prior)
+     ops = FakeOps(readiness_ok=False, fail_recovery_stop=True)
+ 
+     with pytest.raises(InstallationError, match="candidate readiness unavailable"):
+         UpgradeCoordinator(layout, ops).apply(tmp_path / "candidate.tar.zst", "0.1.0-beta.1")
+ 
+     record = LifecycleJournal(layout).latest()
+     assert record is not None
+     assert record.state == "needs_owner_recovery"
+     assert layout.current.resolve() == prior
+-    assert ops.events[-5:] == [
++    assert ops.events[-9:] == [
+         "service:stop",
+         "link:restore",
+         "backup:restore",
++        "storage:verify",
++        "storage:verify",
+         "service:start",
++        "storage:verify",
+         "protocol:verify",
++        "storage:verify",
+     ]
+     attempted_recovery = [
+         item for item in record.recovery if item.get("state", "attempted") != "planned"
+     ]
+     assert [item["name"] for item in attempted_recovery] == [
++        "ownership:close",
+         "service:stop",
+         "link:restore",
+         "database:restore",
++        "storage:verify",
+         "candidate:remove",
+         "staging:remove",
+         "service:start",
+         "protocol:verify",
+     ]
+-    assert attempted_recovery[0]["ok"] is False
+-    assert attempted_recovery[1]["ok"] is True
++    assert attempted_recovery[0]["ok"] is True
++    assert attempted_recovery[1]["ok"] is False
+     assert attempted_recovery[2]["ok"] is True
++    assert attempted_recovery[3]["ok"] is True
+     assert record.primary_error == "candidate readiness unavailable"
+ 
+     ops.fail_recovery_stop = False
+     RecoveryCoordinator(layout, ops).resume(record.record_id)
+     resumed = LifecycleJournal(layout).load(record.record_id)
+     assert resumed.state == "recovered"
+     assert layout.current.resolve() == prior
+     assert resumed.primary_error == "candidate readiness unavailable"
+ 
+ 
+ def test_repeated_recovery_resume_does_not_restore_a_verified_backup_twice(tmp_path: Path) -> None:
+     layout = ReleaseLayout.for_home(tmp_path)
+     prior = _release(layout, "0.1.0-alpha.1")
+     candidate = _release(layout, "0.1.0-beta.1")
+     layout.publish_current(candidate)
+     bundle = tmp_path / "candidate"
+     bundle.mkdir()
+     backup = layout.backups / "0.1.0-beta.1.pre-upgrade.tuntunbak"
+     backup.parent.mkdir(parents=True, exist_ok=True)
+     backup.write_text("encrypted-backup\n", encoding="utf-8")
+@@ -1628,41 +1645,49 @@
+     backup.write_text("encrypted-backup\n", encoding="utf-8")
+     backup.chmod(0o600)
+     journal = LifecycleJournal(layout)
+     record = journal.begin(
+         mode="upgrade",
+         bundle=bundle,
+         version="0.1.0-beta.1",
+         previous_current=prior,
+     )
+     record.backup = str(backup)
+     record.candidate = str(candidate)
+     journal.mark_step(record, "backup:verify", "completed", None)
+     journal.mark_recovery(record, "service:stop", ok=True, error=None)
+     journal.mark_recovery(record, "link:restore", ok=True, error=None)
+     journal.finish(record, "needs_owner_recovery", primary_error="candidate readiness unavailable")
+     ops = FakeOps()
+     ops.backup_path = backup
+ 
+     RecoveryCoordinator(layout, ops).resume(record.record_id)
+ 
+-    assert ops.events == ["backup:restore", "service:start", "protocol:verify"]
++    assert ops.events == [
++        "backup:restore",
++        "storage:verify",
++        "storage:verify",
++        "service:start",
++        "storage:verify",
++        "protocol:verify",
++        "storage:verify",
++    ]
+     assert LifecycleJournal(layout).load(record.record_id).state == "recovered"
+ 
+ 
+ def test_unverified_or_partial_backup_is_not_eligible_for_recovery(tmp_path: Path) -> None:
+     class PartialBackupOps(FakeOps):
+         def create_encrypted_backup(self, destination: Path) -> Path:
+             self.events.append("backup:create")
+             destination.parent.mkdir(parents=True, exist_ok=True)
+             destination.write_text("partial\n", encoding="utf-8")
+             self.backup_path = destination
+             raise RuntimeError("disk full")
+ 
+         def restore_encrypted_backup(self, backup: Path) -> None:
+             self.events.append(f"unexpected-restore:{backup}")
+             raise AssertionError("unverified backup must not be restored")
+ 
+     layout = ReleaseLayout.for_home(tmp_path)
+     prior = _release(layout, "0.1.0-alpha.1")
+     layout.publish_current(prior)
+     ops = PartialBackupOps()
+@@ -1719,42 +1744,46 @@
+         version="0.1.0-beta.1",
+         previous_current=prior,
+     )
+     record.backup = str(backup)
+     record.candidate = str(candidate)
+     journal.mark_step(record, "backup:verify", "completed", None)
+     journal.finish(record, "needs_owner_recovery", primary_error="candidate readiness unavailable")
+     ops = FakeOps()
+     ops.backup_path = backup
+ 
+     RecoveryCoordinator(layout, ops).resume(record.record_id)
+ 
+     recovered = LifecycleJournal(layout).load(record.record_id)
+     assert recovered.state == "recovered"
+     assert layout.current.resolve() == prior
+     assert not candidate.exists()
+     assert ops.events == [
+         "service:stop",
+         "link:restore",
+         "backup:restore",
++        "storage:verify",
++        "storage:verify",
+         "service:start",
++        "storage:verify",
+         "protocol:verify",
++        "storage:verify",
+     ]
+ 
+ 
+ def test_recovery_rejects_tampered_journal_paths_before_any_effect(tmp_path: Path) -> None:
+     layout = ReleaseLayout.for_home(tmp_path)
+     prior = _release(layout, "0.1.0-alpha.1")
+     candidate = _release(layout, "0.1.0-beta.1")
+     layout.publish_current(candidate)
+     bundle = tmp_path / "candidate"
+     bundle.mkdir()
+     journal = LifecycleJournal(layout)
+     record = journal.begin(
+         mode="upgrade",
+         bundle=bundle,
+         version="0.1.0-beta.1",
+         previous_current=prior,
+     )
+     record.backup = str(tmp_path / "outside.tuntunbak")
+     record.candidate = str(candidate)
+     journal.mark_step(record, "backup:verify", "completed", None)
+
+--- before/tests/integration/deploy/test_installation_ownership_lifecycle.py
++++ after/tests/integration/deploy/test_installation_ownership_lifecycle.py
+@@ -1,70 +1,603 @@
+ from __future__ import annotations
+ 
+ import hashlib
+ import json
++import shutil
+ from contextlib import AbstractContextManager
+ from dataclasses import dataclass, replace
+ from datetime import datetime
+ from pathlib import Path
+ from types import SimpleNamespace
+ from typing import cast
+ from uuid import uuid4
+ 
+ import pytest
++from alembic import command
++from alembic.config import Config
+ from sqlalchemy import text
+ from tuntun_contracts.base import canonical_mapping_bytes
+ from tuntun_core.adapters.sqlcipher import connection as connection_module
+-from tuntun_core.adapters.sqlcipher.connection import QualifiedSQLCipherConnection
++from tuntun_core.adapters.sqlcipher import restore_ownership
++from tuntun_core.adapters.sqlcipher.connection import QualifiedSQLCipherConnection, open_sqlcipher
+ from tuntun_core.adapters.sqlcipher.engine import create_sqlcipher_engine
+ from tuntun_core.adapters.sqlcipher.migrations import upgrade_encrypted
+ from tuntun_core.cli.commands import storage_probe as storage_commands
+ from tuntun_core.cli.main import app
+ from tuntun_core.deploy import installation_ownership as ownership_module
+ from tuntun_core.deploy import lifecycle as lifecycle_module
+ from tuntun_core.deploy.bootstrap_preflight import (
+     VerifiedBootstrapPreflight,
+     consume_verified_bootstrap_preflight,
+     production_clean_bootstrap_preflight,
+ )
+ from tuntun_core.deploy.installed_authority import TARGET_KEY_ID
+ from tuntun_core.deploy.lifecycle import Installer, LifecycleJournal, ReleaseLayout
+ from tuntun_core.deploy.native_bootstrap import test_only_verified_candidate_context
+ from tuntun_core.deploy.ownership_store import (
+     LockedOwnershipStore,
+     OwnershipStore,
+     fence_installation,
+     require_installation_fenced,
+ )
+ from typer.testing import CliRunner
+ 
+ from tests.integration.deploy.test_clean_bootstrap_preflight import (
+     NOW,
+     RELEASE_MANIFEST_TEST_PUBLIC_KEY_SHA256,
+     _external_authority_for_kit,
+     _kit,
+ )
+-from tests.integration.deploy.test_core_macos_lifecycle import FakeOps
++from tests.integration.deploy.test_core_macos_lifecycle import FakeOps, _release
+ 
+ KEY = bytes(range(32))
+ 
+ 
++def _previous_release_record(layout, *, mode="upgrade", verified_backup=True):
++    previous = _release(layout, "0.1.0-alpha.1")
++    candidate = _release(layout, "0.1.0-beta.1")
++    stage = layout.releases / ".0.1.0-beta.1.synthetic.staging"
++    stage.mkdir(mode=0o700)
++    layout.publish_current(candidate)
++    backup = layout.backups / "synthetic.tuntunbak"
++    backup.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
++    backup.write_bytes(b"synthetic verified backup")
++    backup.chmod(0o600)
++    journal = LifecycleJournal(layout)
++    record = journal.begin(
++        mode=mode, bundle=candidate, version="0.1.0-beta.1", previous_current=previous
++    )
++    record.backup = str(backup)
++    record.candidate = str(candidate)
++    if verified_backup:
++        journal.mark_step(record, "backup:verify", "completed", None)
++    journal.finish(record, "needs_owner_recovery", primary_error="original lifecycle failure")
++    ops = FakeOps()
++    ops.backup_path = backup
++    return journal, record, previous, candidate, stage, ops
++
++
++@pytest.mark.parametrize("mode", ["upgrade", "repair"])
++def test_previous_release_fence_precedes_link_and_old_child(tmp_path, monkeypatch, mode):
++    layout = ReleaseLayout.for_home(tmp_path.resolve())
++    journal, record, previous, _, _, ops = _previous_release_record(layout, mode=mode)
++    observations = []
++    publish = ReleaseLayout.publish_current
++    fence_install = lifecycle_module.fence_installation
++    mark_recovery = LifecycleJournal.mark_recovery
++
++    def observe_fence(*args):
++        result = fence_install(*args)
++        ops.events.append("parent:fence")
++        return result
++
++    def observe_ack(self, current_record, name, *, ok, error):
++        mark_recovery(self, current_record, name, ok=ok, error=error)
++        if name == "database:restore" and ok:
++            assert lifecycle_module._recovery_completed(self.load(current_record.record_id), name)
++            ops.events.append("database:ack")
++
++    def observe_link(self, release, events=None, *, event="link:switch"):
++        if event == "link:restore":
++            fence = require_installation_fenced(layout.database)
++            assert fence.reason == "rollback"
++            assert fence.first_operation_id == str(record.record_id)
++            observations.append("fenced:link")
++        return publish(self, release, events, event=event)
++
++    def old_child(backup):
++        fence = require_installation_fenced(layout.database)
++        assert fence.first_operation_id == str(record.record_id)
++        assert lifecycle_module._current_release_path(layout) == previous
++        with OwnershipStore(layout.database).locked():
++            observations.append("fenced:old-child")
++        assert backup == ops.backup_path
++        ops.events.append("backup:restore")
++
++    monkeypatch.setattr(ReleaseLayout, "publish_current", observe_link)
++    monkeypatch.setattr(lifecycle_module, "fence_installation", observe_fence)
++    monkeypatch.setattr(LifecycleJournal, "mark_recovery", observe_ack)
++    monkeypatch.setattr(ops, "restore_encrypted_backup", old_child)
++    lifecycle_module.RecoveryCoordinator(layout, ops).resume(record.record_id)
++    assert observations == ["fenced:link", "fenced:old-child"]
++    assert ops.events == [
++        "parent:fence",
++        "service:stop",
++        "link:restore",
++        "backup:restore",
++        "database:ack",
++        "storage:verify",
++        "storage:verify",
++        "service:start",
++        "storage:verify",
++        "protocol:verify",
++        "storage:verify",
++    ]
++    assert journal.load(record.record_id).state == "recovered"
++
++
++def _previous_release_statuses(record, name):
++    values = []
++    for item in record.recovery:
++        if (
++            item["name"] == name
++            and item.get("state") != "planned"
++            and (not values or values[-1] != item["ok"])
++        ):
++            values.append(item["ok"])
++    return values
++
++
++@pytest.mark.parametrize("failure", ["storage", "fence"])
++def test_previous_release_revalidates_true_false_true_without_replay(
++    tmp_path, monkeypatch, failure
++):
++    layout = ReleaseLayout.for_home(tmp_path.resolve())
++    journal, record, _, _, _, ops = _previous_release_record(layout)
++    recovery = lifecycle_module.RecoveryCoordinator(layout, ops)
++    recovery.resume(record.record_id)
++    with OwnershipStore(layout.database).locked() as store:
++        fence_before = store.read("closed.json")
++        assert fence_before is not None
++    fence = require_installation_fenced(layout.database)
++    child_count = ops.events.count("backup:restore")
++    with monkeypatch.context() as injection:
++        if failure == "storage":
++            ops.recovery_storage_error = RuntimeError("synthetic storage unavailable")
++        else:
++
++            def fail_fence(*args):
++                raise OSError("synthetic fence acknowledgement unavailable")
++
++            injection.setattr(lifecycle_module, "fence_installation", fail_fence)
++        with pytest.raises(lifecycle_module.InstallationError, match="needs owner recovery"):
++            recovery.resume(record.record_id)
++        assert journal.load(record.record_id).state == "needs_owner_recovery"
++    ops.recovery_storage_error = None
++    recovery.resume(record.record_id)
++    resumed = journal.load(record.record_id)
++    assert resumed.state == "recovered"
++    assert resumed.primary_error == "original lifecycle failure"
++    for name in ("database:restore", "service:start", "protocol:verify"):
++        assert _previous_release_statuses(resumed, name) == [True, False, True]
++    assert ops.events.count("backup:restore") == child_count == 1
++    assert ops.events.count("service:start") == 1
++    assert ops.events.count("protocol:verify") == 1
++    with OwnershipStore(layout.database).locked() as store:
++        assert store.read("closed.json") == fence_before
++    assert require_installation_fenced(layout.database) == fence
++
++
++@pytest.mark.parametrize("already_recovered", [False, True])
++def test_previous_release_fence_failure_suppresses_effects_but_keeps_cleanup(
++    tmp_path, monkeypatch, already_recovered
++):
++    layout = ReleaseLayout.for_home(tmp_path.resolve())
++    journal, record, previous, candidate, stage, ops = _previous_release_record(layout)
++    recovery = lifecycle_module.RecoveryCoordinator(layout, ops)
++    if already_recovered:
++        recovery.resume(record.record_id)
++        ops.events.clear()
++
++    def fail_fence(*args):
++        raise OSError("synthetic fence publication unavailable")
++
++    monkeypatch.setattr(lifecycle_module, "fence_installation", fail_fence)
++    with pytest.raises(lifecycle_module.InstallationError, match="needs owner recovery"):
++        recovery.resume(record.record_id)
++    assert ops.events == ([] if already_recovered else ["service:stop"])
++    assert previous.exists()
++    assert not candidate.exists()
++    assert not stage.exists()
++    failed = journal.load(record.record_id)
++    assert failed.primary_error == "original lifecycle failure"
++    assert failed.state == "needs_owner_recovery"
++    for name in (
++        "ownership:close",
++        "link:restore",
++        "database:restore",
++        "storage:verify",
++        "service:start",
++        "protocol:verify",
++    ):
++        assert _previous_release_statuses(failed, name)[-1] is False
++
++
++def test_previous_release_changed_current_after_success_is_not_replayed(tmp_path):
++    layout = ReleaseLayout.for_home(tmp_path.resolve())
++    journal, record, _, candidate, _, ops = _previous_release_record(layout)
++    recovery = lifecycle_module.RecoveryCoordinator(layout, ops)
++    recovery.resume(record.record_id)
++    candidate = _release(layout, candidate.name)
++    layout.publish_current(candidate)
++    ops.events.clear()
++    with pytest.raises(lifecycle_module.InstallationError, match="needs owner recovery"):
++        recovery.resume(record.record_id)
++    assert ops.events == []
++    assert layout.current.resolve() == candidate
++    failed = journal.load(record.record_id)
++    assert failed.state == "needs_owner_recovery"
++    assert _previous_release_statuses(failed, "database:restore") == [True, False]
++
++
++@pytest.mark.parametrize(
++    "checkpoint", ["before_link", "after_link", "after_child", "after_protocol"]
++)
++def test_previous_release_historical_crash_checkpoints_refresh_prerequisites(tmp_path, checkpoint):
++    layout = ReleaseLayout.for_home(tmp_path.resolve())
++    journal, record, previous, _, _, ops = _previous_release_record(layout)
++    # Historical journals need not contain the newly planned ownership/storage entries.
++    if checkpoint != "before_link":
++        layout.publish_current(previous)
++        journal.mark_recovery(record, "link:restore", ok=True, error=None)
++    if checkpoint in {"after_child", "after_protocol"}:
++        journal.mark_recovery(record, "database:restore", ok=True, error=None)
++    if checkpoint == "after_protocol":
++        for name in ("storage:verify", "service:start", "protocol:verify"):
++            journal.mark_recovery(record, name, ok=True, error=None)
++    lifecycle_module.RecoveryCoordinator(layout, ops).resume(record.record_id)
++    assert ops.events.count("backup:restore") == int(checkpoint in {"before_link", "after_link"})
++    assert ops.events.count("link:restore") == int(checkpoint == "before_link")
++    assert ops.events.count("service:start") == int(checkpoint != "after_protocol")
++    assert ops.events.count("protocol:verify") == int(checkpoint != "after_protocol")
++    assert ops.events.count("storage:verify") == 4
++    recovered = journal.load(record.record_id)
++    assert recovered.state == "recovered"
++    assert _previous_release_statuses(recovered, "ownership:close") == [True]
++    assert require_installation_fenced(layout.database).first_operation_id == str(record.record_id)
++
++
++@pytest.mark.parametrize("verified_backup", [False, True])
++def test_previous_release_backup_eligibility_cannot_bypass_storage(
++    tmp_path, monkeypatch, verified_backup
++):
++    layout = ReleaseLayout.for_home(tmp_path.resolve())
++    journal, record, _, candidate, stage, ops = _previous_release_record(
++        layout, verified_backup=verified_backup
++    )
++    restores = []
++
++    def fail_restore(backup):
++        restores.append(backup)
++        raise RuntimeError("synthetic required restore failed")
++
++    monkeypatch.setattr(ops, "restore_encrypted_backup", fail_restore)
++    recovery = lifecycle_module.RecoveryCoordinator(layout, ops)
++    if verified_backup:
++        with pytest.raises(lifecycle_module.InstallationError, match="needs owner recovery"):
++            recovery.resume(record.record_id)
++        assert restores == [ops.backup_path]
++        assert ops.events == ["service:stop", "link:restore"]
++        assert journal.load(record.record_id).state == "needs_owner_recovery"
++    else:
++        recovery.resume(record.record_id)
++        assert restores == []
++        assert ops.events == [
++            "service:stop",
++            "link:restore",
++            "storage:verify",
++            "storage:verify",
++            "service:start",
++            "storage:verify",
++            "protocol:verify",
++            "storage:verify",
++        ]
++        assert journal.load(record.record_id).state == "recovered"
++    assert not candidate.exists() and not stage.exists()
++
++
++@pytest.mark.parametrize("drift_at", ["child", "verifier", "start", "protocol"])
++def test_previous_release_post_effect_drift_invalidates_without_erasing_acknowledgement(
++    tmp_path, monkeypatch, drift_at
++):
++    layout = ReleaseLayout.for_home(tmp_path.resolve())
++    journal, record, previous, _, _, ops = _previous_release_record(layout)
++    other = _release(layout, "0.1.0-alpha.2")
++    method_name = {
++        "child": "restore_encrypted_backup",
++        "verifier": "verify_recovery_storage",
++        "start": "start_service",
++        "protocol": "verify_protocol",
++    }[drift_at]
++    original = getattr(ops, method_name, lambda: ops.events.append("protocol:verify"))
++
++    def drift(*args):
++        original(*args)
++        layout.publish_current(other)
++
++    monkeypatch.setattr(ops, method_name, drift, raising=False)
++    recovery = lifecycle_module.RecoveryCoordinator(layout, ops)
++    with pytest.raises(lifecycle_module.InstallationError, match="needs owner recovery"):
++        recovery.resume(record.record_id)
++    failed = journal.load(record.record_id)
++    for name in ("database:restore", "service:start", "protocol:verify"):
++        assert _previous_release_statuses(failed, name)[-1] is False
++    assert _previous_release_statuses(failed, "database:restore") == [True, False]
++    assert ops.events.count("backup:restore") == 1
++    monkeypatch.setattr(ops, method_name, original)
++    layout.publish_current(previous)
++    recovery.resume(record.record_id)
++    assert ops.events.count("backup:restore") == 1
++    assert journal.load(record.record_id).state == "recovered"
++
++
++def test_previous_release_missing_verifier_fails_closed_but_install_dispatch_ignores_it(tmp_path):
++    layout = ReleaseLayout.for_home(tmp_path.resolve())
++    journal, record, previous, _, _, _ = _previous_release_record(layout, verified_backup=False)
++    layout.publish_current(previous)
++    lifecycle_module._attempt_recovery_steps(journal, record, ())
++    assert _previous_release_statuses(record, "storage:verify") == [False]
++    record.mode = "install"
++
++    def forbidden():
++        raise AssertionError("install consulted old-release verifier")
++
++    lifecycle_module._attempt_recovery_steps(journal, record, (), verify_storage=forbidden)
++
++
++@pytest.mark.parametrize("entrypoint", ["resume", "immediate"])
++def test_previous_release_missing_verifier_public_entrypoints_keep_cleanup(
++    tmp_path, monkeypatch, entrypoint
++):
++    layout = ReleaseLayout.for_home(tmp_path.resolve())
++    monkeypatch.delattr(FakeOps, "verify_recovery_storage")
++    if entrypoint == "resume":
++        journal, record, previous, candidate, stage, ops = _previous_release_record(layout)
++        with pytest.raises(lifecycle_module.InstallationError, match="needs owner recovery"):
++            lifecycle_module.RecoveryCoordinator(layout, ops).resume(record.record_id)
++        result = journal.load(record.record_id)
++        assert not stage.exists()
++        assert result.primary_error == "original lifecycle failure"
++        assert ops.events == ["service:stop", "link:restore", "backup:restore"]
++    else:
++        previous = _release(layout, "0.1.0-alpha.1")
++        layout.publish_current(previous)
++        candidate = layout.release_path("0.1.0-beta.1")
++        ops = FakeOps(readiness_ok=False)
++        with pytest.raises(
++            lifecycle_module.InstallationError, match="candidate readiness unavailable"
++        ):
++            lifecycle_module.UpgradeCoordinator(layout, ops).apply(
++                tmp_path / "synthetic.tar.zst", "0.1.0-beta.1"
++            )
++        result = LifecycleJournal(layout).latest()
++        assert result is not None
++        assert result.primary_error == "candidate readiness unavailable"
++        assert ops.events[-3:] == ["service:stop", "link:restore", "backup:restore"]
++    assert result.state == "needs_owner_recovery"
++    assert not candidate.exists()
++    assert layout.current.resolve() == previous
++    for name in ("storage:verify", "service:start", "protocol:verify"):
++        assert _previous_release_statuses(result, name) == [False]
++
++
++def _previous_release_production(issued, monkeypatch, *, revision="0023_search_status_lifecycle"):
++    layout = issued.layout
++    journal, record, previous, candidate, stage, ops = _previous_release_record(layout)
++    # Only this temporary SQLCipher DB is migrated to a chosen historical fixture revision.
++    assert layout.database == layout.database.resolve()
++    assert layout.database.is_relative_to(layout.home)
++    config = Config("apps/core/alembic.ini")
++    config.attributes["sqlcipher_path"] = layout.database
++    config.attributes["sqlcipher_key"] = KEY
++    command.upgrade(config, revision)
++    versions = previous / "migrations"
++    versions.mkdir(mode=0o700)
++    for source in Path("apps/core/migrations/versions").glob("*.py"):
++        if source.name != "__init__.py" and (revision == "head" or source.stem <= revision):
++            shutil.copy2(source, versions / source.name)
++    expected_head = storage_commands._verify_linear_migration_graph(versions)
++    production = lifecycle_module.ProductionLifecycleOps(layout)
++    calls = []
++
++    def old_child(*argv):
++        assert lifecycle_module._current_release_path(layout) == previous
++        with OwnershipStore(layout.database).locked() as store:
++            store.require_fenced()
++        if argv == ("storage", "restore", "--backup", record.backup, "--json"):
++            calls.append("old-child:restore")
++            # Simulates an old child's completed publication, which does not fence.
++            return
++        assert argv == ("storage", "verify-migration-graph", "--database-state", "--json")
++        assert lifecycle_module._recovery_completed(
++            journal.load(record.record_id), "database:restore"
++        )
++        calls.append("old-child:packaged-head")
++        storage_commands._verify_installed_migration_state(layout.database, KEY, expected_head)
++
++    def forbidden_candidate(*args, **kwargs):
++        raise AssertionError("candidate launcher invoked during previous release recovery")
++
++    def local_key(self, service, account):
++        assert (service, account) == ("tuntun.database", "root-v1")
++        calls.append("local:key")
++        return KEY
++
++    real_closure = restore_ownership.restore_with_sql_closure
++
++    def closure(**kwargs):
++        assert kwargs["database"] == layout.database
++        assert kwargs["key"] == KEY
++        assert (
++            str(kwargs["operation_id"])
++            == require_installation_fenced(layout.database).first_operation_id
++        )
++        calls.append("local:closure")
++        return real_closure(**kwargs)
++
++    monkeypatch.setattr(production, "_run_tuntunctl", old_child)
++    monkeypatch.setattr(production, "_run_candidate_tuntunctl", forbidden_candidate)
++    monkeypatch.setattr(
++        "tuntun_core.adapters.keychain.macos.MacOSKeychainSecretProvider.get", local_key
++    )
++    monkeypatch.setattr(restore_ownership, "restore_with_sql_closure", closure)
++    monkeypatch.setattr(ops, "restore_encrypted_backup", production.restore_encrypted_backup)
++    monkeypatch.setattr(ops, "verify_recovery_storage", production.verify_recovery_storage)
++    return journal, record, previous, candidate, stage, ops, production, calls, expected_head
++
++
++@pytest.mark.parametrize("revision", ["0023_search_status_lifecycle", "head"])
++@pytest.mark.parametrize("existing_fence", [False, True])
++def test_previous_release_old_child_parent_closure_uses_exact_packaged_head(
++    issued_install, monkeypatch, revision, existing_fence
++):
++    journal, record, _, _, _, ops, _, calls, head = _previous_release_production(
++        issued_install, monkeypatch, revision=revision
++    )
++    layout = issued_install.layout
++    operation_id = record.record_id
++    if existing_fence:
++        operation_id = uuid4()
++        fence_installation(layout.database, "failed_install", operation_id)
++    with OwnershipStore(layout.database).locked() as store:
++        before_fence = store.read("closed.json")
++    leases_before = len(restore_ownership._PUBLISHER_LEASES)
++    fences = []
++    real_fence = lifecycle_module.fence_installation
++
++    def observe_fence(*args):
++        result = real_fence(*args)
++        fences.append(result)
++        calls.append("parent:fence")
++        return result
++
++    monkeypatch.setattr(lifecycle_module, "fence_installation", observe_fence)
++    lifecycle_module.RecoveryCoordinator(layout, ops).resume(record.record_id)
++    assert (
++        calls
++        == ["parent:fence", "parent:fence", "old-child:restore"]
++        + ["old-child:packaged-head", "local:key", "local:closure"] * 4
++    )
++    assert fences[0] == fences[1] == require_installation_fenced(layout.database)
++    assert fences[0].first_operation_id == str(operation_id)
++    assert fences[0].reason == ("failed_install" if existing_fence else "rollback")
++    with OwnershipStore(layout.database).locked() as store:
++        after_fence = store.read("closed.json")
++    assert after_fence is not None
++    if existing_fence:
++        assert after_fence == before_fence
++    assert len(restore_ownership._PUBLISHER_LEASES) == leases_before
++    assert journal.load(record.record_id).state == "recovered"
++    db = open_sqlcipher(layout.database, KEY)
++    try:
++        assert db.execute("SELECT version_num FROM alembic_version").fetchone()[0] == head
++        if revision == "head":
++            assert db.execute("SELECT state,closure_id FROM installation_ownership").fetchall() == [
++                ("closed_restore", str(operation_id))
++            ]
++        else:
++            assert (
++                db.execute(
++                    "SELECT name FROM sqlite_master WHERE name='installation_ownership'"
++                ).fetchall()
++                == []
++            )
++    finally:
++        db.close()
++
++
++@pytest.mark.parametrize(
++    "failure",
++    [
++        "head",
++        "malformed_namespace",
++        "missing_namespace",
++        "key_unavailable",
++        "key_invalid",
++        "closure",
++    ],
++)
++def test_previous_release_storage_failure_preserves_child_ack_and_cleanup(
++    issued_install, monkeypatch, failure
++):
++    journal, record, _, candidate, stage, ops, _, calls, _ = _previous_release_production(
++        issued_install, monkeypatch
++    )
++    layout = issued_install.layout
++    if failure in {"head", "malformed_namespace", "missing_namespace"}:
++        db = open_sqlcipher(layout.database, KEY)
++        try:
++            if failure == "head":
++                db.execute("UPDATE alembic_version SET version_num='0001_foundation'")
++            elif failure == "malformed_namespace":
++                db.execute("INSERT INTO alembic_version VALUES ('0001_foundation')")
++            else:
++                db.execute("DROP TABLE alembic_version")
++        finally:
++            db.close()
++    elif failure.startswith("key_"):
++
++        def key_failure(self, service, account):
++            calls.append("local:key-failure")
++            if failure == "key_unavailable":
++                raise RuntimeError("synthetic unavailable secret")
++            return b"bad"
++
++        monkeypatch.setattr(
++            "tuntun_core.adapters.keychain.macos.MacOSKeychainSecretProvider.get", key_failure
++        )
++    else:
++
++        def closure_failure(**kwargs):
++            # No native resource is created by this injected operation error.
++            calls.append("local:closure-failure")
++            raise RuntimeError("synthetic SQL closure unavailable")
++
++        monkeypatch.setattr(restore_ownership, "restore_with_sql_closure", closure_failure)
++    recovery = lifecycle_module.RecoveryCoordinator(layout, ops)
++    with pytest.raises(lifecycle_module.InstallationError, match="needs owner recovery"):
++        recovery.resume(record.record_id)
++    failed = journal.load(record.record_id)
++    assert _previous_release_statuses(failed, "database:restore") == [True, False]
++    assert failed.primary_error == "original lifecycle failure"
++    assert failed.state == "needs_owner_recovery"
++    assert not candidate.exists() and not stage.exists()
++    assert "service:start" not in ops.events and "protocol:verify" not in ops.events
++    assert calls.count("old-child:restore") == 1
++    assert "local:closure" not in calls
++    if failure in {"head", "malformed_namespace", "missing_namespace"}:
++        assert "local:key" not in calls
++    with pytest.raises(lifecycle_module.InstallationError, match="needs owner recovery"):
++        recovery.resume(record.record_id)
++    assert calls.count("old-child:restore") == 1
++
++
+ @dataclass(frozen=True)
+ class IssuedInstall:
+     layout: ReleaseLayout
+     preflight: VerifiedBootstrapPreflight
+     candidate: Path
+ 
+ 
+ @pytest.fixture
+ def issued_install(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> IssuedInstall:
+     class FrozenSealClock:
+         @staticmethod
+         def now(tz: object = None) -> datetime:
+             return NOW if tz is not None else NOW.replace(tzinfo=None)
+ 
+     monkeypatch.setattr(
+         "tuntun_core.deploy.native_bootstrap.RELEASE_MANIFEST_SIGNER_PUBLIC_KEY_SHA256",
+         RELEASE_MANIFEST_TEST_PUBLIC_KEY_SHA256,
+     )
+     monkeypatch.setattr("tuntun_core.deploy.bootstrap_preflight.secure_utc_now", lambda: NOW)
+     monkeypatch.setattr("tuntun_core.deploy.native_bootstrap.datetime", FrozenSealClock)
+
+

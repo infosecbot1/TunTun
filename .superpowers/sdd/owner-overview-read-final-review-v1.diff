@@ -1,0 +1,3113 @@
+# Owner Overview whole-increment final review packet
+
+Scope: eight backend/source-test paths plus two separately accepted client decoder paths. This is not a whole Phase1/release/installed review. All code frozen; unchanged HEAD f779ee813929fdcf142d4adc681d2704c83f3a09; no commits. New-file and exact retained before-image diffs, never whole dirty HEAD diff. Task1 I1/I2/I3 and Task2 M1 closed; Task3 reviewedApproved and author199gate terminal. Root final11gate83894 running,8Ruff/format3strict passed; client478/tsc/lint/build evidence retained with exact hashes verified. Read formal Overview spec/plan and root client final report for meanings/boundaries.
+
+## apps/core/src/tuntun_core/adapters/sqlcipher/owner_overview_snapshots.py
+
+diff --git a/apps/core/src/tuntun_core/adapters/sqlcipher/owner_overview_snapshots.py b/apps/core/src/tuntun_core/adapters/sqlcipher/owner_overview_snapshots.py
+new file mode 100644
+index 0000000..a6785ce
+--- /dev/null
++++ b/apps/core/src/tuntun_core/adapters/sqlcipher/owner_overview_snapshots.py
+@@ -0,0 +1,329 @@
++"""Bounded, metadata-only owner Overview snapshots."""
++
++from __future__ import annotations
++
++from collections.abc import Mapping
++from dataclasses import dataclass
++from datetime import datetime, timedelta
++from typing import cast
++from uuid import UUID
++
++from tuntun_core.domain.profile import ProfileClass
++from tuntun_core.services.actions.claims import ActionExecutionClaim, ActionExecutionClaimState
++from tuntun_core.services.storage_time import parse_utc_storage, utc_storage
++from tuntun_core.services.transactions.protocols import UnitOfWorkProtocol
++
++_SUBJECT_QUERY = """
++SELECT id,household_id,profile_class,active,revoked_at,created_at,updated_at
++FROM subjects WHERE household_id=? ORDER BY id LIMIT 17
++"""
++_OPERATION_QUERY = """
++SELECT
++ pm.id AS pm_id, pm.admin_session_id AS pm_admin_session_id,
++ pm.proposal_id AS pm_proposal_id, pm.idempotency_key AS pm_idempotency_key,
++ pm.state AS pm_state, pm.grant_id AS pm_grant_id, pm.claim_id AS pm_claim_id,
++ pm.provider_name AS pm_provider_name, pm.receipt_id AS pm_receipt_id,
++ pm.created_at AS pm_created_at, pm.expires_at AS pm_expires_at,
++ pm.executed_at AS pm_executed_at,
++ p.id AS p_id, p.household_id AS p_household_id, p.subject_id AS p_subject_id,
++ p.session_id AS p_session_id, p.admin_session_id AS p_admin_session_id,
++ p.origin AS p_origin, p.idempotency_key AS p_idempotency_key, p.status AS p_status,
++ p.created_at AS p_created_at, p.expires_at AS p_expires_at,
++ p.execution_receipt_id AS p_execution_receipt_id,
++ s.id AS s_id, s.household_id AS s_household_id, s.subject_id AS s_subject_id,
++ c.id AS c_id, c.proposal_id AS c_proposal_id, c.grant_id AS c_grant_id,
++ c.provider_name AS c_provider_name, c.state AS c_state, c.receipt_id AS c_receipt_id,
++ c.created_at AS c_created_at, c.sent_at AS c_sent_at, c.finished_at AS c_finished_at,
++ EXISTS (SELECT 1 FROM action_execution_claims AS candidate_claim
++         WHERE candidate_claim.proposal_id=pm.proposal_id) AS has_any_claim,
++ EXISTS (SELECT 1 FROM action_receipts AS candidate_receipt
++         WHERE candidate_receipt.proposal_id=pm.proposal_id) AS has_any_receipt,
++ EXISTS (SELECT 1 FROM action_receipts AS exact_receipt
++          WHERE exact_receipt.id=p.execution_receipt_id
++            AND exact_receipt.proposal_id=p.id) AS has_exact_execution_receipt
++FROM prepared_mutations AS pm
++LEFT JOIN action_proposals AS p ON p.id=pm.proposal_id
++LEFT JOIN admin_sessions AS s ON s.id=pm.admin_session_id
++LEFT JOIN action_execution_claims AS c ON c.id=pm.claim_id
++WHERE (pm.state IS NULL OR pm.state NOT IN ('executed','expired'))
++ AND (p.household_id=? OR s.household_id=? OR p.id IS NULL OR s.id IS NULL)
++ORDER BY pm.id LIMIT 4097
++"""
++
++
++@dataclass(frozen=True, slots=True)
++class OverviewSubject:
++    subject_id: UUID
++    profile_class: ProfileClass
++    active: bool
++
++
++@dataclass(frozen=True, slots=True)
++class OverviewSnapshot:
++    subjects: tuple[OverviewSubject, ...]
++    pending_operation_count: int
++    next_operation_change_at: datetime | None
++
++
++type OverviewSubjectData = tuple[UUID, str, bool]
++type OverviewSnapshotData = tuple[tuple[OverviewSubjectData, ...], int, datetime | None]
++
++
++def _uuid(value: object) -> UUID:
++    if type(value) is not str:
++        raise ValueError("owner_overview_uuid_invalid")
++    try:
++        result = UUID(value)
++    except (ValueError, AttributeError) as exc:
++        raise ValueError("owner_overview_uuid_invalid") from exc
++    if str(result) != value:
++        raise ValueError("owner_overview_uuid_invalid")
++    return result
++
++
++def _nullable_uuid(value: object) -> UUID | None:
++    return None if value is None else _uuid(value)
++
++
++def _stored_time(value: object) -> datetime:
++    if type(value) is not str:
++        raise ValueError("owner_overview_time_invalid")
++    try:
++        result = parse_utc_storage(value)
++    except (TypeError, ValueError) as exc:
++        raise ValueError("owner_overview_time_invalid") from exc
++    if utc_storage(result) != value:
++        raise ValueError("owner_overview_time_invalid")
++    return result
++
++
++def _nullable_time(value: object) -> datetime | None:
++    return None if value is None else _stored_time(value)
++
++
++def _integer(value: object, minimum: int, maximum: int) -> int:
++    if type(value) is not int or not minimum <= value <= maximum:
++        raise ValueError("owner_overview_integer_invalid")
++    return value
++
++
++def _text(value: object) -> str:
++    if type(value) is not str or not value:
++        raise ValueError("owner_overview_text_invalid")
++    return value
++
++
++def _earliest(values: tuple[datetime | None, ...]) -> datetime | None:
++    present = tuple(value for value in values if value is not None)
++    return min(present) if present else None
++
++
++def _subject(
++    row: Mapping[str, object], household_id: UUID, observed_at: datetime
++) -> OverviewSubjectData:
++    subject_id = _uuid(row["id"])
++    if _uuid(row["household_id"]) != household_id:
++        raise ValueError("owner_overview_subject_scope_invalid")
++    try:
++        profile_class = ProfileClass(_text(row["profile_class"]))
++    except ValueError as exc:
++        raise ValueError("owner_overview_profile_class_invalid") from exc
++    if profile_class is ProfileClass.GUEST:
++        raise ValueError("owner_overview_profile_class_invalid")
++    active = bool(_integer(row["active"], 0, 1))
++    created_at = _stored_time(row["created_at"])
++    updated_at = _stored_time(row["updated_at"])
++    revoked_at = _nullable_time(row["revoked_at"])
++    if created_at > updated_at or updated_at > observed_at:
++        raise ValueError("owner_overview_subject_time_invalid")
++    if active and revoked_at is not None:
++        raise ValueError("owner_overview_subject_lifecycle_invalid")
++    if revoked_at is not None and not created_at <= revoked_at <= observed_at:
++        raise ValueError("owner_overview_subject_lifecycle_invalid")
++    return subject_id, profile_class.value, active
++
++
++def _claim(row: Mapping[str, object], observed_at: datetime) -> ActionExecutionClaim:
++    claim = ActionExecutionClaim(
++        claim_id=_uuid(row["c_id"]),
++        proposal_id=_uuid(row["c_proposal_id"]),
++        grant_id=_uuid(row["c_grant_id"]),
++        provider_name=_text(row["c_provider_name"]),
++        state=cast(ActionExecutionClaimState, _text(row["c_state"])),
++        receipt_id=_nullable_uuid(row["c_receipt_id"]),
++        created_at=_stored_time(row["c_created_at"]),
++        sent_at=_nullable_time(row["c_sent_at"]),
++        finished_at=_nullable_time(row["c_finished_at"]),
++    )
++    if any(
++        value is not None and value > observed_at
++        for value in (claim.created_at, claim.sent_at, claim.finished_at)
++    ):
++        raise ValueError("owner_overview_claim_time_invalid")
++    return claim
++
++
++def _operation_expiry(
++    row: Mapping[str, object], household_id: UUID, observed_at: datetime
++) -> tuple[bool, datetime | None]:
++    _uuid(row["pm_id"])
++    prepared_session = _uuid(row["pm_admin_session_id"])
++    prepared_proposal = _uuid(row["pm_proposal_id"])
++    prepared_idempotency = _uuid(row["pm_idempotency_key"])
++    if row["p_id"] is None or row["s_id"] is None:
++        raise ValueError("owner_overview_operation_binding_invalid")
++    proposal_id = _uuid(row["p_id"])
++    proposal_household = _uuid(row["p_household_id"])
++    proposal_subject = _uuid(row["p_subject_id"])
++    proposal_session = _uuid(row["p_session_id"])
++    proposal_admin_session = _uuid(row["p_admin_session_id"])
++    proposal_idempotency = _uuid(row["p_idempotency_key"])
++    retained_session = _uuid(row["s_id"])
++    retained_household = _uuid(row["s_household_id"])
++    retained_subject = _uuid(row["s_subject_id"])
++    if (
++        proposal_household != household_id
++        or retained_household != household_id
++        or prepared_proposal != proposal_id
++        or prepared_session != retained_session
++        or proposal_session != prepared_session
++        or proposal_admin_session != prepared_session
++        or prepared_idempotency != proposal_idempotency
++        or proposal_subject != retained_subject
++        or row["p_origin"] != "admin"
++    ):
++        raise ValueError("owner_overview_operation_binding_invalid")
++    prepared_created = _stored_time(row["pm_created_at"])
++    prepared_expires = _stored_time(row["pm_expires_at"])
++    proposal_created = _stored_time(row["p_created_at"])
++    proposal_expires = _stored_time(row["p_expires_at"])
++    if (
++        prepared_created > observed_at
++        or proposal_created > observed_at
++        or prepared_created >= prepared_expires
++        or proposal_created >= proposal_expires
++        or prepared_expires > proposal_expires
++    ):
++        raise ValueError("owner_overview_operation_time_invalid")
++    state = _text(row["pm_state"])
++    proposal_status = _text(row["p_status"])
++    proposal_receipt = _nullable_uuid(row["p_execution_receipt_id"])
++    has_any_claim = bool(_integer(row["has_any_claim"], 0, 1))
++    has_any_receipt = bool(_integer(row["has_any_receipt"], 0, 1))
++    has_exact_execution_receipt = bool(_integer(row["has_exact_execution_receipt"], 0, 1))
++    if state == "open":
++        optional = (
++            "pm_grant_id",
++            "pm_claim_id",
++            "pm_provider_name",
++            "pm_receipt_id",
++            "pm_executed_at",
++        )
++        if (
++            proposal_status != "pending"
++            or proposal_receipt is not None
++            or has_any_claim
++            or has_any_receipt
++            or any(row[name] is not None for name in optional)
++        ):
++            raise ValueError("owner_overview_open_state_invalid")
++        return prepared_expires > observed_at, prepared_expires
++    if state != "external_pending":
++        raise ValueError("owner_overview_prepared_state_invalid")
++    if row["pm_receipt_id"] is not None or row["pm_executed_at"] is not None:
++        raise ValueError("owner_overview_external_state_invalid")
++    grant_id, claim_id = _uuid(row["pm_grant_id"]), _uuid(row["pm_claim_id"])
++    provider = _text(row["pm_provider_name"])
++    if len(provider) > 64 or row["c_id"] is None:
++        raise ValueError("owner_overview_external_state_invalid")
++    claim = _claim(row, observed_at)
++    if (
++        claim.claim_id != claim_id
++        or claim.proposal_id != proposal_id
++        or claim.grant_id != grant_id
++        or claim.provider_name != provider
++    ):
++        raise ValueError("owner_overview_external_claim_binding_invalid")
++    if claim.state == "succeeded":
++        if (
++            proposal_status != "executed"
++            or proposal_receipt != claim.receipt_id
++            or not has_any_receipt
++            or not has_exact_execution_receipt
++        ):
++            raise ValueError("owner_overview_external_completion_invalid")
++    elif claim.state in {"cancelled_subject_revoked", "settled_subject_revoked"}:
++        if (
++            proposal_status not in {"pending", "expired"}
++            or proposal_receipt is not None
++            or has_any_receipt
++        ):
++            raise ValueError("owner_overview_external_completion_invalid")
++    elif proposal_status != "pending" or proposal_receipt is not None or has_any_receipt:
++        raise ValueError("owner_overview_external_completion_invalid")
++    return True, None
++
++
++def select_owner_overview(
++    tx: UnitOfWorkProtocol, household_id: UUID, observed_at: datetime
++) -> OverviewSnapshotData:
++    if type(household_id) is not UUID:
++        raise TypeError("owner overview household must be an exact UUID")
++    if (
++        type(observed_at) is not datetime
++        or observed_at.tzinfo is None
++        or observed_at.utcoffset() != timedelta(0)
++    ):
++        raise ValueError("owner overview observation time must be UTC")
++    subject_rows = tx.exec_driver_sql(_SUBJECT_QUERY, (str(household_id),)).mappings().all()
++    if len(subject_rows) >= 17:
++        raise ValueError("owner_overview_subject_limit_exceeded")
++    subjects = tuple(
++        _subject(cast(Mapping[str, object], row), household_id, observed_at) for row in subject_rows
++    )
++    operation_rows = (
++        tx.exec_driver_sql(_OPERATION_QUERY, (str(household_id), str(household_id)))
++        .mappings()
++        .all()
++    )
++    if len(operation_rows) >= 4097:
++        raise ValueError("owner_overview_inspection_limit_exceeded")
++    decisions = tuple(
++        _operation_expiry(cast(Mapping[str, object], row), household_id, observed_at)
++        for row in operation_rows
++    )
++    counted = tuple(expiry for include, expiry in decisions if include)
++    if len(counted) > 128:
++        raise ValueError("owner_overview_pending_limit_exceeded")
++    return subjects, len(counted), _earliest(counted)
++
++
++def overview_snapshot_from_data(data: OverviewSnapshotData) -> OverviewSnapshot:
++    if type(data) is not tuple or len(data) != 3:
++        raise ValueError("owner_overview_snapshot_data_invalid")
++    raw_subjects, pending_count, boundary = data
++    if type(raw_subjects) is not tuple or len(raw_subjects) > 16:
++        raise ValueError("owner_overview_snapshot_data_invalid")
++    subjects: list[OverviewSubject] = []
++    for row in raw_subjects:
++        if type(row) is not tuple or len(row) != 3:
++            raise ValueError("owner_overview_snapshot_data_invalid")
++        subject_id, raw_class, active = row
++        if type(subject_id) is not UUID or type(raw_class) is not str or type(active) is not bool:
++            raise ValueError("owner_overview_snapshot_data_invalid")
++        try:
++            profile_class = ProfileClass(raw_class)
++        except ValueError as exc:
++            raise ValueError("owner_overview_snapshot_data_invalid") from exc
++        if profile_class is ProfileClass.GUEST:
++            raise ValueError("owner_overview_snapshot_data_invalid")
++        subjects.append(OverviewSubject(subject_id, profile_class, active))
++    if type(pending_count) is not int or not 0 <= pending_count <= 128:
++        raise ValueError("owner_overview_snapshot_data_invalid")
++    if boundary is not None and (
++        type(boundary) is not datetime
++        or boundary.tzinfo is None
++        or boundary.utcoffset() != timedelta(0)
++    ):
++        raise ValueError("owner_overview_snapshot_data_invalid")
++    return OverviewSnapshot(tuple(subjects), pending_count, boundary)
+
+## apps/core/src/tuntun_core/adapters/sqlcipher/owner_overview_views.py
+
+diff --git a/apps/core/src/tuntun_core/adapters/sqlcipher/owner_overview_views.py b/apps/core/src/tuntun_core/adapters/sqlcipher/owner_overview_views.py
+new file mode 100644
+index 0000000..2c074eb
+--- /dev/null
++++ b/apps/core/src/tuntun_core/adapters/sqlcipher/owner_overview_views.py
+@@ -0,0 +1,218 @@
++"""Household metadata snapshot, checked through rollback and worker cleanup."""
++
++from __future__ import annotations
++
++from datetime import UTC, datetime, timedelta
++from typing import cast
++from uuid import UUID
++
++from sqlalchemy.exc import SQLAlchemyError
++from tuntun_contracts.policy import AdminSessionPrincipal
++from tuntun_contracts.ports import ClockPort
++from tuntun_core.api.owner_auth import OwnerRequestContext
++from tuntun_core.api.profile_consent_dtos import OverviewView
++from tuntun_core.domain.profile import ConsentPurpose, ConsentReceipt, ProfileClass
++from tuntun_core.services.auth.owner_passkeys import ProductionOwnerPasskeyAuthService
++from tuntun_core.services.identity.consent import (
++    ConsentDenied,
++    ConsentLatestAssessment,
++    ConsentService,
++    applicable_consent_purposes,
++)
++from tuntun_core.services.transactions.identity_uow import IdentityUnitOfWork
++
++from .async_unit_of_work import AsyncUnitOfWork, AsyncUnitOfWorkFactory
++from .owner_overview_snapshots import overview_snapshot_from_data, select_owner_overview
++
++_UNAVAILABLE = "owner_overview_read_unavailable"
++_MAX_INTEGER = 2**53 - 1
++
++
++def _utc(value: datetime) -> datetime:
++    if type(value) is not datetime or value.tzinfo is None or value.utcoffset() != timedelta(0):
++        raise ValueError(_UNAVAILABLE)
++    return value.astimezone(UTC)
++
++
++class SqlOwnerOverviewReader:
++    def __init__(
++        self,
++        *,
++        household_id: UUID,
++        async_uow_factory: AsyncUnitOfWorkFactory,
++        clock: ClockPort,
++        authority: ProductionOwnerPasskeyAuthService,
++        consents: ConsentService,
++    ) -> None:
++        if (
++            type(household_id) is not UUID
++            or type(async_uow_factory) is not AsyncUnitOfWorkFactory
++            or type(authority) is not ProductionOwnerPasskeyAuthService
++            or type(consents) is not ConsentService
++            or not isinstance(clock, ClockPort)
++            or not callable(getattr(clock, "now", None))
++        ):
++            raise TypeError(_UNAVAILABLE)
++        authority.require_uow_factory(async_uow_factory)
++        self._household_id = household_id
++        self._factory = async_uow_factory
++        self._clock = clock
++        self._authority = authority
++        self._consents = consents
++
++    def _context(self, context: OwnerRequestContext) -> OwnerRequestContext:
++        if (
++            type(context) is not OwnerRequestContext
++            or type(context.principal) is not AdminSessionPrincipal
++        ):
++            raise TypeError(_UNAVAILABLE)
++        principal = context.principal
++        if set(principal.__dict__) != set(AdminSessionPrincipal.model_fields):
++            raise ValueError(_UNAVAILABLE)
++        for value in (principal.admin_session_id, principal.household_id, principal.subject_id):
++            if type(value) is not UUID:
++                raise TypeError(_UNAVAILABLE)
++        for generation in (
++            principal.owner_generation,
++            principal.profile_version,
++            principal.session_version,
++        ):
++            if type(generation) is not int or not 1 <= generation <= _MAX_INTEGER:
++                raise ValueError(_UNAVAILABLE)
++        for timestamp in (
++            principal.authenticated_at,
++            principal.idle_expires_at,
++            principal.absolute_expires_at,
++        ):
++            _utc(timestamp)
++        validated = AdminSessionPrincipal.model_validate(
++            principal.model_dump(mode="python", warnings=False), strict=True
++        )
++        if validated != principal or principal.household_id != self._household_id:
++            raise PermissionError(_UNAVAILABLE)
++        return OwnerRequestContext(
++            principal=validated, lan_origin_generation=context.lan_origin_generation
++        )
++
++    def _check(
++        self,
++        context: OwnerRequestContext,
++        original: OwnerRequestContext,
++        previous: datetime | None = None,
++        boundary: datetime | None = None,
++    ) -> datetime:
++        self._authority.require_uow_factory(self._factory)
++        if self._context(context) != original:
++            raise PermissionError(_UNAVAILABLE)
++        now = _utc(self._clock.now())
++        principal = original.principal
++        if (
++            (previous is not None and now < previous)
++            or (boundary is not None and now >= boundary)
++            or not principal.authenticated_at
++            <= now
++            < min(principal.idle_expires_at, principal.absolute_expires_at)
++        ):
++            raise PermissionError(_UNAVAILABLE)
++        return now
++
++    async def _authorize(
++        self,
++        uow: AsyncUnitOfWork,
++        context: OwnerRequestContext,
++        original: OwnerRequestContext,
++        now: datetime,
++    ) -> None:
++        current = await self._authority.require_current_in_uow(uow, context, now)
++        if self._context(current) != original or self._context(context) != original:
++            raise PermissionError(_UNAVAILABLE)
++
++    def _assessment(
++        self,
++        assessment: ConsentLatestAssessment,
++        subject_id: UUID,
++        purpose: ConsentPurpose,
++        observed_at: datetime,
++    ) -> None:
++        if type(assessment) is not ConsentLatestAssessment:
++            raise TypeError(_UNAVAILABLE)
++        assessment.__post_init__()
++        if _utc(assessment.observed_at) != observed_at:
++            raise ValueError(_UNAVAILABLE)
++        if assessment.next_change_at is not None:
++            _utc(assessment.next_change_at)
++        receipt = assessment.latest_receipt
++        if receipt is not None and (
++            type(receipt) is not ConsentReceipt
++            or receipt.household_id != self._household_id
++            or receipt.subject_id != subject_id
++            or receipt.purpose is not purpose
++        ):
++            raise PermissionError(_UNAVAILABLE)
++
++    async def overview(self, context: OwnerRequestContext) -> OverviewView:
++        try:
++            original = self._context(context)
++            self._authority.require_uow_factory(self._factory)
++            async with self._factory() as uow:
++                authorization_time = self._check(context, original)
++                await self._authorize(uow, context, original, authorization_time)
++                observed_at = self._check(context, original, authorization_time)
++                data = await uow.run_sync(
++                    lambda tx: select_owner_overview(tx, self._household_id, observed_at)
++                )
++                snapshot = overview_snapshot_from_data(data)
++                if not any(
++                    row.subject_id == original.principal.subject_id
++                    and row.active
++                    and row.profile_class is ProfileClass.OWNER
++                    for row in snapshot.subjects
++                ):
++                    raise PermissionError(_UNAVAILABLE)
++                boundaries = (
++                    []
++                    if snapshot.next_operation_change_at is None
++                    else [_utc(snapshot.next_operation_change_at)]
++                )
++                attention = False
++                identity_uow = cast(IdentityUnitOfWork, uow)
++                for subject in snapshot.subjects:
++                    if not subject.active:
++                        continue
++                    for purpose in applicable_consent_purposes(subject.profile_class):
++                        assessment = await self._consents.assess_latest_in_uow(
++                            identity_uow, subject.subject_id, purpose, observed_at
++                        )
++                        self._assessment(assessment, subject.subject_id, purpose, observed_at)
++                        attention |= assessment.state in {"expired", "authority_changed"}
++                        if assessment.next_change_at is not None:
++                            boundaries.append(_utc(assessment.next_change_at))
++                result = OverviewView(
++                    generated_at=observed_at,
++                    profile_count=len(snapshot.subjects),
++                    active_profile_count=sum(row.active for row in snapshot.subjects),
++                    consent_health="needs_attention" if attention else "ok",
++                    pending_operation_count=snapshot.pending_operation_count,
++                )
++                boundary = min(boundaries) if boundaries else None
++                terminal_time = self._check(context, original, observed_at, boundary)
++                await self._authorize(uow, context, original, terminal_time)
++                publication_time = self._check(context, original, terminal_time, boundary)
++                await uow.rollback()
++            self._check(context, original, publication_time, boundary)
++            return OverviewView.model_validate(result.model_dump(mode="python"), strict=True)
++        except PermissionError:
++            raise
++        except (
++            ConsentDenied,
++            KeyError,
++            OverflowError,
++            RuntimeError,
++            SQLAlchemyError,
++            TypeError,
++            ValueError,
++        ) as error:
++            raise PermissionError(_UNAVAILABLE) from error
++
++
++__all__ = ("SqlOwnerOverviewReader",)
+
+## tests/integration/storage/test_owner_overview_snapshots.py
+
+diff --git a/tests/integration/storage/test_owner_overview_snapshots.py b/tests/integration/storage/test_owner_overview_snapshots.py
+new file mode 100644
+index 0000000..04f3ddd
+--- /dev/null
++++ b/tests/integration/storage/test_owner_overview_snapshots.py
+@@ -0,0 +1,1062 @@
++from __future__ import annotations
++
++import asyncio
++from dataclasses import replace
++from datetime import timedelta
++from types import SimpleNamespace
++from typing import Any
++from uuid import UUID, uuid4
++
++import pytest
++from tuntun_contracts.actions import DiagnosticActionDraft
++from tuntun_contracts.base import Commitment
++from tuntun_contracts.policy import (
++    AssuranceLevel,
++    AuthenticationRequest,
++    AuthenticationResponse,
++)
++from tuntun_core.adapters.sqlcipher import owner_overview_snapshots as snapshots
++from tuntun_core.adapters.sqlcipher.action_proposal_crypto import ActionProposalCrypto
++from tuntun_core.adapters.sqlcipher.action_repositories import action_repository_facades
++from tuntun_core.adapters.sqlcipher.data_lifecycle import (
++    _close_profile_deletion_inventories,
++)
++from tuntun_core.adapters.sqlcipher.owner_overview_snapshots import (
++    OverviewSnapshot,
++    OverviewSubject,
++    overview_snapshot_from_data,
++    select_owner_overview,
++)
++from tuntun_core.adapters.sqlcipher.prepared_display_crypto import (
++    PreparedMutationDisplayCipher,
++)
++from tuntun_core.adapters.sqlcipher.profile_crypto import ProfileCrypto
++from tuntun_core.api.mutations import MappedOwnerMutation, MutationCoordinator
++from tuntun_core.domain.profile import ProfileClass
++from tuntun_core.services.actions.evidence import ActionSourceEvidenceService
++from tuntun_core.services.actions.proposals import ProposalContext
++from tuntun_core.services.actions.provenance import ActionProposalProvenance
++from tuntun_core.services.actions.source_receipts import AuditActionSourceReceiptService
++from tuntun_core.services.auth.persistence import PreparedMutationRecord
++from tuntun_core.services.storage_time import parse_utc_storage, utc_storage
++from tuntun_core.services.transactions.mutation_scope import AtomicMutationScope
++
++from tests.integration.actions import test_external_execution as external_support
++from tests.integration.actions.test_action_repository import (
++    _claim_factory,
++    _confirmed_consumed_grant,
++    _persisted,
++    _proposal_authority_service,
++    _receipt,
++)
++from tests.integration.actions.test_external_execution import (
++    _build_environment,
++    _ProposalAuditMapper,
++    _RecordingAudit,
++)
++from tests.integration.storage import test_owner_metadata_views as support
++
++metadata_runtime = support.runtime
++pytestmark = pytest.mark.asyncio
++
++
++class _ChronologyMapper:
++    def __init__(self, mapped: MappedOwnerMutation) -> None:
++        self.mapped = mapped
++
++    def intent_commitment(self, context, idempotency_key, intent):
++        del context, idempotency_key, intent
++        return self.mapped.intent_commitment
++
++    async def map_in_uow(self, uow, context, intent, idempotency_key):
++        del uow, context, intent, idempotency_key
++        return self.mapped
++
++    async def review_in_uow(self, uow, context, intent, action):
++        del uow, context, intent, action
++        return None
++
++
++class _AdvancingProposals:
++    def __init__(self, delegate: Any, clock: Any) -> None:
++        self.delegate = delegate
++        self.clock = clock
++
++    async def stage_in_uow(self, uow, draft, context):
++        self.clock.advance(timedelta(seconds=1))
++        return await self.delegate.stage_in_uow(uow, draft, context)
++
++    async def reload_validated_in_uow(self, uow, proposal_id):
++        return await self.delegate.reload_validated_in_uow(uow, proposal_id)
++
++
++class _Ids:
++    @staticmethod
++    def uuid4():
++        return uuid4()
++
++
++class _UnusedProviderSource:
++    async def require_persisted_scope_in_uow(self, *args, **kwargs):
++        del args, kwargs
++        raise AssertionError("provider evidence is not used for an admin proposal")
++
++
++class _PauseAfterExternalDispatch:
++    def __init__(self, delegate: Any) -> None:
++        self.delegate = delegate
++        self.completed = asyncio.Event()
++        self.release = asyncio.Event()
++
++    async def execute_in_uow(self, uow: object, proposal_id: UUID, grant_id: UUID) -> object:
++        return await self.delegate.execute_in_uow(uow, proposal_id, grant_id)
++
++    async def complete_post_commit(self, claim_id: UUID) -> object:
++        receipt = await self.delegate.complete_post_commit(claim_id)
++        self.completed.set()
++        await self.release.wait()
++        return receipt
++
++
++async def _prepared_pair(
++    rt: Any,
++    uow: Any,
++    sequence: int,
++    *,
++    expires_delta: timedelta = timedelta(minutes=5),
++    state: str = "open",
++) -> tuple[Any, PreparedMutationRecord]:
++    principal = rt.context.principal
++    now = rt.clock.now()
++    idempotency_key = uuid4()
++    proposal = _persisted(
++        rt.household,
++        rt.owner,
++        principal.admin_session_id,
++        idempotency_key=idempotency_key,
++        timer_id=uuid4(),
++        created_at=now,
++        expires_at=now + expires_delta,
++    )
++    crypto = ActionProposalCrypto(bytes(range(32)), source_key_id="action-parameters-root-test-v1")
++    validated = crypto.open(
++        proposal.encrypted_draft,
++        household_id=proposal.household_id,
++        proposal_id=proposal.proposal_id,
++    )
++    provenance = ActionProposalProvenance(b"p" * 32, key_id="provenance-test-v1")
++    attestation = provenance.attach_local(
++        validated.draft,
++        ProposalContext(
++            household_id=proposal.household_id,
++            subject_id=proposal.subject_id,
++            actor_subject_id=proposal.subject_id,
++            session_id=proposal.session_id,
++            turn_id=proposal.turn_id,
++        ),
++        source_receipt_id=proposal.provenance.source_receipt_id,
++        origin="admin",
++    )
++    proposal = replace(
++        proposal, origin="admin", subject_authority_generation=1, provenance=attestation
++    )
++    prepared_id = uuid4()
++    display = PreparedMutationDisplayCipher(
++        bytes(range(32)),
++        source_key_id="overview-snapshot-test-v1",
++        household_id=rt.household,
++    ).seal(
++        f"overview operation {sequence}",
++        prepared_mutation_id=prepared_id,
++        proposal_id=proposal.proposal_id,
++        admin_session_id=principal.admin_session_id,
++    )
++    prepared = PreparedMutationRecord(
++        id=prepared_id,
++        admin_session_id=principal.admin_session_id,
++        proposal_id=proposal.proposal_id,
++        idempotency_key=idempotency_key,
++        owner_generation=principal.owner_generation,
++        profile_version=principal.profile_version,
++        session_version=principal.session_version,
++        access_mode="loopback",
++        lan_origin_generation=None,
++        intent_commitment=Commitment(
++            algorithm="HMAC-SHA-256",
++            key_id="overview-snapshot-test-v1",
++            value_b64="AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=",
++        ),
++        encrypted_display=display,
++        state=state,  # type: ignore[arg-type]
++        grant_id=None,
++        claim_id=None,
++        provider_name=None,
++        receipt_id=None,
++        created_at=now,
++        expires_at=now + expires_delta,
++        executed_at=None,
++    )
++    await uow.action_proposals.insert(proposal)
++    await uow.prepared_mutations.insert_once_in_uow(prepared, now=now)
++    return proposal, prepared
++
++
++async def test_real_household_totals_do_not_decrypt(metadata_runtime, monkeypatch) -> None:
++    rt = metadata_runtime
++    support._profile(rt, active=0, revoked=rt.clock.now())
++
++    def forbidden(*args, **kwargs):
++        raise AssertionError("overview must not decrypt profile labels")
++
++    monkeypatch.setattr(ProfileCrypto, "open_display_label", forbidden)
++    rt.statements.clear()
++    async with rt.factory() as uow:
++        data = await uow.run_sync(
++            lambda tx: select_owner_overview(tx, rt.household, rt.clock.now())
++        )
++        await uow.rollback()
++    result = overview_snapshot_from_data(data)
++    assert len(result.subjects) == 2
++    assert sum(row.active for row in result.subjects) == 1
++    assert result.pending_operation_count == 0
++    assert result.next_operation_change_at is None
++    selected = "\n".join(rt.statements).lower()
++    assert "encrypted_display_label" not in selected
++    assert "draft_ciphertext" not in selected
++    assert "wrapped_dek" not in selected
++
++
++async def test_foreign_subjects_are_excluded_and_zero_uuid_is_canonical(
++    metadata_runtime,
++) -> None:
++    rt = metadata_runtime
++    zero = UUID(int=0)
++    support._profile(rt, subject=zero)
++    foreign_household = uuid4()
++    with rt.engine.begin() as connection:
++        connection.exec_driver_sql(
++            "INSERT INTO households "
++            "(id,display_label_ciphertext,timezone,created_at) VALUES (?,?,?,?)",
++            (
++                str(foreign_household),
++                b"overview-foreign-household",
++                "Asia/Singapore",
++                utc_storage(rt.clock.now()),
++            ),
++        )
++    support._profile(rt, household=foreign_household)
++    async with rt.factory() as uow:
++        data = await uow.run_sync(
++            lambda tx: select_owner_overview(tx, rt.household, rt.clock.now())
++        )
++        await uow.rollback()
++    result = overview_snapshot_from_data(data)
++    assert {subject.subject_id for subject in result.subjects} == {rt.owner, zero}
++
++
++async def test_zero_subject_scope_is_successful_empty_snapshot(migrated_database) -> None:
++    household_id = uuid4()
++    with migrated_database.engine.connect() as connection:
++        result = overview_snapshot_from_data(
++            select_owner_overview(connection, household_id, support.auth._NOW)
++        )
++    assert result == OverviewSnapshot((), 0, None)
++
++
++@pytest.mark.parametrize("missing", ["proposal", "session"])
++async def test_selector_rejects_dangling_operation_join(metadata_runtime, missing: str) -> None:
++    rt = metadata_runtime
++    rt.factory.register_repository_facades(action_repository_facades())
++    async with rt.factory() as uow:
++        proposal, prepared = await _prepared_pair(rt, uow, 1)
++        await uow.commit()
++    with rt.engine.connect() as connection:
++        connection.exec_driver_sql("PRAGMA foreign_keys=OFF")
++        connection.commit()
++        connection.exec_driver_sql("BEGIN IMMEDIATE")
++        try:
++            if missing == "proposal":
++                connection.exec_driver_sql(
++                    "DELETE FROM action_proposals WHERE id=?", (str(proposal.proposal_id),)
++                )
++            else:
++                connection.exec_driver_sql(
++                    "DELETE FROM admin_sessions WHERE id=?",
++                    (str(prepared.admin_session_id),),
++                )
++            with pytest.raises(ValueError, match="operation_binding_invalid"):
++                select_owner_overview(connection, rt.household, rt.clock.now())
++        finally:
++            try:
++                connection.exec_driver_sql("ROLLBACK")
++                connection.rollback()
++            finally:
++                connection.exec_driver_sql("PRAGMA foreign_keys=ON")
++                connection.commit()
++        table = "action_proposals" if missing == "proposal" else "admin_sessions"
++        row_id = proposal.proposal_id if missing == "proposal" else prepared.admin_session_id
++        assert (
++            connection.exec_driver_sql(
++                f"SELECT count(*) FROM {table} WHERE id=?", (str(row_id),)
++            ).scalar_one()
++            == 1
++        )
++        assert connection.exec_driver_sql("PRAGMA foreign_keys").scalar_one() == 1
++
++
++async def test_selector_excludes_fully_linked_foreign_operation_and_rejects_disagreement(
++    metadata_runtime,
++) -> None:
++    rt = metadata_runtime
++    foreign_household, foreign_owner, foreign_session = uuid4(), uuid4(), uuid4()
++    with rt.engine.begin() as connection:
++        connection.exec_driver_sql(
++            "INSERT INTO households "
++            "(id,display_label_ciphertext,timezone,created_at) VALUES (?,?,?,?)",
++            (
++                str(foreign_household),
++                b"overview-foreign-operation",
++                "Asia/Singapore",
++                utc_storage(rt.clock.now()),
++            ),
++        )
++    support._profile(rt, household=foreign_household, subject=foreign_owner)
++    foreign_principal = rt.context.principal.model_copy(
++        update={
++            "admin_session_id": foreign_session,
++            "household_id": foreign_household,
++            "subject_id": foreign_owner,
++        }
++    )
++    support.auth._seed_admin_session(rt.engine, foreign_principal)
++    foreign_runtime = SimpleNamespace(
++        household=foreign_household,
++        owner=foreign_owner,
++        context=SimpleNamespace(principal=foreign_principal),
++        clock=rt.clock,
++    )
++    rt.factory.register_repository_facades(action_repository_facades())
++    async with rt.factory() as uow:
++        foreign_proposal, _ = await _prepared_pair(foreign_runtime, uow, 1)
++        await uow.commit()
++    async with rt.factory() as uow:
++        excluded = await uow.run_sync(
++            lambda tx: select_owner_overview(tx, rt.household, rt.clock.now())
++        )
++        await uow.rollback()
++    assert overview_snapshot_from_data(excluded).pending_operation_count == 0
++
++    with rt.engine.connect() as connection:
++        original_trigger_sql = connection.exec_driver_sql(
++            "SELECT sql FROM sqlite_master WHERE type='trigger' "
++            "AND name='action_proposals_session_binding_immutable'"
++        ).scalar_one()
++        connection.commit()
++        connection.exec_driver_sql("BEGIN IMMEDIATE")
++        try:
++            connection.exec_driver_sql("DROP TRIGGER action_proposals_session_binding_immutable")
++            connection.exec_driver_sql(
++                "UPDATE action_proposals SET household_id=? WHERE id=?",
++                (str(rt.household), str(foreign_proposal.proposal_id)),
++            )
++            with pytest.raises(ValueError, match="operation_binding_invalid"):
++                select_owner_overview(connection, rt.household, rt.clock.now())
++        finally:
++            connection.exec_driver_sql("ROLLBACK")
++            connection.rollback()
++        assert connection.exec_driver_sql(
++            "SELECT household_id FROM action_proposals WHERE id=?",
++            (str(foreign_proposal.proposal_id),),
++        ).scalar_one() == str(foreign_household)
++        assert (
++            connection.exec_driver_sql(
++                "SELECT sql FROM sqlite_master WHERE type='trigger' "
++                "AND name='action_proposals_session_binding_immutable'"
++            ).scalar_one()
++            == original_trigger_sql
++        )
++        assert connection.exec_driver_sql("PRAGMA foreign_keys").scalar_one() == 1
++
++
++async def test_actual_external_dispatch_counts_before_owner_finalization(
++    metadata_runtime,
++    monkeypatch,
++) -> None:
++    rt = metadata_runtime
++    monkeypatch.setattr(
++        external_support,
++        "_OWNER_GENERATION",
++        rt.context.principal.owner_generation,
++    )
++    environment = _build_environment(rt.engine)
++    # The reference environment exposes one shared mutable test clock through its
++    # proposal service. Align it with the already-persisted owner authority.
++    environment.proposals._clock._now = rt.clock.now()
++    resource_id, idempotency_key, turn_id = uuid4(), uuid4(), uuid4()
++    proposal_context = ProposalContext(
++        household_id=rt.household,
++        subject_id=rt.owner,
++        actor_subject_id=rt.owner,
++        session_id=rt.context.principal.admin_session_id,
++        turn_id=turn_id,
++    )
++    draft = DiagnosticActionDraft(
++        proposal_id=uuid4(),
++        schema_version="1.0",
++        action_name="reachy.gesture_test",
++        resource_type="reachy",
++        resource_id=resource_id,
++        parameters_commitment=Commitment(
++            algorithm="HMAC-SHA-256",
++            key_id="overview-external-parameters-v1",
++            value_b64="AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=",
++        ),
++        uncertainty_micros=0,
++        expires_at=rt.clock.now() + timedelta(minutes=5),
++        idempotency_key=idempotency_key,
++        registered_asset_id="fixture-wave-v1",
++    )
++    intent_commitment = Commitment(
++        algorithm="HMAC-SHA-256",
++        key_id="overview-external-intent-v1",
++        value_b64="AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=",
++    )
++    mapped = MappedOwnerMutation(
++        draft=draft,
++        context=proposal_context,
++        resource_scope=f"reachy:{resource_id}",
++        intent_commitment=intent_commitment,
++        display_text="Run overview external gesture test",
++    )
++    paused_actions = _PauseAfterExternalDispatch(environment.coordinator)
++    coordinator = MutationCoordinator(
++        proposals=environment.proposals,
++        prepared_display=PreparedMutationDisplayCipher(
++            bytes(range(32)),
++            source_key_id="overview-external-display-v1",
++            household_id=rt.household,
++        ),
++        mapper=_ChronologyMapper(mapped),
++        authority=rt.service,
++        clock=rt.clock,
++        ids=_Ids(),
++        uow_factory=AtomicMutationScope(environment.factory),
++        actions=paused_actions,
++    )
++    task: asyncio.Task[Any] | None = None
++    try:
++        async with environment.factory() as uow:
++            source_receipt_id = await environment.source_receipts.issue_in_uow(
++                uow, proposal_context, origin="admin"
++            )
++            await uow.commit()
++        environment.provenance.attach_local(
++            draft,
++            proposal_context,
++            source_receipt_id=source_receipt_id,
++            origin="admin",
++        )
++        prepared = await coordinator.prepare(rt.context, object(), idempotency_key)
++        challenge = await environment.authentication.start(
++            AuthenticationRequest(
++                subject_id=rt.owner,
++                binding=prepared.binding,
++                requested_assurance=AssuranceLevel.CONFIRMED,
++            )
++        )
++        grant = await environment.authentication.verify(
++            AuthenticationResponse(
++                challenge_id=challenge.challenge_id,
++                response="CONFIRM",
++                occurred_at=rt.clock.now(),
++            )
++        )
++        task = asyncio.create_task(
++            coordinator.execute(
++                rt.context,
++                object(),
++                idempotency_key,
++                grant.grant_id,
++            )
++        )
++        await asyncio.wait_for(paused_actions.completed.wait(), timeout=5)
++        async with environment.factory() as uow:
++            during_dispatch = await uow.run_sync(
++                lambda tx: select_owner_overview(tx, rt.household, rt.clock.now())
++            )
++            await uow.rollback()
++        snapshot = overview_snapshot_from_data(during_dispatch)
++        assert snapshot.pending_operation_count == 1
++        assert snapshot.next_operation_change_at is None
++        assert len(environment.provider.calls) == 1
++        with rt.engine.connect() as connection:
++            durable_state = connection.exec_driver_sql(
++                "SELECT pm.state,p.status,c.state,p.execution_receipt_id,c.receipt_id "
++                "FROM prepared_mutations pm "
++                "JOIN action_proposals p ON p.id=pm.proposal_id "
++                "JOIN action_execution_claims c ON c.id=pm.claim_id "
++                "WHERE pm.id=?",
++                (str(prepared.id),),
++            ).one()
++        assert durable_state[:3] == ("external_pending", "executed", "succeeded")
++        assert durable_state[3] == durable_state[4]
++
++        paused_actions.release.set()
++        receipt = await asyncio.wait_for(task, timeout=5)
++        task = None
++        assert receipt.proposal_id == prepared.proposal.draft.proposal_id
++    finally:
++        paused_actions.release.set()
++        try:
++            if task is not None:
++                await asyncio.wait_for(task, timeout=5)
++        finally:
++            await environment.factory.aclose()
++
++
++async def test_selector_returns_exact_detached_snapshot(metadata_runtime) -> None:
++    rt = metadata_runtime
++    with rt.engine.connect() as tx:
++        result = overview_snapshot_from_data(
++            select_owner_overview(tx, rt.household, rt.clock.now())
++        )
++    assert type(result.subjects) is tuple
++    assert len(result.subjects) == 1
++    assert result.subjects[0].subject_id == rt.owner
++
++
++@pytest.mark.parametrize("extra_subjects", [0, 15])
++async def test_subject_boundaries(metadata_runtime, extra_subjects: int) -> None:
++    rt = metadata_runtime
++    for _ in range(extra_subjects):
++        support._profile(rt)
++    async with rt.factory() as uow:
++        data = await uow.run_sync(
++            lambda tx: select_owner_overview(tx, rt.household, rt.clock.now())
++        )
++        await uow.rollback()
++    result = overview_snapshot_from_data(data)
++    assert len(result.subjects) == extra_subjects + 1
++
++
++async def test_seventeen_subjects_fail_closed(metadata_runtime) -> None:
++    rt = metadata_runtime
++    for _ in range(16):
++        support._profile(rt)
++    async with rt.factory() as uow:
++        with pytest.raises(ValueError, match="subject_limit"):
++            await uow.run_sync(lambda tx: select_owner_overview(tx, rt.household, rt.clock.now()))
++        await uow.rollback()
++
++
++async def test_open_preparation_counts_until_exact_expiry(metadata_runtime) -> None:
++    rt = metadata_runtime
++    rt.factory.register_repository_facades(action_repository_facades())
++    async with rt.factory() as uow:
++        _, prepared = await _prepared_pair(rt, uow, 1)
++        await uow.commit()
++    async with rt.factory() as uow:
++        before = await uow.run_sync(
++            lambda tx: select_owner_overview(tx, rt.household, rt.clock.now())
++        )
++        exact = await uow.run_sync(
++            lambda tx: select_owner_overview(tx, rt.household, prepared.expires_at)
++        )
++        await uow.rollback()
++    before_snapshot = overview_snapshot_from_data(before)
++    exact_snapshot = overview_snapshot_from_data(exact)
++    assert before_snapshot.pending_operation_count == 1
++    assert before_snapshot.next_operation_change_at == prepared.expires_at
++    assert exact_snapshot.pending_operation_count == 0
++    assert exact_snapshot.next_operation_change_at is None
++
++
++async def test_terminal_preparation_is_excluded(metadata_runtime) -> None:
++    rt = metadata_runtime
++    rt.factory.register_repository_facades(action_repository_facades())
++    async with rt.factory() as uow:
++        _, prepared = await _prepared_pair(rt, uow, 1)
++        await uow.commit()
++    async with rt.factory() as uow:
++        assert (
++            await uow.prepared_mutations.expire_stale_in_uow(now=prepared.expires_at, limit=10) == 1
++        )
++        await uow.commit()
++    async with rt.factory() as uow:
++        data = await uow.run_sync(
++            lambda tx: select_owner_overview(tx, rt.household, prepared.expires_at)
++        )
++        await uow.rollback()
++    assert overview_snapshot_from_data(data).pending_operation_count == 0
++
++
++async def test_old_revoked_session_operation_remains_visible(metadata_runtime) -> None:
++    rt = metadata_runtime
++    rt.factory.register_repository_facades(action_repository_facades())
++    async with rt.factory() as uow:
++        await _prepared_pair(rt, uow, 1)
++        await uow.commit()
++    with rt.engine.begin() as connection:
++        connection.exec_driver_sql(
++            "UPDATE admin_sessions SET revoked_at=? WHERE id=?",
++            (
++                utc_storage(rt.clock.now()),
++                str(rt.context.principal.admin_session_id),
++            ),
++        )
++    async with rt.factory() as uow:
++        data = await uow.run_sync(
++            lambda tx: select_owner_overview(tx, rt.household, rt.clock.now())
++        )
++        await uow.rollback()
++    assert overview_snapshot_from_data(data).pending_operation_count == 1
++
++
++@pytest.mark.parametrize("count", [128, 129])
++async def test_pending_operation_public_bound(metadata_runtime, count: int) -> None:
++    rt = metadata_runtime
++    rt.factory.register_repository_facades(action_repository_facades())
++    async with rt.factory() as uow:
++        for sequence in range(count):
++            await _prepared_pair(rt, uow, sequence)
++        await uow.commit()
++    async with rt.factory() as uow:
++        if count == 129:
++            with pytest.raises(ValueError, match="pending_limit"):
++                await uow.run_sync(
++                    lambda tx: select_owner_overview(tx, rt.household, rt.clock.now())
++                )
++        else:
++            data = await uow.run_sync(
++                lambda tx: select_owner_overview(tx, rt.household, rt.clock.now())
++            )
++            assert overview_snapshot_from_data(data).pending_operation_count == 128
++        await uow.rollback()
++
++
++async def test_elapsed_open_rows_are_validated_but_not_counted(metadata_runtime) -> None:
++    rt = metadata_runtime
++    rt.factory.register_repository_facades(action_repository_facades())
++    async with rt.factory() as uow:
++        for sequence in range(129):
++            await _prepared_pair(rt, uow, sequence)
++        await uow.commit()
++    observed = rt.clock.now() + timedelta(minutes=5)
++    async with rt.factory() as uow:
++        data = await uow.run_sync(lambda tx: select_owner_overview(tx, rt.household, observed))
++        await uow.rollback()
++    result = overview_snapshot_from_data(data)
++    assert result.pending_operation_count == 0
++    assert result.next_operation_change_at is None
++
++
++async def test_internal_inspection_boundary_is_4096_not_public_pending_bound(
++    metadata_runtime,
++) -> None:
++    rt = metadata_runtime
++    rt.factory.register_repository_facades(action_repository_facades())
++    async with rt.factory() as uow:
++        proposal, prepared = await _prepared_pair(rt, uow, 1)
++        await uow.commit()
++
++    def clone_rows(count: int) -> None:
++        with rt.engine.begin() as connection:
++            proposal_row = dict(
++                connection.exec_driver_sql(
++                    "SELECT * FROM action_proposals WHERE id=?",
++                    (str(proposal.proposal_id),),
++                )
++                .mappings()
++                .one()
++            )
++            prepared_row = dict(
++                connection.exec_driver_sql(
++                    "SELECT * FROM prepared_mutations WHERE id=?", (str(prepared.id),)
++                )
++                .mappings()
++                .one()
++            )
++            proposal_writable = {
++                row[1]
++                for row in connection.exec_driver_sql("PRAGMA table_xinfo(action_proposals)")
++                if row[6] == 0
++            }
++            prepared_writable = {
++                row[1]
++                for row in connection.exec_driver_sql("PRAGMA table_xinfo(prepared_mutations)")
++                if row[6] == 0
++            }
++            proposal_columns = tuple(
++                column for column in proposal_row if column in proposal_writable
++            )
++            prepared_columns = tuple(
++                column for column in prepared_row if column in prepared_writable
++            )
++            proposal_values: list[tuple[object, ...]] = []
++            prepared_values: list[tuple[object, ...]] = []
++            for _ in range(count):
++                proposal_id, prepared_id, idempotency_key = uuid4(), uuid4(), uuid4()
++                proposal_copy = proposal_row | {
++                    "id": str(proposal_id),
++                    "idempotency_key": str(idempotency_key),
++                }
++                prepared_copy = prepared_row | {
++                    "id": str(prepared_id),
++                    "proposal_id": str(proposal_id),
++                    "idempotency_key": str(idempotency_key),
++                }
++                proposal_values.append(tuple(proposal_copy[column] for column in proposal_columns))
++                prepared_values.append(tuple(prepared_copy[column] for column in prepared_columns))
++            connection.exec_driver_sql(
++                f"INSERT INTO action_proposals ({','.join(proposal_columns)}) "
++                f"VALUES ({','.join('?' for _ in proposal_columns)})",
++                proposal_values,
++            )
++            connection.exec_driver_sql(
++                f"INSERT INTO prepared_mutations ({','.join(prepared_columns)}) "
++                f"VALUES ({','.join('?' for _ in prepared_columns)})",
++                prepared_values,
++            )
++
++    clone_rows(4095)
++    async with rt.factory() as uow:
++        bounded = await uow.run_sync(
++            lambda tx: select_owner_overview(tx, rt.household, prepared.expires_at)
++        )
++        await uow.rollback()
++    assert overview_snapshot_from_data(bounded).pending_operation_count == 0
++    clone_rows(1)
++    async with rt.factory() as uow:
++        with pytest.raises(ValueError, match="inspection_limit"):
++            await uow.run_sync(
++                lambda tx: select_owner_overview(tx, rt.household, prepared.expires_at)
++            )
++        await uow.rollback()
++
++
++@pytest.mark.parametrize(
++    "terminal_graph",
++    [
++        "executed",
++        "cancelled_pending",
++        "cancelled_expired",
++        "settled_pending",
++        "settled_expired",
++    ],
++)
++async def test_external_pending_is_retained_after_preparation_expiry(
++    metadata_runtime, terminal_graph: str
++) -> None:
++    rt = metadata_runtime
++    factory, authentication = _claim_factory(rt.engine)
++    try:
++        async with factory() as uow:
++            proposal, prepared = await _prepared_pair(rt, uow, 1)
++            await uow.commit()
++        grant_id = await _confirmed_consumed_grant(factory, authentication, proposal)
++        async with factory() as uow:
++            claim, created = await uow.action_execution_claims.claim(
++                proposal_id=proposal.proposal_id,
++                grant_id=grant_id,
++                provider_name="overview-test",
++                now=rt.clock.now(),
++            )
++            assert created
++            await uow.prepared_mutations.mark_external_pending_in_uow(
++                prepared.id,
++                grant_id,
++                claim.claim_id,
++                "overview-test",
++                now=rt.clock.now(),
++            )
++            await uow.commit()
++        observed = prepared.expires_at + timedelta(seconds=1)
++        async with factory() as uow:
++            data = await uow.run_sync(lambda tx: select_owner_overview(tx, rt.household, observed))
++            await uow.rollback()
++        result = overview_snapshot_from_data(data)
++        assert result.pending_operation_count == 1
++        assert result.next_operation_change_at is None
++
++        if terminal_graph != "executed":
++            async with factory() as uow:
++                if terminal_graph.startswith("settled"):
++                    await uow.action_execution_claims.mark_sent(
++                        claim.claim_id, rt.clock.now() + timedelta(milliseconds=500)
++                    )
++                disposed = await uow.action_execution_claims.dispose_subject_revoked(
++                    claim.claim_id, rt.clock.now() + timedelta(seconds=1)
++                )
++                expected_state = (
++                    "settled_subject_revoked"
++                    if terminal_graph.startswith("settled")
++                    else "cancelled_subject_revoked"
++                )
++                assert disposed.state == expected_state
++                if terminal_graph.endswith("expired"):
++                    await uow.run_sync(
++                        lambda tx: _close_profile_deletion_inventories(
++                            tx,
++                            household_id=rt.household,
++                            profile_id=rt.owner,
++                            actor_id=rt.owner,
++                            proposal_id=uuid4(),
++                            idempotency_key=uuid4(),
++                            now_text=utc_storage(rt.clock.now() + timedelta(seconds=1)),
++                        )
++                    )
++                await uow.commit()
++            async with factory() as uow:
++                revoked_data = await uow.run_sync(
++                    lambda tx: select_owner_overview(tx, rt.household, observed)
++                )
++                await uow.rollback()
++            revoked = overview_snapshot_from_data(revoked_data)
++            assert revoked.pending_operation_count == 1
++            assert revoked.next_operation_change_at is None
++            return
++
++        sent_at = rt.clock.now() + timedelta(seconds=1)
++        receipt = _receipt(proposal, occurred_at=sent_at + timedelta(seconds=1))
++        async with factory() as uow:
++            await uow.action_execution_claims.mark_sent(claim.claim_id, sent_at)
++            await uow.action_receipts.add_or_get_exact(receipt)
++            await uow.action_execution_claims.mark_succeeded(
++                claim.claim_id,
++                receipt.receipt_id,
++                sent_at + timedelta(seconds=2),
++            )
++            await uow.action_proposals.mark_executed(proposal.proposal_id, receipt.receipt_id)
++            await uow.commit()
++        async with factory() as uow:
++            completed_data = await uow.run_sync(
++                lambda tx: select_owner_overview(tx, rt.household, observed)
++            )
++            await uow.rollback()
++        completed = overview_snapshot_from_data(completed_data)
++        assert completed.pending_operation_count == 1
++        assert completed.next_operation_change_at is None
++
++        async with factory() as uow:
++            other_proposal, _ = await _prepared_pair(rt, uow, 2)
++            await uow.commit()
++        async with factory() as uow:
++            assert await uow.prepared_mutations.expire_stale_in_uow(now=observed, limit=10) == 1
++            await uow.commit()
++        async with factory() as uow:
++            other_receipt = _receipt(other_proposal, occurred_at=sent_at + timedelta(seconds=2))
++            await uow.action_receipts.add_or_get_exact(other_receipt)
++            await uow.commit()
++        with rt.engine.begin() as connection:
++            connection.exec_driver_sql(
++                "UPDATE action_execution_claims SET receipt_id=? WHERE id=?",
++                (str(other_receipt.receipt_id), str(claim.claim_id)),
++            )
++            connection.exec_driver_sql(
++                "UPDATE action_proposals SET execution_receipt_id=? WHERE id=?",
++                (str(other_receipt.receipt_id), str(proposal.proposal_id)),
++            )
++        async with factory() as uow:
++            with pytest.raises(ValueError, match="external_completion_invalid"):
++                await uow.run_sync(lambda tx: select_owner_overview(tx, rt.household, observed))
++            await uow.rollback()
++    finally:
++        await factory.aclose()
++
++
++async def test_actual_writer_allows_later_proposal_creation_and_longer_expiry(
++    metadata_runtime,
++) -> None:
++    rt = metadata_runtime
++    rt.factory.register_repository_facades(action_repository_facades())
++    idempotency_key = uuid4()
++    persisted = _persisted(
++        rt.household,
++        rt.owner,
++        rt.context.principal.admin_session_id,
++        idempotency_key=idempotency_key,
++        timer_id=uuid4(),
++        created_at=rt.clock.now(),
++        expires_at=rt.clock.now() + timedelta(minutes=10),
++    )
++    crypto = ActionProposalCrypto(bytes(range(32)), source_key_id="action-parameters-root-test-v1")
++    validated = crypto.open(
++        persisted.encrypted_draft,
++        household_id=rt.household,
++        proposal_id=persisted.proposal_id,
++    )
++    proposal_context = ProposalContext(
++        household_id=rt.household,
++        subject_id=rt.owner,
++        actor_subject_id=rt.owner,
++        session_id=rt.context.principal.admin_session_id,
++        turn_id=validated.binding.turn_id,
++    )
++    claim_authority = _proposal_authority_service(rt.factory, rt.clock, object())
++    proposals = claim_authority._proposals
++    proposals._audit = _RecordingAudit()
++    proposals._audit_mapper = _ProposalAuditMapper()
++    source_receipts = AuditActionSourceReceiptService(
++        chain_key_id=rt.keys.audit_chain.key_id,
++        chain_root=rt.keys.audit_chain.root_key,
++        payload_key_id=rt.keys.audit_payload.key_id,
++        payload_root=rt.keys.audit_payload.root_key,
++        clock=rt.clock,
++    )
++    proposals._source_evidence = ActionSourceEvidenceService(
++        _UnusedProviderSource(), source_receipts
++    )
++    async with rt.factory() as uow:
++        source_receipt_id = await source_receipts.issue_in_uow(
++            uow, proposal_context, origin="admin"
++        )
++        await uow.commit()
++    proposals._provenance.attach_local(
++        validated.draft,
++        proposal_context,
++        source_receipt_id=source_receipt_id,
++        origin="admin",
++    )
++    commitment = Commitment(
++        algorithm="HMAC-SHA-256",
++        key_id="overview-writer-intent-v1",
++        value_b64="AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=",
++    )
++    mapped = MappedOwnerMutation(
++        draft=validated.draft,
++        context=proposal_context,
++        resource_scope=validated.resource_scope,
++        intent_commitment=commitment,
++        display_text="Create overview chronology timer",
++    )
++    coordinator = MutationCoordinator(
++        proposals=_AdvancingProposals(proposals, rt.clock),
++        prepared_display=PreparedMutationDisplayCipher(
++            bytes(range(32)),
++            source_key_id="overview-writer-display-v1",
++            household_id=rt.household,
++        ),
++        mapper=_ChronologyMapper(mapped),
++        authority=rt.service,
++        clock=rt.clock,
++        ids=_Ids(),
++        uow_factory=AtomicMutationScope(rt.factory),
++        actions=object(),
++    )
++    await coordinator.prepare(rt.context, object(), idempotency_key)
++    with rt.engine.connect() as connection:
++        row = connection.exec_driver_sql(
++            "SELECT pm.created_at,pm.expires_at,p.created_at,p.expires_at "
++            "FROM prepared_mutations pm JOIN action_proposals p ON p.id=pm.proposal_id"
++        ).one()
++    # Parse through production storage helpers without assuming equal writer samples.
++    prepared_created = parse_utc_storage(row[0])
++    prepared_expires = parse_utc_storage(row[1])
++    proposal_created = parse_utc_storage(row[2])
++    proposal_expires = parse_utc_storage(row[3])
++    assert prepared_created < proposal_created
++    assert prepared_expires < proposal_expires
++    async with rt.factory() as uow:
++        live = await uow.run_sync(
++            lambda tx: select_owner_overview(tx, rt.household, rt.clock.now())
++        )
++        await uow.rollback()
++    assert overview_snapshot_from_data(live).pending_operation_count == 1
++    rt.clock.advance(prepared_expires - rt.clock.now())
++    async with rt.factory() as uow:
++        elapsed = await uow.run_sync(
++            lambda tx: select_owner_overview(tx, rt.household, rt.clock.now())
++        )
++        await uow.rollback()
++    assert overview_snapshot_from_data(elapsed).pending_operation_count == 0
++
++
++async def test_corrupt_subject_metadata_fails_closed_and_restores_constraints(
++    metadata_runtime,
++) -> None:
++    rt = metadata_runtime
++    with rt.engine.connect() as connection:
++        connection.exec_driver_sql("PRAGMA ignore_check_constraints=ON")
++        try:
++            connection.exec_driver_sql("UPDATE subjects SET active=2 WHERE id=?", (str(rt.owner),))
++            with pytest.raises(ValueError, match="integer_invalid"):
++                select_owner_overview(connection, rt.household, rt.clock.now())
++            connection.rollback()
++        finally:
++            connection.exec_driver_sql("PRAGMA ignore_check_constraints=OFF")
++
++
++@pytest.mark.parametrize(
++    ("field", "value"),
++    [
++        ("id", "00000000-0000-4000-8000-00000000ABCD"),
++        ("profile_class", "guest"),
++        ("active", "1"),
++        ("created_at", "not-a-time"),
++        ("updated_at", "9999-01-01T00:00:00.000000Z"),
++        ("revoked_at", support.auth._NOW.strftime("%Y-%m-%dT%H:%M:%S.000000Z")),
++    ],
++)
++async def test_subject_projection_rejects_malformed_metadata(
++    metadata_runtime, field: str, value: object
++) -> None:
++    rt = metadata_runtime
++    with rt.engine.connect() as connection:
++        row = dict(
++            connection.exec_driver_sql(
++                "SELECT id,household_id,profile_class,active,revoked_at,created_at,updated_at "
++                "FROM subjects WHERE id=?",
++                (str(rt.owner),),
++            )
++            .mappings()
++            .one()
++        )
++    row[field] = value
++    with pytest.raises(ValueError):
++        snapshots._subject(row, rt.household, rt.clock.now())
++
++
++@pytest.mark.parametrize(
++    ("field", "value"),
++    [
++        ("p_id", None),
++        ("s_id", None),
++        ("p_origin", "local"),
++        ("p_session_id", str(uuid4())),
++        ("p_admin_session_id", str(uuid4())),
++        ("p_idempotency_key", str(uuid4())),
++        ("p_subject_id", str(uuid4())),
++        ("p_household_id", str(uuid4())),
++        ("pm_state", "unknown"),
++        ("pm_expires_at", "not-a-time"),
++    ],
++)
++async def test_operation_projection_rejects_broken_bindings_and_state(
++    metadata_runtime, field: str, value: object
++) -> None:
++    rt = metadata_runtime
++    rt.factory.register_repository_facades(action_repository_facades())
++    async with rt.factory() as uow:
++        await _prepared_pair(rt, uow, 1)
++        await uow.commit()
++    with rt.engine.connect() as connection:
++        row = dict(
++            connection.exec_driver_sql(
++                snapshots._OPERATION_QUERY, (str(rt.household), str(rt.household))
++            )
++            .mappings()
++            .one()
++        )
++    row[field] = value
++    with pytest.raises(ValueError):
++        snapshots._operation_expiry(row, rt.household, rt.clock.now())
++
++
++async def test_snapshot_data_reconstruction_is_strict() -> None:
++    subject_id = uuid4()
++    expected = OverviewSnapshot((OverviewSubject(subject_id, ProfileClass.OWNER, True),), 0, None)
++    assert overview_snapshot_from_data((((subject_id, "owner", True),), 0, None)) == expected
++    with pytest.raises(ValueError, match="snapshot_data_invalid"):
++        overview_snapshot_from_data((((subject_id, "guest", True),), 0, None))
++    with pytest.raises(ValueError, match="snapshot_data_invalid"):
++        overview_snapshot_from_data((((subject_id, "owner", True),), 129, None))
+
+## tests/integration/storage/test_owner_overview_views.py
+
+diff --git a/tests/integration/storage/test_owner_overview_views.py b/tests/integration/storage/test_owner_overview_views.py
+new file mode 100644
+index 0000000..468f72a
+--- /dev/null
++++ b/tests/integration/storage/test_owner_overview_views.py
+@@ -0,0 +1,647 @@
++import asyncio
++import threading
++from dataclasses import replace
++from datetime import timedelta, timezone
++from uuid import uuid4
++
++import pytest
++from tuntun_contracts.base import Commitment
++from tuntun_core.adapters.sqlcipher import owner_overview_views as overview_module
++from tuntun_core.adapters.sqlcipher.action_repositories import action_repository_facades
++from tuntun_core.adapters.sqlcipher.async_unit_of_work import AsyncUnitOfWork
++from tuntun_core.adapters.sqlcipher.owner_overview_views import SqlOwnerOverviewReader
++from tuntun_core.adapters.sqlcipher.prepared_display_crypto import PreparedMutationDisplayCipher
++from tuntun_core.adapters.sqlcipher.profile_crypto import ProfileCrypto
++from tuntun_core.adapters.sqlcipher.unit_of_work import UnitOfWork
++from tuntun_core.api.owner_auth import OwnerRequestContext
++from tuntun_core.domain.profile import ConsentPurpose, ProfileClass
++from tuntun_core.services.auth.persistence import PreparedMutationRecord
++from tuntun_core.services.identity.consent import applicable_consent_purposes
++from tuntun_core.services.storage_time import utc_storage
++
++from tests.integration.actions.test_action_repository import _persisted
++from tests.integration.storage import test_owner_consent_views as consent_support
++from tests.integration.storage import test_owner_metadata_views as metadata_support
++from tests.integration.storage.test_owner_action_sessions import _replace_candidate
++
++pytestmark = pytest.mark.asyncio
++metadata_runtime = metadata_support.runtime
++
++
++async def _open_preparation(rt, expiry):
++    """Use existing repository writers with synthetic encrypted material."""
++    rt.factory.register_repository_facades(action_repository_facades())
++    session_id = rt.context.principal.admin_session_id
++    now = rt.clock.now()
++    proposal = _replace_candidate(
++        _persisted(rt.household, rt.owner, session_id, created_at=now, expires_at=expiry),
++        origin="admin",
++    )
++    prepared_id = uuid4()
++    display = PreparedMutationDisplayCipher(
++        b"d" * 32, source_key_id="overview-test-display", household_id=rt.household
++    ).seal(
++        "Synthetic prepared operation",
++        prepared_mutation_id=prepared_id,
++        proposal_id=proposal.proposal_id,
++        admin_session_id=session_id,
++    )
++    prepared = PreparedMutationRecord(
++        id=prepared_id,
++        admin_session_id=session_id,
++        proposal_id=proposal.proposal_id,
++        idempotency_key=proposal.idempotency_key,
++        owner_generation=1,
++        profile_version=1,
++        session_version=1,
++        access_mode="loopback",
++        lan_origin_generation=None,
++        intent_commitment=Commitment(
++            algorithm="HMAC-SHA-256",
++            key_id="overview-test-intent",
++            value_b64="AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=",
++        ),
++        encrypted_display=display,
++        state="open",
++        grant_id=None,
++        claim_id=None,
++        provider_name=None,
++        receipt_id=None,
++        created_at=now,
++        expires_at=expiry,
++        executed_at=None,
++    )
++    async with rt.factory() as uow:
++        await uow.action_proposals.insert(proposal)
++        await uow.prepared_mutations.insert_once_in_uow(prepared, now=now)
++        await uow.commit()
++
++
++@pytest.mark.parametrize("stage", ["auth", "rollback", "worker_exit"])
++@pytest.mark.parametrize("earliest", ["consent", "preparation"])
++async def test_earliest_real_preparation_or_consent_boundary(
++    metadata_runtime, monkeypatch, stage, earliest
++):
++    rt = metadata_runtime
++    reader = _reader(rt)
++    now = rt.clock.now()
++    boundary = now + timedelta(seconds=1)
++    consent_support._receipt(
++        rt,
++        rt.owner,
++        expires_at=boundary if earliest == "consent" else boundary + timedelta(seconds=1),
++    )
++    await _open_preparation(
++        rt, boundary if earliest == "preparation" else boundary + timedelta(seconds=1)
++    )
++    initial = await reader.overview(rt.context)
++    assert initial.pending_operation_count == 1
++    if stage == "auth":
++        original = rt.service.require_current_in_uow
++        count = 0
++
++        async def authorize(uow, context, checked_at):
++            nonlocal count
++            result = await original(uow, context, checked_at)
++            count += 1
++            if count == 2:
++                rt.clock.current = boundary
++            return result
++
++        monkeypatch.setattr(rt.service, "require_current_in_uow", authorize)
++    elif stage == "rollback":
++        original = AsyncUnitOfWork.rollback
++
++        async def rollback(self):
++            await original(self)
++            rt.clock.current = boundary
++
++        monkeypatch.setattr(AsyncUnitOfWork, "rollback", rollback)
++    else:
++        original = UnitOfWork.__exit__
++
++        def exit_worker(self, *args):
++            result = original(self, *args)
++            rt.clock.current = boundary
++            return result
++
++        monkeypatch.setattr(UnitOfWork, "__exit__", exit_worker)
++    with pytest.raises(PermissionError):
++        await reader.overview(rt.context)
++    assert rt.factory._active_owner is None
++
++
++def _reader(rt, **overrides):
++    consents = overrides.pop("consents", None)
++    values = dict(
++        household_id=rt.household,
++        async_uow_factory=rt.factory,
++        clock=rt.clock,
++        authority=rt.service,
++        consents=consent_support._service(rt) if consents is None else consents,
++    )
++    return SqlOwnerOverviewReader(**{**values, **overrides})
++
++
++async def test_review_health_does_not_require_optional_grants(metadata_runtime):
++    rt = metadata_runtime
++    reader = _reader(rt)
++    assert (await reader.overview(rt.context)).consent_health == "ok"
++    consent_support._receipt(rt, rt.owner, granted=False)
++    assert (await reader.overview(rt.context)).consent_health == "ok"
++    rt.clock.current += timedelta(seconds=1)
++    consent_support._receipt(
++        rt,
++        rt.owner,
++        created_at=rt.clock.now() - timedelta(microseconds=1),
++        expires_at=rt.clock.now(),
++    )
++    assert (await reader.overview(rt.context)).consent_health == "needs_attention"
++
++
++@pytest.mark.parametrize(
++    "state", ["missing", "granted", "revoked", "expired", "not_yet_valid", "authority_changed"]
++)
++async def test_signed_consent_states(metadata_runtime, state):
++    rt = metadata_runtime
++    child = metadata_support._profile(rt, "k2")
++    now = rt.clock.now()
++    if state != "missing":
++        changes = {
++            "granted": {},
++            "revoked": {"granted": False},
++            "expired": {"expires_at": now},
++            "not_yet_valid": {"created_at": now + timedelta(seconds=1)},
++            "authority_changed": {"guardian_generation": 2},
++        }[state]
++        consent_support._receipt(rt, child, child=True, **changes)
++    view = await _reader(rt).overview(rt.context)
++    assert view.consent_health == (
++        "needs_attention" if state in {"expired", "authority_changed"} else "ok"
++    )
++    assert view.profile_count == view.active_profile_count == 2
++    assert view.generated_at == now
++    assert view.pending_operation_count == 0
++
++
++@pytest.mark.parametrize("signed", [False, True])
++async def test_complete_applicability_and_inactive_total_without_decryption(
++    metadata_runtime, monkeypatch, signed
++):
++    rt = metadata_runtime
++    classes = {rt.owner: ProfileClass.OWNER}
++    for kind in ("adult", "k2", "n1"):
++        classes[metadata_support._profile(rt, kind)] = ProfileClass(kind)
++    metadata_support._profile(rt, active=0)
++    if signed:
++        for subject, kind in classes.items():
++            for purpose in applicable_consent_purposes(kind):
++                consent_support._receipt(
++                    rt, subject, purpose=purpose, child=kind in {ProfileClass.K2, ProfileClass.N1}
++                )
++    service = consent_support._service(rt)
++    original = service.assess_latest_in_uow
++    observed = []
++
++    async def assess(uow, subject, purpose, now):
++        observed.append((uow, subject, purpose, now))
++        return await original(uow, subject, purpose, now)
++
++    def forbidden(*args, **kwargs):
++        raise AssertionError("overview must not decrypt or commit")
++
++    monkeypatch.setattr(service, "assess_latest_in_uow", assess)
++    monkeypatch.setattr(ProfileCrypto, "open_display_label", forbidden)
++    monkeypatch.setattr(ProfileCrypto, "open_traits", forbidden)
++    monkeypatch.setattr(PreparedMutationDisplayCipher, "open", forbidden)
++    monkeypatch.setattr(AsyncUnitOfWork, "commit", forbidden)
++    rt.statements.clear()
++    view = await _reader(rt, consents=service).overview(rt.context)
++    assert (view.profile_count, view.active_profile_count) == (5, 4)
++    assert len(observed) == 30
++    for subject, kind in classes.items():
++        assert tuple(
++            row[2] for row in observed if row[1] == subject
++        ) == applicable_consent_purposes(kind)
++    assert all(row[0] is observed[0][0] and row[3] == view.generated_at for row in observed)
++    assert not any(
++        sql.lstrip().upper().startswith(("INSERT", "UPDATE", "DELETE", "REPLACE"))
++        for sql in rt.statements
++    )
++    assert not any(
++        name in sql.lower()
++        for sql in rt.statements
++        for name in (
++            "memory_records",
++            "biometric_templates",
++            "encrypted_display",
++            "encrypted_persona",
++            "encrypted_parameters",
++        )
++    )
++
++
++async def test_corruption_after_attention_is_not_hidden(metadata_runtime):
++    rt = metadata_runtime
++    consent_support._receipt(rt, rt.owner, expires_at=rt.clock.now())
++    receipt = consent_support._receipt(rt, rt.owner, purpose=ConsentPurpose.CLOUD_TTS)
++    with rt.engine.begin() as tx:
++        tx.exec_driver_sql(
++            "UPDATE consent_receipts SET receipt_hmac=? WHERE id=?", (b"x" * 32, str(receipt.id))
++        )
++    with pytest.raises(PermissionError):
++        await _reader(rt).overview(rt.context)
++    assert rt.factory._active_owner is None
++
++
++@pytest.mark.parametrize(
++    "mutation", ["owner", "profile", "session", "credential", "revocation", "inactive"]
++)
++async def test_actual_authority_denies_before_overview(metadata_runtime, mutation):
++    rt = metadata_runtime
++    statements = {
++        "owner": ("UPDATE current_owner_authority SET owner_generation=2", ()),
++        "profile": ("UPDATE subjects SET version=2 WHERE id=?", (str(rt.owner),)),
++        "session": ("UPDATE admin_sessions SET session_version=2", ()),
++        "credential": (
++            "UPDATE webauthn_credentials SET revoked_at=?",
++            (utc_storage(rt.clock.now()),),
++        ),
++        "revocation": ("UPDATE admin_sessions SET revoked_at=?", (utc_storage(rt.clock.now()),)),
++        "inactive": ("UPDATE subjects SET active=0 WHERE id=?", (str(rt.owner),)),
++    }
++    with rt.engine.begin() as tx:
++        tx.exec_driver_sql(*statements[mutation])
++    rt.statements.clear()
++    with pytest.raises(PermissionError):
++        await _reader(rt).overview(rt.context)
++    assert not any("prepared_mutations" in sql for sql in rt.statements)
++
++
++@pytest.mark.parametrize(
++    "dependency", ["household_id", "async_uow_factory", "authority", "consents", "clock"]
++)
++async def test_exact_constructor_dependencies(metadata_runtime, dependency):
++    with pytest.raises(TypeError):
++        _reader(metadata_runtime, **{dependency: object()})
++
++
++async def test_real_factory_identity_is_required(metadata_runtime, monkeypatch):
++    rt = metadata_runtime
++    monkeypatch.setattr(rt.service, "_uow_factory", object())
++    with pytest.raises(TypeError):
++        _reader(rt)
++
++
++@pytest.mark.parametrize("stage", ["first_auth", "terminal_auth", "exit"])
++async def test_original_context_is_not_replaced_by_mutated_request(
++    metadata_runtime, monkeypatch, stage
++):
++    rt = metadata_runtime
++    reader = _reader(rt)
++    calls = 0
++    if stage == "exit":
++        original = AsyncUnitOfWork.__aexit__
++
++        async def exit_hook(self, *args):
++            result = await original(self, *args)
++            rt.context.principal.__dict__["session_version"] = 2
++            return result
++
++        monkeypatch.setattr(AsyncUnitOfWork, "__aexit__", exit_hook)
++    else:
++        original = rt.service.require_current_in_uow
++
++        async def auth(uow, context, now):
++            nonlocal calls
++            result = await original(uow, context, now)
++            calls += 1
++            if calls == (1 if stage == "first_auth" else 2):
++                context.principal.__dict__["session_version"] = 2
++            return result
++
++        monkeypatch.setattr(rt.service, "require_current_in_uow", auth)
++    with pytest.raises(PermissionError):
++        await reader.overview(rt.context)
++    assert rt.factory._active_owner is None
++
++
++@pytest.mark.parametrize("case", ["type", "changed", "factory"])
++async def test_terminal_authorization_exact_result_and_factory(metadata_runtime, monkeypatch, case):
++    rt = metadata_runtime
++    reader = _reader(rt)
++    original = rt.service.require_current_in_uow
++    calls = 0
++
++    async def auth(uow, context, now):
++        nonlocal calls
++        result = await original(uow, context, now)
++        calls += 1
++        if calls == 2:
++            if case == "type":
++                return object()
++            if case == "changed":
++                return OwnerRequestContext(
++                    principal=context.principal.model_copy(update={"session_version": 2})
++                )
++            monkeypatch.setattr(rt.service, "_uow_factory", object())
++        return result
++
++    monkeypatch.setattr(rt.service, "require_current_in_uow", auth)
++    with pytest.raises(PermissionError):
++        await reader.overview(rt.context)
++    assert calls == 2 and rt.factory._active_owner is None
++
++
++@pytest.mark.parametrize("case", ["owner", "credential", "subject"])
++async def test_real_terminal_authority_checks_current_sql(metadata_runtime, monkeypatch, case):
++    rt = metadata_runtime
++    reader = _reader(rt)
++    original = rt.service.require_current_in_uow
++    calls = 0
++    statements = {
++        "owner": ("UPDATE current_owner_authority SET owner_generation=2", ()),
++        "credential": (
++            "UPDATE webauthn_credentials SET revoked_at=?",
++            (utc_storage(rt.clock.now()),),
++        ),
++        "subject": ("UPDATE subjects SET active=0 WHERE id=?", (str(rt.owner),)),
++    }
++
++    async def auth(uow, context, now):
++        nonlocal calls
++        calls += 1
++        if calls == 2:
++            statement, parameters = statements[case]
++
++            def inject(tx):
++                tx.exec_driver_sql(statement, parameters)
++
++            await uow.run_sync(inject)
++        return await original(uow, context, now)
++
++    monkeypatch.setattr(rt.service, "require_current_in_uow", auth)
++    with pytest.raises(PermissionError):
++        await reader.overview(rt.context)
++    assert calls == 2 and rt.factory._active_owner is None
++
++
++@pytest.mark.parametrize("case", ["empty", "owner_absent", "inactive_owner", "malformed"])
++async def test_source_inconsistency_fails_without_success(metadata_runtime, monkeypatch, case):
++    rt = metadata_runtime
++    reader = _reader(rt)
++    source = {
++        "empty": ((), 0, None),
++        "owner_absent": (((uuid4(), "adult", True),), 0, None),
++        "inactive_owner": (((rt.owner, "owner", False),), 0, None),
++        "malformed": (((rt.owner, "owner", True),), True, None),
++    }[case]
++    monkeypatch.setattr(overview_module, "select_owner_overview", lambda *args: source)
++    with pytest.raises(PermissionError):
++        await reader.overview(rt.context)
++    assert rt.factory._active_owner is None
++
++
++@pytest.mark.parametrize("outcome", ["cancel", "error"])
++async def test_rollback_cleanup_fault_never_returns_model(metadata_runtime, monkeypatch, outcome):
++    rt = metadata_runtime
++    reader = _reader(rt)
++    entered, release = asyncio.Event(), asyncio.Event()
++    original = AsyncUnitOfWork.rollback
++
++    async def rollback(self):
++        await original(self)
++        entered.set()
++        await release.wait()
++        if outcome == "error":
++            raise RuntimeError("synthetic rollback cleanup failure")
++
++    monkeypatch.setattr(AsyncUnitOfWork, "rollback", rollback)
++    task = None
++    try:
++        task = asyncio.create_task(reader.overview(rt.context))
++        await asyncio.wait_for(entered.wait(), 3)
++        assert not task.done()
++        if outcome == "cancel":
++            task.cancel()
++        release.set()
++        with pytest.raises(asyncio.CancelledError if outcome == "cancel" else PermissionError):
++            await task
++        assert rt.factory._active_owner is None
++    finally:
++        release.set()
++        if task is not None:
++            if not task.done():
++                task.cancel()
++            await asyncio.gather(task, return_exceptions=True)
++
++
++@pytest.mark.parametrize("case", ["foreign", "subclass", "boolean_version", "extra", "object"])
++async def test_invalid_context_precedes_sql(metadata_runtime, case):
++    rt = metadata_runtime
++
++    class Subcontext(OwnerRequestContext):
++        pass
++
++    principal = rt.context.principal.model_copy(deep=True)
++    if case == "foreign":
++        principal.__dict__["household_id"] = uuid4()
++    elif case == "boolean_version":
++        principal.__dict__["owner_generation"] = True
++    elif case == "extra":
++        principal.__dict__["unexpected"] = 1
++    context = (
++        Subcontext(principal=principal)
++        if case == "subclass"
++        else OwnerRequestContext(principal=principal)
++    )
++    if case == "object":
++        context = object()
++    reader = _reader(rt)
++    rt.statements.clear()
++    with pytest.raises(PermissionError):
++        await reader.overview(context)
++    assert rt.statements == []
++
++
++@pytest.mark.parametrize("case", ["subject", "household", "purpose", "observed", "shape"])
++async def test_assessment_scope_and_shape(metadata_runtime, monkeypatch, case):
++    rt = metadata_runtime
++    service = consent_support._service(rt)
++    consent_support._receipt(rt, rt.owner)
++    original = service.assess_latest_in_uow
++
++    async def malformed(uow, subject, purpose, now):
++        assessment = await original(uow, subject, purpose, now)
++        if purpose is ConsentPurpose.FACE:
++            if case == "shape":
++                return object()
++            if case == "observed":
++                return replace(assessment, observed_at=now + timedelta(microseconds=1))
++            key, value = {
++                "subject": ("subject_id", uuid4()),
++                "household": ("household_id", uuid4()),
++                "purpose": ("purpose", ConsentPurpose.VOICE),
++            }[case]
++            return replace(
++                assessment, latest_receipt=assessment.latest_receipt.model_copy(update={key: value})
++            )
++        return assessment
++
++    monkeypatch.setattr(service, "assess_latest_in_uow", malformed)
++    with pytest.raises(PermissionError):
++        await _reader(rt, consents=service).overview(rt.context)
++
++
++@pytest.mark.parametrize("stage", ["auth", "rollback", "exit"])
++@pytest.mark.parametrize(
++    "fault", ["consent_expiry", "session_expiry", "backward", "non_utc", "context"]
++)
++async def test_checks_after_awaited_boundaries(metadata_runtime, monkeypatch, stage, fault):
++    rt = metadata_runtime
++    start = rt.clock.now()
++    boundary = start + timedelta(seconds=1)
++    consent_support._receipt(rt, rt.owner, expires_at=boundary)
++    reader = _reader(rt)
++
++    def cross():
++        if fault == "context":
++            rt.context.principal.__dict__["session_version"] += 1
++        else:
++            rt.clock.current = {
++                "consent_expiry": boundary,
++                "session_expiry": rt.context.principal.idle_expires_at,
++                "backward": start - timedelta(microseconds=1),
++                "non_utc": start.astimezone(timezone(timedelta(hours=1))),
++            }[fault]
++
++    if stage == "auth":
++        original = rt.service.require_current_in_uow
++        calls = []
++
++        async def authorize(uow, context, now):
++            result = await original(uow, context, now)
++            calls.append(uow)
++            if len(calls) == 2:
++                cross()
++            return result
++
++        monkeypatch.setattr(rt.service, "require_current_in_uow", authorize)
++    else:
++        method = "rollback" if stage == "rollback" else "__aexit__"
++        original = getattr(AsyncUnitOfWork, method)
++
++        async def cleanup(self, *args):
++            result = await original(self, *args)
++            if self._transaction_lock is rt.factory._transaction_lock:
++                cross()
++            return result
++
++        monkeypatch.setattr(AsyncUnitOfWork, method, cleanup)
++    with pytest.raises(PermissionError):
++        await reader.overview(rt.context)
++    if stage == "auth":
++        assert len(calls) == 2 and calls[0] is calls[1]
++    assert rt.factory._active_owner is None
++
++
++async def test_clock_is_sampled_after_actual_lock_wait(metadata_runtime, monkeypatch):
++    rt = metadata_runtime
++    reader = _reader(rt)
++    entered, release = asyncio.Event(), asyncio.Event()
++
++    async def hold():
++        async with rt.factory() as uow:
++            entered.set()
++            await release.wait()
++            await uow.rollback()
++
++    holder = None
++    reader_task = None
++    queued = asyncio.Event()
++    original_acquire = asyncio.Lock.acquire
++
++    async def acquire(lock):
++        if lock is rt.factory._transaction_lock and asyncio.current_task() is reader_task:
++            assert lock.locked()
++            queued.set()
++        return await original_acquire(lock)
++
++    monkeypatch.setattr(asyncio.Lock, "acquire", acquire)
++    try:
++        holder = asyncio.create_task(hold())
++        await asyncio.wait_for(entered.wait(), 3)
++        reader_task = asyncio.create_task(reader.overview(rt.context))
++        await asyncio.wait_for(queued.wait(), 3)
++        assert not reader_task.done()
++        rt.clock.current = rt.context.principal.idle_expires_at
++        release.set()
++        await holder
++        with pytest.raises(PermissionError):
++            await reader_task
++    finally:
++        release.set()
++        tasks = [task for task in (holder, reader_task) if task is not None]
++        for task in tasks:
++            if not task.done():
++                task.cancel()
++        await asyncio.gather(*tasks, return_exceptions=True)
++
++
++@pytest.mark.parametrize(
++    "outcome", ["expiry", "session_expiry", "backward", "non_utc", "cancel", "error"]
++)
++async def test_actual_worker_exit_finishes_before_publication(
++    metadata_runtime, monkeypatch, outcome
++):
++    rt = metadata_runtime
++    start = rt.clock.now()
++    boundary = start + timedelta(seconds=1)
++    consent_support._receipt(rt, rt.owner, expires_at=boundary)
++    entered, release = asyncio.Event(), threading.Event()
++    loop = asyncio.get_running_loop()
++    original = UnitOfWork.__exit__
++
++    def exit_worker(self, *args):
++        try:
++            if self.engine is rt.engine:
++                loop.call_soon_threadsafe(entered.set)
++                if not release.wait(5):
++                    raise AssertionError("worker exit gate not released")
++        except BaseException as gate_error:
++            try:
++                original(self, *args)
++            except BaseException as cleanup_error:
++                gate_error.add_note(f"real worker exit also failed: {type(cleanup_error).__name__}")
++            raise
++        result = original(self, *args)
++        if outcome == "error":
++            raise RuntimeError("synthetic exit failure")
++        return result
++
++    monkeypatch.setattr(UnitOfWork, "__exit__", exit_worker)
++    task = None
++    try:
++        task = asyncio.create_task(_reader(rt).overview(rt.context))
++        await asyncio.wait_for(entered.wait(), 3)
++        assert not task.done()
++        if outcome == "cancel":
++            task.cancel()
++        else:
++            rt.clock.current = {
++                "expiry": boundary,
++                "session_expiry": rt.context.principal.idle_expires_at,
++                "backward": start - timedelta(microseconds=1),
++                "non_utc": start.astimezone(timezone(timedelta(hours=1))),
++                "error": start,
++            }[outcome]
++        release.set()
++        with pytest.raises(asyncio.CancelledError if outcome == "cancel" else PermissionError):
++            await task
++        assert rt.factory._active_owner is None
++    finally:
++        release.set()
++        if task is not None:
++            if not task.done():
++                task.cancel()
++            await asyncio.gather(task, return_exceptions=True)
+
+## tests/integration/test_owner_overview_http.py
+
+diff --git a/tests/integration/test_owner_overview_http.py b/tests/integration/test_owner_overview_http.py
+new file mode 100644
+index 0000000..9a09399
+--- /dev/null
++++ b/tests/integration/test_owner_overview_http.py
+@@ -0,0 +1,469 @@
++from __future__ import annotations
++
++import base64
++import hashlib
++import json
++import sys
++from collections.abc import AsyncIterator
++from contextlib import asynccontextmanager
++from dataclasses import dataclass
++from datetime import timedelta
++from typing import Any
++from uuid import uuid4
++
++import httpx
++import pytest
++from cryptography.hazmat.primitives import hashes
++from cryptography.hazmat.primitives.asymmetric import ec
++from tuntun_core.adapters.sqlcipher.async_unit_of_work import (
++    AsyncUnitOfWork,
++    AsyncUnitOfWorkFactory,
++)
++from tuntun_core.adapters.sqlcipher.owner_overview_views import SqlOwnerOverviewReader
++from tuntun_core.adapters.sqlcipher.profile_crypto import ProfileCrypto
++from tuntun_core.api.auth_dtos import BoundActionRequest, BoundPasskeyAssertionRequest
++from tuntun_core.api.middleware import OwnerApiBoundaryConfig
++from tuntun_core.api.owner_app import OwnerAppDependencies, create_owner_app
++from tuntun_core.api.profile_action_mapper import ProfileDeleteIntent
++from tuntun_core.bootstrap.owner_mutations import build_owner_profile_mutation_runtime
++from tuntun_core.bootstrap.owner_read_views import build_owner_read_ports
++from tuntun_core.services.auth.owner_passkeys import build_production_owner_auth_ports
++from tuntun_core.services.auth.webauthn import WebAuthnRelyingParty
++from tuntun_core.services.budget.evidence import BudgetEvidenceService
++from tuntun_core.services.storage_time import utc_storage
++
++from tests.identity_support import task1_test_identity_keys
++from tests.integration.privacy.test_runtime_observation_composition import _build_container
++from tests.integration.storage import test_owner_consent_views as consent_support
++from tests.integration.storage import test_owner_metadata_views as metadata_support
++from tests.integration.storage import test_owner_profile_mutations as support
++from tests.integration.storage import test_production_owner_passkeys as passkeys
++
++pytestmark = pytest.mark.asyncio
++pytest_plugins = ("tests.integration.storage.conftest", "tests.fixtures.budget")
++_PATH = "/api/v1/overview"
++
++
++@dataclass
++class Runtime:
++    client: Any
++    proof_key: Any
++    token: str
++    nonce: str
++    production: Any
++    factory: Any
++    clock: Any
++    engine: Any
++    household: Any
++    owner: Any
++    auth: Any
++    reads: Any
++    keys: Any
++    passkey: Any
++
++    @property
++    def crypto(self):
++        return ProfileCrypto(self.keys.profile.root_key, key_id=self.keys.profile.key_id)
++
++    async def signed(self):
++        payload = json.dumps(
++            {
++                "ath": passkeys._b64url(hashlib.sha256(self.token.encode("ascii")).digest()),
++                "body_sha256": passkeys._b64url(hashlib.sha256(b"").digest()),
++                "htm": "GET",
++                "htu": support._HTTP_ORIGIN + _PATH,
++                "iat": int(self.clock.now().timestamp()),
++                "jti": str(uuid4()),
++                "nonce": self.nonce,
++                "v": 1,
++            },
++            separators=(",", ":"),
++            sort_keys=True,
++        ).encode("utf-8")
++        signature = self.proof_key.sign(payload, ec.ECDSA(hashes.SHA256()))
++        proof = f"tuntun-dpop-v1.{passkeys._b64url(payload)}.{passkeys._b64url(signature)}"
++        response = await self.client.get(
++            _PATH,
++            headers={
++                "Authorization": f"Tuntun {self.token}",
++                "DPoP": proof,
++            },
++        )
++        self.nonce = response.headers.get("dpop-nonce", self.nonce)
++        return response
++
++
++@asynccontextmanager
++async def runtime(migrated_database, tmp_path, catalog) -> AsyncIterator[Runtime]:
++    engine = migrated_database.engine
++    passkey = ec.generate_private_key(ec.SECP256R1())
++    household, owner = passkeys._seed_owner_and_passkey(engine, passkey)
++    with engine.begin() as tx:
++        tx.exec_driver_sql(
++            "UPDATE webauthn_credentials SET rp_id=?,origin=?",
++            (support._HTTP_RP_ID, support._HTTP_ORIGIN),
++        )
++    keys, clock = task1_test_identity_keys(), metadata_support.Clock()
++    crypto = ProfileCrypto(keys.profile.root_key, key_id=keys.profile.key_id)
++    with engine.begin() as tx:
++        tx.exec_driver_sql(
++            "UPDATE subjects SET encrypted_display_label=? WHERE id=?",
++            (crypto.seal_display_label(household, owner, 1, "Synthetic owner"), str(owner)),
++        )
++    factory = AsyncUnitOfWorkFactory(engine)
++    production = None
++    try:
++        production, _ = _build_container(
++            tmp_path,
++            factory,
++            clock,
++            catalog,
++            BudgetEvidenceService(bytes(range(32)), "overview-http-budget-v1", clock),
++            enabled=True,
++        )
++        boundary = OwnerApiBoundaryConfig(
++            access_mode="loopback",
++            allowed_host="127.0.0.1:8787",
++            allowed_origin=support._HTTP_ORIGIN,
++        )
++        identity, actions = production.task1_identity, production.action_memory
++        assert identity is not None and actions is not None
++        auth = build_production_owner_auth_ports(
++            uow_factory=factory,
++            clock=clock,
++            relying_party=WebAuthnRelyingParty(
++                rp_id=support._HTTP_RP_ID, origin=support._HTTP_ORIGIN, rp_name="Tuntun"
++            ),
++            local_authentication=identity.identity_services.authentication,
++            binding_root=keys.action_parameters.root_key,
++            binding_key_id=keys.action_parameters.key_id,
++        )
++        reads = build_owner_read_ports(
++            household_id=household,
++            async_uow_factory=factory,
++            clock=clock,
++            keys=keys,
++            auth=auth,
++            memory_queries=actions.memory_queries,
++            action_proposals=actions.action_proposals,
++            consents=identity.identity_services.consents,
++            provider_budget_read_sources=production.require_owner_provider_budget_read_sources(),
++            reachy_access_read_sources=production.owner_reachy_access_read_sources(boundary),
++            offline_read_sources=production.owner_offline_read_sources(boundary),
++            privacy_read_sources=production.owner_privacy_read_sources(boundary),
++        )
++        app = create_owner_app(OwnerAppDependencies(boundary=boundary, auth=auth, reads=reads))
++        proof_key = ec.generate_private_key(ec.SECP256R1())
++        async with httpx.AsyncClient(
++            transport=httpx.ASGITransport(app=app, client=("127.0.0.1", 47000)),
++            base_url=support._HTTP_ORIGIN,
++            headers={"Origin": support._HTTP_ORIGIN},
++        ) as client:
++            options = await client.post("/api/v1/auth/login/passkey/options", json={})
++            assert options.status_code == 200, options.text
++            challenge = json.loads(base64.b64decode(options.json()["public_key_options_json_b64"]))
++            login = await client.post(
++                "/api/v1/auth/login/passkey/verify",
++                json={
++                    "assertion": passkeys._assertion(
++                        private_key=passkey,
++                        challenge=passkeys._unb64url(challenge["challenge"]),
++                        user_handle=passkeys._user_handle(household, owner),
++                        origin=support._HTTP_ORIGIN,
++                        rp_id=support._HTTP_RP_ID,
++                    ).model_dump(mode="json"),
++                    "proof_public_key_p256_jwk_b64": passkeys._proof_public_key_b64(proof_key),
++                },
++            )
++            assert login.status_code == 200, login.text
++            yield Runtime(
++                client,
++                proof_key,
++                login.json()["loopback_token"],
++                login.json()["proof_nonce"],
++                production,
++                factory,
++                clock,
++                engine,
++                household,
++                owner,
++                auth,
++                reads,
++                keys,
++                passkey,
++            )
++    finally:
++        primary = sys.exception()
++        errors = []
++        if production is not None:
++            try:
++                production.core_process_lease.release_after_shutdown()
++            except BaseException as error:
++                errors.append(error)
++        try:
++            await factory.aclose()
++        except BaseException as error:
++            errors.append(error)
++        if errors:
++            if primary is not None:
++                for error in errors:
++                    primary.add_note(f"Overview fixture cleanup: {type(error).__name__}: {error}")
++            else:
++                first, *rest = errors
++                for error in rest:
++                    first.add_note(f"Additional cleanup: {type(error).__name__}: {error}")
++                raise first
++
++
++async def test_signed_overview_uses_actual_production_reader(migrated_database, tmp_path, catalog):
++    async with runtime(migrated_database, tmp_path, catalog) as rt:
++        response = await rt.signed()
++        assert response.status_code == 200, response.text
++        assert response.json() == {
++            "generated_at": rt.clock.now().isoformat().replace("+00:00", "Z"),
++            "profile_count": 1,
++            "active_profile_count": 1,
++            "consent_health": "ok",
++            "pending_operation_count": 0,
++        }
++        assert response.headers["cache-control"] == "no-store"
++
++
++async def test_no_auth_is_401(migrated_database, tmp_path, catalog):
++    async with runtime(migrated_database, tmp_path, catalog) as rt:
++        response = await rt.client.get(_PATH)
++        assert response.status_code == 401
++
++
++@pytest.mark.parametrize("state", ["revoked", "expired"])
++async def test_actual_signed_consent_health(migrated_database, tmp_path, catalog, state):
++    async with runtime(migrated_database, tmp_path, catalog) as rt:
++        consent_support._receipt(
++            rt, rt.owner, granted=state != "revoked", expires_at=rt.clock.now()
++        )
++        response = await rt.signed()
++        assert response.status_code == 200, response.text
++        assert response.json()["consent_health"] == (
++            "ok" if state == "revoked" else "needs_attention"
++        )
++
++
++async def test_total_active_and_foreign_scope_without_labels(
++    migrated_database, tmp_path, catalog, monkeypatch
++):
++    async with runtime(migrated_database, tmp_path, catalog) as rt:
++        metadata_support._profile(rt)
++        metadata_support._profile(rt, active=0)
++        foreign = uuid4()
++        with rt.engine.begin() as tx:
++            tx.exec_driver_sql(
++                "INSERT INTO households (id,display_label_ciphertext,timezone,created_at) "
++                "VALUES(?,?,?,?)",
++                (str(foreign), b"foreign", "Asia/Singapore", utc_storage(rt.clock.now())),
++            )
++        metadata_support._profile(rt, household=foreign)
++
++        def no_decrypt(*args, **kwargs):
++            raise AssertionError("Overview decrypted a profile label")
++
++        monkeypatch.setattr(ProfileCrypto, "open_display_label", no_decrypt)
++        response = await rt.signed()
++        assert response.status_code == 200, response.text
++        assert response.json()["profile_count"] == 3
++        assert response.json()["active_profile_count"] == 2
++        assert "Asha" not in response.text and "Synthetic owner" not in response.text
++
++
++@pytest.mark.parametrize("fault", ["corrupt_consent", "overflow", "future_metadata"])
++async def test_source_fault_is_generic_unavailable(migrated_database, tmp_path, catalog, fault):
++    async with runtime(migrated_database, tmp_path, catalog) as rt:
++        if fault == "overflow":
++            for _ in range(16):
++                metadata_support._profile(rt)
++        elif fault == "future_metadata":
++            with rt.engine.begin() as tx:
++                tx.exec_driver_sql(
++                    "UPDATE subjects SET updated_at=? WHERE id=?",
++                    (utc_storage(rt.clock.now() + timedelta(seconds=1)), str(rt.owner)),
++                )
++        else:
++            receipt = consent_support._receipt(rt, rt.owner)
++            with rt.engine.begin() as tx:
++                tx.exec_driver_sql(
++                    "UPDATE consent_receipts SET receipt_hmac=? WHERE id=?",
++                    (b"x" * 32, str(receipt.id)),
++                )
++        response = await rt.signed()
++        assert response.status_code == 503
++        assert response.json() == {"detail": {"code": "owner_read_unavailable"}}
++        assert "profile_count" not in response.text
++
++
++async def test_terminal_route_auth_revocation_is_401(
++    migrated_database, tmp_path, catalog, monkeypatch
++):
++    async with runtime(migrated_database, tmp_path, catalog) as rt:
++        reader = rt.reads.overview_reader.__self__
++        assert type(reader) is SqlOwnerOverviewReader
++        original = rt.auth.sessions.require_current_loopback_principal
++        original_authorize = reader._authorize
++        authorizations = []
++        revocations = []
++
++        async def authorize(uow, *args):
++            result = await original_authorize(uow, *args)
++            authorizations.append(uow)
++            return result
++
++        monkeypatch.setattr(reader, "_authorize", authorize)
++
++        async def revoke(principal):
++            if not authorizations:
++                return await original(principal)
++            # Ordinary route's post-reader revalidation: no reader UoW remains.
++            assert len(authorizations) == 2 and authorizations[0] is authorizations[1]
++            assert rt.factory._active_owner is None
++            revocations.append(principal.admin_session_id)
++            with rt.engine.begin() as tx:
++                tx.exec_driver_sql(
++                    "UPDATE admin_sessions SET revoked_at=? WHERE id=?",
++                    (utc_storage(rt.clock.now()), str(principal.admin_session_id)),
++                )
++            return await original(principal)
++
++        monkeypatch.setattr(rt.auth.sessions, "require_current_loopback_principal", revoke)
++        response = await rt.signed()
++        assert response.status_code == 401
++        assert "profile_count" not in response.text
++        assert len(revocations) == 1
++
++
++async def test_nonce_writes_preserved_reader_uow_rolls_back(
++    migrated_database, tmp_path, catalog, monkeypatch
++):
++    async with runtime(migrated_database, tmp_path, catalog) as rt:
++        reader = rt.reads.overview_reader.__self__
++        assert type(reader) is SqlOwnerOverviewReader
++        assert reader._factory is rt.factory and reader._clock is rt.clock
++        assert reader._authority is rt.auth.sessions
++        assert reader._consents is rt.production.task1_identity.identity_services.consents
++        reader_uows, rollbacks, commits = [], [], []
++        original_authorize, original_rollback, original_commit = (
++            reader._authorize,
++            AsyncUnitOfWork.rollback,
++            AsyncUnitOfWork.commit,
++        )
++
++        async def authorize(uow, *args):
++            reader_uows.append(uow)
++            return await original_authorize(uow, *args)
++
++        async def rollback(self):
++            rollbacks.append(self)
++            return await original_rollback(self)
++
++        async def commit(self):
++            commits.append(self)
++            return await original_commit(self)
++
++        monkeypatch.setattr(reader, "_authorize", authorize)
++        monkeypatch.setattr(AsyncUnitOfWork, "rollback", rollback)
++        monkeypatch.setattr(AsyncUnitOfWork, "commit", commit)
++        previous = rt.nonce
++        assert (await rt.signed()).status_code == 200
++        assert rt.nonce != previous
++        assert len(reader_uows) == 2 and reader_uows[0] is reader_uows[1]
++        assert reader_uows[0] in rollbacks and reader_uows[0] not in commits
++        assert commits  # proof/ordinary route auth still commit their own work
++        assert (await rt.signed()).status_code == 200
++        assert len(reader_uows) == 4
++
++
++@pytest.mark.parametrize("external", [False, True])
++async def test_real_preparation_and_external_pending_after_expiry(
++    migrated_database, tmp_path, catalog, monkeypatch, external
++):
++    async with runtime(migrated_database, tmp_path, catalog) as rt:
++        contexts = []
++        original = rt.auth.sessions.require_current_in_uow
++
++        async def capture(uow, context, now):
++            result = await original(uow, context, now)
++            contexts.append(result)
++            return result
++
++        monkeypatch.setattr(rt.auth.sessions, "require_current_in_uow", capture)
++        assert (await rt.signed()).status_code == 200
++        context = contexts[-1]
++        monkeypatch.setattr(rt.auth.sessions, "require_current_in_uow", original)
++        target = metadata_support._profile(rt, label="Synthetic target")
++        boundary = rt.reads.bound_boundary
++        owner = build_owner_profile_mutation_runtime(
++            household_id=rt.household,
++            async_uow_factory=rt.factory,
++            clock=rt.clock,
++            keys=rt.keys,
++            action_memory=rt.production.action_memory,
++            authentication=rt.production.task1_identity.identity_services.authentication,
++            relying_party=WebAuthnRelyingParty(
++                rp_id=support._HTTP_RP_ID, origin=support._HTTP_ORIGIN, rp_name="Tuntun"
++            ),
++            provider_budget_read_sources=rt.production.require_owner_provider_budget_read_sources(),
++            reachy_access_read_sources=rt.production.owner_reachy_access_read_sources(boundary),
++            offline_read_sources=rt.production.owner_offline_read_sources(boundary),
++            privacy_read_sources=rt.production.owner_privacy_read_sources(boundary),
++        )
++        idempotency = uuid4()
++        prepared = await owner.mutations.prepare(
++            context,
++            ProfileDeleteIntent(profile_id=target, exact_label="Synthetic target"),
++            idempotency,
++        )
++        response = await rt.signed()
++        assert response.status_code == 200, response.text
++        assert response.json()["pending_operation_count"] == 1
++        if external:
++            options = await owner.auth.step_up.create_passkey_options(
++                BoundActionRequest(prepared_mutation_id=prepared.id, idempotency_key=idempotency),
++                context,
++            )
++            challenge = json.loads(base64.b64decode(options.public_key_options_json_b64))
++            grant = await owner.auth.step_up.verify_passkey_assertion(
++                BoundPasskeyAssertionRequest(
++                    prepared_mutation_id=prepared.id,
++                    idempotency_key=idempotency,
++                    assertion=passkeys._assertion(
++                        private_key=rt.passkey,
++                        challenge=passkeys._unb64url(challenge["challenge"]),
++                        user_handle=passkeys._user_handle(rt.household, rt.owner),
++                        origin=support._HTTP_ORIGIN,
++                        rp_id=support._HTTP_RP_ID,
++                        sign_count=3,
++                    ),
++                ),
++                context,
++            )
++            async with rt.factory() as uow:
++                await rt.production.task1_identity.identity_services.authentication.consume_in_uow(
++                    uow, grant.step_up_grant_id, prepared.binding
++                )
++                claim, created = await uow.action_execution_claims.claim(
++                    proposal_id=prepared.binding.proposal_id,
++                    grant_id=grant.step_up_grant_id,
++                    provider_name="lifecycle",
++                    now=rt.clock.now(),
++                )
++                assert created
++                await uow.prepared_mutations.mark_external_pending_in_uow(
++                    prepared.id,
++                    grant.step_up_grant_id,
++                    claim.claim_id,
++                    "lifecycle",
++                    now=rt.clock.now(),
++                )
++                await uow.commit()
++        rt.clock.current = prepared.expires_at + timedelta(seconds=1)
++        assert rt.clock.now() < context.principal.idle_expires_at
++        response = await rt.signed()
++        assert response.status_code == 200, response.text
++        assert response.json()["pending_operation_count"] == int(external)
+
+## apps/core/src/tuntun_core/bootstrap/owner_read_views.py
+
+diff --git a/.superpowers/sdd/owner-overview-read-before/apps/core/src/tuntun_core/bootstrap/owner_read_views.py b/apps/core/src/tuntun_core/bootstrap/owner_read_views.py
+index 4835bee..750b255 100644
+--- a/.superpowers/sdd/owner-overview-read-before/apps/core/src/tuntun_core/bootstrap/owner_read_views.py
++++ b/apps/core/src/tuntun_core/bootstrap/owner_read_views.py
+@@ -11,6 +11,7 @@ from tuntun_core.adapters.sqlcipher.owner_consent_views import SqlOwnerConsentRe
+ from tuntun_core.adapters.sqlcipher.owner_memory_views import SqlOwnerMemoryReader
+ from tuntun_core.adapters.sqlcipher.owner_metadata_views import SqlOwnerMetadataReader
+ from tuntun_core.adapters.sqlcipher.owner_offline_views import OwnerOfflineReader
++from tuntun_core.adapters.sqlcipher.owner_overview_views import SqlOwnerOverviewReader
+ from tuntun_core.adapters.sqlcipher.owner_privacy_views import OwnerPrivacyReader
+ from tuntun_core.adapters.sqlcipher.owner_provider_budget_views import (
+     SqlOwnerProviderBudgetReader,
+@@ -114,6 +115,13 @@ def build_owner_read_ports(
+         authority=service,
+         consents=consents,
+     )
++    overview_reader = SqlOwnerOverviewReader(
++        household_id=household_id,
++        async_uow_factory=async_uow_factory,
++        clock=clock,
++        authority=service,
++        consents=consents,
++    )
+     provider_budget_reader = SqlOwnerProviderBudgetReader(
+         household_id=household_id,
+         async_uow_factory=async_uow_factory,
+@@ -156,7 +164,7 @@ def build_owner_read_ports(
+         raise PermissionError("owner_read_source_unavailable")
+ 
+     return OwnerReadPorts(
+-        overview_reader=unavailable,
++        overview_reader=overview_reader.overview,
+         provider_list_reader=provider_budget_reader.providers,
+         budget_reader=provider_budget_reader.budget,
+         reachy_reader=reachy_access_reader.reachy,
+
+## tests/unit/api/test_owner_read_composition.py
+
+diff --git a/.superpowers/sdd/owner-overview-read-before/tests/unit/api/test_owner_read_composition.py b/tests/unit/api/test_owner_read_composition.py
+index 62e0314..e79f3a5 100644
+--- a/.superpowers/sdd/owner-overview-read-before/tests/unit/api/test_owner_read_composition.py
++++ b/tests/unit/api/test_owner_read_composition.py
+@@ -347,6 +347,7 @@ async def test_owner_read_builder_reuses_exact_sources_and_fails_closed(
+     backup_captured: dict[str, object] = {}
+     memory_captured: dict[str, object] = {}
+     consent_captured: dict[str, object] = {}
++    overview_captured: dict[str, object] = {}
+     provider_budget_captured: dict[str, object] = {}
+     reachy_access_captured: dict[str, object] = {}
+     offline_captured: dict[str, object] = {}
+@@ -395,6 +396,13 @@ async def test_owner_read_builder_reuses_exact_sources_and_fails_closed(
+         async def consents(self, context: OwnerRequestContext, profile_id: UUID) -> object:
+             return (context, profile_id)
+ 
++    class _Overview:
++        def __init__(self, **dependencies: object) -> None:
++            overview_captured.update(dependencies)
++
++        async def overview(self, context: OwnerRequestContext) -> object:
++            return ("overview", context)
++
+     class _ProviderBudget:
+         def __init__(self, **dependencies: object) -> None:
+             provider_budget_captured.update(dependencies)
+@@ -436,6 +444,7 @@ async def test_owner_read_builder_reuses_exact_sources_and_fails_closed(
+     monkeypatch.setattr(module, "SqlOwnerBackupReader", _Backups, raising=False)
+     monkeypatch.setattr(module, "SqlOwnerMemoryReader", _Memories, raising=False)
+     monkeypatch.setattr(module, "SqlOwnerConsentReader", _Consents, raising=False)
++    monkeypatch.setattr(module, "SqlOwnerOverviewReader", _Overview)
+     monkeypatch.setattr(module, "SqlOwnerProviderBudgetReader", _ProviderBudget, raising=False)
+     reads = module.build_owner_read_ports(
+         household_id=household_id,
+@@ -481,6 +490,9 @@ async def test_owner_read_builder_reuses_exact_sources_and_fails_closed(
+         "authority": service,
+         "sources": provider_budget_sources,
+     }
++    assert overview_captured == consent_captured
++    for name, value in overview_captured.items():
++        assert value is consent_captured[name]
+     assert reads.memory_reader.__self__ is reads.memory_list_reader.__self__
+     assert reachy_access_captured == {
+         "household_id": household_id,
+@@ -517,6 +529,7 @@ async def test_owner_read_builder_reuses_exact_sources_and_fails_closed(
+     assert await reads.access(context) == ("access", context)
+     assert await reads.offline(context) == ("offline", context)
+     assert await reads.privacy(context) == ("privacy", context)
++    assert await reads.overview(context) == ("overview", context)
+ 
+     wrong_context = OwnerRequestContext(principal=_principal(uuid4()))
+     with pytest.raises(PermissionError, match="owner_read_household_mismatch"):
+@@ -524,13 +537,12 @@ async def test_owner_read_builder_reuses_exact_sources_and_fails_closed(
+     assert passkey_calls == [context]
+ 
+     unsupported_calls = (
+-        (reads.overview_reader, (context,)),
+         (reads.approval_list_reader, (context, object())),
+         (reads.owner_search_reader, (context, object())),
+         (reads.search_status_reader, (context,)),
+         (reads.audit_list_reader, (context, object())),
+     )
+-    assert len(unsupported_calls) == 5
++    assert len(unsupported_calls) == 4
+     for reader, arguments in unsupported_calls:
+         with pytest.raises(PermissionError, match="^owner_read_source_unavailable$"):
+             await reader(*arguments)
+
+## tests/integration/storage/test_owner_read_runtime.py
+
+diff --git a/.superpowers/sdd/owner-overview-read-before/tests/integration/storage/test_owner_read_runtime.py b/tests/integration/storage/test_owner_read_runtime.py
+index 0199b75..9d12799 100644
+--- a/.superpowers/sdd/owner-overview-read-before/tests/integration/storage/test_owner_read_runtime.py
++++ b/tests/integration/storage/test_owner_read_runtime.py
+@@ -20,6 +20,7 @@ from tuntun_core.adapters.sqlcipher.cloud_activation_evidence import (
+ )
+ from tuntun_core.adapters.sqlcipher.data_lifecycle import SqlManagedBackupCatalog
+ from tuntun_core.adapters.sqlcipher.owner_auth_repositories import owner_auth_repository_facades
++from tuntun_core.adapters.sqlcipher.owner_overview_views import SqlOwnerOverviewReader
+ from tuntun_core.adapters.sqlcipher.profile_crypto import ProfileCrypto
+ from tuntun_core.api.auth_dtos import PasskeyListView
+ from tuntun_core.api.identity_memory_dtos import EnrollmentView
+@@ -528,13 +529,12 @@ async def test_owner_mutation_runtime_exposes_real_reads_and_http_routes(
+         }
+ 
+         unsupported_calls = (
+-            (runtime.reads.overview_reader, (context,)),
+             (runtime.reads.approval_list_reader, (context, object())),
+             (runtime.reads.owner_search_reader, (context, object())),
+             (runtime.reads.search_status_reader, (context,)),
+             (runtime.reads.audit_list_reader, (context, object())),
+         )
+-        assert len(unsupported_calls) == 5
++        assert len(unsupported_calls) == 4
+         for reader, arguments in unsupported_calls:
+             with pytest.raises(PermissionError, match="^owner_read_source_unavailable$"):
+                 await reader(*arguments)
+@@ -734,6 +734,15 @@ async def test_owner_mutation_runtime_exposes_real_reads_and_http_routes(
+             assert archive_trap.calls == []
+ 
+             unavailable = await signed("/api/v1/overview")
++            # This whole-household read encounters the deliberately corrupt adult
++            # FACE receipt above; it must fail, not return a healthy partial count.
++            overview_reader = runtime.reads.overview_reader.__self__
++            assert type(overview_reader) is SqlOwnerOverviewReader
++            assert overview_reader._household_id == household_id
++            assert overview_reader._factory is factory
++            assert overview_reader._clock is clock
++            assert overview_reader._authority is service
++            assert overview_reader._consents is actions.child_memory_consents
+             assert unavailable.status_code == 503
+             assert unavailable.headers["cache-control"] == "no-store"
+             assert unavailable.json() == {"detail": {"code": "owner_read_unavailable"}}
+
+## apps/admin/src/api/owner-console-client.ts
+
+diff --git a/.superpowers/sdd/overview-client-validation-before/apps/admin/src/api/owner-console-client.ts b/apps/admin/src/api/owner-console-client.ts
+index fe60314..76b5df7 100644
+--- a/.superpowers/sdd/overview-client-validation-before/apps/admin/src/api/owner-console-client.ts
++++ b/apps/admin/src/api/owner-console-client.ts
+@@ -1543,11 +1543,14 @@ function isValidAdminRead(key: AdminReadKey, value: unknown): boolean {
+           "pending_operation_count",
+           "profile_count",
+         ]) &&
+-        Number.isSafeInteger(value.active_profile_count) &&
+-        typeof value.consent_health === "string" &&
+-        typeof value.generated_at === "string" &&
+-        Number.isSafeInteger(value.pending_operation_count) &&
+-        Number.isSafeInteger(value.profile_count)
++        isBoundedSafeInteger(value.active_profile_count, 0, 16) &&
++        isBoundedSafeInteger(value.profile_count, 0, 16) &&
++        Number(value.active_profile_count) <= Number(value.profile_count) &&
++        isBoundedSafeInteger(value.pending_operation_count, 0, 128) &&
++        ["ok", "needs_attention", "unavailable"].includes(
++          value.consent_health as string,
++        ) &&
++        isAwareRfc3339Timestamp(value.generated_at)
+       );
+     case "passkeys":
+       return (
+
+## apps/admin/src/api/owner-console-client.test.ts
+
+diff --git a/.superpowers/sdd/overview-client-validation-before/apps/admin/src/api/owner-console-client.test.ts b/apps/admin/src/api/owner-console-client.test.ts
+index 8620d90..26ee8ab 100644
+--- a/.superpowers/sdd/overview-client-validation-before/apps/admin/src/api/owner-console-client.test.ts
++++ b/apps/admin/src/api/owner-console-client.test.ts
+@@ -115,6 +115,17 @@ function canonicalJson(value: unknown): string {
+   throw new TypeError("test fixture must be JSON");
+ }
+ 
++function overviewFixture(overrides: Record<string, unknown> = {}) {
++  return {
++    active_profile_count: 1,
++    consent_health: "ok",
++    generated_at: "2026-09-21T08:00:00Z",
++    pending_operation_count: 0,
++    profile_count: 1,
++    ...overrides,
++  };
++}
++
+ function session(marker = "t"): LoopbackSessionView {
+   return {
+     absolute_expires_at: "2026-08-27T10:00:00Z",
+@@ -951,6 +962,133 @@ describe("owner console browser client", () => {
+     );
+   });
+ 
++  it("rejects overview values outside the generated DTO bounds and invariants", async () => {
++    Object.defineProperty(window, "location", {
++      configurable: true,
++      value: new URL("http://127.0.0.1:4173/"),
++    });
++    const invalid = [
++      overviewFixture({active_profile_count: -1}),
++      overviewFixture({active_profile_count: 17, profile_count: 16}),
++      overviewFixture({profile_count: -1, active_profile_count: 0}),
++      overviewFixture({profile_count: 17}),
++      overviewFixture({active_profile_count: 2, profile_count: 1}),
++      overviewFixture({pending_operation_count: -1}),
++      overviewFixture({pending_operation_count: 129}),
++      overviewFixture({consent_health: "current"}),
++      overviewFixture({consent_health: ""}),
++      overviewFixture({generated_at: ""}),
++      overviewFixture({generated_at: "not-a-date"}),
++      overviewFixture({generated_at: "2026-09-21T08:00:00"}),
++      overviewFixture({generated_at: "2026-02-30T08:00:00Z"}),
++    ];
++
++    for (const payload of invalid) {
++      const client = createAdminApiClient({
++        baseOrigin: "http://127.0.0.1:4173",
++        fetch: vi.fn().mockResolvedValueOnce(jsonResponse(200, payload, secondNonce)),
++        initialSession: session(),
++        signProof: async () => "proof.signature",
++      });
++      await expect(client.read("overview")).rejects.toThrow(
++        "overview response is invalid",
++      );
++    }
++  });
++
++  it("rejects overview count types and exact-key violations", async () => {
++    Object.defineProperty(window, "location", {
++      configurable: true,
++      value: new URL("http://127.0.0.1:4173/"),
++    });
++    const invalid: Record<string, unknown>[] = [];
++    for (const field of [
++      "active_profile_count",
++      "profile_count",
++      "pending_operation_count",
++    ]) {
++      for (const value of ["1", true, null]) {
++        invalid.push(overviewFixture({[field]: value}));
++      }
++    }
++    invalid.push(overviewFixture({consent_health: null}));
++    invalid.push(overviewFixture({consent_health: true}));
++    const missing = overviewFixture();
++    Reflect.deleteProperty(missing, "profile_count");
++    invalid.push(missing);
++    invalid.push(overviewFixture({debug: true}));
++
++    for (const payload of invalid) {
++      const client = createAdminApiClient({
++        baseOrigin: "http://127.0.0.1:4173",
++        fetch: vi.fn().mockResolvedValueOnce(jsonResponse(200, payload, secondNonce)),
++        initialSession: session(),
++        signProof: async () => "proof.signature",
++      });
++      await expect(client.read("overview")).rejects.toThrow(
++        "overview response is invalid",
++      );
++    }
++  });
++
++  it("retains the canonical JSON rejection for fractional and unsafe overview counts", async () => {
++    Object.defineProperty(window, "location", {
++      configurable: true,
++      value: new URL("http://127.0.0.1:4173/"),
++    });
++    for (const field of [
++      "active_profile_count",
++      "profile_count",
++      "pending_operation_count",
++    ]) {
++      for (const value of [1.5, Number.MAX_SAFE_INTEGER + 1]) {
++        const client = createAdminApiClient({
++          baseOrigin: "http://127.0.0.1:4173",
++          fetch: vi
++            .fn()
++            .mockResolvedValueOnce(
++              jsonResponse(200, overviewFixture({[field]: value}), secondNonce),
++            ),
++          initialSession: session(),
++          signProof: async () => "proof.signature",
++        });
++        await expect(client.read("overview")).rejects.toThrow(
++          "browser JSON number invalid",
++        );
++      }
++    }
++  });
++
++  it("accepts every bounded overview health and aware timestamp form", async () => {
++    Object.defineProperty(window, "location", {
++      configurable: true,
++      value: new URL("http://127.0.0.1:4173/"),
++    });
++    const valid = [
++      overviewFixture({active_profile_count: 0, profile_count: 0}),
++      overviewFixture({
++        active_profile_count: 16,
++        pending_operation_count: 128,
++        profile_count: 16,
++      }),
++      overviewFixture({consent_health: "needs_attention"}),
++      overviewFixture({consent_health: "unavailable"}),
++      overviewFixture({generated_at: "2026-09-21T16:00:00+08:00"}),
++      overviewFixture({generated_at: "2026-09-21T02:30:00-05:30"}),
++      overviewFixture({generated_at: "2028-02-29T08:00:00.123456Z"}),
++    ];
++
++    for (const payload of valid) {
++      const client = createAdminApiClient({
++        baseOrigin: "http://127.0.0.1:4173",
++        fetch: vi.fn().mockResolvedValueOnce(jsonResponse(200, payload, secondNonce)),
++        initialSession: session(),
++        signProof: async () => "proof.signature",
++      });
++      await expect(client.read("overview")).resolves.toEqual(payload);
++    }
++  });
++
+   it("accepts the generated profile list DTO shape instead of a generic item list", async () => {
+     Object.defineProperty(window, "location", {
+       configurable: true,

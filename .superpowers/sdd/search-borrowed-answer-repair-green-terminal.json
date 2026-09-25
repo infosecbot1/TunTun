@@ -1,0 +1,41 @@
+{
+  "nodes": [
+    "tests/integration/search/test_search_borrowed_subject_capture_fixture.py tests/integration/search/test_search_borrowed_capture_fixture_faults.py",
+    "tests/integration/search/test_search_answer_receipt_capture_faults.py"
+  ],
+  "raw": [
+    [
+      {
+        "chunk_id": "3e84c3",
+        "wall_time_seconds": 1.001995042,
+        "session_id": 47392,
+        "original_token_count": 0,
+        "output": ""
+      },
+      {
+        "chunk_id": "822814",
+        "wall_time_seconds": 0.00000725,
+        "exit_code": 0,
+        "original_token_count": 205,
+        "output": "...................                                                      [100%]\n=============================== warnings summary ===============================\n.venv/lib/python3.12/site-packages/langgraph/checkpoint/base/__init__.py:17\n  /Users/smishra9/Applications/funProj/Projec_TunTun/Project_TunTun/.worktrees/live-cloud-production-composition/.venv/lib/python3.12/site-packages/langgraph/checkpoint/base/__init__.py:17: LangChainPendingDeprecationWarning: The default value of `allowed_objects` will change in a future version. Pass an explicit value (e.g., allowed_objects='messages' or allowed_objects='core') to suppress this warning.\n    from langgraph.checkpoint.serde.jsonplus import JsonPlusSerializer\n\n-- Docs: https://docs.pytest.org/en/stable/how-to/capture-warnings.html\n19 passed, 1 warning in 21.18s\n"
+      }
+    ],
+    [
+      {
+        "chunk_id": "f9d998",
+        "wall_time_seconds": 1.00236025,
+        "session_id": 57427,
+        "original_token_count": 0,
+        "output": ""
+      },
+      {
+        "chunk_id": "f529b2",
+        "wall_time_seconds": 0.000002542,
+        "exit_code": 0,
+        "original_token_count": 205,
+        "output": "....                                                                     [100%]\n=============================== warnings summary ===============================\n.venv/lib/python3.12/site-packages/langgraph/checkpoint/base/__init__.py:17\n  /Users/smishra9/Applications/funProj/Projec_TunTun/Project_TunTun/.worktrees/live-cloud-production-composition/.venv/lib/python3.12/site-packages/langgraph/checkpoint/base/__init__.py:17: LangChainPendingDeprecationWarning: The default value of `allowed_objects` will change in a future version. Pass an explicit value (e.g., allowed_objects='messages' or allowed_objects='core') to suppress this warning.\n    from langgraph.checkpoint.serde.jsonplus import JsonPlusSerializer\n\n-- Docs: https://docs.pytest.org/en/stable/how-to/capture-warnings.html\n4 passed, 1 warning in 12.60s\n"
+      }
+    ]
+  ],
+  "scope": "Borrowed initial matrix19 and answer R1/R2 exception4. Borrowed independent review in progress;19 pass does not close review findings."
+}

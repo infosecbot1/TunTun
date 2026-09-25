@@ -1,0 +1,2 @@
+6470ad68414920a3311581922ca489e1338f7986565784170108c997f95bd21e  apps/core/src/tuntun_core/adapters/sqlcipher/restore_ownership.py
+3bd93487f64355b3edff4839167aeeaf3b5204057e48db9d5a4b43cb47ef46b5  tests/integration/data_lifecycle/test_restore_target_binding.py

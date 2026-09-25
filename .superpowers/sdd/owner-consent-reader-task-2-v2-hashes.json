@@ -1,0 +1,42 @@
+[
+  {
+    "path": "apps/core/src/tuntun_core/api/profile_consent_dtos.py",
+    "sha256": "1d61ab6490bd8be5fd900a5191bf8a36bac4a24998096ecad8cb328885320cb6"
+  },
+  {
+    "path": "tests/contract/test_owner_profile_consent_dtos.py",
+    "sha256": "05032af64eee66cda261344706ff925091b2da4233a520ed9781b02368e85752"
+  },
+  {
+    "path": "tests/contract/test_owner_api_openapi.py",
+    "sha256": "587ab28f10c93845602ed18de39f2e7bdaf3a1dd41ef7252483f1d16e5a430e6"
+  },
+  {
+    "path": "packages/contracts/openapi/admin-v1.yaml",
+    "sha256": "5bdd181e08ae3252a7c01a5ef6e032b572c63d64cd1a0141384c2117d09a84ae"
+  },
+  {
+    "path": "apps/admin/src/api/generated/admin-v1.ts",
+    "sha256": "83e5ee295ff9f4f1212cacd2caf1871f496bf18823888639ba32b682449ec036"
+  },
+  {
+    "path": "apps/admin/src/api/consent-contract.ts",
+    "sha256": "26fe3201b526670fe81bc05b1b0dfc6e7a4fa08962c997b402616ef648ab2d66"
+  },
+  {
+    "path": "apps/admin/src/api/consent-contract.test.ts",
+    "sha256": "c67fd8fa37d5f0e25c75fd3ecaf8ec2404c94bce27c1f24f7d6f988bc6dfb44b"
+  },
+  {
+    "path": "apps/admin/src/api/owner-console-client.ts",
+    "sha256": "e96bd278d00a7f395dfa7e1511f584572163d153ff24d277855d69702e8b8c7b"
+  },
+  {
+    "path": "apps/admin/src/api/owner-console-client.test.ts",
+    "sha256": "58e9361326b0eb197f7b9a4572f0947d89fb4c20c8fa644daaa783ab7dfd6f78"
+  },
+  {
+    "path": "tests/unit/admin/owner-console-client-types.ts",
+    "sha256": "2838aa6018310813e39d6ded414c80825a15e809ec91e2288ee1f26bd9f49431"
+  }
+]

@@ -1,0 +1,58 @@
+{
+  "initialRuff": {
+    "chunk_id": "01f367",
+    "wall_time_seconds": 0.517772833,
+    "exit_code": 0,
+    "original_token_count": 5,
+    "output": "All checks passed!\n"
+  },
+  "initialFormat": {
+    "chunk_id": "92f54b",
+    "wall_time_seconds": 0.38697825,
+    "exit_code": 1,
+    "original_token_count": 323,
+    "output": "unformatted: File would be reformatted\n    --> tests/integration/storage/test_owner_overview_snapshots.py:777:66\n     |\n776  |             assert (\n     -                 await uow.prepared_mutations.expire_stale_in_uow(\n     -                     now=prepared.expires_at, limit=10\n     -                 )\n777  +                 await uow.prepared_mutations.expire_stale_in_uow(now=prepared.expires_at, limit=10)\n778  |                 == 1\n--------------------------------------------------------------------------------\n981  |     facades = dict(action_repository_facades())\n     -     facades.update(\n     -         action_receipt_repository_facades(repository_support._receipt_authenticator())\n     -     )\n982  +     facades.update(action_receipt_repository_facades(repository_support._receipt_authenticator()))\n983  |     facades.update(\n--------------------------------------------------------------------------------\n1099 |\n     -                 expired_status, legacy_event_rows = await _canonical_sql(\n     -                     rt.factory, read_expired\n     -                 )\n1100 +                 expired_status, legacy_event_rows = await _canonical_sql(rt.factory, read_expired)\n1101 |                 assert expired_status == \"expired\"\n     |\n\n1 file would be reformatted\n"
+  },
+  "formatter": {
+    "chunk_id": "8873c6",
+    "wall_time_seconds": 0.342428083,
+    "exit_code": 0,
+    "original_token_count": 5,
+    "output": "1 file reformatted\n"
+  },
+  "exactFormatterChanges": [
+    [
+      "await uow.prepared_mutations.expire_stale_in_uow(\n                    now=prepared.expires_at, limit=10\n                )",
+      "await uow.prepared_mutations.expire_stale_in_uow(now=prepared.expires_at, limit=10)"
+    ],
+    [
+      "facades.update(\n        action_receipt_repository_facades(repository_support._receipt_authenticator())\n    )",
+      "facades.update(action_receipt_repository_facades(repository_support._receipt_authenticator()))"
+    ],
+    [
+      "expired_status, legacy_event_rows = await _canonical_sql(\n                    rt.factory, read_expired\n                )",
+      "expired_status, legacy_event_rows = await _canonical_sql(rt.factory, read_expired)"
+    ]
+  ],
+  "ruff": {
+    "chunk_id": "8ecb84",
+    "wall_time_seconds": 0.2898395,
+    "exit_code": 0,
+    "original_token_count": 5,
+    "output": "All checks passed!\n"
+  },
+  "format": {
+    "chunk_id": "07cfc2",
+    "wall_time_seconds": 0.240809417,
+    "exit_code": 0,
+    "original_token_count": 7,
+    "output": "1 file already formatted\n"
+  },
+  "ast": {
+    "chunk_id": "61a9b0",
+    "wall_time_seconds": 0.316714833,
+    "exit_code": 0,
+    "original_token_count": 65,
+    "output": "24 untouched non-import top-level nodes identical; exact reviewed import delta; all26 original assertions/matrices/SQL/raises/selector calls and explicit transactions retained (one inlined auth consumption commit); one canonical worker each/no direct engine.\n"
+  }
+}

@@ -1,0 +1,23 @@
+{
+  "ruff": {
+    "chunk_id": "b53f1f",
+    "wall_time_seconds": 0.254915542,
+    "exit_code": 0,
+    "original_token_count": 5,
+    "output": "All checks passed!\n"
+  },
+  "format": {
+    "chunk_id": "9d337f",
+    "wall_time_seconds": 0.192752292,
+    "exit_code": 1,
+    "original_token_count": 253,
+    "output": "unformatted: File would be reformatted\n    --> tests/integration/storage/test_owner_metadata_views.py:1393:28\n     |\n1392 |\n     -     await _canonical_await(\n     -         rt.factory, _canonical_sql(rt.factory, insert_household, commit=True)\n     -     )\n1393 +     await _canonical_await(rt.factory, _canonical_sql(rt.factory, insert_household, commit=True))\n1394 |     subject = await _canonical_await(rt.factory, _accepted_profile(rt, household=foreign))\n--------------------------------------------------------------------------------\n1525 |     subject = await _canonical_await(rt.factory, _accepted_profile(rt, \"k2\"))\n     -     enrollment, template, _ = await _canonical_await(\n     -         rt.factory, _accepted_enrollment(rt, subject)\n     -     )\n1526 +     enrollment, template, _ = await _canonical_await(rt.factory, _accepted_enrollment(rt, subject))\n1527 |     _, extra, _ = await _canonical_await(rt.factory, _accepted_enrollment(rt, subject, offset=1))\n     |\n\n1 file would be reformatted\n"
+  },
+  "ast": {
+    "chunk_id": "db8843",
+    "wall_time_seconds": 0.285654917,
+    "exit_code": 0,
+    "original_token_count": 75,
+    "output": "All 51 neighboring top-level nodes/imports/helpers unchanged\nAll original parameter matrices, assertions, exact read/SQL/seed/revoke/commit/exception/decoder call expressions retained\nAll eight tables/order and SELECT-all snapshot calls retained; nested tuples eagerly materialize inside callback\n"
+  }
+}

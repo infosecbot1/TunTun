@@ -1,0 +1,12 @@
+c7b7340c6650d3c7c350817dfe80cf7ed71e83a64a06405d415174995d2e0cf3  apps/core/src/tuntun_core/services/search/status_lifecycle.py
+c7b7340c6650d3c7c350817dfe80cf7ed71e83a64a06405d415174995d2e0cf3  .superpowers/sdd/search-status-dependency-direction-task-before/apps/core/src/tuntun_core/services/search/status_lifecycle.py
+1362c0a48437705f81420f73b2054f54eb819ae732ce69f8c22f979db29271b3  apps/core/src/tuntun_core/adapters/sqlcipher/search_status_repository.py
+1362c0a48437705f81420f73b2054f54eb819ae732ce69f8c22f979db29271b3  .superpowers/sdd/search-status-dependency-direction-task-before/apps/core/src/tuntun_core/adapters/sqlcipher/search_status_repository.py
+d8fa3310b92fa1785573db101a824bfe56fc5f43b8c557b28bb8df63884efb0c  apps/core/src/tuntun_core/services/search/two_pass.py
+d8fa3310b92fa1785573db101a824bfe56fc5f43b8c557b28bb8df63884efb0c  .superpowers/sdd/search-status-dependency-direction-task-before/apps/core/src/tuntun_core/services/search/two_pass.py
+4eaff023429968e3dd4f11b4f9e8c18f664c97addbf66fb56d088d73a73f7c46  apps/core/src/tuntun_core/services/search/workflow.py
+4eaff023429968e3dd4f11b4f9e8c18f664c97addbf66fb56d088d73a73f7c46  .superpowers/sdd/search-status-dependency-direction-task-before/apps/core/src/tuntun_core/services/search/workflow.py
+e11ce85cc40d1a169f9a3d00436aa4f75131d077c59c947920ce810602a3aa3e  apps/core/src/tuntun_core/services/search/status_writes.py
+e11ce85cc40d1a169f9a3d00436aa4f75131d077c59c947920ce810602a3aa3e  .superpowers/sdd/search-status-dependency-direction-task-before/apps/core/src/tuntun_core/services/search/status_writes.py
+91ff4fbc4f9a0663a0cf7b35d85b911a04b109fc4873717f5b6224086f4a901f  tests/unit/search/test_status_lifecycle.py
+91ff4fbc4f9a0663a0cf7b35d85b911a04b109fc4873717f5b6224086f4a901f  .superpowers/sdd/search-status-dependency-direction-task-before/tests/unit/search/test_status_lifecycle.py

@@ -1,0 +1,227 @@
+[
+  {
+    "exec_command": {
+      "cmd": "bounded() {\n  .venv/bin/python -c '\nimport os, signal, subprocess, sys\ndef interrupted(signum, frame):\n    raise KeyboardInterrupt\nsignal.signal(signal.SIGTERM, interrupted)\nchild_env = dict(os.environ, TMPDIR=\"/private/tmp\", PYTHONDONTWRITEBYTECODE=\"1\")\nchild = subprocess.Popen(sys.argv[1:], start_new_session=True, env=child_env)\ntry:\n    result = child.wait(timeout=180)\nexcept BaseException:\n    try:\n        os.killpg(child.pid, signal.SIGKILL)\n    except ProcessLookupError:\n        pass\n    child.wait(timeout=10)\n    raise\nraise SystemExit(result)\n' \"$@\"\n}\n\nbounded .venv/bin/pytest -p no:cacheprovider -q tests/integration/budget/test_core_process_lease_identity.py",
+      "workdir": "/Users/smishra9/Applications/funProj/Projec_TunTun/Project_TunTun/.worktrees/live-cloud-production-composition",
+      "yield_time_ms": 1000,
+      "max_output_tokens": 6000
+    },
+    "result": {
+      "chunk_id": "87b4a8",
+      "wall_time_seconds": 1.000497125,
+      "session_id": 33600,
+      "original_token_count": 0,
+      "output": ""
+    }
+  },
+  {
+    "write_stdin": {
+      "session_id": 33600,
+      "chars": "",
+      "yield_time_ms": 1000,
+      "max_output_tokens": 6000
+    },
+    "result": {
+      "chunk_id": "d059e9",
+      "wall_time_seconds": 0.089087708,
+      "exit_code": 0,
+      "original_token_count": 205,
+      "output": "................                                                         [100%]\n=============================== warnings summary ===============================\n.venv/lib/python3.12/site-packages/langgraph/checkpoint/base/__init__.py:17\n  /Users/smishra9/Applications/funProj/Projec_TunTun/Project_TunTun/.worktrees/live-cloud-production-composition/.venv/lib/python3.12/site-packages/langgraph/checkpoint/base/__init__.py:17: LangChainPendingDeprecationWarning: The default value of `allowed_objects` will change in a future version. Pass an explicit value (e.g., allowed_objects='messages' or allowed_objects='core') to suppress this warning.\n    from langgraph.checkpoint.serde.jsonplus import JsonPlusSerializer\n\n-- Docs: https://docs.pytest.org/en/stable/how-to/capture-warnings.html\n16 passed, 1 warning in 0.39s\n"
+    }
+  },
+  {
+    "exec_command": {
+      "cmd": "bounded() {\n  .venv/bin/python -c '\nimport os, signal, subprocess, sys\ndef interrupted(signum, frame):\n    raise KeyboardInterrupt\nsignal.signal(signal.SIGTERM, interrupted)\nchild_env = dict(os.environ, TMPDIR=\"/private/tmp\", PYTHONDONTWRITEBYTECODE=\"1\")\nchild = subprocess.Popen(sys.argv[1:], start_new_session=True, env=child_env)\ntry:\n    result = child.wait(timeout=180)\nexcept BaseException:\n    try:\n        os.killpg(child.pid, signal.SIGKILL)\n    except ProcessLookupError:\n        pass\n    child.wait(timeout=10)\n    raise\nraise SystemExit(result)\n' \"$@\"\n}\n\nbounded .venv/bin/pytest -p no:cacheprovider -q tests/integration/budget/test_expiry_reconciliation.py::test_competing_core_process_lease_blocks_before_recovery \\\ntests/integration/budget/test_expiry_reconciliation.py::test_core_process_lease_rejects_unsafe_parent_mode \\\ntests/integration/budget/test_expiry_reconciliation.py::test_core_process_lease_rejects_unsafe_existing_lock_file_mode \\\ntests/integration/budget/test_expiry_reconciliation.py::test_core_process_lease_rejects_symlink_lock_file \\\ntests/integration/budget/test_expiry_reconciliation.py::test_failed_start_cleanup_uses_task_fallback_and_releases_process_lease \\\ntests/integration/budget/test_expiry_reconciliation.py::test_cancelled_start_cleanup_uses_task_fallback_and_observes_startup_work \\\ntests/integration/budget/test_expiry_reconciliation.py::test_stop_cleanup_uses_task_fallback_to_join_live_start_before_lease_release \\\ntests/integration/budget/test_expiry_reconciliation.py::test_stop_cleanup_uses_task_fallback_to_join_live_worker_before_lease_release \\\ntests/integration/budget/test_expiry_reconciliation.py::test_cleanup_task_construction_failure_fails_closed_without_coroutine_warning",
+      "workdir": "/Users/smishra9/Applications/funProj/Projec_TunTun/Project_TunTun/.worktrees/live-cloud-production-composition",
+      "yield_time_ms": 1000,
+      "max_output_tokens": 6000
+    },
+    "result": {
+      "chunk_id": "34d549",
+      "wall_time_seconds": 1.000905375,
+      "session_id": 86775,
+      "original_token_count": 0,
+      "output": ""
+    }
+  },
+  {
+    "write_stdin": {
+      "session_id": 86775,
+      "chars": "",
+      "yield_time_ms": 1000,
+      "max_output_tokens": 6000
+    },
+    "result": {
+      "chunk_id": "cbbc99",
+      "wall_time_seconds": 0.00000825,
+      "exit_code": 0,
+      "original_token_count": 303,
+      "output": ".........                                                                [100%]\n=============================== warnings summary ===============================\n.venv/lib/python3.12/site-packages/langgraph/checkpoint/base/__init__.py:17\n  /Users/smishra9/Applications/funProj/Projec_TunTun/Project_TunTun/.worktrees/live-cloud-production-composition/.venv/lib/python3.12/site-packages/langgraph/checkpoint/base/__init__.py:17: LangChainPendingDeprecationWarning: The default value of `allowed_objects` will change in a future version. Pass an explicit value (e.g., allowed_objects='messages' or allowed_objects='core') to suppress this warning.\n    from langgraph.checkpoint.serde.jsonplus import JsonPlusSerializer\n\n.venv/lib/python3.12/site-packages/_pytest/config/__init__.py:833\n  /Users/smishra9/Applications/funProj/Projec_TunTun/Project_TunTun/.worktrees/live-cloud-production-composition/.venv/lib/python3.12/site-packages/_pytest/config/__init__.py:833: PytestAssertRewriteWarning: Module already imported so cannot be rewritten; tests.fixtures.provider_routes\n    self.import_plugin(import_spec)\n\n-- Docs: https://docs.pytest.org/en/stable/how-to/capture-warnings.html\n9 passed, 2 warnings in 0.21s\n"
+    }
+  },
+  {
+    "exec_command": {
+      "cmd": "bounded() {\n  .venv/bin/python -c '\nimport os, signal, subprocess, sys\ndef interrupted(signum, frame):\n    raise KeyboardInterrupt\nsignal.signal(signal.SIGTERM, interrupted)\nchild_env = dict(os.environ, TMPDIR=\"/private/tmp\", PYTHONDONTWRITEBYTECODE=\"1\")\nchild = subprocess.Popen(sys.argv[1:], start_new_session=True, env=child_env)\ntry:\n    result = child.wait(timeout=180)\nexcept BaseException:\n    try:\n        os.killpg(child.pid, signal.SIGKILL)\n    except ProcessLookupError:\n        pass\n    child.wait(timeout=10)\n    raise\nraise SystemExit(result)\n' \"$@\"\n}\n\nbounded .venv/bin/ruff check apps/core/src/tuntun_core/bootstrap/lifecycle.py tests/integration/budget/test_core_process_lease_identity.py",
+      "workdir": "/Users/smishra9/Applications/funProj/Projec_TunTun/Project_TunTun/.worktrees/live-cloud-production-composition",
+      "yield_time_ms": 1000,
+      "max_output_tokens": 6000
+    },
+    "result": {
+      "chunk_id": "299115",
+      "wall_time_seconds": 0.33459375,
+      "exit_code": 1,
+      "original_token_count": 204,
+      "output": "SIM105 Use `contextlib.suppress(BaseException)` instead of `try`-`except`-`pass`\n   --> apps/core/src/tuntun_core/bootstrap/lifecycle.py:146:21\n    |\n144 |                       registration.stage = \"release_failed\"\n145 |                       registration.failure = close_error\n146 | /                     try:\n147 | |                         primary.add_note(\"core_process_lease_acquire_close_unresolved\")\n148 | |                     except BaseException:\n149 | |                         # Diagnostic allocation cannot replace the primary.\n150 | |                         pass\n    | |____________________________^\n151 |                   else:\n152 |                       registration.stage = \"released\"\n    |\nhelp: Replace `try`-`except`-`pass` with `with contextlib.suppress(BaseException): ...`\n\nFound 1 error.\n"
+    }
+  },
+  {
+    "exec_command": {
+      "cmd": "bounded() {\n  .venv/bin/python -c '\nimport os, signal, subprocess, sys\ndef interrupted(signum, frame):\n    raise KeyboardInterrupt\nsignal.signal(signal.SIGTERM, interrupted)\nchild_env = dict(os.environ, TMPDIR=\"/private/tmp\", PYTHONDONTWRITEBYTECODE=\"1\")\nchild = subprocess.Popen(sys.argv[1:], start_new_session=True, env=child_env)\ntry:\n    result = child.wait(timeout=180)\nexcept BaseException:\n    try:\n        os.killpg(child.pid, signal.SIGKILL)\n    except ProcessLookupError:\n        pass\n    child.wait(timeout=10)\n    raise\nraise SystemExit(result)\n' \"$@\"\n}\n\nbounded .venv/bin/ruff format --check apps/core/src/tuntun_core/bootstrap/lifecycle.py tests/integration/budget/test_core_process_lease_identity.py",
+      "workdir": "/Users/smishra9/Applications/funProj/Projec_TunTun/Project_TunTun/.worktrees/live-cloud-production-composition",
+      "yield_time_ms": 1000,
+      "max_output_tokens": 6000
+    },
+    "result": {
+      "chunk_id": "74c0dc",
+      "wall_time_seconds": 0.182109333,
+      "exit_code": 1,
+      "original_token_count": 470,
+      "output": "unformatted: File would be reformatted\n   --> apps/core/src/tuntun_core/bootstrap/lifecycle.py:37:27\n    |\n36  |\n    - _CoreLeaseStage = Literal[\n    -     \"opening\", \"held\", \"invalid\", \"releasing\", \"released\", \"release_failed\"\n    - ]\n37  + _CoreLeaseStage = Literal[\"opening\", \"held\", \"invalid\", \"releasing\", \"released\", \"release_failed\"]\n38  | _CoreFileIdentity = tuple[int, int, int, int]\n--------------------------------------------------------------------------------\n156 |     def _registered_original(self) -> _CoreLeaseRegistration:\n    -         registration = (\n    -             _CORE_PROCESS_LEASES.get(self) if type(self) is CoreProcessLease else None\n    -         )\n157 +         registration = _CORE_PROCESS_LEASES.get(self) if type(self) is CoreProcessLease else None\n158 |         if registration is None or registration.process_id != os.getpid():\n--------------------------------------------------------------------------------\n175 |         if (observed[0], observed[1], stat.S_IFMT(observed[3])) != (\n    -             expected[0], expected[1], stat.S_IFMT(expected[3])\n176 +             expected[0],\n177 +             expected[1],\n178 +             stat.S_IFMT(expected[3]),\n179 |         ):\n--------------------------------------------------------------------------------\n194 |                     != registration.parent_identity\n    -                     or _core_file_identity(registration.path.lstat())\n    -                     != registration.file_identity\n195 +                     or _core_file_identity(registration.path.lstat()) != registration.file_identity\n196 |                     or registration.file_identity[2] != os.geteuid()\n--------------------------------------------------------------------------------\n242 |\n243 +\n244 | class DataLifecycleStartupReconcilerPort(Protocol):\n    |\n\n1 file would be reformatted, 1 file already formatted\n"
+    }
+  },
+  {
+    "exec_command": {
+      "cmd": "bounded() {\n  .venv/bin/python -c '\nimport os, signal, subprocess, sys\ndef interrupted(signum, frame):\n    raise KeyboardInterrupt\nsignal.signal(signal.SIGTERM, interrupted)\nchild_env = dict(os.environ, TMPDIR=\"/private/tmp\", PYTHONDONTWRITEBYTECODE=\"1\")\nchild = subprocess.Popen(sys.argv[1:], start_new_session=True, env=child_env)\ntry:\n    result = child.wait(timeout=180)\nexcept BaseException:\n    try:\n        os.killpg(child.pid, signal.SIGKILL)\n    except ProcessLookupError:\n        pass\n    child.wait(timeout=10)\n    raise\nraise SystemExit(result)\n' \"$@\"\n}\n\nbounded .venv/bin/mypy --strict --no-incremental --cache-dir=/dev/null apps/core/src/tuntun_core/bootstrap/lifecycle.py",
+      "workdir": "/Users/smishra9/Applications/funProj/Projec_TunTun/Project_TunTun/.worktrees/live-cloud-production-composition",
+      "yield_time_ms": 1000,
+      "max_output_tokens": 6000
+    },
+    "result": {
+      "chunk_id": "cb47f8",
+      "wall_time_seconds": 1.0014855,
+      "session_id": 51833,
+      "original_token_count": 0,
+      "output": ""
+    }
+  },
+  {
+    "write_stdin": {
+      "session_id": 51833,
+      "chars": "",
+      "yield_time_ms": 1000,
+      "max_output_tokens": 6000
+    },
+    "result": {
+      "chunk_id": "7b914f",
+      "wall_time_seconds": 5.002427292,
+      "session_id": 51833,
+      "original_token_count": 0,
+      "output": ""
+    }
+  },
+  {
+    "write_stdin": {
+      "session_id": 51833,
+      "chars": "",
+      "yield_time_ms": 1000,
+      "max_output_tokens": 6000
+    },
+    "result": {
+      "chunk_id": "4aece5",
+      "wall_time_seconds": 0.000006167,
+      "exit_code": 0,
+      "original_token_count": 29,
+      "output": "pyproject.toml: note: unused section(s): module = ['LocalAuthentication']\nSuccess: no issues found in 1 source file\n"
+    }
+  },
+  {
+    "exec_command": {
+      "cmd": "bounded() {\n  .venv/bin/python -c '\nimport os, signal, subprocess, sys\ndef interrupted(signum, frame):\n    raise KeyboardInterrupt\nsignal.signal(signal.SIGTERM, interrupted)\nchild_env = dict(os.environ, TMPDIR=\"/private/tmp\", PYTHONDONTWRITEBYTECODE=\"1\")\nchild = subprocess.Popen(sys.argv[1:], start_new_session=True, env=child_env)\ntry:\n    result = child.wait(timeout=180)\nexcept BaseException:\n    try:\n        os.killpg(child.pid, signal.SIGKILL)\n    except ProcessLookupError:\n        pass\n    child.wait(timeout=10)\n    raise\nraise SystemExit(result)\n' \"$@\"\n}\n\nbounded .venv/bin/pytest -p no:cacheprovider -q tests/integration/budget/test_core_process_lease_identity.py tests/integration/budget/test_expiry_reconciliation.py::test_competing_core_process_lease_blocks_before_recovery \\\ntests/integration/budget/test_expiry_reconciliation.py::test_core_process_lease_rejects_unsafe_parent_mode \\\ntests/integration/budget/test_expiry_reconciliation.py::test_core_process_lease_rejects_unsafe_existing_lock_file_mode \\\ntests/integration/budget/test_expiry_reconciliation.py::test_core_process_lease_rejects_symlink_lock_file \\\ntests/integration/budget/test_expiry_reconciliation.py::test_failed_start_cleanup_uses_task_fallback_and_releases_process_lease \\\ntests/integration/budget/test_expiry_reconciliation.py::test_cancelled_start_cleanup_uses_task_fallback_and_observes_startup_work \\\ntests/integration/budget/test_expiry_reconciliation.py::test_stop_cleanup_uses_task_fallback_to_join_live_start_before_lease_release \\\ntests/integration/budget/test_expiry_reconciliation.py::test_stop_cleanup_uses_task_fallback_to_join_live_worker_before_lease_release \\\ntests/integration/budget/test_expiry_reconciliation.py::test_cleanup_task_construction_failure_fails_closed_without_coroutine_warning",
+      "workdir": "/Users/smishra9/Applications/funProj/Projec_TunTun/Project_TunTun/.worktrees/live-cloud-production-composition",
+      "yield_time_ms": 1000,
+      "max_output_tokens": 6000
+    },
+    "result": {
+      "chunk_id": "7be45e",
+      "wall_time_seconds": 1.002055542,
+      "session_id": 72943,
+      "original_token_count": 0,
+      "output": ""
+    }
+  },
+  {
+    "write_stdin": {
+      "session_id": 72943,
+      "chars": "",
+      "yield_time_ms": 1000,
+      "max_output_tokens": 6000
+    },
+    "result": {
+      "chunk_id": "50e595",
+      "wall_time_seconds": 0.29085325,
+      "exit_code": 0,
+      "original_token_count": 303,
+      "output": ".........................                                                [100%]\n=============================== warnings summary ===============================\n.venv/lib/python3.12/site-packages/langgraph/checkpoint/base/__init__.py:17\n  /Users/smishra9/Applications/funProj/Projec_TunTun/Project_TunTun/.worktrees/live-cloud-production-composition/.venv/lib/python3.12/site-packages/langgraph/checkpoint/base/__init__.py:17: LangChainPendingDeprecationWarning: The default value of `allowed_objects` will change in a future version. Pass an explicit value (e.g., allowed_objects='messages' or allowed_objects='core') to suppress this warning.\n    from langgraph.checkpoint.serde.jsonplus import JsonPlusSerializer\n\n.venv/lib/python3.12/site-packages/_pytest/config/__init__.py:833\n  /Users/smishra9/Applications/funProj/Projec_TunTun/Project_TunTun/.worktrees/live-cloud-production-composition/.venv/lib/python3.12/site-packages/_pytest/config/__init__.py:833: PytestAssertRewriteWarning: Module already imported so cannot be rewritten; tests.fixtures.provider_routes\n    self.import_plugin(import_spec)\n\n-- Docs: https://docs.pytest.org/en/stable/how-to/capture-warnings.html\n25 passed, 2 warnings in 0.51s\n"
+    }
+  },
+  {
+    "exec_command": {
+      "cmd": "bounded() {\n  .venv/bin/python -c '\nimport os, signal, subprocess, sys\ndef interrupted(signum, frame):\n    raise KeyboardInterrupt\nsignal.signal(signal.SIGTERM, interrupted)\nchild_env = dict(os.environ, TMPDIR=\"/private/tmp\", PYTHONDONTWRITEBYTECODE=\"1\")\nchild = subprocess.Popen(sys.argv[1:], start_new_session=True, env=child_env)\ntry:\n    result = child.wait(timeout=180)\nexcept BaseException:\n    try:\n        os.killpg(child.pid, signal.SIGKILL)\n    except ProcessLookupError:\n        pass\n    child.wait(timeout=10)\n    raise\nraise SystemExit(result)\n' \"$@\"\n}\n\nbounded .venv/bin/ruff check apps/core/src/tuntun_core/bootstrap/lifecycle.py tests/integration/budget/test_core_process_lease_identity.py",
+      "workdir": "/Users/smishra9/Applications/funProj/Projec_TunTun/Project_TunTun/.worktrees/live-cloud-production-composition",
+      "yield_time_ms": 1000,
+      "max_output_tokens": 6000
+    },
+    "result": {
+      "chunk_id": "a1ae12",
+      "wall_time_seconds": 0.425953083,
+      "exit_code": 0,
+      "original_token_count": 5,
+      "output": "All checks passed!\n"
+    }
+  },
+  {
+    "exec_command": {
+      "cmd": "bounded() {\n  .venv/bin/python -c '\nimport os, signal, subprocess, sys\ndef interrupted(signum, frame):\n    raise KeyboardInterrupt\nsignal.signal(signal.SIGTERM, interrupted)\nchild_env = dict(os.environ, TMPDIR=\"/private/tmp\", PYTHONDONTWRITEBYTECODE=\"1\")\nchild = subprocess.Popen(sys.argv[1:], start_new_session=True, env=child_env)\ntry:\n    result = child.wait(timeout=180)\nexcept BaseException:\n    try:\n        os.killpg(child.pid, signal.SIGKILL)\n    except ProcessLookupError:\n        pass\n    child.wait(timeout=10)\n    raise\nraise SystemExit(result)\n' \"$@\"\n}\n\nbounded .venv/bin/ruff format --check apps/core/src/tuntun_core/bootstrap/lifecycle.py tests/integration/budget/test_core_process_lease_identity.py",
+      "workdir": "/Users/smishra9/Applications/funProj/Projec_TunTun/Project_TunTun/.worktrees/live-cloud-production-composition",
+      "yield_time_ms": 1000,
+      "max_output_tokens": 6000
+    },
+    "result": {
+      "chunk_id": "fd8373",
+      "wall_time_seconds": 0.263721125,
+      "exit_code": 0,
+      "original_token_count": 7,
+      "output": "2 files already formatted\n"
+    }
+  },
+  {
+    "exec_command": {
+      "cmd": "bounded() {\n  .venv/bin/python -c '\nimport os, signal, subprocess, sys\ndef interrupted(signum, frame):\n    raise KeyboardInterrupt\nsignal.signal(signal.SIGTERM, interrupted)\nchild_env = dict(os.environ, TMPDIR=\"/private/tmp\", PYTHONDONTWRITEBYTECODE=\"1\")\nchild = subprocess.Popen(sys.argv[1:], start_new_session=True, env=child_env)\ntry:\n    result = child.wait(timeout=180)\nexcept BaseException:\n    try:\n        os.killpg(child.pid, signal.SIGKILL)\n    except ProcessLookupError:\n        pass\n    child.wait(timeout=10)\n    raise\nraise SystemExit(result)\n' \"$@\"\n}\n\nbounded .venv/bin/mypy --strict --no-incremental --cache-dir=/dev/null apps/core/src/tuntun_core/bootstrap/lifecycle.py",
+      "workdir": "/Users/smishra9/Applications/funProj/Projec_TunTun/Project_TunTun/.worktrees/live-cloud-production-composition",
+      "yield_time_ms": 1000,
+      "max_output_tokens": 6000
+    },
+    "result": {
+      "chunk_id": "1fcd08",
+      "wall_time_seconds": 1.0010625,
+      "session_id": 44802,
+      "original_token_count": 0,
+      "output": ""
+    }
+  },
+  {
+    "write_stdin": {
+      "session_id": 44802,
+      "chars": "",
+      "yield_time_ms": 1000,
+      "max_output_tokens": 6000
+    },
+    "result": {
+      "chunk_id": "978e6c",
+      "wall_time_seconds": 3.110310959,
+      "exit_code": 0,
+      "original_token_count": 29,
+      "output": "pyproject.toml: note: unused section(s): module = ['LocalAuthentication']\nSuccess: no issues found in 1 source file\n"
+    }
+  }
+]

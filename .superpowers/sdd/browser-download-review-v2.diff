@@ -1,0 +1,2829 @@
+# Browser download review v2
+
+Uncommitted delta against pre-turn snapshots. Includes both lifecycle review repairs; prior profile contract edits excluded. HEAD remains f779ee8.
+
+diff --git a/private/tmp/tuntun-browser-download-before.gPZp3z/client.ts b/apps/admin/src/api/client.ts
+index e6406d7..5c0737b 100644
+--- a/private/tmp/tuntun-browser-download-before.gPZp3z/client.ts
++++ b/apps/admin/src/api/client.ts
+@@ -1,51 +1,55 @@
+ import {parseCanonicalJson} from "./bounded-json";
+ import type {components, paths} from "./generated/admin-v1";
+ 
+ const MAX_RESPONSE_BYTES = 1024 * 1024;
+ const MAX_PROOF_BODY_BYTES = 1024 * 1024;
+-const MAX_DOWNLOAD_BYTES = 1024 * 1024;
++const MAX_DOWNLOAD_BYTES = 512 * 1024 * 1024;
+ const MAX_PROOF_URL_BYTES = 8 * 1024;
+ const DEFAULT_REQUEST_TIMEOUT_MS = 10_000;
+ const MIN_REQUEST_TIMEOUT_MS = 100;
+ const MAX_REQUEST_TIMEOUT_MS = 30_000;
++const DEFAULT_DOWNLOAD_TIMEOUT_MS = 600_000;
++const MIN_DOWNLOAD_TIMEOUT_MS = 100;
++const MAX_DOWNLOAD_TIMEOUT_MS = 600_000;
+ const REQUEST_TIMEOUT_MESSAGE = "request timed out; session is cleared";
++const DOWNLOAD_TIMEOUT_MESSAGE = "download timed out; session is cleared";
+ const OPAQUE_VALUE = /^[\x21-\x7e]{43,512}$/;
+ const UUID_VALUE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/;
+ const VISIBLE_ASCII = /^[\x21-\x7e]+$/;
+ const ONE_TIME_TOKEN_VALUE = /^[A-Za-z0-9_-]{32,512}$/;
+ 
+ const DOWNLOAD_ACCEPT_HEADER = "application/json, application/octet-stream";
+ 
+ export const STEP_UP_PROTOCOL_PATHS = [
+   "/api/v1/auth/step-up/confirmation",
+   "/api/v1/auth/step-up/pin",
+   "/api/v1/auth/step-up/passkey/options",
+   "/api/v1/auth/step-up/passkey/verify",
+ ] as const;
+ 
+ export type StepUpProtocolPath = (typeof STEP_UP_PROTOCOL_PATHS)[number];
+ 
+ export const LOGOUT_PROTOCOL_PATH = "/api/v1/auth/logout" as const;
+ 
+ export type LogoutProtocolPath = typeof LOGOUT_PROTOCOL_PATH;
+ 
+ const STEP_UP_PROTOCOL_PATH_SET: ReadonlySet<string> = new Set(STEP_UP_PROTOCOL_PATHS);
+ 
+ const OWNER_JSON_GET_PATHS = [
+   "/api/v1/capabilities",
+   "/api/v1/credentials/passkeys",
+   "/api/v1/overview",
+   "/api/v1/profiles",
+   "/api/v1/profiles/{profile_id}",
+   "/api/v1/profiles/{profile_id}/consents",
+   "/api/v1/identity/enrollments/{enrollment_id}",
+   "/api/v1/memories",
+   "/api/v1/memories/{memory_id}",
+   "/api/v1/approvals",
+   "/api/v1/providers",
+   "/api/v1/budget",
+   "/api/v1/reachy",
+   "/api/v1/offline",
+   "/api/v1/privacy",
+   "/api/v1/access",
+   "/api/v1/audit",
+@@ -782,86 +786,92 @@ const SERVER_AUTHORITY_FIELDS = new Set([
+   "pricing_version",
+   "privacy_generation",
+   "profile_version",
+   "proposal_id",
+   "provider_generation",
+   "provider_review_version",
+   "registered_asset_id",
+   "resource_id",
+   "resource_scope",
+   "session_id",
+   "session_version",
+   "subject_id",
+   "target_profile_class",
+   "turn_id",
+ ]);
+ 
+ export type OwnerApiMethod = "DELETE" | "GET" | "PATCH" | "POST" | "PUT";
+ 
+ export type LoopbackProofInput = Readonly<{
+   token: string;
+   proofNonce: string;
+   method: OwnerApiMethod;
+   url: string;
+   body: Uint8Array;
+ }>;
+ 
+ export type LoopbackTransportRequest = Readonly<{
+   method: OwnerApiMethod;
+   url: string;
+   headers: Readonly<Record<string, string>>;
+   body: Uint8Array;
+   signal: AbortSignal;
+   credentials: "include" | "omit";
+   redirect: "error";
+   cache: "no-store";
+   referrerPolicy: "no-referrer";
+ }>;
+ 
+ export type StepUpRequired = Readonly<GeneratedStepUpRequired>;
+ export type OwnerClientAccessMode = "lan_https" | "loopback";
++export type OwnerDownloadArtifact = Readonly<{
++  bytes: Uint8Array;
++  filename: string;
++  mediaType: "application/json" | "application/octet-stream";
++}>;
+ 
+ type CommonTuntunClientOptions = Readonly<{
+   baseOrigin: string;
+   transport: (request: LoopbackTransportRequest) => Promise<Response>;
+   idempotencyKey?: () => string;
+   requestTimeoutMs?: number;
++  downloadTimeoutMs?: number;
+ }>;
+ 
+ export type LoopbackTuntunClientOptions = CommonTuntunClientOptions &
+   Readonly<{
+     accessMode?: "loopback";
+     token: string;
+     proofNonce: string;
+     signProof: (input: LoopbackProofInput) => Promise<string>;
+     csrfToken?: never;
+   }>;
+ 
+ export type LanHttpsTuntunClientOptions = CommonTuntunClientOptions &
+   Readonly<{
+     accessMode: "lan_https";
+     csrfToken: string;
+     token?: never;
+     proofNonce?: never;
+     signProof?: never;
+   }>;
+ 
+ export type TuntunClientOptions = LoopbackTuntunClientOptions | LanHttpsTuntunClientOptions;
+ 
+ type LoopbackAuthState = Readonly<{
+   mode: "loopback";
+   token: string;
+   proofNonce: string;
+   signProof: (input: LoopbackProofInput) => Promise<string>;
+ }>;
+ 
+ type LanHttpsAuthState = Readonly<{
+   mode: "lan_https";
+   csrfToken: string;
+ }>;
+ 
+ type OwnerAuthState = LanHttpsAuthState | LoopbackAuthState;
+ 
+ type RequestDeadline = Readonly<{
+   signal: AbortSignal;
+   promise: Promise<never>;
+   error: TuntunClientProtocolError;
+@@ -878,301 +888,461 @@ type RuntimeRequestOptions = Readonly<{
+ }>;
+ 
+ type MutationFirstResponse<T> =
+   | Readonly<{kind: "success"; value: T}>
+   | Readonly<{kind: "step_up"; required: StepUpRequired}>;
+ 
+ export class TuntunClientProtocolError extends Error {
+   constructor(message: string) {
+     super(message);
+     this.name = "TuntunClientProtocolError";
+   }
+ }
+ 
+ export class TuntunHttpError extends Error {
+   readonly status: number;
+   readonly code: string | null;
+ 
+   constructor(status: number, code: string | null) {
+     super(`Tuntun request failed with status ${status}`);
+     this.name = "TuntunHttpError";
+     this.status = status;
+     this.code = code;
+   }
+ }
+ 
+ export function classifyOwnerBaseOrigin(value: string): OwnerClientAccessMode {
+   try {
+     requireLoopbackOrigin(value);
+     return "loopback";
+   } catch {
+     requireLanHttpsOrigin(value);
+     return "lan_https";
+   }
+ }
+ 
+ export class TuntunClient {
+   readonly #baseOrigin: string;
+   readonly #transport: (request: LoopbackTransportRequest) => Promise<Response>;
+   readonly #idempotencyKey: () => string;
+   readonly #requestTimeoutMs: number;
++  readonly #downloadTimeoutMs: number;
+   #auth: OwnerAuthState | null;
+   #generation = 0;
+   #requestTail: Promise<void> = Promise.resolve();
++  #downloadTail: Promise<void> = Promise.resolve();
++  #downloadQueueDepth = 0;
++  readonly #activeDownloadControllers = new Set<AbortController>();
++  readonly #downloadControllersWithHeaders = new Set<AbortController>();
++  #logoutPending = false;
+ 
+   constructor(options: TuntunClientOptions) {
+     const accessMode = options.accessMode ?? "loopback";
+     this.#baseOrigin =
+       accessMode === "lan_https"
+         ? requireLanHttpsOrigin(options.baseOrigin)
+         : requireLoopbackOrigin(options.baseOrigin);
+     if (typeof options.transport !== "function") {
+       throw new TypeError("owner client transport must be callable");
+     }
+     if (options.accessMode === "lan_https") {
+       this.#auth = {
+         mode: "lan_https",
+         csrfToken: requireOpaqueValue(options.csrfToken, "CSRF token"),
+       };
+     } else {
+       if (typeof options.signProof !== "function") {
+         throw new TypeError("loopback proof signer must be callable");
+       }
+       this.#auth = {
+         mode: "loopback",
+         proofNonce: requireOpaqueValue(options.proofNonce, "proof nonce"),
+         signProof: options.signProof,
+         token: requireOpaqueValue(options.token, "loopback token"),
+       };
+     }
+     if (options.idempotencyKey !== undefined && typeof options.idempotencyKey !== "function") {
+       throw new TypeError("idempotency key factory must be callable");
+     }
+     this.#transport = options.transport;
+     this.#idempotencyKey = options.idempotencyKey ?? (() => crypto.randomUUID());
+     this.#requestTimeoutMs = requireRequestTimeoutMs(options.requestTimeoutMs);
++    this.#downloadTimeoutMs = requireDownloadTimeoutMs(options.downloadTimeoutMs);
+   }
+ 
+   read<P extends OwnerJsonReadPath>(
+     path: P,
+     options?: RequestOptions<OperationFor<P, "GET">>,
+   ): Promise<OwnerReadResponse<P>> {
+     return this.request("GET", path, options);
+   }
+ 
+   raw<P extends OwnerRawGetPath>(
+     method: "GET",
+     path: P,
+     options?: RequestOptions<OperationFor<P, "GET">> & {lastEventId?: string},
+   ): Promise<Response>;
+   raw(
+     method: OwnerApiMethod,
+     routeTemplate: string,
+     options?: RuntimeRequestOptions,
+   ): Promise<Response> {
+     if (!isOwnerApiMethod(method)) {
+       throw new TuntunClientProtocolError("owner API method is not allowed");
+     }
+     if (method !== "GET") {
+       throw new TuntunClientProtocolError("raw requests are read-only");
+     }
+     if (!OWNER_RAW_GET_PATH_SET.has(routeTemplate)) {
+       throw new TuntunClientProtocolError("raw GET route is not allowed");
+     }
+     const runtimeOptions = requireRuntimeOptions(options);
+     if (hasOwn(runtimeOptions, "body")) {
+       throw new TuntunClientProtocolError("raw requests are bodyless");
+     }
+     const path = materializeOwnerApiPath(routeTemplate, runtimeOptions);
+     const lastEventId = runtimeOptions.lastEventId;
+     return this.#sendParsed(method, path, undefined, {
+       Accept: rawAcceptHeaderFor(routeTemplate),
+       ...(lastEventId === undefined
+         ? {}
+         : {"Last-Event-ID": requireSseEventId(lastEventId, "last event id")}),
+     }, async (response, signal) => {
+       await requireGeneratedSuccessResponse(response, signal, 200, "text/event-stream");
+       return response;
+     });
+   }
+ 
+   download<P extends OwnerDownloadPath>(
+     path: P,
+     options: RequestOptions<OperationFor<P, "GET">>,
+   ): Promise<Uint8Array> {
++    return this.downloadArtifact(path, options).then(({bytes}) => bytes);
++  }
++
++  downloadArtifact<P extends OwnerDownloadPath>(
++    path: P,
++    options: RequestOptions<OperationFor<P, "GET">>,
++  ): Promise<OwnerDownloadArtifact> {
+     if (!OWNER_DOWNLOAD_PATH_SET.has(path)) {
+       throw new TuntunClientProtocolError("download route is not allowed");
+     }
+     const runtimeOptions = requireRuntimeOptions(options);
+     if (hasOwn(runtimeOptions, "body")) {
+       throw new TuntunClientProtocolError("download requests are bodyless");
+     }
+     if (hasOwn(runtimeOptions, "lastEventId")) {
+       throw new TuntunClientProtocolError("SSE resume is only allowed for event streams");
+     }
+     const materializedPath = materializeOwnerApiPath(path, runtimeOptions);
+-    return this.#sendParsed("GET", materializedPath, undefined, {
+-      Accept: DOWNLOAD_ACCEPT_HEADER,
+-    }, async (response, signal) => {
+-      await requireGeneratedSuccessResponse(response, signal, 200, DOWNLOAD_RESPONSE_MEDIA_TYPES);
+-      return readBoundedBytes(response, signal, MAX_DOWNLOAD_BYTES, "download");
+-    });
++    const url = requireOwnerApiUrl(this.#baseOrigin, materializedPath);
++    const bodyBytes = new Uint8Array();
++    requireProofMaterialBounds(url, bodyBytes);
++    const headers = requireAdditionalHeaders({Accept: DOWNLOAD_ACCEPT_HEADER});
++    return this.#enqueueDownloadOperation(() =>
++      this.#logoutPending
++        ? Promise.reject(new TuntunClientProtocolError("owner logout is pending"))
++        : this.#downloadArtifactOnce(url, bodyBytes, headers),
++    );
+   }
+ 
+   request<P extends OwnerJsonReadPath>(
+     method: "GET",
+     path: P,
+     options?: RequestOptions<OperationFor<P, "GET">>,
+   ): Promise<OwnerRequestResponse<"GET", P>>;
+   request<P extends StepUpProtocolPath>(
+     method: "POST",
+     path: P,
+     options: RequestOptions<OperationFor<P, "POST">>,
+   ): Promise<OwnerRequestResponse<"POST", P>>;
+   async request(
+     method: OwnerApiMethod,
+     routeTemplate: string,
+     options?: RuntimeRequestOptions,
+   ): Promise<unknown> {
+     if (!isOwnerApiMethod(method)) {
+       throw new TuntunClientProtocolError("owner API method is not allowed");
+     }
+     const runtimeOptions = requireRuntimeOptions(options);
+     if (method === "GET") {
+       if (!OWNER_JSON_GET_PATH_SET.has(routeTemplate)) {
+         throw new TuntunClientProtocolError("owner API route is not registered");
+       }
+       if (hasOwn(runtimeOptions, "body")) {
+         throw new TuntunClientProtocolError("read requests are bodyless GET");
+       }
+       if (hasOwn(runtimeOptions, "lastEventId")) {
+         throw new TuntunClientProtocolError("SSE resume is only allowed for event streams");
+       }
+       const path = materializeOwnerApiPath(routeTemplate, runtimeOptions);
+       return this.#sendParsed(method, path, undefined, {}, async (response, signal) => {
+         await requireGeneratedSuccessResponse(response, signal, 200, "application/json");
+         return parseSuccess<unknown>(response, signal);
+       });
+     }
+     if (method === "POST") {
+       if (!isStepUpProtocolPath(routeTemplate)) {
+         throw new TuntunClientProtocolError("protocol POST route is not allowed");
+       }
+       if (!hasOwn(runtimeOptions, "body")) {
+         throw new TuntunClientProtocolError("protocol POST requests require a body");
+       }
+       if (hasOwn(runtimeOptions, "lastEventId")) {
+         throw new TuntunClientProtocolError("SSE resume is only allowed for event streams");
+       }
+       const body = runtimeOptions.body;
+       if (!isPlainObject(body)) {
+         throw new TuntunClientProtocolError("protocol POST body must be a JSON object");
+       }
+       requireNoServerAuthority(body);
+       requireGeneratedBody(
+         STEP_UP_PROTOCOL_BODY_SPECS[`POST ${routeTemplate}` as RegisteredStepUpRouteKey],
+         body,
+       );
+       const path = materializeOwnerApiPath(routeTemplate, runtimeOptions);
+       return this.#sendParsed(method, path, body, {}, async (response, signal) => {
+         await requireGeneratedSuccessResponse(response, signal, 200, "application/json");
+         return parseSuccess<unknown>(response, signal);
+       });
+     }
+     if (hasOwn(runtimeOptions, "body")) {
+       throw new TuntunClientProtocolError("read requests are bodyless GET");
+     }
+     throw new TuntunClientProtocolError("read requests are bodyless GET");
+   }
+ 
+   async logout(): Promise<void> {
++    this.#logoutPending = true;
++    const hasHeaderPendingDownload = Array.from(this.#activeDownloadControllers).some(
++      (controller) => !this.#downloadControllersWithHeaders.has(controller),
++    );
++    if (hasHeaderPendingDownload) {
++      this.clear();
++    } else {
++      this.#abortActiveDownloads(
++        new TuntunClientProtocolError("download cancelled for logout"),
++      );
++    }
+     try {
+       await this.#sendParsed(
+         "POST",
+         LOGOUT_PROTOCOL_PATH,
+         undefined,
+         {},
+         requireLogoutNoContent,
+       );
+     } finally {
+       this.clear();
+     }
+   }
+ 
+   #sendParsed<T>(
+     method: OwnerApiMethod,
+     path: string,
+     body: unknown,
+     additionalHeaders: Readonly<Record<string, string>>,
+     handler: ResponseHandler<T>,
+   ): Promise<T> {
+     const url = requireOwnerApiUrl(this.#baseOrigin, path);
+     const bodyBytes = body === undefined ? new Uint8Array() : encodeUtf8(canonicalJson(body));
+     requireProofMaterialBounds(url, bodyBytes);
+     const headers = requireAdditionalHeaders(additionalHeaders);
+     return this.#enqueueRequest(async (deadline) => {
+       const response = await this.#rawOnceWithinDeadline(
+         method,
+         url,
+         bodyBytes,
+         body !== undefined,
+         headers,
+         deadline.signal,
+       );
+       return handler(response, deadline.signal);
+     });
+   }
+ 
+   #enqueueRequest<T>(
+     operation: (deadline: RequestDeadline) => Promise<T>,
+   ): Promise<T> {
+-    const run = this.#requestTail.then(
+-      () => this.#runWithDeadline(operation),
+-      () => this.#runWithDeadline(operation),
+-    );
++    return this.#enqueueOperation(() => this.#runWithDeadline(operation));
++  }
++
++  #enqueueOperation<T>(operation: () => Promise<T>): Promise<T> {
++    const run = this.#requestTail.then(operation, operation);
+     this.#requestTail = run.then(
+       () => undefined,
+       () => undefined,
+     );
+     return run;
+   }
+ 
++  #enqueueDownloadOperation<T>(operation: () => Promise<T>): Promise<T> {
++    this.#downloadQueueDepth += 1;
++    const run =
++      this.#downloadQueueDepth === 1
++        ? operation()
++        : this.#downloadTail.then(operation, operation);
++    this.#downloadTail = run.then(
++      () => undefined,
++      () => undefined,
++    ).then(() => {
++      this.#downloadQueueDepth -= 1;
++    });
++    return run;
++  }
++
++  async #downloadArtifactOnce(
++    url: string,
++    bodyBytes: Uint8Array,
++    headers: Readonly<Record<string, string>>,
++  ): Promise<OwnerDownloadArtifact> {
++    if (this.#auth === null) {
++      throw new TuntunClientProtocolError("owner session is cleared");
++    }
++    const controller = new AbortController();
++    const generation = this.#generation;
++    this.#activeDownloadControllers.add(controller);
++    let response: Response | undefined;
++    let completed = false;
++    let deadline: RequestDeadline | undefined;
++    try {
++      const headerOperation = this.#enqueueOperation(() =>
++        this.#downloadHeadersOnce(url, bodyBytes, headers, controller),
++      );
++      const headerResult = await waitForSignalAbort(
++        headerOperation.then((result) => {
++          if (controller.signal.aborted) {
++            cancelResponseBodyWithoutWaiting(result.response, controller.signal.reason);
++            throw requestDeadlineError(controller.signal);
++          }
++          return result;
++        }),
++        controller.signal,
++      );
++      response = headerResult.response;
++      deadline = createRequestDeadline(
++        this.#downloadTimeoutMs,
++        controller,
++        DOWNLOAD_TIMEOUT_MESSAGE,
++      );
++      const bytes = await Promise.race([
++        readBoundedBytes(response, controller.signal, MAX_DOWNLOAD_BYTES, "download"),
++        deadline.promise,
++      ]);
++      if (controller.signal.aborted) {
++        throw requestDeadlineError(controller.signal);
++      }
++      if (generation !== this.#generation) {
++        throw new TuntunClientProtocolError("session was cleared during download");
++      }
++      completed = true;
++      return {...headerResult.metadata, bytes};
++    } catch (error) {
++      if (deadline?.timedOut() === true) {
++        this.clear();
++        throw deadline.error;
++      }
++      throw error;
++    } finally {
++      deadline?.clear();
++      this.#activeDownloadControllers.delete(controller);
++      this.#downloadControllersWithHeaders.delete(controller);
++      if (response !== undefined && !completed) {
++        cancelResponseBodyWithoutWaiting(response, controller.signal.reason);
++      }
++    }
++  }
++
++  async #downloadHeadersOnce(
++    url: string,
++    bodyBytes: Uint8Array,
++    headers: Readonly<Record<string, string>>,
++    controller: AbortController,
++  ): Promise<Readonly<{
++    response: Response;
++    metadata: Pick<OwnerDownloadArtifact, "filename" | "mediaType">;
++  }>> {
++    if (controller.signal.aborted) {
++      throw requestDeadlineError(controller.signal);
++    }
++    const deadline = createRequestDeadline(this.#requestTimeoutMs, controller);
++    let response: Response | undefined;
++    let accepted = false;
++    try {
++      response = await waitForSignalAbort(
++        Promise.race([
++          this.#rawOnceWithinDeadline(
++            "GET",
++            url,
++            bodyBytes,
++            false,
++            headers,
++            controller.signal,
++            () => this.#downloadControllersWithHeaders.add(controller),
++          ),
++          deadline.promise,
++        ]),
++        controller.signal,
++      );
++      const metadata = await Promise.race([
++        requireDownloadArtifactHeaders(response, controller.signal),
++        deadline.promise,
++      ]);
++      if (controller.signal.aborted) {
++        throw requestDeadlineError(controller.signal);
++      }
++      accepted = true;
++      return {response, metadata};
++    } catch (error) {
++      if (deadline.timedOut()) {
++        this.clear();
++        throw deadline.error;
++      }
++      throw error;
++    } finally {
++      deadline.clear();
++      if (response !== undefined && !accepted) {
++        cancelResponseBodyWithoutWaiting(response, controller.signal.reason);
++      }
++    }
++  }
++
+   async #runWithDeadline<T>(
+     operation: (deadline: RequestDeadline) => Promise<T>,
+   ): Promise<T> {
+     const deadline = createRequestDeadline(this.#requestTimeoutMs);
+     try {
+       return await Promise.race([operation(deadline), deadline.promise]);
+     } catch (error) {
+       if (deadline.timedOut()) {
+         this.clear();
+         throw deadline.error;
+       }
+       throw error;
+     } finally {
+       deadline.clear();
+     }
+   }
+ 
+   mutate<M extends OwnerMutationMethod, P extends OwnerDirectMutationPathFor<M>>(
+     method: M,
+     path: P,
+     options: MutationOptions<OperationFor<P, M>>,
+   ): Promise<OwnerMutationResponse<M, P>>;
+   mutate<M extends OwnerMutationMethod, P extends OwnerStepUpMutationPathFor<M>>(
+     method: M,
+     path: P,
+     options: MutationOptions<OperationFor<P, M>>,
+     stepUp: (required: StepUpRequired) => Promise<string>,
+   ): Promise<OwnerMutationResponse<M, P>>;
+   async mutate(
+     method: OwnerMutationMethod,
+     routeTemplate: string,
+     options: RuntimeRequestOptions,
+     stepUp?: (required: StepUpRequired) => Promise<string>,
+   ): Promise<unknown> {
+     if (!isOwnerMutationMethod(method)) {
+       throw new TuntunClientProtocolError("owner API method is not allowed");
+     }
+     const mutationKind = ownerMutationKind(method, routeTemplate);
+     if (mutationKind === null) {
+       throw new TuntunClientProtocolError("owner API mutation route is not registered");
+@@ -1234,162 +1404,195 @@ export class TuntunClient {
+         if (response.status !== 428) {
+           await requireGeneratedSuccessResponse(
+             response,
+             signal,
+             generatedMutationSuccessStatus(method, routeTemplate),
+             generatedMutationSuccessMedia(method, routeTemplate),
+           );
+           return {kind: "success", value: await parseSuccess<unknown>(response, signal)};
+         }
+         return {kind: "step_up", required: await parseStepUpRequired(response, signal)};
+       },
+     );
+     if (first.kind === "success") return first.value;
+ 
+     const {required} = first;
+     if (required.idempotency_key !== idempotencyKey) {
+       throw new TuntunClientProtocolError("prepared mutation idempotency mismatch");
+     }
+     const stepUpGrantId = requireUuid(await stepUp(required), "step-up grant id");
+     const retryBody = {
+       ...snapshot,
+       idempotency_key: idempotencyKey,
+       step_up_grant_id: stepUpGrantId,
+     };
+     return this.#sendParsed(method, path, retryBody, headers, async (response, signal) => {
+       if (response.status === 428) {
+         await readBoundedJson(response, signal);
+         throw new TuntunClientProtocolError("prepared mutation changed or expired");
+       }
+       await requireGeneratedSuccessResponse(
+         response,
+         signal,
+         generatedMutationSuccessStatus(method, routeTemplate),
+         generatedMutationSuccessMedia(method, routeTemplate),
+       );
+       return parseSuccess<unknown>(response, signal);
+     });
+   }
+ 
+   clear(): void {
++    this.#clearAuthentication(
++      new TuntunClientProtocolError("session was cleared during download"),
++    );
++  }
++
++  #clearAuthentication(reason: TuntunClientProtocolError): void {
+     this.#generation += 1;
+     this.#auth = null;
++    this.#abortActiveDownloads(reason);
++  }
++
++  isAuthenticated(): boolean {
++    return this.#auth !== null;
++  }
++
++  #abortActiveDownloads(reason: TuntunClientProtocolError): void {
++    for (const controller of this.#activeDownloadControllers) {
++      controller.abort(reason);
++    }
+   }
+ 
+   async #rawOnceWithinDeadline(
+     method: OwnerApiMethod,
+     url: string,
+     bodyBytes: Uint8Array,
+     hasBody: boolean,
+     additionalHeaders: Readonly<Record<string, string>>,
+     signal: AbortSignal,
++    onAcceptedResponse?: () => void,
+   ): Promise<Response> {
+     if (this.#auth === null) {
+       throw new TuntunClientProtocolError("owner session is cleared");
+     }
+     const generation = this.#generation;
+     const auth = this.#auth;
+     const headers = requireAdditionalHeaders(additionalHeaders);
+     let priorNonce: string | null = null;
+     if (auth.mode === "loopback") {
+       priorNonce = auth.proofNonce;
+       const proof = await auth.signProof({
+         token: auth.token,
+         proofNonce: priorNonce,
+         method,
+         url,
+         body: Uint8Array.from(bodyBytes),
+       });
++      if (signal.aborted) throw requestDeadlineError(signal);
+       if (generation !== this.#generation) {
+         throw new TuntunClientProtocolError("session was cleared during request");
+       }
+       if (
+         typeof proof !== "string" ||
+         !VISIBLE_ASCII.test(proof) ||
+         proof.length > 16_384
+       ) {
+         throw new TuntunClientProtocolError("proof signer returned an invalid envelope");
+       }
+       headers.Authorization = `Tuntun ${auth.token}`;
+       headers.DPoP = proof;
+     } else {
+       headers["X-CSRF-Token"] = auth.csrfToken;
+     }
+     if (!("Accept" in headers)) headers.Accept = "application/json";
+     if (hasBody) headers["Content-Type"] = "application/json";
+ 
+     let response: Response;
+     try {
+       response = await this.#transport({
+         method,
+         url,
+         headers,
+         body: bodyBytes,
+         signal,
+         credentials: auth.mode === "lan_https" ? "include" : "omit",
+         redirect: "error",
+         cache: "no-store",
+         referrerPolicy: "no-referrer",
+       });
+     } catch {
+-      this.clear();
+-      throw new TuntunClientProtocolError("request outcome is ambiguous; session is cleared");
++      const error = new TuntunClientProtocolError(
++        "request outcome is ambiguous; session is cleared",
++      );
++      this.#clearAuthentication(error);
++      throw error;
+     }
+     if (!(response instanceof Response)) {
+-      this.clear();
+-      throw new TuntunClientProtocolError("transport returned an invalid response");
++      const error = new TuntunClientProtocolError("transport returned an invalid response");
++      this.#clearAuthentication(error);
++      throw error;
++    }
++    if (signal.aborted) {
++      cancelResponseBodyWithoutWaiting(response, signal.reason);
++      throw requestDeadlineError(signal);
+     }
+     if (generation !== this.#generation) {
++      cancelResponseBodyWithoutWaiting(response);
+       throw new TuntunClientProtocolError("session was cleared during request");
+     }
+     if (auth.mode === "loopback") {
+       const nextNonce = response.headers.get("DPoP-Nonce");
+       if (
+         nextNonce === null ||
+         !OPAQUE_VALUE.test(nextNonce) ||
+         nextNonce === priorNonce
+       ) {
+-        this.clear();
+-        throw new TuntunClientProtocolError("server did not provide a fresh proof nonce");
++        cancelResponseBodyWithoutWaiting(response);
++        const error = new TuntunClientProtocolError(
++          "server did not provide a fresh proof nonce",
++        );
++        this.#clearAuthentication(error);
++        throw error;
+       }
+       this.#auth = {...auth, proofNonce: nextNonce};
+     }
++    onAcceptedResponse?.();
+     return response;
+   }
+ }
+ 
+ export function browserLoopbackTransport(
+   baseOrigin: string,
+ ): (request: LoopbackTransportRequest) => Promise<Response> {
+   const transportBaseOrigin = requireLoopbackOrigin(baseOrigin);
+   return (request) => browserLoopbackFetch(transportBaseOrigin, request);
+ }
+ 
+ export function browserLanHttpsTransport(
+   baseOrigin: string,
+ ): (request: LoopbackTransportRequest) => Promise<Response> {
+   const transportBaseOrigin = requireLanHttpsOrigin(baseOrigin);
+   return (request) => browserLanHttpsFetch(transportBaseOrigin, request);
+ }
+ 
+ async function browserLoopbackFetch(
+   baseOrigin: string,
+   request: LoopbackTransportRequest,
+ ): Promise<Response> {
+   const {headers, url} = requireTransportRequest(baseOrigin, request, "loopback");
+   const body = request.body.byteLength === 0 ? undefined : Uint8Array.from(request.body).buffer;
+   return fetch(url, {
+     method: request.method,
+     headers,
+     body,
+     signal: request.signal,
+     credentials: "omit",
+     redirect: "error",
+     cache: "no-store",
+     referrerPolicy: "no-referrer",
+   });
+ }
+ 
+ async function browserLanHttpsFetch(
+   baseOrigin: string,
+   request: LoopbackTransportRequest,
+ ): Promise<Response> {
+@@ -1625,83 +1828,100 @@ function requireOwnerApiUrl(baseOrigin: string, path: string): string {
+ function requireOpaqueValue(value: string, label: string): string {
+   if (typeof value !== "string" || !OPAQUE_VALUE.test(value)) {
+     throw new TuntunClientProtocolError(`${label} is invalid`);
+   }
+   return value;
+ }
+ 
+ function requireUuid(value: string, label: string): string {
+   if (typeof value !== "string" || !UUID_VALUE.test(value)) {
+     throw new TuntunClientProtocolError(`${label} is invalid`);
+   }
+   return value;
+ }
+ 
+ function requireSseEventId(value: unknown, label: string): string {
+   if (
+     typeof value !== "string" ||
+     value.length < 1 ||
+     value.length > 256 ||
+     !VISIBLE_ASCII.test(value)
+   ) {
+     throw new TuntunClientProtocolError(`${label} is invalid`);
+   }
+   return value;
+ }
+ 
+ function requireRequestTimeoutMs(value: number | undefined): number {
+   if (value === undefined) return DEFAULT_REQUEST_TIMEOUT_MS;
+   if (
+     !Number.isSafeInteger(value) ||
+     value < MIN_REQUEST_TIMEOUT_MS ||
+     value > MAX_REQUEST_TIMEOUT_MS
+   ) {
+     throw new TuntunClientProtocolError(
+       `request timeout must be between ${MIN_REQUEST_TIMEOUT_MS} and ${MAX_REQUEST_TIMEOUT_MS} ms`,
+     );
+   }
+   return value;
+ }
+ 
+-function createRequestDeadline(timeoutMs: number): RequestDeadline {
+-  const controller = new AbortController();
+-  const error = new TuntunClientProtocolError(REQUEST_TIMEOUT_MESSAGE);
++function requireDownloadTimeoutMs(value: number | undefined): number {
++  if (value === undefined) return DEFAULT_DOWNLOAD_TIMEOUT_MS;
++  if (
++    !Number.isSafeInteger(value) ||
++    value < MIN_DOWNLOAD_TIMEOUT_MS ||
++    value > MAX_DOWNLOAD_TIMEOUT_MS
++  ) {
++    throw new TuntunClientProtocolError(
++      `download timeout must be between ${MIN_DOWNLOAD_TIMEOUT_MS} and ${MAX_DOWNLOAD_TIMEOUT_MS} ms`,
++    );
++  }
++  return value;
++}
++
++function createRequestDeadline(
++  timeoutMs: number,
++  controller = new AbortController(),
++  message = REQUEST_TIMEOUT_MESSAGE,
++): RequestDeadline {
++  const error = new TuntunClientProtocolError(message);
+   let timer: ReturnType<typeof setTimeout> | undefined;
+   let timedOut = false;
+   const promise = new Promise<never>((_resolve, reject) => {
+     timer = setTimeout(() => {
+       timedOut = true;
+       controller.abort(error);
+       reject(error);
+     }, timeoutMs);
+   });
+   return {
+     signal: controller.signal,
+     promise,
+     error,
+     clear: () => {
+       if (timer !== undefined) clearTimeout(timer);
+     },
+     timedOut: () => timedOut,
+   };
+ }
+ 
+ function isOwnerApiMethod(value: unknown): value is OwnerApiMethod {
+   return (
+     value === "DELETE" ||
+     value === "GET" ||
+     value === "PATCH" ||
+     value === "POST" ||
+     value === "PUT"
+   );
+ }
+ 
+ function isStepUpProtocolPath(value: string): value is StepUpProtocolPath {
+   return STEP_UP_PROTOCOL_PATH_SET.has(value);
+ }
+ 
+ function isOwnerMutationMethod(value: unknown): value is OwnerMutationMethod {
+   return value === "DELETE" || value === "PATCH" || value === "POST" || value === "PUT";
+ }
+ 
+ function ownerMutationKind(
+   method: OwnerMutationMethod,
+@@ -2289,80 +2509,110 @@ function requireResponseMedia(
+   expectedMedia: Exclude<ExpectedSuccessMedia, "none">,
+ ): void {
+   const contentType = response.headers.get("Content-Type");
+   const actualMedia = contentType?.split(";", 1)[0].trim();
+   if (
+     actualMedia === undefined ||
+     (typeof expectedMedia === "string"
+       ? actualMedia !== expectedMedia
+       : !expectedMedia.has(actualMedia as ExpectedResponseBodyMedia))
+   ) {
+     throw new TuntunClientProtocolError(
+       "response media does not match generated contract",
+     );
+   }
+ }
+ 
+ function generatedMutationSuccessStatus(
+   method: OwnerMutationMethod,
+   routeTemplate: string,
+ ): 200 | 204 {
+   if (OWNER_NO_CONTENT_MUTATION_ROUTE_SETS[method].has(routeTemplate)) return 204;
+   return 200;
+ }
+ 
+ function generatedMutationSuccessMedia(
+   method: OwnerMutationMethod,
+   routeTemplate: string,
+ ): ExpectedSuccessMedia {
+   return generatedMutationSuccessStatus(method, routeTemplate) === 204
+     ? "none"
+     : "application/json";
+ }
+ 
+ async function parseSuccess<T>(response: Response, signal: AbortSignal): Promise<T> {
+   if (response.status === 204) {
+     return undefined as T;
+   }
+   return (await readBoundedJson(response, signal)) as T;
+ }
+ 
++async function requireDownloadArtifactHeaders(
++  response: Response,
++  signal: AbortSignal,
++): Promise<Pick<OwnerDownloadArtifact, "filename" | "mediaType">> {
++  await requireGeneratedSuccessResponse(
++    response,
++    signal,
++    200,
++    DOWNLOAD_RESPONSE_MEDIA_TYPES,
++  );
++  const contentType = response.headers.get("Content-Type");
++  const mediaType = contentType?.split(";", 1)[0].trim();
++  if (mediaType !== "application/json" && mediaType !== "application/octet-stream") {
++    throw new TuntunClientProtocolError(
++      "response media does not match generated contract",
++    );
++  }
++  const disposition = response.headers.get("Content-Disposition");
++  const match = /^attachment; filename="([A-Za-z0-9][A-Za-z0-9._-]{0,126})"$/.exec(
++    disposition ?? "",
++  );
++  if (match === null) {
++    throw new TuntunClientProtocolError("download filename metadata is invalid");
++  }
++  return {
++    filename: match[1],
++    mediaType,
++  };
++}
++
+ async function requireLogoutNoContent(response: Response, signal: AbortSignal): Promise<void> {
+   await requireGeneratedSuccessResponse(response, signal, 204, "none");
+ }
+ 
+ async function parseStepUpRequired(response: Response, signal: AbortSignal): Promise<StepUpRequired> {
+   const value = await readBoundedJson(response, signal);
+   if (!isPlainObject(value)) {
+     throw new TuntunClientProtocolError("step-up response must be an object");
+   }
+   const expectedKeys = [
+     "code",
+     "display_text",
+     "idempotency_key",
+     "prepared_mutation_id",
+     "required_assurance",
+   ];
+   if (Object.keys(value).sort().join("\0") !== expectedKeys.sort().join("\0")) {
+     throw new TuntunClientProtocolError("step-up response shape is invalid");
+   }
+   const assurance = value.required_assurance;
+   if (
+     value.code !== "step_up_required" ||
+     typeof value.prepared_mutation_id !== "string" ||
+     !UUID_VALUE.test(value.prepared_mutation_id) ||
+     typeof value.idempotency_key !== "string" ||
+     !UUID_VALUE.test(value.idempotency_key) ||
+     (assurance !== "confirmed" &&
+       assurance !== "pin_verified" &&
+       assurance !== "passkey_verified" &&
+       assurance !== "recovery_verified") ||
+     typeof value.display_text !== "string" ||
+     value.display_text.length < 1 ||
+     value.display_text.length > 256 ||
+     containsControlCharacter(value.display_text)
+   ) {
+     throw new TuntunClientProtocolError("step-up response fields are invalid");
+   }
+   return {
+     code: "step_up_required",
+     prepared_mutation_id: value.prepared_mutation_id,
+@@ -2422,113 +2672,165 @@ async function readBoundedJson(response: Response, signal: AbortSignal): Promise
+     return parseCanonicalJson(text, {
+       maxBytes: MAX_RESPONSE_BYTES,
+       maxContainers: 4_096,
+       maxDepth: 64,
+       maxStructureTokens: 16_384,
+     });
+   } catch (error) {
+     if (error instanceof TuntunClientProtocolError) throw error;
+     if (error instanceof SyntaxError) {
+       throw new TuntunClientProtocolError("response JSON is invalid");
+     }
+     if (error instanceof Error) {
+       throw new TuntunClientProtocolError(error.message);
+     }
+     throw new TuntunClientProtocolError("response JSON is invalid");
+   }
+ }
+ 
+ async function readBoundedBytes(
+   response: Response,
+   signal: AbortSignal,
+   maximumBytes: number,
+   label: "download" | "response",
+ ): Promise<Uint8Array> {
+   const declaredLength = response.headers.get("Content-Length");
+   if (declaredLength !== null) {
+     if (!/^(0|[1-9][0-9]*)$/.test(declaredLength)) {
+       throw new TuntunClientProtocolError("response content length is invalid");
+     }
+     if (Number(declaredLength) > maximumBytes) {
+       throw new TuntunClientProtocolError(`${label} exceeds the fixed byte limit`);
+     }
+   }
+   if (response.body === null) {
+     throw new TuntunClientProtocolError(`${label} body is absent`);
+   }
+   const reader = response.body.getReader();
+   const chunks: Uint8Array[] = [];
+   let total = 0;
+   const cancelOnAbort = (): void => {
+-    void reader.cancel(requestDeadlineError(signal)).catch(() => undefined);
++    cancelReaderWithoutWaiting(reader, requestDeadlineError(signal));
+   };
+-  if (signal.aborted) {
+-    cancelOnAbort();
+-    throw requestDeadlineError(signal);
+-  }
+-  signal.addEventListener("abort", cancelOnAbort, {once: true});
+   try {
++    if (signal.aborted) {
++      cancelOnAbort();
++      throw requestDeadlineError(signal);
++    }
++    signal.addEventListener("abort", cancelOnAbort, {once: true});
+     while (true) {
+       const result = await readBodyChunk(reader, signal);
+       if (result.done) break;
+       total += result.value.byteLength;
+       if (total > maximumBytes) {
+-        await reader.cancel();
++        cancelReaderWithoutWaiting(reader);
+         throw new TuntunClientProtocolError(`${label} exceeds the fixed byte limit`);
+       }
+       chunks.push(result.value);
+     }
+   } finally {
+     signal.removeEventListener("abort", cancelOnAbort);
++    try {
++      reader.releaseLock();
++    } catch {
++      // A hostile stream may keep a read pending after cancellation; preserve the primary error.
++    }
+   }
+   if (declaredLength !== null && Number(declaredLength) !== total) {
+     throw new TuntunClientProtocolError("response content length does not match body");
+   }
+   const bytes = new Uint8Array(total);
+   let offset = 0;
+   for (const chunk of chunks) {
+     bytes.set(chunk, offset);
+     offset += chunk.byteLength;
+   }
+   return bytes;
+ }
+ 
++function cancelReaderWithoutWaiting(
++  reader: ReadableStreamDefaultReader<Uint8Array>,
++  reason?: unknown,
++): void {
++  try {
++    void reader.cancel(reason).catch(() => undefined);
++  } catch {
++    // Cleanup must never replace the primary protocol or transport failure.
++  }
++}
++
++function cancelResponseBodyWithoutWaiting(response: Response, reason?: unknown): void {
++  if (response.body === null || response.body.locked) return;
++  try {
++    void response.body.cancel(reason).catch(() => undefined);
++  } catch {
++    // Cleanup must never replace the primary protocol or transport failure.
++  }
++}
++
++function waitForSignalAbort<T>(operation: Promise<T>, signal: AbortSignal): Promise<T> {
++  if (signal.aborted) return Promise.reject(requestDeadlineError(signal));
++  return new Promise<T>((resolve, reject) => {
++    let settled = false;
++    const abort = (): void => {
++      if (settled) return;
++      settled = true;
++      reject(requestDeadlineError(signal));
++    };
++    signal.addEventListener("abort", abort, {once: true});
++    operation.then(
++      (value) => {
++        if (settled) return;
++        settled = true;
++        signal.removeEventListener("abort", abort);
++        resolve(value);
++      },
++      (error: unknown) => {
++        if (settled) return;
++        settled = true;
++        signal.removeEventListener("abort", abort);
++        reject(error);
++      },
++    );
++  });
++}
++
+ async function readBodyChunk(
+   reader: ReadableStreamDefaultReader<Uint8Array>,
+   signal: AbortSignal,
+ ): Promise<ReadableStreamReadResult<Uint8Array>> {
+   if (signal.aborted) throw requestDeadlineError(signal);
+   return new Promise<ReadableStreamReadResult<Uint8Array>>((resolve, reject) => {
+     let settled = false;
+     const abort = (): void => {
+       if (settled) return;
+       settled = true;
+       reject(requestDeadlineError(signal));
+     };
+     signal.addEventListener("abort", abort, {once: true});
+     reader.read().then(
+       (result) => {
+         if (settled) return;
+         settled = true;
+         signal.removeEventListener("abort", abort);
+         resolve(result);
+       },
+       (error: unknown) => {
+         if (settled) return;
+         settled = true;
+         signal.removeEventListener("abort", abort);
+         reject(error);
+       },
+     );
+   });
+ }
+ 
+ function requestDeadlineError(signal: AbortSignal): TuntunClientProtocolError {
+   const reason: unknown = signal.reason;
+   if (reason instanceof TuntunClientProtocolError) return reason;
+   return new TuntunClientProtocolError(REQUEST_TIMEOUT_MESSAGE);
+ }
+ 
+ function isRequestDeadlineError(error: unknown, signal: AbortSignal): boolean {
+   const reason: unknown = signal.reason;
+   return (
+     signal.aborted &&
+
+diff --git a/private/tmp/tuntun-browser-download-before.gPZp3z/client.test.ts b/tests/unit/admin/client.test.ts
+index d406df1..cfcc3a9 100644
+--- a/private/tmp/tuntun-browser-download-before.gPZp3z/client.test.ts
++++ b/tests/unit/admin/client.test.ts
+@@ -18,80 +18,81 @@ const thirdNonce = "p".repeat(43);
+ const fourthNonce = "q".repeat(43);
+ const fifthNonce = "r".repeat(43);
+ const baseOrigin = "http://127.0.0.1:8787";
+ const idempotencyKey = "018f6d41-7b0d-7bb7-8c2a-64e7cbf2588b";
+ const preparedMutationId = "018f6d41-7b0d-7bb7-8c2a-64e7cbf2588c";
+ const stepUpGrantId = "018f6d41-7b0d-7bb7-8c2a-64e7cbf2588d";
+ const backupHandle = "backh_v1_backup_0001";
+ const backupConfirmationLabel = "backup-safe-label";
+ const decoder = new TextDecoder();
+ const parserRewrittenOwnerApiPaths = [
+   "/api/v1/audit\n",
+   "/api/v1/audit\r",
+   "/api/v1/audit\t",
+   "/api/v1/audit ",
+   "/api/v1/audit x",
+   "/api/v1/audit\u0000x",
+   "/api/v1/audit\u001fx",
+   "/api/v1/audit\u007fx",
+   "/api/v1/audit?filter=needs space",
+   "/api/v1/audit?filter=line\nbreak",
+   "/api/v1/../audit",
+   "/api/v1\\audit",
+ ] as const;
+ const preRejectedOwnerApiPathHazards = [
+   "/api/v1/audit%2fsecret",
+   "/api/v1/audit%2Fsecret",
+   "/api/v1/audit%00secret",
+   "/api/v1/audit#fragment",
+   "/api/v1//audit",
+   "/api/v1/./audit",
+ ] as const;
+ const invalidOwnerApiPaths = [
+   ...parserRewrittenOwnerApiPaths,
+   ...preRejectedOwnerApiPathHazards,
+ ] as const;
+ const parserRewrittenOwnerApiPathSet: ReadonlySet<string> = new Set(
+   parserRewrittenOwnerApiPaths,
+ );
+ type ClientOptionsForTest = ConstructorParameters<typeof TuntunClient>[0] & {
+   requestTimeoutMs?: number;
++  downloadTimeoutMs?: number;
+ };
+ type UnsafeRaw = (
+   method: OwnerApiMethod,
+   path: string,
+   options?: unknown,
+ ) => Promise<Response>;
+ type UnsafeRequest = <T>(
+   method: OwnerApiMethod,
+   path: string,
+   options?: unknown,
+ ) => Promise<T>;
+ type UnsafeMutate = (
+   method: "DELETE" | "PATCH" | "POST" | "PUT",
+   path: string,
+   options: unknown,
+   stepUp?: (required: StepUpRequired) => Promise<string>,
+ ) => Promise<unknown>;
+ type UnsafeDownload = (path: string, options?: unknown) => Promise<Uint8Array>;
+ type RequestWithSignal = LoopbackTransportRequest & {signal: AbortSignal};
+ type PasskeyRegistrationOptionsRequest =
+   components["schemas"]["tuntun_core.api.auth_dtos.PasskeyRegistrationOptionsRequest"];
+ type OwnerCredentialCapability = PasskeyRegistrationOptionsRequest["capability"];
+ const ownerCredentialCapabilities: readonly OwnerCredentialCapability[] = [
+   "owner_admin",
+   "adult_self_consent",
+   "profile_persona",
+ ];
+ 
+ function loopbackRequest(
+   request: Readonly<{
+     method: OwnerApiMethod;
+     url: string;
+     headers: Readonly<Record<string, string>>;
+     body?: Uint8Array;
+     credentials?: "omit" | "include";
+     redirect?: "error" | "follow";
+     cache?: "no-store" | "default";
+     referrerPolicy?: "no-referrer" | "unsafe-url";
+     signal?: AbortSignal;
+   }>,
+@@ -136,157 +137,168 @@ function canonicalJson(value: unknown): string {
+       .map((key) => `${JSON.stringify(key)}:${canonicalJson(record[key])}`)
+       .join(",")}}`;
+   }
+   throw new TypeError("test fixture must be JSON");
+ }
+ 
+ function noContentResponse(nextNonce: string): Response {
+   return new Response(null, {
+     status: 204,
+     headers: {"DPoP-Nonce": nextNonce},
+   });
+ }
+ 
+ function hangingJsonResponse(
+   status: number,
+   nextNonce: string,
+   onCancel: () => void,
+ ): Response {
+   return new Response(
+     new ReadableStream<Uint8Array>({
+       cancel: onCancel,
+     }),
+     {
+       status,
+       headers: {
+         "Content-Type": "application/json",
+         "DPoP-Nonce": nextNonce,
+       },
+     },
+   );
+ }
+ 
+ function hangingDownloadResponse(nextNonce: string, onCancel: () => void): Response {
+   return new Response(
+     new ReadableStream<Uint8Array>({
+       cancel: onCancel,
+     }),
+     {
+       status: 200,
+       headers: {
++        "Content-Disposition": 'attachment; filename="profile-export.ttbk"',
+         "Content-Type": "application/octet-stream",
+         "DPoP-Nonce": nextNonce,
+       },
+     },
+   );
+ }
+ 
+ async function flushMicrotasks(): Promise<void> {
+   await Promise.resolve();
+   await Promise.resolve();
+   await Promise.resolve();
+ }
+ 
+ async function promiseState(
+   promise: Promise<unknown>,
+ ): Promise<"fulfilled" | "rejected" | "pending"> {
+   let state: "fulfilled" | "rejected" | "pending" = "pending";
+   void promise.then(
+     () => {
+       state = "fulfilled";
+     },
+     () => {
+       state = "rejected";
+     },
+   );
+   await flushMicrotasks();
+   return state;
+ }
+ 
+ function pendingPromise<T>(): Promise<T> {
+   return new Promise<T>(() => {
+     // Intentionally never settles.
+   });
+ }
+ 
+ function clientFromOptions(options: ClientOptionsForTest): TuntunClient {
+   return new TuntunClient(options as ConstructorParameters<typeof TuntunClient>[0]);
+ }
+ 
+ function clientFor(
+   responses: Response[],
+   calls: LoopbackTransportRequest[],
+   proofs: LoopbackProofInput[],
+ ): TuntunClient {
+   return new TuntunClient({
+     baseOrigin,
+     token,
+     proofNonce: initialNonce,
+     idempotencyKey: () => idempotencyKey,
+     signProof: async (input) => {
+       proofs.push(input);
+       return `proof.${proofs.length}.signature`;
+     },
+     transport: async (request) => {
+       calls.push(request);
+       const response = responses.shift();
+       if (response === undefined) throw new Error("unexpected transport call");
+       return response;
+     },
+   });
+ }
+ 
+ function expectUrlParserWouldRewrite(path: string): void {
+   const parsed = new URL(path, baseOrigin);
+   expect(
+     `${parsed.pathname}${parsed.search}` !== path ||
+       parsed.href !== `${baseOrigin}${path}`,
+     path,
+   ).toBe(true);
+ }
+ 
+ afterEach(() => {
+   vi.restoreAllMocks();
+   vi.useRealTimers();
+ });
+ 
+ describe("TuntunClient", () => {
++  it("reports only whether in-memory owner authentication is still present", () => {
++    const client = clientFor([], [], []) as TuntunClient & {
++      isAuthenticated: () => boolean;
++    };
++
++    expect(client.isAuthenticated()).toBe(true);
++    client.clear();
++    expect(client.isAuthenticated()).toBe(false);
++  });
++
+   it("accepts the backend opaque visible-ASCII token domain exactly", () => {
+     const opaqueToken = "+/=" + "x".repeat(40);
+     const opaqueNonce = "!~" + "y".repeat(41);
+ 
+     expect(
+       () =>
+         new TuntunClient({
+           baseOrigin,
+           token: opaqueToken,
+           proofNonce: opaqueNonce,
+           signProof: async () => "proof.signature",
+           transport: async () => jsonResponse(200, {}, secondNonce),
+         }),
+     ).not.toThrow();
+     expect(
+       () =>
+         new TuntunClient({
+           baseOrigin,
+           token: "x".repeat(42) + "\n",
+           proofNonce: opaqueNonce,
+           signProof: async () => "proof.signature",
+           transport: async () => jsonResponse(200, {}, secondNonce),
+         }),
+     ).toThrow("loopback token is invalid");
+   });
+ 
+   it("admits only exact RFC1918 private unicast HTTPS origins for LAN mode", () => {
+     const validOrigins = [
+       "https://10.0.0.7:8443",
+       "https://172.16.0.1:8443",
+       "https://172.31.255.254:8443",
+       "https://192.168.1.25:8443",
+     ];
+     const invalidOrigins = [
+       "https://169.254.1.5:8443",
+       "https://127.0.0.1:8443",
+       "https://224.0.0.1:8443",
+       "https://192.0.0.1:8443",
+       "https://8.8.8.8:8443",
+       "https://tuntun.local:8443",
+@@ -1148,211 +1160,987 @@ describe("TuntunClient", () => {
+       null,
+       ["owner_admin"],
+       {capability: "owner_admin"},
+     ];
+ 
+     for (const capability of invalidCapabilities) {
+       const calls: LoopbackTransportRequest[] = [];
+       const proofs: LoopbackProofInput[] = [];
+       const client = clientFor([], calls, proofs);
+       const mutate = client.mutate.bind(client) as unknown as UnsafeMutate;
+ 
+       await expect(
+         mutate(
+           "POST",
+           "/api/v1/credentials/passkeys/registration/options",
+           {body: {capability}},
+           async () => stepUpGrantId,
+         ),
+         JSON.stringify(capability),
+       ).rejects.toThrow("request body field is invalid: capability");
+       expect(proofs, JSON.stringify(capability)).toEqual([]);
+       expect(calls, JSON.stringify(capability)).toEqual([]);
+     }
+   });
+ 
+   it("limits raw GET to generated SSE and consumes one-time downloads boundedly", async () => {
+     const calls: LoopbackTransportRequest[] = [];
+     const proofs: LoopbackProofInput[] = [];
+     const client = clientFor(
+       [
+         new Response("data: {}\n\n", {
+           status: 200,
+           headers: {
+             "Content-Type": "text/event-stream",
+             "DPoP-Nonce": secondNonce,
+           },
+         }),
+         new Response("download", {
+           status: 200,
+           headers: {
++            "Content-Disposition": 'attachment; filename="profile-export.ttbk"',
+             "Content-Type": "application/octet-stream",
+             "DPoP-Nonce": thirdNonce,
+           },
+         }),
+       ],
+       calls,
+       proofs,
+     );
+     const raw = client.raw.bind(client) as unknown as UnsafeRaw;
+     const download = (client as unknown as {download: UnsafeDownload}).download.bind(client);
+ 
+     await client.raw("GET", "/api/v1/status/events");
+     const downloaded = await download("/api/v1/downloads/{one_time_token}", {
+       path: {one_time_token: "download-token-0000000000000000001"},
+     });
+ 
+     expect(decoder.decode(downloaded)).toBe("download");
+     expect(calls.map(({url}) => url)).toEqual([
+       `${baseOrigin}/api/v1/status/events`,
+       `${baseOrigin}/api/v1/downloads/download-token-0000000000000000001`,
+     ]);
+     expect(calls.map(({headers}) => headers.Accept)).toEqual([
+       "text/event-stream",
+       "application/json, application/octet-stream",
+     ]);
+     expect(proofs.map(({url}) => url)).toEqual(calls.map(({url}) => url));
+     expect(() =>
+       raw("GET", "/api/v1/downloads/{one_time_token}", {
+         path: {one_time_token: "download-token-0000000000000000001"},
+       }),
+     ).toThrow("raw GET route is not allowed");
+   });
+ 
+   it("accepts generated one-time download media variants without content sniffing", async () => {
+     for (const [contentType, body] of [
+       ["application/json", "{\"kind\":\"audit_export\",\"items\":[]}"],
+       ["application/octet-stream", "download"],
+     ] as const) {
+       const calls: LoopbackTransportRequest[] = [];
+       const proofs: LoopbackProofInput[] = [];
+       const client = clientFor(
+         [
+           new Response(body, {
+             status: 200,
+             headers: {
++              "Content-Disposition": 'attachment; filename="export.bin"',
+               "Content-Type": contentType,
+               "DPoP-Nonce": secondNonce,
+             },
+           }),
+         ],
+         calls,
+         proofs,
+       );
+       const download = (client as unknown as {download: UnsafeDownload}).download.bind(client);
+ 
+       const downloaded = await download("/api/v1/downloads/{one_time_token}", {
+         path: {one_time_token: "download-token-0000000000000000001"},
+       });
+ 
+       expect(decoder.decode(downloaded), contentType).toBe(body);
+       expect(calls[0].headers.Accept, contentType).toBe(
+         "application/json, application/octet-stream",
+       );
+       expect(proofs[0].url, contentType).toBe(calls[0].url);
+     }
+ 
+     const client = clientFor(
+       [
+         new Response("not a generated download", {
+           status: 200,
+           headers: {
+             "Content-Type": "text/plain",
+             "DPoP-Nonce": secondNonce,
+           },
+         }),
+       ],
+       [],
+       [],
+     ) as unknown as {download: UnsafeDownload};
+ 
+     await expect(
+       client.download("/api/v1/downloads/{one_time_token}", {
+         path: {one_time_token: "download-token-0000000000000000001"},
+       }),
+     ).rejects.toThrow("response media does not match generated contract");
+   });
+ 
++  it("returns only validated server-declared download artifact metadata", async () => {
++    const client = clientFor(
++      [
++        new Response('{"kind":"profile_export"}', {
++          status: 200,
++          headers: {
++            "Content-Disposition": 'attachment; filename="Profile_2026-09-20.ttbk"',
++            "Content-Type": "application/json; charset=utf-8",
++            "DPoP-Nonce": secondNonce,
++          },
++        }),
++      ],
++      [],
++      [],
++    );
++
++    await expect(
++      client.downloadArtifact("/api/v1/downloads/{one_time_token}", {
++        path: {one_time_token: "download-token-0000000000000000001"},
++      }),
++    ).resolves.toMatchObject({
++      filename: "Profile_2026-09-20.ttbk",
++      mediaType: "application/json",
++    });
++  });
++
++  it("rejects unsafe download disposition metadata and cancels each body", async () => {
++    const invalidDispositions: ReadonlyArray<string | undefined> = [
++      undefined,
++      'inline; filename="export.ttbk"',
++      'attachment; filename="export.ttbk"; size=8',
++      "attachment; filename*=UTF-8''export.ttbk",
++      'attachment; filename="export\\".ttbk"',
++      'attachment; filename="../export.ttbk"',
++      'attachment; filename="folder/export.ttbk"',
++      'attachment; filename="folder\\export.ttbk"',
++      'attachment; filename="export%2Fttbk"',
++      'attachment; filename="export-é.ttbk"',
++      `attachment; filename="${"a".repeat(128)}"`,
++      'attachment; filename="export.ttbk", attachment; filename="again.ttbk"',
++    ];
++
++    for (const disposition of invalidDispositions) {
++      const cancel = vi.fn<() => void>();
++      const headers: Record<string, string> = {
++        "Content-Type": "application/octet-stream",
++        "DPoP-Nonce": secondNonce,
++      };
++      if (disposition !== undefined) headers["Content-Disposition"] = disposition;
++      const client = clientFor(
++        [
++          new Response(new ReadableStream<Uint8Array>({cancel}), {
++            status: 200,
++            headers,
++          }),
++        ],
++        [],
++        [],
++      );
++
++      await expect(
++        client.downloadArtifact("/api/v1/downloads/{one_time_token}", {
++          path: {one_time_token: "download-token-0000000000000000001"},
++        }),
++        disposition,
++      ).rejects.toThrow("download filename metadata is invalid");
++      await flushMicrotasks();
++      expect(cancel, disposition).toHaveBeenCalledOnce();
++    }
++  });
++
++  it("keeps non-success download error parsing under the request deadline", async () => {
++    vi.useFakeTimers();
++    const cancel = vi.fn<() => void>();
++    const client = clientFromOptions({
++      baseOrigin,
++      token,
++      proofNonce: initialNonce,
++      requestTimeoutMs: 100,
++      downloadTimeoutMs: 5_000,
++      signProof: async () => "proof.download.error.signature",
++      transport: async () => hangingJsonResponse(503, secondNonce, cancel),
++    });
++
++    const observed = client
++      .downloadArtifact("/api/v1/downloads/{one_time_token}", {
++        path: {one_time_token: "download-token-0000000000000000001"},
++      })
++      .catch((error: unknown) => error);
++    await flushMicrotasks();
++    await vi.advanceTimersByTimeAsync(101);
++
++    await expect(observed).resolves.toBeInstanceOf(TuntunClientProtocolError);
++    expect(cancel).toHaveBeenCalledOnce();
++    expect(vi.getTimerCount()).toBe(0);
++  });
++
++  it("rejects declared, observed, and mismatched download lengths and unlocks bodies", async () => {
++    const oneMiB = new Uint8Array(1024 * 1024);
++    let observedChunks = 0;
++    const cases = [
++      new Response(new ReadableStream<Uint8Array>({pull() { /* never read */ }}), {
++        status: 200,
++        headers: {
++          "Content-Disposition": 'attachment; filename="declared.bin"',
++          "Content-Length": String(512 * 1024 * 1024 + 1),
++          "Content-Type": "application/octet-stream",
++          "DPoP-Nonce": secondNonce,
++        },
++      }),
++      new Response(
++        new ReadableStream<Uint8Array>({
++          pull(controller) {
++            observedChunks += 1;
++            controller.enqueue(oneMiB);
++            if (observedChunks === 513) controller.close();
++          },
++        }),
++        {
++          status: 200,
++          headers: {
++            "Content-Disposition": 'attachment; filename="observed.bin"',
++            "Content-Type": "application/octet-stream",
++            "DPoP-Nonce": secondNonce,
++          },
++        },
++      ),
++      new Response("abc", {
++        status: 200,
++        headers: {
++          "Content-Disposition": 'attachment; filename="mismatch.bin"',
++          "Content-Length": "2",
++          "Content-Type": "application/octet-stream",
++          "DPoP-Nonce": secondNonce,
++        },
++      }),
++    ];
++
++    for (const [index, response] of cases.entries()) {
++      const client = clientFor([response], [], []);
++      await expect(
++        client.downloadArtifact("/api/v1/downloads/{one_time_token}", {
++          path: {one_time_token: "download-token-0000000000000000001"},
++        }),
++        String(index),
++      ).rejects.toThrow(index === 2 ? "does not match body" : "fixed byte limit");
++      await flushMicrotasks();
++      expect(response.body?.locked, String(index)).toBe(false);
++    }
++  });
++
++  it("does not let never-settling cleanup block the serialized request queue", async () => {
++    const cancel = vi.fn(() => pendingPromise<void>());
++    const calls: LoopbackTransportRequest[] = [];
++    const client = clientFromOptions({
++      baseOrigin,
++      token,
++      proofNonce: initialNonce,
++      signProof: async ({proofNonce}) => `proof.${proofNonce}.signature`,
++      transport: async (request) => {
++        calls.push(request);
++        if (calls.length === 1) {
++          return new Response(new ReadableStream<Uint8Array>({cancel}), {
++            status: 200,
++            headers: {
++              "Content-Disposition": 'inline; filename="unsafe.bin"',
++              "Content-Type": "application/octet-stream",
++              "DPoP-Nonce": secondNonce,
++            },
++          });
++        }
++        return jsonResponse(200, {status: "ok"}, thirdNonce);
++      },
++    });
++
++    const rejected = client.downloadArtifact("/api/v1/downloads/{one_time_token}", {
++      path: {one_time_token: "download-token-0000000000000000001"},
++    });
++    const queued = client.request("GET", "/api/v1/overview");
++
++    await expect(rejected).rejects.toThrow("download filename metadata is invalid");
++    await expect(queued).resolves.toEqual({status: "ok"});
++    expect(cancel).toHaveBeenCalledOnce();
++    expect(calls).toHaveLength(2);
++  });
++
++  it("cancels rejected status and nonce download bodies without masking errors", async () => {
++    for (const [name, status, nonce, expected] of [
++      ["status", 201, secondNonce, "status does not match generated contract"],
++      ["nonce", 200, initialNonce, "fresh proof nonce"],
++    ] as const) {
++      const cancel = vi.fn<() => void>();
++      const response = new Response(new ReadableStream<Uint8Array>({cancel}), {
++        status,
++        headers: {
++          "Content-Disposition": 'attachment; filename="profile-export.ttbk"',
++          "Content-Type": "application/octet-stream",
++          "DPoP-Nonce": nonce,
++        },
++      });
++      const client = clientFor([response], [], []);
++
++      await expect(
++        client.downloadArtifact("/api/v1/downloads/{one_time_token}", {
++          path: {one_time_token: "download-token-0000000000000000001"},
++        }),
++        name,
++      ).rejects.toThrow(expected);
++      await flushMicrotasks();
++      expect(cancel, name).toHaveBeenCalledOnce();
++      expect(response.body?.locked, name).toBe(false);
++    }
++  });
++
++  it("promptly aborts an active download when the owner session is cleared", async () => {
++    vi.useFakeTimers();
++    const cancel = vi.fn<() => void>();
++    let transportSignal: AbortSignal | undefined;
++    const response = hangingDownloadResponse(secondNonce, cancel);
++    const client = clientFromOptions({
++      baseOrigin,
++      token,
++      proofNonce: initialNonce,
++      downloadTimeoutMs: 5_000,
++      signProof: async () => "proof.download.clear.signature",
++      transport: async (request) => {
++        transportSignal = request.signal;
++        return response;
++      },
++    });
++
++    const observed = client
++      .downloadArtifact("/api/v1/downloads/{one_time_token}", {
++        path: {one_time_token: "download-token-0000000000000000001"},
++      })
++      .catch((error: unknown) => error);
++    for (let index = 0; index < 20 && response.body?.locked !== true; index += 1) {
++      await Promise.resolve();
++    }
++    expect(response.body?.locked).toBe(true);
++    client.clear();
++    await flushMicrotasks();
++
++    await expect(observed).resolves.toMatchObject({
++      message: expect.stringContaining("session was cleared during download"),
++    });
++    await flushMicrotasks();
++    expect(transportSignal?.aborted).toBe(true);
++    expect(cancel).toHaveBeenCalledOnce();
++    expect(response.body?.locked).toBe(false);
++    expect(client.isAuthenticated()).toBe(false);
++    expect(vi.getTimerCount()).toBe(0);
++  });
++
++  it("aborts a download promptly while proof signing is still pending", async () => {
++    const transport = vi.fn<(request: LoopbackTransportRequest) => Promise<Response>>();
++    const client = clientFromOptions({
++      baseOrigin,
++      token,
++      proofNonce: initialNonce,
++      signProof: async () => pendingPromise<string>(),
++      transport,
++    });
++    const observed = client
++      .downloadArtifact("/api/v1/downloads/{one_time_token}", {
++        path: {one_time_token: "download-token-0000000000000000001"},
++      })
++      .catch((error: unknown) => error);
++    await flushMicrotasks();
++
++    client.clear();
++    await flushMicrotasks();
++
++    expect(await promiseState(observed)).toBe("fulfilled");
++    await expect(observed).resolves.toMatchObject({
++      message: expect.stringContaining("session was cleared during download"),
++    });
++    expect(transport).not.toHaveBeenCalled();
++  });
++
++  it("cancels a late download response without rotating auth after clear", async () => {
++    let resolveTransport: ((response: Response) => void) | undefined;
++    const transportResult = new Promise<Response>((resolve) => {
++      resolveTransport = resolve;
++    });
++    const client = clientFromOptions({
++      baseOrigin,
++      token,
++      proofNonce: initialNonce,
++      signProof: async () => "proof.download.late.signature",
++      transport: async () => transportResult,
++    });
++    const observed = client
++      .downloadArtifact("/api/v1/downloads/{one_time_token}", {
++        path: {one_time_token: "download-token-0000000000000000001"},
++      })
++      .catch((error: unknown) => error);
++    await flushMicrotasks();
++
++    client.clear();
++    await flushMicrotasks();
++    expect(await promiseState(observed)).toBe("fulfilled");
++
++    const cancel = vi.fn<() => void>();
++    resolveTransport?.(
++      new Response(new ReadableStream<Uint8Array>({cancel}), {
++        status: 200,
++        headers: {
++          "Content-Disposition": 'attachment; filename="late.bin"',
++          "Content-Type": "application/octet-stream",
++          "DPoP-Nonce": secondNonce,
++        },
++      }),
++    );
++    await flushMicrotasks();
++
++    expect(cancel).toHaveBeenCalledOnce();
++    expect(client.isAuthenticated()).toBe(false);
++  });
++
++  it("fails closed when logout interrupts a download with pending headers", async () => {
++    let resolveTransport: ((response: Response) => void) | undefined;
++    const transportResult = new Promise<Response>((resolve) => {
++      resolveTransport = resolve;
++    });
++    const calls: LoopbackTransportRequest[] = [];
++    const client = clientFromOptions({
++      baseOrigin,
++      token,
++      proofNonce: initialNonce,
++      signProof: async () => "proof.download.logout.pending.signature",
++      transport: async (request) => {
++        calls.push(request);
++        return transportResult;
++      },
++    });
++    const active = client
++      .downloadArtifact("/api/v1/downloads/{one_time_token}", {
++        path: {one_time_token: "download-token-0000000000000000001"},
++      })
++      .catch((error: unknown) => error);
++    await flushMicrotasks();
++    expect(calls).toHaveLength(1);
++
++    const logout = client.logout().catch((error: unknown) => error);
++    await expect(active).resolves.toBeInstanceOf(TuntunClientProtocolError);
++    await expect(logout).resolves.toBeInstanceOf(TuntunClientProtocolError);
++    expect(calls).toHaveLength(1);
++    expect(client.isAuthenticated()).toBe(false);
++
++    const cancel = vi.fn<() => void>();
++    resolveTransport?.(
++      new Response(new ReadableStream<Uint8Array>({cancel}), {
++        status: 200,
++        headers: {
++          "Content-Disposition": 'attachment; filename="late.bin"',
++          "Content-Type": "application/octet-stream",
++          "DPoP-Nonce": secondNonce,
++        },
++      }),
++    );
++    await flushMicrotasks();
++    expect(cancel).toHaveBeenCalledOnce();
++  });
++
++  it("uses a fresh nonce for logout while a non-success download body is pending", async () => {
++    const cancel = vi.fn<() => void>();
++    const errorResponse = hangingJsonResponse(503, secondNonce, cancel);
++    const calls: LoopbackTransportRequest[] = [];
++    const proofs: LoopbackProofInput[] = [];
++    const client = clientFromOptions({
++      baseOrigin,
++      token,
++      proofNonce: initialNonce,
++      signProof: async (input) => {
++        proofs.push(input);
++        return `proof.${input.proofNonce}.signature`;
++      },
++      transport: async (request) => {
++        calls.push(request);
++        return calls.length === 1 ? errorResponse : noContentResponse(thirdNonce);
++      },
++    });
++    const artifact = client
++      .downloadArtifact("/api/v1/downloads/{one_time_token}", {
++        path: {one_time_token: "download-token-0000000000000000001"},
++      })
++      .catch((error: unknown) => error);
++    for (let index = 0; index < 20 && errorResponse.body?.locked !== true; index += 1) {
++      await Promise.resolve();
++    }
++    expect(errorResponse.body?.locked).toBe(true);
++
++    const logout = client.logout();
++
++    await expect(artifact).resolves.toBeInstanceOf(TuntunClientProtocolError);
++    await expect(logout).resolves.toBeUndefined();
++    expect(calls.map(({url}) => url)).toEqual([
++      `${baseOrigin}/api/v1/downloads/download-token-0000000000000000001`,
++      `${baseOrigin}/api/v1/auth/logout`,
++    ]);
++    expect(proofs.map(({proofNonce}) => proofNonce)).toEqual([initialNonce, secondNonce]);
++    expect(cancel).toHaveBeenCalledOnce();
++    expect(errorResponse.body?.locked).toBe(false);
++    expect(client.isAuthenticated()).toBe(false);
++  });
++
++  it("cancels a response when clear wins the metadata handoff microtask", async () => {
++    vi.useFakeTimers();
++    const cancel = vi.fn<() => void>();
++    const response = new Response(new ReadableStream<Uint8Array>({cancel}), {
++      status: 200,
++      headers: {
++        "Content-Disposition": 'attachment; filename="profile-export.ttbk"',
++        "Content-Type": "application/octet-stream",
++        "DPoP-Nonce": secondNonce,
++      },
++    });
++    const originalGet = response.headers.get.bind(response.headers);
++    let scheduledClear = false;
++    vi.spyOn(response.headers, "get").mockImplementation((name: string) => {
++      const value = originalGet(name);
++      if (name.toLowerCase() === "content-disposition" && !scheduledClear) {
++        scheduledClear = true;
++        queueMicrotask(() => client.clear());
++      }
++      return value;
++    });
++    const client = clientFromOptions({
++      baseOrigin,
++      token,
++      proofNonce: initialNonce,
++      signProof: async () => "proof.download.metadata.handoff.signature",
++      transport: async () => response,
++    });
++
++    await expect(
++      client.downloadArtifact("/api/v1/downloads/{one_time_token}", {
++        path: {one_time_token: "download-token-0000000000000000001"},
++      }),
++    ).rejects.toThrow("session was cleared during download");
++    await flushMicrotasks();
++
++    expect(cancel).toHaveBeenCalledOnce();
++    expect(response.body?.locked).toBe(false);
++    expect(client.isAuthenticated()).toBe(false);
++    expect(vi.getTimerCount()).toBe(0);
++  });
++
++  it("cancels a queued download header phase before it can sign or send", async () => {
++    let releaseFirstProof: (() => void) | undefined;
++    const firstProofReleased = new Promise<void>((resolve) => {
++      releaseFirstProof = resolve;
++    });
++    const proofs: LoopbackProofInput[] = [];
++    const transport = vi.fn<(request: LoopbackTransportRequest) => Promise<Response>>();
++    const client = clientFromOptions({
++      baseOrigin,
++      token,
++      proofNonce: initialNonce,
++      signProof: async (input) => {
++        proofs.push(input);
++        await firstProofReleased;
++        return "proof.download.queued.signature";
++      },
++      transport,
++    });
++    const blocker = client.request("GET", "/api/v1/overview").catch(() => undefined);
++    const observed = client
++      .downloadArtifact("/api/v1/downloads/{one_time_token}", {
++        path: {one_time_token: "download-token-0000000000000000001"},
++      })
++      .catch((error: unknown) => error);
++    await flushMicrotasks();
++    expect(proofs).toHaveLength(1);
++
++    client.clear();
++    await flushMicrotasks();
++    expect(await promiseState(observed)).toBe("fulfilled");
++    releaseFirstProof?.();
++    await blocker;
++    await flushMicrotasks();
++
++    expect(proofs).toHaveLength(1);
++    expect(transport).not.toHaveBeenCalled();
++    await expect(observed).resolves.toBeInstanceOf(TuntunClientProtocolError);
++  });
++
++  it("rejects a queued download promptly after clear while an earlier transport is late", async () => {
++    let resolveTransport: ((response: Response) => void) | undefined;
++    const transportResult = new Promise<Response>((resolve) => {
++      resolveTransport = resolve;
++    });
++    const calls: LoopbackTransportRequest[] = [];
++    const proofs: LoopbackProofInput[] = [];
++    const client = clientFromOptions({
++      baseOrigin,
++      token,
++      proofNonce: initialNonce,
++      signProof: async (input) => {
++        proofs.push(input);
++        return "proof.download.clear.queue.signature";
++      },
++      transport: async (request) => {
++        calls.push(request);
++        return transportResult;
++      },
++    });
++    const first = client
++      .downloadArtifact("/api/v1/downloads/{one_time_token}", {
++        path: {one_time_token: "download-token-0000000000000000001"},
++      })
++      .catch((error: unknown) => error);
++    const second = client
++      .downloadArtifact("/api/v1/downloads/{one_time_token}", {
++        path: {one_time_token: "download-token-0000000000000000002"},
++      })
++      .catch((error: unknown) => error);
++    await flushMicrotasks();
++    expect(calls).toHaveLength(1);
++
++    client.clear();
++    await flushMicrotasks();
++
++    expect(await promiseState(first)).toBe("fulfilled");
++    expect(await promiseState(second)).toBe("fulfilled");
++    expect(proofs).toHaveLength(1);
++    expect(calls).toHaveLength(1);
++
++    const cancel = vi.fn<() => void>();
++    resolveTransport?.(
++      new Response(new ReadableStream<Uint8Array>({cancel}), {
++        status: 200,
++        headers: {
++          "Content-Disposition": 'attachment; filename="late.bin"',
++          "Content-Type": "application/octet-stream",
++          "DPoP-Nonce": secondNonce,
++        },
++      }),
++    );
++    await flushMicrotasks();
++    expect(cancel).toHaveBeenCalledOnce();
++  });
++
++  it("releases nonce serialization after headers while the download body is pending", async () => {
++    const calls: LoopbackTransportRequest[] = [];
++    const proofs: LoopbackProofInput[] = [];
++    const client = clientFromOptions({
++      baseOrigin,
++      token,
++      proofNonce: initialNonce,
++      signProof: async (input) => {
++        proofs.push(input);
++        return `proof.${input.proofNonce}.signature`;
++      },
++      transport: async (request) => {
++        calls.push(request);
++        if (calls.length === 1) return hangingDownloadResponse(secondNonce, () => undefined);
++        return jsonResponse(200, {state: "enabled"}, thirdNonce);
++      },
++    });
++    const download = client
++      .downloadArtifact("/api/v1/downloads/{one_time_token}", {
++        path: {one_time_token: "download-token-0000000000000000001"},
++      })
++      .catch((error: unknown) => error);
++    await flushMicrotasks();
++
++    const privacyActivation = client.mutate("POST", "/api/v1/privacy/activate", {
++      body: {reason_code: "owner_console"},
++    });
++    await vi.waitFor(() => expect(calls).toHaveLength(2));
++
++    expect(calls.map(({url}) => url)).toEqual([
++      `${baseOrigin}/api/v1/downloads/download-token-0000000000000000001`,
++      `${baseOrigin}/api/v1/privacy/activate`,
++    ]);
++    await expect(privacyActivation).resolves.toEqual({state: "enabled"});
++    expect(proofs.map(({proofNonce}) => proofNonce)).toEqual([initialNonce, secondNonce]);
++    client.clear();
++    await expect(download).resolves.toBeInstanceOf(TuntunClientProtocolError);
++  });
++
++  it("preempts active and queued downloads so logout uses the fresh header nonce", async () => {
++    vi.useFakeTimers();
++    const cancel = vi.fn<() => void>();
++    const activeResponse = hangingDownloadResponse(secondNonce, cancel);
++    const calls: LoopbackTransportRequest[] = [];
++    const proofs: LoopbackProofInput[] = [];
++    const client = clientFromOptions({
++      baseOrigin,
++      token,
++      proofNonce: initialNonce,
++      downloadTimeoutMs: 5_000,
++      signProof: async (input) => {
++        proofs.push(input);
++        return `proof.${input.proofNonce}.signature`;
++      },
++      transport: async (request) => {
++        calls.push(request);
++        if (request.url.endsWith("/api/v1/auth/logout")) {
++          return noContentResponse(thirdNonce);
++        }
++        if (calls.length > 1) {
++          throw new Error("queued download reached transport ahead of logout");
++        }
++        return activeResponse;
++      },
++    });
++
++    const active = client
++      .downloadArtifact("/api/v1/downloads/{one_time_token}", {
++        path: {one_time_token: "download-token-0000000000000000001"},
++      })
++      .catch((error: unknown) => error);
++    for (let index = 0; index < 20 && activeResponse.body?.locked !== true; index += 1) {
++      await Promise.resolve();
++    }
++    expect(calls).toHaveLength(1);
++    expect(activeResponse.body?.locked).toBe(true);
++    const queued = client
++      .downloadArtifact("/api/v1/downloads/{one_time_token}", {
++        path: {one_time_token: "download-token-0000000000000000002"},
++      })
++      .catch((error: unknown) => error);
++    const logout = client.logout();
++    for (let index = 0; index < 20 && calls.length < 2; index += 1) {
++      await Promise.resolve();
++    }
++
++    expect(calls.map(({url}) => url)).toEqual([
++      `${baseOrigin}/api/v1/downloads/download-token-0000000000000000001`,
++      `${baseOrigin}/api/v1/auth/logout`,
++    ]);
++    await expect(active).resolves.toMatchObject({
++      message: expect.stringContaining("cancelled for logout"),
++    });
++    await expect(queued).resolves.toMatchObject({
++      message: expect.stringContaining("logout is pending"),
++    });
++    await expect(logout).resolves.toBeUndefined();
++    expect(proofs.map(({proofNonce}) => proofNonce)).toEqual([initialNonce, secondNonce]);
++    expect(cancel).toHaveBeenCalledOnce();
++    expect(client.isAuthenticated()).toBe(false);
++    expect(vi.getTimerCount()).toBe(0);
++  });
++
++  it("does not publish body bytes when logout races completed stream delivery", async () => {
++    let bodyController: ReadableStreamDefaultController<Uint8Array> | undefined;
++    const response = new Response(
++      new ReadableStream<Uint8Array>({
++        start(controller) {
++          bodyController = controller;
++        },
++      }),
++      {
++        status: 200,
++        headers: {
++          "Content-Disposition": 'attachment; filename="profile-export.ttbk"',
++          "Content-Type": "application/octet-stream",
++          "DPoP-Nonce": secondNonce,
++        },
++      },
++    );
++    const calls: LoopbackTransportRequest[] = [];
++    const client = clientFromOptions({
++      baseOrigin,
++      token,
++      proofNonce: initialNonce,
++      signProof: async ({proofNonce}) => `proof.${proofNonce}.signature`,
++      transport: async (request) => {
++        calls.push(request);
++        return calls.length === 1 ? response : noContentResponse(thirdNonce);
++      },
++    });
++    const artifact = client
++      .downloadArtifact("/api/v1/downloads/{one_time_token}", {
++        path: {one_time_token: "download-token-0000000000000000001"},
++      })
++      .catch((error: unknown) => error);
++    for (let index = 0; index < 20 && response.body?.locked !== true; index += 1) {
++      await Promise.resolve();
++    }
++    expect(response.body?.locked).toBe(true);
++
++    bodyController?.enqueue(new TextEncoder().encode("complete"));
++    bodyController?.close();
++    const logout = client.logout();
++
++    await expect(artifact).resolves.toMatchObject({
++      message: expect.stringContaining("cancelled for logout"),
++    });
++    await expect(logout).resolves.toBeUndefined();
++    expect(calls.map(({url}) => url)).toEqual([
++      `${baseOrigin}/api/v1/downloads/download-token-0000000000000000001`,
++      `${baseOrigin}/api/v1/auth/logout`,
++    ]);
++  });
++
++  it("accepts a streamed 2 MiB profile archive within the C14 download bound", async () => {
++    const archive = new Uint8Array(2 * 1024 * 1024);
++    archive[0] = 0x54;
++    archive[archive.byteLength - 1] = 0x4e;
++    const client = clientFor(
++      [
++        new Response(archive, {
++          status: 200,
++          headers: {
++            "Content-Disposition": 'attachment; filename="profile-export.ttbk"',
++            "Content-Type": "application/octet-stream",
++            "DPoP-Nonce": secondNonce,
++          },
++        }),
++      ],
++      [],
++      [],
++    );
++
++    const downloaded = await client.download("/api/v1/downloads/{one_time_token}", {
++      path: {one_time_token: "download-token-0000000000000000001"},
++    });
++
++    expect(downloaded).toHaveLength(archive.byteLength);
++    expect(downloaded[0]).toBe(0x54);
++    expect(downloaded[downloaded.byteLength - 1]).toBe(0x4e);
++  });
++
++  it("allows a download body to run beyond ten seconds under its independent deadline", async () => {
++    vi.useFakeTimers();
++    const client = clientFromOptions({
++      baseOrigin,
++      token,
++      proofNonce: initialNonce,
++      requestTimeoutMs: 100,
++      downloadTimeoutMs: 20_000,
++      signProof: async () => "proof.download.deadlines.signature",
++      transport: async () => {
++        let timer: ReturnType<typeof setTimeout> | undefined;
++        return new Response(
++          new ReadableStream<Uint8Array>({
++            start(controller) {
++              timer = setTimeout(() => {
++                controller.enqueue(new TextEncoder().encode("download"));
++                controller.close();
++              }, 10_100);
++            },
++            cancel() {
++              if (timer !== undefined) clearTimeout(timer);
++            },
++          }),
++          {
++            status: 200,
++            headers: {
++              "Content-Disposition": 'attachment; filename="profile-export.ttbk"',
++              "Content-Type": "application/octet-stream",
++              "DPoP-Nonce": secondNonce,
++            },
++          },
++        );
++      },
++    });
++
++    const observed = client.download("/api/v1/downloads/{one_time_token}", {
++      path: {one_time_token: "download-token-0000000000000000001"},
++    });
++    await flushMicrotasks();
++    await vi.advanceTimersByTimeAsync(10_101);
++
++    await expect(observed.then((bytes) => decoder.decode(bytes))).resolves.toBe("download");
++    expect(vi.getTimerCount()).toBe(0);
++  });
++
+   it("enforces the generated one-time download token grammar before signing", async () => {
+     const invalidTokens = [
+       ".".repeat(32),
+       "!".repeat(32),
+       "a".repeat(31) + "\u00e9",
+       "a".repeat(31) + " ",
+       "a".repeat(31) + "/",
+       "",
+       "a".repeat(513),
+     ];
+ 
+     for (const oneTimeToken of invalidTokens) {
+       const calls: LoopbackTransportRequest[] = [];
+       const proofs: LoopbackProofInput[] = [];
+       const client = clientFor([], calls, proofs);
+       const download = (client as unknown as {download: UnsafeDownload}).download.bind(client);
+ 
+       await expect(
+         (async () =>
+           download("/api/v1/downloads/{one_time_token}", {
+             path: {one_time_token: oneTimeToken},
+           }))(),
+         JSON.stringify(oneTimeToken),
+       ).rejects.toThrow("path parameter is invalid: one_time_token");
+       expect(proofs, JSON.stringify(oneTimeToken)).toEqual([]);
+       expect(calls, JSON.stringify(oneTimeToken)).toEqual([]);
+     }
+ 
+     const minimumToken = "AZaz09_-".repeat(4);
+     const maximumToken = "A".repeat(510) + "_-";
+     const calls: LoopbackTransportRequest[] = [];
+     const proofs: LoopbackProofInput[] = [];
+     const client = clientFor(
+       [
+         new Response("minimum", {
+           status: 200,
+           headers: {
++            "Content-Disposition": 'attachment; filename="minimum.bin"',
+             "Content-Type": "application/octet-stream",
+             "DPoP-Nonce": secondNonce,
+           },
+         }),
+         new Response("maximum", {
+           status: 200,
+           headers: {
++            "Content-Disposition": 'attachment; filename="maximum.bin"',
+             "Content-Type": "application/octet-stream",
+             "DPoP-Nonce": thirdNonce,
+           },
+         }),
+       ],
+       calls,
+       proofs,
+     );
+     const download = (client as unknown as {download: UnsafeDownload}).download.bind(client);
+ 
+     expect(
+       decoder.decode(
+         await download("/api/v1/downloads/{one_time_token}", {
+           path: {one_time_token: minimumToken},
+         }),
+       ),
+     ).toBe("minimum");
+     expect(
+       decoder.decode(
+         await download("/api/v1/downloads/{one_time_token}", {
+           path: {one_time_token: maximumToken},
+         }),
+       ),
+     ).toBe("maximum");
+     expect(proofs.map(({url}) => url)).toEqual([
+       `${baseOrigin}/api/v1/downloads/${minimumToken}`,
+       `${baseOrigin}/api/v1/downloads/${maximumToken}`,
+     ]);
+     expect(calls.map(({url}) => url)).toEqual(proofs.map(({url}) => url));
+   });
+ 
+   it("requires exact generated success status and media before returning results", async () => {
+     const read = clientFor([noContentResponse(secondNonce)], [], []);
+     await expect(read.request("GET", "/api/v1/overview")).rejects.toThrow(
+       "response status does not match generated contract",
+     );
+ 
+     const deleteMemory = clientFor(
+       [jsonResponse(200, {deleted: true}, secondNonce)],
+       [],
+@@ -1368,116 +2156,166 @@ describe("TuntunClient", () => {
+     ).rejects.toThrow("response status does not match generated contract");
+ 
+     const sse = clientFor(
+       [
+         new Response("{}", {
+           status: 200,
+           headers: {
+             "Content-Type": "application/json",
+             "DPoP-Nonce": secondNonce,
+           },
+         }),
+       ],
+       [],
+       [],
+     );
+     await expect(sse.raw("GET", "/api/v1/status/events")).rejects.toThrow(
+       "response media does not match generated contract",
+     );
+ 
+     const downloadClient = clientFor(
+       [
+         new Response("data: {}\n\n", {
+           status: 200,
+           headers: {
+             "Content-Type": "text/event-stream",
+             "DPoP-Nonce": secondNonce,
+           },
+         }),
+       ],
+       [],
+       [],
+     ) as unknown as {download: UnsafeDownload};
+     const download = downloadClient.download.bind(downloadClient);
+     await expect(
+       download("/api/v1/downloads/{one_time_token}", {
+         path: {one_time_token: "download-token-0000000000000000001"},
+       }),
+     ).rejects.toThrow("response media does not match generated contract");
+   });
+ 
+-  it("applies the nonrenewable request deadline to one-time download body consumption", async () => {
++  it("applies the nonrenewable download deadline to one-time body consumption", async () => {
+     vi.useFakeTimers();
+     const calls: LoopbackTransportRequest[] = [];
+     const cancels = vi.fn<() => void>();
+     const client = clientFromOptions({
+       baseOrigin,
+       token,
+       proofNonce: initialNonce,
+-      requestTimeoutMs: 100,
++      downloadTimeoutMs: 100,
+       signProof: async () => "proof.download.timeout.signature",
+       transport: async (request) => {
+         calls.push(request);
+         return hangingDownloadResponse(secondNonce, cancels);
+       },
+     });
+     const download = (client as unknown as {download: UnsafeDownload}).download.bind(client);
+ 
+     const observed = download("/api/v1/downloads/{one_time_token}", {
+       path: {one_time_token: "download-token-0000000000000000001"},
+     }).catch((error: unknown) => error);
+ 
+     await flushMicrotasks();
+     expect(calls).toHaveLength(1);
+     await vi.advanceTimersByTimeAsync(101);
+     await expect(promiseState(observed)).resolves.toBe("fulfilled");
+     const error = await observed;
+ 
+     expect(error).toBeInstanceOf(TuntunClientProtocolError);
+     expect((error as Error).message).toContain("timed out");
+     expect(cancels).toHaveBeenCalledOnce();
+     expect(vi.getTimerCount()).toBe(0);
++    expect(client.isAuthenticated()).toBe(false);
+     await expect(client.request("GET", "/api/v1/privacy")).rejects.toThrow(
+       "session is cleared",
+     );
+   });
+ 
++  it("does not renew the fixed download deadline when chunks keep arriving", async () => {
++    vi.useFakeTimers();
++    const cancel = vi.fn<() => void>();
++    let interval: ReturnType<typeof setInterval> | undefined;
++    const client = clientFromOptions({
++      baseOrigin,
++      token,
++      proofNonce: initialNonce,
++      requestTimeoutMs: 100,
++      downloadTimeoutMs: 200,
++      signProof: async () => "proof.download.trickle.signature",
++      transport: async () =>
++        new Response(
++          new ReadableStream<Uint8Array>({
++            start(controller) {
++              interval = setInterval(() => controller.enqueue(new Uint8Array([1])), 50);
++            },
++            cancel() {
++              if (interval !== undefined) clearInterval(interval);
++              cancel();
++            },
++          }),
++          {
++            status: 200,
++            headers: {
++              "Content-Disposition": 'attachment; filename="trickle.bin"',
++              "Content-Type": "application/octet-stream",
++              "DPoP-Nonce": secondNonce,
++            },
++          },
++        ),
++    });
++
++    const observed = client
++      .downloadArtifact("/api/v1/downloads/{one_time_token}", {
++        path: {one_time_token: "download-token-0000000000000000001"},
++      })
++      .catch((error: unknown) => error);
++    await flushMicrotasks();
++    await vi.advanceTimersByTimeAsync(201);
++
++    await expect(observed).resolves.toMatchObject({
++      message: expect.stringContaining("download timed out"),
++    });
++    expect(cancel).toHaveBeenCalledOnce();
++    expect(client.isAuthenticated()).toBe(false);
++    expect(vi.getTimerCount()).toBe(0);
++  });
++
+   it("request rejects non-generated owner API paths before signing", async () => {
+     const calls: LoopbackTransportRequest[] = [];
+     const proofs: LoopbackProofInput[] = [];
+     const client = clientFor(
+       invalidOwnerApiPaths.map(() =>
+         jsonResponse(200, {status: "unexpected"}, secondNonce),
+       ),
+       calls,
+       proofs,
+     );
+     const request = client.request.bind(client) as unknown as UnsafeRequest;
+ 
+     for (const path of invalidOwnerApiPaths) {
+       if (parserRewrittenOwnerApiPathSet.has(path)) {
+         expectUrlParserWouldRewrite(path);
+       }
+       await expect(request("GET", path), path).rejects.toThrow(
+         "owner API route is not registered",
+       );
+     }
+     expect(proofs).toEqual([]);
+     expect(calls).toEqual([]);
+   });
+ 
+   it("raw rejects non-generated owner API paths before signing", async () => {
+     const calls: LoopbackTransportRequest[] = [];
+     const proofs: LoopbackProofInput[] = [];
+     const client = clientFor(
+       invalidOwnerApiPaths.map(() =>
+         new Response("data: {}\n\n", {
+           status: 200,
+           headers: {
+             "Content-Type": "text/event-stream",
+             "DPoP-Nonce": secondNonce,
+           },
+         }),
+       ),
+       calls,
+       proofs,
+     );
+@@ -1784,80 +2622,96 @@ describe("TuntunClient", () => {
+ 
+   it("clears the session after an ambiguous transport failure", async () => {
+     const transport = vi.fn(async () => {
+       throw new Error("connection reset after write");
+     });
+     const client = new TuntunClient({
+       baseOrigin,
+       token,
+       proofNonce: initialNonce,
+       signProof: async () => "proof.transport.signature",
+       transport,
+     });
+ 
+     await expect(
+       client.mutate("POST", "/api/v1/privacy/activate", {
+         body: {reason_code: "owner_console"},
+       }),
+     ).rejects.toThrow("outcome is ambiguous");
+     await expect(client.request("GET", "/api/v1/overview")).rejects.toThrow(
+       "session is cleared",
+     );
+     expect(transport).toHaveBeenCalledOnce();
+   });
+ 
+   it("rejects configured request deadlines outside the fixed bounds", () => {
+     const options = (requestTimeoutMs: number): ClientOptionsForTest => ({
+       baseOrigin,
+       token,
+       proofNonce: initialNonce,
+       requestTimeoutMs,
+       signProof: async () => "proof.timeout.signature",
+       transport: async () => jsonResponse(200, {}, secondNonce),
+     });
+ 
+     expect(() => clientFromOptions(options(99))).toThrow("request timeout");
+     expect(() => clientFromOptions(options(30_001))).toThrow("request timeout");
+     expect(() => clientFromOptions(options(100))).not.toThrow();
+     expect(() => clientFromOptions(options(30_000))).not.toThrow();
+   });
+ 
++  it("rejects configured download deadlines outside the fixed bounds", () => {
++    const options = (downloadTimeoutMs: number): ClientOptionsForTest => ({
++      baseOrigin,
++      token,
++      proofNonce: initialNonce,
++      downloadTimeoutMs,
++      signProof: async () => "proof.timeout.signature",
++      transport: async () => jsonResponse(200, {}, secondNonce),
++    });
++
++    expect(() => clientFromOptions(options(99))).toThrow("download timeout");
++    expect(() => clientFromOptions(options(600_001))).toThrow("download timeout");
++    expect(() => clientFromOptions(options(100))).not.toThrow();
++    expect(() => clientFromOptions(options(600_000))).not.toThrow();
++  });
++
+   it("times out a hung proof signer, clears the session, and unblocks the nonce queue", async () => {
+     vi.useFakeTimers();
+     const proofs: LoopbackProofInput[] = [];
+     const transport = vi.fn<(request: LoopbackTransportRequest) => Promise<Response>>();
+     const client = clientFromOptions({
+       baseOrigin,
+       token,
+       proofNonce: initialNonce,
+       requestTimeoutMs: 100,
+       signProof: async (input) => {
+         proofs.push(input);
+         return pendingPromise();
+       },
+       transport,
+     });
+ 
+     const pending = client.request("GET", "/api/v1/overview");
+     const observed = pending.catch((error: unknown) => error);
+ 
+     await flushMicrotasks();
+     expect(proofs).toHaveLength(1);
+     await vi.advanceTimersByTimeAsync(101);
+     await expect(promiseState(observed)).resolves.toBe("fulfilled");
+     const error = await observed;
+ 
+     expect(error).toBeInstanceOf(TuntunClientProtocolError);
+     expect((error as Error).message).toContain("timed out");
+     expect(transport).not.toHaveBeenCalled();
+     expect(vi.getTimerCount()).toBe(0);
+     await expect(client.request("GET", "/api/v1/privacy")).rejects.toThrow(
+       "session is cleared",
+     );
+   });
+ 
+   it("times out and aborts a hung transport without permanently wedging the nonce queue", async () => {
+     vi.useFakeTimers();
+     const calls: LoopbackTransportRequest[] = [];
+     let transportSignal: AbortSignal | undefined;
+     const client = clientFromOptions({
+       baseOrigin,
+
+diff --git a/private/tmp/tuntun-browser-download-before.gPZp3z/client-types.ts b/tests/unit/admin/client-types.ts
+index 0316801..e3d6693 100644
+--- a/private/tmp/tuntun-browser-download-before.gPZp3z/client-types.ts
++++ b/tests/unit/admin/client-types.ts
+@@ -1,72 +1,90 @@
+-import {type StepUpRequired, TuntunClient} from "../../../apps/admin/src/api/client";
++import {
++  type OwnerDownloadArtifact,
++  type StepUpRequired,
++  TuntunClient,
++} from "../../../apps/admin/src/api/client";
+ 
+ declare const client: TuntunClient;
+ declare const stepUp: (required: StepUpRequired) => Promise<string>;
+ 
+ const preparedMutationId = "018f6d41-7b0d-7bb7-8c2a-64e7cbf2588c";
+ const idempotencyKey = "018f6d41-7b0d-7bb7-8c2a-64e7cbf2588b";
+ 
+ void client.request("GET", "/api/v1/overview");
+ void client.request("GET", "/api/v1/audit", {query: {limit: 25}});
+ void client.request("POST", "/api/v1/auth/step-up/pin", {
+   body: {
+     prepared_mutation_id: preparedMutationId,
+     idempotency_key: idempotencyKey,
+     pin: "12345678",
+   },
+ });
+ void client.mutate(
+   "PATCH",
+   "/api/v1/budget",
+   {
+     body: {hard_limit_micros_sgd: 150_000_000},
+   },
+   stepUp,
+ );
+ void client.mutate("POST", "/api/v1/privacy/activate", {
+   body: {reason_code: "owner_console"},
+ });
+ void client.raw("GET", "/api/v1/status/events");
+ void client.download("/api/v1/downloads/{one_time_token}", {
+   path: {one_time_token: "download-token-0000000000000000001"},
+ });
++const artifact: Promise<OwnerDownloadArtifact> = client.downloadArtifact(
++  "/api/v1/downloads/{one_time_token}",
++  {path: {one_time_token: "download-token-0000000000000000001"}},
++);
++void artifact;
++const authenticated: boolean = client.isAuthenticated();
++void authenticated;
++
++declare const downloadedArtifact: OwnerDownloadArtifact;
++const closedMediaType: "application/json" | "application/octet-stream" =
++  downloadedArtifact.mediaType;
++void closedMediaType;
++// @ts-expect-error Download metadata is immutable.
++downloadedArtifact.filename = "caller-controlled.bin";
+ 
+ // @ts-expect-error Unknown generated routes must not typecheck.
+ void client.request("GET", "/api/v1/not-a-route");
+ 
+ // @ts-expect-error Query strings are built from typed query objects, not raw path input.
+ void client.request("GET", "/api/v1/audit?limit=25");
+ 
+ // @ts-expect-error Public request POST is limited to generated step-up protocol routes.
+ void client.request("POST", "/api/v1/privacy/activate", {
+   body: {reason_code: "owner_console"},
+ });
+ 
+ void client.mutate(
+   "DELETE",
+   // @ts-expect-error Mutation method must match the generated operation for the route.
+   "/api/v1/budget",
+   {
+     body: {hard_limit_micros_sgd: 150_000_000},
+   },
+   stepUp,
+ );
+ 
+ void client.mutate(
+   "PATCH",
+   // @ts-expect-error Mutation routes must come from the generated operation set.
+   "/api/v1/not-a-route",
+   {
+     body: {hard_limit_micros_sgd: 150_000_000},
+   },
+   stepUp,
+ );
+ 
+ void client.mutate(
+   "PATCH",
+   "/api/v1/budget",
+   {
+     // @ts-expect-error Caller input must not include mutation-envelope fields.
+     body: {hard_limit_micros_sgd: 150_000_000, idempotency_key: idempotencyKey},
+   },
+   stepUp,
+
+

@@ -1,0 +1,10 @@
+[
+  {
+    "path": "apps/core/src/tuntun_core/services/poc/session_supervisor.py",
+    "sha256": "41a00ebd5b0f795791ddbc48c1ad62589add7076441d25ca9e3fb5935f7a7e3f"
+  },
+  {
+    "path": "tests/unit/poc/test_session_supervisor.py",
+    "sha256": "002636650797444ee94e3d12ab6e20d54bd1ab90d8fa1dca603c68380d2b1072"
+  }
+]

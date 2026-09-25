@@ -1,0 +1,22 @@
+[
+  {
+    "path": "apps/core/src/tuntun_core/services/poc/deadlines.py",
+    "sha256": "fca23d0f31a5e6e2418bb422034d49ad261076b5ca9c3c77736753a64084d1b6"
+  },
+  {
+    "path": "apps/core/src/tuntun_core/services/poc/voice_turn.py",
+    "sha256": "b35f8322da42296f7b3456fe02de559e7d21a0f242df55772cc60559cd81b48b"
+  },
+  {
+    "path": "apps/core/src/tuntun_core/services/poc/operation_tasks.py",
+    "sha256": "30aff024309473e5fa6f30bd3f99811bf1f7d22ebf93f70c3c8e6ce29006e4a3"
+  },
+  {
+    "path": "tests/unit/poc/test_session_deadlines.py",
+    "sha256": "2981c483a08144b3b540cfc5a1a84ea4ce1f103b9bf61809a096412c384b18d1"
+  },
+  {
+    "path": "tests/unit/poc/test_voice_turn.py",
+    "sha256": "0a00a3ccc374d0ff32dafd493b98ae90cec4216154812a7273a9479fdd99336a"
+  }
+]

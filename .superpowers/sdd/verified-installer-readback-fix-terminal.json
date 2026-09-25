@@ -1,0 +1,48 @@
+{
+  "red": [
+    {
+      "chunk_id": "010dd0",
+      "wall_time_seconds": 1.00191725,
+      "session_id": 56871,
+      "original_token_count": 0,
+      "output": ""
+    },
+    {
+      "chunk_id": "e8ea9d",
+      "wall_time_seconds": 0.00000675,
+      "exit_code": 1,
+      "original_token_count": 549,
+      "output": "FF                                                                       [100%]\n=================================== FAILURES ===================================\n_ test_readback_retains_uncaptured_prebind_error_before_parent_recovery[False] _\ntests/integration/deploy/test_installation_ownership_lifecycle.py:764: in test_readback_retains_uncaptured_prebind_error_before_parent_recovery\n    assert len(retained) == 1, \"uncaptured prebind resources must retain installation admission\"\nE   AssertionError: uncaptured prebind resources must retain installation admission\nE   assert 0 == 1\nE    +  where 0 = len([])\n_ test_readback_retains_uncaptured_prebind_error_before_parent_recovery[True] __\ntests/integration/deploy/test_installation_ownership_lifecycle.py:764: in test_readback_retains_uncaptured_prebind_error_before_parent_recovery\n    assert len(retained) == 1, \"uncaptured prebind resources must retain installation admission\"\nE   AssertionError: uncaptured prebind resources must retain installation admission\nE   assert 0 == 1\nE    +  where 0 = len([])\n=============================== warnings summary ===============================\n.venv/lib/python3.12/site-packages/langgraph/checkpoint/base/__init__.py:17\n  /Users/smishra9/Applications/funProj/Projec_TunTun/Project_TunTun/.worktrees/live-cloud-production-composition/.venv/lib/python3.12/site-packages/langgraph/checkpoint/base/__init__.py:17: LangChainPendingDeprecationWarning: The default value of `allowed_objects` will change in a future version. Pass an explicit value (e.g., allowed_objects='messages' or allowed_objects='core') to suppress this warning.\n    from langgraph.checkpoint.serde.jsonplus import JsonPlusSerializer\n\n-- Docs: https://docs.pytest.org/en/stable/how-to/capture-warnings.html\n=========================== short test summary info ============================\nFAILED tests/integration/deploy/test_installation_ownership_lifecycle.py::test_readback_retains_uncaptured_prebind_error_before_parent_recovery[False]\nFAILED tests/integration/deploy/test_installation_ownership_lifecycle.py::test_readback_retains_uncaptured_prebind_error_before_parent_recovery[True]\n2 failed, 44 deselected, 1 warning in 1.28s\n"
+    }
+  ],
+  "green": [
+    {
+      "chunk_id": "c844ba",
+      "wall_time_seconds": 1.00091075,
+      "session_id": 56887,
+      "original_token_count": 0,
+      "output": ""
+    },
+    {
+      "chunk_id": "745185",
+      "wall_time_seconds": 0.000006667,
+      "exit_code": 1,
+      "original_token_count": 592,
+      "output": "FF                                                                       [100%]\n=================================== FAILURES ===================================\n_ test_readback_retains_uncaptured_prebind_error_before_parent_recovery[False] _\ntests/integration/deploy/test_installation_ownership_lifecycle.py:781: in test_readback_retains_uncaptured_prebind_error_before_parent_recovery\n    lifecycle_module.RecoveryCoordinator(layout, FakeOps()).resume(record.record_id)\napps/core/src/tuntun_core/deploy/lifecycle.py:1061: in resume\n    raise InstallationError(\"lifecycle recovery needs owner recovery\")\nE   tuntun_core.deploy.lifecycle.InstallationError: lifecycle recovery needs owner recovery\n_ test_readback_retains_uncaptured_prebind_error_before_parent_recovery[True] __\ntests/integration/deploy/test_installation_ownership_lifecycle.py:781: in test_readback_retains_uncaptured_prebind_error_before_parent_recovery\n    lifecycle_module.RecoveryCoordinator(layout, FakeOps()).resume(record.record_id)\napps/core/src/tuntun_core/deploy/lifecycle.py:1061: in resume\n    raise InstallationError(\"lifecycle recovery needs owner recovery\")\nE   tuntun_core.deploy.lifecycle.InstallationError: lifecycle recovery needs owner recovery\n=============================== warnings summary ===============================\n.venv/lib/python3.12/site-packages/langgraph/checkpoint/base/__init__.py:17\n  /Users/smishra9/Applications/funProj/Projec_TunTun/Project_TunTun/.worktrees/live-cloud-production-composition/.venv/lib/python3.12/site-packages/langgraph/checkpoint/base/__init__.py:17: LangChainPendingDeprecationWarning: The default value of `allowed_objects` will change in a future version. Pass an explicit value (e.g., allowed_objects='messages' or allowed_objects='core') to suppress this warning.\n    from langgraph.checkpoint.serde.jsonplus import JsonPlusSerializer\n\n-- Docs: https://docs.pytest.org/en/stable/how-to/capture-warnings.html\n=========================== short test summary info ============================\nFAILED tests/integration/deploy/test_installation_ownership_lifecycle.py::test_readback_retains_uncaptured_prebind_error_before_parent_recovery[False]\nFAILED tests/integration/deploy/test_installation_ownership_lifecycle.py::test_readback_retains_uncaptured_prebind_error_before_parent_recovery[True]\n2 failed, 44 deselected, 1 warning in 1.24s\n"
+    },
+    {
+      "chunk_id": "60f649",
+      "wall_time_seconds": 1.000685916,
+      "session_id": 19261,
+      "original_token_count": 0,
+      "output": ""
+    },
+    {
+      "chunk_id": "ff2587",
+      "wall_time_seconds": 0.000013125,
+      "exit_code": 0,
+      "original_token_count": 209,
+      "output": "..                                                                       [100%]\n=============================== warnings summary ===============================\n.venv/lib/python3.12/site-packages/langgraph/checkpoint/base/__init__.py:17\n  /Users/smishra9/Applications/funProj/Projec_TunTun/Project_TunTun/.worktrees/live-cloud-production-composition/.venv/lib/python3.12/site-packages/langgraph/checkpoint/base/__init__.py:17: LangChainPendingDeprecationWarning: The default value of `allowed_objects` will change in a future version. Pass an explicit value (e.g., allowed_objects='messages' or allowed_objects='core') to suppress this warning.\n    from langgraph.checkpoint.serde.jsonplus import JsonPlusSerializer\n\n-- Docs: https://docs.pytest.org/en/stable/how-to/capture-warnings.html\n2 passed, 44 deselected, 1 warning in 1.14s\n"
+    }
+  ]
+}

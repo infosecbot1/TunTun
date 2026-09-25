@@ -1,0 +1,483 @@
+diff --git a/.superpowers/sdd/owner-approval-memory-closure-test-draft-review.diff b/.superpowers/sdd/owner-approval-memory-closure-test-draft-review-v2.diff
+index 9c1c7c7..eabf799 100644
+--- a/.superpowers/sdd/owner-approval-memory-closure-test-draft-review.diff
++++ b/.superpowers/sdd/owner-approval-memory-closure-test-draft-review-v2.diff
+@@ -1,14 +1,14 @@
+ # Memory closure — three draft-only test increments
+ 
+ Base: exact preserved beforecopies, not HEAD. These are unexecuted test drafts; production and original live tests are unchanged. Review current-interface callable setup and plan coverage; runtime RED/GREEN follows later release.
+ 
+ diff --git a/.superpowers/sdd/owner-approval-memory-closure-before/tests/integration/memory/test_child_memory_consent_revocation.py b/.superpowers/sdd/owner-approval-memory-closure-test-drafts/tests/integration/memory/test_child_memory_consent_revocation.py
+-index 2f80191..da3cf8f 100644
++index 2f80191..3cbed7b 100644
+ --- a/.superpowers/sdd/owner-approval-memory-closure-before/tests/integration/memory/test_child_memory_consent_revocation.py
+ +++ b/.superpowers/sdd/owner-approval-memory-closure-test-drafts/tests/integration/memory/test_child_memory_consent_revocation.py
+ @@ -1,37 +1,133 @@
+  from __future__ import annotations
+  
+  # ruff: noqa: F811
+ +import asyncio
+ +from contextlib import suppress
+@@ -346,17 +346,17 @@ index 2f80191..da3cf8f 100644
+  @pytest.mark.asyncio
+  @pytest.mark.parametrize(
+      "invalid_input",
+      ("purpose", "granted", "new_receipt", "not_uuid", "wrong_actor"),
+  )
+  async def test_child_memory_handler_rejects_invalid_input_before_any_mutation(
+      child_runtime: _Harness,
+      invalid_input: str,
+-@@ -844,32 +1085,149 @@ async def test_child_memory_handler_rejects_invalid_input_before_any_mutation(
++@@ -844,32 +1085,169 @@ async def test_child_memory_handler_rejects_invalid_input_before_any_mutation(
+                  child_runtime.clock.now(),
+                  replaced_receipt_id=replaced_receipt_id,  # type: ignore[arg-type]
+              )
+          await uow.rollback()
+  
+      with child_runtime.engine.connect() as connection:
+          after = tuple(connection.exec_driver_sql("SELECT * FROM memory_proposals").one())
+      assert after == before
+@@ -457,28 +457,48 @@ index 2f80191..da3cf8f 100644
+ +                    ),
+ +                )
+ +            )
+ +            callback_returned.set()
+ +            await release.wait()
+ +        return result
+ +
+ +    monkeypatch.setattr(AsyncUnitOfWork, "run_sync", pause_after_closure_callback)
+-+    task = asyncio.create_task(_revoke_child_memory_consent(child_runtime))
+++    task: asyncio.Task[object] | None = None
+++    waiter: asyncio.Task[bool] | None = None
+ +    try:
+-+        await asyncio.wait_for(callback_returned.wait(), timeout=5)
+++        task = asyncio.create_task(_revoke_child_memory_consent(child_runtime))
+++        waiter = asyncio.create_task(callback_returned.wait())
+++        done, _pending = await asyncio.wait(
+++            {task, waiter},
+++            timeout=5,
+++            return_when=asyncio.FIRST_COMPLETED,
+++        )
+++        if not done:
+++            pytest.fail("consent closure callback gate timed out")
+++        if task in done:
+++            result = task.result()
+++            pytest.fail(f"consent revoke completed before closure gate: {result!r}")
+++        assert waiter in done and waiter.result() is True
+ +        assert observed == [("expired", "expired", 1, 1)]
+ +        task.cancel()
+ +    finally:
+ +        release.set()
+-+        if not task.done():
+-+            task.cancel()
+-+        with suppress(asyncio.CancelledError):
+-+            await task
+-+
+++        for owned in (waiter, task):
+++            if owned is not None and not owned.done():
+++                owned.cancel()
+++        for owned in (waiter, task):
+++            if owned is not None:
+++                with suppress(BaseException):
+++                    await owned
+++
+++    assert task is not None
+++    if not task.cancelled():
+++        result = task.result()
+++        pytest.fail(f"consent revoke escaped cancellation: {result!r}")
+ +    assert task.cancelled()
+ +    assert _consent_rollback_snapshot(child_runtime) == baseline
+ +
+ +
+  @pytest.mark.asyncio
+  async def test_revoke_audit_failure_rolls_back_receipt_and_memory_cancellation(
+      child_runtime: _Harness,
+  ) -> None:
+@@ -496,17 +516,17 @@ index 2f80191..da3cf8f 100644
+          if statement.startswith("INSERT INTO audit_receipts"):
+              raise RuntimeError("injected_consent_audit_failure")
+  
+      event.listen(child_runtime.engine, "before_cursor_execute", fail_audit)
+      child_runtime.clock.current += timedelta(minutes=1)
+      try:
+          with pytest.raises(RuntimeError, match="^injected_consent_audit_failure$"):
+              await _revoke_child_memory_consent(child_runtime)
+-@@ -892,20 +1250,21 @@ async def test_revoke_audit_failure_rolls_back_receipt_and_memory_cancellation(
++@@ -892,20 +1270,21 @@ async def test_revoke_audit_failure_rolls_back_receipt_and_memory_cancellation(
+          action_status = connection.exec_driver_sql(
+              "SELECT status FROM action_proposals WHERE id=?",
+              (str(action_id),),
+          ).scalar_one()
+          prepared_state = connection.exec_driver_sql(
+              "SELECT state FROM prepared_mutations WHERE id=?",
+              (str(prepared_id),),
+          ).scalar_one()
+@@ -520,17 +540,17 @@ index 2f80191..da3cf8f 100644
+      child_runtime: _Harness,
+  ) -> None:
+      output, context = await _actual_provider_output(child_runtime)
+      await child_runtime.runtime.proposal_stager.stage(output, context)
+      child_runtime.clock.current += timedelta(minutes=1)
+      revoked = await _revoke_child_memory_consent(child_runtime)
+ 
+ diff --git a/.superpowers/sdd/owner-approval-memory-closure-before/tests/integration/data_lifecycle/test_export_delete.py b/.superpowers/sdd/owner-approval-memory-closure-test-drafts/tests/integration/data_lifecycle/test_export_delete.py
+-index c04a044..d0e07eb 100644
++index c04a044..75a2486 100644
+ --- a/.superpowers/sdd/owner-approval-memory-closure-before/tests/integration/data_lifecycle/test_export_delete.py
+ +++ b/.superpowers/sdd/owner-approval-memory-closure-test-drafts/tests/integration/data_lifecycle/test_export_delete.py
+ @@ -1,59 +1,62 @@
+  from __future__ import annotations
+  
+  import asyncio
+  import base64
+  import hashlib
+@@ -681,17 +701,17 @@ index c04a044..d0e07eb 100644
+          expected_version=3,
+      )
+      context = ProposalContext(
+          household_id=household_id,
+          subject_id=profile_id,
+          actor_subject_id=profile_id,
+          session_id=session_id,
+          turn_id=turn_id,
+-@@ -1986,20 +2001,266 @@ async def _stage_runtime_profile_export(
++@@ -1986,20 +2001,283 @@ async def _stage_runtime_profile_export(
+          await uow.commit()
+      runtime.action_provenance.attach_local(  # type: ignore[attr-defined]
+          draft,
+          context,
+          source_receipt_id=source_receipt_id,
+          origin="local",
+      )
+      return await runtime.action_proposals.stage(draft, context)  # type: ignore[attr-defined]
+@@ -808,42 +828,49 @@ index c04a044..d0e07eb 100644
+ +    keys: Task1IdentityKeyBundle,
+ +    staged: StagedActionProposal,
+ +) -> UUID:
+ +    grant_id = await _passkey_grant_for_action(
+ +        authentication=authentication,
+ +        staged=staged,
+ +        subject_id=staged.validated.binding.subject_id,
+ +    )
+-+    claim_id = uuid4()
+ +    signer = _profile_approval_signer(keys)
+ +    history = AcceptedActionApprovalHistory(
+ +        evidence=ApprovalEvidenceRepository(commitments=signer),
+ +        commitments=signer,
+ +    )
+ +    async with factory() as uow:
+ +        auth = await authentication.consume_in_uow(
+ +            uow,
+ +            grant_id,
+ +            staged.validated.binding,
+ +        )
+++        claim, created = await uow.action_execution_claims.claim(
+++            proposal_id=staged.proposal_id,
+++            grant_id=grant_id,
+++            provider_name="lifecycle",
+++            now=auth.consumed_at,
+++        )
+++        assert created
+ +        await history.record_accepted_action_in_uow(
+ +            uow,
+ +            proposal=staged,
+ +            auth=auth,
+-+            claim_id=claim_id,
+++            claim_id=claim.claim_id,
+ +            receipt_id=None,
+ +            enrollment_id=None,
+ +        )
+ +        await uow.commit()
+-+    return claim_id
+++    return claim.claim_id
+ +
+ +
+ +_PROFILE_CLOSURE_ROLLBACK_TABLES = (
+ +    "subjects",
+++    "current_owner_authority",
+ +    "sessions",
+ +    "consent_receipts",
+ +    "enrollment_sessions",
+ +    "biometric_templates",
+ +    "auth_credentials",
+ +    "authentication_challenges",
+ +    "authentication_grants",
+ +    "admin_sessions",
+@@ -887,78 +914,88 @@ index c04a044..d0e07eb 100644
+ +        actor_id=profile_id,
+ +        session_id=session_id,
+ +        profile_class="owner",
+ +        include_announcing_timer=True,
+ +    )
+ +    keys = _task1_test_keys()
+ +    clock = _MutableClock(NOW)
+ +    factory = build_task1_sqlcipher_uow_factory(database.engine, clock, keys)
+-+    identity = build_task1_identity_container(
+-+        factory,
+-+        clock,
+-+        keys,
+-+        action_authorities_installed=True,
+-+    )
+-+    runtime = build_sqlcipher_action_memory_runtime(
+-+        factory,
+-+        clock,
+-+        keys,
+-+        identity_services=identity.identity_services,
+-+        budget_evidence=BudgetEvidenceService(
+-+            bytes(range(32)),
+-+            "budget-evidence-v1",
+++    try:
+++        identity = build_task1_identity_container(
+++            factory,
+ +            clock,
+-+        ),
+-+    )
+-+    deletion = await _stage_runtime_profile_delete(
+-+        runtime=runtime,
+-+        factory=factory,
+-+        keys=keys,
+-+        household_id=household_id,
+-+        profile_id=profile_id,
+-+        session_id=session_id,
+-+    )
+-+    action = await _stage_runtime_profile_export(
+-+        runtime=runtime,
+-+        factory=factory,
+-+        keys=keys,
+-+        household_id=household_id,
+-+        profile_id=profile_id,
+-+        session_id=session_id,
+-+    )
+-+    memory = await _stage_runtime_profile_memory(
+-+        runtime=runtime,
+-+        keys=keys,
+-+        household_id=household_id,
+-+        profile_id=profile_id,
+-+        session_id=session_id,
+-+    )
+-+    command = LifecycleActionCommandMapper(
+-+        ActionParameterBindingVerifier(
+-+            keys.action_parameters.root_key,
+-+            key_id=keys.action_parameters.key_id,
+++            keys,
+++            action_authorities_installed=True,
+++        )
+++        runtime = build_sqlcipher_action_memory_runtime(
+++            factory,
+++            clock,
+++            keys,
+++            identity_services=identity.identity_services,
+++            budget_evidence=BudgetEvidenceService(
+++                bytes(range(32)),
+++                "budget-evidence-v1",
+++                clock,
+++            ),
+++        )
+++        deletion = await _stage_runtime_profile_delete(
+++            runtime=runtime,
+++            factory=factory,
+++            keys=keys,
+++            household_id=household_id,
+++            profile_id=profile_id,
+++            session_id=session_id,
+++        )
+++        action = await _stage_runtime_profile_export(
+++            runtime=runtime,
+++            factory=factory,
+++            keys=keys,
+++            household_id=household_id,
+++            profile_id=profile_id,
+++            session_id=session_id,
+++        )
+++        memory = await _stage_runtime_profile_memory(
+++            runtime=runtime,
+++            keys=keys,
+++            household_id=household_id,
+++            profile_id=profile_id,
+++            session_id=session_id,
+ +        )
+-+    ).profile_delete(deletion.validated.draft, deletion.validated.binding)
+-+    auth = _auth(deletion.validated.binding)
+-+    await SqlProfileDeletionJobRepository(factory, clock).begin_or_resume(command, auth)
+-+    return factory, clock, profile_id, deletion, action, memory, auth
+++        command = LifecycleActionCommandMapper(
+++            ActionParameterBindingVerifier(
+++                keys.action_parameters.root_key,
+++                key_id=keys.action_parameters.key_id,
+++            )
+++        ).profile_delete(deletion.validated.draft, deletion.validated.binding)
+++        auth = _auth(deletion.validated.binding)
+++        await SqlProfileDeletionJobRepository(factory, clock).begin_or_resume(command, auth)
+++        return factory, clock, profile_id, deletion, action, memory, auth
+++    except BaseException as error:
+++        try:
+++            await factory.aclose()
+++        except BaseException as cleanup_error:
+++            error.add_note(
+++                "additional profile closure scenario cleanup failure: "
+++                f"{type(cleanup_error).__name__}: {cleanup_error}"
+++            )
+++        raise
+ +
+ +
+  async def _passkey_grant_for_action(
+      *,
+      authentication: object,
+      staged: StagedActionProposal,
+      subject_id: UUID,
+  ) -> UUID:
+      challenge = await authentication.start(
+          AuthenticationRequest(
+              subject_id=subject_id,
+              binding=staged.validated.binding,
+-@@ -5414,20 +5675,370 @@ async def test_sql_profile_deletion_cascade_closes_seeded_inventory_without_resu
++@@ -5414,20 +5692,390 @@ async def test_sql_profile_deletion_cascade_closes_seeded_inventory_without_resu
+  
+      assert outcome.state == "complete"
+      assert all(count == 0 for count in after.values()), after
+      assert budget_after[0:3] == ("released", "finished", None)
+      assert budget_after[3] is not None
+      assert replay_budget_after == budget_after
+      assert replay == outcome
+      assert replay_after == after
+@@ -1286,50 +1323,70 @@ index c04a044..d0e07eb 100644
+ +                    ),
+ +                )
+ +            )
+ +            callback_returned.set()
+ +            await release.wait()
+ +        return result
+ +
+ +    monkeypatch.setattr(AsyncUnitOfWork, "run_sync", pause_after_destroy_callback)
+-+    task = asyncio.create_task(
+-+        SqlProfileDataDestroyer(factory, clock).destroy_profile_data(
+-+            profile_id,
+-+            3,
+-+            auth,
+-+        )
+-+    )
+++    task: asyncio.Task[object] | None = None
+++    waiter: asyncio.Task[bool] | None = None
+ +    try:
+-+        await asyncio.wait_for(callback_returned.wait(), timeout=5)
+++        task = asyncio.create_task(
+++            SqlProfileDataDestroyer(factory, clock).destroy_profile_data(
+++                profile_id,
+++                3,
+++                auth,
+++            )
+++        )
+++        waiter = asyncio.create_task(callback_returned.wait())
+++        done, _pending = await asyncio.wait(
+++            {task, waiter},
+++            timeout=5,
+++            return_when=asyncio.FIRST_COMPLETED,
+++        )
+++        if not done:
+++            pytest.fail("profile closure callback gate timed out")
+++        if task in done:
+++            result = task.result()
+++            pytest.fail(f"profile destroy completed before closure gate: {result!r}")
+++        assert waiter in done and waiter.result() is True
+ +        assert observed == [(0, "expired", "expired", 1, 1)]
+ +        task.cancel()
+ +    finally:
+ +        release.set()
+-+        if not task.done():
+-+            task.cancel()
+-+        with suppress(asyncio.CancelledError):
+-+            await task
+++        for owned in (waiter, task):
+++            if owned is not None and not owned.done():
+++                owned.cancel()
+++        for owned in (waiter, task):
+++            if owned is not None:
+++                with suppress(BaseException):
+++                    await owned
+ +        await factory.aclose()
+ +
+++    assert task is not None
+++    if not task.cancelled():
+++        result = task.result()
+++        pytest.fail(f"profile destroy escaped cancellation: {result!r}")
+ +    assert task.cancelled()
+ +    assert _profile_closure_snapshot(lifecycle_database) == baseline
+ +
+ +
+  @pytest.mark.asyncio
+  async def test_self_profile_delete_finalizes_and_cancels_announcing_timer(
+      lifecycle_database: _LifecycleDatabase,
+  ) -> None:
+      household_id = uuid4()
+      profile_id = uuid4()
+      session_id = uuid4()
+      _seed_deletion_inventory(
+          lifecycle_database,
+          household_id=household_id,
+-@@ -5492,20 +6103,41 @@ async def test_self_profile_delete_finalizes_and_cancels_announcing_timer(
++@@ -5492,20 +6140,41 @@ async def test_self_profile_delete_finalizes_and_cancels_announcing_timer(
+              secret=OWNER_PASSKEY_SECRET,
+          )
+          staged = await _stage_runtime_profile_delete(
+              runtime=runtime,
+              factory=factory,
+              keys=keys,
+              household_id=household_id,
+              profile_id=profile_id,
+@@ -1361,17 +1418,17 @@ index c04a044..d0e07eb 100644
+              staged=staged,
+              subject_id=profile_id,
+          )
+  
+          receipt = await runtime.action_mutations.execute(staged.proposal_id, grant_id)
+  
+          async with factory() as uow:
+              reloaded = await runtime.action_proposals.reload_validated_in_uow(
+-@@ -5540,20 +6172,55 @@ async def test_self_profile_delete_finalizes_and_cancels_announcing_timer(
++@@ -5540,20 +6209,55 @@ async def test_self_profile_delete_finalizes_and_cancels_announcing_timer(
+              "SELECT count(*) FROM action_proposals "
+              "WHERE subject_id=? AND id<>? AND status='pending'",
+              (str(profile_id), str(staged.proposal_id)),
+          ).scalar_one()
+      assert len(timers) == 2
+      assert unrelated_proposals == 0
+      assert all(row["state"] == "cancelled" for row in timers)
+      assert all(row["claim_id"] is None and row["claimed_at"] is None for row in timers)
+@@ -1417,17 +1474,17 @@ index c04a044..d0e07eb 100644
+  @pytest.mark.asyncio
+  async def test_self_profile_delete_replay_finalizes_after_post_provider_crash(
+      lifecycle_database: _LifecycleDatabase,
+  ) -> None:
+      household_id = uuid4()
+      profile_id = uuid4()
+      session_id = uuid4()
+      _seed_deletion_inventory(
+-@@ -5643,20 +6310,34 @@ async def test_self_profile_delete_replay_finalizes_after_post_provider_crash(
++@@ -5643,20 +6347,34 @@ async def test_self_profile_delete_replay_finalizes_after_post_provider_crash(
+              grant_id=grant_id,
+          )
+          async with factory() as uow:
+              sent = await uow.action_execution_claims.mark_sent(prepared.claim_id, clock.now())
+              await uow.commit()
+          assert sent.state == "sent"
+  
+          first_receipt = await provider.execute(staged.validated, auth)
+@@ -1452,17 +1509,17 @@ index c04a044..d0e07eb 100644
+  
+      with lifecycle_database.engine.connect() as connection:
+          crash_window = (
+              connection.exec_driver_sql(
+                  "SELECT proposal.status AS proposal_status,claim.state AS claim_state,"
+                  "subjects.active AS active,subjects.revoked_at AS revoked_at,"
+                  "job.state AS deletion_state,"
+                  "(SELECT count(*) FROM action_receipts WHERE proposal_id=proposal.id) "
+-@@ -5747,20 +6428,28 @@ async def test_self_profile_delete_replay_finalizes_after_post_provider_crash(
++@@ -5747,20 +6465,28 @@ async def test_self_profile_delete_replay_finalizes_after_post_provider_crash(
+      assert replay_receipt.idempotency_key == first_receipt.idempotency_key
+      assert replay_receipt.outcome == first_receipt.outcome
+      assert replay_receipt.reason_code == first_receipt.reason_code
+      assert replay_receipt.occurred_at == clock.current
+      assert replay_receipt.occurred_at > staged.expires_at
+      assert reloaded.status == "executed"
+      assert reloaded.execution_receipt_id == replay_receipt.receipt_id
+      assert claim is not None

@@ -1,0 +1,7 @@
+2544a379d2dcd25e92e0dfd606cab606d168154bdba2aab4769b300878080a55  tests/integration/search/test_search_status_route_writes.py
+65d5841a925b6fa1434b2b651269091c9d86a24156c3fee034edab296c583924  .superpowers/sdd/search-status-route-tests-preparation-amendment-before.py
+dff6bbed2935af14242c71af1710a6e231333ddec718fe97898a5ebaec13829f  .superpowers/sdd/search-status-route-tests-preparation-amendment-report.md
+566fac8160582df003a69e44945ef9428198319cad36febe455c7c426b719219  .superpowers/sdd/search-status-route-tests-preparation-amendment-full-delta.patch
+b1062c36ccaee8ae78589e8cba1842e5773d34c450efffbd399374dd417d9a43  .superpowers/sdd/search-status-route-tests-preparation-report.md
+fd9a3cad4f4bd561536c6fa381d443c715210c6aa2224227324eb3a8e6870a4e  .superpowers/sdd/search-status-route-tests-preparation-new-file.patch
+bc9f3c675d97838541178bd60f4372ad5639ab9f9f572465faea18718b9635d4  .superpowers/sdd/search-status-route-tests-preparation-sha256.txt

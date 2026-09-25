@@ -1,0 +1,1307 @@
+# Review package: 2001094..635262c6fb984ea5c4112687c7514bdf8702f6db
+
+## Commits
+635262c Add wake handoff wire contract
+
+## Files changed
+ .superpowers/sdd/wake-handoff-report.md            | 213 +++++++++++++++++++
+ apps/core/src/tuntun_core/services/poc/ports.py    |  15 ++
+ .../src/tuntun_core/services/poc/wake_handoff.py   | 127 ++++++++++++
+ apps/edge/src/tuntun_edge/bootstrap/wake.py        |  67 ++----
+ .../src/tuntun_contracts/poc/wake_handoff.py       | 229 +++++++++++++++++++++
+ tests/contract/test_poc_wake_handoff_contract.py   | 173 ++++++++++++++++
+ tests/integration/test_wake_handoff_contract.py    |  30 +++
+ tests/unit/poc/test_wake_handoff_receiver.py       | 182 ++++++++++++++++
+ 8 files changed, 991 insertions(+), 45 deletions(-)
+
+## Diff
+diff --git a/.superpowers/sdd/wake-handoff-report.md b/.superpowers/sdd/wake-handoff-report.md
+new file mode 100644
+index 0000000..d0b5494
+--- /dev/null
++++ b/.superpowers/sdd/wake-handoff-report.md
+@@ -0,0 +1,213 @@
++# Wake Handoff Contract/Parser Report
++
++Worktree: `/Users/smishra9/Applications/funProj/Projec_TunTun/Project_TunTun/.worktrees/live-cloud-production-composition`
++
++## Scope
++
++Finished the uncommitted Edge-to-Core wake-handoff contract/parser slice. The final implementation:
++
++- Encodes a 4-byte big-endian length prefix followed by canonical JSON for post-wake-only PCM16 mono 16 kHz canonical WAV.
++- Binds frames to canonical UUID `turn_id` and nonnegative JSON-safe `handoff_generation`.
++- Requires Core callers to supply the expected generation and rejects stale/future frames.
++- Retains accepted wake handoff generation on the Core `CapturedTurn` result.
++- Fails closed for malformed, duplicate-key, noncanonical, oversized, truncated, wrong-format, and extra-data inputs.
++- Uses content-free public contract/Core/Edge errors with private causes suppressed at the public boundary.
++- Keeps the contract independent from Core/Edge imports and the Core receiver independent from adapters/Edge concrete code.
++
++One narrowly scoped adjacent edit was required outside the brief's initial six-file list: `apps/core/src/tuntun_core/services/poc/ports.py`, because the existing Core-domain `CapturedTurn` result had no place to retain `handoff_generation`.
++
++## TDD Evidence
++
++### Initial environment miss
++
++Command:
++
++```console
++pytest tests/contract/test_poc_wake_handoff_contract.py tests/unit/poc/test_wake_handoff_receiver.py tests/integration/test_wake_handoff_contract.py -q
++```
++
++Output:
++
++```console
++pyenv: cannot rehash: /Users/smishra9/.pyenv/shims isn't writable
++ImportError while loading conftest '/Users/smishra9/Applications/funProj/Projec_TunTun/Project_TunTun/.worktrees/live-cloud-production-composition/tests/conftest.py'.
++tests/conftest.py:14: in <module>
++    from tuntun_contracts.audit import AuditDraft, AuditReceipt
++E   ModuleNotFoundError: No module named 'tuntun_contracts'
++```
++
++The configured repo runner is `uv run`; because the sandbox cannot write `/Users/smishra9/.cache/uv`, subsequent commands used `UV_CACHE_DIR=/private/tmp/tuntun-wake-handoff-uv-cache` and `--offline`.
++
++### RED
++
++New tests were added for:
++
++- accepting generation `0` and `JCS_MAX_SAFE_INTEGER`;
++- retaining the accepted generation on the Core `CapturedTurn`;
++- proving the Edge stdio payload decodes into a Core result that still exposes the generation.
++
++Command:
++
++```console
++UV_CACHE_DIR=/private/tmp/tuntun-wake-handoff-uv-cache uv run --offline pytest tests/contract/test_poc_wake_handoff_contract.py tests/unit/poc/test_wake_handoff_receiver.py tests/integration/test_wake_handoff_contract.py -q
++```
++
++Output:
++
++```console
++pyenv: cannot rehash: /Users/smishra9/.pyenv/shims isn't writable
++.FF............F........F                                                [100%]
++=================================== FAILURES ===================================
++_____ test_wake_handoff_frame_accepts_nonnegative_json_safe_generation[0] ______
++E           tuntun_contracts.poc.wake_handoff.WakeHandoffContractError: wake-handoff-contract-rejected
++_ test_wake_handoff_frame_accepts_nonnegative_json_safe_generation[9007199254740991] _
++E           tuntun_contracts.poc.wake_handoff.WakeHandoffContractError: wake-handoff-contract-rejected
++___ test_core_receiver_admits_valid_wake_handoff_as_single_use_captured_turn ___
++E       AttributeError: 'CapturedTurn' object has no attribute 'handoff_generation'
++________ test_edge_stdio_handoff_payload_decodes_to_core_captured_turn _________
++E       AttributeError: 'CapturedTurn' object has no attribute 'handoff_generation'
++=========================== short test summary info ============================
++FAILED tests/contract/test_poc_wake_handoff_contract.py::test_wake_handoff_frame_accepts_nonnegative_json_safe_generation[0]
++FAILED tests/contract/test_poc_wake_handoff_contract.py::test_wake_handoff_frame_accepts_nonnegative_json_safe_generation[9007199254740991]
++FAILED tests/unit/poc/test_wake_handoff_receiver.py::test_core_receiver_admits_valid_wake_handoff_as_single_use_captured_turn
++FAILED tests/integration/test_wake_handoff_contract.py::test_edge_stdio_handoff_payload_decodes_to_core_captured_turn
++4 failed, 21 passed, 1 warning in 1.52s
++```
++
++### GREEN iteration
++
++After widening generation bounds and retaining `handoff_generation`, the first rerun found one obsolete negative test that still treated generation `0` as invalid. That test was corrected to use `-1`.
++
++Command:
++
++```console
++UV_CACHE_DIR=/private/tmp/tuntun-wake-handoff-uv-cache uv run --offline pytest tests/contract/test_poc_wake_handoff_contract.py tests/unit/poc/test_wake_handoff_receiver.py tests/integration/test_wake_handoff_contract.py -q
++```
++
++Output:
++
++```console
++pyenv: cannot rehash: /Users/smishra9/.pyenv/shims isn't writable
++.........F...............                                                [100%]
++=================================== FAILURES ===================================
++_ test_wake_handoff_payload_rejects_uuid_generation_base64_wav_and_prewake_claims[{"capture_scope":"post_wake_only","handoff_generation":0,"turn_id":"12345678-1234-5678-1234-567812345678","version":1,"wav_b64":"UklGRigAAABXQVZFZm10IBAAAAABAAEAgD4AAAB9AAACABAAZGF0YQQAAAABAAIA"}] _
++E       Failed: DID NOT RAISE <class 'tuntun_contracts.poc.wake_handoff.WakeHandoffContractError'>
++=========================== short test summary info ============================
++FAILED tests/contract/test_poc_wake_handoff_contract.py::test_wake_handoff_payload_rejects_uuid_generation_base64_wav_and_prewake_claims[{"capture_scope":"post_wake_only","handoff_generation":0,"turn_id":"12345678-1234-5678-1234-567812345678","version":1,"wav_b64":"UklGRigAAABXQVZFZm10IBAAAAABAAEAgD4AAAB9AAACABAAZGF0YQQAAAABAAIA"}]
++1 failed, 24 passed, 1 warning in 1.57s
++```
++
++Final focused GREEN command:
++
++```console
++UV_CACHE_DIR=/private/tmp/tuntun-wake-handoff-uv-cache uv run --offline pytest tests/contract/test_poc_wake_handoff_contract.py tests/unit/poc/test_wake_handoff_receiver.py tests/integration/test_wake_handoff_contract.py -q
++```
++
++Output:
++
++```console
++pyenv: cannot rehash: /Users/smishra9/.pyenv/shims isn't writable
++.........................                                                [100%]
++=============================== warnings summary ===============================
++.venv/lib/python3.12/site-packages/langgraph/checkpoint/base/__init__.py:17
++  /Users/smishra9/Applications/funProj/Projec_TunTun/Project_TunTun/.worktrees/live-cloud-production-composition/.venv/lib/python3.12/site-packages/langgraph/checkpoint/base/__init__.py:17: LangChainPendingDeprecationWarning: The default value of `allowed_objects` will change in a future version. Pass an explicit value (e.g., allowed_objects='messages' or allowed_objects='core') to suppress this warning.
++    from langgraph.checkpoint.serde.jsonplus import JsonPlusSerializer
++
++-- Docs: https://docs.pytest.org/en/stable/how-to/capture-warnings.html
++25 passed, 1 warning in 1.31s
++```
++
++## Verification
++
++Adjacent wake/bootstrap/Core-domain tests:
++
++Command:
++
++```console
++UV_CACHE_DIR=/private/tmp/tuntun-wake-handoff-uv-cache uv run --offline pytest tests/contract/test_poc_wake_handoff_contract.py tests/unit/poc/test_wake_handoff_receiver.py tests/integration/test_wake_handoff_contract.py tests/unit/edge/test_wake_runtime_composition.py tests/unit/edge/test_wake_session_coordinator.py tests/unit/poc/test_core_poc_ports.py tests/unit/poc/test_core_poc_dependency_direction.py -q
++```
++
++Output:
++
++```console
++pyenv: cannot rehash: /Users/smishra9/.pyenv/shims isn't writable
++........................................................................ [ 74%]
++.........................                                                [100%]
++=============================== warnings summary ===============================
++.venv/lib/python3.12/site-packages/langgraph/checkpoint/base/__init__.py:17
++  /Users/smishra9/Applications/funProj/Projec_TunTun/Project_TunTun/.worktrees/live-cloud-production-composition/.venv/lib/python3.12/site-packages/langgraph/checkpoint/base/__init__.py:17: LangChainPendingDeprecationWarning: The default value of `allowed_objects` will change in a future version. Pass an explicit value (e.g., allowed_objects='messages' or allowed_objects='core') to suppress this warning.
++    from langgraph.checkpoint.serde.jsonplus import JsonPlusSerializer
++
++tests/unit/edge/test_wake_runtime_composition.py::test_production_factory_builds_runtime_from_trusted_installed_state
++  /Users/smishra9/Applications/funProj/Projec_TunTun/Project_TunTun/.worktrees/live-cloud-production-composition/apps/edge/src/tuntun_edge/audio/converter.py:4: DeprecationWarning: 'audioop' is deprecated and slated for removal in Python 3.13
++    import audioop
++
++-- Docs: https://docs.pytest.org/en/stable/how-to/capture-warnings.html
++97 passed, 2 warnings in 2.37s
++```
++
++Ruff format:
++
++Command:
++
++```console
++UV_CACHE_DIR=/private/tmp/tuntun-wake-handoff-uv-cache uv run --offline ruff format packages/contracts/src/tuntun_contracts/poc/wake_handoff.py apps/core/src/tuntun_core/services/poc/wake_handoff.py apps/core/src/tuntun_core/services/poc/ports.py apps/edge/src/tuntun_edge/bootstrap/wake.py tests/contract/test_poc_wake_handoff_contract.py tests/unit/poc/test_wake_handoff_receiver.py tests/integration/test_wake_handoff_contract.py
++```
++
++Output:
++
++```console
++pyenv: cannot rehash: /Users/smishra9/.pyenv/shims isn't writable
++2 files reformatted, 5 files left unchanged
++```
++
++Ruff check:
++
++Command:
++
++```console
++UV_CACHE_DIR=/private/tmp/tuntun-wake-handoff-uv-cache uv run --offline ruff check packages/contracts/src/tuntun_contracts/poc/wake_handoff.py apps/core/src/tuntun_core/services/poc/wake_handoff.py apps/core/src/tuntun_core/services/poc/ports.py apps/edge/src/tuntun_edge/bootstrap/wake.py tests/contract/test_poc_wake_handoff_contract.py tests/unit/poc/test_wake_handoff_receiver.py tests/integration/test_wake_handoff_contract.py
++```
++
++Output:
++
++```console
++pyenv: cannot rehash: /Users/smishra9/.pyenv/shims isn't writable
++All checks passed!
++```
++
++Strict mypy:
++
++Command:
++
++```console
++UV_CACHE_DIR=/private/tmp/tuntun-wake-handoff-uv-cache uv run --offline mypy packages/contracts/src/tuntun_contracts/poc/wake_handoff.py apps/core/src/tuntun_core/services/poc/wake_handoff.py apps/core/src/tuntun_core/services/poc/ports.py apps/edge/src/tuntun_edge/bootstrap/wake.py tests/contract/test_poc_wake_handoff_contract.py tests/unit/poc/test_wake_handoff_receiver.py tests/integration/test_wake_handoff_contract.py
++```
++
++Output:
++
++```console
++pyenv: cannot rehash: /Users/smishra9/.pyenv/shims isn't writable
++pyproject.toml: note: unused section(s): module = ['LocalAuthentication', 'Quartz', 'Security']
++Success: no issues found in 7 source files
++```
++
++Whitespace:
++
++Command:
++
++```console
++git diff --check
++```
++
++Output:
++
++```console
++pyenv: cannot rehash: /Users/smishra9/.pyenv/shims isn't writable
++```
++
++## Notes
++
++- `pyenv: cannot rehash: /Users/smishra9/.pyenv/shims isn't writable` is shell startup noise in this sandbox and appeared on every command.
++- Existing unrelated dirty files remain outside this slice: phase1 hardware harness/source/script/test files. They were not staged.
++- No network, cloud, Keychain, LAN, or physical Reachy access was used.
+diff --git a/apps/core/src/tuntun_core/services/poc/ports.py b/apps/core/src/tuntun_core/services/poc/ports.py
+index 725fd24..75a21de 100644
+--- a/apps/core/src/tuntun_core/services/poc/ports.py
++++ b/apps/core/src/tuntun_core/services/poc/ports.py
+@@ -3,20 +3,21 @@
+ from __future__ import annotations
+ 
+ from collections.abc import AsyncIterator, Awaitable
+ from contextlib import suppress
+ from enum import StrEnum
+ from hashlib import sha256
+ from hmac import compare_digest
+ from typing import Literal, NoReturn, Protocol, Self, SupportsIndex, runtime_checkable
+ from uuid import UUID
+ 
++from tuntun_contracts.base import JCS_MAX_SAFE_INTEGER
+ from tuntun_contracts.poc.framing import (
+     MAX_DIRECTION_BYTES,
+     MAX_MEDIA_SAMPLES,
+     TRANSPORT_AUDIO_FORMAT,
+ )
+ from tuntun_contracts.provider import ProviderResponse, SanitizedProviderRequest
+ from tuntun_contracts.speech import (
+     AudioFormat,
+     AuthorizedSynthesisRequest,
+     AuthorizedTranscriptionRequest,
+@@ -143,88 +144,102 @@ def _is_canonical_transport_format(value: object) -> bool:
+     return dumped == validated.model_dump(mode="python") and validated == TRANSPORT_AUDIO_FORMAT
+ 
+ 
+ class CapturedTurn:
+     """A single-use owner for one bounded mutable transport-PCM capture."""
+ 
+     __slots__ = (
+         "_audio_bytes",
+         "_audio_format",
+         "_duration_ms",
++        "_handoff_generation",
+         "_integrity_tag",
+         "_pcm",
+         "_turn_id",
+     )
+     __hash__ = None  # type: ignore[assignment]
+ 
+     def __init__(
+         self,
+         *,
+         turn_id: UUID,
+         audio_format: AudioFormat,
+         pcm: bytearray,
++        handoff_generation: int | None,
+         _token: object,
+     ) -> None:
+         if _token is not _OWNERSHIP_TOKEN:
+             raise CapturedTurnError
+         self._turn_id = turn_id
+         self._audio_format = audio_format
++        self._handoff_generation = handoff_generation
+         self._pcm: bytearray | None = pcm
+         self._audio_bytes = len(pcm)
+         self._integrity_tag: bytes | None = sha256(pcm).digest()
+         samples = self._audio_bytes // 2
+         self._duration_ms = (samples * 1_000 + 15_999) // 16_000
+ 
+     @classmethod
+     def take_ownership(
+         cls,
+         *,
+         turn_id: UUID,
+         audio_format: AudioFormat,
+         pcm: bytearray,
++        handoff_generation: int | None = None,
+     ) -> Self:
+         if not isinstance(turn_id, UUID):
+             raise TypeError("invalid-captured-turn")
+         if not _is_canonical_transport_format(audio_format):
+             raise ValueError("invalid-captured-turn")
+         if type(pcm) is not bytearray:
+             raise TypeError("invalid-captured-turn")
++        if handoff_generation is not None and (
++            type(handoff_generation) is not int
++            or not 0 <= handoff_generation <= JCS_MAX_SAFE_INTEGER
++        ):
++            raise ValueError("invalid-captured-turn")
+         pcm_bytes = len(pcm)
+         if (
+             not 1 <= pcm_bytes <= MAX_DIRECTION_BYTES
+             or pcm_bytes % 2
+             or pcm_bytes // 2 > MAX_MEDIA_SAMPLES
+         ):
+             raise ValueError("invalid-captured-turn")
+         return cls(
+             turn_id=turn_id,
+             audio_format=audio_format,
+             pcm=pcm,
++            handoff_generation=handoff_generation,
+             _token=_OWNERSHIP_TOKEN,
+         )
+ 
+     @property
+     def turn_id(self) -> UUID:
+         return self._turn_id
+ 
+     @property
+     def audio_format(self) -> AudioFormat:
+         return self._audio_format
+ 
+     @property
+     def audio_bytes(self) -> int:
+         return self._audio_bytes
+ 
+     @property
+     def duration_ms(self) -> int:
+         return self._duration_ms
+ 
++    @property
++    def handoff_generation(self) -> int | None:
++        return self._handoff_generation
++
+     def claim_pcm(self) -> bytearray:
+         pcm = self._pcm
+         integrity_tag = self._integrity_tag
+         if (
+             pcm is None
+             or integrity_tag is None
+             or len(pcm) != self._audio_bytes
+             or not compare_digest(sha256(pcm).digest(), integrity_tag)
+         ):
+             self.clear()
+diff --git a/apps/core/src/tuntun_core/services/poc/wake_handoff.py b/apps/core/src/tuntun_core/services/poc/wake_handoff.py
+new file mode 100644
+index 0000000..cc2e9ef
+--- /dev/null
++++ b/apps/core/src/tuntun_core/services/poc/wake_handoff.py
+@@ -0,0 +1,127 @@
++"""Core-side parser boundary for local post-wake handoff frames."""
++
++from __future__ import annotations
++
++import asyncio
++import math
++from collections.abc import Awaitable, Callable
++
++from tuntun_contracts.poc.framing import TRANSPORT_AUDIO_FORMAT
++from tuntun_contracts.poc.wake_handoff import (
++    MAX_WAKE_HANDOFF_BODY_BYTES,
++    MAX_WAKE_HANDOFF_GENERATION,
++    WAKE_HANDOFF_PREFIX_BYTES,
++    decode_post_wake_pcm16_mono_wav,
++    decode_wake_handoff_frame,
++)
++
++from .ports import CapturedTurn
++
++_CONTROL_FLOW_ERRORS: tuple[type[BaseException], ...] = (
++    asyncio.CancelledError,
++    KeyboardInterrupt,
++    SystemExit,
++    GeneratorExit,
++)
++ReadExactly = Callable[[int], Awaitable[bytes]]
++
++
++class CoreWakeHandoffError(RuntimeError):
++    """Content-free Core wake handoff rejection."""
++
++    def __init__(self) -> None:
++        super().__init__("core-wake-handoff-rejected")
++
++    def __repr__(self) -> str:
++        return "CoreWakeHandoffError()"
++
++
++def captured_turn_from_wake_handoff_frame(
++    frame: bytes,
++    *,
++    expected_handoff_generation: int,
++) -> CapturedTurn:
++    if not _is_valid_generation(expected_handoff_generation):
++        raise CoreWakeHandoffError()
++    pcm: bytearray | None = None
++    try:
++        payload = decode_wake_handoff_frame(frame)
++        if payload.handoff_generation != expected_handoff_generation:
++            raise CoreWakeHandoffError()
++        pcm = bytearray(decode_post_wake_pcm16_mono_wav(payload.wav_bytes()))
++        captured = CapturedTurn.take_ownership(
++            turn_id=payload.turn_id,
++            audio_format=TRANSPORT_AUDIO_FORMAT,
++            pcm=pcm,
++            handoff_generation=payload.handoff_generation,
++        )
++        pcm = None
++        return captured
++    except _CONTROL_FLOW_ERRORS:
++        raise
++    except BaseException:
++        if pcm is not None:
++            pcm[:] = b"\x00" * len(pcm)
++            pcm.clear()
++        raise CoreWakeHandoffError() from None
++
++
++async def read_captured_wake_handoff(
++    read_exactly: ReadExactly,
++    *,
++    expected_handoff_generation: int,
++    timeout_seconds: float,
++) -> CapturedTurn:
++    if (
++        not callable(read_exactly)
++        or not _is_valid_generation(expected_handoff_generation)
++        or not _is_valid_timeout(timeout_seconds)
++    ):
++        raise CoreWakeHandoffError()
++    loop = asyncio.get_running_loop()
++    deadline = loop.time() + float(timeout_seconds)
++    try:
++        header = await _read_exactly_with_deadline(
++            read_exactly,
++            WAKE_HANDOFF_PREFIX_BYTES,
++            deadline=deadline,
++        )
++        declared_length = int.from_bytes(header, "big")
++        if not 1 <= declared_length <= MAX_WAKE_HANDOFF_BODY_BYTES:
++            raise CoreWakeHandoffError()
++        body = await _read_exactly_with_deadline(
++            read_exactly,
++            declared_length,
++            deadline=deadline,
++        )
++        return captured_turn_from_wake_handoff_frame(
++            header + body,
++            expected_handoff_generation=expected_handoff_generation,
++        )
++    except _CONTROL_FLOW_ERRORS:
++        raise
++    except BaseException:
++        raise CoreWakeHandoffError() from None
++
++
++async def _read_exactly_with_deadline(
++    read_exactly: ReadExactly,
++    size: int,
++    *,
++    deadline: float,
++) -> bytes:
++    remaining = deadline - asyncio.get_running_loop().time()
++    if remaining <= 0.0:
++        raise CoreWakeHandoffError()
++    raw = await asyncio.wait_for(read_exactly(size), timeout=remaining)
++    if type(raw) is not bytes or len(raw) != size:
++        raise CoreWakeHandoffError()
++    return raw
++
++
++def _is_valid_timeout(value: float) -> bool:
++    return (type(value) is float or type(value) is int) and math.isfinite(value) and value > 0.0
++
++
++def _is_valid_generation(value: int) -> bool:
++    return type(value) is int and 0 <= value <= MAX_WAKE_HANDOFF_GENERATION
+diff --git a/apps/edge/src/tuntun_edge/bootstrap/wake.py b/apps/edge/src/tuntun_edge/bootstrap/wake.py
+index b455ad4..55071f7 100644
+--- a/apps/edge/src/tuntun_edge/bootstrap/wake.py
++++ b/apps/edge/src/tuntun_edge/bootstrap/wake.py
+@@ -1,30 +1,32 @@
+ """Fail-closed Reachy-local wake/VAD composition."""
+ 
+ from __future__ import annotations
+ 
+ import asyncio
+-import base64
+-import io
+-import json
+ import math
+ import os
+-import wave
+ from collections.abc import Callable, Coroutine
+ from contextlib import suppress
+ from dataclasses import dataclass, field
+ from typing import Any, Final, Protocol, TypeVar, cast
+ from uuid import UUID, uuid4
+ 
+ from tuntun_contracts.poc.framing import TRANSPORT_AUDIO_FORMAT
++from tuntun_contracts.poc.wake_handoff import (
++    MAX_WAKE_HANDOFF_GENERATION,
++    WakeHandoffContractError,
++    encode_post_wake_pcm16_mono_wav,
++    encode_wake_handoff_frame,
++    validate_post_wake_wav,
++)
+ from tuntun_contracts.reachy import SafetyReceipt
+-from tuntun_contracts.speech import PCM16_MONO_WAV_HEADER_BYTES
+ 
+ from tuntun_edge.audio.buffer import MAX_TURN_BYTES, AudioRing
+ from tuntun_edge.audio.model_adapters import (
+     LocalStopInferenceAdapter,
+     LocalVadInferenceAdapter,
+     LocalWakeInferenceAdapter,
+     load_verified_local_inference_capabilities,
+ )
+ from tuntun_edge.audio.session import (
+     DEFAULT_MAX_POST_WAKE_FRAMES,
+@@ -82,21 +84,25 @@ class WakeRuntimeError(RuntimeError):
+     def __repr__(self) -> str:
+         return "WakeRuntimeError()"
+ 
+ 
+ class WakeHandoffAdmission:
+     """Cooperative gate for trusted handoffs; not an atomic transport dispatcher."""
+ 
+     __slots__ = ("_generation", "_revoked", "_turn_id")
+ 
+     def __init__(self, *, turn_id: UUID, generation: int) -> None:
+-        if type(turn_id) is not UUID or type(generation) is not int or generation < 1:
++        if (
++            type(turn_id) is not UUID
++            or type(generation) is not int
++            or not 0 <= generation <= MAX_WAKE_HANDOFF_GENERATION
++        ):
+             raise WakeRuntimeError
+         self._turn_id = turn_id
+         self._generation = generation
+         self._revoked = False
+ 
+     @property
+     def generation(self) -> int:
+         return self._generation
+ 
+     def revoke(self) -> None:
+@@ -149,58 +155,33 @@ class WakeTurnHandoffPort(Protocol):
+     async def handle_turn(self, turn: PostWakeTurn) -> None: ...
+ 
+ 
+ class WakeSafetyPort(Protocol):
+     async def stop_all(self, turn_id: UUID | None) -> SafetyReceipt: ...
+ 
+ 
+ def _require_pcm16_mono_wav(payload: object) -> bytes:
+     if type(payload) is not bytes:
+         raise WakeRuntimeError
+-    wav_bytes = payload
+-    if (
+-        not wav_bytes
+-        or len(wav_bytes) <= PCM16_MONO_WAV_HEADER_BYTES
+-        or len(wav_bytes) > MAX_TURN_BYTES + PCM16_MONO_WAV_HEADER_BYTES
+-    ):
+-        raise WakeRuntimeError
+     try:
+-        with wave.open(io.BytesIO(wav_bytes), "rb") as wav_file:
+-            if (
+-                wav_file.getnchannels() != 1
+-                or wav_file.getsampwidth() != 2
+-                or wav_file.getframerate() != TRANSPORT_AUDIO_FORMAT.sample_rate_hz
+-            ):
+-                raise WakeRuntimeError
+-            pcm = wav_file.readframes(wav_file.getnframes())
+-            if not pcm or len(pcm) > MAX_TURN_BYTES or len(pcm) % 2 != 0:
+-                raise WakeRuntimeError
+-            if wav_bytes != _canonical_pcm16_mono_wav(pcm):
+-                raise WakeRuntimeError
++        return validate_post_wake_wav(payload)
+     except WakeRuntimeError:
+         raise
+-    except (EOFError, OSError, TypeError, ValueError, wave.Error):
++    except (TypeError, ValueError):
+         raise WakeRuntimeError from None
+-    return wav_bytes
+ 
+ 
+ def _canonical_pcm16_mono_wav(pcm: bytes) -> bytes:
+-    destination = io.BytesIO()
+     try:
+-        with wave.open(destination, "wb") as wav_file:
+-            wav_file.setnchannels(1)
+-            wav_file.setsampwidth(2)
+-            wav_file.setframerate(TRANSPORT_AUDIO_FORMAT.sample_rate_hz)
+-            wav_file.writeframes(pcm)
+-    except Exception:
++        return encode_post_wake_pcm16_mono_wav(pcm)
++    except (TypeError, ValueError):
+         raise WakeRuntimeError from None
+-    return destination.getvalue()
+ 
+ 
+ def _pcm16_mono_wav(pcm: object) -> bytes:
+     checked = _require_turn_pcm(pcm)
+     return _require_pcm16_mono_wav(_canonical_pcm16_mono_wav(checked))
+ 
+ 
+ def _require_turn_pcm(pcm: object) -> bytes:
+     if type(pcm) is not bytes or not pcm or len(pcm) > MAX_TURN_BYTES or len(pcm) % 2 != 0:
+         raise WakeRuntimeError
+@@ -1060,32 +1041,28 @@ def _fixed_ack_tone_pcm() -> bytes:
+     amplitude = 5_000
+     frequency = 660.0
+     frame = bytearray()
+     for index in range(samples):
+         value = int(amplitude * math.sin(2.0 * math.pi * frequency * index / sample_rate))
+         frame.extend(value.to_bytes(2, "little", signed=True))
+     return bytes(frame)
+ 
+ 
+ def _encode_wake_handoff_payload(turn: PostWakeTurn) -> bytes:
+-    body = {
+-        "handoff_generation": turn.handoff_generation,
+-        "turn_id": str(turn.turn_id),
+-        "wav_b64": base64.b64encode(turn.wav_bytes).decode("ascii"),
+-    }
+     try:
+-        payload = json.dumps(body, separators=(",", ":"), sort_keys=True).encode("utf-8")
+-    except (TypeError, ValueError):
++        return encode_wake_handoff_frame(
++            turn_id=turn.turn_id,
++            handoff_generation=turn.handoff_generation,
++            wav_bytes=turn.wav_bytes,
++        )
++    except WakeHandoffContractError:
+         raise WakeRuntimeError from None
+-    if not 1 <= len(payload) <= _MAX_WAKE_HANDOFF_ENVELOPE_BYTES:
+-        raise WakeRuntimeError
+-    return len(payload).to_bytes(4, "big") + payload
+ 
+ 
+ def _make_nonblocking(fd: int) -> None:
+     try:
+         os.set_blocking(fd, False)
+     except (OSError, ValueError):
+         raise WakeRuntimeError from None
+ 
+ 
+ def _wake_waiter(waiter: asyncio.Future[None] | None) -> None:
+diff --git a/packages/contracts/src/tuntun_contracts/poc/wake_handoff.py b/packages/contracts/src/tuntun_contracts/poc/wake_handoff.py
+new file mode 100644
+index 0000000..8fb3d61
+--- /dev/null
++++ b/packages/contracts/src/tuntun_contracts/poc/wake_handoff.py
+@@ -0,0 +1,229 @@
++"""Length-prefixed post-wake audio handoff for the local Reachy POC."""
++
++from __future__ import annotations
++
++import base64
++import binascii
++import io
++import json
++import wave
++from struct import Struct
++from typing import Annotated, Any, Final, Literal, NoReturn, Self
++from uuid import UUID
++
++from pydantic import Field, ValidationError, field_validator, model_validator
++
++from tuntun_contracts.base import (
++    JCS_MAX_SAFE_INTEGER,
++    ContractModel,
++    canonical_bytes,
++)
++from tuntun_contracts.poc.framing import (
++    MAX_DIRECTION_BYTES,
++    MAX_MEDIA_SAMPLES,
++    TRANSPORT_AUDIO_FORMAT,
++)
++from tuntun_contracts.speech import PCM16_MONO_WAV_HEADER_BYTES
++
++WAKE_HANDOFF_VERSION: Final = 1
++WAKE_HANDOFF_PREFIX = Struct(">I")
++WAKE_HANDOFF_PREFIX_BYTES: Final = WAKE_HANDOFF_PREFIX.size
++MAX_WAKE_HANDOFF_GENERATION: Final = JCS_MAX_SAFE_INTEGER
++MAX_POST_WAKE_WAV_BYTES: Final = MAX_DIRECTION_BYTES + PCM16_MONO_WAV_HEADER_BYTES
++MAX_WAKE_HANDOFF_BODY_BYTES: Final = 12 * 1024 * 1024
++MAX_WAKE_HANDOFF_WAV_B64_BYTES: Final = 4 * ((MAX_POST_WAKE_WAV_BYTES + 2) // 3)
++
++
++class WakeHandoffContractError(ValueError):
++    """Content-free wake handoff parse or validation rejection."""
++
++    def __init__(self) -> None:
++        super().__init__("wake-handoff-contract-rejected")
++
++    def __repr__(self) -> str:
++        return "WakeHandoffContractError()"
++
++
++class _DuplicateJSONKeyError(ValueError):
++    pass
++
++
++class WakeHandoffPayload(ContractModel):
++    version: Literal[1]
++    capture_scope: Literal["post_wake_only"]
++    turn_id: UUID
++    handoff_generation: Annotated[int, Field(ge=0, le=MAX_WAKE_HANDOFF_GENERATION)]
++    wav_b64: Annotated[
++        str,
++        Field(min_length=4, max_length=MAX_WAKE_HANDOFF_WAV_B64_BYTES, repr=False),
++    ]
++
++    @field_validator("wav_b64")
++    @classmethod
++    def canonical_post_wake_wav_base64(cls, value: str) -> str:
++        wav_bytes = _decode_canonical_base64(value)
++        validate_post_wake_wav(wav_bytes)
++        return value
++
++    @model_validator(mode="after")
++    def exact_version_and_scope(self) -> Self:
++        if self.version != WAKE_HANDOFF_VERSION or self.capture_scope != "post_wake_only":
++            raise ValueError("wake handoff version or capture scope mismatch")
++        return self
++
++    def wav_bytes(self) -> bytes:
++        wav_bytes = _decode_canonical_base64(self.wav_b64)
++        return validate_post_wake_wav(wav_bytes)
++
++
++def encode_post_wake_pcm16_mono_wav(pcm: bytes) -> bytes:
++    checked = _require_post_wake_pcm(pcm)
++    destination = io.BytesIO()
++    try:
++        with wave.open(destination, "wb") as wav_file:
++            wav_file.setnchannels(TRANSPORT_AUDIO_FORMAT.channels)
++            wav_file.setsampwidth(2)
++            wav_file.setframerate(TRANSPORT_AUDIO_FORMAT.sample_rate_hz)
++            wav_file.writeframes(checked)
++    except (EOFError, OSError, TypeError, ValueError, wave.Error) as error:
++        raise ValueError("invalid post-wake wav") from error
++    return destination.getvalue()
++
++
++def validate_post_wake_wav(wav_bytes: bytes) -> bytes:
++    decode_post_wake_pcm16_mono_wav(wav_bytes)
++    return wav_bytes
++
++
++def decode_post_wake_pcm16_mono_wav(wav_bytes: bytes) -> bytes:
++    if (
++        type(wav_bytes) is not bytes
++        or len(wav_bytes) <= PCM16_MONO_WAV_HEADER_BYTES
++        or len(wav_bytes) > MAX_POST_WAKE_WAV_BYTES
++    ):
++        raise ValueError("invalid post-wake wav")
++    try:
++        with wave.open(io.BytesIO(wav_bytes), "rb") as wav_file:
++            if (
++                wav_file.getnchannels() != TRANSPORT_AUDIO_FORMAT.channels
++                or wav_file.getsampwidth() != 2
++                or wav_file.getframerate() != TRANSPORT_AUDIO_FORMAT.sample_rate_hz
++            ):
++                raise ValueError("invalid post-wake wav")
++            pcm = wav_file.readframes(wav_file.getnframes())
++    except (EOFError, OSError, TypeError, ValueError, wave.Error) as error:
++        raise ValueError("invalid post-wake wav") from error
++    _require_post_wake_pcm(pcm)
++    if wav_bytes != encode_post_wake_pcm16_mono_wav(pcm):
++        raise ValueError("invalid post-wake wav")
++    return pcm
++
++
++def encode_wake_handoff_frame(
++    *,
++    turn_id: UUID,
++    handoff_generation: int,
++    wav_bytes: bytes,
++) -> bytes:
++    try:
++        payload = WakeHandoffPayload(
++            version=WAKE_HANDOFF_VERSION,
++            capture_scope="post_wake_only",
++            turn_id=turn_id,
++            handoff_generation=handoff_generation,
++            wav_b64=base64.b64encode(validate_post_wake_wav(wav_bytes)).decode("ascii"),
++        )
++        body = canonical_bytes(payload)
++    except (TypeError, ValueError, ValidationError):
++        raise WakeHandoffContractError() from None
++    if not 1 <= len(body) <= MAX_WAKE_HANDOFF_BODY_BYTES:
++        raise WakeHandoffContractError()
++    return WAKE_HANDOFF_PREFIX.pack(len(body)) + body
++
++
++def decode_wake_handoff_frame(
++    frame: bytes,
++    *,
++    max_body_bytes: int = MAX_WAKE_HANDOFF_BODY_BYTES,
++) -> WakeHandoffPayload:
++    if (
++        type(frame) is not bytes
++        or type(max_body_bytes) is not int
++        or not 1 <= max_body_bytes <= MAX_WAKE_HANDOFF_BODY_BYTES
++        or len(frame) <= WAKE_HANDOFF_PREFIX_BYTES
++    ):
++        raise WakeHandoffContractError()
++    try:
++        (declared_length,) = WAKE_HANDOFF_PREFIX.unpack(frame[:WAKE_HANDOFF_PREFIX_BYTES])
++        body = frame[WAKE_HANDOFF_PREFIX_BYTES:]
++        if not 1 <= declared_length <= max_body_bytes or declared_length != len(body):
++            raise WakeHandoffContractError()
++        _reject_duplicate_json_keys(body)
++        payload = WakeHandoffPayload.model_validate_json(body, strict=True)
++        if canonical_bytes(payload) != body:
++            raise WakeHandoffContractError()
++        return payload
++    except WakeHandoffContractError:
++        raise
++    except (TypeError, ValueError, ValidationError, RecursionError):
++        raise WakeHandoffContractError() from None
++
++
++def _require_post_wake_pcm(pcm: bytes) -> bytes:
++    if (
++        type(pcm) is not bytes
++        or not pcm
++        or len(pcm) > MAX_DIRECTION_BYTES
++        or len(pcm) % 2 != 0
++        or len(pcm) // 2 > MAX_MEDIA_SAMPLES
++    ):
++        raise ValueError("invalid post-wake pcm")
++    return pcm
++
++
++def _decode_canonical_base64(value: str) -> bytes:
++    try:
++        decoded = base64.b64decode(value, validate=True)
++    except (ValueError, binascii.Error) as error:
++        raise ValueError("invalid canonical wake handoff base64") from error
++    if not decoded or base64.b64encode(decoded).decode("ascii") != value:
++        raise ValueError("invalid canonical wake handoff base64")
++    return decoded
++
++
++def _reject_duplicate_json_keys(raw: bytes) -> None:
++    try:
++        text = raw.decode("utf-8", errors="strict")
++        value = json.loads(
++            text,
++            object_pairs_hook=_unique_json_object,
++            parse_int=_bounded_json_int,
++            parse_float=_reject_json_number,
++            parse_constant=_reject_json_number,
++        )
++    except (UnicodeError, json.JSONDecodeError, _DuplicateJSONKeyError) as error:
++        raise ValueError("invalid wake handoff JSON") from error
++    if type(value) is not dict:
++        raise ValueError("invalid wake handoff JSON")
++
++
++def _unique_json_object(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
++    result: dict[str, Any] = {}
++    for key, value in pairs:
++        if key in result:
++            raise _DuplicateJSONKeyError
++        result[key] = value
++    return result
++
++
++def _bounded_json_int(value: str) -> int:
++    if len(value.removeprefix("-")) > 16:
++        raise _DuplicateJSONKeyError
++    parsed = int(value)
++    if not -JCS_MAX_SAFE_INTEGER <= parsed <= JCS_MAX_SAFE_INTEGER:
++        raise _DuplicateJSONKeyError
++    return parsed
++
++
++def _reject_json_number(value: str) -> NoReturn:
++    raise _DuplicateJSONKeyError(value)
+diff --git a/tests/contract/test_poc_wake_handoff_contract.py b/tests/contract/test_poc_wake_handoff_contract.py
+new file mode 100644
+index 0000000..9937681
+--- /dev/null
++++ b/tests/contract/test_poc_wake_handoff_contract.py
+@@ -0,0 +1,173 @@
++from __future__ import annotations
++
++import ast
++import base64
++import traceback
++from pathlib import Path
++from uuid import UUID
++
++import pytest
++from tuntun_contracts.base import JCS_MAX_SAFE_INTEGER, canonical_mapping_bytes
++from tuntun_contracts.poc.wake_handoff import (
++    MAX_WAKE_HANDOFF_BODY_BYTES,
++    WAKE_HANDOFF_PREFIX_BYTES,
++    WakeHandoffContractError,
++    WakeHandoffPayload,
++    decode_post_wake_pcm16_mono_wav,
++    decode_wake_handoff_frame,
++    encode_post_wake_pcm16_mono_wav,
++    encode_wake_handoff_frame,
++)
++
++TURN_ID = UUID("12345678-1234-5678-1234-567812345678")
++PCM = b"\x01\x00\x02\x00"
++
++
++def _frame(body: bytes) -> bytes:
++    return len(body).to_bytes(WAKE_HANDOFF_PREFIX_BYTES, "big") + body
++
++
++def _body(
++    *,
++    turn_id: object = str(TURN_ID),
++    generation: object = 7,
++    wav_b64: object | None = None,
++    capture_scope: object = "post_wake_only",
++) -> bytes:
++    if wav_b64 is None:
++        wav_b64 = base64.b64encode(encode_post_wake_pcm16_mono_wav(PCM)).decode("ascii")
++    return canonical_mapping_bytes(
++        {
++            "capture_scope": capture_scope,
++            "handoff_generation": generation,
++            "turn_id": turn_id,
++            "version": 1,
++            "wav_b64": wav_b64,
++        },
++    )
++
++
++def test_wake_handoff_frame_round_trips_as_canonical_length_prefixed_json() -> None:
++    wav = encode_post_wake_pcm16_mono_wav(PCM)
++
++    frame = encode_wake_handoff_frame(
++        turn_id=TURN_ID,
++        handoff_generation=7,
++        wav_bytes=wav,
++    )
++
++    declared = int.from_bytes(frame[:WAKE_HANDOFF_PREFIX_BYTES], "big")
++    body = frame[WAKE_HANDOFF_PREFIX_BYTES:]
++    payload = decode_wake_handoff_frame(frame)
++    assert declared == len(body)
++    assert body == canonical_mapping_bytes(payload.model_dump(mode="python"))
++    assert payload == WakeHandoffPayload(
++        version=1,
++        capture_scope="post_wake_only",
++        turn_id=TURN_ID,
++        handoff_generation=7,
++        wav_b64=base64.b64encode(wav).decode("ascii"),
++    )
++    assert payload.wav_bytes() == wav
++    assert decode_post_wake_pcm16_mono_wav(payload.wav_bytes()) == PCM
++
++
++@pytest.mark.parametrize("generation", (0, JCS_MAX_SAFE_INTEGER))
++def test_wake_handoff_frame_accepts_nonnegative_json_safe_generation(
++    generation: int,
++) -> None:
++    frame = encode_wake_handoff_frame(
++        turn_id=TURN_ID,
++        handoff_generation=generation,
++        wav_bytes=encode_post_wake_pcm16_mono_wav(PCM),
++    )
++
++    payload = decode_wake_handoff_frame(frame)
++
++    assert payload.handoff_generation == generation
++
++
++@pytest.mark.parametrize(
++    "frame",
++    (
++        b"",
++        b"\x00\x00\x00\x01",
++        _frame(_body())[:-1],
++        (MAX_WAKE_HANDOFF_BODY_BYTES + 1).to_bytes(WAKE_HANDOFF_PREFIX_BYTES, "big") + b"{}",
++    ),
++)
++def test_wake_handoff_frame_rejects_truncated_and_oversize_inputs(frame: bytes) -> None:
++    with pytest.raises(WakeHandoffContractError, match="^wake-handoff-contract-rejected$"):
++        decode_wake_handoff_frame(frame)
++
++
++def test_wake_handoff_frame_rejects_duplicate_and_noncanonical_json() -> None:
++    wav_b64 = base64.b64encode(encode_post_wake_pcm16_mono_wav(PCM)).decode("ascii")
++    duplicate = (
++        b'{"capture_scope":"post_wake_only","handoff_generation":7,'
++        + f'"turn_id":"{TURN_ID}","turn_id":"{TURN_ID}",'.encode("ascii")
++        + b'"version":1,'
++        + f'"wav_b64":"{wav_b64}"'.encode("ascii")
++        + b"}"
++    )
++    noncanonical = (
++        b'{"version":1,"turn_id":"'
++        + str(TURN_ID).encode("ascii")
++        + b'","handoff_generation":7,"capture_scope":"post_wake_only","wav_b64":"'
++        + wav_b64.encode("ascii")
++        + b'"}'
++    )
++
++    for body in (duplicate, noncanonical):
++        with pytest.raises(WakeHandoffContractError, match="^wake-handoff-contract-rejected$"):
++            decode_wake_handoff_frame(_frame(body))
++
++
++@pytest.mark.parametrize(
++    "body",
++    (
++        _body(turn_id="not-a-uuid"),
++        _body(generation=-1),
++        _body(wav_b64=base64.b64encode(b"not-a-wav").decode("ascii")),
++        _body(
++            wav_b64=base64.b64encode(encode_post_wake_pcm16_mono_wav(PCM)).decode("ascii") + "\n",
++        ),
++        _body(capture_scope="pre_and_post_wake"),
++    ),
++)
++def test_wake_handoff_payload_rejects_uuid_generation_base64_wav_and_prewake_claims(
++    body: bytes,
++) -> None:
++    with pytest.raises(WakeHandoffContractError, match="^wake-handoff-contract-rejected$"):
++        decode_wake_handoff_frame(_frame(body))
++
++
++def test_wake_handoff_errors_are_content_free_for_private_payloads() -> None:
++    private_audio = b"private-" + b"family-audio"
++    private_b64 = base64.b64encode(private_audio).decode("ascii")
++    body = _body(wav_b64=private_b64)
++
++    with pytest.raises(WakeHandoffContractError) as error:
++        decode_wake_handoff_frame(_frame(body))
++
++    assert str(error.value) == "wake-handoff-contract-rejected"
++    assert error.value.__cause__ is None
++    rendered = "".join(
++        traceback.format_exception(error.type, error.value, error.value.__traceback__),
++    )
++    assert private_b64 not in rendered
++    assert "private-family-audio" not in repr(error.value)
++    assert "private-family-audio" not in rendered
++
++
++def test_wake_handoff_contract_does_not_import_core_or_edge() -> None:
++    path = Path("packages/contracts/src/tuntun_contracts/poc/wake_handoff.py")
++    tree = ast.parse(path.read_text(encoding="utf-8"), filename=str(path))
++    imported: list[str] = []
++    for node in ast.walk(tree):
++        if isinstance(node, ast.Import):
++            imported.extend(alias.name for alias in node.names)
++        elif isinstance(node, ast.ImportFrom):
++            imported.append(node.module or "")
++
++    assert [name for name in imported if name.startswith(("tuntun_core", "tuntun_edge"))] == []
+diff --git a/tests/integration/test_wake_handoff_contract.py b/tests/integration/test_wake_handoff_contract.py
+new file mode 100644
+index 0000000..1ec47df
+--- /dev/null
++++ b/tests/integration/test_wake_handoff_contract.py
+@@ -0,0 +1,30 @@
++from __future__ import annotations
++
++from uuid import UUID
++
++from tuntun_core.services.poc.wake_handoff import captured_turn_from_wake_handoff_frame
++from tuntun_edge.bootstrap import wake as edge_wake
++from tuntun_edge.bootstrap.wake import PostWakeTurn, WakeHandoffAdmission
++
++TURN_ID = UUID("12345678-1234-5678-1234-567812345678")
++PCM = b"\x01\x00\x02\x00"
++
++
++def test_edge_stdio_handoff_payload_decodes_to_core_captured_turn() -> None:
++    admission = WakeHandoffAdmission(turn_id=TURN_ID, generation=9)
++    turn = PostWakeTurn(
++        turn_id=TURN_ID,
++        wav_bytes=edge_wake._pcm16_mono_wav(PCM),
++        handoff_generation=9,
++        admission=admission,
++    )
++
++    frame = edge_wake._encode_wake_handoff_payload(turn)
++    captured = captured_turn_from_wake_handoff_frame(
++        frame,
++        expected_handoff_generation=9,
++    )
++
++    assert captured.turn_id == TURN_ID
++    assert captured.handoff_generation == 9
++    assert captured.claim_pcm() == bytearray(PCM)
+diff --git a/tests/unit/poc/test_wake_handoff_receiver.py b/tests/unit/poc/test_wake_handoff_receiver.py
+new file mode 100644
+index 0000000..70be56f
+--- /dev/null
++++ b/tests/unit/poc/test_wake_handoff_receiver.py
+@@ -0,0 +1,182 @@
++from __future__ import annotations
++
++import asyncio
++import base64
++import traceback
++from uuid import UUID
++
++import pytest
++from tuntun_contracts.base import canonical_mapping_bytes
++from tuntun_contracts.poc.framing import TRANSPORT_AUDIO_FORMAT
++from tuntun_contracts.poc.wake_handoff import (
++    WAKE_HANDOFF_PREFIX_BYTES,
++    encode_post_wake_pcm16_mono_wav,
++    encode_wake_handoff_frame,
++)
++from tuntun_core.services.poc.wake_handoff import (
++    CoreWakeHandoffError,
++    captured_turn_from_wake_handoff_frame,
++    read_captured_wake_handoff,
++)
++
++TURN_ID = UUID("12345678-1234-5678-1234-567812345678")
++PCM = b"\x01\x00\x02\x00"
++
++
++def _frame(body: bytes) -> bytes:
++    return len(body).to_bytes(WAKE_HANDOFF_PREFIX_BYTES, "big") + body
++
++
++def test_core_receiver_admits_valid_wake_handoff_as_single_use_captured_turn() -> None:
++    frame = encode_wake_handoff_frame(
++        turn_id=TURN_ID,
++        handoff_generation=3,
++        wav_bytes=encode_post_wake_pcm16_mono_wav(PCM),
++    )
++
++    captured = captured_turn_from_wake_handoff_frame(
++        frame,
++        expected_handoff_generation=3,
++    )
++
++    assert captured.turn_id == TURN_ID
++    assert captured.handoff_generation == 3
++    assert captured.audio_format == TRANSPORT_AUDIO_FORMAT
++    assert captured.audio_bytes == len(PCM)
++    assert captured.claim_pcm() == bytearray(PCM)
++
++
++@pytest.mark.parametrize("generation", (2, 4))
++def test_core_receiver_rejects_stale_and_future_wake_handoff_generation(
++    generation: int,
++) -> None:
++    frame = encode_wake_handoff_frame(
++        turn_id=TURN_ID,
++        handoff_generation=generation,
++        wav_bytes=encode_post_wake_pcm16_mono_wav(PCM),
++    )
++
++    with pytest.raises(CoreWakeHandoffError, match="^core-wake-handoff-rejected$"):
++        captured_turn_from_wake_handoff_frame(
++            frame,
++            expected_handoff_generation=3,
++        )
++
++
++def test_core_receiver_rejects_external_prewake_claim_when_present() -> None:
++    body = canonical_mapping_bytes(
++        {
++            "capture_scope": "pre_and_post_wake",
++            "handoff_generation": 3,
++            "turn_id": str(TURN_ID),
++            "version": 1,
++            "wav_b64": "cHJpdmF0ZQ==",
++        },
++    )
++
++    with pytest.raises(CoreWakeHandoffError, match="^core-wake-handoff-rejected$"):
++        captured_turn_from_wake_handoff_frame(
++            _frame(body),
++            expected_handoff_generation=3,
++        )
++
++
++def test_core_receiver_redacts_private_contract_errors() -> None:
++    private_audio = b"private-" + b"audio"
++    private_b64 = base64.b64encode(private_audio).decode("ascii")
++    body = canonical_mapping_bytes(
++        {
++            "capture_scope": "post_wake_only",
++            "handoff_generation": 3,
++            "turn_id": str(TURN_ID),
++            "version": 1,
++            "wav_b64": private_b64,
++        },
++    )
++
++    with pytest.raises(CoreWakeHandoffError) as error:
++        captured_turn_from_wake_handoff_frame(
++            _frame(body),
++            expected_handoff_generation=3,
++        )
++
++    assert str(error.value) == "core-wake-handoff-rejected"
++    assert error.value.__cause__ is None
++    rendered = "".join(
++        traceback.format_exception(error.type, error.value, error.value.__traceback__),
++    )
++    assert private_b64 not in rendered
++    assert "private-audio" not in repr(error.value)
++    assert "private-audio" not in rendered
++
++
++@pytest.mark.asyncio
++async def test_core_receiver_reads_exact_length_prefixed_payload() -> None:
++    frame = encode_wake_handoff_frame(
++        turn_id=TURN_ID,
++        handoff_generation=3,
++        wav_bytes=encode_post_wake_pcm16_mono_wav(PCM),
++    )
++    chunks = [frame[:WAKE_HANDOFF_PREFIX_BYTES], frame[WAKE_HANDOFF_PREFIX_BYTES:]]
++    requests: list[int] = []
++
++    async def read_exactly(size: int) -> bytes:
++        requests.append(size)
++        return chunks.pop(0)
++
++    captured = await read_captured_wake_handoff(
++        read_exactly,
++        expected_handoff_generation=3,
++        timeout_seconds=1.0,
++    )
++
++    assert requests == [WAKE_HANDOFF_PREFIX_BYTES, len(frame) - WAKE_HANDOFF_PREFIX_BYTES]
++    assert captured.claim_pcm() == bytearray(PCM)
++
++
++@pytest.mark.asyncio
++async def test_core_receiver_propagates_cancellation_without_wrapping_private_errors() -> None:
++    async def blocked_read_exactly(size: int) -> bytes:
++        del size
++        await asyncio.Future()
++        raise RuntimeError("private-reader-detail")
++
++    task = asyncio.create_task(
++        read_captured_wake_handoff(
++            blocked_read_exactly,
++            expected_handoff_generation=3,
++            timeout_seconds=10.0,
++        ),
++    )
++    await asyncio.sleep(0)
++    task.cancel()
++
++    with pytest.raises(asyncio.CancelledError):
++        await task
++
++
++@pytest.mark.asyncio
++async def test_core_receiver_suppresses_private_reader_failure_causes() -> None:
++    async def failed_read_exactly(size: int) -> bytes:
++        del size
++        raise RuntimeError("private-reader-detail")
++
++    with pytest.raises(CoreWakeHandoffError) as error:
++        await read_captured_wake_handoff(
++            failed_read_exactly,
++            expected_handoff_generation=3,
++            timeout_seconds=1.0,
++        )
++
++    assert error.value.__cause__ is None
++    rendered = "".join(
++        traceback.format_exception(error.type, error.value, error.value.__traceback__),
++    )
++    assert "private-reader-detail" not in rendered
++
++
++def test_core_receiver_module_keeps_core_to_contract_dependency_direction() -> None:
++    imports = captured_turn_from_wake_handoff_frame.__globals__
++
++    assert "decode_wake_handoff_frame" in imports
++    assert all(not key.startswith("tuntun_edge") for key in imports)

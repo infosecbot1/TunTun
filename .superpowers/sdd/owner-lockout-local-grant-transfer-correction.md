@@ -1,0 +1,9 @@
+# Local grant transfer correction
+
+2026-09-24. First privatefive run90ee3f exit1 (3.90s) failed strict synchronous result inspection before intended oracle; NOT guard behavioral RED. Actual _GrantState crosses AsyncUnitOfWork.run_sync into repository_facade._has_exact_generated_record_shape, which intentionally rejects any dataclass defaults at978–982. Appending revoked_at=None to this private record violated that existing boundary. Whole apps/tests/packages source inventory c6c7ce finds only _grant_from_row construction; it explicitly supplies strict parsed marker.
+
+Minor composition correction: private _GrantState.revoked_at is required (no default). No change to facade, accepted async security, SQLparser fallback, signedbinding or other dataclasses. Facade hashdee0e2a762904c6dde8947ed8708a45a2984cca4749e24f7a8d9aa30d5694c21 remains intact. Sharedcustody830098bf unchanged. Firstscratch inspection72b459 found no retainedfiles; only ordinary guarded fixturecleanup, no manualdelete.
+
+With ONLY default removed and liveguard still absent, secondrun80f91f/session87266 ->53ffa8 exit1: five exact DIDNOTRAISE,1knownwarning5.56s. That is genuine behavioralRED and demonstrates real producer/positiveconsume reachability. ROOT then added exactly post-integrity auth_grant_revoked denial and consumed_at CAS revoked_at IS NULL, no other production change.
+
+Source-only inheritedcompat audit80b290ca fullyread: fourexactselectors may run unchanged under existing180sec wrapper, plainSQLite partialfixture nofinalizer/unlink; pooledhandles maypersistuntilprocessexit, notqualifiednativeproof. Additive helper wiring applied before run, nofull0026. ROOT released sameprivate5GREEN and fourcompat in separate unique processgroups, max2concurrent. All testdata synthetic/private; noinstalledstate/network/hardware/Git/install/manualcleanup.

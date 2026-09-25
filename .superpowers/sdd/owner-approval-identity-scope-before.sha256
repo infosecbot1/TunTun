@@ -1,0 +1,5 @@
+d32ffc5756316b9e8b0fdecfcad36cad0013c19549428c1848002a26dcf4405d  .superpowers/sdd/owner-approval-identity-scope-before/apps/core/src/tuntun_core/services/transactions/mutation_scope.py
+ebbd7501f21618c46acc19f39ca5d5ce864e906fe3b9ee83c2486b75c887bb8e  .superpowers/sdd/owner-approval-identity-scope-before/apps/core/src/tuntun_core/services/identity/runtime.py
+4837499343b7cd14c3e922071ea16afa1655ae35433558b1d1c58ea734a7ca81  .superpowers/sdd/owner-approval-identity-scope-before/tests/unit/transactions/test_mutation_scope.py
+780ad26f86ac468b2b029ba597237c19563491252ef51f26a3b4e0abc5bc9000  .superpowers/sdd/owner-approval-identity-scope-before/tests/integration/identity/test_subject_revocation_handlers.py
+c164639d06e2ba19d32e3195940ac397990a982561adf2d233756de9a140da98  .superpowers/sdd/owner-approval-identity-scope-before/tests/integration/actions/test_owner_approval_identity_history.py

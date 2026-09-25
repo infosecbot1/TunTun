@@ -1,0 +1,10 @@
+[
+  {
+    "path": "apps/core/src/tuntun_core/offline/readiness.py",
+    "sha256": "a4161561329711d9a83e5e2c1d9751750b0343b414c40b25388470ddb6b21e76"
+  },
+  {
+    "path": "tests/unit/offline/test_readiness.py",
+    "sha256": "1c58e09e0f8df2ee0dec6885c704ee8533babe25622a82d831d59d1d0c390536"
+  }
+]

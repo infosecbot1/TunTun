@@ -1,0 +1,213 @@
+--- /private/tmp/tuntun-views-concurrency.dzudZp/cumulative-before.py	2026-09-25 11:11:29
++++ tests/integration/storage/test_owner_approval_views.py	2026-09-25 11:13:50
+@@ -2492,45 +2492,80 @@
+     require_owner_observation(case.custody)
+ 
+ 
++@pytest.mark.parametrize(
++    "lockout_case",
++    ["guest_identity_services_only_inputs"],
++    indirect=True,
++)
+ async def test_cumulative_support_overflow_at_4097_uses_actual_signed_producers(
+-    migrated_database: Any,
++    lockout_case: Any,
+ ) -> None:
+-    async with _owner_memory_runtime(migrated_database) as h:
++    case = lockout_case
++
++    async def compose() -> tuple[Any, Any]:
++        h = await _accepted_owner_memory_harness(case)
+         await _decide_child(h)
++        producer = _accepted_producer(h)
++        surface = SimpleNamespace(
++            factory=h.factory,
++            context=h.context,
++            clock=h.clock,
++            keys=h.keys,
++            owner=SimpleNamespace(
++                auth=SimpleNamespace(sessions=h.owner.auth.sessions),
++            ),
++            identity=SimpleNamespace(
++                identity_services=SimpleNamespace(
++                    consents=h.identity.identity_services.consents,
++                ),
++            ),
++        )
++        return surface, producer
+ 
+-        def counts() -> tuple[int, int, int]:
+-            with h.database.engine.connect() as tx:
+-                candidates = tx.exec_driver_sql(
+-                    "SELECT (SELECT COUNT(*) FROM action_proposals)+"
+-                    "(SELECT COUNT(*) FROM memory_proposals)"
+-                ).scalar_one()
+-                evidence_rows = tx.exec_driver_sql(
+-                    "SELECT (SELECT COUNT(*) FROM action_approval_request_evidence)+"
+-                    "(SELECT COUNT(*) FROM action_approval_event_evidence)+"
+-                    "(SELECT COUNT(*) FROM memory_approval_request_evidence)+"
+-                    "(SELECT COUNT(*) FROM memory_approval_event_evidence)"
+-                ).scalar_one()
+-                selected_support = tx.exec_driver_sql(
+-                    "SELECT (SELECT COUNT(*) FROM prepared_mutations)+"
+-                    "(SELECT COUNT(*) FROM authentication_grants)"
+-                ).scalar_one()
+-            return int(candidates), int(evidence_rows), int(selected_support)
++    surface, producer = await lockout_support._canonical_await(case.factory, compose())
++    require_owner_observation(case.custody)
++    assert case.factory._active_owner is None
+ 
+-        candidates, evidence_rows, selected_support = counts()
+-        assert candidates <= evidence_rows < 4096
+-        assert selected_support >= 1
+-        # Every filler is staged through the real local-source and proposal
+-        # producers, which create its authenticated request envelope. No copied or
+-        # forged success evidence is used to reach the stage-1 support ceiling.
+-        remaining = 4096 - evidence_rows
+-        producer = _producer(h)
+-        while remaining:
+-            batch = min(remaining, 128)
+-            async with h.factory() as uow:
++    def counts(tx: Any) -> tuple[int, int, int]:
++        candidates = tx.exec_driver_sql(
++            "SELECT (SELECT COUNT(*) FROM action_proposals)+(SELECT COUNT(*) FROM memory_proposals)"
++        ).scalar_one()
++        evidence_rows = tx.exec_driver_sql(
++            "SELECT (SELECT COUNT(*) FROM action_approval_request_evidence)+"
++            "(SELECT COUNT(*) FROM action_approval_event_evidence)+"
++            "(SELECT COUNT(*) FROM memory_approval_request_evidence)+"
++            "(SELECT COUNT(*) FROM memory_approval_event_evidence)"
++        ).scalar_one()
++        selected_support = tx.exec_driver_sql(
++            "SELECT (SELECT COUNT(*) FROM prepared_mutations)+"
++            "(SELECT COUNT(*) FROM authentication_grants)"
++        ).scalar_one()
++        return int(candidates), int(evidence_rows), int(selected_support)
++
++    candidates, evidence_rows, selected_support = await lockout_support._canonical_await(
++        case.factory,
++        lockout_support._canonical_sql(case.factory, counts),
++    )
++    require_owner_observation(case.custody)
++    assert case.factory._active_owner is None
++    assert candidates <= evidence_rows < 4096
++    assert selected_support >= 1
++
++    # Every filler is staged through the real local-source and proposal
++    # producers, which create its authenticated request envelope. No copied or
++    # forged success evidence is used to reach the stage-1 support ceiling.
++    remaining = 4096 - evidence_rows
++    batch_index = 0
++    while remaining:
++        batch = min(remaining, 128)
++        batch_index += 1
++
++        async def stage_batch(batch_size: int) -> None:
++            async with owner_original(case.factory) as uow:
+                 try:
+-                    for _ in range(batch):
++                    for _ in range(batch_size):
+                         await _stage_action_in_uow(
+-                            h,
++                            surface,
+                             uow,
+                             "budget",
+                             producer=producer,
+@@ -2539,29 +2574,73 @@
+                 except BaseException:
+                     await uow.rollback()
+                     raise
+-            remaining -= batch
++            outcome = uow.transaction_outcome
++            assert outcome is not None and outcome.state == "committed"
++            assert outcome.exit_complete and uow.terminal_release_complete
+ 
+-        candidates, evidence_rows, selected_support = counts()
+-        assert candidates <= 4096
+-        assert evidence_rows == 4096
+-        assert selected_support >= 1
+-        views = importlib.import_module("tuntun_core.adapters.sqlcipher.owner_approval_views")
+-        with h.database.engine.connect() as tx:
+-            stage_one = views.load_approval_evidence_data(
+-                tx,
+-                h.context.principal.household_id,
+-                h.clock.now(),
++        try:
++            await lockout_support._canonical_await(case.factory, stage_batch(batch))
++        except BaseException as error:
++            error.add_note(
++                "owner_approval_cumulative_batch_failed:"
++                f"index={batch_index}:size={batch}:remaining_before={remaining}"
+             )
+-            selection = views.approval_history_support_selection(
+-                views.approval_history_snapshot_from_data(stage_one),
+-                keys=_history_keys(h),
+-            )
+-            assert selection[2] == 4096
+-            assert any(selection[3:])
+-            with pytest.raises(
+-                ValueError,
+-                match="owner_approval_snapshot_support_overflow",
+-            ):
+-                views.load_approval_support_data(tx, selection)
+-        with pytest.raises(ValueError, match="owner_approval_snapshot_support_overflow"):
+-            await _reader(h).approvals(h.context, ApprovalFilter(limit=1))
++            raise
++        require_owner_observation(case.custody)
++        assert case.factory._active_owner is None
++        remaining -= batch
++
++    candidates, evidence_rows, selected_support = await lockout_support._canonical_await(
++        case.factory,
++        lockout_support._canonical_sql(case.factory, counts),
++    )
++    require_owner_observation(case.custody)
++    assert case.factory._active_owner is None
++    assert candidates <= 4096
++    assert evidence_rows == 4096
++    assert selected_support >= 1
++
++    async def direct_support_overflow() -> None:
++        views = importlib.import_module("tuntun_core.adapters.sqlcipher.owner_approval_views")
++        async with owner_original(case.factory) as uow:
++            try:
++
++                def load(tx: Any) -> None:
++                    stage_one = views.load_approval_evidence_data(
++                        tx,
++                        surface.context.principal.household_id,
++                        surface.clock.now(),
++                    )
++                    selection = views.approval_history_support_selection(
++                        views.approval_history_snapshot_from_data(stage_one),
++                        keys=_history_keys(surface),
++                    )
++                    assert selection[2] == 4096
++                    assert any(selection[3:])
++                    with pytest.raises(
++                        ValueError,
++                        match="owner_approval_snapshot_support_overflow",
++                    ):
++                        views.load_approval_support_data(tx, selection)
++
++                await uow.run_sync(load)
++            finally:
++                await uow.rollback()
++        outcome = uow.transaction_outcome
++        assert outcome is not None and outcome.state == "rolled_back"
++        assert outcome.exit_complete and uow.terminal_release_complete
++
++    await lockout_support._canonical_await(case.factory, direct_support_overflow())
++    require_owner_observation(case.custody)
++    assert case.factory._active_owner is None
++
++    async def full_reader_overflow() -> None:
++        with pytest.raises(
++            ValueError,
++            match="owner_approval_snapshot_support_overflow",
++        ):
++            await _reader(surface).approvals(surface.context, ApprovalFilter(limit=1))
++
++    await lockout_support._canonical_await(case.factory, full_reader_overflow())
++    require_owner_observation(case.custody)
++    assert case.factory._active_owner is None

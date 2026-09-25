@@ -1,0 +1,1126 @@
+# Owner Overview Task1 exact new-file review packet
+
+Both assigned paths absent at original dispatch; new-file diffs only. Unchanged HEAD f779ee813929fdcf142d4adc681d2704c83f3a09. No commits or Git writes. Source frozen639b0469; teste6f9019a verified46c80e.
+
+## apps/core/src/tuntun_core/adapters/sqlcipher/owner_overview_snapshots.py
+
+diff --git a/apps/core/src/tuntun_core/adapters/sqlcipher/owner_overview_snapshots.py b/apps/core/src/tuntun_core/adapters/sqlcipher/owner_overview_snapshots.py
+new file mode 100644
+index 0000000..a6785ce
+--- /dev/null
++++ b/apps/core/src/tuntun_core/adapters/sqlcipher/owner_overview_snapshots.py
+@@ -0,0 +1,329 @@
++"""Bounded, metadata-only owner Overview snapshots."""
++
++from __future__ import annotations
++
++from collections.abc import Mapping
++from dataclasses import dataclass
++from datetime import datetime, timedelta
++from typing import cast
++from uuid import UUID
++
++from tuntun_core.domain.profile import ProfileClass
++from tuntun_core.services.actions.claims import ActionExecutionClaim, ActionExecutionClaimState
++from tuntun_core.services.storage_time import parse_utc_storage, utc_storage
++from tuntun_core.services.transactions.protocols import UnitOfWorkProtocol
++
++_SUBJECT_QUERY = """
++SELECT id,household_id,profile_class,active,revoked_at,created_at,updated_at
++FROM subjects WHERE household_id=? ORDER BY id LIMIT 17
++"""
++_OPERATION_QUERY = """
++SELECT
++ pm.id AS pm_id, pm.admin_session_id AS pm_admin_session_id,
++ pm.proposal_id AS pm_proposal_id, pm.idempotency_key AS pm_idempotency_key,
++ pm.state AS pm_state, pm.grant_id AS pm_grant_id, pm.claim_id AS pm_claim_id,
++ pm.provider_name AS pm_provider_name, pm.receipt_id AS pm_receipt_id,
++ pm.created_at AS pm_created_at, pm.expires_at AS pm_expires_at,
++ pm.executed_at AS pm_executed_at,
++ p.id AS p_id, p.household_id AS p_household_id, p.subject_id AS p_subject_id,
++ p.session_id AS p_session_id, p.admin_session_id AS p_admin_session_id,
++ p.origin AS p_origin, p.idempotency_key AS p_idempotency_key, p.status AS p_status,
++ p.created_at AS p_created_at, p.expires_at AS p_expires_at,
++ p.execution_receipt_id AS p_execution_receipt_id,
++ s.id AS s_id, s.household_id AS s_household_id, s.subject_id AS s_subject_id,
++ c.id AS c_id, c.proposal_id AS c_proposal_id, c.grant_id AS c_grant_id,
++ c.provider_name AS c_provider_name, c.state AS c_state, c.receipt_id AS c_receipt_id,
++ c.created_at AS c_created_at, c.sent_at AS c_sent_at, c.finished_at AS c_finished_at,
++ EXISTS (SELECT 1 FROM action_execution_claims AS candidate_claim
++         WHERE candidate_claim.proposal_id=pm.proposal_id) AS has_any_claim,
++ EXISTS (SELECT 1 FROM action_receipts AS candidate_receipt
++         WHERE candidate_receipt.proposal_id=pm.proposal_id) AS has_any_receipt,
++ EXISTS (SELECT 1 FROM action_receipts AS exact_receipt
++          WHERE exact_receipt.id=p.execution_receipt_id
++            AND exact_receipt.proposal_id=p.id) AS has_exact_execution_receipt
++FROM prepared_mutations AS pm
++LEFT JOIN action_proposals AS p ON p.id=pm.proposal_id
++LEFT JOIN admin_sessions AS s ON s.id=pm.admin_session_id
++LEFT JOIN action_execution_claims AS c ON c.id=pm.claim_id
++WHERE (pm.state IS NULL OR pm.state NOT IN ('executed','expired'))
++ AND (p.household_id=? OR s.household_id=? OR p.id IS NULL OR s.id IS NULL)
++ORDER BY pm.id LIMIT 4097
++"""
++
++
++@dataclass(frozen=True, slots=True)
++class OverviewSubject:
++    subject_id: UUID
++    profile_class: ProfileClass
++    active: bool
++
++
++@dataclass(frozen=True, slots=True)
++class OverviewSnapshot:
++    subjects: tuple[OverviewSubject, ...]
++    pending_operation_count: int
++    next_operation_change_at: datetime | None
++
++
++type OverviewSubjectData = tuple[UUID, str, bool]
++type OverviewSnapshotData = tuple[tuple[OverviewSubjectData, ...], int, datetime | None]
++
++
++def _uuid(value: object) -> UUID:
++    if type(value) is not str:
++        raise ValueError("owner_overview_uuid_invalid")
++    try:
++        result = UUID(value)
++    except (ValueError, AttributeError) as exc:
++        raise ValueError("owner_overview_uuid_invalid") from exc
++    if str(result) != value:
++        raise ValueError("owner_overview_uuid_invalid")
++    return result
++
++
++def _nullable_uuid(value: object) -> UUID | None:
++    return None if value is None else _uuid(value)
++
++
++def _stored_time(value: object) -> datetime:
++    if type(value) is not str:
++        raise ValueError("owner_overview_time_invalid")
++    try:
++        result = parse_utc_storage(value)
++    except (TypeError, ValueError) as exc:
++        raise ValueError("owner_overview_time_invalid") from exc
++    if utc_storage(result) != value:
++        raise ValueError("owner_overview_time_invalid")
++    return result
++
++
++def _nullable_time(value: object) -> datetime | None:
++    return None if value is None else _stored_time(value)
++
++
++def _integer(value: object, minimum: int, maximum: int) -> int:
++    if type(value) is not int or not minimum <= value <= maximum:
++        raise ValueError("owner_overview_integer_invalid")
++    return value
++
++
++def _text(value: object) -> str:
++    if type(value) is not str or not value:
++        raise ValueError("owner_overview_text_invalid")
++    return value
++
++
++def _earliest(values: tuple[datetime | None, ...]) -> datetime | None:
++    present = tuple(value for value in values if value is not None)
++    return min(present) if present else None
++
++
++def _subject(
++    row: Mapping[str, object], household_id: UUID, observed_at: datetime
++) -> OverviewSubjectData:
++    subject_id = _uuid(row["id"])
++    if _uuid(row["household_id"]) != household_id:
++        raise ValueError("owner_overview_subject_scope_invalid")
++    try:
++        profile_class = ProfileClass(_text(row["profile_class"]))
++    except ValueError as exc:
++        raise ValueError("owner_overview_profile_class_invalid") from exc
++    if profile_class is ProfileClass.GUEST:
++        raise ValueError("owner_overview_profile_class_invalid")
++    active = bool(_integer(row["active"], 0, 1))
++    created_at = _stored_time(row["created_at"])
++    updated_at = _stored_time(row["updated_at"])
++    revoked_at = _nullable_time(row["revoked_at"])
++    if created_at > updated_at or updated_at > observed_at:
++        raise ValueError("owner_overview_subject_time_invalid")
++    if active and revoked_at is not None:
++        raise ValueError("owner_overview_subject_lifecycle_invalid")
++    if revoked_at is not None and not created_at <= revoked_at <= observed_at:
++        raise ValueError("owner_overview_subject_lifecycle_invalid")
++    return subject_id, profile_class.value, active
++
++
++def _claim(row: Mapping[str, object], observed_at: datetime) -> ActionExecutionClaim:
++    claim = ActionExecutionClaim(
++        claim_id=_uuid(row["c_id"]),
++        proposal_id=_uuid(row["c_proposal_id"]),
++        grant_id=_uuid(row["c_grant_id"]),
++        provider_name=_text(row["c_provider_name"]),
++        state=cast(ActionExecutionClaimState, _text(row["c_state"])),
++        receipt_id=_nullable_uuid(row["c_receipt_id"]),
++        created_at=_stored_time(row["c_created_at"]),
++        sent_at=_nullable_time(row["c_sent_at"]),
++        finished_at=_nullable_time(row["c_finished_at"]),
++    )
++    if any(
++        value is not None and value > observed_at
++        for value in (claim.created_at, claim.sent_at, claim.finished_at)
++    ):
++        raise ValueError("owner_overview_claim_time_invalid")
++    return claim
++
++
++def _operation_expiry(
++    row: Mapping[str, object], household_id: UUID, observed_at: datetime
++) -> tuple[bool, datetime | None]:
++    _uuid(row["pm_id"])
++    prepared_session = _uuid(row["pm_admin_session_id"])
++    prepared_proposal = _uuid(row["pm_proposal_id"])
++    prepared_idempotency = _uuid(row["pm_idempotency_key"])
++    if row["p_id"] is None or row["s_id"] is None:
++        raise ValueError("owner_overview_operation_binding_invalid")
++    proposal_id = _uuid(row["p_id"])
++    proposal_household = _uuid(row["p_household_id"])
++    proposal_subject = _uuid(row["p_subject_id"])
++    proposal_session = _uuid(row["p_session_id"])
++    proposal_admin_session = _uuid(row["p_admin_session_id"])
++    proposal_idempotency = _uuid(row["p_idempotency_key"])
++    retained_session = _uuid(row["s_id"])
++    retained_household = _uuid(row["s_household_id"])
++    retained_subject = _uuid(row["s_subject_id"])
++    if (
++        proposal_household != household_id
++        or retained_household != household_id
++        or prepared_proposal != proposal_id
++        or prepared_session != retained_session
++        or proposal_session != prepared_session
++        or proposal_admin_session != prepared_session
++        or prepared_idempotency != proposal_idempotency
++        or proposal_subject != retained_subject
++        or row["p_origin"] != "admin"
++    ):
++        raise ValueError("owner_overview_operation_binding_invalid")
++    prepared_created = _stored_time(row["pm_created_at"])
++    prepared_expires = _stored_time(row["pm_expires_at"])
++    proposal_created = _stored_time(row["p_created_at"])
++    proposal_expires = _stored_time(row["p_expires_at"])
++    if (
++        prepared_created > observed_at
++        or proposal_created > observed_at
++        or prepared_created >= prepared_expires
++        or proposal_created >= proposal_expires
++        or prepared_expires > proposal_expires
++    ):
++        raise ValueError("owner_overview_operation_time_invalid")
++    state = _text(row["pm_state"])
++    proposal_status = _text(row["p_status"])
++    proposal_receipt = _nullable_uuid(row["p_execution_receipt_id"])
++    has_any_claim = bool(_integer(row["has_any_claim"], 0, 1))
++    has_any_receipt = bool(_integer(row["has_any_receipt"], 0, 1))
++    has_exact_execution_receipt = bool(_integer(row["has_exact_execution_receipt"], 0, 1))
++    if state == "open":
++        optional = (
++            "pm_grant_id",
++            "pm_claim_id",
++            "pm_provider_name",
++            "pm_receipt_id",
++            "pm_executed_at",
++        )
++        if (
++            proposal_status != "pending"
++            or proposal_receipt is not None
++            or has_any_claim
++            or has_any_receipt
++            or any(row[name] is not None for name in optional)
++        ):
++            raise ValueError("owner_overview_open_state_invalid")
++        return prepared_expires > observed_at, prepared_expires
++    if state != "external_pending":
++        raise ValueError("owner_overview_prepared_state_invalid")
++    if row["pm_receipt_id"] is not None or row["pm_executed_at"] is not None:
++        raise ValueError("owner_overview_external_state_invalid")
++    grant_id, claim_id = _uuid(row["pm_grant_id"]), _uuid(row["pm_claim_id"])
++    provider = _text(row["pm_provider_name"])
++    if len(provider) > 64 or row["c_id"] is None:
++        raise ValueError("owner_overview_external_state_invalid")
++    claim = _claim(row, observed_at)
++    if (
++        claim.claim_id != claim_id
++        or claim.proposal_id != proposal_id
++        or claim.grant_id != grant_id
++        or claim.provider_name != provider
++    ):
++        raise ValueError("owner_overview_external_claim_binding_invalid")
++    if claim.state == "succeeded":
++        if (
++            proposal_status != "executed"
++            or proposal_receipt != claim.receipt_id
++            or not has_any_receipt
++            or not has_exact_execution_receipt
++        ):
++            raise ValueError("owner_overview_external_completion_invalid")
++    elif claim.state in {"cancelled_subject_revoked", "settled_subject_revoked"}:
++        if (
++            proposal_status not in {"pending", "expired"}
++            or proposal_receipt is not None
++            or has_any_receipt
++        ):
++            raise ValueError("owner_overview_external_completion_invalid")
++    elif proposal_status != "pending" or proposal_receipt is not None or has_any_receipt:
++        raise ValueError("owner_overview_external_completion_invalid")
++    return True, None
++
++
++def select_owner_overview(
++    tx: UnitOfWorkProtocol, household_id: UUID, observed_at: datetime
++) -> OverviewSnapshotData:
++    if type(household_id) is not UUID:
++        raise TypeError("owner overview household must be an exact UUID")
++    if (
++        type(observed_at) is not datetime
++        or observed_at.tzinfo is None
++        or observed_at.utcoffset() != timedelta(0)
++    ):
++        raise ValueError("owner overview observation time must be UTC")
++    subject_rows = tx.exec_driver_sql(_SUBJECT_QUERY, (str(household_id),)).mappings().all()
++    if len(subject_rows) >= 17:
++        raise ValueError("owner_overview_subject_limit_exceeded")
++    subjects = tuple(
++        _subject(cast(Mapping[str, object], row), household_id, observed_at) for row in subject_rows
++    )
++    operation_rows = (
++        tx.exec_driver_sql(_OPERATION_QUERY, (str(household_id), str(household_id)))
++        .mappings()
++        .all()
++    )
++    if len(operation_rows) >= 4097:
++        raise ValueError("owner_overview_inspection_limit_exceeded")
++    decisions = tuple(
++        _operation_expiry(cast(Mapping[str, object], row), household_id, observed_at)
++        for row in operation_rows
++    )
++    counted = tuple(expiry for include, expiry in decisions if include)
++    if len(counted) > 128:
++        raise ValueError("owner_overview_pending_limit_exceeded")
++    return subjects, len(counted), _earliest(counted)
++
++
++def overview_snapshot_from_data(data: OverviewSnapshotData) -> OverviewSnapshot:
++    if type(data) is not tuple or len(data) != 3:
++        raise ValueError("owner_overview_snapshot_data_invalid")
++    raw_subjects, pending_count, boundary = data
++    if type(raw_subjects) is not tuple or len(raw_subjects) > 16:
++        raise ValueError("owner_overview_snapshot_data_invalid")
++    subjects: list[OverviewSubject] = []
++    for row in raw_subjects:
++        if type(row) is not tuple or len(row) != 3:
++            raise ValueError("owner_overview_snapshot_data_invalid")
++        subject_id, raw_class, active = row
++        if type(subject_id) is not UUID or type(raw_class) is not str or type(active) is not bool:
++            raise ValueError("owner_overview_snapshot_data_invalid")
++        try:
++            profile_class = ProfileClass(raw_class)
++        except ValueError as exc:
++            raise ValueError("owner_overview_snapshot_data_invalid") from exc
++        if profile_class is ProfileClass.GUEST:
++            raise ValueError("owner_overview_snapshot_data_invalid")
++        subjects.append(OverviewSubject(subject_id, profile_class, active))
++    if type(pending_count) is not int or not 0 <= pending_count <= 128:
++        raise ValueError("owner_overview_snapshot_data_invalid")
++    if boundary is not None and (
++        type(boundary) is not datetime
++        or boundary.tzinfo is None
++        or boundary.utcoffset() != timedelta(0)
++    ):
++        raise ValueError("owner_overview_snapshot_data_invalid")
++    return OverviewSnapshot(tuple(subjects), pending_count, boundary)
+
+## tests/integration/storage/test_owner_overview_snapshots.py
+
+diff --git a/tests/integration/storage/test_owner_overview_snapshots.py b/tests/integration/storage/test_owner_overview_snapshots.py
+new file mode 100644
+index 0000000..9191d66
+--- /dev/null
++++ b/tests/integration/storage/test_owner_overview_snapshots.py
+@@ -0,0 +1,776 @@
++from __future__ import annotations
++
++from dataclasses import replace
++from datetime import timedelta
++from typing import Any
++from uuid import UUID, uuid4
++
++import pytest
++from tuntun_contracts.base import Commitment
++from tuntun_core.adapters.sqlcipher import owner_overview_snapshots as snapshots
++from tuntun_core.adapters.sqlcipher.action_proposal_crypto import ActionProposalCrypto
++from tuntun_core.adapters.sqlcipher.action_repositories import action_repository_facades
++from tuntun_core.adapters.sqlcipher.data_lifecycle import (
++    _close_profile_deletion_inventories,
++)
++from tuntun_core.adapters.sqlcipher.owner_overview_snapshots import (
++    OverviewSnapshot,
++    OverviewSubject,
++    overview_snapshot_from_data,
++    select_owner_overview,
++)
++from tuntun_core.adapters.sqlcipher.prepared_display_crypto import (
++    PreparedMutationDisplayCipher,
++)
++from tuntun_core.adapters.sqlcipher.profile_crypto import ProfileCrypto
++from tuntun_core.api.mutations import MappedOwnerMutation, MutationCoordinator
++from tuntun_core.domain.profile import ProfileClass
++from tuntun_core.services.actions.evidence import ActionSourceEvidenceService
++from tuntun_core.services.actions.proposals import ProposalContext
++from tuntun_core.services.actions.provenance import ActionProposalProvenance
++from tuntun_core.services.actions.source_receipts import AuditActionSourceReceiptService
++from tuntun_core.services.auth.persistence import PreparedMutationRecord
++from tuntun_core.services.storage_time import parse_utc_storage, utc_storage
++from tuntun_core.services.transactions.mutation_scope import AtomicMutationScope
++
++from tests.integration.actions.test_action_repository import (
++    _claim_factory,
++    _confirmed_consumed_grant,
++    _persisted,
++    _proposal_authority_service,
++    _receipt,
++)
++from tests.integration.actions.test_external_execution import (
++    _ProposalAuditMapper,
++    _RecordingAudit,
++)
++from tests.integration.storage import test_owner_metadata_views as support
++
++metadata_runtime = support.runtime
++pytestmark = pytest.mark.asyncio
++
++
++class _ChronologyMapper:
++    def __init__(self, mapped: MappedOwnerMutation) -> None:
++        self.mapped = mapped
++
++    def intent_commitment(self, context, idempotency_key, intent):
++        del context, idempotency_key, intent
++        return self.mapped.intent_commitment
++
++    async def map_in_uow(self, uow, context, intent, idempotency_key):
++        del uow, context, intent, idempotency_key
++        return self.mapped
++
++    async def review_in_uow(self, uow, context, intent, action):
++        del uow, context, intent, action
++        return None
++
++
++class _AdvancingProposals:
++    def __init__(self, delegate: Any, clock: Any) -> None:
++        self.delegate = delegate
++        self.clock = clock
++
++    async def stage_in_uow(self, uow, draft, context):
++        self.clock.advance(timedelta(seconds=1))
++        return await self.delegate.stage_in_uow(uow, draft, context)
++
++    async def reload_validated_in_uow(self, uow, proposal_id):
++        return await self.delegate.reload_validated_in_uow(uow, proposal_id)
++
++
++class _Ids:
++    @staticmethod
++    def uuid4():
++        return uuid4()
++
++
++class _UnusedProviderSource:
++    async def require_persisted_scope_in_uow(self, *args, **kwargs):
++        del args, kwargs
++        raise AssertionError("provider evidence is not used for an admin proposal")
++
++
++async def _prepared_pair(
++    rt: Any,
++    uow: Any,
++    sequence: int,
++    *,
++    expires_delta: timedelta = timedelta(minutes=5),
++    state: str = "open",
++) -> tuple[Any, PreparedMutationRecord]:
++    principal = rt.context.principal
++    now = rt.clock.now()
++    idempotency_key = uuid4()
++    proposal = _persisted(
++        rt.household,
++        rt.owner,
++        principal.admin_session_id,
++        idempotency_key=idempotency_key,
++        timer_id=uuid4(),
++        created_at=now,
++        expires_at=now + expires_delta,
++    )
++    crypto = ActionProposalCrypto(bytes(range(32)), source_key_id="action-parameters-root-test-v1")
++    validated = crypto.open(
++        proposal.encrypted_draft,
++        household_id=proposal.household_id,
++        proposal_id=proposal.proposal_id,
++    )
++    provenance = ActionProposalProvenance(b"p" * 32, key_id="provenance-test-v1")
++    attestation = provenance.attach_local(
++        validated.draft,
++        ProposalContext(
++            household_id=proposal.household_id,
++            subject_id=proposal.subject_id,
++            actor_subject_id=proposal.subject_id,
++            session_id=proposal.session_id,
++            turn_id=proposal.turn_id,
++        ),
++        source_receipt_id=proposal.provenance.source_receipt_id,
++        origin="admin",
++    )
++    proposal = replace(
++        proposal, origin="admin", subject_authority_generation=1, provenance=attestation
++    )
++    prepared_id = uuid4()
++    display = PreparedMutationDisplayCipher(
++        bytes(range(32)),
++        source_key_id="overview-snapshot-test-v1",
++        household_id=rt.household,
++    ).seal(
++        f"overview operation {sequence}",
++        prepared_mutation_id=prepared_id,
++        proposal_id=proposal.proposal_id,
++        admin_session_id=principal.admin_session_id,
++    )
++    prepared = PreparedMutationRecord(
++        id=prepared_id,
++        admin_session_id=principal.admin_session_id,
++        proposal_id=proposal.proposal_id,
++        idempotency_key=idempotency_key,
++        owner_generation=principal.owner_generation,
++        profile_version=principal.profile_version,
++        session_version=principal.session_version,
++        access_mode="loopback",
++        lan_origin_generation=None,
++        intent_commitment=Commitment(
++            algorithm="HMAC-SHA-256",
++            key_id="overview-snapshot-test-v1",
++            value_b64="AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=",
++        ),
++        encrypted_display=display,
++        state=state,  # type: ignore[arg-type]
++        grant_id=None,
++        claim_id=None,
++        provider_name=None,
++        receipt_id=None,
++        created_at=now,
++        expires_at=now + expires_delta,
++        executed_at=None,
++    )
++    await uow.action_proposals.insert(proposal)
++    await uow.prepared_mutations.insert_once_in_uow(prepared, now=now)
++    return proposal, prepared
++
++
++async def test_real_household_totals_do_not_decrypt(metadata_runtime, monkeypatch) -> None:
++    rt = metadata_runtime
++    support._profile(rt, active=0, revoked=rt.clock.now())
++
++    def forbidden(*args, **kwargs):
++        raise AssertionError("overview must not decrypt profile labels")
++
++    monkeypatch.setattr(ProfileCrypto, "open_display_label", forbidden)
++    rt.statements.clear()
++    async with rt.factory() as uow:
++        data = await uow.run_sync(
++            lambda tx: select_owner_overview(tx, rt.household, rt.clock.now())
++        )
++        await uow.rollback()
++    result = overview_snapshot_from_data(data)
++    assert len(result.subjects) == 2
++    assert sum(row.active for row in result.subjects) == 1
++    assert result.pending_operation_count == 0
++    assert result.next_operation_change_at is None
++    selected = "\n".join(rt.statements).lower()
++    assert "encrypted_display_label" not in selected
++    assert "draft_ciphertext" not in selected
++    assert "wrapped_dek" not in selected
++
++
++async def test_foreign_subjects_are_excluded_and_zero_uuid_is_canonical(
++    metadata_runtime,
++) -> None:
++    rt = metadata_runtime
++    zero = UUID(int=0)
++    support._profile(rt, subject=zero)
++    foreign_household = uuid4()
++    with rt.engine.begin() as connection:
++        connection.exec_driver_sql(
++            "INSERT INTO households "
++            "(id,display_label_ciphertext,timezone,created_at) VALUES (?,?,?,?)",
++            (
++                str(foreign_household),
++                b"overview-foreign-household",
++                "Asia/Singapore",
++                utc_storage(rt.clock.now()),
++            ),
++        )
++    support._profile(rt, household=foreign_household)
++    async with rt.factory() as uow:
++        data = await uow.run_sync(
++            lambda tx: select_owner_overview(tx, rt.household, rt.clock.now())
++        )
++        await uow.rollback()
++    result = overview_snapshot_from_data(data)
++    assert {subject.subject_id for subject in result.subjects} == {rt.owner, zero}
++
++
++async def test_selector_returns_exact_detached_snapshot(metadata_runtime) -> None:
++    rt = metadata_runtime
++    with rt.engine.connect() as tx:
++        result = overview_snapshot_from_data(
++            select_owner_overview(tx, rt.household, rt.clock.now())
++        )
++    assert type(result.subjects) is tuple
++    assert len(result.subjects) == 1
++    assert result.subjects[0].subject_id == rt.owner
++
++
++@pytest.mark.parametrize("extra_subjects", [0, 15])
++async def test_subject_boundaries(metadata_runtime, extra_subjects: int) -> None:
++    rt = metadata_runtime
++    for _ in range(extra_subjects):
++        support._profile(rt)
++    async with rt.factory() as uow:
++        data = await uow.run_sync(
++            lambda tx: select_owner_overview(tx, rt.household, rt.clock.now())
++        )
++        await uow.rollback()
++    result = overview_snapshot_from_data(data)
++    assert len(result.subjects) == extra_subjects + 1
++
++
++async def test_seventeen_subjects_fail_closed(metadata_runtime) -> None:
++    rt = metadata_runtime
++    for _ in range(16):
++        support._profile(rt)
++    async with rt.factory() as uow:
++        with pytest.raises(ValueError, match="subject_limit"):
++            await uow.run_sync(lambda tx: select_owner_overview(tx, rt.household, rt.clock.now()))
++        await uow.rollback()
++
++
++async def test_open_preparation_counts_until_exact_expiry(metadata_runtime) -> None:
++    rt = metadata_runtime
++    rt.factory.register_repository_facades(action_repository_facades())
++    async with rt.factory() as uow:
++        _, prepared = await _prepared_pair(rt, uow, 1)
++        await uow.commit()
++    async with rt.factory() as uow:
++        before = await uow.run_sync(
++            lambda tx: select_owner_overview(tx, rt.household, rt.clock.now())
++        )
++        exact = await uow.run_sync(
++            lambda tx: select_owner_overview(tx, rt.household, prepared.expires_at)
++        )
++        await uow.rollback()
++    before_snapshot = overview_snapshot_from_data(before)
++    exact_snapshot = overview_snapshot_from_data(exact)
++    assert before_snapshot.pending_operation_count == 1
++    assert before_snapshot.next_operation_change_at == prepared.expires_at
++    assert exact_snapshot.pending_operation_count == 0
++    assert exact_snapshot.next_operation_change_at is None
++
++
++async def test_terminal_preparation_is_excluded(metadata_runtime) -> None:
++    rt = metadata_runtime
++    rt.factory.register_repository_facades(action_repository_facades())
++    async with rt.factory() as uow:
++        _, prepared = await _prepared_pair(rt, uow, 1)
++        await uow.commit()
++    async with rt.factory() as uow:
++        assert (
++            await uow.prepared_mutations.expire_stale_in_uow(now=prepared.expires_at, limit=10) == 1
++        )
++        await uow.commit()
++    async with rt.factory() as uow:
++        data = await uow.run_sync(
++            lambda tx: select_owner_overview(tx, rt.household, prepared.expires_at)
++        )
++        await uow.rollback()
++    assert overview_snapshot_from_data(data).pending_operation_count == 0
++
++
++async def test_old_revoked_session_operation_remains_visible(metadata_runtime) -> None:
++    rt = metadata_runtime
++    rt.factory.register_repository_facades(action_repository_facades())
++    async with rt.factory() as uow:
++        await _prepared_pair(rt, uow, 1)
++        await uow.commit()
++    with rt.engine.begin() as connection:
++        connection.exec_driver_sql(
++            "UPDATE admin_sessions SET revoked_at=? WHERE id=?",
++            (
++                utc_storage(rt.clock.now()),
++                str(rt.context.principal.admin_session_id),
++            ),
++        )
++    async with rt.factory() as uow:
++        data = await uow.run_sync(
++            lambda tx: select_owner_overview(tx, rt.household, rt.clock.now())
++        )
++        await uow.rollback()
++    assert overview_snapshot_from_data(data).pending_operation_count == 1
++
++
++@pytest.mark.parametrize("count", [128, 129])
++async def test_pending_operation_public_bound(metadata_runtime, count: int) -> None:
++    rt = metadata_runtime
++    rt.factory.register_repository_facades(action_repository_facades())
++    async with rt.factory() as uow:
++        for sequence in range(count):
++            await _prepared_pair(rt, uow, sequence)
++        await uow.commit()
++    async with rt.factory() as uow:
++        if count == 129:
++            with pytest.raises(ValueError, match="pending_limit"):
++                await uow.run_sync(
++                    lambda tx: select_owner_overview(tx, rt.household, rt.clock.now())
++                )
++        else:
++            data = await uow.run_sync(
++                lambda tx: select_owner_overview(tx, rt.household, rt.clock.now())
++            )
++            assert overview_snapshot_from_data(data).pending_operation_count == 128
++        await uow.rollback()
++
++
++async def test_elapsed_open_rows_are_validated_but_not_counted(metadata_runtime) -> None:
++    rt = metadata_runtime
++    rt.factory.register_repository_facades(action_repository_facades())
++    async with rt.factory() as uow:
++        for sequence in range(129):
++            await _prepared_pair(rt, uow, sequence)
++        await uow.commit()
++    observed = rt.clock.now() + timedelta(minutes=5)
++    async with rt.factory() as uow:
++        data = await uow.run_sync(lambda tx: select_owner_overview(tx, rt.household, observed))
++        await uow.rollback()
++    result = overview_snapshot_from_data(data)
++    assert result.pending_operation_count == 0
++    assert result.next_operation_change_at is None
++
++
++async def test_internal_inspection_boundary_is_4096_not_public_pending_bound(
++    metadata_runtime,
++) -> None:
++    rt = metadata_runtime
++    rt.factory.register_repository_facades(action_repository_facades())
++    async with rt.factory() as uow:
++        proposal, prepared = await _prepared_pair(rt, uow, 1)
++        await uow.commit()
++
++    def clone_rows(count: int) -> None:
++        with rt.engine.begin() as connection:
++            proposal_row = dict(
++                connection.exec_driver_sql(
++                    "SELECT * FROM action_proposals WHERE id=?",
++                    (str(proposal.proposal_id),),
++                )
++                .mappings()
++                .one()
++            )
++            prepared_row = dict(
++                connection.exec_driver_sql(
++                    "SELECT * FROM prepared_mutations WHERE id=?", (str(prepared.id),)
++                )
++                .mappings()
++                .one()
++            )
++            proposal_writable = {
++                row[1]
++                for row in connection.exec_driver_sql("PRAGMA table_xinfo(action_proposals)")
++                if row[6] == 0
++            }
++            prepared_writable = {
++                row[1]
++                for row in connection.exec_driver_sql("PRAGMA table_xinfo(prepared_mutations)")
++                if row[6] == 0
++            }
++            proposal_columns = tuple(
++                column for column in proposal_row if column in proposal_writable
++            )
++            prepared_columns = tuple(
++                column for column in prepared_row if column in prepared_writable
++            )
++            proposal_values: list[tuple[object, ...]] = []
++            prepared_values: list[tuple[object, ...]] = []
++            for _ in range(count):
++                proposal_id, prepared_id, idempotency_key = uuid4(), uuid4(), uuid4()
++                proposal_copy = proposal_row | {
++                    "id": str(proposal_id),
++                    "idempotency_key": str(idempotency_key),
++                }
++                prepared_copy = prepared_row | {
++                    "id": str(prepared_id),
++                    "proposal_id": str(proposal_id),
++                    "idempotency_key": str(idempotency_key),
++                }
++                proposal_values.append(tuple(proposal_copy[column] for column in proposal_columns))
++                prepared_values.append(tuple(prepared_copy[column] for column in prepared_columns))
++            connection.exec_driver_sql(
++                f"INSERT INTO action_proposals ({','.join(proposal_columns)}) "
++                f"VALUES ({','.join('?' for _ in proposal_columns)})",
++                proposal_values,
++            )
++            connection.exec_driver_sql(
++                f"INSERT INTO prepared_mutations ({','.join(prepared_columns)}) "
++                f"VALUES ({','.join('?' for _ in prepared_columns)})",
++                prepared_values,
++            )
++
++    clone_rows(4095)
++    async with rt.factory() as uow:
++        bounded = await uow.run_sync(
++            lambda tx: select_owner_overview(tx, rt.household, prepared.expires_at)
++        )
++        await uow.rollback()
++    assert overview_snapshot_from_data(bounded).pending_operation_count == 0
++    clone_rows(1)
++    async with rt.factory() as uow:
++        with pytest.raises(ValueError, match="inspection_limit"):
++            await uow.run_sync(
++                lambda tx: select_owner_overview(tx, rt.household, prepared.expires_at)
++            )
++        await uow.rollback()
++
++
++@pytest.mark.parametrize(
++    "terminal_graph",
++    [
++        "executed",
++        "cancelled_pending",
++        "cancelled_expired",
++        "settled_pending",
++        "settled_expired",
++    ],
++)
++async def test_external_pending_is_retained_after_preparation_expiry(
++    metadata_runtime, terminal_graph: str
++) -> None:
++    rt = metadata_runtime
++    factory, authentication = _claim_factory(rt.engine)
++    try:
++        async with factory() as uow:
++            proposal, prepared = await _prepared_pair(rt, uow, 1)
++            await uow.commit()
++        grant_id = await _confirmed_consumed_grant(factory, authentication, proposal)
++        async with factory() as uow:
++            claim, created = await uow.action_execution_claims.claim(
++                proposal_id=proposal.proposal_id,
++                grant_id=grant_id,
++                provider_name="overview-test",
++                now=rt.clock.now(),
++            )
++            assert created
++            await uow.prepared_mutations.mark_external_pending_in_uow(
++                prepared.id,
++                grant_id,
++                claim.claim_id,
++                "overview-test",
++                now=rt.clock.now(),
++            )
++            await uow.commit()
++        observed = prepared.expires_at + timedelta(seconds=1)
++        async with factory() as uow:
++            data = await uow.run_sync(lambda tx: select_owner_overview(tx, rt.household, observed))
++            await uow.rollback()
++        result = overview_snapshot_from_data(data)
++        assert result.pending_operation_count == 1
++        assert result.next_operation_change_at is None
++
++        if terminal_graph != "executed":
++            async with factory() as uow:
++                if terminal_graph.startswith("settled"):
++                    await uow.action_execution_claims.mark_sent(
++                        claim.claim_id, rt.clock.now() + timedelta(milliseconds=500)
++                    )
++                disposed = await uow.action_execution_claims.dispose_subject_revoked(
++                    claim.claim_id, rt.clock.now() + timedelta(seconds=1)
++                )
++                expected_state = (
++                    "settled_subject_revoked"
++                    if terminal_graph.startswith("settled")
++                    else "cancelled_subject_revoked"
++                )
++                assert disposed.state == expected_state
++                if terminal_graph.endswith("expired"):
++                    await uow.run_sync(
++                        lambda tx: _close_profile_deletion_inventories(
++                            tx,
++                            household_id=rt.household,
++                            profile_id=rt.owner,
++                            actor_id=rt.owner,
++                            proposal_id=uuid4(),
++                            idempotency_key=uuid4(),
++                            now_text=utc_storage(rt.clock.now() + timedelta(seconds=1)),
++                        )
++                    )
++                await uow.commit()
++            async with factory() as uow:
++                revoked_data = await uow.run_sync(
++                    lambda tx: select_owner_overview(tx, rt.household, observed)
++                )
++                await uow.rollback()
++            revoked = overview_snapshot_from_data(revoked_data)
++            assert revoked.pending_operation_count == 1
++            assert revoked.next_operation_change_at is None
++            return
++
++        sent_at = rt.clock.now() + timedelta(seconds=1)
++        receipt = _receipt(proposal, occurred_at=sent_at + timedelta(seconds=1))
++        async with factory() as uow:
++            await uow.action_execution_claims.mark_sent(claim.claim_id, sent_at)
++            await uow.action_receipts.add_or_get_exact(receipt)
++            await uow.action_execution_claims.mark_succeeded(
++                claim.claim_id,
++                receipt.receipt_id,
++                sent_at + timedelta(seconds=2),
++            )
++            await uow.action_proposals.mark_executed(proposal.proposal_id, receipt.receipt_id)
++            await uow.commit()
++        async with factory() as uow:
++            completed_data = await uow.run_sync(
++                lambda tx: select_owner_overview(tx, rt.household, observed)
++            )
++            await uow.rollback()
++        completed = overview_snapshot_from_data(completed_data)
++        assert completed.pending_operation_count == 1
++        assert completed.next_operation_change_at is None
++
++        async with factory() as uow:
++            other_proposal, _ = await _prepared_pair(rt, uow, 2)
++            await uow.commit()
++        async with factory() as uow:
++            assert await uow.prepared_mutations.expire_stale_in_uow(now=observed, limit=10) == 1
++            await uow.commit()
++        async with factory() as uow:
++            other_receipt = _receipt(other_proposal, occurred_at=sent_at + timedelta(seconds=2))
++            await uow.action_receipts.add_or_get_exact(other_receipt)
++            await uow.commit()
++        with rt.engine.begin() as connection:
++            connection.exec_driver_sql(
++                "UPDATE action_execution_claims SET receipt_id=? WHERE id=?",
++                (str(other_receipt.receipt_id), str(claim.claim_id)),
++            )
++            connection.exec_driver_sql(
++                "UPDATE action_proposals SET execution_receipt_id=? WHERE id=?",
++                (str(other_receipt.receipt_id), str(proposal.proposal_id)),
++            )
++        async with factory() as uow:
++            with pytest.raises(ValueError, match="external_completion_invalid"):
++                await uow.run_sync(lambda tx: select_owner_overview(tx, rt.household, observed))
++            await uow.rollback()
++    finally:
++        await factory.aclose()
++
++
++async def test_actual_writer_allows_later_proposal_creation_and_longer_expiry(
++    metadata_runtime,
++) -> None:
++    rt = metadata_runtime
++    rt.factory.register_repository_facades(action_repository_facades())
++    idempotency_key = uuid4()
++    persisted = _persisted(
++        rt.household,
++        rt.owner,
++        rt.context.principal.admin_session_id,
++        idempotency_key=idempotency_key,
++        timer_id=uuid4(),
++        created_at=rt.clock.now(),
++        expires_at=rt.clock.now() + timedelta(minutes=10),
++    )
++    crypto = ActionProposalCrypto(bytes(range(32)), source_key_id="action-parameters-root-test-v1")
++    validated = crypto.open(
++        persisted.encrypted_draft,
++        household_id=rt.household,
++        proposal_id=persisted.proposal_id,
++    )
++    proposal_context = ProposalContext(
++        household_id=rt.household,
++        subject_id=rt.owner,
++        actor_subject_id=rt.owner,
++        session_id=rt.context.principal.admin_session_id,
++        turn_id=validated.binding.turn_id,
++    )
++    claim_authority = _proposal_authority_service(rt.factory, rt.clock, object())
++    proposals = claim_authority._proposals
++    proposals._audit = _RecordingAudit()
++    proposals._audit_mapper = _ProposalAuditMapper()
++    source_receipts = AuditActionSourceReceiptService(
++        chain_key_id=rt.keys.audit_chain.key_id,
++        chain_root=rt.keys.audit_chain.root_key,
++        payload_key_id=rt.keys.audit_payload.key_id,
++        payload_root=rt.keys.audit_payload.root_key,
++        clock=rt.clock,
++    )
++    proposals._source_evidence = ActionSourceEvidenceService(
++        _UnusedProviderSource(), source_receipts
++    )
++    async with rt.factory() as uow:
++        source_receipt_id = await source_receipts.issue_in_uow(
++            uow, proposal_context, origin="admin"
++        )
++        await uow.commit()
++    proposals._provenance.attach_local(
++        validated.draft,
++        proposal_context,
++        source_receipt_id=source_receipt_id,
++        origin="admin",
++    )
++    commitment = Commitment(
++        algorithm="HMAC-SHA-256",
++        key_id="overview-writer-intent-v1",
++        value_b64="AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=",
++    )
++    mapped = MappedOwnerMutation(
++        draft=validated.draft,
++        context=proposal_context,
++        resource_scope=validated.resource_scope,
++        intent_commitment=commitment,
++        display_text="Create overview chronology timer",
++    )
++    coordinator = MutationCoordinator(
++        proposals=_AdvancingProposals(proposals, rt.clock),
++        prepared_display=PreparedMutationDisplayCipher(
++            bytes(range(32)),
++            source_key_id="overview-writer-display-v1",
++            household_id=rt.household,
++        ),
++        mapper=_ChronologyMapper(mapped),
++        authority=rt.service,
++        clock=rt.clock,
++        ids=_Ids(),
++        uow_factory=AtomicMutationScope(rt.factory),
++        actions=object(),
++    )
++    await coordinator.prepare(rt.context, object(), idempotency_key)
++    with rt.engine.connect() as connection:
++        row = connection.exec_driver_sql(
++            "SELECT pm.created_at,pm.expires_at,p.created_at,p.expires_at "
++            "FROM prepared_mutations pm JOIN action_proposals p ON p.id=pm.proposal_id"
++        ).one()
++    # Parse through production storage helpers without assuming equal writer samples.
++    prepared_created = parse_utc_storage(row[0])
++    prepared_expires = parse_utc_storage(row[1])
++    proposal_created = parse_utc_storage(row[2])
++    proposal_expires = parse_utc_storage(row[3])
++    assert prepared_created < proposal_created
++    assert prepared_expires < proposal_expires
++    async with rt.factory() as uow:
++        live = await uow.run_sync(
++            lambda tx: select_owner_overview(tx, rt.household, rt.clock.now())
++        )
++        await uow.rollback()
++    assert overview_snapshot_from_data(live).pending_operation_count == 1
++    rt.clock.advance(prepared_expires - rt.clock.now())
++    async with rt.factory() as uow:
++        elapsed = await uow.run_sync(
++            lambda tx: select_owner_overview(tx, rt.household, rt.clock.now())
++        )
++        await uow.rollback()
++    assert overview_snapshot_from_data(elapsed).pending_operation_count == 0
++
++
++async def test_corrupt_subject_metadata_fails_closed_and_restores_constraints(
++    metadata_runtime,
++) -> None:
++    rt = metadata_runtime
++    with rt.engine.connect() as connection:
++        connection.exec_driver_sql("PRAGMA ignore_check_constraints=ON")
++        try:
++            connection.exec_driver_sql("UPDATE subjects SET active=2 WHERE id=?", (str(rt.owner),))
++            with pytest.raises(ValueError, match="integer_invalid"):
++                select_owner_overview(connection, rt.household, rt.clock.now())
++            connection.rollback()
++        finally:
++            connection.exec_driver_sql("PRAGMA ignore_check_constraints=OFF")
++
++
++@pytest.mark.parametrize(
++    ("field", "value"),
++    [
++        ("id", "00000000-0000-4000-8000-00000000ABCD"),
++        ("profile_class", "guest"),
++        ("active", "1"),
++        ("created_at", "not-a-time"),
++        ("updated_at", "9999-01-01T00:00:00.000000Z"),
++        ("revoked_at", support.auth._NOW.strftime("%Y-%m-%dT%H:%M:%S.000000Z")),
++    ],
++)
++async def test_subject_projection_rejects_malformed_metadata(
++    metadata_runtime, field: str, value: object
++) -> None:
++    rt = metadata_runtime
++    with rt.engine.connect() as connection:
++        row = dict(
++            connection.exec_driver_sql(
++                "SELECT id,household_id,profile_class,active,revoked_at,created_at,updated_at "
++                "FROM subjects WHERE id=?",
++                (str(rt.owner),),
++            )
++            .mappings()
++            .one()
++        )
++    row[field] = value
++    with pytest.raises(ValueError):
++        snapshots._subject(row, rt.household, rt.clock.now())
++
++
++@pytest.mark.parametrize(
++    ("field", "value"),
++    [
++        ("p_id", None),
++        ("s_id", None),
++        ("p_origin", "local"),
++        ("p_session_id", str(uuid4())),
++        ("p_admin_session_id", str(uuid4())),
++        ("p_idempotency_key", str(uuid4())),
++        ("p_subject_id", str(uuid4())),
++        ("p_household_id", str(uuid4())),
++        ("pm_state", "unknown"),
++        ("pm_expires_at", "not-a-time"),
++    ],
++)
++async def test_operation_projection_rejects_broken_bindings_and_state(
++    metadata_runtime, field: str, value: object
++) -> None:
++    rt = metadata_runtime
++    rt.factory.register_repository_facades(action_repository_facades())
++    async with rt.factory() as uow:
++        await _prepared_pair(rt, uow, 1)
++        await uow.commit()
++    with rt.engine.connect() as connection:
++        row = dict(
++            connection.exec_driver_sql(
++                snapshots._OPERATION_QUERY, (str(rt.household), str(rt.household))
++            )
++            .mappings()
++            .one()
++        )
++    row[field] = value
++    with pytest.raises(ValueError):
++        snapshots._operation_expiry(row, rt.household, rt.clock.now())
++
++
++async def test_snapshot_data_reconstruction_is_strict() -> None:
++    subject_id = uuid4()
++    expected = OverviewSnapshot((OverviewSubject(subject_id, ProfileClass.OWNER, True),), 0, None)
++    assert overview_snapshot_from_data((((subject_id, "owner", True),), 0, None)) == expected
++    with pytest.raises(ValueError, match="snapshot_data_invalid"):
++        overview_snapshot_from_data((((subject_id, "guest", True),), 0, None))
++    with pytest.raises(ValueError, match="snapshot_data_invalid"):
++        overview_snapshot_from_data((((subject_id, "owner", True),), 129, None))

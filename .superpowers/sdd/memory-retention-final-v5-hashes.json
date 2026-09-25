@@ -1,0 +1,22 @@
+[
+  {
+    "path": "apps/core/src/tuntun_core/adapters/sqlcipher/local_memory.py",
+    "sha256": "2748e4b7d8cdbb1ba2459540cdb661738bb59095c91e6242b7b9d02dbd414d68"
+  },
+  {
+    "path": "apps/core/src/tuntun_core/adapters/sqlcipher/memory_repository.py",
+    "sha256": "a7cc599d4efcdf7f1c425124196f35ecdfe11ad8a73c545de7ad6f5c5002e9fd"
+  },
+  {
+    "path": "tests/integration/memory/test_sql_memory.py",
+    "sha256": "ae14f2d3483e2bea755a37f1788bf6257fc6d30922e9db46ee8cc33c6b83352d"
+  },
+  {
+    "path": "docs/superpowers/specs/2026-09-20-memory-expiry-repair-design.md",
+    "sha256": "42e6d214838589e117c11b6f9fe34613014529b2f1e99ca43b55ba6f4590d115"
+  },
+  {
+    "path": "docs/superpowers/plans/2026-09-20-memory-expiry-repair.md",
+    "sha256": "d9250193a549e6e82b23f1006bd18604f0d7a8432eb14ea27c1529cbea856394"
+  }
+]

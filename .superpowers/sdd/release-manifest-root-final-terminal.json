@@ -1,0 +1,59 @@
+{
+  "testCommand": ".venv/bin/python -m pytest tests/release/test_release_ceremony_production.py tests/security/test_target_collectors.py tests/security/test_release_qualification.py tests/unit/test_installed_release_record_location.py tests/security/test_target_host_evidence.py tests/security/test_supply_chain_evidence.py::test_every_required_tool_consumes_qualified_bytes_without_rebuild -q",
+  "launch": {
+    "chunk_id": "f6959e",
+    "wall_time_seconds": 1.000913625,
+    "session_id": 53332,
+    "original_token_count": 0,
+    "output": ""
+  },
+  "terminal": {
+    "chunk_id": "42fdf5",
+    "wall_time_seconds": 0.000005292,
+    "exit_code": 0,
+    "original_token_count": 225,
+    "output": "........................................................................ [ 78%]\n....................                                                     [100%]\n=============================== warnings summary ===============================\n.venv/lib/python3.12/site-packages/langgraph/checkpoint/base/__init__.py:17\n  /Users/smishra9/Applications/funProj/Projec_TunTun/Project_TunTun/.worktrees/live-cloud-production-composition/.venv/lib/python3.12/site-packages/langgraph/checkpoint/base/__init__.py:17: LangChainPendingDeprecationWarning: The default value of `allowed_objects` will change in a future version. Pass an explicit value (e.g., allowed_objects='messages' or allowed_objects='core') to suppress this warning.\n    from langgraph.checkpoint.serde.jsonplus import JsonPlusSerializer\n\n-- Docs: https://docs.pytest.org/en/stable/how-to/capture-warnings.html\n92 passed, 1 warning in 4.41s\n"
+  },
+  "statics": [
+    {
+      "cmd": ".venv/bin/python -m ruff check scripts/run_release_ceremony.py scripts/collect_target_runtime.py tests/release/test_release_ceremony_production.py tests/security/task5_evidence_support.py tests/unit/test_installed_release_record_location.py",
+      "chunk_id": "310158",
+      "wall_time_seconds": 0.241783083,
+      "exit_code": 0,
+      "original_token_count": 5,
+      "output": "All checks passed!\n"
+    },
+    {
+      "cmd": ".venv/bin/python -m ruff format --check scripts/run_release_ceremony.py scripts/collect_target_runtime.py tests/release/test_release_ceremony_production.py tests/security/task5_evidence_support.py tests/unit/test_installed_release_record_location.py",
+      "chunk_id": "f1133d",
+      "wall_time_seconds": 0.22841275,
+      "exit_code": 0,
+      "original_token_count": 7,
+      "output": "5 files already formatted\n"
+    },
+    {
+      "cmd": ".venv/bin/python -m mypy scripts/run_release_ceremony.py scripts/collect_target_runtime.py",
+      "chunk_id": "3c9b27",
+      "wall_time_seconds": 0.422315833,
+      "exit_code": 1,
+      "original_token_count": 227,
+      "output": "scripts/evidence.py:26: error: Skipping analyzing \"tuntun_core.adapters.keychain.provider\": module is installed, but missing library stubs or py.typed marker  [import-untyped]\nscripts/evidence.py:634: error: Returning Any from function declared to return \"bytes\"  [no-any-return]\nscripts/evidence.py:792: error: Skipping analyzing \"tuntun_core.adapters.keychain.macos\": module is installed, but missing library stubs or py.typed marker  [import-untyped]\nscripts/run_release_ceremony.py:1435: error: Skipping analyzing \"tuntun_core.adapters.keychain.macos\": module is installed, but missing library stubs or py.typed marker  [import-untyped]\nscripts/run_release_ceremony.py:1435: note: See https://mypy.readthedocs.io/en/stable/running_mypy.html#missing-imports\npyproject.toml: note: unused section(s): module = ['LocalAuthentication', 'Quartz', 'Security']\nFound 4 errors in 2 files (checked 2 source files)\n"
+    },
+    {
+      "cmd": "git diff --check",
+      "chunk_id": "ab1d3a",
+      "wall_time_seconds": 0.495925541,
+      "exit_code": 0,
+      "original_token_count": 0,
+      "output": ""
+    }
+  ],
+  "mypyBaseline": {
+    "cmd": ".venv/bin/python -m mypy --shadow-file scripts/run_release_ceremony.py .superpowers/sdd/release-manifest-before-run_release_ceremony.py --shadow-file scripts/collect_target_runtime.py .superpowers/sdd/release-manifest-before-collect_target_runtime.py scripts/run_release_ceremony.py scripts/collect_target_runtime.py",
+    "chunk_id": "406e2a",
+    "wall_time_seconds": 0.651871041,
+    "exit_code": 1,
+    "original_token_count": 227,
+    "output": "scripts/evidence.py:26: error: Skipping analyzing \"tuntun_core.adapters.keychain.provider\": module is installed, but missing library stubs or py.typed marker  [import-untyped]\nscripts/evidence.py:634: error: Returning Any from function declared to return \"bytes\"  [no-any-return]\nscripts/evidence.py:792: error: Skipping analyzing \"tuntun_core.adapters.keychain.macos\": module is installed, but missing library stubs or py.typed marker  [import-untyped]\nscripts/run_release_ceremony.py:1429: error: Skipping analyzing \"tuntun_core.adapters.keychain.macos\": module is installed, but missing library stubs or py.typed marker  [import-untyped]\nscripts/run_release_ceremony.py:1429: note: See https://mypy.readthedocs.io/en/stable/running_mypy.html#missing-imports\npyproject.toml: note: unused section(s): module = ['LocalAuthentication', 'Quartz', 'Security']\nFound 4 errors in 2 files (checked 2 source files)\n"
+  }
+}

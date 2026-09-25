@@ -1,0 +1,8 @@
+{
+  "beforeCharacters": 95563,
+  "afterCharacters": 99019,
+  "exactWholeFileOutside10Definitions": true,
+  "exactHelperRestored": true,
+  "proof": "Reconstructed expected complete file by replacing only ten decorated functions bounded by next top-level declaration, preserving original entire prefix/interstitial functions/tail. Exact string equality before formatter. Formatter only restores ten inter-definition blank lines; final preservation will be rechecked.",
+  "correction": "Original ROOT slicing accidentally used next pytest decorator and consumed intervening helper. Retained RED9dd2ee and corrected GREENda9cae; no concealment or policy bypass."
+}

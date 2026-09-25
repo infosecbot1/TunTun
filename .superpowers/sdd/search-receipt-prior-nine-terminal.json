@@ -1,0 +1,34 @@
+[
+  {
+    "label": "prior_nine_modules",
+    "chunk_id": "1d60c6",
+    "wall_time_seconds": 1.001352084,
+    "session_id": 72543,
+    "original_token_count": 0,
+    "output": ""
+  },
+  {
+    "label": "prior_nine_modules",
+    "chunk_id": "ce2e97",
+    "wall_time_seconds": 5.002481958,
+    "session_id": 72543,
+    "original_token_count": 42,
+    "output": "........................................................................ [ 36%]\n........................................................................ [ 73%]\n......."
+  },
+  {
+    "label": "prior_nine_modules",
+    "chunk_id": "161ea1",
+    "wall_time_seconds": 10.005681333,
+    "session_id": 72543,
+    "original_token_count": 11,
+    "output": "............................................"
+  },
+  {
+    "label": "prior_nine_modules",
+    "chunk_id": "37135b",
+    "wall_time_seconds": 0.000008,
+    "exit_code": 0,
+    "original_token_count": 196,
+    "output": "..                    [100%]\n=============================== warnings summary ===============================\n.venv/lib/python3.12/site-packages/langgraph/checkpoint/base/__init__.py:17\n  /Users/smishra9/Applications/funProj/Projec_TunTun/Project_TunTun/.worktrees/live-cloud-production-composition/.venv/lib/python3.12/site-packages/langgraph/checkpoint/base/__init__.py:17: LangChainPendingDeprecationWarning: The default value of `allowed_objects` will change in a future version. Pass an explicit value (e.g., allowed_objects='messages' or allowed_objects='core') to suppress this warning.\n    from langgraph.checkpoint.serde.jsonplus import JsonPlusSerializer\n\n-- Docs: https://docs.pytest.org/en/stable/how-to/capture-warnings.html\n197 passed, 1 warning in 134.77s (0:02:14)\n"
+  }
+]

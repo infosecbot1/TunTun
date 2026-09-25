@@ -1,0 +1,2 @@
+20a372fd00b60f631fd69cb782fe475776c0357b2fe0e7f1fb8778ffabf2ec0e  apps/core/src/tuntun_core/adapters/sqlcipher/owner_approval_snapshots.py
+5a6fbbcb6c8b976d710376b1c416b910908063896c7d6b6a7b50a239ea2dc356  tests/integration/storage/test_owner_approval_snapshots.py

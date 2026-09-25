@@ -1,0 +1,1641 @@
+# Task2 beforecopy-relative review packet
+
+Base/head commit both f779ee813929fdcf142d4adc681d2704c83f3a09; all changes are uncommitted.
+The preserved pre-Task2 dirty files, NOT HEAD, define this increment.
+Eight original frozen paths follow. Ninth assembly-fixture correction is a separate supplement.
+
+
+diff --git a/.superpowers/sdd/owner-approval-action-event-task2-before/apps/core/src/tuntun_core/services/actions/executor.py b/apps/core/src/tuntun_core/services/actions/executor.py
+index d3d696b..d3ab8d7 100644
+--- a/.superpowers/sdd/owner-approval-action-event-task2-before/apps/core/src/tuntun_core/services/actions/executor.py
++++ b/apps/core/src/tuntun_core/services/actions/executor.py
+@@ -3,42 +3,45 @@ from __future__ import annotations
+ import asyncio
+ import hmac
+ import json
+ from collections.abc import AsyncIterator, Mapping
+ from contextlib import AbstractAsyncContextManager, asynccontextmanager
+ from dataclasses import dataclass
+ from datetime import datetime, timedelta
+ from types import MappingProxyType
+ from typing import Protocol, cast
+ from uuid import UUID
+ 
+ from pydantic import ValidationError
+ from tuntun_contracts.actions import (
+     ActionBinding,
+     ActionReceipt,
++    IdentityActionDraft,
+     MemoryActionDraft,
+     ProfileActionDraft,
+     ValidatedActionProposal,
+ )
+ from tuntun_contracts.base import canonical_bytes
+ from tuntun_contracts.policy import AssuranceLevel, AuthContext, PolicyDecision, PolicyEffect
+ from tuntun_core.services.data_lifecycle.export import ActionResult
+ from tuntun_core.services.policy.assurance import assurance_satisfies
+ from tuntun_core.services.transactions.protocols import AsyncUnitOfWorkProtocol
+ 
++from .approval_history import AcceptedActionApprovalHistoryPort
+ from .claims import ActionExecutionClaim
+ from .completion import ExternalActionCompletion as ExternalActionCompletion
++from .local_execution import LocalActionExecution
+ from .proposals import StagedActionProposal
+ from .provider_registry import ActionProviderRegistration
+ from .receipts import ActionReceiptValidator
+ 
+ _EXTERNAL_RESULT_MEDIA_TYPE = "application/json"
+ _PROFILE_EXPORT_RESULT_MEDIA_TYPE = "application/octet-stream"
+ _PROFILE_EXPORT_RESULT_FILENAME = "profile-export.ttbk"
+ _PROFILE_EXPORT_RESULT_MAGIC = b"TTBK1"
+ _EXTERNAL_RESULT_TTL = timedelta(minutes=10)
+ _MAX_EXTERNAL_RESULT_DOCUMENT_BYTES = 16_384
+ _MAX_EXTERNAL_RESULT_FILENAME_CHARS = 128
+ _MAPPING_PROXY_TYPE: type[object] = type(MappingProxyType({}))
+ 
+ 
+ class _ClockPort(Protocol):
+@@ -93,31 +96,31 @@ class _AuthenticationPort(Protocol):
+ 
+     async def require_consumed_self_delete_context_after_revocation_in_uow(
+         self,
+         uow: object,
+         grant_id: UUID,
+         binding: ActionBinding,
+     ) -> AuthContext: ...
+ 
+ 
+ class _ExecutorPort(Protocol):
+     async def prepare_in_uow(
+         self,
+         uow: object,
+         proposal: ValidatedActionProposal,
+         auth: AuthContext,
+-    ) -> ActionReceipt | PreparedExternalExecution: ...
++    ) -> LocalActionExecution | PreparedExternalExecution: ...
+ 
+     async def require_external_completion_in_uow(
+         self,
+         uow: object,
+         proposal: ValidatedActionProposal,
+         auth: AuthContext,
+         provider_name: str,
+     ) -> ActionProviderRegistration: ...
+ 
+     async def recover_external_receipt_after_authority_loss_in_uow(
+         self,
+         uow: object,
+         proposal: ValidatedActionProposal,
+         auth: AuthContext,
+         claim: ActionExecutionClaim,
+@@ -180,31 +183,31 @@ class _ActionExecutionClaimRepositoryPort(Protocol):
+     ) -> ActionExecutionClaim: ...
+ 
+ 
+ _ACTION_RESULT_CANCELLED_OUTCOME = ("action_result_cancelled",)
+ _ActionResultPublicationOutcome = ActionResult | tuple[str]
+ _ExternalFinalizeOutcome = ActionReceipt | tuple[str]
+ 
+ 
+ class _ActionResultRepositoryPort(Protocol):
+     async def publish_once_in_uow(
+         self,
+         result: ActionResult,
+     ) -> _ActionResultPublicationOutcome: ...
+ 
+ 
+-class _ActionUnitOfWorkPort(Protocol):
++class _ActionUnitOfWorkPort(AsyncUnitOfWorkProtocol, Protocol):
+     @property
+     def action_receipts(self) -> _ActionReceiptRepositoryPort: ...
+ 
+     @property
+     def action_proposals(self) -> _ActionProposalRepositoryPort: ...
+ 
+     @property
+     def action_execution_claims(self) -> _ActionExecutionClaimRepositoryPort: ...
+ 
+     async def commit(self) -> None: ...
+ 
+ 
+ class _ReceiptAuditMapperPort(Protocol):
+     def to_audit_draft(self, receipt: ActionReceipt, auth: AuthContext) -> object: ...
+ 
+@@ -342,53 +345,67 @@ class ActionExecutor:
+         providers: _ProviderRegistryPort,
+         receipt_validator: ActionReceiptValidator,
+         clock: _ClockPort,
+     ) -> None:
+         self._policy = policy
+         self._policy_requests = policy_requests
+         self._providers = providers
+         self._receipt_validator = receipt_validator
+         self._clock = clock
+ 
+     async def prepare_in_uow(
+         self,
+         uow: object,
+         proposal: ValidatedActionProposal,
+         auth: AuthContext,
+-    ) -> ActionReceipt | PreparedExternalExecution:
++    ) -> LocalActionExecution | PreparedExternalExecution:
+         if type(proposal) is not ValidatedActionProposal or type(auth) is not AuthContext:
+             raise PermissionError("validated_action_and_auth_required")
+         request = self._policy_requests.build(proposal, auth)
+         decision = await self._policy.decide_in_uow(uow, request)
+         self._require_current_allow(decision, proposal)
+         self._require_proposal_assurance(proposal, auth)
+         registration = self._providers.get(proposal.draft.action_name)
+         self._require_exact_registration(registration, proposal)
+         if registration.effect_kind == "database_local":
+             execute = getattr(registration.provider, "execute_in_uow", None)
+             if not callable(execute):
+                 raise PermissionError("action_provider_not_registered")
+-            receipt = await execute(uow, proposal, auth)
+-            return self._receipt_validator.require_exact(
++            result = await execute(uow, proposal, auth)
++            if type(result) is LocalActionExecution:
++                result.__post_init__()
++                receipt, enrollment_id = result.receipt, result.enrollment_id
++            else:
++                receipt, enrollment_id = result, None
++            if proposal.draft.action_name == "identity.enroll":
++                if (
++                    type(proposal.draft) is not IdentityActionDraft
++                    or type(enrollment_id) is not UUID
++                ):
++                    raise PermissionError("action_execution_result_invalid")
++            elif enrollment_id is not None:
++                raise PermissionError("action_execution_result_invalid")
++            exact = self._receipt_validator.require_exact(
+                 receipt,
+                 proposal_id=proposal.draft.proposal_id,
+                 household_id=proposal.binding.household_id,
+                 action_name=proposal.draft.action_name,
+                 resource_scope=proposal.resource_scope,
+                 resource_id=proposal.draft.resource_id,
+                 idempotency_key=proposal.draft.idempotency_key,
+             )
++            return LocalActionExecution(exact, enrollment_id)
+         if registration.effect_kind != "external_post_commit":
+             raise PermissionError("action_provider_registration_changed")
+         return await self._prepare_external_in_uow(uow, proposal, auth, registration)
+ 
+     def require_exact_receipt(
+         self,
+         proposal: ValidatedActionProposal,
+         receipt: object,
+     ) -> ActionReceipt:
+         if type(proposal) is not ValidatedActionProposal:
+             raise PermissionError("validated_action_and_auth_required")
+         return self._receipt_validator.require_exact(
+             receipt,
+             proposal_id=proposal.draft.proposal_id,
+             household_id=proposal.binding.household_id,
+@@ -548,39 +565,41 @@ class ActionExecutor:
+             or registration.action_name != proposal.draft.action_name
+         ):
+             raise PermissionError("action_provider_registration_changed")
+ 
+ 
+ class ActionMutationCoordinator:
+     def __init__(
+         self,
+         *,
+         proposals: _ProposalServicePort,
+         authentication: _AuthenticationPort,
+         executor: _ExecutorPort,
+         receipt_audits: _ReceiptAuditMapperPort,
+         claim_audits: _ClaimAuditMapperPort,
+         audit: _AuditPort,
++        history: AcceptedActionApprovalHistoryPort,
+         mutation_scope: _MutationScopePort | None = None,
+         execution_locks: _ExecutionLockPort | None = None,
+     ) -> None:
+         self._proposals = proposals
+         self._authentication = authentication
+         self._executor = executor
+         self._receipt_audits = receipt_audits
+         self._claim_audits = claim_audits
+         self._audit = audit
++        self._history = history
+         self._scope = mutation_scope
+         self._locks = execution_locks if execution_locks is not None else ActionExecutionLocks()
+ 
+     async def execute(self, proposal_id: UUID, grant_id: UUID) -> ActionReceipt:
+         if type(proposal_id) is not UUID or type(grant_id) is not UUID:
+             raise TypeError("action execution identifiers must be exact UUID values")
+         if self._scope is None:
+             raise RuntimeError("action mutation scope is not configured")
+         async with self._locks.for_key(proposal_id), self._scope.open() as uow:
+             result = await self.execute_in_uow(uow, proposal_id, grant_id)
+             await uow.commit()
+         if type(result) is ActionReceipt:
+             return result
+         if type(result) is not PreparedExternalExecution:
+             raise PermissionError("action_execution_result_invalid")
+@@ -589,30 +608,33 @@ class ActionMutationCoordinator:
+     async def complete_post_commit(self, claim_id: UUID) -> ActionReceipt:
+         if type(claim_id) is not UUID:
+             raise TypeError("action execution claim id must be an exact UUID")
+         if self._scope is None:
+             raise RuntimeError("action mutation scope is not configured")
+         async with self._locks.for_key(claim_id):
+             async with self._scope.open() as uow:
+                 claim = self._require_exact_claim(
+                     await uow.action_execution_claims.lock(claim_id),
+                     claim_id=claim_id,
+                 )
+                 proposal = await self._require_exact_proposal_in_uow(
+                     uow,
+                     claim.proposal_id,
+                 )
++                await self._history.require_accepted_action_in_uow(
++                    uow, proposal=proposal, claim_id=claim.claim_id, receipt_id=None
++                )
+                 if claim.state == "succeeded":
+                     return await self._require_succeeded_receipt_in_uow(
+                         uow,
+                         claim,
+                         proposal,
+                     )
+                 if claim.state in {
+                     "cancelled_subject_revoked",
+                     "settled_subject_revoked",
+                 }:
+                     raise PermissionError("current_subject_authority_required")
+                 if claim.state not in {"pending", "sent", "ambiguous"}:
+                     raise PermissionError("external_execution_claim_state_invalid")
+                 try:
+                     auth = _require_exact_auth_context(
+@@ -821,87 +843,97 @@ class ActionMutationCoordinator:
+             if claims is not None:
+                 claim = await cast(
+                     _ActionExecutionClaimRepositoryPort,
+                     claims,
+                 ).get_by_proposal(proposal_id)
+                 if claim is not None:
+                     exact_claim = self._require_exact_claim(
+                         claim,
+                         proposal_id=proposal_id,
+                     )
+                     if (
+                         exact_claim.state != "succeeded"
+                         or exact_claim.receipt_id != exact.receipt_id
+                     ):
+                         raise PermissionError("action_execution_claim_receipt_mismatch")
++                    await self._history.require_accepted_action_in_uow(
++                        uow, proposal=proposal, claim_id=exact_claim.claim_id, receipt_id=None
++                    )
+                     if exact_claim.grant_id == grant_id:
+                         _require_exact_auth_context(
+                             await self._authentication.require_consumed_context_in_uow(
+                                 uow,
+                                 grant_id,
+                                 proposal.validated.binding,
+                             ),
+                             grant_id=grant_id,
+                             binding=proposal.validated.binding,
+                         )
+                     else:
+                         _require_exact_auth_context(
+                             await self._authentication.consume_in_uow(
+                                 uow,
+                                 grant_id,
+                                 proposal.validated.binding,
+                             ),
+                             grant_id=grant_id,
+                             binding=proposal.validated.binding,
+                         )
+                     return exact
++            await self._history.require_accepted_action_in_uow(
++                uow, proposal=proposal, claim_id=None, receipt_id=exact.receipt_id
++            )
+             _require_exact_auth_context(
+                 await self._authentication.consume_in_uow(
+                     uow,
+                     grant_id,
+                     proposal.validated.binding,
+                 ),
+                 grant_id=grant_id,
+                 binding=proposal.validated.binding,
+             )
+             return exact
+         claims = getattr(uow, "action_execution_claims", None)
+         if claims is not None:
+             claim = await cast(
+                 _ActionExecutionClaimRepositoryPort,
+                 claims,
+             ).get_by_proposal(proposal_id)
+             if claim is not None:
+                 exact_claim = self._require_exact_claim(
+                     claim,
+                     proposal_id=proposal_id,
+                 )
+                 if exact_claim.grant_id != grant_id:
+                     raise PermissionError("action_execution_claim_conflict")
+                 if exact_claim.state == "succeeded":
+                     raise PermissionError("action_execution_claim_receipt_mismatch")
+                 if exact_claim.state in {
+                     "cancelled_subject_revoked",
+                     "settled_subject_revoked",
+                 }:
+                     raise PermissionError("current_subject_authority_required")
++                await self._history.require_accepted_action_in_uow(
++                    uow, proposal=proposal, claim_id=exact_claim.claim_id, receipt_id=None
++                )
+                 return PreparedExternalExecution(
+                     claim_id=exact_claim.claim_id,
+                     proposal_id=exact_claim.proposal_id,
+                     provider_name=exact_claim.provider_name,
+                     claim_created=False,
+                 )
++        await self._history.require_action_request_in_uow(uow, proposal=proposal)
+         auth = _require_exact_auth_context(
+             await self._authentication.consume_in_uow(
+                 uow,
+                 grant_id,
+                 proposal.validated.binding,
+             ),
+             grant_id=grant_id,
+             binding=proposal.validated.binding,
+         )
+         current = await self._proposals.require_pending_current_in_uow(
+             uow,
+             proposal_id,
+             proposal.validated.binding,
+         )
+         if type(current) is not StagedActionProposal or current != proposal:
+@@ -912,42 +944,63 @@ class ActionMutationCoordinator:
+                 claims = getattr(uow, "action_execution_claims", None)
+                 if claims is None:
+                     raise PermissionError("action_execution_claim_repository_required")
+                 claim = self._require_exact_claim(
+                     await cast(
+                         _ActionExecutionClaimRepositoryPort,
+                         claims,
+                     ).get_by_proposal(proposal_id),
+                     claim_id=result.claim_id,
+                     proposal_id=result.proposal_id,
+                     provider_name=result.provider_name,
+                     grant_id=grant_id,
+                 )
+                 if claim.state != "pending":
+                     raise PermissionError("external_execution_claim_state_invalid")
++                await self._history.record_accepted_action_in_uow(
++                    uow,
++                    proposal=proposal,
++                    auth=auth,
++                    claim_id=claim.claim_id,
++                    receipt_id=None,
++                    enrollment_id=None,
++                )
+                 await self._audit.append(
+                     uow,
+                     self._claim_audits.prepared(claim, proposal, auth),
+                 )
++            else:
++                await self._history.require_accepted_action_in_uow(
++                    uow, proposal=proposal, claim_id=result.claim_id, receipt_id=None
++                )
+             return result
+-        if type(result) is not ActionReceipt:
++        if type(result) is not LocalActionExecution:
+             raise PermissionError("action_execution_result_invalid")
+-        stored, created = await uow.action_receipts.add_or_get_exact(result)
++        result.__post_init__()
++        stored, created = await uow.action_receipts.add_or_get_exact(result.receipt)
+         exact = self._executor.require_exact_receipt(proposal.validated, stored)
+         if not created:
+             raise PermissionError("action_receipt_state_conflict")
+         await uow.action_proposals.mark_executed(proposal_id, exact.receipt_id)
++        await self._history.record_accepted_action_in_uow(
++            uow,
++            proposal=proposal,
++            auth=auth,
++            claim_id=None,
++            receipt_id=exact.receipt_id,
++            enrollment_id=result.enrollment_id,
++        )
+         await self._audit.append(uow, self._receipt_audits.to_audit_draft(exact, auth))
+         return exact
+ 
+     async def _require_exact_proposal_in_uow(
+         self,
+         uow: _ActionUnitOfWorkPort,
+         proposal_id: UUID,
+     ) -> StagedActionProposal:
+         proposal = await self._proposals.reload_validated_in_uow(uow, proposal_id)
+         if type(proposal) is not StagedActionProposal or proposal.proposal_id != proposal_id:
+             raise PermissionError("action_proposal_row_invalid")
+         return proposal
+ 
+     async def _require_succeeded_receipt_in_uow(
+         self,
+@@ -994,30 +1047,35 @@ class ActionMutationCoordinator:
+     async def _finalize_external_in_uow(
+         self,
+         uow: _ActionUnitOfWorkPort,
+         prepared: PreparedExternalExecution,
+         proposal: StagedActionProposal,
+         auth: AuthContext,
+         completion: ExternalActionCompletion,
+     ) -> _ExternalFinalizeOutcome:
+         claim = self._require_exact_claim(
+             await uow.action_execution_claims.lock(prepared.claim_id),
+             claim_id=prepared.claim_id,
+             proposal_id=prepared.proposal_id,
+             provider_name=prepared.provider_name,
+             grant_id=auth.grant_id,
+         )
++        if proposal.proposal_id != claim.proposal_id:
++            raise PermissionError("action_proposal_row_invalid")
++        await self._history.require_accepted_action_in_uow(
++            uow, proposal=proposal, claim_id=claim.claim_id, receipt_id=None
++        )
+         if claim.state not in {"sent", "ambiguous"}:
+             raise PermissionError("external_execution_claim_state_invalid")
+         exact_receipt = self._executor.require_exact_receipt(
+             proposal.validated,
+             completion.receipt,
+         )
+         result = None
+         if completion.result is not None:
+             result = self._require_external_result(
+                 proposal.validated,
+                 auth,
+                 exact_receipt,
+                 completion.result,
+                 require_published=False,
+             )
+@@ -1066,30 +1124,36 @@ class ActionMutationCoordinator:
+         self,
+         prepared: PreparedExternalExecution,
+         proposal: StagedActionProposal,
+         auth: AuthContext,
+         primary: BaseException,
+     ) -> None:
+         if self._scope is None:
+             return
+         try:
+             async with self._scope.open() as uow:
+                 claim = self._require_exact_claim(
+                     await uow.action_execution_claims.lock(prepared.claim_id),
+                     claim_id=prepared.claim_id,
+                     proposal_id=prepared.proposal_id,
+                     provider_name=prepared.provider_name,
++                    grant_id=auth.grant_id,
++                )
++                if proposal.proposal_id != claim.proposal_id:
++                    raise PermissionError("action_proposal_row_invalid")
++                await self._history.require_accepted_action_in_uow(
++                    uow, proposal=proposal, claim_id=claim.claim_id, receipt_id=None
+                 )
+                 if claim.state == "succeeded":
+                     return
+                 if claim.state == "sent":
+                     ambiguous, changed = await uow.action_execution_claims.mark_ambiguous_once(
+                         claim.claim_id,
+                         self._executor.now(),
+                     )
+                     if type(changed) is not bool:
+                         raise PermissionError("external_execution_claim_state_invalid")
+                     exact = self._require_exact_claim(
+                         ambiguous,
+                         claim_id=claim.claim_id,
+                         proposal_id=claim.proposal_id,
+                         provider_name=claim.provider_name,
+
+diff --git a/.superpowers/sdd/owner-approval-action-event-task2-before/apps/core/src/tuntun_core/bootstrap/action_memory.py b/apps/core/src/tuntun_core/bootstrap/action_memory.py
+index 9ef3d11..eb26eb2 100644
+--- a/.superpowers/sdd/owner-approval-action-event-task2-before/apps/core/src/tuntun_core/bootstrap/action_memory.py
++++ b/apps/core/src/tuntun_core/bootstrap/action_memory.py
+@@ -36,52 +36,54 @@ from tuntun_core.adapters.sqlcipher.data_lifecycle import (
+     SqlProfileDataDestroyer,
+     SqlProfileDeletionJobRepository,
+     SqlProfileExportSource,
+     SqlProfileSessionRevocations,
+     action_result_repository_facades,
+ )
+ from tuntun_core.adapters.sqlcipher.local_memory import (
+     ChildMemoryConsentVerifierPort,
+     LocalMemoryProposalService,
+     LocalMemoryQueryService,
+ )
+ from tuntun_core.adapters.sqlcipher.memory_repository import SqlMemoryRepository
+ from tuntun_core.adapters.sqlcipher.profile_crypto import ProfileCrypto
+ from tuntun_core.bootstrap.local_presence import build_local_presence_service
+ from tuntun_core.services.actions.approval_evidence import ApprovalEvidenceCommitments
++from tuntun_core.services.actions.approval_history import AcceptedActionApprovalHistory
+ from tuntun_core.services.actions.claim_audit import ActionClaimAuditMapper
+ from tuntun_core.services.actions.claims import (
+     ActionExecutionClaimAuthenticator,
+     ActionExecutionClaimAuthorityService,
+ )
+ from tuntun_core.services.actions.evidence import ActionSourceEvidenceService
+ from tuntun_core.services.actions.executor import ActionExecutor, ActionMutationCoordinator
+ from tuntun_core.services.actions.parameter_binding import (
+     ActionBindingVerifier,
+     ActionParameterBindingVerifier,
+     ActionResourceScopeBuilder,
+ )
+ from tuntun_core.services.actions.policy_requests import ActionPolicyRequestFactory
+ from tuntun_core.services.actions.proposals import (
+     ActionProposalService,
+     ActionProposalUnitOfWorkFactory,
+     StagedActionProposal,
+ )
+ from tuntun_core.services.actions.provenance import (
+     ActionProposalProvenance,
+ )
+ from tuntun_core.services.actions.provider_registry import ActionProviderRegistry
++from tuntun_core.services.actions.providers.identity import IdentityLocalActionProvider
+ from tuntun_core.services.actions.providers.memory import MemoryLocalActionProvider
+ from tuntun_core.services.actions.providers.timer import ActionReceiptFactoryPort
+ from tuntun_core.services.actions.receipt_audit import ActionReceiptAuditMapper
+ from tuntun_core.services.actions.receipts import ActionReceiptAuthenticator, ActionReceiptValidator
+ from tuntun_core.services.actions.source_receipts import AuditActionSourceReceiptService
+ from tuntun_core.services.actions.validator import ActionValidator
+ from tuntun_core.services.audit.ledger import AsyncAuditLedger, AuditLedger
+ from tuntun_core.services.auth.local import LocalAuthenticationService
+ from tuntun_core.services.auth.local_presence import (
+     LocalPresenceService,
+     MacOSLocalConsoleInspector,
+ )
+ from tuntun_core.services.budget.evidence import BudgetEvidenceService
+ from tuntun_core.services.data_lifecycle.backup import (
+     BackupExternalActionProvider,
+@@ -648,60 +650,66 @@ def build_sqlcipher_action_memory_runtime(
+     action_policy_requests = ActionPolicyRequestFactory(policy_registry, binding_verifier)
+     action_results = SqlOneTimeActionResultStore(
+         async_uow_factory,
+         clock=clock,
+         privacy_authority=privacy_authority,
+     )
+     async_uow_factory.register_repository_facades(action_result_repository_facades(action_results))
+     action_executor = ActionExecutor(
+         policy=cast(Any, identity_services.policy),
+         policy_requests=action_policy_requests,
+         providers=action_provider_registry,
+         receipt_validator=receipt_validator,
+         clock=clock,
+     )
+     action_mutations = ActionMutationCoordinator(
++        history=AcceptedActionApprovalHistory(
++            evidence=approval_evidence, commitments=approval_commitments
++        ),
+         proposals=cast(Any, action_proposals),
+         authentication=cast(Any, identity_services.authentication),
+         executor=action_executor,
+         receipt_audits=ActionReceiptAuditMapper(ids, pseudonyms, action_commitments),
+         claim_audits=ActionClaimAuditMapper(ids, pseudonyms, action_commitments),
+         audit=cast(Any, action_audit),
+         mutation_scope=cast(Any, AtomicMutationScope(async_uow_factory)),
+     )
+     memory_repository = SqlMemoryRepository(async_uow_factory, clock)
+     memory_proposals = LocalMemoryProposalService(
+         async_uow_factory,
+         memory_repository,
+         clock,
+         approval_evidence=approval_evidence,
+         approval_commitments=approval_commitments,
+         decision_parameter_verifier=parameter_verifier,
+         child_memory_consents=identity_services.consents,
+         child_authority_commitments=MemoryChildAuthorityCommitments(action_parameter_commitments),
+         child_decisions=SqlChildMemoryDecisionService(
+             authentication=cast(LocalAuthenticationService, identity_services.authentication),
+             proposals=action_proposals,
+             consents=identity_services.consents,
+             commitments=MemoryChildAuthorityCommitments(action_parameter_commitments),
+             parameters=parameter_verifier,
+             clock=clock,
+             audit=action_audit,
+             audit_commitments=audit_commitments,
+             pseudonyms=pseudonyms,
+         ),
+     )
++    action_provider_registry.register_local(
++        IdentityLocalActionProvider(identity_services.enrollments, action_receipts)
++    )
+     action_provider_registry.register_local(
+         MemoryLocalActionProvider(memory_proposals, action_receipts)
+     )
+     memory_queries = LocalMemoryQueryService(
+         async_uow_factory,
+         clock,
+         child_memory_consents=identity_services.consents,
+         child_authority_commitments=MemoryChildAuthorityCommitments(action_parameter_commitments),
+     )
+     proposal_stager = AssistantProposalStager(
+         uow_factory=async_uow_factory,
+         provider_receipts=cast(
+             ProviderResponseReceiptVerifierPort,
+             provider_response_receipts,
+         ),
+
+diff --git a/.superpowers/sdd/owner-approval-action-event-task2-before/tests/unit/actions/test_coordinator.py b/tests/unit/actions/test_coordinator.py
+index 2acb48b..1010a3f 100644
+--- a/.superpowers/sdd/owner-approval-action-event-task2-before/tests/unit/actions/test_coordinator.py
++++ b/tests/unit/actions/test_coordinator.py
+@@ -6,30 +6,31 @@ from uuid import UUID, uuid4
+ 
+ import pytest
+ from tuntun_contracts.actions import (
+     ActionBinding,
+     ActionReceipt,
+     TimerCreateActionDraft,
+     ValidatedActionProposal,
+ )
+ from tuntun_contracts.base import Commitment
+ from tuntun_contracts.policy import AssuranceLevel, AuthContext
+ from tuntun_core.services.actions.claims import ActionExecutionClaim
+ from tuntun_core.services.actions.executor import (
+     ActionMutationCoordinator,
+     PreparedExternalExecution,
+ )
++from tuntun_core.services.actions.local_execution import LocalActionExecution
+ from tuntun_core.services.actions.proposals import StagedActionProposal
+ 
+ _NOW = datetime(2026, 9, 4, 20, 0, tzinfo=UTC)
+ 
+ 
+ def _proposal(
+     *,
+     status: Literal["pending", "executed", "expired"] = "pending",
+     receipt_id: UUID | None = None,
+ ) -> StagedActionProposal:
+     household_id = uuid4()
+     subject_id = uuid4()
+     proposal_id = uuid4()
+     timer_id = uuid4()
+     idempotency_key = uuid4()
+@@ -137,54 +138,92 @@ class _Authentication:
+         self.auth = auth
+         self.calls: list[tuple[object, UUID, ActionBinding]] = []
+ 
+     async def consume_in_uow(
+         self,
+         uow: object,
+         grant_id: UUID,
+         binding: ActionBinding,
+     ) -> AuthContext:
+         self.calls.append((uow, grant_id, binding))
+         return self.auth
+ 
+ 
+ class _Executor:
+     def __init__(self, result: ActionReceipt | PreparedExternalExecution) -> None:
+-        self.result = result
++        self.result = (
++            LocalActionExecution(result, None) if type(result) is ActionReceipt else result
++        )
+         self.prepare_calls: list[tuple[object, ValidatedActionProposal, AuthContext]] = []
+         self.validate_calls: list[tuple[ValidatedActionProposal, ActionReceipt]] = []
+ 
+     async def prepare_in_uow(
+         self,
+         uow: object,
+         proposal: ValidatedActionProposal,
+         auth: AuthContext,
+-    ) -> ActionReceipt | PreparedExternalExecution:
++    ) -> LocalActionExecution | PreparedExternalExecution:
+         self.prepare_calls.append((uow, proposal, auth))
+         return self.result
+ 
+     def require_exact_receipt(
+         self,
+         proposal: ValidatedActionProposal,
+         receipt: object,
+     ) -> ActionReceipt:
+         if type(receipt) is not ActionReceipt:
+             raise PermissionError("action_receipt_mismatch")
+         self.validate_calls.append((proposal, receipt))
+         return receipt
+ 
+ 
++class _History:
++    def __init__(self, expected: StagedActionProposal) -> None:
++        self.expected = expected
++        self.calls = []
++
++    def _check(self, uow, proposal):
++        assert type(proposal) is StagedActionProposal
++        assert proposal == self.expected
++        assert isinstance(uow, _Uow)
++
++    async def require_action_request_in_uow(self, uow, *, proposal):
++        self._check(uow, proposal)
++        self.calls.append(("initial", proposal.proposal_id))
++
++    async def record_accepted_action_in_uow(
++        self, uow, *, proposal, auth, claim_id, receipt_id, enrollment_id
++    ):
++        self._check(uow, proposal)
++        assert type(auth) is AuthContext and auth.binding == proposal.validated.binding
++        assert type(auth.grant_id) is UUID
++        assert (claim_id is None) != (receipt_id is None)
++        assert enrollment_id is None
++        if receipt_id is not None:
++            assert (proposal.proposal_id, receipt_id) in uow.action_proposals.executed
++        self.calls.append(("record", claim_id, receipt_id, auth.grant_id, auth.consumed_at))
++
++    async def require_accepted_action_in_uow(self, uow, *, proposal, claim_id, receipt_id):
++        self._check(uow, proposal)
++        assert (claim_id is None) != (receipt_id is None)
++        if receipt_id is not None:
++            assert receipt_id == proposal.execution_receipt_id
++        else:
++            assert claim_id == uow.action_execution_claims.claim.claim_id
++        self.calls.append(("require", claim_id, receipt_id))
++
++
+ class _Receipts:
+     def __init__(self, existing: ActionReceipt | None = None) -> None:
+         self.existing = existing
+         self.add_calls: list[ActionReceipt] = []
+ 
+     async def get_optional_by_proposal(self, proposal_id: UUID) -> ActionReceipt | None:
+         del proposal_id
+         return self.existing
+ 
+     async def add_or_get_exact(self, receipt: ActionReceipt) -> tuple[ActionReceipt, bool]:
+         self.add_calls.append(receipt)
+         return receipt, True
+ 
+ 
+ class _Proposals:
+@@ -300,30 +339,31 @@ class _ClaimAudits:
+         raise AssertionError("unexpected ambiguous audit")
+ 
+ 
+ @pytest.mark.asyncio
+ async def test_local_coordinator_finalizes_inside_exact_caller_uow_without_commit() -> None:
+     proposal = _proposal()
+     auth = _auth(proposal)
+     receipt = _receipt(proposal)
+     proposals = _ProposalService(proposal)
+     authentication = _Authentication(auth)
+     executor = _Executor(receipt)
+     receipt_audits = _ReceiptAudits()
+     audit = _Audit()
+     uow = _Uow(_Receipts())
+     coordinator = ActionMutationCoordinator(
++        history=_History(proposal),
+         proposals=proposals,
+         authentication=authentication,
+         executor=executor,
+         receipt_audits=receipt_audits,
+         claim_audits=_ClaimAudits(),
+         audit=audit,
+     )
+     grant_id = auth.grant_id
+     assert grant_id is not None
+ 
+     result = await coordinator.execute_in_uow(uow, proposal.proposal_id, grant_id)
+ 
+     assert result == receipt
+     assert authentication.calls == [(uow, grant_id, proposal.validated.binding)]
+     assert proposals.pending_calls == [(uow, proposal.proposal_id, proposal.validated.binding)]
+@@ -334,30 +374,31 @@ async def test_local_coordinator_finalizes_inside_exact_caller_uow_without_commi
+     assert len(audit.calls) == 1
+     assert uow.commit_count == 0
+ 
+ 
+ @pytest.mark.asyncio
+ async def test_duplicate_receipt_requires_fresh_grant_then_skips_second_effect() -> None:
+     receipt_id = uuid4()
+     proposal = _proposal(status="executed", receipt_id=receipt_id)
+     auth = _auth(proposal)
+     receipt = _receipt(proposal, receipt_id)
+     proposals = _ProposalService(proposal)
+     authentication = _Authentication(auth)
+     executor = _Executor(_receipt(proposal))
+     uow = _Uow(_Receipts(receipt))
+     coordinator = ActionMutationCoordinator(
++        history=_History(proposal),
+         proposals=proposals,
+         authentication=authentication,
+         executor=executor,
+         receipt_audits=_ReceiptAudits(),
+         claim_audits=_ClaimAudits(),
+         audit=_Audit(),
+     )
+     grant_id = auth.grant_id
+     assert grant_id is not None
+ 
+     result = await coordinator.execute_in_uow(uow, proposal.proposal_id, grant_id)
+ 
+     assert result == receipt
+     assert authentication.calls == [(uow, grant_id, proposal.validated.binding)]
+     assert executor.validate_calls == [(proposal.validated, receipt)]
+@@ -380,54 +421,56 @@ async def test_coordinator_rejects_substituted_consumed_auth_context(
+     if substitution == "grant_id":
+         returned_auth = expected_auth.model_copy(update={"grant_id": uuid4()})
+     else:
+         other = _proposal()
+         returned_auth = expected_auth.model_copy(
+             update={
+                 "subject_id": other.validated.binding.subject_id,
+                 "binding": other.validated.binding,
+             }
+         )
+     authentication = _Authentication(returned_auth)
+     executor = _Executor(_receipt(proposal))
+     proposals = _ProposalService(proposal)
+     uow = _Uow(_Receipts())
+     coordinator = ActionMutationCoordinator(
++        history=_History(proposal),
+         proposals=proposals,
+         authentication=authentication,
+         executor=executor,
+         receipt_audits=_ReceiptAudits(),
+         claim_audits=_ClaimAudits(),
+         audit=_Audit(),
+     )
+ 
+     with pytest.raises(PermissionError, match="auth_context_mismatch"):
+         await coordinator.execute_in_uow(uow, proposal.proposal_id, supplied_grant_id)
+ 
+     assert executor.prepare_calls == []
+     assert proposals.pending_calls == []
+     assert uow.action_receipts.add_calls == []
+ 
+ 
+ @pytest.mark.asyncio
+ async def test_public_execute_opens_scope_and_commits_local_result_once() -> None:
+     proposal = _proposal()
+     auth = _auth(proposal)
+     receipt = _receipt(proposal)
+     uow = _Uow(_Receipts())
+     scope = _MutationScope(uow)
+     coordinator = ActionMutationCoordinator(
++        history=_History(proposal),
+         proposals=_ProposalService(proposal),
+         authentication=_Authentication(auth),
+         executor=_Executor(receipt),
+         receipt_audits=_ReceiptAudits(),
+         claim_audits=_ClaimAudits(),
+         audit=_Audit(),
+         mutation_scope=scope,
+     )
+     grant_id = auth.grant_id
+     assert grant_id is not None
+ 
+     result = await coordinator.execute(proposal.proposal_id, grant_id)
+ 
+     assert result == receipt
+     assert scope.open_count == 1
+@@ -444,30 +487,31 @@ async def test_existing_pending_external_claim_resumes_without_consuming_new_gra
+     uow = _Uow(_Receipts())
+     existing = ActionExecutionClaim(
+         claim_id=uuid4(),
+         proposal_id=proposal.proposal_id,
+         grant_id=uuid4(),
+         provider_name="reachy_external",
+         state="pending",
+         receipt_id=None,
+         created_at=_NOW,
+         sent_at=None,
+         finished_at=None,
+     )
+     claims = _ExistingClaims(existing)
+     uow.action_execution_claims = claims
+     coordinator = ActionMutationCoordinator(
++        history=_History(proposal),
+         proposals=proposals,
+         authentication=authentication,
+         executor=executor,
+         receipt_audits=_ReceiptAudits(),
+         claim_audits=_ClaimAudits(),
+         audit=_Audit(),
+     )
+ 
+     result = await coordinator.execute_in_uow(
+         uow,
+         proposal.proposal_id,
+         existing.grant_id,
+     )
+ 
+     assert result == PreparedExternalExecution(
+@@ -492,30 +536,31 @@ async def test_existing_pending_external_claim_rejects_unrelated_grant() -> None
+     uow = _Uow(_Receipts())
+     existing = ActionExecutionClaim(
+         claim_id=uuid4(),
+         proposal_id=proposal.proposal_id,
+         grant_id=uuid4(),
+         provider_name="reachy_external",
+         state="pending",
+         receipt_id=None,
+         created_at=_NOW,
+         sent_at=None,
+         finished_at=None,
+     )
+     claims = _ExistingClaims(existing)
+     uow.action_execution_claims = claims
+     coordinator = ActionMutationCoordinator(
++        history=_History(proposal),
+         proposals=proposals,
+         authentication=authentication,
+         executor=executor,
+         receipt_audits=_ReceiptAudits(),
+         claim_audits=_ClaimAudits(),
+         audit=_Audit(),
+     )
+ 
+     with pytest.raises(PermissionError, match="action_execution_claim_conflict"):
+         await coordinator.execute_in_uow(uow, proposal.proposal_id, uuid4())
+ 
+     assert authentication.calls == []
+     assert proposals.pending_calls == []
+     assert executor.prepare_calls == []
+ 
+@@ -537,30 +582,31 @@ async def test_new_external_claim_appends_prepared_audit_in_caller_uow() -> None
+         sent_at=None,
+         finished_at=None,
+     )
+     prepared = PreparedExternalExecution(
+         claim_id=claim.claim_id,
+         proposal_id=claim.proposal_id,
+         provider_name=claim.provider_name,
+         claim_created=True,
+     )
+     claims = _CreatedClaims(claim)
+     uow = _Uow(_Receipts())
+     uow.action_execution_claims = claims
+     audits = _Audit()
+     claim_audits = _ClaimAudits()
+     coordinator = ActionMutationCoordinator(
++        history=_History(proposal),
+         proposals=_ProposalService(proposal),
+         authentication=_Authentication(auth),
+         executor=_Executor(prepared),
+         receipt_audits=_ReceiptAudits(),
+         claim_audits=claim_audits,
+         audit=audits,
+     )
+ 
+     result = await coordinator.execute_in_uow(uow, proposal.proposal_id, grant_id)
+ 
+     assert result == prepared
+     assert claims.calls == [proposal.proposal_id, proposal.proposal_id]
+     assert claim_audits.prepared_calls == [(claim, proposal, auth)]
+     assert audits.calls == [(uow, ("claim", "prepared", claim.claim_id))]
+     assert uow.commit_count == 0
+
+diff --git a/.superpowers/sdd/owner-approval-action-event-task2-before/tests/unit/actions/test_external_coordinator.py b/tests/unit/actions/test_external_coordinator.py
+index 1c619ef..9467750 100644
+--- a/.superpowers/sdd/owner-approval-action-event-task2-before/tests/unit/actions/test_external_coordinator.py
++++ b/tests/unit/actions/test_external_coordinator.py
+@@ -236,30 +236,53 @@ class _State:
+     provider_receipt: ActionReceipt
+     provider_result: ActionResult | None = None
+     stored_receipt: ActionReceipt | None = None
+     published_result: ActionResult | None = None
+     commits: int = 0
+     provider_error: BaseException | None = None
+     commit_error_at: int | None = None
+     auth_error: BaseException | None = None
+     proposal_error: BaseException | None = None
+     sent_committed: bool = False
+     failure_at: str | None = None
+     failure_observed: list[str] = field(default_factory=list)
+     transactional_events: list[str] = field(default_factory=list)
+ 
+ 
++class _History:
++    def __init__(self, state: _State) -> None:
++        self.state = state
++        self.calls = []
++        self.fail_at = None
++        self.error = PermissionError("original_history_unavailable")
++
++    async def require_action_request_in_uow(self, uow, *, proposal):
++        raise AssertionError("retained external claim is never a new request")
++
++    async def record_accepted_action_in_uow(self, uow, **kwargs):
++        raise AssertionError("retained external claim must never replace its original event")
++
++    async def require_accepted_action_in_uow(self, uow, *, proposal, claim_id, receipt_id):
++        assert type(proposal) is StagedActionProposal
++        assert proposal.validated == self.state.proposal.validated
++        assert claim_id == self.state.claim.claim_id and receipt_id is None
++        assert isinstance(uow, _Uow)
++        self.calls.append((uow, claim_id))
++        if len(self.calls) == self.fail_at:
++            raise self.error
++
++
+ class _Claims:
+     def __init__(self, state: _State) -> None:
+         self._state = state
+         self.mark_sent_calls = 0
+         self.mark_ambiguous_calls = 0
+         self.mark_succeeded_calls = 0
+ 
+     async def lock(self, claim_id: UUID) -> ActionExecutionClaim:
+         if claim_id != self._state.claim.claim_id:
+             raise KeyError(claim_id)
+         return self._state.claim
+ 
+     async def get_by_proposal(self, proposal_id: UUID) -> ActionExecutionClaim | None:
+         if proposal_id != self._state.claim.proposal_id:
+             return None
+@@ -727,30 +750,31 @@ def _environment(
+         provider_name=provider_name,
+         action_names=frozenset({proposal.validated.draft.action_name}),
+     )
+     registration = ActionProviderRegistration(
+         action_name=proposal.validated.draft.action_name,
+         effect_kind="external_post_commit",
+         replay_policy=replay_policy,  # type: ignore[arg-type]
+         provider_name=provider.provider_name,
+         provider=provider,
+     )
+     executor = _Executor(state, registration)
+     claim_audits = _ClaimAudits()
+     audit = _Audit()
+     locks = _Locks()
+     coordinator = ActionMutationCoordinator(
++        history=_History(state),
+         proposals=_Proposals(state),
+         authentication=_Authentication(state),
+         executor=executor,
+         receipt_audits=_ReceiptAudits(),
+         claim_audits=claim_audits,
+         audit=audit,
+         mutation_scope=scope,
+         execution_locks=locks,
+     )
+     return state, scope, provider, executor, claim_audits, audit, locks, coordinator
+ 
+ 
+ @pytest.mark.asyncio
+ async def test_external_execute_commits_sent_marker_before_provider_io() -> None:
+     state, scope, provider, executor, claim_audits, audit, locks, coordinator = _environment()
+@@ -761,30 +785,86 @@ async def test_external_execute_commits_sent_marker_before_provider_io() -> None
+ 
+     assert receipt == state.provider_receipt
+     assert state.stored_receipt == receipt
+     assert state.claim.state == "succeeded"
+     assert state.claim.receipt_id == receipt.receipt_id
+     assert state.proposal.status == "executed"
+     assert state.commits == 3
+     assert len(scope.opened) == 3
+     assert provider.calls == [(state.proposal.validated, state.auth)]
+     assert executor.preflight_calls == 1
+     assert locks.keys == [state.proposal.proposal_id, state.claim.claim_id]
+     assert [transition for transition, *_rest in claim_audits.calls] == ["sent"]
+     assert len(audit.calls) == 2
+ 
+ 
++@pytest.mark.asyncio
++async def test_completion_history_denial_precedes_send_and_provider_io():
++    state, scope, provider, _, _, _, _, coordinator = _environment()
++    coordinator._history.fail_at = 1
++    with pytest.raises(PermissionError, match="original_history_unavailable"):
++        await coordinator.complete_post_commit(state.claim.claim_id)
++    assert state.claim.state == "pending"
++    assert state.commits == 0 and provider.calls == []
++    assert state.stored_receipt is None
++    assert all(uow.action_execution_claims.mark_sent_calls == 0 for uow in scope.opened)
++
++
++@pytest.mark.asyncio
++async def test_finalizer_rechecks_history_before_any_final_storage():
++    state, scope, provider, _, _, _, _, coordinator = _environment()
++    coordinator._history.fail_at = 2
++    with pytest.raises(
++        PermissionError, match="execution_ambiguous_requires_reconciliation"
++    ) as caught:
++        await coordinator.complete_post_commit(state.claim.claim_id)
++    assert caught.value.__cause__ is coordinator._history.error
++    assert len(provider.calls) == 1
++    assert state.stored_receipt is None and state.proposal.status == "pending"
++    assert state.claim.state == "ambiguous"
++    assert len(coordinator._history.calls) == 3  # Entry, finalizer, fresh cleanup transaction.
++    assert len(scope.opened) == 3
++
++
++@pytest.mark.asyncio
++@pytest.mark.parametrize("cancel", [False, True])
++@pytest.mark.parametrize("reason", ["missing_original_history", "bad_original_history"])
++async def test_cleanup_history_denial_preserves_primary_and_prevents_cleanup_write(cancel, reason):
++    state, scope, provider, _, claim_audits, _, _, coordinator = _environment()
++    primary = (
++        asyncio.CancelledError("cancelled provider") if cancel else RuntimeError("provider failed")
++    )
++    state.provider_error = primary
++    coordinator._history.fail_at = 2  # Completion entry passes; fresh failure cleanup denies.
++    coordinator._history.error = PermissionError(reason)
++    if cancel:
++        with pytest.raises(asyncio.CancelledError) as caught:
++            await coordinator.complete_post_commit(state.claim.claim_id)
++        assert caught.value is primary
++    else:
++        with pytest.raises(
++            PermissionError, match="execution_ambiguous_requires_reconciliation"
++        ) as caught:
++            await coordinator.complete_post_commit(state.claim.claim_id)
++        assert caught.value.__cause__ is primary
++    assert any(reason in note for note in primary.__notes__)
++    assert state.claim.state == "sent" and state.commits == 1
++    assert state.stored_receipt is None and len(provider.calls) == 1
++    assert [transition for transition, *_ in claim_audits.calls] == ["sent"]
++    assert all(uow.action_execution_claims.mark_ambiguous_calls == 0 for uow in scope.opened)
++
++
+ @pytest.mark.asyncio
+ async def test_result_completion_publishes_after_final_receipt_claim_proposal_and_audit() -> None:
+     state, _scope, provider, _executor, _claim_audits, _audit, _locks, coordinator = _environment()
+     state.provider_result = _result(state.proposal, state.auth, state.provider_receipt)
+     grant_id = state.auth.grant_id
+     assert grant_id is not None
+ 
+     receipt = await coordinator.execute(state.proposal.proposal_id, grant_id)
+ 
+     assert receipt == state.provider_receipt
+     assert len(provider.calls) == 1
+     assert state.published_result is not None
+     assert state.published_result.receipt == receipt
+     assert state.published_result.token == "unit-result-token-0000000000000"
+     assert state.claim.state == "succeeded"
+
+diff --git a/.superpowers/sdd/owner-approval-action-event-task2-before/tests/unit/actions/test_executor.py b/tests/unit/actions/test_executor.py
+index 34ca4ca..a301f1c 100644
+--- a/.superpowers/sdd/owner-approval-action-event-task2-before/tests/unit/actions/test_executor.py
++++ b/tests/unit/actions/test_executor.py
+@@ -1,44 +1,46 @@
+ from __future__ import annotations
+ 
+ from dataclasses import dataclass
+ from datetime import UTC, datetime, timedelta
+ from typing import Any, Literal, cast
+ from uuid import UUID, uuid4
+ 
+ import pytest
+ from tuntun_contracts.actions import (
+     ActionBinding,
+     ActionReceipt,
+     DiagnosticActionDraft,
++    IdentityActionDraft,
+     TimerCreateActionDraft,
+     ValidatedActionProposal,
+ )
+ from tuntun_contracts.base import Commitment
+ from tuntun_contracts.policy import (
+     AssuranceLevel,
+     AuthContext,
+     PolicyDecision,
+     PolicyEffect,
+ )
+ from tuntun_core.services.actions import executor as executor_module
+ from tuntun_core.services.actions.claims import ActionExecutionClaim
+ from tuntun_core.services.actions.executor import (
+     ActionExecutionLocks,
+     ActionExecutor,
+     PreparedExternalExecution,
+ )
++from tuntun_core.services.actions.local_execution import LocalActionExecution
+ from tuntun_core.services.actions.provider_registry import ActionProviderRegistration
+ from tuntun_core.services.actions.receipts import ActionReceiptValidator
+ 
+ _NOW = datetime(2026, 9, 4, 20, 0, tzinfo=UTC)
+ 
+ 
+ def _proposal() -> ValidatedActionProposal:
+     household_id = uuid4()
+     subject_id = uuid4()
+     proposal_id = uuid4()
+     timer_id = uuid4()
+     idempotency_key = uuid4()
+     commitment = Commitment(
+         algorithm="HMAC-SHA-256",
+         key_id="parameters-test-v1",
+@@ -698,34 +700,107 @@ async def test_action_executor_runs_local_provider_in_exact_caller_uow() -> None
+         action_name="timer.create",
+         effect_kind="database_local",
+         replay_policy="not_applicable",
+         provider_name=provider.provider_name,
+         provider=provider,
+     )
+     uow = object()
+     executor = ActionExecutor(
+         policy=_Policy(_decision(PolicyEffect.ALLOW)),
+         policy_requests=_PolicyRequests(),
+         providers=_Providers(registration),
+         receipt_validator=ActionReceiptValidator(),
+         clock=_Clock(),
+     )
+ 
+-    assert await executor.prepare_in_uow(uow, proposal, auth) == receipt
++    assert await executor.prepare_in_uow(uow, proposal, auth) == LocalActionExecution(receipt, None)
+     assert provider.calls == [(uow, proposal, auth)]
+ 
+ 
++@pytest.mark.asyncio
++@pytest.mark.parametrize("identity", [False, True])
++@pytest.mark.parametrize("shape", ["valid", "missing", "unexpected", "bad_receipt"])
++async def test_local_carrier_preserves_only_exact_allowed_enrollment_shape(identity, shape):
++    proposal = _proposal()
++    if identity:
++        target = uuid4()
++        base = proposal.draft
++        draft = IdentityActionDraft(
++            proposal_id=base.proposal_id,
++            schema_version="1.0",
++            action_name="identity.enroll",
++            resource_type="identity",
++            resource_id=target,
++            parameters_commitment=base.parameters_commitment,
++            uncertainty_micros=0,
++            expires_at=base.expires_at,
++            idempotency_key=base.idempotency_key,
++            subject_id=target,
++            modality="face",
++            expected_profile_version=1,
++            expected_consent_receipt_id=uuid4(),
++            reenrollment_days=30,
++        )
++        proposal = ValidatedActionProposal(
++            draft=draft,
++            binding=proposal.binding.model_copy(
++                update={
++                    "action_name": draft.action_name,
++                    "resource_type": "identity",
++                    "resource_id": target,
++                }
++            ),
++            resource_scope=f"identity:{target}",
++            required_assurance="confirmed",
++        )
++    receipt = _receipt(proposal)
++    enrollment = uuid4() if identity else None
++    if shape == "missing":
++        result = receipt
++    else:
++        if shape == "unexpected":
++            enrollment = "not-a-uuid" if identity else uuid4()
++        result = LocalActionExecution(receipt, None)
++        object.__setattr__(result, "enrollment_id", enrollment)
++        if shape == "bad_receipt":
++            object.__setattr__(
++                result, "receipt", receipt.model_copy(update={"proposal_id": uuid4()})
++            )
++    provider = _LocalProvider(result, action_names=frozenset({proposal.draft.action_name}))
++    registration = ActionProviderRegistration(
++        action_name=proposal.draft.action_name,
++        effect_kind="database_local",
++        replay_policy="not_applicable",
++        provider_name=provider.provider_name,
++        provider=provider,
++    )
++    executor = ActionExecutor(
++        policy=_Policy(_decision(PolicyEffect.ALLOW)),
++        policy_requests=_PolicyRequests(),
++        providers=_Providers(registration),
++        receipt_validator=ActionReceiptValidator(),
++        clock=_Clock(),
++    )
++    if shape in {"unexpected", "bad_receipt"} or (identity and shape == "missing"):
++        with pytest.raises((PermissionError, ValueError, TypeError)):
++            await executor.prepare_in_uow(object(), proposal, _auth(proposal))
++    else:
++        actual = await executor.prepare_in_uow(object(), proposal, _auth(proposal))
++        assert type(actual) is LocalActionExecution
++        assert actual.receipt == receipt and actual.enrollment_id == enrollment
++
++
+ @pytest.mark.asyncio
+ async def test_action_executor_rejects_non_success_local_receipt() -> None:
+     proposal = _proposal()
+     auth = _auth(proposal)
+     provider = _LocalProvider(_receipt(proposal, outcome="failed"))
+     registration = ActionProviderRegistration(
+         action_name="timer.create",
+         effect_kind="database_local",
+         replay_policy="not_applicable",
+         provider_name=provider.provider_name,
+         provider=provider,
+     )
+     executor = ActionExecutor(
+         policy=_Policy(_decision(PolicyEffect.ALLOW)),
+         policy_requests=_PolicyRequests(),
+
+diff --git a/.superpowers/sdd/owner-approval-action-event-task2-before/tests/integration/actions/test_external_execution.py b/tests/integration/actions/test_external_execution.py
+index 90a458a..abad042 100644
+--- a/.superpowers/sdd/owner-approval-action-event-task2-before/tests/integration/actions/test_external_execution.py
++++ b/tests/integration/actions/test_external_execution.py
+@@ -36,30 +36,31 @@ from tuntun_core.adapters.sqlcipher.action_repositories import (
+     action_receipt_repository_facades,
+     action_repository_facades,
+ )
+ from tuntun_core.adapters.sqlcipher.approval_evidence import ApprovalEvidenceRepository
+ from tuntun_core.adapters.sqlcipher.async_unit_of_work import AsyncUnitOfWorkFactory
+ from tuntun_core.adapters.sqlcipher.data_lifecycle import (
+     SqlOneTimeActionResultStore,
+     action_result_repository_facades,
+ )
+ from tuntun_core.adapters.sqlcipher.engine import create_sqlcipher_engine
+ from tuntun_core.bootstrap.container import (
+     build_task1_identity_container,
+     build_task1_sqlcipher_uow_factory,
+ )
+ from tuntun_core.services.actions.approval_evidence import ApprovalEvidenceCommitments
++from tuntun_core.services.actions.approval_history import AcceptedActionApprovalHistory
+ from tuntun_core.services.actions.claim_audit import ActionClaimAuditMapper
+ from tuntun_core.services.actions.claims import (
+     ActionExecutionClaim,
+     ActionExecutionClaimAuthenticator,
+     ActionExecutionClaimAuthorityService,
+ )
+ from tuntun_core.services.actions.executor import (
+     ActionExecutor,
+     ActionMutationCoordinator,
+     ExternalActionCompletion,
+ )
+ from tuntun_core.services.actions.parameter_binding import (
+     ActionBindingVerifier,
+     ActionResourceScopeBuilder,
+ )
+@@ -540,32 +541,33 @@ def _build_environment(
+         chain_root=keys.audit_chain.root_key,
+         payload_key_id=keys.audit_payload.key_id,
+         payload_root=keys.audit_payload.root_key,
+         clock=clock,
+     )
+     provenance = ActionProposalProvenance(
+         b"p" * 32,
+         key_id="action-provenance-test-v1",
+     )
+     binding_verifier = ActionBindingVerifier()
+     registry = ActionRegistry.default()
+     audit = _RecordingAudit()
+     approval_commitments = ApprovalEvidenceCommitments(
+         PrivateCommitmentService(task1_test_identity_keys().action_parameters)
+     )
++    approval_evidence = ApprovalEvidenceRepository(commitments=approval_commitments)
+     proposals = ActionProposalService(
+-        approval_evidence=ApprovalEvidenceRepository(commitments=approval_commitments),
++        approval_evidence=approval_evidence,
+         approval_commitments=approval_commitments,
+         validator=ActionValidator(registry, ActionResourceScopeBuilder(), clock),
+         provenance=provenance,
+         source_evidence=_LocalSourceEvidence(source_receipts),
+         crypto=ActionProposalCrypto(
+             bytes(range(32)),
+             source_key_id="action-parameters-root-test-v1",
+         ),
+         binding_verifier=binding_verifier,
+         uow_factory=factory,
+         audit=audit,
+         audit_mapper=_ProposalAuditMapper(),
+         clock=clock,
+     )
+     receipt_validator = ActionReceiptValidator()
+@@ -595,30 +597,34 @@ def _build_environment(
+     providers = ActionProviderRegistry()
+     providers.register_external(provider, replay_policy=replay_policy)
+     executor = ActionExecutor(
+         policy=identity.identity_services.policy,
+         policy_requests=ActionPolicyRequestFactory(registry, binding_verifier),
+         providers=providers,
+         receipt_validator=receipt_validator,
+         clock=clock,
+     )
+     mutation_scope = (
+         _MutationScope(factory)
+         if mutation_scope_factory is None
+         else mutation_scope_factory(factory)
+     )
+     coordinator = ActionMutationCoordinator(
++        history=AcceptedActionApprovalHistory(
++            evidence=approval_evidence,
++            commitments=approval_commitments,
++        ),
+         proposals=proposals,
+         authentication=identity.identity_services.authentication,
+         executor=executor,
+         receipt_audits=_ReceiptAuditMapper(),
+         claim_audits=ActionClaimAuditMapper(
+             _Ids(),
+             _Pseudonyms(),
+             PrivateCommitmentService(keys.audit_payload),
+         ),
+         audit=audit,
+         mutation_scope=mutation_scope,
+     )
+     return _ActionExecutionEnvironment(
+         factory=factory,
+         authentication=identity.identity_services.authentication,
+
+diff --git a/.superpowers/sdd/owner-approval-action-event-task2-before/tests/integration/actions/test_owner_approval_action_history.py b/tests/integration/actions/test_owner_approval_action_history.py
+index 961af9f..3c20109 100644
+--- a/.superpowers/sdd/owner-approval-action-event-task2-before/tests/integration/actions/test_owner_approval_action_history.py
++++ b/tests/integration/actions/test_owner_approval_action_history.py
+@@ -1,28 +1,31 @@
+ """Actual action acceptance must retain its original authenticated decision.
+ 
+ Authoring-only checkpoint: no collection or runtime result is claimed yet.
+ """
+ 
+ from __future__ import annotations
+ 
+ import asyncio
+ from types import SimpleNamespace
+ 
+ import pytest
+ import pytest_asyncio
++from tuntun_core.adapters.sqlcipher.approval_evidence import ApprovalEvidenceRepository
+ from tuntun_core.services.actions.approval_evidence import (
++    ApprovalClosureEvidence,
++    ApprovalRequestKey,
+     CommitmentValue,
+     SealedApprovalEvidence,
+ )
+ from tuntun_core.services.actions.executor import PreparedExternalExecution
+ from tuntun_core.services.storage_time import parse_utc_storage
+ 
+ from tests.integration.actions import test_external_execution as external
+ from tests.integration.actions.test_external_execution import (
+     head_sqlcipher_engine as head_sqlcipher_engine,
+ )
+ from tests.integration.storage.conftest import migrated_database as migrated_database
+ from tests.integration.storage.test_owner_approval_evidence_producers import _signer
+ from tests.integration.storage.test_owner_memory_mutations import (
+     _owner_memory_runtime,
+     _prepare,
+@@ -90,30 +93,136 @@ async def _prepare_external(harness, grant_id, *, commit=True):
+             await uow.commit()
+         else:
+             await uow.rollback()
+     return prepared, rows
+ 
+ 
+ @pytest.mark.asyncio
+ async def test_issued_only_grant_does_not_approve(action_history):
+     h = action_history
+     grant = await external._confirmed_grant(h.env.authentication, h.proposal)
+     assert _grant_consumed(h.engine, grant) is None
+     assert _events(h.engine, h.proposal.proposal_id) == ()
+     assert h.env.provider.calls == []
+ 
+ 
++@pytest.mark.asyncio
++@pytest.mark.parametrize("bad", [False, True])
++async def test_initial_retained_closure_denies_before_actual_grant_consume_and_dispatch(
++    action_history, monkeypatch, bad
++):
++    h = action_history
++    grant = await external._confirmed_grant(h.env.authentication, h.proposal)
++    signer = _signer()
++    repo = ApprovalEvidenceRepository(commitments=signer)
++    async with h.env.factory() as uow:
++        request = await repo.require_existing_request_in_uow(
++            uow,
++            key=ApprovalRequestKey("action", h.proposal.proposal_id, 1),
++            household_id=h.proposal.validated.binding.household_id,
++        )
++        assert request is not None
++        closure = signer.seal_closure(
++            ApprovalClosureEvidence(
++                key=request.key,
++                household_id=request.household_id,
++                request_commitment=signer.seal_request(request).commitment,
++                cause="subject_revoked",
++                actor_subject_id=None,
++                closed_at=request.created_at,
++            )
++        )
++        await uow.run_sync(
++            lambda tx: (
++                tx.exec_driver_sql(
++                    "INSERT INTO action_approval_event_evidence "
++                    "(request_id,request_version,record_kind,payload,key_id,mac) "
++                    "VALUES (?,1,'closure',?,?,?)",
++                    (
++                        str(request.key.request_id),
++                        closure.payload + (b" " if bad else b""),
++                        closure.commitment.key_id,
++                        closure.commitment.value_b64,
++                    ),
++                ).rowcount
++            )
++        )
++        await uow.commit()
++    retained = _events(h.engine, h.proposal.proposal_id)
++    calls = []
++    original_consume = type(h.env.authentication).consume_in_uow
++
++    async def consume(self, *args, **kwargs):
++        calls.append(args)
++        return await original_consume(self, *args, **kwargs)
++
++    monkeypatch.setattr(type(h.env.authentication), "consume_in_uow", consume)
++    with pytest.raises((PermissionError, ValueError)):
++        await h.env.coordinator.execute(h.proposal.proposal_id, grant)
++    assert calls == [] and h.env.provider.calls == []
++    assert _grant_consumed(h.engine, grant) is None
++    assert _events(h.engine, h.proposal.proposal_id) == retained
++
++
++@pytest.mark.asyncio
++@pytest.mark.parametrize("damage", ["missing", "bad"])
++async def test_real_cleanup_requires_original_history_and_preserves_provider_failure(
++    action_history, monkeypatch, damage
++):
++    h = action_history
++    grant = await external._confirmed_grant(h.env.authentication, h.proposal)
++    prepared, _ = await _prepare_external(h, grant)
++    primary = RuntimeError("synthetic provider failure after send")
++    original_execute = h.env.provider.execute
++
++    async def fail(proposal, auth):
++        await original_execute(proposal, auth)
++        retained = _events(h.engine, h.proposal.proposal_id)
++        with h.engine.begin() as tx:
++            tx.exec_driver_sql(
++                "DELETE FROM action_approval_event_evidence WHERE request_id=?",
++                (str(h.proposal.proposal_id),),
++            )
++            if damage == "bad":
++                kind, payload, key_id, mac = retained[0]
++                tx.exec_driver_sql(
++                    "INSERT INTO action_approval_event_evidence "
++                    "(request_id,request_version,record_kind,payload,key_id,mac) "
++                    "VALUES (?,1,?,?,?,?)",
++                    (str(h.proposal.proposal_id), kind, payload + b" ", key_id, mac),
++                )
++        raise primary
++
++    monkeypatch.setattr(h.env.provider, "execute", fail)
++    with pytest.raises(
++        PermissionError, match="execution_ambiguous_requires_reconciliation"
++    ) as caught:
++        await h.env.coordinator.complete_post_commit(prepared.claim_id)
++    assert caught.value.__cause__ is primary
++    assert any("failed to persist ambiguous" in note for note in primary.__notes__)
++    _, claim, receipt = await external._load_finished_state_allowing_missing_receipt(
++        h.env.factory, h.env.proposals, h.proposal.proposal_id
++    )
++    assert claim.state == "sent" and receipt is None
++    assert len(h.env.provider.calls) == 1
++    remaining = _events(h.engine, h.proposal.proposal_id)
++    if damage == "missing":
++        assert remaining == ()
++    else:
++        assert remaining[0][1].endswith(b" ")
++
++
+ @pytest.mark.asyncio
+ async def test_external_acceptance_is_signed_before_any_dispatch_and_never_replaced(action_history):
+     h = action_history
+     original = await external._confirmed_grant(h.env.authentication, h.proposal)
+     prepared, inside = await _prepare_external(h, original)
+     retained = _events(h.engine, h.proposal.proposal_id)
+     assert retained == inside
+     decision = _decision(retained)
+     assert decision.key.request_id == h.proposal.proposal_id
+     assert decision.decision_action_id == h.proposal.proposal_id
+     assert decision.cause == "accepted_action" and decision.decision == "approved"
+     assert decision.grant_id == original
+     assert decision.grant_consumed_at == parse_utc_storage(_grant_consumed(h.engine, original))
+     assert decision.claim_id == prepared.claim_id
+     assert decision.receipt_id is None and decision.enrollment_id is None
+
+diff --git a/.superpowers/sdd/owner-approval-action-event-task2-before/tests/unit/actions/test_approval_history_coordinator.py b/tests/unit/actions/test_approval_history_coordinator.py
+index fae2f80..86d9925 100644
+--- a/.superpowers/sdd/owner-approval-action-event-task2-before/tests/unit/actions/test_approval_history_coordinator.py
++++ b/tests/unit/actions/test_approval_history_coordinator.py
+@@ -118,31 +118,31 @@ def _claim(
+     proposal: StagedActionProposal,
+     grant_id: UUID,
+     *,
+     state: Literal["pending", "sent", "ambiguous", "succeeded"] = "pending",
+     receipt_id: UUID | None = None,
+ ) -> ActionExecutionClaim:
+     return ActionExecutionClaim(
+         claim_id=uuid4(),
+         proposal_id=proposal.proposal_id,
+         grant_id=grant_id,
+         provider_name="reachy_external",
+         state=state,
+         receipt_id=receipt_id,
+         created_at=_NOW,
+         sent_at=_NOW if state != "pending" else None,
+-        finished_at=_NOW if state == "succeeded" else None,
++        finished_at=_NOW if state in {"ambiguous", "succeeded"} else None,
+     )
+ 
+ 
+ class _ProposalService:
+     def __init__(self, events: _Events, proposal: StagedActionProposal, uow: object) -> None:
+         self.events, self.proposal, self.uow = events, proposal, uow
+ 
+     async def reload_validated_in_uow(self, uow: object, proposal_id: UUID):
+         assert uow is self.uow
+         assert proposal_id == self.proposal.proposal_id
+         self.events.add("proposal.reload")
+         return self.proposal
+ 
+     async def require_pending_current_in_uow(
+         self, uow: object, proposal_id: UUID, binding: ActionBinding

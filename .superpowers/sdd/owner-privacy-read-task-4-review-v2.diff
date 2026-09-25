@@ -1,0 +1,134 @@
+Owner Privacy read Task4 v2 corrective review
+Delta from exact reviewed v1 bytes; no Git writes. Base/HEAD f779ee813929fdcf142d4adc681d2704c83f3a09.
+diff --git a/apps/admin/src/app.tsx b/apps/admin/src/app.tsx
+index cf9aeff..29ca2ae 100644
+--- a/apps/admin/src/app.tsx
++++ b/apps/admin/src/app.tsx
+@@ -2885,21 +2885,25 @@ function privacyPlaneRows(
+   t: Translate,
+ ): Array<{detail?: string; label: string; value: string}> {
+   const privacyWithOptionalEffects = privacy as ApiPrivacyView & {
+     privacy_effects?: unknown;
+   };
+   const effects = isCanonicalPrivacyEffectRegistry(
+     privacyWithOptionalEffects.privacy_effects,
+   )
+     ? privacy.privacy_effects
+     : [];
+-  if (privacy.state === "inactive" && effects.length === 0) {
++  if (
++    privacy.state === "inactive" &&
++    Array.isArray(privacyWithOptionalEffects.privacy_effects) &&
++    privacyWithOptionalEffects.privacy_effects.length === 0
++  ) {
+     return [
+       {
+         label: t("privacyAccess.planeShieldMode"),
+         value: privacyStateLabel(privacy.state, t),
+       },
+       {
+         label: t("privacyAccess.planeTimer"),
+         value: formatTimestamp(locale, privacy.updated_at),
+       },
+     ];
+
+diff --git a/apps/admin/src/app.test.tsx b/apps/admin/src/app.test.tsx
+index 8dc40f1..fcdaf1f 100644
+--- a/apps/admin/src/app.test.tsx
++++ b/apps/admin/src/app.test.tsx
+@@ -250,21 +250,21 @@ function projectedPrivacyView(
+     deadline_at: null,
+     effect_id,
+     physically_verified_at: null,
+     privacy_generation: 42,
+     reason_code,
+     safe_message_id: reason_code,
+     state,
+     stop_requested_at: state === "acknowledged" ? "2026-09-21T09:00:01Z" : null,
+   });
+   return {
+-    edge_acknowledged: complete,
++    edge_acknowledged: true,
+     local_authority_closed: true,
+     missing_acknowledgements: complete ? [] : ["llm"],
+     privacy_effects: [
+       effect("p1.conversation_capture", p1Code, complete ? "acknowledged" : "unverified"),
+       effect("p2.tuntun_home_dispatch", "privacy_home_dispatch_not_installed"),
+       effect("p3.camera_outcomes", "privacy_camera_outcomes_not_installed"),
+       effect("p4.room_media_display", "privacy_room_media_not_installed"),
+       effect("p5.private_ai_desktop_robot", "privacy_private_ai_desktop_robot_not_installed"),
+       effect("p6.remote_plugin", "privacy_remote_plugin_not_installed"),
+       effect("shared_display_projection", "privacy_shared_display_not_installed"),
+@@ -2342,20 +2342,48 @@ describe("App", () => {
+ 
+   it("renders a legitimate inactive empty registry without missing-telemetry wording", () => {
+     render(<App initialManagementViews={privacyAccessViews()} />);
+     fireEvent.click(screen.getByRole("link", {name: "Privacy & access"}));
+ 
+     expect(screen.getAllByText("inactive").length).toBeGreaterThanOrEqual(1);
+     expect(screen.queryByText("Privacy effects unavailable - Core did not provide independent status.")).toBeNull();
+     expect(screen.queryByText("fail closed")).toBeNull();
+   });
+ 
++  it.each([
++    ["missing", undefined, true],
++    ["null", null, false],
++    ["non-array", "private malformed registry", false],
++    ["nonempty malformed", [{effect_id: "private malformed effect"}], false],
++  ] as const)(
++    "fails closed for an inactive %s effect registry",
++    (_name, privacyEffects, omitEffects) => {
++      const privacy = {
++        ...privacyAccessViews().privacy!,
++        ...(omitEffects ? {} : {privacy_effects: privacyEffects}),
++      } as unknown as ManagementViews["privacy"];
++      if (omitEffects) {
++        delete (privacy as unknown as {privacy_effects?: unknown}).privacy_effects;
++      }
++      render(
++        <App initialManagementViews={{...privacyAccessViews(), privacy}} />,
++      );
++      fireEvent.click(screen.getByRole("link", {name: "Privacy & access"}));
++
++      expect(screen.getByText(
++        "Privacy effects unavailable - Core did not provide independent status.",
++      )).toBeVisible();
++      expect(screen.getByText("fail closed")).toBeVisible();
++      expect(document.body.textContent).not.toContain("private malformed");
++    },
++  );
++
+   it("does not fetch Privacy before authentication", () => {
+     const read = vi.fn() as unknown as AdminClient["read"];
+     render(
+       <App
+         adminClient={{isAuthenticated: vi.fn(() => false), read}}
+         initialCapabilities={readOnlyCapabilities()}
+       />,
+     );
+     expect(read).not.toHaveBeenCalled();
+   });
+@@ -2389,21 +2417,21 @@ describe("App", () => {
+     await act(async () => firstPrivacy.resolve(projectedPrivacyView()));
+     expect(screen.getByRole("button", {name: "Activate Privacy Shield"})).toBeEnabled();
+     expect(screen.queryByRole("button", {name: "Shield already active"})).toBeNull();
+   });
+ 
+   it("requires known closed authority before enabling deactivation", async () => {
+     window.history.replaceState(null, "", "/#/privacy-access");
+     const failedPrivacy: ManagementViews["privacy"] = {
+       edge_acknowledged: false,
+       local_authority_closed: false,
+-      missing_acknowledgements: ["reachy"],
++      missing_acknowledgements: [],
+       privacy_effects: [],
+       state: "failed_local_authority",
+       updated_at: "2026-09-21T09:00:03Z",
+     };
+     const subscribeStatusEvents: NonNullable<AdminClient["subscribeStatusEvents"]> = (listener) => {
+       listener(freshStatus());
+       return () => undefined;
+     };
+     render(
+       <App
+

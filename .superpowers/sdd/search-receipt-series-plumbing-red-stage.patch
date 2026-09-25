@@ -1,0 +1,240 @@
+--- .superpowers/sdd/receipt-series-integration-before/search_status_owned.py	2026-09-24 10:38:22
++++ tests/fixtures/search_status_owned.py	2026-09-24 10:43:50
+@@ -77,7 +77,9 @@
+     }
+ 
+ 
+-async def _setting(database: Any, key: str, value: dict[str, Any], now: datetime) -> None:
++async def _setting(
++    database: Any, key: str, value: dict[str, Any], now: datetime, *, original_factory=None
++) -> None:
+     encoded, updated_at = canonical_mapping_bytes(value).decode(), utc_storage(now)
+ 
+     def write(tx: UnitOfWorkProtocol) -> None:
+@@ -88,7 +90,8 @@
+             (key, encoded, updated_at),
+         )
+ 
+-    async with database.factory() as original:
++    factory = database.factory if original_factory is None else original_factory
++    async with factory() as original:
+         await original.run_sync(write)
+         await original.commit()
+ 
+@@ -229,9 +232,9 @@
+     )
+ 
+ 
+-async def _commit_status(database, owner, permit, write) -> None:
++async def _commit_status(database, owner, permit, write, *, original_factory=None) -> None:
+     previous = _cursor(owner)
+-    original = database.factory()
++    original = (database.factory if original_factory is None else original_factory)()
+     try:
+         async with original:
+             owner.handoff.status_bind_transaction(owner.record, permit, original)
+@@ -248,9 +251,11 @@
+     assert original.transaction_outcome.exit_complete
+ 
+ 
+-async def start_deciding(database: Any, owner: _Owner) -> None:
++async def start_deciding(
++    database: Any, owner: _Owner, *, setup_factory=None, original_factory=None
++) -> None:
+     repository = owner.repository
+-    async with database.factory() as original:
++    async with (database.factory if setup_factory is None else setup_factory)() as original:
+         await original.run_sync(repository.install_legacy_index_in_uow)
+         await original.commit()
+     start = owner.handoff.status_start(owner.record)
+@@ -266,7 +271,7 @@
+             ownership=start,
+         )
+ 
+-    await _commit_status(database, owner, start, begin)
++    await _commit_status(database, owner, start, begin, original_factory=original_factory)
+     permit = owner.handoff.status_mutation(
+         owner.record, event="decision_entered", sources=_SourceIds()
+     )
+@@ -282,5 +287,5 @@
+             validation_entered=False,
+         )
+ 
+-    await _commit_status(database, owner, permit, decide)
++    await _commit_status(database, owner, permit, decide, original_factory=original_factory)
+     assert _cursor(owner)[1:] == (1, "deciding", False, False, _SourceIds())
+
+--- .superpowers/sdd/receipt-series-integration-before/test_search_status_budget_writes.py	2026-09-24 10:38:23
++++ tests/integration/search/test_search_status_budget_writes.py	2026-09-24 10:43:50
+@@ -183,11 +183,19 @@
+     return FakeClock(_NOW)
+ 
+ 
+-async def _ready(database: _Database, owner: _Owner) -> None:
++async def _ready(
++    database: _Database, owner: _Owner, *, setup_factory=None, original_factory=None
++) -> None:
+     await _setting(
+-        database, "provider.review.openai", _review(owner.clock.now()), owner.clock.now()
++        database,
++        "provider.review.openai",
++        _review(owner.clock.now()),
++        owner.clock.now(),
++        original_factory=setup_factory,
+     )
+-    await start_deciding(database, owner)
++    await start_deciding(
++        database, owner, setup_factory=setup_factory, original_factory=original_factory
++    )
+ 
+ 
+ def _request(owner: _Owner, *, category: str = "web_search", **changes: Any):
+
+--- .superpowers/sdd/receipt-series-integration-before/test_search_status_route_writes.py	2026-09-24 10:38:23
++++ tests/integration/search/test_search_status_route_writes.py	2026-09-24 10:43:29
+@@ -186,8 +186,8 @@
+     )
+ 
+ 
+-async def _reserved_route(database, owner):
+-    await _ready(database, owner)
++async def _reserved_route(database, owner, *, setup_factory=None, original_factory=None):
++    await _ready(database, owner, setup_factory=setup_factory, original_factory=original_factory)
+     request = _request(owner)
+     prepared, budget_permit, reservation_id = _prepare(owner, request)
+     reservation = await _reserve(owner, prepared, budget_permit)
+@@ -265,16 +265,16 @@
+     return permit
+ 
+ 
+-def _adapter(database, owner):
++def _adapter(database, owner, *, original_factory=None):
+     originals = []
+ 
+-    def original_factory():
+-        original = database.factory()
++    def factory():
++        original = (database.factory if original_factory is None else original_factory)()
+         originals.append(original)
+         return original
+ 
+     adapter = _SqlSearchRoutePersistence(
+-        uow_factory=original_factory,
++        uow_factory=factory,
+         routes=SqlSearchRouteAuthorizations(),
+         status=owner.status,
+         status_repository=owner.repository,
+
+--- .superpowers/sdd/receipt-series-integration-before/test_search_status_validation_transitions.py	2026-09-24 10:38:24
++++ tests/integration/search/test_search_status_validation_transitions.py	2026-09-24 10:43:50
+@@ -103,14 +103,17 @@
+                     )
+ 
+ 
+-async def _route(database, owner, *, consume=True):
+-    route = await _reserved_route(database, owner)
++async def _route(database, owner, *, consume=True, setup_factory=None, original_factory=None):
++    route = await _reserved_route(
++        database, owner, setup_factory=setup_factory, original_factory=original_factory
++    )
+     permit = _seal(owner, route)
+-    adapter, originals = _adapter(database, owner)
++    adapter, originals = _adapter(database, owner, original_factory=original_factory)
+     try:
+         await _persist(adapter, owner, route, permit)
+     finally:
+-        owner.originals.extend(originals)
++        if original_factory is None:
++            owner.originals.extend(originals)
+     plan = ControlledSearchPlannedBranch(
+         decision=WebModeDecision(
+             schema_version="1.0",
+@@ -127,7 +130,9 @@
+     assert owner.handoff.answer(route.turn_id, plan) is owner.record
+     claim = None
+     if consume:
+-        async with database.factory() as original:
++        async with (
++            database.factory if original_factory is None else original_factory
++        )() as original:
+             persisted, claim = await SqlSearchRouteAuthorizations().consume_for_adapter_in_uow(
+                 original, route.route_authorization_id, owner.clock.now()
+             )
+@@ -262,7 +267,9 @@
+     return result
+ 
+ 
+-async def _advance_accounting(database, owner, route, claim, stage="succeeded"):
++async def _advance_accounting(
++    database, owner, route, claim, stage="succeeded", *, original_factory=None
++):
+     if stage == "claim_begun":
+         return
+     if stage == "unsent_released":
+@@ -271,10 +278,11 @@
+     await owner.guard.mark_sent(route.budget_reservation_id, route.attempt_id)
+     if stage == "marked_sent":
+         return
++    factory = database.factory if original_factory is None else original_factory
+     calls = ProviderCallRepository(
+-        database.factory,
++        factory,
+         owner.clock,
+-        RedactionReceiptRepository(database.factory, owner.clock),
++        RedactionReceiptRepository(factory, owner.clock),
+         evidence=owner.evidence,
+     )
+     await calls.mark_network_invocation_starting(claim.provider_call_id)
+@@ -305,7 +313,7 @@
+     assert settlement.conservative_estimate_used is (outcome != "succeeded")
+ 
+ 
+-async def _validation_sources(database, owner, route):
++async def _validation_sources(database, owner, route, *, original_factory=None):
+     now = owner.clock.now()
+     evidence = owner.evidence
+ 
+@@ -335,7 +343,7 @@
+         )
+         return proof.provider_call_id, proof.cost_ledger_id
+ 
+-    async with database.factory() as original:
++    async with (database.factory if original_factory is None else original_factory)() as original:
+         call_id, ledger_id = await original.run_sync(read)
+         await original.rollback()
+     return _SourceIds(
+
+--- .superpowers/sdd/receipt-series-integration-before/test_search_status_receipt_signing.py	2026-09-24 10:38:25
++++ tests/integration/search/test_search_status_receipt_signing.py	2026-09-24 10:43:50
+@@ -88,16 +88,18 @@
+     )
+ 
+ 
+-async def _validated(database, owner):
+-    route, claim = await _route(database, owner)
++async def _validated(database, owner, *, setup_factory=None, original_factory=None):
++    route, claim = await _route(
++        database, owner, setup_factory=setup_factory, original_factory=original_factory
++    )
+     assert owner.record.phase == "ANSWERING" and owner.record.plan is None
+     owner.handoff.check(owner.record)
+     first = owner.handoff.status_mutation(
+         owner.record, event="first_pass_entered", sources=_cursor(owner)[5]
+     )
+     await _attempt(database, owner, first, phase="first_pass", validation=False)
+-    await _advance_accounting(database, owner, route, claim)
+-    sources = await _validation_sources(database, owner, route)
++    await _advance_accounting(database, owner, route, claim, original_factory=original_factory)
++    sources = await _validation_sources(database, owner, route, original_factory=original_factory)
+     validation = owner.handoff.status_mutation(
+         owner.record, event="validation_entered", sources=sources
+     )
+@@ -199,7 +201,7 @@
+     ]
+ 
+ 
+-async def _assert_bound(database, owner, permit, prepared, result):
++async def _assert_bound(database, owner, permit, prepared, result, *, original_factory=None):
+     expected = prepared.expected_receipt
+     assert canonical_bytes(result) == canonical_bytes(expected)
+     phase = "answered" if expected.decision_code == "answered_with_citations" else "rejected"

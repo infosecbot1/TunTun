@@ -1,0 +1,12 @@
+[
+  "tests/integration/storage/test_owner_overview_snapshots.py::test_real_household_totals_do_not_decrypt",
+  "tests/integration/storage/test_owner_overview_snapshots.py::test_foreign_subjects_are_excluded_and_zero_uuid_is_canonical",
+  "tests/integration/storage/test_owner_overview_snapshots.py::test_selector_returns_exact_detached_snapshot",
+  "tests/integration/storage/test_owner_overview_snapshots.py::test_subject_boundaries",
+  "tests/integration/storage/test_owner_overview_snapshots.py::test_seventeen_subjects_fail_closed",
+  "tests/integration/storage/test_owner_overview_snapshots.py::test_selector_rejects_dangling_operation_join",
+  "tests/integration/storage/test_owner_overview_snapshots.py::test_selector_excludes_fully_linked_foreign_operation_and_rejects_disagreement",
+  "tests/integration/storage/test_owner_overview_snapshots.py::test_corrupt_subject_metadata_fails_closed_and_restores_constraints",
+  "tests/integration/storage/test_owner_overview_snapshots.py::test_subject_projection_rejects_malformed_metadata",
+  "tests/integration/storage/test_owner_overview_snapshots.py::test_operation_projection_rejects_broken_bindings_and_state"
+]

@@ -1,0 +1,1796 @@
+diff --git a/apps/admin/src/api/client.ts b/apps/admin/src/api/client.ts
+index d3dedc7..cf2f31b 100644
+--- a/apps/admin/src/api/client.ts
++++ b/apps/admin/src/api/client.ts
+@@ -281,42 +281,45 @@ const MUTATION_PAYLOAD_SPECS = {
+   },
+   "POST /api/v1/profiles": {
+     required: ["desired_profile"],
+     optional: [],
+     fields: {desired_profile: "json_object"},
+   },
+   "PATCH /api/v1/profiles/{profile_id}": {
+     required: ["desired_profile"],
+     optional: [],
+     fields: {desired_profile: "json_object"},
+   },
+   "DELETE /api/v1/profiles/{profile_id}": {
+-    required: [],
++    required: ["exact_label"],
+     optional: [],
+-    fields: {},
++    fields: {exact_label: "exact_label"},
+   },
+   "POST /api/v1/profiles/{profile_id}/consents": {
+     required: ["desired_consent"],
+     optional: [],
+     fields: {desired_consent: "json_object"},
+   },
+   "DELETE /api/v1/profiles/{profile_id}/consents/{purpose}": {
+     required: ["desired_consent"],
+     optional: [],
+     fields: {desired_consent: "json_object"},
+   },
+   "POST /api/v1/profiles/{profile_id}/exports": {
+-    required: ["desired_export"],
++    required: ["exact_label", "desired_export"],
+     optional: [],
+-    fields: {desired_export: "json_object"},
++    fields: {
++      exact_label: "exact_label",
++      desired_export: "profile_export",
++    },
+   },
+   "POST /api/v1/identity/enrollments": {
+     required: ["profile_id", "modality"],
+     optional: ["reenrollment_days"],
+     fields: {
+       profile_id: "uuid",
+       modality: "token",
+       reenrollment_days: "reenrollment_days",
+     },
+   },
+   "DELETE /api/v1/identity/enrollments/{enrollment_id}": {
+     required: [],
+@@ -635,29 +638,31 @@ type QueryParameterSpec = Readonly<
+     | Readonly<{kind: "list"; maximumItems: number; itemMaximumLength: number}>
+     | Readonly<{kind: "limit"; minimum: number; maximum: number}>
+     | Readonly<{kind: Exclude<QueryScalarKind, "limit">; maximumLength?: number}>
+   >
+ >;
+ type BodyFieldRule =
+   | "audit_handle"
+   | "backup_handle"
+   | "bounded_text"
+   | "budget_hard_limit"
+   | "confirmation"
+   | "date_time"
++  | "exact_label"
+   | "json_object"
+   | "memory_handle"
+   | "owner_credential_capability"
+   | "pin"
+   | "privacy_activation_reason"
++  | "profile_export"
+   | "reenrollment_days"
+   | "token"
+   | "uuid";
+ type BodySpec = Readonly<{
+   required: readonly string[];
+   optional: readonly string[];
+   fields: Readonly<Record<string, BodyFieldRule>>;
+ }>;
+ type RegisteredReadPath = (typeof OWNER_JSON_GET_PATHS)[number];
+ type RegisteredRawPath = (typeof OWNER_RAW_GET_PATHS)[number];
+ type RegisteredStepUpPath = (typeof STEP_UP_PROTOCOL_PATHS)[number];
+ type RegisteredLoginPath =
+@@ -2005,24 +2010,37 @@ function requireBodyField(rule: BodyFieldRule, key: string, value: unknown): voi
+   if (rule === "uuid") {
+     if (typeof value !== "string" || !UUID_VALUE.test(value)) {
+       throw new TuntunClientProtocolError(`request body field is invalid: ${key}`);
+     }
+     return;
+   }
+   if (rule === "json_object") {
+     if (!isPlainObject(value)) {
+       throw new TuntunClientProtocolError(`request body field is invalid: ${key}`);
+     }
+     return;
+   }
++  if (rule === "profile_export") {
++    if (
++      !isPlainObject(value) ||
++      Object.keys(value).length !== 2 ||
++      !hasOwn(value, "format") ||
++      !hasOwn(value, "scope") ||
++      value.format !== "ttbk" ||
++      value.scope !== "whole_profile"
++    ) {
++      throw new TuntunClientProtocolError(`request body field is invalid: ${key}`);
++    }
++    return;
++  }
+   if (rule === "owner_credential_capability") {
+     if (!OWNER_CREDENTIAL_CAPABILITIES.has(value)) {
+       throw new TuntunClientProtocolError(`request body field is invalid: ${key}`);
+     }
+     return;
+   }
+   if (rule === "confirmation") {
+     if (value !== "confirm") {
+       throw new TuntunClientProtocolError(`request body field is invalid: ${key}`);
+     }
+     return;
+   }
+@@ -2103,24 +2121,35 @@ function requireBodyField(rule: BodyFieldRule, key: string, value: unknown): voi
+   }
+   if (rule === "bounded_text") {
+     if (
+       typeof value !== "string" ||
+       value.length === 0 ||
+       value.length > 512 ||
+       containsControlCharacter(value)
+     ) {
+       throw new TuntunClientProtocolError(`request body field is invalid: ${key}`);
+     }
+     return;
+   }
++  if (rule === "exact_label") {
++    if (
++      typeof value !== "string" ||
++      [...value].length === 0 ||
++      [...value].length > 128 ||
++      /[\u0000-\u001f\u007f-\u009f\ud800-\udfff]/u.test(value)
++    ) {
++      throw new TuntunClientProtocolError(`request body field is invalid: ${key}`);
++    }
++    return;
++  }
+   if (rule === "token") {
+     if (
+       typeof value !== "string" ||
+       value.length === 0 ||
+       value.length > 128 ||
+       containsControlCharacter(value)
+     ) {
+       throw new TuntunClientProtocolError(`request body field is invalid: ${key}`);
+     }
+     return;
+   }
+   if (rule === "privacy_activation_reason") {
+diff --git a/apps/admin/src/api/generated/admin-v1.ts b/apps/admin/src/api/generated/admin-v1.ts
+index 40e79fc..b4a50ae 100644
+--- a/apps/admin/src/api/generated/admin-v1.ts
++++ b/apps/admin/src/api/generated/admin-v1.ts
+@@ -1181,25 +1181,25 @@ export interface components {
+              * @enum {string}
+              */
+             action_name: "consent.grant" | "consent.revoke";
+             /**
+              * Subject Id
+              * Format: uuid
+              */
+             subject_id: string;
+             /**
+              * Purpose
+              * @enum {string}
+              */
+-            purpose: "face" | "voice" | "personalization" | "cloud_stt" | "cloud_reasoning" | "cloud_tts" | "web_search" | "child_durable_memory_v1";
++            purpose: "face" | "voice" | "personalization" | "cloud_stt" | "cloud_reasoning" | "cloud_tts" | "web_search" | "child_durable_memory_v1" | "private_beta_child_trial";
+             /** Expected Latest Receipt Id */
+             expected_latest_receipt_id: string | null;
+             /**
+              * Guardian Generation
+              * @default null
+              */
+             guardian_generation: number | null;
+             /** Policy Version */
+             policy_version: string;
+             /** Disclosure Version */
+             disclosure_version: string;
+             $defs: {
+@@ -2712,25 +2712,25 @@ export interface components {
+                      * @enum {string}
+                      */
+                     action_name: "consent.grant" | "consent.revoke";
+                     /**
+                      * Subject Id
+                      * Format: uuid
+                      */
+                     subject_id: string;
+                     /**
+                      * Purpose
+                      * @enum {string}
+                      */
+-                    purpose: "face" | "voice" | "personalization" | "cloud_stt" | "cloud_reasoning" | "cloud_tts" | "web_search" | "child_durable_memory_v1";
++                    purpose: "face" | "voice" | "personalization" | "cloud_stt" | "cloud_reasoning" | "cloud_tts" | "web_search" | "child_durable_memory_v1" | "private_beta_child_trial";
+                     /** Expected Latest Receipt Id */
+                     expected_latest_receipt_id: string | null;
+                     /**
+                      * Guardian Generation
+                      * @default null
+                      */
+                     guardian_generation: number | null;
+                     /** Policy Version */
+                     policy_version: string;
+                     /** Disclosure Version */
+                     disclosure_version: string;
+                 };
+@@ -6976,25 +6976,25 @@ export interface components {
+                      * @enum {string}
+                      */
+                     action_name: "consent.grant" | "consent.revoke";
+                     /**
+                      * Subject Id
+                      * Format: uuid
+                      */
+                     subject_id: string;
+                     /**
+                      * Purpose
+                      * @enum {string}
+                      */
+-                    purpose: "face" | "voice" | "personalization" | "cloud_stt" | "cloud_reasoning" | "cloud_tts" | "web_search" | "child_durable_memory_v1";
++                    purpose: "face" | "voice" | "personalization" | "cloud_stt" | "cloud_reasoning" | "cloud_tts" | "web_search" | "child_durable_memory_v1" | "private_beta_child_trial";
+                     /** Expected Latest Receipt Id */
+                     expected_latest_receipt_id: string | null;
+                     /**
+                      * Guardian Generation
+                      * @default null
+                      */
+                     guardian_generation: number | null;
+                     /** Policy Version */
+                     policy_version: string;
+                     /** Disclosure Version */
+                     disclosure_version: string;
+                 };
+@@ -11044,33 +11044,42 @@ export interface components {
+         /** BudgetPatchRequest */
+         "tuntun_core.api.dtos.BudgetPatchRequest": {
+             /**
+              * Idempotency Key
+              * Format: uuid
+              */
+             idempotency_key: string;
+             /** Step Up Grant Id */
+             step_up_grant_id: string | null;
+             /** Hard Limit Micros Sgd */
+             hard_limit_micros_sgd: number;
+         };
++        /** ExactLabelMutationRequest */
++        "tuntun_core.api.dtos.ExactLabelMutationRequest": {
++            /**
++             * Idempotency Key
++             * Format: uuid
++             */
++            idempotency_key: string;
++            /** Step Up Grant Id */
++            step_up_grant_id: string | null;
++            /** Exact Label */
++            exact_label: string;
++        };
+         /** OneTimeDownloadView */
+         "tuntun_core.api.dtos.OneTimeDownloadView": {
+             /** One Time Token */
+             one_time_token: string;
+-            /**
+-             * Expires In Seconds
+-             * @constant
+-             */
+-            expires_in_seconds: 60;
++            /** Expires In Seconds */
++            expires_in_seconds: number;
+         };
+         /** PrivacyActivateRequest */
+         "tuntun_core.api.dtos.PrivacyActivateRequest": {
+             /**
+              * Idempotency Key
+              * Format: uuid
+              */
+             idempotency_key: string;
+             /** Step Up Grant Id */
+             step_up_grant_id: null;
+             /**
+              * Reason Code
+@@ -11088,24 +11097,26 @@ export interface components {
+             /** Step Up Grant Id */
+             step_up_grant_id: string | null;
+         };
+         /** ProfileDeleteRequest */
+         "tuntun_core.api.dtos.ProfileDeleteRequest": {
+             /**
+              * Idempotency Key
+              * Format: uuid
+              */
+             idempotency_key: string;
+             /** Step Up Grant Id */
+             step_up_grant_id: string | null;
++            /** Exact Label */
++            exact_label: string;
+         };
+         /** StepUpGrantView */
+         "tuntun_core.api.dtos.StepUpGrantView": {
+             /**
+              * Step Up Grant Id
+              * Format: uuid
+              */
+             step_up_grant_id: string;
+             /**
+              * Expires At
+              * Format: date-time
+              */
+@@ -13440,25 +13451,25 @@ export interface components {
+         "tuntun_core.api.profile_consent_dtos.ConsentGrantFields": {
+             purpose: components["schemas"]["tuntun_core.api.profile_consent_dtos.ConsentGrantFields"]["$defs"]["ConsentPurpose"];
+             /**
+              * Disclosure Acknowledged
+              * @constant
+              */
+             disclosure_acknowledged: true;
+             $defs: {
+                 /**
+                  * ConsentPurpose
+                  * @enum {string}
+                  */
+-                ConsentPurpose: "face" | "voice" | "personalization" | "cloud_stt" | "cloud_reasoning" | "cloud_tts" | "web_search" | "child_durable_memory_v1";
++                ConsentPurpose: "face" | "voice" | "personalization" | "cloud_stt" | "cloud_reasoning" | "cloud_tts" | "web_search" | "child_durable_memory_v1" | "private_beta_child_trial";
+             };
+         };
+         /** ConsentGrantRequest */
+         "tuntun_core.api.profile_consent_dtos.ConsentGrantRequest": {
+             /**
+              * Idempotency Key
+              * Format: uuid
+              */
+             idempotency_key: string;
+             /** Step Up Grant Id */
+             step_up_grant_id: string | null;
+             desired_consent: components["schemas"]["tuntun_core.api.profile_consent_dtos.ConsentGrantRequest"]["$defs"]["ConsentGrantFields"];
+@@ -13467,45 +13478,45 @@ export interface components {
+                 ConsentGrantFields: {
+                     purpose: components["schemas"]["tuntun_core.api.profile_consent_dtos.ConsentGrantRequest"]["$defs"]["ConsentPurpose"];
+                     /**
+                      * Disclosure Acknowledged
+                      * @constant
+                      */
+                     disclosure_acknowledged: true;
+                 };
+                 /**
+                  * ConsentPurpose
+                  * @enum {string}
+                  */
+-                ConsentPurpose: "face" | "voice" | "personalization" | "cloud_stt" | "cloud_reasoning" | "cloud_tts" | "web_search" | "child_durable_memory_v1";
++                ConsentPurpose: "face" | "voice" | "personalization" | "cloud_stt" | "cloud_reasoning" | "cloud_tts" | "web_search" | "child_durable_memory_v1" | "private_beta_child_trial";
+             };
+         };
+         /** ConsentListView */
+         "tuntun_core.api.profile_consent_dtos.ConsentListView": {
+             /**
+              * Profile Id
+              * Format: uuid
+              */
+             profile_id: string;
+             /**
+              * Consents
+              * @default []
+              */
+             consents: components["schemas"]["tuntun_core.api.profile_consent_dtos.ConsentListView"]["$defs"]["ConsentView"][];
+             $defs: {
+                 /**
+                  * ConsentPurpose
+                  * @enum {string}
+                  */
+-                ConsentPurpose: "face" | "voice" | "personalization" | "cloud_stt" | "cloud_reasoning" | "cloud_tts" | "web_search" | "child_durable_memory_v1";
++                ConsentPurpose: "face" | "voice" | "personalization" | "cloud_stt" | "cloud_reasoning" | "cloud_tts" | "web_search" | "child_durable_memory_v1" | "private_beta_child_trial";
+                 /** @enum {string} */
+                 ConsentState: "granted" | "revoked" | "expired" | "missing";
+                 /** ConsentView */
+                 ConsentView: {
+                     purpose: components["schemas"]["tuntun_core.api.profile_consent_dtos.ConsentListView"]["$defs"]["ConsentPurpose"];
+                     state: components["schemas"]["tuntun_core.api.profile_consent_dtos.ConsentListView"]["$defs"]["ConsentState"];
+                     display_text: components["schemas"]["tuntun_core.api.profile_consent_dtos.ConsentListView"]["$defs"]["DisplayText"];
+                     /**
+                      * Granted At
+                      * @default null
+                      */
+                     granted_at: string | null;
+@@ -13537,25 +13548,25 @@ export interface components {
+             /**
+              * Expires At
+              * @default null
+              */
+             expires_at: string | null;
+             $defs: {
+                 /** @enum {string} */
+                 ConsentDecision: "granted" | "revoked";
+                 /**
+                  * ConsentPurpose
+                  * @enum {string}
+                  */
+-                ConsentPurpose: "face" | "voice" | "personalization" | "cloud_stt" | "cloud_reasoning" | "cloud_tts" | "web_search" | "child_durable_memory_v1";
++                ConsentPurpose: "face" | "voice" | "personalization" | "cloud_stt" | "cloud_reasoning" | "cloud_tts" | "web_search" | "child_durable_memory_v1" | "private_beta_child_trial";
+                 /** @enum {string} */
+                 ConsentState: "granted" | "revoked" | "expired" | "missing";
+                 DisplayText: string;
+             };
+         };
+         /** ConsentRevokeFields */
+         "tuntun_core.api.profile_consent_dtos.ConsentRevokeFields": {
+             /**
+              * Revoked
+              * @constant
+              */
+             revoked: true;
+@@ -13597,25 +13608,25 @@ export interface components {
+              */
+             expires_at: string | null;
+             /**
+              * Updated At
+              * Format: date-time
+              */
+             updated_at: string;
+             $defs: {
+                 /**
+                  * ConsentPurpose
+                  * @enum {string}
+                  */
+-                ConsentPurpose: "face" | "voice" | "personalization" | "cloud_stt" | "cloud_reasoning" | "cloud_tts" | "web_search" | "child_durable_memory_v1";
++                ConsentPurpose: "face" | "voice" | "personalization" | "cloud_stt" | "cloud_reasoning" | "cloud_tts" | "web_search" | "child_durable_memory_v1" | "private_beta_child_trial";
+                 /** @enum {string} */
+                 ConsentState: "granted" | "revoked" | "expired" | "missing";
+                 DisplayText: string;
+             };
+         };
+         /** OverviewView */
+         "tuntun_core.api.profile_consent_dtos.OverviewView": {
+             /**
+              * Generated At
+              * Format: date-time
+              */
+             generated_at: string;
+@@ -13659,49 +13670,51 @@ export interface components {
+                 ProfileCreateFields: {
+                     profile_class: components["schemas"]["tuntun_core.api.profile_consent_dtos.ProfileCreateRequest"]["$defs"]["CreatableProfileClass"];
+                     display_label: components["schemas"]["tuntun_core.api.profile_consent_dtos.ProfileCreateRequest"]["$defs"]["DisplayLabel"];
+                 };
+             };
+         };
+         /** ProfileExportFields */
+         "tuntun_core.api.profile_consent_dtos.ProfileExportFields": {
+             format: components["schemas"]["tuntun_core.api.profile_consent_dtos.ProfileExportFields"]["$defs"]["ProfileExportFormat"];
+             scope: components["schemas"]["tuntun_core.api.profile_consent_dtos.ProfileExportFields"]["$defs"]["ProfileExportScope"];
+             $defs: {
+                 /** @constant */
+-                ProfileExportFormat: "json";
+-                /** @enum {string} */
+-                ProfileExportScope: "profile_metadata" | "profile_and_consent_status";
++                ProfileExportFormat: "ttbk";
++                /** @constant */
++                ProfileExportScope: "whole_profile";
+             };
+         };
+         /** ProfileExportRequest */
+         "tuntun_core.api.profile_consent_dtos.ProfileExportRequest": {
+             /**
+              * Idempotency Key
+              * Format: uuid
+              */
+             idempotency_key: string;
+             /** Step Up Grant Id */
+             step_up_grant_id: string | null;
++            /** Exact Label */
++            exact_label: string;
+             desired_export: components["schemas"]["tuntun_core.api.profile_consent_dtos.ProfileExportRequest"]["$defs"]["ProfileExportFields"];
+             $defs: {
+                 /** ProfileExportFields */
+                 ProfileExportFields: {
+                     format: components["schemas"]["tuntun_core.api.profile_consent_dtos.ProfileExportRequest"]["$defs"]["ProfileExportFormat"];
+                     scope: components["schemas"]["tuntun_core.api.profile_consent_dtos.ProfileExportRequest"]["$defs"]["ProfileExportScope"];
+                 };
+                 /** @constant */
+-                ProfileExportFormat: "json";
+-                /** @enum {string} */
+-                ProfileExportScope: "profile_metadata" | "profile_and_consent_status";
++                ProfileExportFormat: "ttbk";
++                /** @constant */
++                ProfileExportScope: "whole_profile";
+             };
+         };
+         /** ProfileFilter */
+         "tuntun_core.api.profile_consent_dtos.ProfileFilter": {
+             /** @default null */
+             profile_class: components["schemas"]["tuntun_core.api.profile_consent_dtos.ProfileFilter"]["$defs"]["ProfileClass"] | null;
+             /**
+              * Active
+              * @default null
+              */
+             active: boolean | null;
+             /**
+@@ -14528,25 +14541,25 @@ export interface components {
+              * @enum {string}
+              */
+             action_name: "consent.grant" | "consent.revoke";
+             /**
+              * Subject Id
+              * Format: uuid
+              */
+             subject_id: string;
+             /**
+              * Purpose
+              * @enum {string}
+              */
+-            purpose: "face" | "voice" | "personalization" | "cloud_stt" | "cloud_reasoning" | "cloud_tts" | "web_search" | "child_durable_memory_v1";
++            purpose: "face" | "voice" | "personalization" | "cloud_stt" | "cloud_reasoning" | "cloud_tts" | "web_search" | "child_durable_memory_v1" | "private_beta_child_trial";
+             /** Expected Latest Receipt Id */
+             expected_latest_receipt_id: string | null;
+             /**
+              * Guardian Generation
+              * @default null
+              */
+             guardian_generation: number | null;
+             /** Policy Version */
+             policy_version: string;
+             /** Disclosure Version */
+             disclosure_version: string;
+         };
+@@ -15789,25 +15802,25 @@ export interface components {
+              * @enum {string}
+              */
+             action_name: "consent.grant" | "consent.revoke";
+             /**
+              * Subject Id
+              * Format: uuid
+              */
+             subject_id: string;
+             /**
+              * Purpose
+              * @enum {string}
+              */
+-            purpose: "face" | "voice" | "personalization" | "cloud_stt" | "cloud_reasoning" | "cloud_tts" | "web_search" | "child_durable_memory_v1";
++            purpose: "face" | "voice" | "personalization" | "cloud_stt" | "cloud_reasoning" | "cloud_tts" | "web_search" | "child_durable_memory_v1" | "private_beta_child_trial";
+             /** Expected Latest Receipt Id */
+             expected_latest_receipt_id: string | null;
+             /**
+              * Guardian Generation
+              * @default null
+              */
+             guardian_generation: number | null;
+             /** Policy Version */
+             policy_version: string;
+             /** Disclosure Version */
+             disclosure_version: string;
+         };
+diff --git a/apps/core/src/tuntun_core/api/dtos.py b/apps/core/src/tuntun_core/api/dtos.py
+index ac7d436..b1d44b6 100644
+--- a/apps/core/src/tuntun_core/api/dtos.py
++++ b/apps/core/src/tuntun_core/api/dtos.py
+@@ -1,110 +1,168 @@
+ from __future__ import annotations
+ 
+-from typing import Annotated, Final, Literal
++from collections.abc import Mapping
++from typing import Annotated, Any, Final, Literal
+ from uuid import UUID
+ 
+-from pydantic import AwareDatetime, Field
++from pydantic import AwareDatetime, Field, ValidationInfo, field_validator, model_validator
+ from tuntun_contracts.base import ContractModel
+ 
+ type StepUpRequiredAssurance = Literal[
+     "confirmed",
+     "pin_verified",
+     "passkey_verified",
+     "recovery_verified",
+ ]
+ 
+ BUDGET_SOFT_LIMIT_MICROS_SGD: Final = 100_000_000
+ BUDGET_HARD_LIMIT_MICROS_SGD: Final = 150_000_000
+ ONE_TIME_DOWNLOAD_TOKEN_PATTERN: Final = r"^[A-Za-z0-9_-]+$"
++_EXACT_LABEL_PATTERN: Final = r"^[^\x00-\x1f\x7f-\x9f]+$"
+ 
+ 
+ class OwnerApiModel(ContractModel):
+     """Base class for owner-console wire DTOs."""
+ 
+ 
+ class BoundMutationRequest(OwnerApiModel):
+     idempotency_key: UUID
+     step_up_grant_id: UUID | None
+ 
+ 
++class ExactLabelMutationRequest(BoundMutationRequest):
++    exact_label: Annotated[
++        str,
++        Field(strict=True, min_length=1, max_length=128, pattern=_EXACT_LABEL_PATTERN),
++    ]
++
++    @model_validator(mode="before")
++    @classmethod
++    def normalize_and_validate_contract_value(
++        cls,
++        value: Any,
++        info: ValidationInfo,
++    ) -> Any:
++        if not isinstance(value, Mapping) or "exact_label" not in value:
++            return super().normalize_and_validate_contract_value(value, info)
++        raw_exact_label = value["exact_label"]
++        normalized_input = dict(value)
++        del normalized_input["exact_label"]
++        normalized = super().normalize_and_validate_contract_value(normalized_input, info)
++        if not isinstance(normalized, Mapping):
++            return normalized
++        result = dict(normalized)
++        result["exact_label"] = raw_exact_label
++        return result
++
++    @field_validator("exact_label")
++    @classmethod
++    def exact_label_is_utf8_encodable(cls, value: str) -> str:
++        try:
++            value.encode("utf-8")
++        except UnicodeEncodeError as error:
++            raise ValueError("exact_label must be UTF-8 encodable") from error
++        return value
++
++
+ class PreemptivePrivacyMutationRequest(OwnerApiModel):
+     idempotency_key: UUID
+     step_up_grant_id: None
+ 
+ 
+ class PrivacyActivateRequest(PreemptivePrivacyMutationRequest):
+     reason_code: Literal["owner_console", "suspected_exposure"]
+ 
+ 
+ class PrivacyDeactivateRequest(BoundMutationRequest):
+     pass
+ 
+ 
+ class BudgetPatchRequest(BoundMutationRequest):
+     hard_limit_micros_sgd: Annotated[
+         int,
+         Field(ge=BUDGET_SOFT_LIMIT_MICROS_SGD, le=BUDGET_HARD_LIMIT_MICROS_SGD),
+     ]
+ 
+ 
+-class ProfileDeleteRequest(BoundMutationRequest):
++class ProfileDeleteRequest(ExactLabelMutationRequest):
+     pass
+ 
+ 
+ class StepUpRequiredView(OwnerApiModel):
+     code: Literal["step_up_required"]
+     prepared_mutation_id: UUID
+     idempotency_key: UUID
+     required_assurance: StepUpRequiredAssurance
+     display_text: Annotated[str, Field(min_length=1, max_length=256)]
+ 
++    @model_validator(mode="before")
++    @classmethod
++    def normalize_and_validate_contract_value(
++        cls,
++        value: Any,
++        info: ValidationInfo,
++    ) -> Any:
++        if not isinstance(value, Mapping) or "display_text" not in value:
++            return super().normalize_and_validate_contract_value(value, info)
++        raw_display_text = value["display_text"]
++        normalized_input = dict(value)
++        del normalized_input["display_text"]
++        normalized = super().normalize_and_validate_contract_value(normalized_input, info)
++        if not isinstance(normalized, Mapping):
++            return normalized
++        result = dict(normalized)
++        result["display_text"] = raw_display_text
++        return result
++
+ 
+ class StepUpGrantView(OwnerApiModel):
+     step_up_grant_id: UUID
+     expires_at: AwareDatetime
+ 
+ 
+ class AcceptedOperationView(OwnerApiModel):
+     operation_id: UUID
+     state: Literal["accepted", "pending", "external_pending", "executed"]
+ 
+ 
+ class OneTimeDownloadView(OwnerApiModel):
+     one_time_token: Annotated[
+         str,
+         Field(min_length=32, max_length=512, pattern=ONE_TIME_DOWNLOAD_TOKEN_PATTERN),
+     ]
+-    expires_in_seconds: Literal[60]
++    expires_in_seconds: Annotated[int, Field(strict=True, ge=1, le=60)]
+ 
+ 
+ DOMAIN_MUTATION_REQUEST_MODELS: Final[tuple[type[OwnerApiModel], ...]] = (
+     BoundMutationRequest,
+     BudgetPatchRequest,
++    ExactLabelMutationRequest,
+     PrivacyActivateRequest,
+     PrivacyDeactivateRequest,
+     ProfileDeleteRequest,
+ )
+ 
+ PREEMPTIVE_PRIVACY_REQUEST_MODELS: Final[tuple[type[PreemptivePrivacyMutationRequest], ...]] = (
+     PrivacyActivateRequest,
+ )
+ 
+ __all__ = (
+     "AcceptedOperationView",
+     "BUDGET_HARD_LIMIT_MICROS_SGD",
+     "BUDGET_SOFT_LIMIT_MICROS_SGD",
+     "BoundMutationRequest",
+     "BudgetPatchRequest",
+     "DOMAIN_MUTATION_REQUEST_MODELS",
++    "ExactLabelMutationRequest",
+     "ONE_TIME_DOWNLOAD_TOKEN_PATTERN",
+     "OneTimeDownloadView",
+     "OwnerApiModel",
+     "PREEMPTIVE_PRIVACY_REQUEST_MODELS",
+     "PreemptivePrivacyMutationRequest",
+     "PrivacyActivateRequest",
+     "PrivacyDeactivateRequest",
+     "ProfileDeleteRequest",
+     "StepUpGrantView",
+     "StepUpRequiredAssurance",
+     "StepUpRequiredView",
+ )
+diff --git a/apps/core/src/tuntun_core/api/profile_consent_dtos.py b/apps/core/src/tuntun_core/api/profile_consent_dtos.py
+index 65f545b..ea7b488 100644
+--- a/apps/core/src/tuntun_core/api/profile_consent_dtos.py
++++ b/apps/core/src/tuntun_core/api/profile_consent_dtos.py
+@@ -1,36 +1,37 @@
+ from __future__ import annotations
+ 
+ from typing import Annotated, Final, Literal
+ from uuid import UUID
+ 
+ from pydantic import AwareDatetime, Field, model_validator
+ from tuntun_core.api.dtos import (
+     AcceptedOperationView,
+     BoundMutationRequest,
++    ExactLabelMutationRequest,
+     OneTimeDownloadView,
+     OwnerApiModel,
+     ProfileDeleteRequest,
+ )
+ from tuntun_core.domain.profile import ConsentPurpose, ProfileClass
+ 
+ _NO_CONTROL_CHARS_PATTERN: Final = r"^[^\x00-\x1f\x7f]+$"
+ _OPAQUE_CURSOR_PATTERN: Final = r"^[A-Za-z0-9_-]+$"
+ 
+ type ConsentDecision = Literal["granted", "revoked"]
+ type ConsentHealth = Literal["ok", "needs_attention", "unavailable"]
+ type ConsentState = Literal["granted", "revoked", "expired", "missing"]
+ type CreatableProfileClass = Literal[ProfileClass.ADULT, ProfileClass.K2, ProfileClass.N1]
+-type ProfileExportFormat = Literal["json"]
+-type ProfileExportScope = Literal["profile_metadata", "profile_and_consent_status"]
++type ProfileExportFormat = Literal["ttbk"]
++type ProfileExportScope = Literal["whole_profile"]
+ type StatusEventKind = Literal[
+     "overview_changed",
+     "operation_state_changed",
+     "profile_created",
+     "profile_deleted",
+     "profile_export_ready",
+     "profile_updated",
+     "consent_granted",
+     "consent_revoked",
+     "approval_state_changed",
+     "budget_changed",
+     "provider_review_changed",
+@@ -88,25 +89,25 @@ class ProfileCreateRequest(BoundMutationRequest):
+ class ProfilePatchRequest(BoundMutationRequest):
+     desired_profile: ProfilePatchFields
+ 
+ 
+ class ConsentGrantRequest(BoundMutationRequest):
+     desired_consent: ConsentGrantFields
+ 
+ 
+ class ConsentRevokeRequest(BoundMutationRequest):
+     desired_consent: ConsentRevokeFields
+ 
+ 
+-class ProfileExportRequest(BoundMutationRequest):
++class ProfileExportRequest(ExactLabelMutationRequest):
+     desired_export: ProfileExportFields
+ 
+ 
+ class OverviewView(OwnerApiModel):
+     generated_at: AwareDatetime
+     profile_count: Annotated[int, Field(ge=0, le=16)]
+     active_profile_count: Annotated[int, Field(ge=0, le=16)]
+     consent_health: ConsentHealth
+     pending_operation_count: Annotated[int, Field(ge=0, le=128)]
+ 
+     @model_validator(mode="after")
+     def active_profile_count_cannot_exceed_total(self) -> OverviewView:
+@@ -203,24 +204,25 @@ PROFILE_CONSENT_SUPPORTING_DTO_MODELS: Final[tuple[type[OwnerApiModel], ...]] =
+     ProfileCreateFields,
+     ProfilePatchFields,
+     ConsentGrantFields,
+     ConsentRevokeFields,
+     ProfileExportFields,
+     ConsentView,
+     ProfileSummaryView,
+ )
+ 
+ PROFILE_CONSENT_SHARED_BASE_MODELS: Final[tuple[type[OwnerApiModel], ...]] = (
+     OwnerApiModel,
+     BoundMutationRequest,
++    ExactLabelMutationRequest,
+ )
+ 
+ PROFILE_CONSENT_DOMAIN_MUTATION_REQUEST_MODELS: Final[tuple[type[BoundMutationRequest], ...]] = (
+     ProfileCreateRequest,
+     ProfilePatchRequest,
+     ProfileDeleteRequest,
+     ConsentGrantRequest,
+     ConsentRevokeRequest,
+     ProfileExportRequest,
+ )
+ 
+ PROFILE_CONSENT_OWNER_DTO_MODELS: Final[tuple[type[OwnerApiModel], ...]] = (
+@@ -235,24 +237,25 @@ __all__ = (
+     "ConsentGrantRequest",
+     "ConsentHealth",
+     "ConsentListView",
+     "ConsentPurpose",
+     "ConsentReceiptView",
+     "ConsentRevokeFields",
+     "ConsentRevokeRequest",
+     "ConsentState",
+     "ConsentView",
+     "CreatableProfileClass",
+     "DisplayLabel",
+     "DisplayText",
++    "ExactLabelMutationRequest",
+     "OneTimeDownloadView",
+     "OpaquePageCursor",
+     "OwnerApiModel",
+     "OverviewView",
+     "PROFILE_CONSENT_DOMAIN_MUTATION_REQUEST_MODELS",
+     "PROFILE_CONSENT_OWNER_DTO_MODELS",
+     "PROFILE_CONSENT_ROUTE_DTO_MODELS",
+     "PROFILE_CONSENT_SHARED_BASE_MODELS",
+     "PROFILE_CONSENT_SUPPORTING_DTO_MODELS",
+     "ProfileClass",
+     "ProfileCreateFields",
+     "ProfileCreateRequest",
+diff --git a/packages/contracts/openapi/admin-v1.yaml b/packages/contracts/openapi/admin-v1.yaml
+index 3513192..691c892 100644
+--- a/packages/contracts/openapi/admin-v1.yaml
++++ b/packages/contracts/openapi/admin-v1.yaml
+@@ -2568,24 +2568,25 @@ components:
+           title: Subject Id
+           type: string
+         purpose:
+           enum:
+           - face
+           - voice
+           - personalization
+           - cloud_stt
+           - cloud_reasoning
+           - cloud_tts
+           - web_search
+           - child_durable_memory_v1
++          - private_beta_child_trial
+           title: Purpose
+           type: string
+         expected_latest_receipt_id:
+           anyOf:
+           - format: uuid
+             type: string
+           - type: 'null'
+           title: Expected Latest Receipt Id
+         guardian_generation:
+           anyOf:
+           - minimum: 1
+             type: integer
+@@ -5086,24 +5087,25 @@ components:
+               title: Subject Id
+               type: string
+             purpose:
+               enum:
+               - face
+               - voice
+               - personalization
+               - cloud_stt
+               - cloud_reasoning
+               - cloud_tts
+               - web_search
+               - child_durable_memory_v1
++              - private_beta_child_trial
+               title: Purpose
+               type: string
+             expected_latest_receipt_id:
+               anyOf:
+               - format: uuid
+                 type: string
+               - type: 'null'
+               title: Expected Latest Receipt Id
+             guardian_generation:
+               anyOf:
+               - minimum: 1
+                 type: integer
+@@ -12663,24 +12665,25 @@ components:
+               title: Subject Id
+               type: string
+             purpose:
+               enum:
+               - face
+               - voice
+               - personalization
+               - cloud_stt
+               - cloud_reasoning
+               - cloud_tts
+               - web_search
+               - child_durable_memory_v1
++              - private_beta_child_trial
+               title: Purpose
+               type: string
+             expected_latest_receipt_id:
+               anyOf:
+               - format: uuid
+                 type: string
+               - type: 'null'
+               title: Expected Latest Receipt Id
+             guardian_generation:
+               anyOf:
+               - minimum: 1
+                 type: integer
+@@ -19724,35 +19727,61 @@ components:
+           title: Step Up Grant Id
+         hard_limit_micros_sgd:
+           maximum: 150000000
+           minimum: 100000000
+           title: Hard Limit Micros Sgd
+           type: integer
+       required:
+       - idempotency_key
+       - step_up_grant_id
+       - hard_limit_micros_sgd
+       title: BudgetPatchRequest
+       type: object
++    tuntun_core.api.dtos.ExactLabelMutationRequest:
++      additionalProperties: false
++      properties:
++        idempotency_key:
++          format: uuid
++          title: Idempotency Key
++          type: string
++        step_up_grant_id:
++          anyOf:
++          - format: uuid
++            type: string
++          - type: 'null'
++          title: Step Up Grant Id
++        exact_label:
++          maxLength: 128
++          minLength: 1
++          pattern: ^[^\x00-\x1f\x7f-\x9f]+$
++          title: Exact Label
++          type: string
++      required:
++      - idempotency_key
++      - step_up_grant_id
++      - exact_label
++      title: ExactLabelMutationRequest
++      type: object
+     tuntun_core.api.dtos.OneTimeDownloadView:
+       additionalProperties: false
+       properties:
+         one_time_token:
+           maxLength: 512
+           minLength: 32
+           pattern: ^[A-Za-z0-9_-]+$
+           title: One Time Token
+           type: string
+         expires_in_seconds:
+-          const: 60
++          maximum: 60
++          minimum: 1
+           title: Expires In Seconds
+           type: integer
+       required:
+       - one_time_token
+       - expires_in_seconds
+       title: OneTimeDownloadView
+       type: object
+     tuntun_core.api.dtos.PrivacyActivateRequest:
+       additionalProperties: false
+       properties:
+         idempotency_key:
+           format: uuid
+@@ -19795,27 +19824,34 @@ components:
+       additionalProperties: false
+       properties:
+         idempotency_key:
+           format: uuid
+           title: Idempotency Key
+           type: string
+         step_up_grant_id:
+           anyOf:
+           - format: uuid
+             type: string
+           - type: 'null'
+           title: Step Up Grant Id
++        exact_label:
++          maxLength: 128
++          minLength: 1
++          pattern: ^[^\x00-\x1f\x7f-\x9f]+$
++          title: Exact Label
++          type: string
+       required:
+       - idempotency_key
+       - step_up_grant_id
++      - exact_label
+       title: ProfileDeleteRequest
+       type: object
+     tuntun_core.api.dtos.StepUpGrantView:
+       additionalProperties: false
+       properties:
+         step_up_grant_id:
+           format: uuid
+           title: Step Up Grant Id
+           type: string
+         expires_at:
+           format: date-time
+           title: Expires At
+@@ -24734,24 +24770,25 @@ components:
+     tuntun_core.api.profile_consent_dtos.ConsentGrantFields:
+       $defs:
+         ConsentPurpose:
+           enum:
+           - face
+           - voice
+           - personalization
+           - cloud_stt
+           - cloud_reasoning
+           - cloud_tts
+           - web_search
+           - child_durable_memory_v1
++          - private_beta_child_trial
+           title: ConsentPurpose
+           type: string
+       additionalProperties: false
+       properties:
+         purpose:
+           $ref: '#/components/schemas/tuntun_core.api.profile_consent_dtos.ConsentGrantFields/$defs/ConsentPurpose'
+         disclosure_acknowledged:
+           const: true
+           title: Disclosure Acknowledged
+           type: boolean
+       required:
+       - purpose
+@@ -24775,24 +24812,25 @@ components:
+           title: ConsentGrantFields
+           type: object
+         ConsentPurpose:
+           enum:
+           - face
+           - voice
+           - personalization
+           - cloud_stt
+           - cloud_reasoning
+           - cloud_tts
+           - web_search
+           - child_durable_memory_v1
++          - private_beta_child_trial
+           title: ConsentPurpose
+           type: string
+       additionalProperties: false
+       properties:
+         idempotency_key:
+           format: uuid
+           title: Idempotency Key
+           type: string
+         step_up_grant_id:
+           anyOf:
+           - format: uuid
+             type: string
+@@ -24809,24 +24847,25 @@ components:
+     tuntun_core.api.profile_consent_dtos.ConsentListView:
+       $defs:
+         ConsentPurpose:
+           enum:
+           - face
+           - voice
+           - personalization
+           - cloud_stt
+           - cloud_reasoning
+           - cloud_tts
+           - web_search
+           - child_durable_memory_v1
++          - private_beta_child_trial
+           title: ConsentPurpose
+           type: string
+         ConsentState:
+           enum:
+           - granted
+           - revoked
+           - expired
+           - missing
+           type: string
+         ConsentView:
+           additionalProperties: false
+           properties:
+@@ -24891,24 +24930,25 @@ components:
+           - revoked
+           type: string
+         ConsentPurpose:
+           enum:
+           - face
+           - voice
+           - personalization
+           - cloud_stt
+           - cloud_reasoning
+           - cloud_tts
+           - web_search
+           - child_durable_memory_v1
++          - private_beta_child_trial
+           title: ConsentPurpose
+           type: string
+         ConsentState:
+           enum:
+           - granted
+           - revoked
+           - expired
+           - missing
+           type: string
+         DisplayText:
+           maxLength: 256
+           minLength: 1
+@@ -24990,24 +25030,25 @@ components:
+     tuntun_core.api.profile_consent_dtos.ConsentView:
+       $defs:
+         ConsentPurpose:
+           enum:
+           - face
+           - voice
+           - personalization
+           - cloud_stt
+           - cloud_reasoning
+           - cloud_tts
+           - web_search
+           - child_durable_memory_v1
++          - private_beta_child_trial
+           title: ConsentPurpose
+           type: string
+         ConsentState:
+           enum:
+           - granted
+           - revoked
+           - expired
+           - missing
+           type: string
+         DisplayText:
+           maxLength: 256
+           minLength: 1
+@@ -25148,30 +25189,28 @@ components:
+           title: Step Up Grant Id
+         desired_profile:
+           $ref: '#/components/schemas/tuntun_core.api.profile_consent_dtos.ProfileCreateRequest/$defs/ProfileCreateFields'
+       required:
+       - idempotency_key
+       - step_up_grant_id
+       - desired_profile
+       title: ProfileCreateRequest
+       type: object
+     tuntun_core.api.profile_consent_dtos.ProfileExportFields:
+       $defs:
+         ProfileExportFormat:
+-          const: json
++          const: ttbk
+           type: string
+         ProfileExportScope:
+-          enum:
+-          - profile_metadata
+-          - profile_and_consent_status
++          const: whole_profile
+           type: string
+       additionalProperties: false
+       properties:
+         format:
+           $ref: '#/components/schemas/tuntun_core.api.profile_consent_dtos.ProfileExportFields/$defs/ProfileExportFormat'
+         scope:
+           $ref: '#/components/schemas/tuntun_core.api.profile_consent_dtos.ProfileExportFields/$defs/ProfileExportScope'
+       required:
+       - format
+       - scope
+       title: ProfileExportFields
+       type: object
+@@ -25181,48 +25220,53 @@ components:
+           additionalProperties: false
+           properties:
+             format:
+               $ref: '#/components/schemas/tuntun_core.api.profile_consent_dtos.ProfileExportRequest/$defs/ProfileExportFormat'
+             scope:
+               $ref: '#/components/schemas/tuntun_core.api.profile_consent_dtos.ProfileExportRequest/$defs/ProfileExportScope'
+           required:
+           - format
+           - scope
+           title: ProfileExportFields
+           type: object
+         ProfileExportFormat:
+-          const: json
++          const: ttbk
+           type: string
+         ProfileExportScope:
+-          enum:
+-          - profile_metadata
+-          - profile_and_consent_status
++          const: whole_profile
+           type: string
+       additionalProperties: false
+       properties:
+         idempotency_key:
+           format: uuid
+           title: Idempotency Key
+           type: string
+         step_up_grant_id:
+           anyOf:
+           - format: uuid
+             type: string
+           - type: 'null'
+           title: Step Up Grant Id
++        exact_label:
++          maxLength: 128
++          minLength: 1
++          pattern: ^[^\x00-\x1f\x7f-\x9f]+$
++          title: Exact Label
++          type: string
+         desired_export:
+           $ref: '#/components/schemas/tuntun_core.api.profile_consent_dtos.ProfileExportRequest/$defs/ProfileExportFields'
+       required:
+       - idempotency_key
+       - step_up_grant_id
++      - exact_label
+       - desired_export
+       title: ProfileExportRequest
+       type: object
+     tuntun_core.api.profile_consent_dtos.ProfileFilter:
+       $defs:
+         OpaquePageCursor:
+           maxLength: 512
+           minLength: 16
+           pattern: ^[A-Za-z0-9_-]+$
+           type: string
+         ProfileClass:
+           enum:
+diff --git a/tests/contract/test_owner_api_contract.py b/tests/contract/test_owner_api_contract.py
+index 769f1d6..57e6c3c 100644
+--- a/tests/contract/test_owner_api_contract.py
++++ b/tests/contract/test_owner_api_contract.py
+@@ -337,24 +337,25 @@ def test_owner_api_route_instances_are_strict_frozen_api_v1_contract_models() ->
+         )
+     with pytest.raises(ValidationError):
+         route.path = "/api/v1/privacy"
+ 
+ 
+ def test_mutation_dto_foundation_requires_idempotency_and_nullable_grant() -> None:
+     dtos = _dtos_module()
+     models = dtos.DOMAIN_MUTATION_REQUEST_MODELS
+     assert type(models) is tuple
+     assert set(models) == {
+         dtos.BoundMutationRequest,
+         dtos.BudgetPatchRequest,
++        dtos.ExactLabelMutationRequest,
+         dtos.PrivacyActivateRequest,
+         dtos.PrivacyDeactivateRequest,
+         dtos.ProfileDeleteRequest,
+     }
+     assert dtos.PreemptivePrivacyMutationRequest not in models
+ 
+     for model in models:
+         assert issubclass(model, dtos.OwnerApiModel)
+         assert model.model_config.get("strict") is True
+         assert model.model_config.get("extra") == "forbid"
+         assert model.model_config.get("frozen") is True
+         assert {"idempotency_key", "step_up_grant_id"} <= set(model.model_fields)
+@@ -365,24 +366,25 @@ def test_mutation_dto_foundation_requires_idempotency_and_nullable_grant() -> No
+     assert tuple(dtos.BoundMutationRequest.model_fields) == (
+         "idempotency_key",
+         "step_up_grant_id",
+     )
+     assert tuple(dtos.BudgetPatchRequest.model_fields) == (
+         "idempotency_key",
+         "step_up_grant_id",
+         "hard_limit_micros_sgd",
+     )
+     assert tuple(dtos.ProfileDeleteRequest.model_fields) == (
+         "idempotency_key",
+         "step_up_grant_id",
++        "exact_label",
+     )
+     assert tuple(dtos.PrivacyDeactivateRequest.model_fields) == (
+         "idempotency_key",
+         "step_up_grant_id",
+     )
+ 
+     idempotency_key = UUID(int=1)
+     grant_id = UUID(int=2)
+     assert (
+         dtos.BoundMutationRequest(
+             idempotency_key=idempotency_key,
+             step_up_grant_id=None,
+@@ -468,52 +470,65 @@ def test_step_up_and_shared_views_are_minimal_strict_public_dtos() -> None:
+         "display_text",
+     )
+     idempotency_key = UUID(int=5)
+     prepared_mutation_id = UUID(int=6)
+     step_up = dtos.StepUpRequiredView(
+         code="step_up_required",
+         prepared_mutation_id=prepared_mutation_id,
+         idempotency_key=idempotency_key,
+         required_assurance="confirmed",
+         display_text="Confirm this exact owner-console action.",
+     )
+     assert step_up.prepared_mutation_id == prepared_mutation_id
++    decomposed_display = "Delete Cafe\u0301 exactly."
++    parsed_step_up = dtos.StepUpRequiredView.model_validate_json(
++        "{"
++        '"code":"step_up_required",'
++        f'"prepared_mutation_id":"{prepared_mutation_id}",'
++        f'"idempotency_key":"{idempotency_key}",'
++        '"required_assurance":"confirmed",'
++        '"display_text":"Delete Cafe\\u0301 exactly."'
++        "}"
++    )
++    assert parsed_step_up.display_text == decomposed_display
++    assert parsed_step_up.model_dump(mode="json")["display_text"] == decomposed_display
+     with pytest.raises(ValidationError, match="required_assurance"):
+         dtos.StepUpRequiredView(
+             code="step_up_required",
+             prepared_mutation_id=prepared_mutation_id,
+             idempotency_key=idempotency_key,
+             required_assurance="identified",
+             display_text="Confirm this exact owner-console action.",
+         )
+ 
+     issued_at = datetime(2026, 8, 27, 0, 0, tzinfo=UTC)
+     grant = dtos.StepUpGrantView(
+         step_up_grant_id=UUID(int=7),
+         expires_at=issued_at + timedelta(seconds=60),
+     )
+     assert grant.expires_at > issued_at
+ 
+-    download = dtos.OneTimeDownloadView(
+-        one_time_token="x" * 32,
+-        expires_in_seconds=60,
+-    )
+-    assert download.expires_in_seconds == 60
++    for remaining_seconds in (1, 59, 60):
++        download = dtos.OneTimeDownloadView(
++            one_time_token="x" * 32,
++            expires_in_seconds=remaining_seconds,
++        )
++        assert download.expires_in_seconds == remaining_seconds
+     for unsafe_token in ("x" * 31 + "/", "x" * 31 + "%", "x" * 31 + "é"):
+         with pytest.raises(ValidationError, match="one_time_token"):
+             dtos.OneTimeDownloadView(
+                 one_time_token=unsafe_token,
+                 expires_in_seconds=60,
+             )
+-    for unsafe_expiry_seconds in (1, 59, 61, 600, 3_600):
++    for unsafe_expiry_seconds in (0, 61, 600, 3_600, True):
+         with pytest.raises(ValidationError, match="expires_in_seconds"):
+             dtos.OneTimeDownloadView(
+                 one_time_token="x" * 32,
+                 expires_in_seconds=unsafe_expiry_seconds,
+             )
+ 
+ 
+ def test_auth_and_credential_route_dtos_resolve_to_concrete_public_models() -> None:
+     route_contract = _route_contract_module()
+     dtos = _dtos_module()
+     auth_dtos = _auth_dtos_module()
+     routes = route_contract.OWNER_API_V1_ROUTES[:13]
+diff --git a/tests/contract/test_owner_api_openapi.py b/tests/contract/test_owner_api_openapi.py
+index 0ab7f18..786ed1a 100644
+--- a/tests/contract/test_owner_api_openapi.py
++++ b/tests/contract/test_owner_api_openapi.py
+@@ -201,24 +201,48 @@ def test_owner_openapi_pins_array_query_serialization() -> None:
+     for path, names in expected_arrays.items():
+         operation = document["paths"][path]["get"]
+         parameters = {
+             item["name"]: item for item in operation.get("parameters", []) if item["in"] == "query"
+         }
+         for name in names:
+             parameter = parameters[name]
+             assert parameter["schema"]["type"] == "array"
+             assert parameter["style"] == "form"
+             assert parameter["explode"] is True
+ 
+ 
++def test_profile_mutation_openapi_keeps_exact_schemas_header_and_step_up() -> None:
++    document = _document()
++    expected_requests = {
++        ("delete", "/api/v1/profiles/{profile_id}"): "ProfileDeleteRequest",
++        ("post", "/api/v1/profiles/{profile_id}/exports"): "ProfileExportRequest",
++    }
++
++    for (method, path), request_name in expected_requests.items():
++        operation = document["paths"][path][method]
++        request_schema = operation["requestBody"]["content"]["application/json"]["schema"]
++        assert request_schema["$ref"].endswith(f".{request_name}")
++        assert [item for item in operation["parameters"] if item["name"] == "Idempotency-Key"] == [
++            {
++                "name": "Idempotency-Key",
++                "in": "header",
++                "required": True,
++                "schema": {"type": "string", "format": "uuid"},
++            }
++        ]
++        assert operation["responses"]["428"]["content"]["application/json"]["schema"][
++            "$ref"
++        ].endswith(".StepUpRequiredView")
++
++
+ def test_every_owner_openapi_reference_resolves() -> None:
+     document = _document()
+     references = tuple(_walk_refs(document))
+ 
+     assert references
+     for reference in references:
+         assert _resolve(document, reference) is not None
+ 
+ 
+ def test_generated_admin_client_preserves_both_download_media_variants() -> None:
+     generated = (_ROOT / "apps/admin/src/api/generated/admin-v1.ts").read_text(encoding="utf-8")
+     marker = "    owner_get_downloads_by_one_time_token: {"
+diff --git a/tests/contract/test_owner_profile_consent_dtos.py b/tests/contract/test_owner_profile_consent_dtos.py
+index adbef07..6a48267 100644
+--- a/tests/contract/test_owner_profile_consent_dtos.py
++++ b/tests/contract/test_owner_profile_consent_dtos.py
+@@ -216,32 +216,34 @@ def _valid_mutation_payloads(profile_dtos: ModuleType) -> dict[Any, dict[str, ob
+                 "purpose": profile_dtos.ConsentPurpose.CLOUD_STT,
+                 "disclosure_acknowledged": True,
+             },
+         },
+         profile_dtos.ConsentRevokeRequest: {
+             "idempotency_key": idempotency_key,
+             "step_up_grant_id": step_up_grant_id,
+             "desired_consent": {"revoked": True},
+         },
+         profile_dtos.ProfileExportRequest: {
+             "idempotency_key": idempotency_key,
+             "step_up_grant_id": None,
++            "exact_label": "Adult profile",
+             "desired_export": {
+-                "format": "json",
+-                "scope": "profile_and_consent_status",
++                "format": "ttbk",
++                "scope": "whole_profile",
+             },
+         },
+         profile_dtos.ProfileDeleteRequest: {
+             "idempotency_key": idempotency_key,
+             "step_up_grant_id": step_up_grant_id,
++            "exact_label": "Adult profile",
+         },
+     }
+ 
+ 
+ def test_profile_consent_slice_route_rows_are_exact_and_stop_before_identity() -> None:
+     rows = _route_rows()
+     assert len(rows) == 62
+     start = rows.index(TARGET_PROFILE_CONSENT_ROWS[0])
+     end = rows.index(
+         (
+             "POST",
+             "/api/v1/identity/enrollments",
+@@ -317,24 +319,25 @@ def test_profile_consent_dtos_cover_exact_route_contract_names() -> None:
+         profile_dtos.AcceptedOperationView,
+         profile_dtos.OneTimeDownloadView,
+         profile_dtos.ProfileDeleteRequest,
+     ):
+         assert routed_models.count(shared_route_dto) == 1
+ 
+ 
+ def test_profile_consent_public_dtos_are_strict_frozen_extra_forbid() -> None:
+     profile_dtos = _profile_dtos()
+     assert (
+         profile_dtos.OwnerApiModel,
+         profile_dtos.BoundMutationRequest,
++        profile_dtos.ExactLabelMutationRequest,
+     ) == profile_dtos.PROFILE_CONSENT_SHARED_BASE_MODELS
+     assert (
+         profile_dtos.ProfileCreateFields,
+         profile_dtos.ProfilePatchFields,
+         profile_dtos.ConsentGrantFields,
+         profile_dtos.ConsentRevokeFields,
+         profile_dtos.ProfileExportFields,
+         profile_dtos.ConsentView,
+         profile_dtos.ProfileSummaryView,
+     ) == profile_dtos.PROFILE_CONSENT_SUPPORTING_DTO_MODELS
+     models = profile_dtos.PROFILE_CONSENT_OWNER_DTO_MODELS
+     assert type(models) is tuple
+@@ -438,28 +441,139 @@ def test_profile_consent_mutations_require_idempotency_and_nullable_step_up_gran
+         "idempotency_key",
+         "step_up_grant_id",
+         "desired_consent",
+     )
+     assert tuple(profile_dtos.ConsentRevokeRequest.model_fields) == (
+         "idempotency_key",
+         "step_up_grant_id",
+         "desired_consent",
+     )
+     assert tuple(profile_dtos.ProfileExportRequest.model_fields) == (
+         "idempotency_key",
+         "step_up_grant_id",
++        "exact_label",
+         "desired_export",
+     )
+ 
+ 
++def test_profile_delete_and_export_preserve_exact_unicode_labels_from_json() -> None:
++    profile_dtos = _profile_dtos()
++    idempotency_key = _uuid(71)
++    grant_id = _uuid(72)
++    decomposed = "Cafe\u0301"
++    composed = "Caf\u00e9"
++    assert decomposed != composed
++    model_suffixes = (
++        (profile_dtos.ProfileDeleteRequest, ""),
++        (
++            profile_dtos.ProfileExportRequest,
++            ',"desired_export":{"format":"ttbk","scope":"whole_profile"}',
++        ),
++    )
++
++    for model, suffix in model_suffixes:
++        prefix = f'{{"idempotency_key":"{idempotency_key}","step_up_grant_id":"{grant_id}",'
++        decomposed_request = model.model_validate_json(
++            prefix + '"exact_label":"Cafe\\u0301"' + suffix + "}"
++        )
++        composed_request = model.model_validate_json(
++            prefix + '"exact_label":"Caf\\u00e9"' + suffix + "}"
++        )
++
++        assert decomposed_request.exact_label == decomposed
++        assert composed_request.exact_label == composed
++        assert decomposed_request.exact_label.encode(
++            "utf-8"
++        ) != composed_request.exact_label.encode("utf-8")
++        assert decomposed_request.model_dump(mode="json")["exact_label"] == decomposed
++        assert composed_request.model_dump(mode="json")["exact_label"] == composed
++
++
++@pytest.mark.parametrize("model_name", ["ProfileDeleteRequest", "ProfileExportRequest"])
++def test_exact_label_mutations_require_all_envelope_fields(model_name: str) -> None:
++    profile_dtos = _profile_dtos()
++    model = getattr(profile_dtos, model_name)
++    payload = _valid_mutation_payloads(profile_dtos)[model]
++
++    for required in ("idempotency_key", "step_up_grant_id", "exact_label"):
++        missing = copy.deepcopy(payload)
++        missing.pop(required)
++        with pytest.raises(ValidationError, match=required):
++            model.model_validate(missing)
++
++
++@pytest.mark.parametrize(
++    "unsafe_label",
++    ["", "x" * 129, "line\nfeed", "delete\x7f", "delete\x85", "bad\ud800"],
++)
++def test_exact_label_mutations_reject_invalid_unicode(unsafe_label: str) -> None:
++    profile_dtos = _profile_dtos()
++    for model in (profile_dtos.ProfileDeleteRequest, profile_dtos.ProfileExportRequest):
++        payload = _valid_mutation_payloads(profile_dtos)[model]
++        payload["exact_label"] = unsafe_label
++        with pytest.raises(ValidationError, match="exact_label"):
++            model.model_validate(payload)
++
++
++@pytest.mark.parametrize(
++    "escaped_label",
++    [r"line\u000afeed", r"delete\u007f", r"delete\u0085", r"bad\ud800"],
++)
++def test_exact_label_mutations_reject_controls_and_surrogates_from_json(
++    escaped_label: str,
++) -> None:
++    profile_dtos = _profile_dtos()
++    idempotency_key = _uuid(74)
++    model_suffixes = (
++        (profile_dtos.ProfileDeleteRequest, ""),
++        (
++            profile_dtos.ProfileExportRequest,
++            ',"desired_export":{"format":"ttbk","scope":"whole_profile"}',
++        ),
++    )
++
++    for model, suffix in model_suffixes:
++        document = (
++            "{"
++            f'"idempotency_key":"{idempotency_key}",'
++            '"step_up_grant_id":null,'
++            f'"exact_label":"{escaped_label}"'
++            f"{suffix}"
++            "}"
++        )
++        with pytest.raises(ValidationError, match="Invalid JSON|exact_label|unicode"):
++            model.model_validate_json(document)
++
++
++def test_profile_export_fields_are_closed_to_whole_profile_ttbk() -> None:
++    profile_dtos = _profile_dtos()
++    payload = _valid_mutation_payloads(profile_dtos)[profile_dtos.ProfileExportRequest]
++    assert profile_dtos.ProfileExportRequest.model_validate(
++        payload
++    ).desired_export.model_dump() == {
++        "format": "ttbk",
++        "scope": "whole_profile",
++    }
++
++    for desired_export in (
++        {"format": "json", "scope": "whole_profile"},
++        {"format": "ttbk", "scope": "profile_metadata"},
++        {"format": "ttbk", "scope": "whole_profile", "profile_id": str(_uuid(73))},
++    ):
++        invalid = copy.deepcopy(payload)
++        invalid["desired_export"] = desired_export
++        with pytest.raises(ValidationError, match="desired_export|format|scope|profile_id"):
++            profile_dtos.ProfileExportRequest.model_validate(invalid)
++
++
+ def test_profile_consent_mutations_recursively_reject_server_authority_fields() -> None:
+     profile_dtos = _profile_dtos()
+     valid_payloads = _valid_mutation_payloads(profile_dtos)
+     nested_payload_fields = {
+         profile_dtos.ProfileCreateRequest: "desired_profile",
+         profile_dtos.ProfilePatchRequest: "desired_profile",
+         profile_dtos.ConsentGrantRequest: "desired_consent",
+         profile_dtos.ConsentRevokeRequest: "desired_consent",
+         profile_dtos.ProfileExportRequest: "desired_export",
+     }
+ 
+     for model, payload in valid_payloads.items():
+diff --git a/tests/unit/admin/client.test.ts b/tests/unit/admin/client.test.ts
+index 8269f7b..d406df1 100644
+--- a/tests/unit/admin/client.test.ts
++++ b/tests/unit/admin/client.test.ts
+@@ -530,24 +530,141 @@ describe("TuntunClient", () => {
+     expect(proofs.map(({proofNonce}) => proofNonce)).toEqual([
+       initialNonce,
+       secondNonce,
+     ]);
+     expect(proofs.map(({body}) => decoder.decode(body))).toEqual(
+       calls.map(({body}) => decoder.decode(body)),
+     );
+     expect(JSON.stringify(calls)).not.toMatch(
+       /action_binding|policy_version|parameter_commitment/,
+     );
+   });
+ 
++  it("preserves exact profile label bytes across prepare and retry", async () => {
++    const calls: LoopbackTransportRequest[] = [];
++    const proofs: LoopbackProofInput[] = [];
++    const client = clientFor(
++      [
++        jsonResponse(
++          428,
++          {
++            code: "step_up_required",
++            prepared_mutation_id: preparedMutationId,
++            idempotency_key: idempotencyKey,
++            required_assurance: "confirmed",
++            display_text: "Delete Cafe\u0301 exactly.",
++          },
++          secondNonce,
++        ),
++        jsonResponse(200, {state: "accepted"}, thirdNonce),
++      ],
++      calls,
++      proofs,
++    );
++    const decomposed = "Cafe\u0301";
++
++    await expect(
++      client.mutate(
++        "POST",
++        "/api/v1/profiles/{profile_id}/exports",
++        {
++          path: {profile_id: "018f6d41-7b0d-7bb7-8c2a-64e7cbf2588f"},
++          body: {
++            exact_label: decomposed,
++            desired_export: {format: "ttbk", scope: "whole_profile"},
++          },
++        },
++        async (required) => {
++          expect(required.display_text).toBe("Delete Cafe\u0301 exactly.");
++          return stepUpGrantId;
++        },
++      ),
++    ).resolves.toEqual({state: "accepted"});
++
++    const bodies = calls.map(({body}) => decoder.decode(body));
++    expect(bodies).toEqual([
++      `{"desired_export":{"format":"ttbk","scope":"whole_profile"},"exact_label":"Café","idempotency_key":"${idempotencyKey}","step_up_grant_id":null}`,
++      `{"desired_export":{"format":"ttbk","scope":"whole_profile"},"exact_label":"Café","idempotency_key":"${idempotencyKey}","step_up_grant_id":"${stepUpGrantId}"}`,
++    ]);
++    expect(calls.map(({headers}) => headers["Idempotency-Key"])).toEqual([
++      idempotencyKey,
++      idempotencyKey,
++    ]);
++    expect(proofs.map(({body}) => decoder.decode(body))).toEqual(bodies);
++    expect(new TextEncoder().encode(bodies[0])).toEqual(
++      new TextEncoder().encode(
++        `{"desired_export":{"format":"ttbk","scope":"whole_profile"},"exact_label":"${decomposed}","idempotency_key":"${idempotencyKey}","step_up_grant_id":null}`,
++      ),
++    );
++  });
++
++  it("rejects invalid profile exact labels and export fields before transport", async () => {
++    const invalidLabels = [
++      "",
++      "x".repeat(129),
++      "line\nfeed",
++      "delete\u007f",
++      "delete\u0085",
++      "bad\ud800",
++    ];
++
++    for (const exactLabel of invalidLabels) {
++      const calls: LoopbackTransportRequest[] = [];
++      const proofs: LoopbackProofInput[] = [];
++      const client = clientFor([], calls, proofs);
++      const mutate = client.mutate.bind(client) as unknown as UnsafeMutate;
++      await expect(
++        mutate(
++          "DELETE",
++          "/api/v1/profiles/{profile_id}",
++          {
++            path: {profile_id: "018f6d41-7b0d-7bb7-8c2a-64e7cbf2588f"},
++            body: {exact_label: exactLabel},
++          },
++          async () => stepUpGrantId,
++        ),
++      ).rejects.toThrow("request body field is invalid: exact_label");
++      expect(proofs).toEqual([]);
++      expect(calls).toEqual([]);
++    }
++
++    for (const body of [
++      {exact_label: "Adult profile"},
++      {exact_label: "Adult profile", desired_export: {format: "json", scope: "whole_profile"}},
++      {exact_label: "Adult profile", desired_export: {format: "ttbk", scope: "profile_metadata"}},
++      {
++        exact_label: "Adult profile",
++        desired_export: {format: "ttbk", scope: "whole_profile", profile_id: idempotencyKey},
++      },
++    ]) {
++      const calls: LoopbackTransportRequest[] = [];
++      const proofs: LoopbackProofInput[] = [];
++      const client = clientFor([], calls, proofs);
++      const mutate = client.mutate.bind(client) as unknown as UnsafeMutate;
++      await expect(
++        mutate(
++          "POST",
++          "/api/v1/profiles/{profile_id}/exports",
++          {
++            path: {profile_id: "018f6d41-7b0d-7bb7-8c2a-64e7cbf2588f"},
++            body,
++          },
++          async () => stepUpGrantId,
++        ),
++      ).rejects.toThrow(/request body field (?:is missing|is invalid|is not generated)/);
++      expect(proofs).toEqual([]);
++      expect(calls).toEqual([]);
++    }
++  });
++
+   it("keeps transport body bytes isolated from proof signer mutation", async () => {
+     const signerBodySnapshots: Uint8Array[] = [];
+     const transportBodySnapshots: Uint8Array[] = [];
+     const client = new TuntunClient({
+       baseOrigin,
+       token,
+       proofNonce: initialNonce,
+       idempotencyKey: () => idempotencyKey,
+       signProof: async (input) => {
+         signerBodySnapshots.push(Uint8Array.from(input.body));
+         input.body[0] = "[".charCodeAt(0);
+         signerBodySnapshots.push(Uint8Array.from(input.body));

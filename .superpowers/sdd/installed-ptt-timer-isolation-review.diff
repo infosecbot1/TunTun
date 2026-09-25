@@ -1,0 +1,2071 @@
+# Timer isolation: before-relative review package
+
+Base and HEAD: f779ee813929fdcf142d4adc681d2704c83f3a09 (no commits).
+The base is the preserved dirty before-image, not HEAD. This package contains only the eight authorized changes; all unrelated existing work is excluded.
+
+
+## apps/core/src/tuntun_core/bootstrap/container.py
+
+--- .superpowers/sdd/installed-ptt-timer-before/apps/core/src/tuntun_core/bootstrap/container.py	2026-09-23 18:20:40
++++ apps/core/src/tuntun_core/bootstrap/container.py	2026-09-23 18:31:26
+@@ -39,20 +39,21 @@
+     KeychainQwenCredentialProvider,
+     QwenClient,
+     build_qwen_client,
+ )
+ from tuntun_core.adapters.reachy.authenticated_control import AuthenticatedControlClient
+ from tuntun_core.adapters.reachy.current_session import (
+     CoreDisconnectSafetyFacade,
+     CurrentReachySessionChannel,
+ )
+ from tuntun_core.adapters.reachy.gateway import ReachyGateway
++from tuntun_core.adapters.reachy.production_ptt import ReachyLivePttSafetyAuthority
+ from tuntun_core.adapters.reachy.sequence_store import PersistentSequenceStore
+ from tuntun_core.adapters.reachy.session import CoreReachySession, ReachyTransportSupervisorState
+ from tuntun_core.adapters.reachy.signed_event_ingress import ProductionReachySignedEventIngress
+ from tuntun_core.adapters.reachy.stop_input import ReachySignedStopInputPort
+ from tuntun_core.adapters.reachy.wss_server import (
+     DeviceRegistry as ReachyDeviceRegistry,
+ )
+ from tuntun_core.adapters.reachy.wss_server import (
+     DuplexState as ReachyDuplexState,
+ )
+@@ -2519,21 +2520,109 @@
+         reachy_handler: Any | None = None,
+         reachy_time_issuer: Any | None = None,
+         reachy_serve_factory: Any | None = None,
+         reachy_client_certificate_verifier: Any | None = None,
+         reachy_session_ready_timeout: float = 2.0,
+         timer_tick_seconds: float = 1.0,
+         privacy_post_response_enabled: bool = False,
+         privacy_process_epoch: UUID | None = None,
+         privacy_component_ports: Mapping[str, object] | None = None,
+         privacy_audit_appender: object | None = None,
++    ) -> ProductionContainer:
++        if timer_prompt_player is None:
++            raise TypeError("timer_prompt_player_required")
++        return cls._build_shared(
++            reachy=reachy,
++            sqlcipher_uow_factory=sqlcipher_uow_factory,
++            timer_prompt_player=timer_prompt_player,
++            task1_identity_key_provider=task1_identity_key_provider,
++            clock=clock,
++            price_catalog=price_catalog,
++            budget_evidence=budget_evidence,
++            provider_defaults_path=provider_defaults_path,
++            task1_capability_stage=task1_capability_stage,
++            task1_search_feature_state=task1_search_feature_state,
++            reachy_endpoint=reachy_endpoint,
++            reachy_tls_context=reachy_tls_context,
++            reachy_device_registry=reachy_device_registry,
++            reachy_pairing_keys=reachy_pairing_keys,
++            reachy_duplex_state=reachy_duplex_state,
++            reachy_handler=reachy_handler,
++            reachy_time_issuer=reachy_time_issuer,
++            reachy_serve_factory=reachy_serve_factory,
++            reachy_client_certificate_verifier=reachy_client_certificate_verifier,
++            reachy_session_ready_timeout=reachy_session_ready_timeout,
++            timer_tick_seconds=timer_tick_seconds,
++            privacy_post_response_enabled=privacy_post_response_enabled,
++            privacy_process_epoch=privacy_process_epoch,
++            privacy_component_ports=privacy_component_ports,
++            privacy_audit_appender=privacy_audit_appender,
++        )
++
++    @classmethod
++    def build_guest_ptt(
++        cls,
++        *,
++        reachy: ReachyLivePttSafetyAuthority,
++        sqlcipher_uow_factory: AsyncUnitOfWorkFactory,
++        task1_identity_key_provider: Task1IdentityKeyProviderPort,
++        clock: ClockPort,
++        price_catalog: PriceCatalog,
++        budget_evidence: BudgetEvidenceService,
++        provider_defaults_path: Path,
+     ) -> ProductionContainer:
++        """Build the tool-free installed Guest/PTT lifetime without a timer owner."""
++        if type(reachy) is not ReachyLivePttSafetyAuthority:
++            raise TypeError("production_guest_ptt_safety_authority_required")
++        return cls._build_shared(
++            reachy=reachy,
++            sqlcipher_uow_factory=sqlcipher_uow_factory,
++            timer_prompt_player=None,
++            task1_identity_key_provider=task1_identity_key_provider,
++            clock=clock,
++            price_catalog=price_catalog,
++            budget_evidence=budget_evidence,
++            provider_defaults_path=provider_defaults_path,
++        )
++
++    @classmethod
++    def _build_shared(
++        cls,
++        *,
++        reachy: Any,
++        sqlcipher_uow_factory: AsyncUnitOfWorkFactory,
++        timer_prompt_player: FixedPromptPlayerPort | None,
++        task1_identity_key_provider: Task1IdentityKeyProviderPort,
++        clock: ClockPort,
++        price_catalog: PriceCatalog,
++        budget_evidence: BudgetEvidenceService,
++        provider_defaults_path: Path,
++        task1_capability_stage: CapabilityStagePort | None = None,
++        task1_search_feature_state: Literal["absent", "present"] = "absent",
++        reachy_endpoint: Any | None = None,
++        reachy_tls_context: object | None = None,
++        reachy_device_registry: Any | None = None,
++        reachy_pairing_keys: Any | None = None,
++        reachy_duplex_state: Any | None = None,
++        reachy_handler: Any | None = None,
++        reachy_time_issuer: Any | None = None,
++        reachy_serve_factory: Any | None = None,
++        reachy_client_certificate_verifier: Any | None = None,
++        reachy_session_ready_timeout: float = 2.0,
++        timer_tick_seconds: float = 1.0,
++        privacy_post_response_enabled: bool = False,
++        privacy_process_epoch: UUID | None = None,
++        privacy_component_ports: Mapping[str, object] | None = None,
++        privacy_audit_appender: object | None = None,
++    ) -> ProductionContainer:
++        if timer_prompt_player is None and type(reachy) is not ReachyLivePttSafetyAuthority:
++            raise TypeError("production_guest_ptt_safety_authority_required")
+         application_paths = ApplicationPaths.create()
+         configured_state_root = application_paths.data
+         if type(application_paths) is not ApplicationPaths:
+             raise TypeError("production_application_paths_required")
+         application_paths.revalidate()
+         if not configured_state_root.is_absolute():
+             raise ValueError("production_state_root_requires_absolute_path")
+         if configured_state_root != application_paths.data:
+             raise ValueError("production_state_root_application_paths_mismatch")
+         provider_defaults = load_provider_defaults(provider_defaults_path)
+@@ -2624,32 +2713,35 @@
+                 task1_keys,
+                 identity_services=task1_identity.identity_services,
+                 budget_evidence=budget_evidence,
+                 privacy_authority=privacy_authority,
+             )
+             identity_lifecycle = Task1IdentityRuntimeSupervisor(
+                 task1_identity,
+                 prepared_mutations=ExpiredPreparedMutationReconciler(
+                     cast(PreparedExpiryUnitOfWorkFactoryPort, sqlcipher_uow_factory), clock
+                 ),
+-            )
+-            timer_runtime = build_sqlcipher_timer_runtime(
+-                sqlcipher_uow_factory,
+-                clock,
+-                task1_keys,
+             )
+-            timer_lifecycle = TimerRuntimeSupervisor(
+-                timer_runtime,
+-                clock,
+-                timer_prompt_player,
+-                tick_seconds=timer_tick_seconds,
+-            )
++            timer_runtime: TimerRuntime | None = None
++            timer_lifecycle: TimerRuntimeSupervisor | None = None
++            if timer_prompt_player is not None:
++                timer_runtime = build_sqlcipher_timer_runtime(
++                    sqlcipher_uow_factory,
++                    clock,
++                    task1_keys,
++                )
++                timer_lifecycle = TimerRuntimeSupervisor(
++                    timer_runtime,
++                    clock,
++                    timer_prompt_player,
++                    tick_seconds=timer_tick_seconds,
++                )
+             owner_provider_budget_read_sources = OwnerProviderBudgetReadSources(
+                 provider_defaults=provider_defaults,
+                 price_catalog=price_catalog,
+                 runtime_identities=runtime_provider_identities,
+                 activation_evidence=SqlCloudActivationEvidenceStore(
+                     sqlcipher_uow_factory,
+                     stt_verifier=ProductionCloudSttActivationEvidenceVerifier(
+                         commitment_root=task1_keys.receipt.root_key,
+                         key_id=task1_keys.receipt.key_id,
+                     ),
+@@ -2844,25 +2936,26 @@
+             privacy_post_response = cls._build_privacy_post_response_runtime(
+                 enabled=privacy_post_response_enabled,
+                 core=core,
+                 sessions=session_manager,
+                 coordinator=turn_coordinator,
+                 reconciler=reconciler,
+                 clock=clock,
+                 component_ports=privacy_component_ports,
+                 audit_appender=privacy_audit_appender,
+             )
+-            install_timer_action_provider(
+-                action_memory.action_provider_registry,
+-                timer_runtime,
+-                action_memory.action_receipts,
+-            )
++            if timer_runtime is not None:
++                install_timer_action_provider(
++                    action_memory.action_provider_registry,
++                    timer_runtime,
++                    action_memory.action_receipts,
++                )
+             install_lifecycle_external_action_provider(
+                 action_memory.action_provider_registry,
+                 lifecycle_provider,
+             )
+             require_lifecycle_external_action_provider_ready(
+                 action_memory.action_provider_registry,
+             )
+             backup_provider = build_backup_external_action_provider(
+                 task1_keys,
+                 receipts=action_memory.action_receipts,
+
+## apps/core/src/tuntun_core/bootstrap/installed_live_cloud_production.py
+
+--- .superpowers/sdd/installed-ptt-timer-before/apps/core/src/tuntun_core/bootstrap/installed_live_cloud_production.py	2026-09-23 18:20:40
++++ apps/core/src/tuntun_core/bootstrap/installed_live_cloud_production.py	2026-09-23 18:32:05
+@@ -13,50 +13,53 @@
+ from datetime import UTC, datetime
+ from pathlib import Path
+ from typing import Any, cast
+ from uuid import UUID
+ 
+ from platformdirs import user_data_path
+ from sqlalchemy import Engine
+ from tuntun_contracts.base import Sensitivity
+ from tuntun_core.adapters.keychain.macos import MacOSKeychainSecretProvider
+ from tuntun_core.adapters.keychain.provider import SECRET_IDS
+-from tuntun_core.adapters.local_audio.player import FixedPromptPlayer, PlaybackReceipt
+ from tuntun_core.adapters.openai.poc_voice import OpenAILiveVoiceTurnFactory
+ from tuntun_core.adapters.openai.runtime_identity import (
+     OPENAI_RUNTIME_IDENTITY_RECEIPT_RELATIVE_PATH,
+     _FixedPathKeychainRuntimeProviderIdentityReader,
+ )
+ from tuntun_core.adapters.poc.local_guest_disclosure import (
+     LocalGuestDisclosureCollector,
+     PosixLocalGuestDisclosurePrompt,
+ )
+ from tuntun_core.adapters.reachy.production_ptt import (
+     ReachyLivePttSafetyAuthority,
+     ReachyLiveVoiceTurnFactory,
+ )
+-from tuntun_core.adapters.sqlcipher.async_unit_of_work import AsyncUnitOfWorkFactory
++from tuntun_core.adapters.sqlcipher.async_unit_of_work import (
++    AsyncUnitOfWork,
++    AsyncUnitOfWorkFactory,
++)
+ from tuntun_core.adapters.sqlcipher.cloud_activation_evidence import (
+     SqlCloudActivationEvidenceStore,
+ )
+ from tuntun_core.adapters.sqlcipher.engine import create_sqlcipher_engine
+ from tuntun_core.adapters.sqlcipher.local_guest_disclosure import (
+     SqlLocalGuestDisclosurePresentationWriter,
+ )
+ from tuntun_core.bootstrap.container import ProductionContainer
+ from tuntun_core.bootstrap.installed_live_cloud import (
+     InstalledGuestLiveAdmissionEvidence,
+     InstalledGuestLiveAdmissionService,
+     InstalledGuestLiveContext,
+     InstalledGuestLiveContextResolver,
+ )
+ from tuntun_core.bootstrap.installed_live_cloud_composer import InstalledLiveCloudComposer
++from tuntun_core.bootstrap.lifecycle import CoreProcessLease
+ from tuntun_core.bootstrap.live_cloud_poc import (
+     LiveCloudPocDependencies,
+     LiveCloudPocInstalledEvidence,
+ )
+ from tuntun_core.bootstrap.live_voice import SqlGuestVoiceSessions
+ from tuntun_core.bootstrap.managed_live_cloud import LiveCloudAdmission
+ from tuntun_core.config.secure_paths import absolute_lexical_path, open_owned_directory
+ from tuntun_core.resources.live_cloud_bundle import (
+     LiveCloudPocResourceBundle,
+     load_packaged_live_cloud_poc_resource_bundle,
+@@ -86,23 +89,27 @@
+     CloudRequestBoundTtsEvidence,
+     LocalCloudSttActivationEvidenceProbe,
+     LocalCloudTtsActivationEvidenceProbe,
+     ProductionCloudSttActivationEvidenceVerifier,
+     ProductionCloudTtsActivationEvidenceVerifier,
+     SttActivationGate,
+     TtsActivationGate,
+     parse_cloud_stt_activation_evidence,
+     parse_cloud_tts_activation_evidence,
+ )
++from tuntun_core.services.transactions.protocols import TransactionOutcome, UnitOfWorkProtocol
+ 
+ _EVIDENCE_UNAVAILABLE = "installed_live_cloud_evidence_unavailable"
+ _COMPOSITION_UNAVAILABLE = "installed_live_cloud_composition_unavailable"
++_TIMER_CONFLICT = "installed_guest_ptt_timer_conflict"
++_TIMER_CHECK_CLEANUP_FAILURE = "additional installed guest PTT timer check cleanup failure"
++_TIMER_CHECK_CLEANUP_INCOMPLETE = "installed_guest_ptt_timer_cleanup_incomplete"
+ _DATABASE_NAME = "tuntun.db"
+ _STT_EVIDENCE_KEY = "provider.openai.cloud_stt.activation.current"
+ _TTS_EVIDENCE_KEY = "provider.openai.cloud_tts.activation.current"
+ 
+ 
+ @dataclass(frozen=True, repr=False, slots=True)
+ class _InstalledPaths:
+     root: Path
+     data: Path
+     database: Path
+@@ -397,32 +404,112 @@
+ class _FixedTask1IdentityKeyProvider:
+     def __init__(self, keys: Task1IdentityKeyBundle) -> None:
+         if type(keys) is not Task1IdentityKeyBundle:
+             raise TypeError(_COMPOSITION_UNAVAILABLE)
+         self._keys = keys
+ 
+     def current_keys(self) -> Task1IdentityKeyBundle:
+         return self._keys
+ 
+ 
+-class _UnavailableFixedPromptSink:
+-    async def play_fixed_asset(
+-        self,
+-        turn_id: UUID,
+-        prompt_id: str,
+-        audio: bytes,
+-        sha256: str,
+-    ) -> PlaybackReceipt:
+-        del turn_id, prompt_id, audio, sha256
+-        raise RuntimeError("installed_timer_prompt_sink_unavailable")
++class _InstalledTimerPreflight:
++    """Retain the native original until its owning runtime finishes cleanup."""
++
++    __slots__ = ("original",)
++
++    def __init__(self) -> None:
++        self.original: AsyncUnitOfWork | None = None
++
++    def __repr__(self) -> str:
++        return "_InstalledTimerPreflight()"
++
++
++def _pending_timer_announcements(transaction: UnitOfWorkProtocol) -> bool:
++    value = transaction.exec_driver_sql(
++        "SELECT EXISTS(SELECT 1 FROM timers WHERE state IN (?, ?))",
++        ("scheduled", "announcing"),
++    ).scalar_one()
++    if type(value) is not int or value not in (0, 1):
++        raise PermissionError(_COMPOSITION_UNAVAILABLE)
++    return value == 1
++
++
++async def _require_no_pending_timer_announcements(
++    *,
++    access: _InstalledAccess,
++    container: ProductionContainer,
++    preflight: _InstalledTimerPreflight,
++) -> None:
++    try:
++        if (
++            type(access) is not _InstalledAccess
++            or type(container) is not ProductionContainer
++            or type(access.uow_factory) is not AsyncUnitOfWorkFactory
++            or type(container.core_process_lease) is not CoreProcessLease
++            or container.task1_identity is None
++            or container.task1_identity.uow_factory is not access.uow_factory
++            or container.timer_runtime is not None
++            or container.timer_lifecycle is not None
++            or type(preflight) is not _InstalledTimerPreflight
++            or preflight.original is not None
++        ):
++            raise PermissionError(_COMPOSITION_UNAVAILABLE)
++        container.core_process_lease.require_held()
++        original = access.uow_factory()
++        if type(original) is not AsyncUnitOfWork:
++            raise TypeError(_COMPOSITION_UNAVAILABLE)
++        preflight.original = original
++        pending: bool | None = None
++        primary: BaseException | None = None
++        try:
++            async with original:
++                pending = await original.run_sync(_pending_timer_announcements)
++                await original.rollback()
++        except BaseException as error:
++            primary = error
+ 
++        if not original.terminal_release_complete:
++            try:
++                await original.aclose()
++            except BaseException as cleanup_error:
++                if primary is None:
++                    primary = cleanup_error
++                else:
++                    primary.add_note(_TIMER_CHECK_CLEANUP_FAILURE)
++        if not original.terminal_release_complete:
++            if primary is None:
++                primary = RuntimeError(_COMPOSITION_UNAVAILABLE)
++            primary.add_note("installed guest PTT timer check original release incomplete")
++        if primary is not None:
++            raise primary
+ 
++        outcome = original.transaction_outcome
++        if (
++            type(pending) is not bool
++            or type(outcome) is not TransactionOutcome
++            or outcome.state != "rolled_back"
++            or outcome.exit_complete is not True
++            or original.terminal_release_complete is not True
++        ):
++            raise PermissionError(_COMPOSITION_UNAVAILABLE)
++        container.core_process_lease.require_held()
++    except asyncio.CancelledError:
++        raise
++    except Exception as error:
++        unavailable = PermissionError(_COMPOSITION_UNAVAILABLE)
++        for _note in getattr(error, "__notes__", ()):
++            unavailable.add_note(_TIMER_CHECK_CLEANUP_FAILURE)
++        raise unavailable from None
++    if pending:
++        raise PermissionError(_TIMER_CONFLICT)
++
++
+ class _GuestOnlyIdentity:
+     async def require_current_for_turn(self, turn_id: UUID) -> object:
+         if type(turn_id) is not UUID or turn_id.int == 0:
+             raise PermissionError(_COMPOSITION_UNAVAILABLE)
+         return None
+ 
+ 
+ class _UnavailableOfflineTtsEvidenceProbe:
+     async def current_receipt(self) -> object:
+         return None
+@@ -503,20 +590,21 @@
+ class _InstalledProviderFreeRuntime:
+     """Own the production container and ensure its local resources always close."""
+ 
+     __slots__ = (
+         "_access",
+         "_bundle",
+         "_clock",
+         "_container",
+         "_phase",
+         "_ptt_safety_authority",
++        "_timer_preflight",
+         "readiness_dependencies",
+     )
+ 
+     def __init__(
+         self,
+         *,
+         bundle: LiveCloudPocResourceBundle,
+         clock: _SystemClock,
+         ptt_safety_authority: ReachyLivePttSafetyAuthority,
+     ) -> None:
+@@ -525,20 +613,21 @@
+             or type(clock) is not _SystemClock
+             or type(ptt_safety_authority) is not ReachyLivePttSafetyAuthority
+         ):
+             raise TypeError(_COMPOSITION_UNAVAILABLE)
+         self._access: _InstalledAccess | None = None
+         self._bundle = bundle
+         self._clock = clock
+         self._ptt_safety_authority = ptt_safety_authority
+         self._container: ProductionContainer | None = None
+         self._phase = "fresh"
++        self._timer_preflight = _InstalledTimerPreflight()
+         self.readiness_dependencies = (_InstalledRuntimeReadiness(self),)
+ 
+     @property
+     def container(self) -> ProductionContainer:
+         if self._phase != "started" or self._container is None:
+             raise RuntimeError(_COMPOSITION_UNAVAILABLE)
+         return self._container
+ 
+     @property
+     def access(self) -> _InstalledAccess:
+@@ -552,76 +641,83 @@
+         self._phase = "starting"
+         try:
+             access = await _build_installed_access(clock=self._clock)
+             if type(access) is not _InstalledAccess:
+                 raise TypeError(_COMPOSITION_UNAVAILABLE)
+             self._access = access
+             self._bundle.require_current(access.clock.now())
+             current_paths = _require_existing_installation_root(access.paths.root)
+             if current_paths != access.paths:
+                 raise PermissionError(_COMPOSITION_UNAVAILABLE)
+-            prompt_player = FixedPromptPlayer(
+-                _UnavailableFixedPromptSink(),
+-                self._bundle.offline_prompt_manifest,
+-            )
+-            container = ProductionContainer.build(
++            container = ProductionContainer.build_guest_ptt(
+                 reachy=self._ptt_safety_authority,
+                 sqlcipher_uow_factory=access.uow_factory,
+-                timer_prompt_player=prompt_player,
+                 task1_identity_key_provider=_FixedTask1IdentityKeyProvider(access.task1_keys),
+                 clock=access.clock,
+                 price_catalog=self._bundle.price_catalog,
+                 budget_evidence=BudgetEvidenceService(
+                     access.task1_keys.receipt.root_key,
+                     access.task1_keys.receipt.key_id,
+                     access.clock,
+                 ),
+                 provider_defaults_path=self._bundle.provider_defaults_path,
+             )
+             self._container = container
++            await _require_no_pending_timer_announcements(
++                access=access,
++                container=container,
++                preflight=self._timer_preflight,
++            )
+             await container.start()
+             self._phase = "started"
+         except BaseException:
+             self._phase = "failed"
+             raise
+ 
+     def require_ready(self) -> None:
+         access = self.access
+         container = self.container
+         self._bundle.require_current(access.clock.now())
+         if _require_existing_installation_root(access.paths.root) != access.paths:
+             raise RuntimeError(_COMPOSITION_UNAVAILABLE)
+         if not container.readiness_dependencies:
+             raise RuntimeError(_COMPOSITION_UNAVAILABLE)
+         for dependency in container.readiness_dependencies:
+             dependency.require_ready()
+ 
+     async def stop(self) -> None:
+         if self._phase == "stopped":
+             return
++        original = self._timer_preflight.original
++        if original is not None and original.terminal_release_complete is not True:
++            self._phase = "cleanup_incomplete"
++            incomplete = RuntimeError(_TIMER_CHECK_CLEANUP_INCOMPLETE)
++            incomplete.add_note(_TIMER_CHECK_CLEANUP_INCOMPLETE)
++            raise incomplete
+         primary: BaseException | None = None
+         container = self._container
+         if container is not None:
+             try:
+                 await container.stop()
+             except BaseException as error:
+                 primary = error
+         access = self._access
+         if access is not None:
+             try:
+                 await access.close()
+             except BaseException as cleanup_error:
+                 if primary is None:
+                     primary = cleanup_error
+                 else:
+                     primary.add_note("additional installed live cloud storage cleanup failure")
+         self._phase = "stopped"
++        self._timer_preflight.original = None
+         if primary is not None:
+             raise primary
+ 
+ 
+ class _InstalledLiveCloudAssembly:
+     __slots__ = ("_activation", "_admission", "_bundle", "_clock", "_runtime")
+ 
+     def __init__(
+         self,
+         *,
+
+## tests/integration/test_installed_guest_ptt_offline.py
+
+--- .superpowers/sdd/installed-ptt-timer-before/tests/integration/test_installed_guest_ptt_offline.py	2026-09-23 18:20:41
++++ tests/integration/test_installed_guest_ptt_offline.py	2026-09-23 18:33:25
+@@ -15,61 +15,73 @@
+ from pathlib import Path
+ from types import SimpleNamespace
+ from typing import Any
+ from uuid import uuid4
+ 
+ import httpx
+ import pytest
+ from alembic import command
+ from alembic.config import Config
+ from alembic.script import ScriptDirectory
+-from tuntun_contracts.base import canonical_bytes
++from tuntun_contracts.actions import ActionBinding
++from tuntun_contracts.base import canonical_bytes, canonical_mapping_bytes
++from tuntun_contracts.commitments import commit_private
+ from tuntun_contracts.poc.framing import (
+     AckPayload,
+     ControlFrame,
+     ControlKind,
+     ErrorPayload,
+     PcmFrame,
+     PttControl,
+     PttErrorReason,
+     PttInputMode,
+     PttSessionOutcome,
+ )
++from tuntun_contracts.policy import AssuranceLevel, AuthContext
+ from tuntun_core.adapters.keychain.provider import SECRET_IDS
+ from tuntun_core.adapters.openai import client as openai_client
+ from tuntun_core.adapters.reachy.commissioning import ReachyA05StateStatus
+ from tuntun_core.adapters.reachy.production_ptt import ReachyA05TalkRuntime
+ from tuntun_core.adapters.reachy.ssh_ptt import SshPttBridge
++from tuntun_core.adapters.sqlcipher.async_unit_of_work import AsyncUnitOfWorkFactory
+ from tuntun_core.adapters.sqlcipher.connection import _registry_snapshot
+ from tuntun_core.adapters.sqlcipher.engine import create_sqlcipher_engine
+ from tuntun_core.bootstrap import container as container_module
+ from tuntun_core.bootstrap import installed_live_cloud_production as installed
++from tuntun_core.bootstrap.lifecycle import CoreProcessLease
+ from tuntun_core.bootstrap.live_cloud_poc import (
+     live_cloud_talk_gate_available,
+     production_live_cloud_dependencies,
+     run_live_cloud_reachy_managed,
+ )
++from tuntun_core.bootstrap.timers import build_sqlcipher_timer_runtime
+ from tuntun_core.config.paths import ApplicationPaths
++from tuntun_core.domain.timer import TimerCancel, TimerCreate
+ from tuntun_core.resources import live_cloud_bundle
++from tuntun_core.services.actions.parameter_binding import (
++    timer_create_parameters,
++    timer_target_parameters,
++)
+ from tuntun_core.services.identity.runtime import _TASK1_SECRET_MATERIAL_SLOTS
+ from tuntun_core.services.poc.session_supervisor import CorePttSessionSupervisor
+ from tuntun_core.services.providers.openai_speech_activation_commissioning import (
+     openai_speech_activation_snapshot_uuid,
+ )
+ from tuntun_core.services.providers.tts_activation import (
+     bind_cloud_stt_activation_evidence,
+     bind_cloud_tts_activation_evidence,
+     encode_cloud_stt_activation_evidence,
+     encode_cloud_tts_activation_evidence,
+ )
+ from tuntun_core.services.storage_time import utc_storage
+ from tuntun_edge.poc.reachy_ptt import ReachyPttSession
++from tuntun_testing.fake_clock import FakeClock
+ from tuntun_testing.openai_runtime_identity import (
+     TestProductionMacOSKeychainSecretProvider as FixtureKeychain,
+ )
+ from tuntun_testing.openai_runtime_identity import (
+     installed_test_production_openai_runtime_identity,
+ )
+ 
+ from tests.fixtures import offline_reachy_ptt as boundary_module
+ from tests.fixtures import reachy_a05_commissioning as commissioning
+ from tests.fixtures.offline_reachy_ptt import (
+@@ -78,20 +90,21 @@
+     install_offline_ptt_boundary,
+ )
+ from tests.integration.providers.test_route_authorization_once import _openai_review
+ from tests.integration.providers.test_sql_cloud_activation_evidence_store import (
+     _cloud_stt_evidence,
+     _cloud_tts_evidence,
+ )
+ from tests.integration.test_installed_live_cloud_context_sql import (
+     DEVICE_ID,
+     HOUSEHOLD_ID,
++    OWNER_ID,
+     _seed_installed_scope,
+ )
+ 
+ NOW = datetime(2026, 9, 20, 4, tzinfo=UTC)
+ PURPOSES = ["cloud_stt", "cloud_reasoning", "cloud_tts"]
+ DATABASE_KEY = bytes([1]) * 32
+ 
+ 
+ def _control_summary(frame: ControlFrame) -> tuple[str, str | None]:
+     payload = frame.control.payload
+@@ -159,20 +172,23 @@
+         assert package == "tuntun_core"
+         return package_root
+ 
+     monkeypatch.setattr(live_cloud_bundle, "resource_files", resource_files)
+     state = SimpleNamespace(
+         paths=paths,
+         database=database,
+         now=NOW,
+         accesses=[],
+         containers=[],
++        built_containers=[],
++        core_leases=[],
++        installed_runtimes=[],
+         background_tasks=[],
+         factories=[],
+         transports=[],
+         clients=[],
+         events=[],
+         requests=[],
+         presentations=[],
+         decisions=[],
+         activations=[],
+         consent_snapshots=[],
+@@ -293,20 +309,46 @@
+             turn = await original_open(factory, **kwargs)
+             assert turn.execution is not None
+             assert turn.pipeline._deadlines._operation_attachments is turn.execution.attachments
+             state.executions.append(turn.execution)
+             return turn
+         finally:
+             trace_lifecycle("voice_open_returned")
+ 
+     monkeypatch.setattr(installed.OpenAILiveVoiceTurnFactory, "open", open_voice)
+     state.executions = []
++
++    original_container_init = container_module.ProductionContainer.__init__
++
++    def container_init(container: Any, *args: Any, **kwargs: Any) -> None:
++        original_container_init(container, *args, **kwargs)
++        state.built_containers.append(container)
++
++    monkeypatch.setattr(container_module.ProductionContainer, "__init__", container_init)
++    state.acquire_core_lease = CoreProcessLease.acquire
++
++    def acquire_core_lease(cls: Any, path: Path) -> CoreProcessLease:
++        assert cls is CoreProcessLease
++        lease = state.acquire_core_lease(path)
++        state.core_leases.append(lease)
++        return lease
++
++    monkeypatch.setattr(CoreProcessLease, "acquire", classmethod(acquire_core_lease))
++
++    original_runtime_init = installed._InstalledProviderFreeRuntime.__init__
++
++    def runtime_init(runtime: Any, *args: Any, **kwargs: Any) -> None:
++        original_runtime_init(runtime, *args, **kwargs)
++        state.installed_runtimes.append(runtime)
++
++    monkeypatch.setattr(installed._InstalledProviderFreeRuntime, "__init__", runtime_init)
++
+     original_supervisor_init = CorePttSessionSupervisor.__init__
+ 
+     def init_supervisor(supervisor: Any, **kwargs: Any) -> None:
+         original_supervisor_init(supervisor, **kwargs)
+         execution = kwargs["execution"]
+         assert execution is state.executions[-1]
+         assert supervisor._deadlines._operation_attachments is execution.attachments
+ 
+     monkeypatch.setattr(CorePttSessionSupervisor, "__init__", init_supervisor)
+ 
+@@ -360,20 +402,22 @@
+                 headers=headers,
+                 json={
+                     "text": "Hello TunTun",
+                     "usage": {"type": "duration", "seconds": "0.02"},
+                     "languages": [{"code": "en"}],
+                 },
+             )
+         body = json.loads(request.content)
+         if path == "/v1/responses":
+             assert body["model"] == "gpt-5.6-sol" and body["store"] is False
++            assert body.get("tools", []) == []
++            assert body.get("tool_choice", "none") == "none"
+             state.requests.append(("POST", path, body["model"], body["store"]))
+             answer = json.dumps(
+                 {
+                     "answer_text": "Hello from offline rehearsal.",
+                     "answer_language": "en",
+                     "memory_proposals": [],
+                     "action_proposals": [],
+                     "uncertainty_micros": 0,
+                 }
+             )
+@@ -744,22 +788,314 @@
+             isinstance(frame, ControlFrame) and frame.control.kind is ControlKind.SAFETY_ACK
+             for frame in boundary.processes[0].core_frames
+         )
+         == 1
+     )
+     coordinator = state.containers[0].turn_coordinator
+     tracker = state.containers[0].core.operations
+     assert coordinator.state.value == "idle" and coordinator.safety_blocked_record is None
+     assert tracker._fault is None
+     assert not tracker._entries and not tracker._turns and not tracker._waiters
++
++
++def _installed_timer_auth(state: Any, request: TimerCreate | TimerCancel) -> AuthContext:
++    creating = isinstance(request, TimerCreate)
++    action_name = "timer.create" if creating else "timer.cancel"
++    parameters = (
++        timer_create_parameters(request)
++        if creating
++        else timer_target_parameters(request.timer_id, request.idempotency_key)
++    )
++    key = state.accesses[0].task1_keys.action_parameters
++    binding = ActionBinding(
++        household_id=request.household_id,
++        proposal_id=uuid4(),
++        turn_id=uuid4(),
++        idempotency_key=request.idempotency_key,
++        action_name=action_name,
++        resource_type="timer",
++        resource_id=request.timer_id,
++        parameter_commitment=commit_private(
++            key.root_key,
++            key.key_id,
++            "action.parameters",
++            canonical_mapping_bytes(parameters),
++        ),
++        policy_version="phase1-test-v1",
++        session_id=request.session_id,
++        subject_id=request.subject_id,
++    )
++    return AuthContext(
++        grant_id=uuid4(),
++        subject_id=request.subject_id,
++        binding=binding,
++        assurance=AssuranceLevel.CONFIRMED,
++        assurance_source="explicit_confirmation",
++        consumed_at=NOW - timedelta(seconds=60),
++    )
+ 
+ 
++def _seed_installed_timer(
++    state: Any,
++    timer_state: str,
++    *,
++    other_household: bool = False,
++    other_subject: bool = False,
++) -> None:
++    assert timer_state in {
++        "empty",
++        "overdue",
++        "future",
++        "announcing",
++        "announced",
++        "cancelled",
++        "missed",
++    }
++    if timer_state == "empty":
++        return
++    household_id = uuid4() if other_household else HOUSEHOLD_ID
++    subject_id = uuid4() if other_household or other_subject else OWNER_ID
++    device_id = uuid4() if other_household else DEVICE_ID
++    session_id = uuid4()
++    created_at = NOW - timedelta(seconds=60)
++    timestamp = utc_storage(created_at)
++    engine = create_sqlcipher_engine(state.database, DATABASE_KEY)
++    try:
++        with engine.begin() as connection:
++            if other_household:
++                connection.exec_driver_sql(
++                    "INSERT INTO households(id,display_label_ciphertext,timezone,created_at) "
++                    "VALUES(?,?,'Asia/Singapore',?)",
++                    (str(household_id), b"other-household", timestamp),
++                )
++            if other_household or other_subject:
++                connection.exec_driver_sql(
++                    "INSERT INTO subjects(id,household_id,guardian_id,guardian_generation,"
++                    "profile_class,encrypted_display_label,encrypted_persona_traits,"
++                    "current_consent_receipt_ids,active,authority_generation,version,"
++                    "next_reenrollment_reminder_at,created_at,updated_at,revoked_at) "
++                    "VALUES(?,?,NULL,0,'adult',?,NULL,?,1,1,1,NULL,?,?,NULL)",
++                    (
++                        str(subject_id),
++                        str(household_id),
++                        b"other-subject",
++                        b"[]",
++                        timestamp,
++                        timestamp,
++                    ),
++                )
++            if other_household:
++                connection.exec_driver_sql(
++                    "INSERT INTO devices(id,household_id,kind,certificate_fingerprint,"
++                    "signing_public_key,signing_key_id,last_sequence,paired_at,revoked_at) "
++                    "VALUES(?,?,?,?,?,?,0,?,NULL)",
++                    (
++                        str(device_id),
++                        str(household_id),
++                        "camera",
++                        f"fixture-{device_id}",
++                        b"public-key",
++                        "timer-history-device-v1",
++                        timestamp,
++                    ),
++                )
++            connection.exec_driver_sql(
++                "INSERT INTO sessions(id,household_id,device_id,state,speaker_subject_id,"
++                "opened_at,last_activity_at,closed_at) VALUES(?,?,?,'active',?,?,?,NULL)",
++                (
++                    str(session_id),
++                    str(household_id),
++                    str(device_id),
++                    str(subject_id),
++                    timestamp,
++                    timestamp,
++                ),
++            )
++
++        async def seed() -> None:
++            factory = AsyncUnitOfWorkFactory(engine)
++            clock = FakeClock(created_at)
++            service = build_sqlcipher_timer_runtime(
++                factory, clock, state.accesses[0].task1_keys
++            ).service
++            request = TimerCreate(
++                timer_id=uuid4(),
++                household_id=household_id,
++                session_id=session_id,
++                subject_id=subject_id,
++                duration_seconds=3_600 if timer_state == "future" else 5,
++                label="private synthetic timer label",
++                idempotency_key=uuid4(),
++            )
++            try:
++                async with factory() as uow:
++                    timer = await service.create_in_uow(
++                        uow, request, _installed_timer_auth(state, request)
++                    )
++                    await uow.commit()
++                if timer_state == "cancelled":
++                    cancellation = TimerCancel(
++                        timer_id=timer.timer_id,
++                        household_id=household_id,
++                        session_id=session_id,
++                        subject_id=subject_id,
++                        idempotency_key=uuid4(),
++                    )
++                    async with factory() as uow:
++                        timer = await service.cancel_in_uow(
++                            uow,
++                            cancellation,
++                            _installed_timer_auth(state, cancellation),
++                        )
++                        await uow.commit()
++                    assert timer.state == "cancelled"
++                elif timer_state in {"announcing", "announced", "missed"}:
++                    clock.advance(10)
++                    claimed = await service.claim_due(clock.now())
++                    assert len(claimed) == 1 and claimed[0].timer_id == timer.timer_id
++                    claim = claimed[0]
++                    assert claim.state == "announcing" and claim.claim_id is not None
++                    if timer_state == "announced":
++                        timer = await service.mark_announced(
++                            timer.timer_id, claim.claim_id, uuid4()
++                        )
++                        assert timer.state == "announced"
++                        assert timer.announcement_receipt_id is not None
++                    elif timer_state == "missed":
++                        timer = await service.mark_missed(timer.timer_id, claim.claim_id)
++                        assert timer.state == "missed"
++            finally:
++                await factory.aclose()
++
++        asyncio.run(seed())
++        with engine.begin() as connection:
++            connection.exec_driver_sql(
++                "UPDATE sessions SET state='closed',closed_at=?,last_activity_at=? WHERE id=?",
++                (
++                    utc_storage(NOW - timedelta(seconds=1)),
++                    utc_storage(NOW - timedelta(seconds=1)),
++                    str(session_id),
++                ),
++            )
++    finally:
++        engine.dispose()
++    assert _registry_snapshot(state.database) is None
++
++
++def _installed_timer_snapshot(state: Any) -> tuple[tuple[Any, ...], tuple[Any, ...]]:
++    engine = create_sqlcipher_engine(state.database, DATABASE_KEY)
++    try:
++        with engine.connect() as connection:
++            timers = tuple(
++                tuple(row)
++                for row in connection.exec_driver_sql(
++                    "SELECT * FROM timers ORDER BY timer_id"
++                ).all()
++            )
++            rows = (
++                connection.exec_driver_sql("SELECT * FROM audit_receipts ORDER BY ordinal")
++                .mappings()
++                .all()
++            )
++            audits = tuple(
++                tuple(row.values())
++                for row in rows
++                if json.loads(row["canonical_body_json"])["action_code"].startswith("timer.")
++            )
++        return timers, audits
++    finally:
++        engine.dispose()
++
++
++def _assert_installed_lease_held(state: Any, container: Any) -> None:
++    assert len(state.core_leases) == 1
++    lease = state.core_leases[0]
++    assert container.core_process_lease is lease
++    assert container.startup_turn_recovery.process_lease is lease
++    assert lease.path == state.paths.data / "core-process.lock"
++    lease.require_held()
++    with pytest.raises(RuntimeError, match="^core_process_lease_held$"):
++        state.acquire_core_lease(lease.path)
++
++
++def _assert_installed_resources_released(state: Any, preexisting_tasks: set[Any]) -> None:
++    assert all(access.uow_factory._closed for access in state.accesses)
++    assert all(access.uow_factory._active_owner is None for access in state.accesses)
++    assert all(not access.uow_factory._transaction_lock.locked() for access in state.accesses)
++    for lease in state.core_leases:
++        with pytest.raises(RuntimeError, match="^core_process_lease_not_held$"):
++            lease.require_held()
++        successor = state.acquire_core_lease(lease.path)
++        successor.release_after_shutdown()
++    assert all(task.done() for task in state.background_tasks)
++    assert all(task.done() for task in state.boundary.edge_tasks)
++    assert all(process.closed for process in state.boundary.processes)
++    assert all(source.closed for source in state.boundary.inputs)
++    assert all(transport.closed for transport in state.transports)
++    assert all(client.is_closed() for client in state.clients)
++    assert _registry_snapshot(state.database) is None
++    assert not (asyncio.all_tasks() - preexisting_tasks)
++
++
++def _observe_guest_timer_profile(state: Any, monkeypatch: pytest.MonkeyPatch) -> None:
++    original_start = container_module.ProductionContainer.start
++    original_open = installed.OpenAILiveVoiceTurnFactory.open
++    original_build_timer = container_module.build_sqlcipher_timer_runtime
++    timer_builds: list[Any] = []
++    state.timer_profile_checks = []
++
++    def build_timer(*args: Any, **kwargs: Any) -> Any:
++        timer_builds.append(args)
++        return original_build_timer(*args, **kwargs)
++
++    def require_profile(container: Any, stage: str) -> None:
++        _assert_installed_lease_held(state, container)
++        assert container.timer_runtime is None and container.timer_lifecycle is None
++        assert container.readiness_dependencies == (
++            container.identity_lifecycle,
++            container.budget_lifecycle,
++        )
++        registry = container.action_memory.action_provider_registry
++        assert not ({"timer.create", "timer.cancel"} & registry.action_names())
++        for action in ("timer.create", "timer.cancel"):
++            with pytest.raises(PermissionError, match="^action_provider_not_registered$"):
++                registry.get(action)
++        probes = container.require_operational_views().health._probes
++        assert not any(getattr(probe, "component", None) == "scheduler" for probe in probes)
++        with pytest.raises(RuntimeError, match="^offline_stack_runtime_unavailable$"):
++            container._build_default_offline_stack(
++                identity=installed._GuestOnlyIdentity(),
++                model_registry=None,
++                asr_decoder=None,
++                confirmation_prompt_player=None,
++                confirmation_responses=None,
++            )
++        assert timer_builds == []
++        assert not any(
++            task.get_name() == "timer-announcement-coordinator" for task in asyncio.all_tasks()
++        )
++        state.timer_profile_checks.append(stage)
++
++    async def start(container: Any) -> None:
++        require_profile(container, "before_start")
++        await original_start(container)
++        require_profile(container, "after_start")
++
++    async def open_voice(factory: Any, **kwargs: Any) -> Any:
++        require_profile(state.built_containers[0], "voice_open")
++        return await original_open(factory, **kwargs)
++
++    monkeypatch.setattr(container_module, "build_sqlcipher_timer_runtime", build_timer)
++    monkeypatch.setattr(container_module.ProductionContainer, "start", start)
++    monkeypatch.setattr(installed.OpenAILiveVoiceTurnFactory, "open", open_voice)
++
++
+ def _rehearse_installed_guest_turn(state: Any) -> list[PttSessionOutcome]:
+     assert live_cloud_talk_gate_available() is True
+     dependencies = production_live_cloud_dependencies()
+ 
+     async def rehearse() -> list[PttSessionOutcome]:
+         primary: BaseException | None = None
+         preexisting_tasks = asyncio.all_tasks()
+         try:
+             outcomes = await run_live_cloud_reachy_managed(
+                 dependencies,
+@@ -879,25 +1215,34 @@
+                         *(asyncio.all_tasks() - preexisting_tasks),
+                     }
+                     for task in owned:
+                         if not task.done():
+                             task.cancel()
+                     await asyncio.gather(*owned, return_exceptions=True)
+ 
+     return asyncio.run(rehearse())
+ 
+ 
++@pytest.mark.parametrize("timer_history", ("empty", "announced", "cancelled", "missed"))
+ def test_installed_guest_ptt_completes_one_turn_with_real_sql_authorities(
+     installed_offline_ptt: Any,
++    monkeypatch: pytest.MonkeyPatch,
++    timer_history: str,
+ ) -> None:
+     state = installed_offline_ptt
++    _seed_installed_timer(state, timer_history)
++    timer_before = _installed_timer_snapshot(state)
++    _observe_guest_timer_profile(state, monkeypatch)
+     outcomes = _rehearse_installed_guest_turn(state)
++    assert _installed_timer_snapshot(state) == timer_before
++    assert state.timer_profile_checks == ["before_start", "after_start", "voice_open"]
++    assert len(state.built_containers) == len(state.core_leases) == 1
+     assert outcomes == [PttSessionOutcome.COMPLETED], {
+         "lifecycle_trace": state.lifecycle_trace,
+         "control_trace": state.control_trace,
+         "edge_outcomes": state.boundary.edge_outcomes,
+         "provider_requests": state.requests,
+     }
+     assert len(state.containers) == len(state.factories) == len(state.clients) == 1
+     tracker = state.containers[0].core.operations
+     assert tracker is not None
+     assert state.containers[0].turn_coordinator.operations is tracker
+@@ -937,21 +1282,27 @@
+     assert all(client.is_closed() for client in state.clients)
+     assert state.background_tasks and all(task.done() for task in state.background_tasks)
+     assert all(access.uow_factory._closed for access in state.accesses)
+     for container in state.containers:
+         with pytest.raises(RuntimeError, match="core_process_lease_not_held"):
+             container.core_process_lease.require_held()
+     assert _registry_snapshot(state.database) is None
+     engine = create_sqlcipher_engine(state.database, DATABASE_KEY)
+     try:
+         with engine.connect() as connection:
+-            sessions = connection.exec_driver_sql("SELECT * FROM sessions").mappings().all()
++            sessions = (
++                connection.exec_driver_sql(
++                    "SELECT * FROM sessions WHERE speaker_subject_id IS NULL"
++                )
++                .mappings()
++                .all()
++            )
+             calls = (
+                 connection.exec_driver_sql("SELECT * FROM provider_calls ORDER BY rowid")
+                 .mappings()
+                 .all()
+             )
+             reservations = (
+                 connection.exec_driver_sql("SELECT * FROM budget_reservations").mappings().all()
+             )
+             ledger = connection.exec_driver_sql("SELECT * FROM cost_ledger").mappings().all()
+             receipts = (
+
+## tests/unit/poc/test_installed_live_cloud_production.py
+
+--- .superpowers/sdd/installed-ptt-timer-before/tests/unit/poc/test_installed_live_cloud_production.py	2026-09-23 18:20:42
++++ tests/unit/poc/test_installed_live_cloud_production.py	2026-09-23 18:30:27
+@@ -1,14 +1,15 @@
+ from __future__ import annotations
+ 
+ import asyncio
+ import base64
++import inspect
+ from dataclasses import replace
+ from datetime import UTC, datetime, timedelta, timezone
+ from pathlib import Path
+ from typing import Any, cast
+ from uuid import UUID
+ 
+ import pytest
+ import tuntun_core.bootstrap.installed_live_cloud_production as installed_production
+ import tuntun_core.services.providers.openai_speech_activation_commissioning as commissioning
+ from tuntun_core.bootstrap.installed_live_cloud_production import (
+@@ -830,10 +831,19 @@
+         task1_keys=cast(Any, object()),
+         runtime_identities=cast(Any, object()),
+         policy_guard=cast(Any, object()),
+         evidence_store=cast(Any, object()),
+     )
+ 
+     with pytest.raises(asyncio.CancelledError) as captured:
+         await access.close()
+ 
+     assert captured.value.__notes__ == ["additional installed live cloud engine cleanup failure"]
++
++
++def test_installed_ptt_composer_uses_closed_profile_without_placeholder_player() -> None:
++    source = inspect.getsource(installed_production._InstalledProviderFreeRuntime.start)
++    assert "ProductionContainer.build_guest_ptt(" in source
++    assert "ProductionContainer.build(" not in source
++    assert "timer_prompt_player" not in source
++    assert "FixedPromptPlayer(" not in source
++    assert not hasattr(installed_production, "_UnavailableFixedPromptSink")
+
+## tests/integration/identity/test_production_container_wiring.py
+
+--- .superpowers/sdd/installed-ptt-timer-before/tests/integration/identity/test_production_container_wiring.py	2026-09-23 18:20:42
++++ tests/integration/identity/test_production_container_wiring.py	2026-09-23 18:32:05
+@@ -19,20 +19,21 @@
+ from alembic import command
+ from alembic.config import Config
+ from alembic.operations import Operations
+ from alembic.runtime.migration import MigrationContext
+ from tuntun_contracts.actions import ActionBinding, ActionReceipt
+ from tuntun_contracts.base import Commitment, Sensitivity, canonical_bytes
+ from tuntun_contracts.commitments import commit_private
+ from tuntun_contracts.policy import AssuranceLevel, AuthContext
+ from tuntun_contracts.provider import RouteAuthorization
+ from tuntun_contracts.reachy import SafetyReceipt
++from tuntun_core.adapters.reachy.production_ptt import ReachyLivePttSafetyAuthority
+ from tuntun_core.adapters.sqlcipher.action_proposal_crypto import ActionProposalCrypto
+ from tuntun_core.adapters.sqlcipher.async_unit_of_work import AsyncUnitOfWorkFactory
+ from tuntun_core.adapters.sqlcipher.data_lifecycle import (
+     SqlBackupRecipientRepository,
+     SqlManagedBackupCatalog,
+     SqlOneTimeActionResultStore,
+ )
+ from tuntun_core.adapters.sqlcipher.engine import create_sqlcipher_engine
+ from tuntun_core.adapters.sqlcipher.timer_repository import SqlTimerRepository
+ from tuntun_core.bootstrap.action_memory import ActionMemoryRuntime, ProductionActionReceiptFactory
+@@ -1436,34 +1437,43 @@
+         tmp_path=tmp_path,
+         async_uow_factory=async_uow_factory,
+         clock=clock,
+     )
+     started = False
+     try:
+         assert type(production.timer_runtime) is TimerRuntime
+         assert type(production.timer_runtime.service) is TimerService
+         assert type(production.timer_runtime.repository) is SqlTimerRepository
+         assert type(production.timer_lifecycle) is TimerRuntimeSupervisor
++        assert production.timer_lifecycle.runtime is production.timer_runtime
++        scheduler_probes = [
++            probe
++            for probe in production.require_operational_views().health._probes
++            if getattr(probe, "component", None) == "scheduler"
++        ]
++        assert len(scheduler_probes) == 1
++        assert scheduler_probes[0].dependencies == (production.timer_lifecycle,)
+         assert not hasattr(production.timer_runtime, "action_provider")
+ 
+         assert production.readiness_dependencies == (
+             production.identity_lifecycle,
+             production.budget_lifecycle,
+             production.timer_lifecycle,
+         )
+         with pytest.raises(RuntimeError, match="timer_runtime_unhealthy"):
+             production.timer_lifecycle.require_ready()
+ 
+         await production.start()
+         started = True
+ 
+         production.timer_lifecycle.require_ready()
++        assert (await scheduler_probes[0].snapshot()).status == "healthy"
+         for dependency in production.readiness_dependencies:
+             dependency.require_ready()
+     finally:
+         if started:
+             await production.stop()
+         else:
+             production.core_process_lease.release_after_shutdown()
+         await async_uow_factory.aclose()
+ 
+ 
+@@ -2009,43 +2019,119 @@
+ 
+         timers = await production.timer_runtime.service.status(household_id, subject_id)
+         assert len(timers) == 1
+         assert timers[0].timer_id == staged.validated.draft.resource_id
+         assert timers[0].duration_seconds == 60
+         assert execution_receipt.proposal_id == proposal_id
+         assert execution_receipt.action_name == "timer.create"
+     finally:
+         production.core_process_lease.release_after_shutdown()
+         await async_uow_factory.aclose()
++
++
++def test_guest_ptt_builder_has_closed_signature() -> None:
++    parameters = inspect.signature(ProductionContainer.build_guest_ptt).parameters
++    assert set(parameters) == {
++        "reachy",
++        "sqlcipher_uow_factory",
++        "task1_identity_key_provider",
++        "clock",
++        "price_catalog",
++        "budget_evidence",
++        "provider_defaults_path",
++    }
++    assert all(
++        parameter.kind is inspect.Parameter.KEYWORD_ONLY for parameter in parameters.values()
++    )
++    assert all(parameter.default is inspect.Parameter.empty for parameter in parameters.values())
++    ordinary = inspect.signature(ProductionContainer.build).parameters
++    assert ordinary["timer_prompt_player"].default is inspect.Parameter.empty
++
++
++@pytest.mark.asyncio
++@pytest.mark.parametrize("authority_kind", ("exact", "duck", "subclass"))
++async def test_guest_ptt_builder_requires_exact_authority(
++    migrated_sqlcipher_engine,
++    clock,
++    tmp_path: Path,
++    authority_kind: str,
++) -> None:
++    class DerivedAuthority(ReachyLivePttSafetyAuthority):
++        pass
++
++    authority = {
++        "exact": ReachyLivePttSafetyAuthority,
++        "duck": _ReachyStartupSafety,
++        "subclass": DerivedAuthority,
++    }[authority_kind]()
++    factory = AsyncUnitOfWorkFactory(migrated_sqlcipher_engine.engine)
++    application_paths = _application_paths(tmp_path)
++    production = None
++    try:
++        with installed_test_production_openai_runtime_identity(container_module, application_paths):
++            kwargs = dict(
++                reachy=authority,
++                sqlcipher_uow_factory=factory,
++                task1_identity_key_provider=StaticTask1IdentityKeyProvider(),
++                clock=clock,
++                price_catalog=_price_catalog(),
++                budget_evidence=_budget_evidence(clock),
++                provider_defaults_path=_provider_defaults_path(tmp_path),
++            )
++            if authority_kind != "exact":
++                with pytest.raises(TypeError):
++                    ProductionContainer.build_guest_ptt(**kwargs)
++                return
++            production = ProductionContainer.build_guest_ptt(**kwargs)
++        assert production.timer_runtime is None and production.timer_lifecycle is None
++        assert production.task1_identity.uow_factory is factory
++        assert production.startup_turn_recovery.process_lease is production.core_process_lease
++        assert production.readiness_dependencies == (
++            production.identity_lifecycle,
++            production.budget_lifecycle,
++        )
++        assert production.action_memory.action_provider_registry.action_names() == (
++            PRODUCTION_ACTION_PROVIDER_NAMES - {"timer.create", "timer.cancel"}
++        )
++        assert not any(
++            getattr(probe, "component", None) == "scheduler"
++            for probe in production.require_operational_views().health._probes
++        )
++    finally:
++        if production is not None:
++            await production.stop()
++        await factory.aclose()
+ 
+ 
+ @pytest.mark.asyncio
++@pytest.mark.parametrize("player", (None, object()), ids=("null", "wrong-object"))
+ async def test_production_build_fails_closed_before_timer_provider_without_prompt_player(
+     migrated_sqlcipher_engine,
+     clock,
+     tmp_path: Path,
++    player,
+ ) -> None:
+     async_uow_factory = AsyncUnitOfWorkFactory(migrated_sqlcipher_engine.engine)
+     _ensure_timer_schema(async_uow_factory)
+     try:
+         application_paths = _application_paths(tmp_path)
+         with (
+             installed_test_production_openai_runtime_identity(
+                 container_module,
+                 application_paths,
+             ),
+             pytest.raises(TypeError, match="timer_prompt_player_required"),
+         ):
+             ProductionContainer.build(
+                 reachy=_ReachyStartupSafety(),
+                 sqlcipher_uow_factory=async_uow_factory,
+-                timer_prompt_player=object(),
++                timer_prompt_player=player,
+                 task1_identity_key_provider=StaticTask1IdentityKeyProvider(),
+                 clock=clock,
+                 price_catalog=_price_catalog(),
+                 budget_evidence=_budget_evidence(clock),
+                 provider_defaults_path=_provider_defaults_path(tmp_path),
+             )
+     finally:
+         await async_uow_factory.aclose()
+ 
+ 
+
+## tests/integration/timers/test_timer_migration.py
+
+--- .superpowers/sdd/installed-ptt-timer-before/tests/integration/timers/test_timer_migration.py	2026-09-23 18:35:53
++++ tests/integration/timers/test_timer_migration.py	2026-09-23 18:36:30
+@@ -12,21 +12,21 @@
+ def test_timer_schema_is_encrypted_and_constrains_transition_shapes(tmp_path: Path) -> None:
+     private = Path(os.path.realpath(tmp_path)) / "private"
+     private.mkdir(mode=0o700)
+     private.chmod(0o700)
+     path = private / "tuntun.db"
+ 
+     upgrade_encrypted(path, KEY, None)
+     database = open_sqlcipher(path, KEY)
+     try:
+         assert database.execute("SELECT version_num FROM alembic_version").fetchall() == [
+-            ("0009_lifecycle_action_results",)
++            ("0023_search_status_lifecycle",)
+         ]
+         columns = {
+             str(row[1]): (str(row[2]), int(row[3]))
+             for row in database.execute("PRAGMA table_info(timers)")
+         }
+         assert columns["timer_id"] == ("VARCHAR(36)", 1)
+         assert columns["label_hmac_b64"] == ("VARCHAR(44)", 1)
+         assert columns["state"] == ("VARCHAR(16)", 1)
+         indexes = {
+             str(row[1]): bool(row[2]) for row in database.execute("PRAGMA index_list('timers')")
+
+## tests/integration/reachy/test_production_composition.py
+
+--- .superpowers/sdd/installed-ptt-timer-before/tests/integration/reachy/test_production_composition.py	2026-09-23 18:35:54
++++ tests/integration/reachy/test_production_composition.py	2026-09-23 18:36:30
+@@ -1692,21 +1692,21 @@
+             serve_factory.started,
+             label="Reachy WSS listener start",
+             start_task=start_task,
+             production=production,
+             events=events,
+         )
+         session = _StopAllSession(events)
+         await production.current_reachy_session.publish(DEVICE_ID, session)
+         await _await_production_start_or_cleanup(start_task, production, events)
+         turn_id = uuid4()
+-        await production.turn_coordinator.start(turn_id)
++        await production.turn_coordinator.start(turn_id, household_id=HOUSEHOLD_ID)
+         lock_path = production.core_process_lease.path
+ 
+         await production.stop()
+         await production.stop()
+ 
+         with pytest.raises(RuntimeError, match="reachy_authenticated_session_unavailable"):
+             production.current_reachy_session.require_ready()
+         assert ("reachy.stop_all.v1", turn_id) in session.requests
+         assert events.index(f"session.exchange:reachy.stop_all.v1:{turn_id}") < events.index(
+             "wss.close"
+
+## tests/integration/test_installed_guest_ptt_timer_isolation.py
+
+--- /dev/null	2026-09-23 18:40:07
++++ tests/integration/test_installed_guest_ptt_timer_isolation.py	2026-09-23 18:32:05
+@@ -0,0 +1,634 @@
++from __future__ import annotations
++
++import asyncio
++import threading
++from types import SimpleNamespace
++from typing import Any
++
++import pytest
++from sqlalchemy.engine import Connection, Engine
++from tuntun_core.adapters.reachy.production_ptt import ReachyA05TalkRuntime
++from tuntun_core.adapters.sqlcipher.async_unit_of_work import (
++    AsyncUnitOfWork,
++    AsyncUnitOfWorkFactory,
++)
++from tuntun_core.adapters.sqlcipher.unit_of_work import UnitOfWork
++from tuntun_core.bootstrap import container as container_module
++from tuntun_core.bootstrap import installed_live_cloud_production as installed
++from tuntun_core.bootstrap.live_cloud_poc import (
++    production_live_cloud_dependencies,
++    run_live_cloud_reachy_managed,
++)
++
++from tests.integration.test_installed_guest_ptt_offline import (
++    _assert_installed_lease_held,
++    _assert_installed_resources_released,
++    _installed_timer_snapshot,
++    _seed_installed_timer,
++)
++from tests.integration.test_installed_guest_ptt_offline import (
++    installed_offline_ptt as installed_offline_ptt,
++)
++
++
++def _installed_attempt(state: Any) -> BaseException | None:
++    dependencies = production_live_cloud_dependencies()
++
++    async def attempt() -> BaseException | None:
++        preexisting = asyncio.all_tasks()
++        caught: BaseException | None = None
++        try:
++            await run_live_cloud_reachy_managed(
++                dependencies,
++                runtime=ReachyA05TalkRuntime(state.repository),
++                turns=1,
++            )
++        except BaseException as error:
++            caught = error
++        _assert_installed_resources_released(state, preexisting)
++        return caught
++
++    return asyncio.run(attempt())
++
++
++@pytest.mark.parametrize("timer_state", ("overdue", "future", "announcing"))
++@pytest.mark.parametrize("scope", ("installed-owner", "other-subject", "other-household"))
++def test_installed_pending_timer_rejected_before_start_without_mutation(
++    installed_offline_ptt: Any,
++    timer_state: str,
++    scope: str,
++) -> None:
++    state = installed_offline_ptt
++    _seed_installed_timer(
++        state,
++        timer_state,
++        other_household=scope == "other-household",
++        other_subject=scope == "other-subject",
++    )
++    before = _installed_timer_snapshot(state)
++    assert before[0] and before[1]
++
++    error = _installed_attempt(state)
++
++    # Durable comparison first: an overdue claim or announcing recovery cannot
++    # hide behind a later startup failure with an apparently suitable code.
++    assert _installed_timer_snapshot(state) == before
++    assert type(error) is PermissionError
++    assert str(error) == "installed_guest_ptt_timer_conflict"
++    assert error.__cause__ is None
++    assert state.containers == []
++    assert len(state.built_containers) == len(state.core_leases) == 1
++    assert state.built_containers[0].core_process_lease is state.core_leases[0]
++    assert state.background_tasks == []
++    assert state.factories == state.clients == state.transports == state.requests == []
++    assert state.presentations == state.decisions == []
++    assert state.boundary.processes == state.boundary.inputs == state.boundary.edge_tasks == []
++
++
++def _observe_timer_guard(state: Any, monkeypatch: pytest.MonkeyPatch) -> Any:
++    observation = SimpleNamespace(active=False, originals=[], events=[], owner=None)
++    original_guard = installed._require_no_pending_timer_announcements
++    original_factory_call = AsyncUnitOfWorkFactory.__call__
++    original_start = container_module.ProductionContainer.start
++
++    def factory_call(factory: AsyncUnitOfWorkFactory) -> AsyncUnitOfWork:
++        original = original_factory_call(factory)
++        if observation.active and factory is state.accesses[-1].uow_factory:
++            observation.originals.append(original)
++        return original
++
++    async def guard(*, access: Any, container: Any, preflight: Any) -> None:
++        assert access is state.accesses[-1]
++        assert access.uow_factory is container.task1_identity.uow_factory
++        assert container is state.built_containers[-1]
++        assert type(preflight) is installed._InstalledTimerPreflight
++        assert preflight is state.installed_runtimes[-1]._timer_preflight
++        assert preflight.original is None
++        assert state.containers == []
++        assert state.requests == state.factories == []
++        _assert_installed_lease_held(state, container)
++        observation.owner = asyncio.current_task()
++        observation.events.append("guard_enter")
++        observation.active = True
++        try:
++            await original_guard(access=access, container=container, preflight=preflight)
++        finally:
++            observation.active = False
++            assert asyncio.current_task() is observation.owner
++            assert len(observation.originals) == 1
++            assert preflight.original is observation.originals[0]
++            _assert_guard_original_released(observation.originals[0])
++            _assert_installed_lease_held(state, container)
++            observation.events.append("guard_released")
++
++    async def start(container: Any) -> None:
++        assert observation.events == ["guard_enter", "guard_released"]
++        _assert_guard_original_released(observation.originals[0])
++        _assert_installed_lease_held(state, container)
++        observation.events.append("container_start")
++        await original_start(container)
++
++    monkeypatch.setattr(AsyncUnitOfWorkFactory, "__call__", factory_call)
++    monkeypatch.setattr(installed, "_require_no_pending_timer_announcements", guard)
++    monkeypatch.setattr(container_module.ProductionContainer, "start", start)
++    return observation
++
++
++def _assert_guard_original_released(original: AsyncUnitOfWork) -> None:
++    outcome = original.transaction_outcome
++    assert outcome is not None
++    assert outcome.state == "rolled_back" and outcome.exit_complete
++    assert original.terminal_release_complete
++    assert original._sync is None
++    assert original._task_owner is None
++    assert not original._owns_lock and not original._owner_claimed
++    assert not original._transaction_lock.locked()
++
++
++def test_installed_timer_absence_checked_under_exact_lease_before_start(
++    installed_offline_ptt: Any, monkeypatch: pytest.MonkeyPatch
++) -> None:
++    state = installed_offline_ptt
++    before = _installed_timer_snapshot(state)
++    observation = _observe_timer_guard(state, monkeypatch)
++    assert _installed_attempt(state) is None
++    assert observation.events == ["guard_enter", "guard_released", "container_start"]
++    assert _installed_timer_snapshot(state) == before
++    assert len(state.requests) == 3
++
++
++def test_installed_pending_timer_releases_guard_original_before_managed_cleanup(
++    installed_offline_ptt: Any, monkeypatch: pytest.MonkeyPatch
++) -> None:
++    state = installed_offline_ptt
++    _seed_installed_timer(state, "announcing")
++    before = _installed_timer_snapshot(state)
++    observation = _observe_timer_guard(state, monkeypatch)
++
++    error = _installed_attempt(state)
++
++    assert type(error) is PermissionError
++    assert str(error) == "installed_guest_ptt_timer_conflict"
++    assert observation.events == ["guard_enter", "guard_released"]
++    assert state.containers == state.background_tasks == []
++    assert state.requests == state.factories == []
++    assert _installed_timer_snapshot(state) == before
++
++
++class _PrivateTimerFault(Exception):
++    pass
++
++
++@pytest.mark.parametrize(
++    "fault", ("read", "rollback", "release", "cancel", "cancel_release", "read_release")
++)
++def test_installed_timer_guard_fault_denies_and_releases_original(
++    installed_offline_ptt: Any,
++    monkeypatch: pytest.MonkeyPatch,
++    fault: str,
++) -> None:
++    state = installed_offline_ptt
++    before = _installed_timer_snapshot(state)
++    observation = _observe_timer_guard(state, monkeypatch)
++    original_sql = UnitOfWork.exec_driver_sql
++    original_rollback = AsyncUnitOfWork.rollback
++    original_release = AsyncUnitOfWork._release_result_sources_after_unlock
++    original_run_sync = AsyncUnitOfWork.run_sync
++    read_entered = threading.Event()
++    release_read = threading.Event()
++    cancellations: list[asyncio.Task[Any]] = []
++    counters = {"read": 0, "rollback": 0, "release_fault": 0, "cancel": 0}
++
++    def target(original: AsyncUnitOfWork) -> bool:
++        return observation.active and original in observation.originals
++
++    def sql(db: UnitOfWork, statement: str, parameters: Any = ()) -> Any:
++        result = original_sql(db, statement, parameters)
++        normalized = " ".join(statement.lower().split())
++        if observation.active and "from timers" in normalized:
++            assert normalized.startswith("select exists(")
++            assert tuple(parameters) == ("scheduled", "announcing")
++            counters["read"] += 1
++            if fault.startswith("read"):
++                raise _PrivateTimerFault("private SQL fault detail")
++            if fault.startswith("cancel"):
++                read_entered.set()
++                assert release_read.wait(2), "synthetic timer read was not released"
++        return result
++
++    async def cancel_when_read_started(owner: asyncio.Task[Any]) -> None:
++        try:
++            async with asyncio.timeout(2):
++                while not read_entered.is_set():
++                    await asyncio.sleep(0)
++            counters["cancel"] += 1
++            owner.cancel()
++        finally:
++            release_read.set()
++
++    async def run_sync(original: AsyncUnitOfWork, operation: Any) -> Any:
++        if target(original) and fault.startswith("cancel") and not cancellations:
++            owner = asyncio.current_task()
++            assert owner is observation.owner and owner is not None
++            cancellations.append(asyncio.create_task(cancel_when_read_started(owner)))
++        return await original_run_sync(original, operation)
++
++    async def rollback(original: AsyncUnitOfWork) -> None:
++        await original_rollback(original)
++        if target(original):
++            counters["rollback"] += 1
++            if fault == "rollback" and counters["rollback"] == 1:
++                raise _PrivateTimerFault("private rollback fault detail")
++
++    def release(original: AsyncUnitOfWork) -> None:
++        if target(original) and "release" in fault and counters["release_fault"] == 0:
++            counters["release_fault"] += 1
++            raise _PrivateTimerFault("private release fault detail")
++        original_release(original)
++
++    monkeypatch.setattr(UnitOfWork, "exec_driver_sql", sql)
++    monkeypatch.setattr(AsyncUnitOfWork, "run_sync", run_sync)
++    monkeypatch.setattr(AsyncUnitOfWork, "rollback", rollback)
++    monkeypatch.setattr(AsyncUnitOfWork, "_release_result_sources_after_unlock", release)
++
++    error = _installed_attempt(state)
++
++    assert counters["read"] == 1
++    if fault.startswith("cancel"):
++        assert isinstance(error, asyncio.CancelledError)
++        assert counters["cancel"] == 1
++        assert all(task.done() and task.exception() is None for task in cancellations)
++    else:
++        assert type(error) is PermissionError
++        assert str(error) == "installed_live_cloud_composition_unavailable"
++        assert error.__cause__ is None
++    assert error is not None
++    if "release" in fault:
++        assert counters["release_fault"] == 1
++    if fault in {"cancel_release", "read_release"}:
++        assert getattr(error, "__notes__", ())
++    public_diagnostics = str(error) + repr(getattr(error, "__notes__", ()))
++    assert "private" not in public_diagnostics
++    assert str(state.database) not in public_diagnostics
++    assert observation.events == ["guard_enter", "guard_released"]
++    assert state.containers == state.background_tasks == []
++    assert state.factories == state.requests == state.clients == state.transports == []
++    assert state.boundary.processes == state.boundary.inputs == state.boundary.edge_tasks == []
++    assert _installed_timer_snapshot(state) == before
++
++
++@pytest.mark.parametrize("cancel", (False, True), ids=("exception", "cancellation"))
++def test_installed_container_construction_failure_releases_exact_lease(
++    installed_offline_ptt: Any,
++    monkeypatch: pytest.MonkeyPatch,
++    cancel: bool,
++) -> None:
++    state = installed_offline_ptt
++    before = _installed_timer_snapshot(state)
++    failure: BaseException = (
++        asyncio.CancelledError() if cancel else _PrivateTimerFault("synthetic construction failure")
++    )
++
++    def fail_operational_views(*args: Any, **kwargs: Any) -> Any:
++        assert len(state.built_containers) == len(state.core_leases) == 1
++        _assert_installed_lease_held(state, state.built_containers[0])
++        raise failure
++
++    monkeypatch.setattr(
++        container_module, "build_production_operational_views", fail_operational_views
++    )
++    error = _installed_attempt(state)
++
++    assert error is failure
++    assert len(state.core_leases) == len(state.built_containers) == 1
++    assert state.containers == state.background_tasks == []
++    assert state.factories == state.clients == state.transports == state.requests == []
++    assert state.boundary.processes == state.boundary.inputs == state.boundary.edge_tasks == []
++    assert _installed_timer_snapshot(state) == before
++
++
++@pytest.mark.parametrize("failure_stage", ("native_close", "source_release"))
++@pytest.mark.parametrize("primary_kind", ("cleanup_failure", "read_failure", "cancellation"))
++def test_installed_timer_persistent_cleanup_is_contained_until_owner_recovery(
++    installed_offline_ptt: Any,
++    monkeypatch: pytest.MonkeyPatch,
++    failure_stage: str,
++    primary_kind: str,
++) -> None:
++    state = installed_offline_ptt
++    _seed_installed_timer(state, "announcing")
++    before = _installed_timer_snapshot(state)
++    dependencies = production_live_cloud_dependencies()
++    observed = SimpleNamespace(
++        fault_active=True,
++        in_guard=False,
++        owner=None,
++        runtime=None,
++        access=None,
++        container=None,
++        preflight=None,
++        original=None,
++        factory_calls=0,
++        read_calls=0,
++        native_failure_calls=0,
++        container_stop_calls=0,
++        access_close_calls=0,
++        factory_close_calls=0,
++        engine_dispose_calls=0,
++        original_close_owners=[],
++        cancellation_errors=[],
++        cancel_tasks=[],
++    )
++    read_entered = threading.Event()
++    release_read = threading.Event()
++    original_guard = installed._require_no_pending_timer_announcements
++    original_factory_call = AsyncUnitOfWorkFactory.__call__
++    original_run_sync = AsyncUnitOfWork.run_sync
++    original_uow_close = AsyncUnitOfWork.aclose
++    original_sql = UnitOfWork.exec_driver_sql
++    original_connection_close = Connection.close
++    original_source_release = AsyncUnitOfWork._release_result_sources_after_unlock
++    original_container_stop = container_module.ProductionContainer.stop
++    original_access_close = installed._InstalledAccess.close
++    original_factory_close = AsyncUnitOfWorkFactory.aclose
++    original_engine_dispose = Engine.dispose
++
++    def retained_original() -> AsyncUnitOfWork | None:
++        if observed.preflight is None:
++            return None
++        return observed.preflight.original
++
++    def factory_call(factory: AsyncUnitOfWorkFactory) -> AsyncUnitOfWork:
++        original = original_factory_call(factory)
++        if observed.in_guard and factory is observed.access.uow_factory:
++            observed.factory_calls += 1
++            assert observed.original is None
++            observed.original = original
++        return original
++
++    async def guard(*, access: Any, container: Any, preflight: Any) -> None:
++        assert len(state.installed_runtimes) == 1
++        runtime = state.installed_runtimes[0]
++        assert type(preflight) is installed._InstalledTimerPreflight
++        assert runtime._timer_preflight is preflight and preflight.original is None
++        assert runtime._access is access and runtime._container is container
++        assert access is state.accesses[-1]
++        assert container is state.built_containers[-1]
++        assert access.uow_factory is container.task1_identity.uow_factory
++        _assert_installed_lease_held(state, container)
++        observed.owner = asyncio.current_task()
++        observed.runtime = runtime
++        observed.access = access
++        observed.container = container
++        observed.preflight = preflight
++        observed.in_guard = True
++        try:
++            await original_guard(access=access, container=container, preflight=preflight)
++        finally:
++            observed.in_guard = False
++
++    def sql(db: UnitOfWork, statement: str, parameters: Any = ()) -> Any:
++        result = original_sql(db, statement, parameters)
++        normalized = " ".join(statement.lower().split())
++        if observed.in_guard and "from timers" in normalized:
++            assert normalized.startswith("select exists(")
++            assert tuple(parameters) == ("scheduled", "announcing")
++            observed.read_calls += 1
++            if primary_kind == "read_failure":
++                raise _PrivateTimerFault("private timer read sentinel")
++            if primary_kind == "cancellation":
++                read_entered.set()
++                assert release_read.wait(2), "synthetic timer read was not released"
++        return result
++
++    async def cancel_during_read(owner: asyncio.Task[Any]) -> None:
++        try:
++            async with asyncio.timeout(2):
++                while not read_entered.is_set():
++                    await asyncio.sleep(0)
++            owner.cancel()
++        finally:
++            release_read.set()
++
++    async def run_sync(original: AsyncUnitOfWork, operation: Any) -> Any:
++        watched = original is observed.original and observed.in_guard
++        if watched and primary_kind == "cancellation" and not observed.cancel_tasks:
++            owner = asyncio.current_task()
++            assert owner is observed.owner and owner is not None
++            observed.cancel_tasks.append(asyncio.create_task(cancel_during_read(owner)))
++        try:
++            return await original_run_sync(original, operation)
++        except asyncio.CancelledError as error:
++            if watched:
++                observed.cancellation_errors.append(error)
++            raise
++
++    async def close_original(original: AsyncUnitOfWork) -> None:
++        if original is observed.original:
++            observed.original_close_owners.append(asyncio.current_task())
++        await original_uow_close(original)
++
++    def connection_close(connection: Connection) -> None:
++        original = retained_original()
++        sync = None if original is None else original._sync
++        if (
++            observed.fault_active
++            and failure_stage == "native_close"
++            and sync is not None
++            and connection is sync.connection
++        ):
++            observed.native_failure_calls += 1
++            raise _PrivateTimerFault("private native close sentinel")
++        original_connection_close(connection)
++
++    def source_release(original: AsyncUnitOfWork) -> None:
++        if (
++            observed.fault_active
++            and failure_stage == "source_release"
++            and original is retained_original()
++        ):
++            observed.native_failure_calls += 1
++            raise _PrivateTimerFault("private result source release sentinel")
++        original_source_release(original)
++
++    def require_original_released_before_downstream_cleanup() -> None:
++        original = retained_original()
++        assert original is None or original.terminal_release_complete, (
++            "downstream cleanup attempted before original native release"
++        )
++
++    async def container_stop(container: Any) -> None:
++        if container is observed.container:
++            observed.container_stop_calls += 1
++            require_original_released_before_downstream_cleanup()
++        await original_container_stop(container)
++
++    async def access_close(access: Any) -> None:
++        if access is observed.access:
++            observed.access_close_calls += 1
++            require_original_released_before_downstream_cleanup()
++        await original_access_close(access)
++
++    async def factory_close(factory: AsyncUnitOfWorkFactory) -> None:
++        if observed.access is not None and factory is observed.access.uow_factory:
++            observed.factory_close_calls += 1
++            require_original_released_before_downstream_cleanup()
++        await original_factory_close(factory)
++
++    def engine_dispose(engine: Engine, *args: Any, **kwargs: Any) -> None:
++        if observed.access is not None and engine is observed.access.engine:
++            observed.engine_dispose_calls += 1
++            require_original_released_before_downstream_cleanup()
++        original_engine_dispose(engine, *args, **kwargs)
++
++    monkeypatch.setattr(AsyncUnitOfWorkFactory, "__call__", factory_call)
++    monkeypatch.setattr(installed, "_require_no_pending_timer_announcements", guard)
++    monkeypatch.setattr(AsyncUnitOfWork, "run_sync", run_sync)
++    monkeypatch.setattr(AsyncUnitOfWork, "aclose", close_original)
++    monkeypatch.setattr(UnitOfWork, "exec_driver_sql", sql)
++    monkeypatch.setattr(Connection, "close", connection_close)
++    monkeypatch.setattr(AsyncUnitOfWork, "_release_result_sources_after_unlock", source_release)
++    monkeypatch.setattr(container_module.ProductionContainer, "stop", container_stop)
++    monkeypatch.setattr(installed._InstalledAccess, "close", access_close)
++    monkeypatch.setattr(AsyncUnitOfWorkFactory, "aclose", factory_close)
++    monkeypatch.setattr(Engine, "dispose", engine_dispose)
++
++    async def exercise_and_recover_in_original_task() -> None:
++        preexisting = asyncio.all_tasks()
++        assertion_failure: BaseException | None = None
++        try:
++            caught: BaseException | None = None
++            try:
++                async with asyncio.timeout(3):
++                    await run_live_cloud_reachy_managed(
++                        dependencies,
++                        runtime=ReachyA05TalkRuntime(state.repository),
++                        turns=1,
++                    )
++            except BaseException as error:
++                caught = error
++
++            assert caught is not None
++            if primary_kind == "cancellation":
++                assert len(observed.cancellation_errors) == 1
++                assert caught is observed.cancellation_errors[0]
++                assert isinstance(caught, asyncio.CancelledError)
++                assert all(task.done() for task in observed.cancel_tasks)
++                assert all(task.exception() is None for task in observed.cancel_tasks)
++            else:
++                assert type(caught) is PermissionError
++                assert str(caught) == "installed_live_cloud_composition_unavailable"
++                assert caught.__cause__ is None
++            notes = getattr(caught, "__notes__", ())
++            assert "installed_guest_ptt_timer_cleanup_incomplete" in notes
++            assert "private" not in str(caught) + repr(notes)
++            assert str(state.database) not in str(caught) + repr(notes)
++
++            runtime = observed.runtime
++            access = observed.access
++            container = observed.container
++            original = observed.original
++            assert runtime is state.installed_runtimes[0]
++            assert runtime._timer_preflight is observed.preflight
++            assert runtime._timer_preflight.original is original
++            assert runtime._access is access and runtime._container is container
++            assert asyncio.current_task() is observed.owner is original._task_owner
++            assert observed.factory_calls == observed.read_calls == 1
++            assert observed.native_failure_calls == 2
++            assert observed.original_close_owners == [observed.owner]
++            assert not original.terminal_release_complete
++            outcome = original.transaction_outcome
++            assert outcome is not None and outcome.state == "rolled_back"
++            assert not outcome.exit_complete
++            factory = access.uow_factory
++            if failure_stage == "native_close":
++                assert original._sync is not None and not original._sync.closed
++                assert original._owns_lock and original._owner_claimed
++                assert factory._active_owner is observed.owner
++                assert factory._transaction_lock.locked()
++            else:
++                assert original._sync is None
++                assert not original._owns_lock and not original._owner_claimed
++                assert factory._active_owner is None
++                assert not factory._transaction_lock.locked()
++
++            def assert_contained() -> None:
++                assert runtime._phase == "cleanup_incomplete"
++                assert runtime._timer_preflight.original is original
++                assert runtime._access is access and runtime._container is container
++                assert observed.container_stop_calls == observed.access_close_calls == 0
++                assert observed.factory_close_calls == observed.engine_dispose_calls == 0
++                assert not factory._closing and not factory._closed
++                assert factory._shutdown_task is None
++                assert not original.terminal_release_complete
++                _assert_installed_lease_held(state, container)
++                assert state.containers == state.background_tasks == []
++                assert state.factories == state.clients == state.transports == state.requests == []
++                assert state.presentations == state.decisions == []
++                assert state.boundary.processes == state.boundary.inputs == []
++                assert state.boundary.edge_tasks == []
++                assert not (asyncio.all_tasks() - preexisting)
++
++            assert_contained()
++            assert _installed_timer_snapshot(state) == before
++            for _ in range(2):
++                with pytest.raises(RuntimeError) as stopped:
++                    await runtime.stop()
++                assert str(stopped.value) == "installed_guest_ptt_timer_cleanup_incomplete"
++                assert stopped.value.__notes__ == ["installed_guest_ptt_timer_cleanup_incomplete"]
++                assert_contained()
++                assert observed.native_failure_calls == 2
++                assert observed.original_close_owners == [observed.owner]
++        except BaseException as error:
++            assertion_failure = error
++            raise
++        finally:
++            observed.fault_active = False
++            release_read.set()
++            for task in observed.cancel_tasks:
++                if not task.done():
++                    task.cancel()
++            if observed.cancel_tasks:
++                await asyncio.gather(*observed.cancel_tasks, return_exceptions=True)
++            try:
++                original = observed.original
++                if original is not None:
++                    await original.aclose()
++                    _assert_guard_original_released(original)
++                for runtime in state.installed_runtimes:
++                    await runtime.stop()
++                _assert_installed_resources_released(state, preexisting)
++                assert _installed_timer_snapshot(state) == before
++            except BaseException as cleanup_error:
++                if assertion_failure is None:
++                    raise
++                assertion_failure.add_note(
++                    "containment-test recovery also failed: " + type(cleanup_error).__name__
++                )
++
++        runtime = observed.runtime
++        assert runtime._phase == "stopped"
++        assert runtime._timer_preflight.original is None
++        assert observed.original_close_owners == [observed.owner, observed.owner]
++        assert observed.container_stop_calls == observed.access_close_calls == 1
++        assert observed.factory_close_calls >= 1
++        assert observed.engine_dispose_calls == 1
++        assert observed.access.uow_factory._closed
++        shutdown = observed.access.uow_factory._shutdown_task
++        assert shutdown is not None and shutdown.done() and shutdown.exception() is None
++        calls = (
++            observed.container_stop_calls,
++            observed.access_close_calls,
++            observed.factory_close_calls,
++            observed.engine_dispose_calls,
++        )
++        await runtime.stop()
++        assert calls == (
++            observed.container_stop_calls,
++            observed.access_close_calls,
++            observed.factory_close_calls,
++            observed.engine_dispose_calls,
++        )
++        assert not (asyncio.all_tasks() - preexisting)
++
++    asyncio.run(exercise_and_recover_in_original_task())

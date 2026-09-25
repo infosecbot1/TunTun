@@ -1,0 +1,16 @@
+[
+  {
+    "chunk_id": "de1068",
+    "wall_time_seconds": 0.216444541,
+    "exit_code": 0,
+    "original_token_count": 72,
+    "output": "{\"exact_reviewed_proposal_ast\": true, \"original_positive_control_SQL_exact\": true, \"original_FK_seed_and_invalid_SQL_exact\": true, \"listener_engine_only_4uses\": true, \"unchanged_top_level_nodes\": 62, \"target_sha256\": \"4321e8255f9972d683a14a68c31e8ac7d816cbd75de068f9fbb459f916524a6b\"}\n"
+  },
+  {
+    "chunk_id": "98e07f",
+    "wall_time_seconds": 0.17927,
+    "exit_code": 0,
+    "original_token_count": 11,
+    "output": "All checks passed!\n1 file already formatted\n"
+  }
+]

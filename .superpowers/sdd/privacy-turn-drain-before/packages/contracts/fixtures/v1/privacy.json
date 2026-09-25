@@ -1,0 +1,12 @@
+{
+  "canonical_examples": {
+    "PrivacyActivation": "{\"source\":\"edge_keyword\",\"turn_id\":\"00000000-0000-0000-0000-0000000001c1\"}"
+  },
+  "examples": {
+    "PrivacyActivation": {
+      "source": "edge_keyword",
+      "turn_id": "00000000-0000-0000-0000-0000000001c1"
+    }
+  },
+  "schema_version": "1.0"
+}

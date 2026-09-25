@@ -1,0 +1,23 @@
+{
+  "selection": [
+    "tests/unit/budget/test_boundaries.py::test_web_search_budget_requires_exact_current_provider_review_purpose",
+    "tests/unit/budget/test_boundaries.py::test_web_search_budget_uses_real_provider_review_price_and_inserts_reservation",
+    "tests/integration/search/test_search_budget.py::test_search_call_count_is_server_issued_and_exactly_one"
+  ],
+  "results": [
+    {
+      "chunk_id": "e1b477",
+      "wall_time_seconds": 1.000833458,
+      "session_id": 97174,
+      "original_token_count": 0,
+      "output": ""
+    },
+    {
+      "chunk_id": "1ada17",
+      "wall_time_seconds": 0.00000775,
+      "exit_code": 0,
+      "original_token_count": 303,
+      "output": "...                                                                      [100%]\n=============================== warnings summary ===============================\n.venv/lib/python3.12/site-packages/langgraph/checkpoint/base/__init__.py:17\n  /Users/smishra9/Applications/funProj/Projec_TunTun/Project_TunTun/.worktrees/live-cloud-production-composition/.venv/lib/python3.12/site-packages/langgraph/checkpoint/base/__init__.py:17: LangChainPendingDeprecationWarning: The default value of `allowed_objects` will change in a future version. Pass an explicit value (e.g., allowed_objects='messages' or allowed_objects='core') to suppress this warning.\n    from langgraph.checkpoint.serde.jsonplus import JsonPlusSerializer\n\n.venv/lib/python3.12/site-packages/_pytest/config/__init__.py:833\n  /Users/smishra9/Applications/funProj/Projec_TunTun/Project_TunTun/.worktrees/live-cloud-production-composition/.venv/lib/python3.12/site-packages/_pytest/config/__init__.py:833: PytestAssertRewriteWarning: Module already imported so cannot be rewritten; tests.fixtures.provider_routes\n    self.import_plugin(import_spec)\n\n-- Docs: https://docs.pytest.org/en/stable/how-to/capture-warnings.html\n3 passed, 2 warnings in 1.11s\n"
+    }
+  ]
+}

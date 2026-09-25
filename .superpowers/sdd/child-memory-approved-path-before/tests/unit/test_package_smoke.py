@@ -1,0 +1,103 @@
+import importlib
+import tomllib
+from pathlib import Path
+
+import pytest
+from packaging.version import Version
+
+_ROOT = Path(__file__).resolve().parents[2]
+
+
+@pytest.mark.parametrize(
+    ("package_name", "expected_version"),
+    [
+        ("tuntun_core", "0.1.0-beta.1"),
+        ("tuntun_contracts", "0.1.0-beta.1"),
+        ("tuntun_edge", "0.1.0.dev0"),
+        ("tuntun_testing", "0.1.0.dev0"),
+    ],
+)
+def test_workspace_package_exposes_version(package_name: str, expected_version: str) -> None:
+    package = importlib.import_module(package_name)
+    assert package.__version__ == expected_version
+
+
+def test_core_wheel_smoke_assertions_track_beta_package_metadata() -> None:
+    core_pyproject = tomllib.loads((_ROOT / "apps/core/pyproject.toml").read_text())
+    contracts_pyproject = tomllib.loads((_ROOT / "packages/contracts/pyproject.toml").read_text())
+    makefile = (_ROOT / "Makefile").read_text()
+
+    core_version = core_pyproject["project"]["version"]
+    contracts_version = contracts_pyproject["project"]["version"]
+    contracts_requirement = f"tuntun-contracts=={contracts_version}"
+    installed_contracts_version = str(Version(contracts_version))
+
+    assert f'assert "{contracts_requirement}" in (requires("tuntun-core") or [])' in makefile
+    assert f'assert version("tuntun-contracts") == "{installed_contracts_version}"' in makefile
+    assert f'assert result.exit_code == 0 and result.stdout == "{core_version}\\n"' in makefile
+
+
+def test_core_wheel_smoke_assertions_track_packaged_migration_head() -> None:
+    core_pyproject = tomllib.loads((_ROOT / "apps/core/pyproject.toml").read_text())
+    makefile = (_ROOT / "Makefile").read_text()
+    force_include = core_pyproject["tool"]["hatch"]["build"]["targets"]["wheel"]["force-include"]
+
+    assert (
+        'assert (config_path.parent / "migrations" / "versions" / '
+        '"0015_owner_action_sessions.py").is_file()'
+    ) in makefile
+    assert (
+        'assert (config_path.parent / "migrations" / "versions" / '
+        '"0016_private_beta_child_trial_consent.py").is_file()'
+    ) in makefile
+    assert (
+        force_include["migrations/versions/0017_failed_backup_creation.py"]
+        == "tuntun_core/_migration_assets/migrations/versions/0017_failed_backup_creation.py"
+    )
+    assert (
+        'assert (config_path.parent / "migrations" / "versions" / '
+        '"0017_failed_backup_creation.py").is_file()'
+    ) in makefile
+    assert (
+        force_include["migrations/versions/0018_owner_backup_page_index.py"]
+        == "tuntun_core/_migration_assets/migrations/versions/0018_owner_backup_page_index.py"
+    )
+    assert (
+        'assert (config_path.parent / "migrations" / "versions" / '
+        '"0018_owner_backup_page_index.py").is_file()'
+    ) in makefile
+    assert (
+        force_include["migrations/versions/0019_child_memory_proposal_auth.py"]
+        == "tuntun_core/_migration_assets/migrations/versions/"
+        "0019_child_memory_proposal_auth.py"
+    )
+    assert (
+        'assert (config_path.parent / "migrations" / "versions" / '
+        '"0019_child_memory_proposal_auth.py").is_file()'
+    ) in makefile
+    assert (
+        'assert db.execute("SELECT version_num FROM alembic_version").fetchall() '
+        '== [("0019_child_memory_proposal_auth",)]'
+    ) in makefile
+    assert "private_beta_child_trial" in makefile
+    assert "guardian_generation IS NOT NULL" in makefile
+    assert '"webauthn_credentials" in lifecycle_tables' in makefile
+
+
+def test_core_wheel_smoke_assertions_track_live_cloud_resource_bundle() -> None:
+    makefile = (_ROOT / "Makefile").read_text()
+
+    assert "load_packaged_live_cloud_poc_resource_bundle" in makefile
+    assert "bundle.require_current(datetime(2026, 9, 9, tzinfo=UTC))" in makefile
+    assert 'bundle.resource_sha256("provider-defaults")' in makefile
+    assert "bundle.provider_defaults_path.is_file()" in makefile
+    assert 'bundle.resource_sha256("offline-prompt-timer-due")' in makefile
+    assert (
+        'bundle.offline_prompt_manifest.ids == ("confirm", "unavailable", "timer_due")'
+    ) in makefile
+    assert "bundle.offline_prompt_manifest_path.is_file()" in makefile
+    assert '[row.model for row in bundle.price_catalog.prices] == ["gpt-5.6-sol",' in makefile
+    assert (
+        "[entry.model_id for entry in bundle.model_registry.models] == "
+        '["vosk-small-en-us-0.15", "vosk-small-hi-0.22"]'
+    ) in makefile

@@ -1,0 +1,37 @@
+{
+  "ruffBefore": {
+    "chunk_id": "3add6e",
+    "wall_time_seconds": 0.588869667,
+    "exit_code": 1,
+    "original_token_count": 271,
+    "output": "E501 Line too long (102 > 100)\n   --> tests/integration/storage/test_owner_approval_evidence_producers.py:780:101\n    |\n778 |                 data = await run_sync(operation)\n779 |                 assert type(data) is tuple and type(data[0]) is dict\n780 |                 assert all(type(value) in (str, int, bytes, type(None)) for value in data[0].values())\n    |                                                                                                     ^^\n781 |                 assert type(data[1]) is tuple\n782 |                 runs.append(data)\n    |\n\nE501 Line too long (101 > 100)\n   --> tests/integration/storage/test_owner_approval_evidence_producers.py:941:101\n    |\n939 |                 )\n940 |\n941 |             await lockout_support._canonical_sql(production.factory, advance_generation, commit=True)\n    |                                                                                                     ^\n942 |         changed = MemoryActionDraft.model_validate(data)\n943 |         production.runtime.action_provenance.attach_local(\n    |\n\nFound 2 errors.\n"
+  },
+  "formatBefore": {
+    "chunk_id": "a1c34e",
+    "wall_time_seconds": 0.312805042,
+    "exit_code": 1,
+    "original_token_count": 705,
+    "output": "unformatted: File would be reformatted\n   --> tests/integration/storage/test_owner_approval_evidence_producers.py:249:16\n    |\n248 |         )\n    -         assert tx.exec_driver_sql(\n    -             \"SELECT authority_generation FROM subjects WHERE id=? AND household_id=?\",\n    -             (str(case.owner_subject_id), str(case.household_id)),\n    -         ).scalar_one() == 7\n    -         assert tx.exec_driver_sql(\n    -             \"SELECT owner_generation FROM current_owner_authority \"\n    -             \"WHERE household_id=? AND subject_id=?\",\n    -             (str(case.household_id), str(case.owner_subject_id)),\n    -         ).scalar_one() == 7\n249 +         assert (\n250 +             tx.exec_driver_sql(\n251 +                 \"SELECT authority_generation FROM subjects WHERE id=? AND household_id=?\",\n252 +                 (str(case.owner_subject_id), str(case.household_id)),\n253 +             ).scalar_one()\n254 +             == 7\n255 +         )\n256 +         assert (\n257 +             tx.exec_driver_sql(\n258 +                 \"SELECT owner_generation FROM current_owner_authority \"\n259 +                 \"WHERE household_id=? AND subject_id=?\",\n260 +                 (str(case.household_id), str(case.owner_subject_id)),\n261 +             ).scalar_one()\n262 +             == 7\n263 +         )\n264 |         tx.exec_driver_sql(\n--------------------------------------------------------------------------------\n333 |\n334 +\n335 | def _open(data):\n--------------------------------------------------------------------------------\n786 |                 assert type(data) is tuple and type(data[0]) is dict\n    -                 assert all(type(value) in (str, int, bytes, type(None)) for value in data[0].values())\n787 +                 assert all(\n788 +                     type(value) in (str, int, bytes, type(None)) for value in data[0].values()\n789 +                 )\n790 |                 assert type(data[1]) is tuple\n--------------------------------------------------------------------------------\n912 |             assert (\n    -                 tx.exec_driver_sql(\"SELECT COUNT(*) FROM action_approval_request_evidence\")\n    -                 .scalar_one()\n913 +                 tx.exec_driver_sql(\n914 +                     \"SELECT COUNT(*) FROM action_approval_request_evidence\"\n915 +                 ).scalar_one()\n916 |                 == 0\n--------------------------------------------------------------------------------\n950 |\n    -             await lockout_support._canonical_sql(production.factory, advance_generation, commit=True)\n951 +             await lockout_support._canonical_sql(\n952 +                 production.factory, advance_generation, commit=True\n953 +             )\n954 |         changed = MemoryActionDraft.model_validate(data)\n    |\n\n1 file would be reformatted\n"
+  },
+  "formatter": {
+    "chunk_id": "dfa59c",
+    "wall_time_seconds": 0.303054041,
+    "exit_code": 0,
+    "original_token_count": 5,
+    "output": "1 file reformatted\n"
+  },
+  "ruffFinal": {
+    "chunk_id": "b4b05d",
+    "wall_time_seconds": 0.345455625,
+    "exit_code": 0,
+    "original_token_count": 5,
+    "output": "All checks passed!\n"
+  },
+  "formatFinal": {
+    "chunk_id": "eac930",
+    "wall_time_seconds": 0.270362833,
+    "exit_code": 0,
+    "original_token_count": 7,
+    "output": "1 file already formatted\n"
+  }
+}

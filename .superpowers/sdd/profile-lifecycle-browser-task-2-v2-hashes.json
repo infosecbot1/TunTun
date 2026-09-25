@@ -1,0 +1,30 @@
+[
+  {
+    "path": "apps/admin/src/profile-lifecycle.tsx",
+    "sha256": "76ef5aa61266ca739f124527b16383665f63f70df276e51a148b06508a73053d"
+  },
+  {
+    "path": "apps/admin/src/profile-lifecycle.test.tsx",
+    "sha256": "2bd6f8829d2cb1d7d458c697ab32ea7d81a2fff61be0a7f3b571902a6a561b62"
+  },
+  {
+    "path": "apps/admin/src/profile-download.ts",
+    "sha256": "2e2273191186fe8112f4a1a8d9d04deb8263623fde895c3d5328bc5c4156c064"
+  },
+  {
+    "path": "apps/admin/src/profile-download.test.ts",
+    "sha256": "fe155ca554ca837915d9bc2943600ec3ebf5b74cc009c151e1b1d20e1dee8e2f"
+  },
+  {
+    "path": "apps/admin/src/i18n.ts",
+    "sha256": "0e7f987bea30f5d5e19c4b6fa18e1728101c3bd9f2c40c34f8fa9f248db8949d"
+  },
+  {
+    "path": "apps/admin/src/i18n.test.ts",
+    "sha256": "9cf43eb1bbc73154b3b497e4f404833ad849f2b37ed3d9efed421803ca747569"
+  },
+  {
+    "path": "apps/admin/src/styles/global.css",
+    "sha256": "be4dfd87eedbbdb1bce26dd1512425b6909fdc9167252e68f0f3999754711b71"
+  }
+]

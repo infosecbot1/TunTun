@@ -1,0 +1,465 @@
+--- /private/tmp/tuntun-metadata-auth.B9TT2M/before.py	2026-09-25 05:08:45
++++ tests/integration/storage/test_owner_metadata_views.py	2026-09-25 05:10:01
+@@ -18,13 +18,14 @@
+ from tuntun_core.domain.profile import ProfileClass
+ from tuntun_core.services.storage_time import utc_storage
+ 
++from tests.fixtures.owner_lockout_custody import owner_original
+ from tests.identity_support import (
+     build_test_task1_accounting_factory,
+     task1_test_identity_keys,
+ )
+ from tests.integration.storage import test_owner_consent_views as consent_support
+ from tests.integration.storage import test_production_owner_passkeys as auth
+-from tests.owner_lockout_support import _canonical_await
++from tests.owner_lockout_support import _canonical_await, _canonical_sql
+ 
+ pytest_plugins = ("tests.owner_lockout_support",)
+ pytestmark = pytest.mark.asyncio
+@@ -122,6 +123,43 @@
+     subject, household = subject or uuid4(), household or rt.household
+     child = profile_class in {"k2", "n1"}
+     with rt.engine.begin() as tx:
++        tx.exec_driver_sql(
++            "INSERT INTO subjects (id,household_id,guardian_id,guardian_generation,profile_class,"
++            "encrypted_display_label,encrypted_persona_traits,current_consent_receipt_ids,active,"
++            "authority_generation,version,next_reenrollment_reminder_at,"
++            "created_at,updated_at,revoked_at) "
++            "VALUES(?,?,?,?,?,?,NULL,?, ?,1,1,NULL,?,?,?)",
++            (
++                str(subject),
++                str(household),
++                str(rt.owner) if child else None,
++                1 if child else 0,
++                profile_class,
++                rt.crypto.seal_display_label(household, subject, 1, label),
++                b"[]",
++                active,
++                utc_storage(auth._NOW),
++                utc_storage(auth._NOW),
++                None if revoked is None else utc_storage(revoked),
++            ),
++        )
++    return subject
++
++
++async def _accepted_profile(
++    rt: Any,
++    profile_class: str = "adult",
++    *,
++    label: str = LABEL,
++    household: UUID | None = None,
++    subject: UUID | None = None,
++    active: int = 1,
++    revoked: datetime | None = None,
++) -> UUID:
++    subject, household = subject or uuid4(), household or rt.household
++    child = profile_class in {"k2", "n1"}
++
++    def insert(tx: Any) -> None:
+         tx.exec_driver_sql(
+             "INSERT INTO subjects (id,household_id,guardian_id,guardian_generation,profile_class,"
+             "encrypted_display_label,encrypted_persona_traits,current_consent_receipt_ids,active,"
+@@ -142,6 +180,8 @@
+                 None if revoked is None else utc_storage(revoked),
+             ),
+         )
++
++    await _canonical_sql(rt.factory, insert, commit=True)
+     return subject
+ 
+ 
+@@ -379,68 +419,104 @@
+     await _canonical_await(rt.factory, exercise())
+ 
+ 
++@pytest.mark.parametrize("lockout_case", ["identity_base"], indirect=True)
+ @pytest.mark.parametrize("revoked", [False, True])
+ async def test_inactive_detail_and_page_lookahead_fail_before_decode(
+-    runtime: Runtime, monkeypatch: Any, revoked: bool
++    persona_metadata_runtime: Any, monkeypatch: Any, revoked: bool
+ ) -> None:
+-    rt = runtime
+-    subject = _profile(
+-        rt, subject=UUID(int=(1 << 128) - 1), active=0, revoked=auth._NOW if revoked else None
++    rt = persona_metadata_runtime
++    assert importlib.util.find_spec(MODULE) is not None, "owner metadata reader is required"
++    reader = importlib.import_module(MODULE).SqlOwnerMetadataReader(
++        household_id=rt.household,
++        async_uow_factory=rt.factory,
++        clock=rt.clock,
++        keys=rt.keys,
++        authority=rt.service,
+     )
+-    calls: list[object] = []
+-    monkeypatch.setattr(ProfileCrypto, "open_display_label", lambda *args: calls.append(args))
+-    for run in (
+-        lambda: rt.reader.profile(rt.context, subject),
+-        lambda: rt.reader.profiles(rt.context, ProfileFilter(limit=1)),
+-        lambda: rt.reader.profiles(rt.context, ProfileFilter(active=False)),
+-    ):
+-        with pytest.raises(PermissionError, match="owner_metadata_policy_unavailable"):
+-            await run()
+-    assert calls == []
+ 
++    async def exercise() -> None:
++        subject = await _accepted_profile(
++            rt, subject=UUID(int=(1 << 128) - 1), active=0, revoked=auth._NOW if revoked else None
++        )
++        calls: list[object] = []
++        monkeypatch.setattr(ProfileCrypto, "open_display_label", lambda *args: calls.append(args))
++        for run in (
++            lambda: reader.profile(rt.context, subject),
++            lambda: reader.profiles(rt.context, ProfileFilter(limit=1)),
++            lambda: reader.profiles(rt.context, ProfileFilter(active=False)),
++        ):
++            with pytest.raises(PermissionError, match="owner_metadata_policy_unavailable"):
++                await run()
++        assert calls == []
+ 
++    await _canonical_await(rt.factory, exercise())
++
++
++@pytest.mark.parametrize("lockout_case", ["identity_base"], indirect=True)
+ @pytest.mark.parametrize("limit", [1, 100])
+ @pytest.mark.parametrize("active", [None, True])
+ async def test_equal_time_keyset_traversal_and_no_lookahead_decode(
+-    runtime: Runtime, monkeypatch: Any, limit: int, active: bool | None
++    persona_metadata_runtime: Any, monkeypatch: Any, limit: int, active: bool | None
+ ) -> None:
+-    rt = runtime
+-    count = 101 if limit == 100 else 3
+-    subjects = [_profile(rt, subject=UUID(int=i + 1)) for i in range(count)]
+-    calls: list[UUID] = []
+-    original = ProfileCrypto.open_display_label
+-
+-    def observe(self: Any, household: UUID, subject: UUID, version: int, blob: bytes) -> str:
+-        calls.append(subject)
+-        return original(self, household, subject, version, blob)
+-
+-    monkeypatch.setattr(ProfileCrypto, "open_display_label", observe)
+-    cursor, found = None, []
+-    while True:
+-        page = await rt.reader.profiles(
+-            rt.context,
+-            ProfileFilter(
+-                profile_class=ProfileClass.ADULT, active=active, limit=limit, cursor=cursor
+-            ),
++    rt = persona_metadata_runtime
++    assert importlib.util.find_spec(MODULE) is not None, "owner metadata reader is required"
++    reader = importlib.import_module(MODULE).SqlOwnerMetadataReader(
++        household_id=rt.household,
++        async_uow_factory=rt.factory,
++        clock=rt.clock,
++        keys=rt.keys,
++        authority=rt.service,
++    )
++    count = 101 if limit == 100 else 3
++    subjects = [
++        await _canonical_await(
++            rt.factory,
++            _accepted_profile(rt, subject=UUID(int=i + 1)),
+         )
+-        found.extend(p.profile_id for p in page.profiles)
+-        with rt.engine.begin() as tx:
+-            tx.exec_driver_sql(
+-                "UPDATE subjects SET updated_at=?,encrypted_display_label=? WHERE id=?",
+-                (
+-                    utc_storage(auth._NOW + timedelta(days=1)),
+-                    rt.crypto.seal_display_label(rt.household, subjects[0], 1, "Changed 花"),
+-                    str(subjects[0]),
++        for i in range(count)
++    ]
++
++    async def exercise() -> None:
++        calls: list[UUID] = []
++        original = ProfileCrypto.open_display_label
++
++        def observe(self: Any, household: UUID, subject: UUID, version: int, blob: bytes) -> str:
++            calls.append(subject)
++            return original(self, household, subject, version, blob)
++
++        monkeypatch.setattr(ProfileCrypto, "open_display_label", observe)
++        cursor, found = None, []
++        while True:
++            page = await reader.profiles(
++                rt.context,
++                ProfileFilter(
++                    profile_class=ProfileClass.ADULT, active=active, limit=limit, cursor=cursor
+                 ),
+             )
+-        cursor = page.next_cursor
+-        if cursor is None:
+-            break
+-    assert found == subjects == calls
+-    empty = await rt.reader.profiles(rt.context, ProfileFilter(profile_class=ProfileClass.GUEST))
+-    assert empty.profiles == () and empty.next_cursor is None
++            found.extend(p.profile_id for p in page.profiles)
+ 
++            def mutate(tx: Any) -> None:
++                tx.exec_driver_sql(
++                    "UPDATE subjects SET updated_at=?,encrypted_display_label=? WHERE id=?",
++                    (
++                        utc_storage(auth._NOW + timedelta(days=1)),
++                        rt.crypto.seal_display_label(rt.household, subjects[0], 1, "Changed 花"),
++                        str(subjects[0]),
++                    ),
++                )
+ 
++            await _canonical_sql(rt.factory, mutate, commit=True)
++            cursor = page.next_cursor
++            if cursor is None:
++                break
++        assert found == subjects == calls
++        empty = await reader.profiles(rt.context, ProfileFilter(profile_class=ProfileClass.GUEST))
++        assert empty.profiles == () and empty.next_cursor is None
++
++    await _canonical_await(rt.factory, exercise())
++
++
++@pytest.mark.parametrize("lockout_case", ["identity_base"], indirect=True)
+ @pytest.mark.parametrize(
+     "mutation",
+     [
+@@ -454,75 +530,179 @@
+         "expiry",
+     ],
+ )
+-async def test_current_authority_before_metadata(runtime: Runtime, mutation: str) -> None:
+-    rt = runtime
+-    statements = {
+-        "owner_epoch": ("UPDATE current_owner_authority SET owner_generation=2", ()),
+-        "profile_epoch": ("UPDATE subjects SET version=2 WHERE id=?", (str(rt.owner),)),
+-        "session_epoch": ("UPDATE admin_sessions SET session_version=2", ()),
+-        "credential_revoked": (
+-            "UPDATE webauthn_credentials SET revoked_at=?",
+-            (utc_storage(auth._NOW),),
+-        ),
+-        "credential_rp": ("UPDATE webauthn_credentials SET rp_id='other.invalid'", ()),
+-        "credential_origin": ("UPDATE webauthn_credentials SET origin='https://other.invalid'", ()),
+-        "session_revoked": ("UPDATE admin_sessions SET revoked_at=?", (utc_storage(auth._NOW),)),
+-    }
+-    if mutation == "expiry":
+-        rt.clock.current = rt.context.principal.idle_expires_at
+-    else:
+-        with rt.engine.begin() as tx:
+-            tx.exec_driver_sql(*statements[mutation])
+-    rt.statements.clear()
+-    with pytest.raises(PermissionError):
+-        await rt.reader.profile(rt.context, rt.owner)
+-    assert _metadata_sql(rt) == []
++async def test_current_authority_before_metadata(
++    persona_metadata_runtime: Any, mutation: str
++) -> None:
++    rt = persona_metadata_runtime
++    assert importlib.util.find_spec(MODULE) is not None, "owner metadata reader is required"
++    reader = importlib.import_module(MODULE).SqlOwnerMetadataReader(
++        household_id=rt.household,
++        async_uow_factory=rt.factory,
++        clock=rt.clock,
++        keys=rt.keys,
++        authority=rt.service,
++    )
+ 
++    async def exercise() -> None:
++        statements = {
++            "owner_epoch": ("UPDATE current_owner_authority SET owner_generation=2", ()),
++            "profile_epoch": ("UPDATE subjects SET version=2 WHERE id=?", (str(rt.owner),)),
++            "session_epoch": ("UPDATE admin_sessions SET session_version=2", ()),
++            "credential_revoked": (
++                "UPDATE webauthn_credentials SET revoked_at=?",
++                (utc_storage(auth._NOW),),
++            ),
++            "credential_rp": ("UPDATE webauthn_credentials SET rp_id='other.invalid'", ()),
++            "credential_origin": (
++                "UPDATE webauthn_credentials SET origin='https://other.invalid'",
++                (),
++            ),
++            "session_revoked": (
++                "UPDATE admin_sessions SET revoked_at=?",
++                (utc_storage(auth._NOW),),
++            ),
++        }
++        if mutation == "expiry":
++            rt.clock.advance(rt.context.principal.idle_expires_at - rt.clock.now())
++            assert rt.clock.now() == rt.context.principal.idle_expires_at
++        else:
+ 
+-async def test_invalid_cursor_precedes_profile_query(runtime: Runtime, monkeypatch: Any) -> None:
+-    rt = runtime
+-    _profile(rt)
+-    first = await rt.reader.profiles(rt.context, ProfileFilter(limit=1))
+-    assert first.next_cursor is not None
++            def mutate(tx: Any) -> None:
++                tx.exec_driver_sql(*statements[mutation])
+ 
+-    def forbidden(*args: Any) -> None:
+-        pytest.fail("invalid cursor reached label decryption")
++            await _canonical_sql(rt.factory, mutate, commit=True)
++        rt.statements.clear()
++        with pytest.raises(PermissionError):
++            await reader.profile(rt.context, rt.owner)
++        assert _metadata_sql(rt) == []
+ 
+-    monkeypatch.setattr(ProfileCrypto, "open_display_label", forbidden)
+-    rt.statements.clear()
+-    tampered = ("A" if first.next_cursor[0] != "A" else "B") + first.next_cursor[1:]
+-    for filters in (
+-        ProfileFilter(limit=2, cursor=first.next_cursor),
+-        ProfileFilter(cursor="x" * 96),
+-        ProfileFilter(limit=1, cursor=tampered),
+-    ):
+-        with pytest.raises(PermissionError, match="owner_profile_cursor_invalid"):
+-            await rt.reader.profiles(rt.context, filters)
+-    assert _metadata_sql(rt) == []
+-    for profile_key in (
+-        replace(rt.keys.profile, root_key=bytes(reversed(range(32)))),
+-        replace(rt.keys.profile, key_id="another-profile-key"),
+-    ):
+-        reader = type(rt.reader)(
+-            household_id=rt.household,
+-            async_uow_factory=rt.factory,
+-            clock=rt.clock,
+-            keys=replace(rt.keys, profile=profile_key),
+-            authority=rt.service,
++    await _canonical_await(rt.factory, exercise())
++
++
++@pytest.mark.parametrize("lockout_case", ["identity_base"], indirect=True)
++async def test_invalid_cursor_precedes_profile_query(
++    persona_metadata_runtime: Any, monkeypatch: Any
++) -> None:
++    rt = persona_metadata_runtime
++    assert importlib.util.find_spec(MODULE) is not None, "owner metadata reader is required"
++    base_reader = importlib.import_module(MODULE).SqlOwnerMetadataReader(
++        household_id=rt.household,
++        async_uow_factory=rt.factory,
++        clock=rt.clock,
++        keys=rt.keys,
++        authority=rt.service,
++    )
++
++    async def exercise() -> None:
++        def seed_original_owner_label(tx: Any) -> None:
++            tx.exec_driver_sql(
++                "UPDATE subjects SET encrypted_display_label=? WHERE id=?",
++                (
++                    rt.crypto.seal_display_label(rt.household, rt.owner, 1, LABEL),
++                    str(rt.owner),
++                ),
++            )
++
++        # Restore the original runtime's valid owner fixture input before the
++        # unfiltered cursor-producing read; no owner/generation/session change.
++        await _canonical_sql(rt.factory, seed_original_owner_label, commit=True)
++        await _accepted_profile(rt)
++        first = await base_reader.profiles(rt.context, ProfileFilter(limit=1))
++        assert first.next_cursor is not None
++
++        def forbidden(*args: Any) -> None:
++            pytest.fail("invalid cursor reached label decryption")
++
++        monkeypatch.setattr(ProfileCrypto, "open_display_label", forbidden)
++        rt.statements.clear()
++        tampered = ("A" if first.next_cursor[0] != "A" else "B") + first.next_cursor[1:]
++        for filters in (
++            ProfileFilter(limit=2, cursor=first.next_cursor),
++            ProfileFilter(cursor="x" * 96),
++            ProfileFilter(limit=1, cursor=tampered),
++        ):
++            with pytest.raises(PermissionError, match="owner_profile_cursor_invalid"):
++                await base_reader.profiles(rt.context, filters)
++        assert _metadata_sql(rt) == []
++        for profile_key in (
++            replace(rt.keys.profile, root_key=bytes(reversed(range(32)))),
++            replace(rt.keys.profile, key_id="another-profile-key"),
++        ):
++            reader = type(base_reader)(
++                household_id=rt.household,
++                async_uow_factory=rt.factory,
++                clock=rt.clock,
++                keys=replace(rt.keys, profile=profile_key),
++                authority=rt.service,
++            )
++            with pytest.raises(PermissionError, match="owner_profile_cursor_invalid"):
++                await reader.profiles(rt.context, ProfileFilter(limit=1, cursor=first.next_cursor))
++        assert _metadata_sql(rt) == []
++        alternate = OwnerRequestContext(
++            principal=rt.context.principal.model_copy(update={"admin_session_id": uuid4()})
+         )
++
++        def seed_alternate_admin_session(tx: Any) -> None:
++            principal = alternate.principal
++            tx.exec_driver_sql(
++                "INSERT OR IGNORE INTO admin_sessions "
++                "(id,household_id,subject_id,auth_grant_id,owner_generation,profile_version,"
++                "session_version,access_mode,authenticated_at,idle_expires_at,"
++                "absolute_expires_at,revoked_at) VALUES (?,?,?,?,?,?,?,?,?,?,?,NULL)",
++                (
++                    str(principal.admin_session_id),
++                    str(principal.household_id),
++                    str(principal.subject_id),
++                    None,
++                    principal.owner_generation,
++                    principal.profile_version,
++                    principal.session_version,
++                    principal.access_mode,
++                    utc_storage(auth._NOW),
++                    utc_storage(principal.idle_expires_at),
++                    utc_storage(principal.absolute_expires_at),
++                ),
++            )
++
++        # Preserve the original admin-session commit before the separately
++        # committed credential-authority seed. Both precede the measured denial.
++        await _canonical_sql(rt.factory, seed_alternate_admin_session, commit=True)
++        now = rt.clock.now()
++        async with owner_original(rt.factory) as original:
++            credentials = await original.webauthn_credentials.list_active_for_subject_in_uow(
++                rt.household, rt.owner, now=now
++            )
++            assert len(credentials) == 1
++            credential = credentials[0]
++            assert credential.capability == "owner_admin"
++            assert credential.owner_generation == alternate.principal.owner_generation
++            assert credential.profile_version == alternate.principal.profile_version
++
++            def seed_alternate_credential_authority(tx: Any) -> None:
++                tx.exec_driver_sql(
++                    "INSERT INTO webauthn_session_authorities "
++                    "(admin_session_id,credential_id,credential_version,created_at) "
++                    "VALUES (?,?,?,?)",
++                    (
++                        str(alternate.principal.admin_session_id),
++                        str(credential.id),
++                        credential.credential_version,
++                        utc_storage(auth._NOW),
++                    ),
++                )
++
++            await original.run_sync(seed_alternate_credential_authority)
++            assert await rt.service.require_current_in_uow(original, alternate, now) is alternate
++            await original.commit()
++        assert original.transaction_outcome.state == "committed"
++        assert original.transaction_outcome.exit_complete and original.terminal_release_complete
++        rt.statements.clear()
+         with pytest.raises(PermissionError, match="owner_profile_cursor_invalid"):
+-            await reader.profiles(rt.context, ProfileFilter(limit=1, cursor=first.next_cursor))
+-    assert _metadata_sql(rt) == []
+-    alternate = OwnerRequestContext(
+-        principal=rt.context.principal.model_copy(update={"admin_session_id": uuid4()})
+-    )
+-    auth._seed_admin_session(rt.engine, alternate.principal)
+-    auth._seed_webauthn_session_authority(rt.engine, alternate.principal)
+-    rt.statements.clear()
+-    with pytest.raises(PermissionError, match="owner_profile_cursor_invalid"):
+-        await rt.reader.profiles(alternate, ProfileFilter(limit=1, cursor=first.next_cursor))
+-    assert _metadata_sql(rt) == []
++            await base_reader.profiles(alternate, ProfileFilter(limit=1, cursor=first.next_cursor))
++        assert _metadata_sql(rt) == []
+ 
++    await _canonical_await(rt.factory, exercise())
++
+ 
+ @pytest.mark.parametrize(
+     "state", ["requested", "capturing", "calibrating", "approved", "cancelled", "expired"]

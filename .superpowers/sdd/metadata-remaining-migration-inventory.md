@@ -1,0 +1,58 @@
+# Remaining owner metadata migrations — bounded source inventory
+
+Source-only inventory of `tests/integration/storage/test_owner_metadata_views.py` at **83e113b74c2001df4786e2a649922015143c538a8cca9f0b4c8746ab4373721e**. No Python/import/runtime, Git, source edit, native lifetime or cleanup occurred. Read the complete remaining test bodies, legacy helpers, accepted `metadata_runtime`/profile helper, reader implementation and the relevant clock/passkey seed APIs.
+
+At this baseline **15 definitions / 69 original parameter cases** still request legacy `runtime`. ROOT's separately selected `test_clock_after_entry_exact_authority_and_exception_rollback` is **1 definition / 1 case**, so this inventory recommends work on the other **14 definitions / 68 cases**. Counts are source expansion, not collected or passing runtime evidence. Concurrent application of that singleton will reduce the live inventory by one.
+
+## Recommended next batch: the contiguous authorization/pagination block
+
+Migrate these **four adjacent definitions / 15 cases** together onto the already accepted `persona_metadata_runtime = consent_support.metadata_runtime` with `lockout_case[identity_base]`. This is a substantive reader boundary batch: genuine current-authority denial, actual keyset/cursor cryptography, lookahead validation before decode, and repeated real SQL reads—not a selection of only easy constructor cases.
+
+| Exact definition | Cases | Original predicates that must survive |
+| --- | ---: | --- |
+| `test_inactive_detail_and_page_lookahead_fail_before_decode` | 2 (`revoked=False/True`) | Exact maximal subject UUID, inactive row with optional revocation; all three detail/page/active-false requests deny with `owner_metadata_policy_unavailable`; zero label-decoder calls. |
+| `test_equal_time_keyset_traversal_and_no_lookahead_decode` | 4 (`limit=1/100` × `active=None/True`) | Exact 3/101 ascending fixed UUIDs and common creation time; actual decoder delegates to original; mutate the first subject's **updated** time and valid encrypted label after every page; `found == subjects == calls`; empty guest page and absent cursor. Do not change to updated-time pagination or drop the 101-row boundary. |
+| `test_current_authority_before_metadata` | 8 original mutations | Owner/profile/session epoch changes, credential revocation/RP/origin changes, session revocation and exact idle-expiry boundary all deny through the real authority before metadata selection; `_metadata_sql(rt) == []`. |
+| `test_invalid_cursor_precedes_profile_query` | 1 | Real initial cursor; limit mismatch, oversized and tampered cursors; both altered profile key material and key ID; finally a **genuinely current different admin session**. Every denial retains the exact cursor reason, no label decryption and no metadata query. |
+
+The accepted fixture already supplies the same factory, actual `ProductionOwnerPasskeyAuthService`, existing owner/credential, clock/keys/context, profile crypto and SQL observer. Construct the real `SqlOwnerMetadataReader` as prior accepted tests do. Keep setup outside each measured SQL window, then use tracked canonical exercises and owned originals/canonical SQL for real reads and writes. Its existing fixture alone removes its SQL observer and delegates native/factory cleanup to the accepted owner.
+
+### Concrete adaptation traps—not product-policy blockers
+
+1. **The shared accepted `_profile` is insufficient for these exact seeds.** It only accepts `profile_class`, chooses a random UUID and always creates an active in-household profile. The old local helper additionally selects exact UUID, label, household, active/revoked fields. Preserve its actual SQL/field values in a narrow async canonical seeding helper or test-local callback; do not substitute the simpler helper and lose ordering/lookahead/cross-household assertions. Compute IDs outside SQL callbacks and return closed builtin values or `None`.
+2. **Time mutation must use the actual accepted clock API.** `lockout_case` imports `tuntun_testing.fake_clock.FakeClock`, whose `now()` derives from `_start + _monotonic` and whose public API is `advance(delay: float | timedelta)`. The legacy `rt.clock.current = ...` would merely add an unused attribute. Advance by `principal.idle_expires_at - rt.clock.now()` and preserve the exact original expiry boundary; do not swap clocks or relax the assertion.
+3. **The alternate-session cursor case cannot reuse the old fixed credential seed unchanged.** `auth._seed_webauthn_session_authority` inserts credential UUID `_uuid(9403)` even in its custody-aware branch. The accepted fixture's actual credential has a different ID. Seed the alternate admin session and its authority using the exact current active credential/version from the existing factory, following accepted `metadata_runtime`'s own same-original seeding pattern. Verify real `require_current_in_uow` succeeds for that alternate context before testing the old cursor. Otherwise an FK/authority failure could masquerade as cursor isolation. No new credential ceremony, fake authority or new factory is needed.
+4. **Preserve SQL instrumentation windows.** The observer is attached to `rt.base.custody["engine"]`; accepted `rt` intentionally exposes no raw engine handle. Access the already-owned engine only for adding/removing SQLAlchemy observation callbacks where required, never as a new connection/transaction route. Canonical setup commits must precede `statements.clear()` when the original measures only reader work.
+5. **Retain the original valid owner-label seed where owner metadata can be decoded.** The old runtime replaces the owner label with `LABEL`; identity-base starts with its different valid synthetic recovery label. The already accepted positive metadata tests show the exact canonical label-only update. Reuse that setup before the initial unfiltered cursor read rather than silently changing its fixture input; do not change owner identity/generation/session or measurement windows.
+
+## Remaining inventory and elimination path
+
+All remaining structural metadata cases fit the same accepted `identity_base` metadata view. They do not need family qualification: their original `_enrollment` deliberately inserts synthetic historical relation rows and unreadable payload bytes, and the actual metadata reader validates stored structure without decoding payloads or issuing enrollment authority. Preserve that evidence limit. The separately accepted genuine child-approval/expiry test already uses `reservation_inputs` and must remain unchanged.
+
+| Follow-on definition | Cases | Dependency / preservation requirement |
+| --- | ---: | --- |
+| `test_enrollment_states_and_historical_schedule` | 24 (6 states × 2 child flags × 2 modalities) | Canonical counterpart of exact `_enrollment` SQL; retain created/expiry/closed times, child 180/365-day derivation, null adult/nonapproved schedules, forbidden selected-column list and no-write measurement window. `cancelled` remains a real stored-state case. |
+| `test_corrupt_approved_enrollment_unavailable` | 12 | Preserve every original corruption and both subjects/enrollments/receipt IDs; retain policy-unavailable versus metadata-unavailable split. Do not silently repair intentionally inconsistent links. |
+| `test_revoked_template_suppresses_both_schedule_fields` | 1 | Same real `uow.biometric_templates.revoke_subject_modality`, exactly one revoked result and explicit commit in an `owner_original`; preserve before/after state, close time and both null schedules. |
+| `test_scoped_cross_household_rows_are_unavailable` | 1 | Preserve foreign household/subject plus original enrollment/receipt relational seed, all three unavailable requests and empty in-scope adult page. Needs extended profile seed and canonical enrollment seed. |
+| `test_enrollment_invalid_stored_times_and_uuid` | 8 | Preserve literal invalid/edge date strings, nulls, requested/cancelled/approved/expired cases and malformed UUID; actual committed corruption and real reader denial. |
+| `test_enrollment_extra_backlink_and_bad_revocation_fail` | 1 | Preserve two ordered committed corruption phases: duplicate backlink denial, then removal of extra template plus too-early revocation denial. Neither may be collapsed into one different final state. |
+| `test_enrollment_never_calls_payload_decoders_and_preserves_all_rows` | 1 | Keep all three decoder tripwires and exact eight-table full before/after comparison. Materialize every row as a tuple **inside** canonical SQL and preserve table/row/column order; never return SQLAlchemy Rows/cursors. |
+| `test_unexpected_adult_expiry_and_template_creation_after_approval_fail` | 1 | Preserve both actual denial phases: adult with unexpected expiry, then null expiry with template creation after approval. |
+
+This enrollment-related group is **8 definitions / 49 cases**. A cohesive follow-on is to introduce one accepted canonical equivalent of the old `_enrollment` seed, retaining its complete SQL and synthetic-data disclaimer, and migrate this group without changing the legacy helper while any original consumer remains. The 24-state and 12-corruption selections can be executed separately by ROOT without changing the source batch or dropping parameter cases.
+
+Two profile tail definitions remain after the recommended contiguous block: **2 definitions / 4 cases**:
+
+- `test_wrong_household_and_exact_input_fail_before_source` — 1 case, all wrong household/context/identifier/filter inputs and the stronger `rt.statements == []` oracle; no seed change needed.
+- `test_invalid_lookahead_shape_precedes_every_label_decode` — 3 label-bounds/version-type/noncanonical-UUID cases, exact high UUID, committed corrupt lookahead and forbidden decoder. Reuse the extended canonical profile seed from the first batch; preserve all three mutations.
+
+These can join a subsequent small profile-boundary follow-up; they are not a substitute for the 15-case current-authority/pagination batch or the 49-case enrollment integrity group. Arithmetic excluding ROOT's singleton: **15 + 49 + 4 = 68**.
+
+## Safe retirement of the legacy fixture
+
+After all 14 remaining definitions and ROOT's singleton are migrated and verified, no module test needs the old `runtime`, `Runtime`, `Clock`, raw-engine `_profile` or raw-engine `_enrollment`. Only then perform the relevant caller/import check and remove obsolete local fixture/helper/import code. Keep `_metadata_sql` and the existing accepted reader/persona/genuine-enrollment tests; they still have real consumers. No whole-module fixture alias switch or partial lifecycle rewrite is needed.
+
+The old runtime owns a separate accounting factory and closes it locally; retaining it for unmigrated tests is explicit unfinished work, not an accepted native route. Do not delete its closer early or reuse its engine/factory under the accepted fixture. Preserve original commit/implicit rollback behavior and the selected singleton's actual begin-before-clock / authority-mismatch / exactly-one-rollback assertions. This module contains no explicit task-cancellation oracle beyond its stored `cancelled` enrollment states; do not claim a cancellation-runtime check was migrated or invent a replacement model for one.
+
+**Conclusion:** no new owner, factory, fixture phase, installed policy or authorization decision is required for this module. The blockers are concrete test-harness shape/API mismatches with bounded canonical adaptations above. Recommend the four adjacent 15-case definitions next, followed by the exact historical-enrollment group and the two profile tail definitions, until the old lifetime can actually be removed.

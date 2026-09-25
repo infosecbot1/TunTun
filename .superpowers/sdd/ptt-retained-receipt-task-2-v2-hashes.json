@@ -1,0 +1,14 @@
+[
+  {
+    "path": "tests/fixtures/offline_reachy_ptt.py",
+    "sha256": "3079bbc2cabf02a2e321294894f382958e3a30d77db41488d1c6a2eb7079de58"
+  },
+  {
+    "path": "tests/integration/test_offline_reachy_ptt_boundary.py",
+    "sha256": "b8d8285b175846c2d1e53c8bcf793adfa6a1437b33ec262163ea3c735bab5b45"
+  },
+  {
+    "path": "tests/integration/test_installed_guest_ptt_offline.py",
+    "sha256": "1fc7720a6bee237681860715e01311d0b26adbea4a179aaea1d71d3e5d80ce53"
+  }
+]

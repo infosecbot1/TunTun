@@ -1,0 +1,17 @@
+# Parent receipt and install recovery preliminary source review
+
+Verdict: no Critical, Important, or Minor issues found in the scoped lifecycle snapshot.
+
+Reviewed `.superpowers/sdd/installer-parent-receipt-prereview.diff` against Tasks 2 and 3 of `verified-installer-continuity-task-brief.md` and the approved `install-fence-retry-history-review.md` correction. Read only the directly relevant surrounding call sites, receipt consumer, bootstrap consumer, and recovery-history helpers. This is a preliminary source review, not final acceptance or runtime verification. Production and fixture changes may continue after this snapshot.
+
+## Concrete checks
+
+- `apps/core/src/tuntun_core/deploy/lifecycle.py:617` retains the actual consumed bootstrap claim and passes it with the same preflight and newly created journal record to mandatory ownership preparation at line 673. Production preparation at line 1159 requires the native preflight/claim types and delegates to the consumed, issued-preflight verification. The local compatibility-preflight branch cannot pass that production type gate.
+- `apps/core/src/tuntun_core/deploy/lifecycle.py:2887` acknowledges only after `subprocess.run` returns or raises its terminal `TimeoutExpired`. Descriptor setup failures and other exceptions do not reach acknowledgement. The initialization argv remains unchanged by the authority-only bootstrap argument path. `initialize_sqlcipher` at line 1187 rejects a non-`Exception` interruption before key retrieval or positive reconciliation, and requires exactly one terminal receipt before either positive path.
+- `apps/core/src/tuntun_core/deploy/lifecycle.py:2870` checks issued receipt identity and removes it from the private identity registry before validating invocation UUID, intent digest, and database path. A mismatch therefore burns the receipt. The success path consumes before readiness verification; `reconcile_original_installation` consumes before installed-context acquisition or SQL readback and checks the stored intent against the original. Returned nonzero status and reaped timeout can reconcile only through that same receipt scope.
+- Both immediate install failure (`apps/core/src/tuntun_core/deploy/lifecycle.py:813`) and journal resume (line 1046) reach the install-only gate at line 1809. It attempts permanent fencing before any inverse, checks every dependent cleanup prerequisite before historical-completion skipping, and checks the fence again before allowing recovery to finish. Initial fencing failure is sticky within the attempt, so later dependent inverses cannot proceed after that failure.
+- The snapshot already includes the approved history correction: after current fence acknowledgement, a previously completed dependent inverse appends success without executing again. With the existing any-prior-success completion helper and latest-result failure helper, the sequence `true, false, true` clears the transient admission failure while preserving destructive-inverse idempotency. Failed admission cannot reach this acknowledgement branch. Upgrade and repair continue through their unchanged recovery loop.
+
+## Verification boundary
+
+Only source reads and this report edit were performed. No tests, imports, Python/Node execution, linters, package commands, native operations, network access, installed operations, or Git actions were used. The positive lease implementation and complete test coverage remain outside this reviewer assignment and need the root/implementer's separate final gate.

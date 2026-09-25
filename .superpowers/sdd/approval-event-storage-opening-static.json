@@ -1,0 +1,7 @@
+{
+  "chunk_id": "c792a2",
+  "wall_time_seconds": 0.376304166,
+  "exit_code": 0,
+  "original_token_count": 83,
+  "output": "PASS: exact normalized3 original bodies/matrices;6asserts;23deferred tests and 35 existing helpers/tests unchanged; exact stage adaptation;3 new helpers only\nAll checks passed!\n1 file already formatted\n9bf6f928226f236a32bf0200b9e2d296c275367e18f738b68d381f948ed6fd40  tests/integration/storage/test_owner_approval_event_storage.py\n"
+}

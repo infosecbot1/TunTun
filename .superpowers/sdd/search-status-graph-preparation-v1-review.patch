@@ -1,0 +1,662 @@
+--- /dev/null
++++ b/tests/integration/search/test_search_status_graph.py
+@@ -0,0 +1,468 @@
++"""UNEXECUTED source-only increment-A production graph draft.
++
++Requires the adopted ProductionContainer retained graph and required workflow
++arguments; those are NOT implemented by this file. Do not import/collect/run
++until root reviews the complete source and grants an exact runtime handoff.
++__test__ = False suppresses pytest test discovery, NOT module import side effects.
++Construction does not establish coverage, readiness, publication, or completion.
++"""
++
++# mypy: disable-error-code="no-untyped-def"
++from __future__ import annotations
++
++import os
++import stat
++import sys
++from contextlib import asynccontextmanager, contextmanager
++from uuid import uuid4
++
++import pytest
++from tuntun_core.adapters.sqlcipher.async_unit_of_work import AsyncUnitOfWorkFactory
++from tuntun_core.adapters.sqlcipher.search_status_repository import SqlSearchStatusRepository
++from tuntun_core.bootstrap.container import _SqlSearchRoutePersistence
++from tuntun_core.offline.actions import OfflineTurnRequestContextFactory
++from tuntun_core.services.providers.search_capability_probe import SearchAdapterRegistry
++from tuntun_core.services.search.active_tasks import SearchFirstPassTaskCanceller
++from tuntun_core.services.search.consent_budget import SearchBudgetService
++from tuntun_core.services.search.operation_handoff import _OperationHandoff
++from tuntun_core.services.search.status_lifecycle import SearchStatusLifecycle
++from tuntun_core.services.search.status_writes import _SearchStatusBridge
++from tuntun_core.services.search.workflow import ControlledSearchWorkflow
++from tuntun_core.workflows.conversation import LinearConversationEngine
++
++from tests.integration.api.test_guest_bootstrap import (
++    _CompletedAudio,
++    _HeadTransport,
++    _Identity,
++    _Ports,
++    _Profiles,
++    _provider_egress,
++)
++from tests.integration.identity.test_production_container_wiring import (
++    _build_privacy_enabled_production_container,
++    _build_production_container,
++    migrated_sqlcipher_engine,  # noqa: F401 -- existing all-migrations scratch fixture
++)
++
++__test__ = False
++
++
++class _UnusedResolver:
++    async def resolve(self, hostname, port):
++        raise AssertionError(("construction must not resolve a host", hostname, port))
++
++
++@asynccontextmanager
++async def _production(tmp_path, engine, clock, *, privacy=True):
++    """Reuse the genuine scratch builder and its never-started lease teardown."""
++    factory = AsyncUnitOfWorkFactory(engine)
++    production = None
++    try:
++        builder = (
++            _build_privacy_enabled_production_container if privacy else _build_production_container
++        )
++        production = builder(tmp_path=tmp_path, async_uow_factory=factory, clock=clock)
++        yield production, factory
++    finally:
++        # Every case leaves all owners unstarted. Do not turn teardown into a
++        # successful operation/cleanup oracle; preserve primary assertion errors.
++        primary = sys.exception()
++        errors = []
++        if production is not None:
++            try:
++                production.core_process_lease.release_after_shutdown()
++            except BaseException as error:
++                errors.append(error)
++        try:
++            await factory.aclose()
++        except BaseException as error:
++            errors.append(error)
++        if primary is not None:
++            for error in errors:
++                primary.add_note(f"graph fixture teardown: {error!r}")
++        elif errors:
++            raise BaseExceptionGroup("graph fixture teardown failed", errors)
++        # The imported migrated_sqlcipher_engine fixture disposes the real engine.
++        # A failing ProductionContainer.build releases its own lease internally.
++
++
++@contextmanager
++def _forbid_composition_dispatch(monkeypatch, production):
++    """Tripwires after synthetic build; never replace a positive authority."""
++    def forbidden(*args, **kwargs):
++        raise AssertionError("graph construction dispatched or read provider credentials")
++
++    with monkeypatch.context() as patch:
++        patch.setattr(type(production._provider_secret_provider), "get", forbidden)
++        patch.setattr(type(production._runtime_provider_identities), "require_current", forbidden)
++        patch.setattr(_Identity, "require_current_for_turn", forbidden)
++        patch.setattr(_Profiles, "get_persona_projection", forbidden)
++        yield
++
++
++def _compose(production):
++    return production.compose_controlled_search(
++        identity=_Identity(uuid4()),
++        profiles=_Profiles(),
++        citation_head_transport=_HeadTransport(),
++        source_resolver=_UnusedResolver(),
++        commitment_root=b"s" * 32,
++        commitment_key_id="search-graph-v1",
++    )
++
++
++def _graph(production):
++    # Adopted increment-A names; no getattr fallback/default graph is allowed.
++    return (
++        production._search_status_lifecycle,
++        production._search_status_bridge,
++        production._search_status_repository,
++    )
++
++
++def _assert_same_graph(production, retained):
++    for actual, expected in zip(_graph(production), retained, strict=True):
++        assert actual is expected
++
++
++def _assert_unadmitted(production):
++    lifecycle, bridge, repository = _graph(production)
++    assert type(lifecycle) is SearchStatusLifecycle
++    assert type(bridge) is _SearchStatusBridge
++    assert type(repository) is SqlSearchStatusRepository
++    authority = production.privacy_post_response.authority
++    snapshot = authority.state_snapshot()
++    assert snapshot.closed and authority.is_closed
++    assert bridge.process_epoch is snapshot.process_epoch
++    observation = lifecycle.observe()
++    assert observation.process_epoch is snapshot.process_epoch
++    assert observation.revision == 0
++    assert observation.key is None and observation.phase is None
++    assert lifecycle._active is None
++    assert bridge._slot is None
++    assert production.session_manager.active is None
++    assert production.turn_coordinator.active_turn_id() is None
++    assert production.core.operations.authority is authority
++    assert production.core.operations._turns == {}
++    assert production.core.operations._entries == {}
++    with pytest.raises(PermissionError, match="^privacy_authority_closed$"):
++        authority.require_open()
++
++
++def _assert_composed_graph(production, factory, clock, runtime, retained):
++    _assert_same_graph(production, retained)
++    lifecycle, bridge, repository = retained
++    assert bridge.clock is clock
++    assert repository._clock is clock
++    assert repository._budget_evidence is production.core.budget_evidence
++    facet = bridge._worker_facet()
++    assert bridge._worker_facet() is facet
++    assert repository._status is facet
++    assert production.core.sqlcipher_uow_factory is factory
++    guard = production.core.budget_guard
++    assert guard._uow_factory is factory
++    assert guard._clock is clock
++    assert guard._evidence is production.core.budget_evidence
++    workflow = runtime.workflow
++    assert type(workflow) is ControlledSearchWorkflow
++    assert workflow._operations is production.core.operations
++    assert workflow._handoff.operations is production.core.operations
++    assert workflow._handoff.status is bridge
++    assert workflow._handoff.current is None
++    # These two workflow storage names are draft assumptions; constructor
++    # keywords uow_factory/status/status_repository are adopted by root.
++    assert workflow._uow_factory is factory
++    assert workflow._status_repository is repository
++    budget = workflow._mode_policy._budget
++    route_writer = workflow._mode_policy._routes
++    assert type(budget) is SearchBudgetService
++    assert budget._budget is guard
++    assert budget._status is facet and budget._repository is repository
++    assert type(route_writer) is _SqlSearchRoutePersistence
++    assert route_writer._uow_factory is factory
++    assert route_writer._status is facet and route_writer._repository is repository
++    assert workflow._orchestrator_factory._attempt_runner._budget is guard
++    _assert_unadmitted(production)
++
++
++def _status_row_counts(engine):
++    # Read-only negative evidence on the fixture's private migrated database.
++    # This neither seeds rows nor installs coverage nor proves source transitions.
++    with engine.connect() as connection:
++        return tuple(
++            connection.exec_driver_sql(f"SELECT COUNT(*) FROM {table}").scalar_one()
++            for table in (
++                "search_status_current", "search_status_household", "search_status_route_index"
++            )
++        )
++
++
++@pytest.mark.asyncio
++async def test_build_retains_closed_authority_graph_without_admission(
++    tmp_path, migrated_sqlcipher_engine, clock
++):
++    engine = migrated_sqlcipher_engine.engine
++    assert _status_row_counts(engine) == (0, 0, 0)
++    async with _production(tmp_path, engine, clock) as (production, factory):
++        _assert_unadmitted(production)
++        lifecycle, bridge, repository = _graph(production)
++        authority = production.privacy_post_response.authority
++        before = authority.state_snapshot()
++        assert authority.state_snapshot() == before
++        assert lifecycle.observe().process_epoch is before.process_epoch
++        assert bridge.process_epoch is before.process_epoch
++        assert bridge.clock is clock
++        assert repository._clock is clock
++        assert repository._budget_evidence is production.core.budget_evidence
++        assert repository._status is bridge._worker_facet()
++        assert production.core.sqlcipher_uow_factory is factory
++        assert production.controlled_search is None
++        assert _status_row_counts(engine) == (0, 0, 0)
++
++
++@pytest.mark.asyncio
++async def test_actual_compose_reuses_graph_and_generic_guard(
++    tmp_path, migrated_sqlcipher_engine, clock, monkeypatch
++):
++    async with _production(tmp_path, migrated_sqlcipher_engine.engine, clock) as (production, factory):
++        retained = _graph(production)
++        guard = production.core.budget_guard
++        before = production.privacy_post_response.authority.state_snapshot()
++        with _forbid_composition_dispatch(monkeypatch, production):
++            runtime = _compose(production)
++        assert production.controlled_search is runtime
++        assert production.core.budget_guard is guard
++        assert production.privacy_post_response.authority.state_snapshot() == before
++        _assert_composed_graph(production, factory, clock, runtime, retained)
++        assert _status_row_counts(migrated_sqlcipher_engine.engine) == (0, 0, 0)
++
++
++@pytest.mark.asyncio
++async def test_second_successful_composition_rejects_without_replacing_objects(
++    tmp_path, migrated_sqlcipher_engine, clock, monkeypatch
++):
++    async with _production(tmp_path, migrated_sqlcipher_engine.engine, clock) as (production, factory):
++        retained = _graph(production)
++        with _forbid_composition_dispatch(monkeypatch, production):
++            runtime = _compose(production)
++            workflow = runtime.workflow
++            children = (workflow._handoff, workflow._mode_policy._budget, workflow._mode_policy._routes)
++            registry = production.task1_identity.search_active_tasks
++            cancellers = dict(registry._cancellers)
++            with pytest.raises(RuntimeError, match="^controlled_search_already_composed$"):
++                _compose(production)
++        assert production.controlled_search is runtime
++        assert runtime.workflow is workflow
++        assert workflow._handoff is children[0]
++        assert workflow._mode_policy._budget is children[1]
++        assert workflow._mode_policy._routes is children[2]
++        assert registry._cancellers.keys() == cancellers.keys()
++        assert all(registry._cancellers[name] is value for name, value in cancellers.items())
++        _assert_composed_graph(production, factory, clock, runtime, retained)
++
++
++@pytest.mark.asyncio
++async def test_failed_real_constructor_unregisters_its_canceller_and_retry_reuses_graph(
++    tmp_path, migrated_sqlcipher_engine, clock, monkeypatch
++):
++    async with _production(tmp_path, migrated_sqlcipher_engine.engine, clock) as (production, factory):
++        retained = _graph(production)
++        registry = production.task1_identity.search_active_tasks
++        existing = SearchFirstPassTaskCanceller()
++        registry.register("graph-existing-unused-canceller", existing)
++        before = dict(registry._cancellers)
++        failed_cancellers = []
++        original_init = SearchAdapterRegistry.__init__
++
++        def invalid_attestation(self, **kwargs):
++            # Actual source registers first, then constructs SearchAdapterRegistry.
++            failed_cancellers.append(registry._cancellers["controlled-openai-search"])
++            kwargs["attestation_key_id"] = ""
++            original_init(self, **kwargs)
++
++        try:
++            with _forbid_composition_dispatch(monkeypatch, production):
++                with monkeypatch.context() as fault:
++                    fault.setattr(SearchAdapterRegistry, "__init__", invalid_attestation)
++                    with pytest.raises(ValueError, match="^search capability attestation key id invalid$"):
++                        _compose(production)
++                assert SearchAdapterRegistry.__init__ is original_init
++                assert len(failed_cancellers) == 1
++                assert type(failed_cancellers[0]) is SearchFirstPassTaskCanceller
++                assert production.controlled_search is None
++                assert registry._cancellers.keys() == before.keys()
++                assert all(registry._cancellers[name] is value for name, value in before.items())
++                _assert_same_graph(production, retained)
++                _assert_unadmitted(production)
++                runtime = _compose(production)
++            assert registry._cancellers["graph-existing-unused-canceller"] is existing
++            assert registry._cancellers["controlled-openai-search"] is not failed_cancellers[0]
++            _assert_composed_graph(production, factory, clock, runtime, retained)
++        finally:
++            registry.unregister("graph-existing-unused-canceller")
++
++
++@pytest.mark.asyncio
++async def test_privacy_disabled_builder_preserves_search_prerequisite_rejection(
++    tmp_path, migrated_sqlcipher_engine, clock, monkeypatch
++):
++    async with _production(tmp_path, migrated_sqlcipher_engine.engine, clock, privacy=False) as (
++        production, factory
++    ):
++        assert production.privacy_post_response is None
++        assert production.core.operations.authority is None
++        assert production.core.sqlcipher_uow_factory is factory
++        with _forbid_composition_dispatch(monkeypatch, production):
++            with pytest.raises(RuntimeError, match="^controlled_search_privacy_runtime_required$"):
++                _compose(production)
++        assert production.controlled_search is None
++        assert production.core.operations._turns == {}
++        assert production.core.operations._entries == {}
++        assert _status_row_counts(migrated_sqlcipher_engine.engine) == (0, 0, 0)
++
++
++@pytest.mark.asyncio
++async def test_fresh_real_containers_have_distinct_authority_epochs_and_private_leases(
++    tmp_path, migrated_sqlcipher_engine, clock
++):
++    # Sequential construction closes the first factory and releases its exact
++    # lease before the next build. Database is shared scratch and remains empty;
++    # validated ApplicationPaths state roots, authority, and factory are fresh.
++    async with _production(tmp_path, migrated_sqlcipher_engine.engine, clock) as (first, first_factory):
++        first_graph = _graph(first)
++        first_epoch = first.privacy_post_response.authority.state_snapshot().process_epoch
++        first_lease = first.core_process_lease
++        first_path = first_lease.path
++        first_lease.require_held()
++        _assert_unadmitted(first)
++    with pytest.raises(RuntimeError, match="^core_process_lease_not_held$"):
++        first_lease.require_held()
++    async with _production(tmp_path, migrated_sqlcipher_engine.engine, clock) as (second, second_factory):
++        second_lease = second.core_process_lease
++        second_lease.require_held()
++        assert second_factory is not first_factory
++        assert second.privacy_post_response.authority is not first.privacy_post_response.authority
++        assert second.privacy_post_response.authority.state_snapshot().process_epoch != first_epoch
++        assert second_lease.path != first_path
++        assert second_lease.path.parent != first_path.parent
++        for path in (first_path, second_lease.path):
++            assert path.is_absolute() and path.is_relative_to(tmp_path.resolve())
++            metadata = path.parent.lstat()
++            assert stat.S_ISDIR(metadata.st_mode)
++            assert stat.S_IMODE(metadata.st_mode) == 0o700
++            assert metadata.st_uid == os.geteuid()
++        assert all(left is not right for left, right in zip(first_graph, _graph(second), strict=True))
++        _assert_unadmitted(second)
++    with pytest.raises(RuntimeError, match="^core_process_lease_not_held$"):
++        second_lease.require_held()
++
++
++@pytest.mark.asyncio
++async def test_install_and_fresh_linear_engine_reuse_actual_composed_workflow(
++    tmp_path, migrated_sqlcipher_engine, clock, monkeypatch
++):
++    async with _production(tmp_path, migrated_sqlcipher_engine.engine, clock) as (production, factory):
++        retained = _graph(production)
++        identity = _Identity(uuid4())
++        ports = _Ports()
++        egress = _provider_egress()  # Actual authorizer with unused fixture ports.
++        context_factory = OfflineTurnRequestContextFactory(
++            sessions=production.session_manager,
++            identity=identity,
++            clock=clock,
++            consent_challenges=production._default_consent_challenge_source(),
++        )
++        with _forbid_composition_dispatch(monkeypatch, production):
++            runtime = _compose(production)
++            installed = production.install_simulated_guest_app(
++                ports=ports,
++                completed_audio=_CompletedAudio(),
++                household_id=uuid4(),
++                device_id=uuid4(),
++                loopback_host="127.0.0.1",
++                identity=identity,
++                profiles=_Profiles(),
++                provider_egress=egress,
++                turn_context_factory=context_factory,
++            )
++            first_engine = installed.composition.linear_engine
++            assert type(first_engine) is LinearConversationEngine
++            assert first_engine._controlled_search is runtime.workflow
++            assert installed.composition.workflow._engine is first_engine
++            assert installed.composition.workflow._turn_context_factory is context_factory
++            assert installed.composition.dependencies.citation_inspection is runtime.citation_inspection
++            rebuilt_engine = LinearConversationEngine(
++                ports,
++                context_provider=installed.composition.context_provider,
++                provider_egress=egress,
++                controlled_search=runtime.workflow,
++                accepts_results=production.session_manager.accepts_results,
++            )
++            assert rebuilt_engine is not first_engine
++            assert rebuilt_engine._controlled_search is runtime.workflow
++        assert ports.events == []
++        _assert_composed_graph(production, factory, clock, runtime, retained)
++
++
++@pytest.mark.asyncio
++@pytest.mark.parametrize(
++    ("constructor_name", "missing"),
++    (
++        ("workflow", "uow_factory"),
++        ("workflow", "status"),
++        ("workflow", "status_repository"),
++        ("budget", "status"),
++        ("budget", "status_repository"),
++        ("route", "status"),
++        ("route", "status_repository"),
++        ("handoff", "status"),
++        ("repository", "status"),
++    ),
++)
++async def test_required_graph_arguments_have_no_implicit_writer_fallback(
++    tmp_path, migrated_sqlcipher_engine, clock, monkeypatch, constructor_name, missing
++):
++    async with _production(tmp_path, migrated_sqlcipher_engine.engine, clock) as (production, factory):
++        retained = _graph(production)
++        with _forbid_composition_dispatch(monkeypatch, production):
++            runtime = _compose(production)
++            workflow = runtime.workflow
++            _, bridge, repository = retained
++            facet = bridge._worker_facet()
++            inputs = {
++                "workflow": (ControlledSearchWorkflow, (), {
++                    "operations": production.core.operations,
++                    "resolve_admission": workflow._resolve_admission,
++                    "authority_provider": workflow._authority_provider,
++                    "intent_builder": workflow._intent_builder,
++                    "mode_policy": workflow._mode_policy,
++                    "adapter_authorizer": workflow._adapter_authorizer,
++                    "orchestrator_factory": workflow._orchestrator_factory,
++                    "citation_registries": workflow._citation_registries,
++                    "route_lifecycle": workflow._route_lifecycle,
++                    "first_pass_wire_body_builder": workflow._first_pass_wire_body_builder,
++                    "commitment_root": workflow._commitment_root,
++                    "request_commitment_key_id": workflow._request_commitment_key_id,
++                    "uow_factory": factory, "status": bridge, "status_repository": repository,
++                }),
++                "budget": (SearchBudgetService, (production.core.budget_guard,), {
++                    "status": facet, "status_repository": repository,
++                }),
++                "route": (_SqlSearchRoutePersistence, (), {
++                    "uow_factory": factory, "routes": workflow._mode_policy._routes._routes,
++                    "status": facet, "status_repository": repository,
++                }),
++                "handoff": (_OperationHandoff, (
++                    production.core.operations, workflow._resolve_admission,
++                    workflow._route_lifecycle, workflow._citation_registries,
++                ), {"status": bridge}),
++                "repository": (SqlSearchStatusRepository, (), {
++                    "budget_evidence": production.core.budget_evidence,
++                    "clock": clock, "status": facet,
++                }),
++            }
++            constructor, args, kwargs = inputs[constructor_name]
++            del kwargs[missing]
++            with pytest.raises(TypeError, match=rf"missing .*required keyword-only argument: '{missing}'"):
++                constructor(*args, **kwargs)
++        _assert_composed_graph(production, factory, clock, runtime, retained)
+--- /dev/null
++++ b/.superpowers/sdd/search-status-graph-preparation-report.md
+@@ -0,0 +1,188 @@
++# Production search graph — source-only test preparation
++
++2026-09-23. ALL UNEXECUTED. This is an increment-A draft for root source review,
++not an implementation, runtime release, acceptance result, or readiness claim.
++Only the new test, this report, and uniquely named new-file review/hash artifacts
++are owned. No existing source, fixture, helper, test, ledger, or other preparer's
++file was edited. No Python, SQL, import, collection, static checking, runtime,
++native action, Git, external/installed activity, process discovery, or children
++were used. Shell activity was source reads/searches, line counts, and SHA-256.
++
++## Adopted inputs and actual recipe
++
++Read root adjudication `2afd3d8711af01ba825e5ddf0aafaf1dc8acb4e0bdfd75a6cecfee89fd656510`,
++dependency map §§2–3/7–8 `5a0c1be8e7e0aa514a90e190a3116f3f23f6c98c2c0866b4d905bab247e2d780`,
++and independent review `8d4ace7b8fd708c36c08041c26c39be69e456e9905f75f19de27d2634367077a`.
++The retained graph is still absent from the source inspected for this draft.
++Current composition still omits required handoff/budget/route status arguments.
++The new tests intentionally require adopted A production changes; no optional
++argument, fallback epoch, per-service bridge, fake core, or replacement owner
++was introduced to make current composition appear successful.
++
++`tests/integration/search/test_search_status_graph.py` imports the actual
++`_build_production_container`, `_build_privacy_enabled_production_container`, and
++`migrated_sqlcipher_engine` from the existing identity wiring module. The helper
++bodies and their scratch path, key, catalog, evidence, runtime identity context,
++and teardown dependencies were inspected before drafting. The imported migrated
++fixture upgrades a private SQLCipher database through head with synthetic key
++bytes, constructs the genuine engine, and disposes it in its own finally. Each
++draft case creates a genuine `AsyncUnitOfWorkFactory`. Existing builder schema
++helpers remain unchanged and run only if a future release executes this draft.
++
++The builder calls actual `ProductionContainer.build`, using actual fixture clock,
++PriceCatalog, BudgetEvidenceService, StaticTask1IdentityKeyProvider, and synthetic
++private provider-default file. Its `installed_test_production_openai_runtime_identity`
++context overrides default ApplicationPaths to freshly validated private paths,
++temporarily replaces the Keychain implementation with in-memory synthetic values,
++creates a real fixed-path runtime-identity reader against synthetic files, and
++restores the original descriptors/classes in finally. This is existing scratch
++fixture behavior, not a real installed/Keychain read. Build may read synthetic
++secrets needed by unrelated composition. The no-read tripwires apply AFTER build
++to search composition, installation and reconstruction, not to that synthetic
++initialization. No positive authority claim is based on a tripwire or mock.
++
++The actual CoreProcessLease acquisition checks absolute paths, owner UID, 0700
++parent, no-follow regular 0600 file, and takes the exact flock descriptor. The
++builder releases that lease itself if build fails. The draft's async context
++copies the established never-started fixture teardown: release the exact returned
++lease and await the original factory's `aclose`; both are attempted even if one
++fails, and primary assertion/build errors retain cleanup exceptions as notes.
++Without a primary error, cleanup failures raise BaseExceptionGroup. Fixture
++engine disposal remains owned by the imported fixture. This is no cleanup-success
++or terminal-source oracle and grants no shutdown/recovery acceptance. No test
++starts readiness, an operation, worker, session, provider, listener or capture.
++
++## Source-counted draft matrix
++
++There are **8 test functions / 16 parametrized cases**, all UNEXECUTED. No count
++was obtained from Python or pytest collection. The single constructor matrix has
++9 explicit rows; each of the other 7 functions has one case.
++
++| Function suffix | Cases | Concrete intended evidence |
++| --- | ---: | --- |
++| build_retains_closed_authority_graph_without_admission | 1 | Actual build retains exact lifecycle/bridge/repository types; lifecycle and bridge retain the very same actual authority epoch object; factory/clock/evidence identities; closed privacy, no turn/operation/slot/publication, no current/household/index rows. |
++| actual_compose_reuses_graph_and_generic_guard | 1 | Actual facade/handoff, SearchBudgetService and _SqlSearchRoutePersistence share the retained bridge/facet/repository; generic original guard/factory/clock/evidence identities stay intact; no post-build identity/secret/port dispatch. |
++| second_successful_composition_rejects_without_replacing_objects | 1 | Real one-shot rejection preserves all three retained graph objects, facade/runtime/handoff/budget/route children and every actual registry entry by identity. |
++| failed_real_constructor_unregisters_its_canceller_and_retry_reuses_graph | 1 | A genuine failing constructor occurs after real registration; only its actual failed canceller disappears; an existing actual canceller remains; legitimate retry uses same retained graph before any admission. |
++| privacy_disabled_builder_preserves_search_prerequisite_rejection | 1 | Actual disabled builder has no privacy authority and retains the exact existing privacy-runtime prerequisite error; no workflow or admitted turn is fabricated. |
++| fresh_real_containers_have_distinct_authority_epochs_and_private_leases | 1 | Sequential independent builds have fresh actual authorities, epochs, factories, graph objects and distinct private state roots; exact old/new leases are held then genuinely released. |
++| install_and_fresh_linear_engine_reuse_actual_composed_workflow | 1 | Actual install_simulated_guest_app builds the real application/linear engine; a separately constructed real linear engine retains the exact original composed facade and graph. No application serving, engine run, or hot replacement is performed. |
++| required_graph_arguments_have_no_implicit_writer_fallback | 9 | Actual constructor calls with one required keyword omitted raise Python binding TypeError; all other dependencies come from the real composed graph, with no authority sentinels. |
++
++The constructor matrix is exactly ControlledSearchWorkflow's adopted required
++`uow_factory`, `status`, `status_repository`; SearchBudgetService's existing
++`status`, `status_repository`; _SqlSearchRoutePersistence's existing required
++pair; _OperationHandoff's required `status`; and SqlSearchStatusRepository's
++required `status`. It deliberately excludes future B orchestrator dependencies
++and C receipt arguments. The complete composed graph is checked before/after
++the missing-keyword calls; Python binding failures are not mutation evidence.
++
++Failure injection changes only SearchAdapterRegistry's constructor input at a
++bounded wrapper around its real original __init__: empty `attestation_key_id`
++causes the existing `_attestation_inputs` ValueError. The wrapper captures the
++actual already-registered SearchFirstPassTaskCanceller by identity before calling
++the original. No synthetic operation/failure/cleanup result is returned. The
++monkeypatch context restores __init__ even on exceptions, and restoration is
++asserted before retry. The extra independent registry entry is a real unused
++SearchFirstPassTaskCanceller and is unregistered in finally.
++
++## Exact assumptions and proof limits
++
++Adopted future private fields are ONLY container `_search_status_lifecycle`,
++`_search_status_bridge`, `_search_status_repository`. Existing object fields used
++are bridge `process_epoch`, `clock`, `_slot`, `_worker_facet`; lifecycle `observe`,
++`_active`; repository `_clock`, `_budget_evidence`, `_status`; handoff `status`,
++`operations`, `current`; budget `_budget`, `_status`, `_repository`; route adapter
++`_uow_factory`, `_routes`, `_status`, `_repository`; actual guard `_uow_factory`,
++`_clock`, `_evidence`; actual tracker `authority`, `_turns`, `_entries`; registry
++`_cancellers`; and existing facade/engine references inspected in source.
++
++Two additional private workflow storage names (`_uow_factory` and
++`_status_repository`) are **draft assumptions, not adopted names**. Root may need
++to align them with the actual A implementation before release. Their constructor
++keywords ARE adopted. No new assumption about factory/orchestrator B storage or
++receipt C storage is made. The disabled container's uncomposed private field
++representation is deliberately not prescribed; the genuine prerequisite error
++and absence of a composed workflow/admission are asserted.
++
++The row-count helper performs future read-only SELECT COUNT(*) against the
++fixture engine on fixed current/household/route-index tables. This is only negative
++allocation evidence; it seeds nothing, installs no coverage, and produces no
++cursor/authority. No SQL was executed during preparation. Public lifecycle and
++privacy observations do not become write permits. Closed `require_open` rejection,
++empty real tracker/slot, empty durable rows and zero lifecycle observation confirm
++construction alone does not admit an operation; these tests do not attempt source
++mutation or prove startup publication/coverage. No additional epoch is supplied.
++
++Independent-process test means two independently built real process containers,
++not two OS child processes. Builds are sequential with actual first lease/factory
++teardown before the second, distinct validated scratch ApplicationPaths state
++directories, and one otherwise empty scratch SQLCipher database. No installed
++path, PID discovery, kill, lock scavenging, restart recovery or deletion is used.
++
++The engine case reuses existing _Identity, _Profiles, _HeadTransport, _Ports,
++_CompletedAudio and _provider_egress fixture recipes. The last produces a real
++ProviderEgressAuthorizer with unused fixture draft/consent/route/binder ports; it
++proves no provider permission. The local _UnusedResolver refuses resolution.
++All external ports are unreachable in these construction cases; identity,
++profile, provider-secret and runtime-identity reads have failing tripwires during
++composition. _HeadTransport already fails on use. The actual
++OfflineTurnRequestContextFactory and actual default SqlLiveConsentChallengeSource
++are supplied solely to prevent automatic offline-stack/native-ASR construction;
++they are never invoked. _Ports.events must stay empty. Application creation does
++not bind a listener. The fresh engine is not installed as a replacement, and no
++unresolved-operation rebuild or langgraph coverage is implied.
++
++Still required before any future execution: root full source review; actual A
++production graph and mandatory workflow dependency wiring; refresh and review
++final route inputs; confirm the two workflow storage-name assumptions; remove
++the temporary module `__test__ = False` only in the authorized handoff; validate
++the existing Python/native SQLCipher/privacy-atomic fixture environment without
++installing anything. The module guard is NOT import safety: imports can execute
++dependencies/fixture module definitions, and broad pytest discovery must continue
++to exclude this draft until explicitly authorized. No compile/lint/type result
++is claimed. Constructor-only success would not certify start, decision, replay,
++first-pass, validation, receipt, lifecycle, terminal cleanup, readiness or Phase1.
++
++Future receipt store same-facet/repository wiring remains mandatory when C lands;
++there is no receipt assertion/fabricated receipt API here and no import of its or
++the start-replay draft. Full lifecycle publication remains separate required work.
++All existing Git/install/network/credentials/installed/robot/process/cleanup and
++major-policy holds persist. The route writer remains sole Python/SQL runtime owner.
++
++## Frozen source identities
++
++The new draft has 468 lines and SHA-256
++`3a993218c001a1bec0a61dd60607ac936d654299d447fd74b98e8b39d96a6263`.
++The accompanying uniquely named `search-status-graph-preparation-v1-review.patch`
++contains the complete new-file delta for the test and this report; the companion
++`.sha256` records exact test/report/patch identities. Artifact hashes are kept in
++that manifest to avoid a self-referential report hash. No existing-file delta.
++
++Observed source hashes below cover direct project imports plus the inspected
++scratch/native ownership dependencies. Standard-library, pytest, SQLAlchemy,
++transitive package code and the installed environment are not attested. Live
++route-owned source hashes are observations, not accepted/frozen release inputs;
++root must refresh them after current route handback.
++
++```text
++d09b296b81ec5a7c5b5d4fc86867179a89cd038f77516ecff52e3decb2b316e3  tests/integration/identity/test_production_container_wiring.py
++57548274efc254863dc10bdddaa5294dd56427d9635cb78ca432f9da4f31772d  tests/integration/api/test_guest_bootstrap.py
++b176be55f1b771d8af7fe10de2a8ab0362dc98125db148b47989c3f0e8c6ce1f  packages/testing/src/tuntun_testing/openai_runtime_identity.py
++25188ec22ee00933bded5948a5e43dcdc91e073c6c75b38281b2325e86b30b97  tests/identity_support.py
++efd788bb399ceac7cb0dc947d682a5e66ff73be1de87a59700db9bb24a710801  apps/core/src/tuntun_core/bootstrap/container.py
++60876c1737c1edf352ef1069a46f30af935277467aa0bb0954e55426892e8dfb  apps/core/src/tuntun_core/bootstrap/lifecycle.py
++efe82855dccf5bc72209e721c1d2964bff08e58f67195b62c111e007875dfaea  apps/core/src/tuntun_core/services/search/workflow.py
++5af723b915842d7c804d2570207b0c44ff5e3a4098fb412a8506383e8666d4e4  apps/core/src/tuntun_core/services/search/operation_handoff.py
++e8fc5adb7a335ccc5b5e81af30220f8783c726898b1413b32657e75bcd1714e8  apps/core/src/tuntun_core/services/search/status_writes.py
++c7b7340c6650d3c7c350817dfe80cf7ed71e83a64a06405d415174995d2e0cf3  apps/core/src/tuntun_core/services/search/status_lifecycle.py
++36efc2bbed9f592d3cfc1c85f4ca288ecfc638aa5ee1b5d4a43177fe626d7d05  apps/core/src/tuntun_core/services/search/consent_budget.py
++7a973affa5139283f37102177c008f0271f9c7979851f2a5fc28a29ad05a103b  apps/core/src/tuntun_core/adapters/sqlcipher/search_status_repository.py
++2e37dad67af98569824ca1be9cdb74d5ad745f8e8c070a1e185114da74f3957b  apps/core/src/tuntun_core/services/providers/search_capability_probe.py
++da864415dd64ded226ae06962b9060486290e522461cb401b7bcb95008ed78ef  apps/core/src/tuntun_core/services/search/active_tasks.py
++eca3576c7e8365c0d64ccdd8244510d42a9ad7c169ec8faa4f70a7e8648f428c  apps/core/src/tuntun_core/offline/actions.py
++258e3818ae2ccba8f607c5bfdb45180239dc0f1b913e147cdde3006655cc43a9  apps/core/src/tuntun_core/workflows/conversation.py
++8952782d5d847b85bd75a5c21b906807bd10419750257cf799f8b5c0dc9cc700  apps/core/src/tuntun_core/adapters/sqlcipher/async_unit_of_work.py
++d0ee84b9dec8bd23b6b808eb9d99f9af619733a9b6f83c2622e02cd2f48ec935  apps/core/src/tuntun_core/services/privacy/authority_store.py
++d3c51a0cccee85416a479aab6256eb7bfbaf7f021aec91a85abb1ac3a221de9d  apps/core/src/tuntun_core/services/privacy/operation_lifetime.py
++```

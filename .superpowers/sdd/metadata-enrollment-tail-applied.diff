@@ -1,0 +1,353 @@
+--- /private/tmp/tuntun-metadata-final-tail.x46m0a/before.py	2026-09-25 05:23:16
++++ tests/integration/storage/test_owner_metadata_views.py	2026-09-25 05:24:50
+@@ -951,23 +951,38 @@
+     await _canonical_await(rt.factory, exercise())
+ 
+ 
+-async def test_revoked_template_suppresses_both_schedule_fields(runtime: Runtime) -> None:
+-    rt = runtime
+-    subject = _profile(rt, "k2")
+-    enrollment, _, _ = _enrollment(rt, subject)
+-    before = await rt.reader.enrollment(rt.context, enrollment)
+-    async with rt.factory() as uow:
+-        revoked = await uow.biometric_templates.revoke_subject_modality(
+-            subject, "face", auth._NOW + timedelta(minutes=2)
+-        )
+-        assert len(revoked) == 1
+-        await uow.commit()
+-    after = await rt.reader.enrollment(rt.context, enrollment)
+-    assert after.state == before.state == "approved"
+-    assert after.closed_at == before.closed_at
+-    assert after.next_reenrollment_reminder_at is after.biometric_hard_expires_at is None
++@pytest.mark.parametrize("lockout_case", ["identity_base"], indirect=True)
++async def test_revoked_template_suppresses_both_schedule_fields(
++    persona_metadata_runtime: Any,
++) -> None:
++    rt = persona_metadata_runtime
++    assert importlib.util.find_spec(MODULE) is not None, "owner metadata reader is required"
++    reader = importlib.import_module(MODULE).SqlOwnerMetadataReader(
++        household_id=rt.household,
++        async_uow_factory=rt.factory,
++        clock=rt.clock,
++        keys=rt.keys,
++        authority=rt.service,
++    )
++    subject = await _canonical_await(rt.factory, _accepted_profile(rt, "k2"))
++    enrollment, _, _ = await _canonical_await(rt.factory, _accepted_enrollment(rt, subject))
+ 
++    async def exercise() -> None:
++        before = await reader.enrollment(rt.context, enrollment)
++        async with owner_original(rt.factory) as uow:
++            revoked = await uow.biometric_templates.revoke_subject_modality(
++                subject, "face", auth._NOW + timedelta(minutes=2)
++            )
++            assert len(revoked) == 1
++            await uow.commit()
++        after = await reader.enrollment(rt.context, enrollment)
++        assert after.state == before.state == "approved"
++        assert after.closed_at == before.closed_at
++        assert after.next_reenrollment_reminder_at is after.biometric_hard_expires_at is None
+ 
++    await _canonical_await(rt.factory, exercise())
++
++
+ @pytest.mark.parametrize("lockout_case", ["identity_base"], indirect=True)
+ async def test_exact_decomposed_unicode_label_is_preserved(
+     persona_metadata_runtime: Any,
+@@ -1353,28 +1368,49 @@
+     await _canonical_await(rt.factory, exercise())
+ 
+ 
+-async def test_scoped_cross_household_rows_are_unavailable(runtime: Runtime) -> None:
+-    rt = runtime
++@pytest.mark.parametrize("lockout_case", ["identity_base"], indirect=True)
++async def test_scoped_cross_household_rows_are_unavailable(
++    persona_metadata_runtime: Any,
++) -> None:
++    rt = persona_metadata_runtime
++    assert importlib.util.find_spec(MODULE) is not None, "owner metadata reader is required"
++    reader = importlib.import_module(MODULE).SqlOwnerMetadataReader(
++        household_id=rt.household,
++        async_uow_factory=rt.factory,
++        clock=rt.clock,
++        keys=rt.keys,
++        authority=rt.service,
++    )
+     foreign = uuid4()
+-    with rt.engine.begin() as tx:
++
++    def insert_household(tx: Any) -> None:
+         tx.exec_driver_sql(
+             "INSERT INTO households(id,display_label_ciphertext,timezone,created_at) "
+             "VALUES(?,?,'Asia/Singapore',?)",
+             (str(foreign), b"synthetic", utc_storage(auth._NOW)),
+         )
+-    subject = _profile(rt, household=foreign)
+-    enrollment, _, _ = _enrollment(rt, subject, state="requested", child=False, linked=False)
+-    for run in (
+-        lambda: rt.reader.profile(rt.context, subject),
+-        lambda: rt.reader.enrollment(rt.context, enrollment),
+-        lambda: rt.reader.enrollment(rt.context, uuid4()),
+-    ):
+-        with pytest.raises(PermissionError, match="owner_metadata_unavailable"):
+-            await run()
+-    page = await rt.reader.profiles(rt.context, ProfileFilter(profile_class=ProfileClass.ADULT))
+-    assert page.profiles == ()
++
++    await _canonical_await(rt.factory, _canonical_sql(rt.factory, insert_household, commit=True))
++    subject = await _canonical_await(rt.factory, _accepted_profile(rt, household=foreign))
++    enrollment, _, _ = await _canonical_await(
++        rt.factory,
++        _accepted_enrollment(rt, subject, state="requested", child=False, linked=False),
++    )
+ 
++    async def exercise() -> None:
++        for run in (
++            lambda: reader.profile(rt.context, subject),
++            lambda: reader.enrollment(rt.context, enrollment),
++            lambda: reader.enrollment(rt.context, uuid4()),
++        ):
++            with pytest.raises(PermissionError, match="owner_metadata_unavailable"):
++                await run()
++        page = await reader.profiles(rt.context, ProfileFilter(profile_class=ProfileClass.ADULT))
++        assert page.profiles == ()
+ 
++    await _canonical_await(rt.factory, exercise())
++
++
+ @pytest.mark.parametrize("lockout_case", ["identity_base"], indirect=True)
+ async def test_clock_after_entry_exact_authority_and_exception_rollback(
+     persona_metadata_runtime: Any,
+@@ -1428,6 +1464,7 @@
+     await _canonical_await(rt.factory, exercise())
+ 
+ 
++@pytest.mark.parametrize("lockout_case", ["identity_base"], indirect=True)
+ @pytest.mark.parametrize(
+     "state,field,value",
+     [
+@@ -1442,51 +1479,95 @@
+     ],
+ )
+ async def test_enrollment_invalid_stored_times_and_uuid(
+-    runtime: Runtime, state: str, field: str, value: str | None
++    persona_metadata_runtime: Any, state: str, field: str, value: str | None
+ ) -> None:
+-    rt = runtime
+-    subject = _profile(rt)
+-    enrollment, _, _ = _enrollment(
+-        rt, subject, state=state, child=False, linked=state == "approved"
++    rt = persona_metadata_runtime
++    assert importlib.util.find_spec(MODULE) is not None, "owner metadata reader is required"
++    reader = importlib.import_module(MODULE).SqlOwnerMetadataReader(
++        household_id=rt.household,
++        async_uow_factory=rt.factory,
++        clock=rt.clock,
++        keys=rt.keys,
++        authority=rt.service,
+     )
+-    with rt.engine.begin() as tx:
+-        tx.exec_driver_sql(
+-            f"UPDATE enrollment_sessions SET {field}=? WHERE id=?", (value, str(enrollment))
+-        )
+-    with pytest.raises(PermissionError, match="owner_metadata_unavailable"):
+-        await rt.reader.enrollment(rt.context, enrollment)
++    subject = await _canonical_await(rt.factory, _accepted_profile(rt))
++    enrollment, _, _ = await _canonical_await(
++        rt.factory,
++        _accepted_enrollment(rt, subject, state=state, child=False, linked=state == "approved"),
++    )
+ 
++    async def exercise() -> None:
++        def mutate(tx: Any) -> None:
++            tx.exec_driver_sql(
++                f"UPDATE enrollment_sessions SET {field}=? WHERE id=?", (value, str(enrollment))
++            )
+ 
+-async def test_enrollment_extra_backlink_and_bad_revocation_fail(runtime: Runtime) -> None:
+-    rt = runtime
+-    subject = _profile(rt, "k2")
+-    enrollment, template, _ = _enrollment(rt, subject)
+-    _, extra, _ = _enrollment(rt, subject, offset=1)
+-    with rt.engine.begin() as tx:
+-        tx.exec_driver_sql(
+-            "UPDATE biometric_templates SET enrollment_session_id=? WHERE id=?",
+-            (str(enrollment), str(extra)),
+-        )
+-    with pytest.raises(PermissionError, match="owner_metadata_unavailable"):
+-        await rt.reader.enrollment(rt.context, enrollment)
+-    with rt.engine.begin() as tx:
+-        tx.exec_driver_sql("DELETE FROM biometric_templates WHERE id=?", (str(extra),))
+-        tx.exec_driver_sql(
+-            "UPDATE biometric_templates SET revoked_at=? WHERE id=?",
+-            (utc_storage(auth._NOW), str(template)),
+-        )
+-    with pytest.raises(PermissionError, match="owner_metadata_unavailable"):
+-        await rt.reader.enrollment(rt.context, enrollment)
++        await _canonical_sql(rt.factory, mutate, commit=True)
++        with pytest.raises(PermissionError, match="owner_metadata_unavailable"):
++            await reader.enrollment(rt.context, enrollment)
+ 
++    await _canonical_await(rt.factory, exercise())
+ 
++
++@pytest.mark.parametrize("lockout_case", ["identity_base"], indirect=True)
++async def test_enrollment_extra_backlink_and_bad_revocation_fail(
++    persona_metadata_runtime: Any,
++) -> None:
++    rt = persona_metadata_runtime
++    assert importlib.util.find_spec(MODULE) is not None, "owner metadata reader is required"
++    reader = importlib.import_module(MODULE).SqlOwnerMetadataReader(
++        household_id=rt.household,
++        async_uow_factory=rt.factory,
++        clock=rt.clock,
++        keys=rt.keys,
++        authority=rt.service,
++    )
++    subject = await _canonical_await(rt.factory, _accepted_profile(rt, "k2"))
++    enrollment, template, _ = await _canonical_await(rt.factory, _accepted_enrollment(rt, subject))
++    _, extra, _ = await _canonical_await(rt.factory, _accepted_enrollment(rt, subject, offset=1))
++
++    async def exercise() -> None:
++        def add_backlink(tx: Any) -> None:
++            tx.exec_driver_sql(
++                "UPDATE biometric_templates SET enrollment_session_id=? WHERE id=?",
++                (str(enrollment), str(extra)),
++            )
++
++        await _canonical_sql(rt.factory, add_backlink, commit=True)
++        with pytest.raises(PermissionError, match="owner_metadata_unavailable"):
++            await reader.enrollment(rt.context, enrollment)
++
++        def revoke_too_early(tx: Any) -> None:
++            tx.exec_driver_sql("DELETE FROM biometric_templates WHERE id=?", (str(extra),))
++            tx.exec_driver_sql(
++                "UPDATE biometric_templates SET revoked_at=? WHERE id=?",
++                (utc_storage(auth._NOW), str(template)),
++            )
++
++        await _canonical_sql(rt.factory, revoke_too_early, commit=True)
++        with pytest.raises(PermissionError, match="owner_metadata_unavailable"):
++            await reader.enrollment(rt.context, enrollment)
++
++    await _canonical_await(rt.factory, exercise())
++
++
++@pytest.mark.parametrize("lockout_case", ["identity_base"], indirect=True)
+ async def test_enrollment_never_calls_payload_decoders_and_preserves_all_rows(
+-    runtime: Runtime, monkeypatch: Any
++    persona_metadata_runtime: Any, monkeypatch: Any
+ ) -> None:
+     from tuntun_core.adapters.identity.face_template_crypto import SqlCipherFaceTemplateCodec
+ 
+-    rt = runtime
+-    subject = _profile(rt, "n1")
+-    enrollment, _, _ = _enrollment(rt, subject)
++    rt = persona_metadata_runtime
++    assert importlib.util.find_spec(MODULE) is not None, "owner metadata reader is required"
++    reader = importlib.import_module(MODULE).SqlOwnerMetadataReader(
++        household_id=rt.household,
++        async_uow_factory=rt.factory,
++        clock=rt.clock,
++        keys=rt.keys,
++        authority=rt.service,
++    )
++    subject = await _canonical_await(rt.factory, _accepted_profile(rt, "n1"))
++    enrollment, _, _ = await _canonical_await(rt.factory, _accepted_enrollment(rt, subject))
+     tables = (
+         "subjects",
+         "enrollment_sessions",
+@@ -1498,24 +1579,29 @@
+         "audit_receipts",
+     )
+ 
+-    def snapshot() -> list[object]:
+-        with rt.engine.connect() as tx:
+-            return [
+-                tx.exec_driver_sql(f"SELECT * FROM {table} ORDER BY 1").fetchall()
+-                for table in tables
+-            ]
++    def snapshot(tx: Any) -> tuple[tuple[tuple[Any, ...], ...], ...]:
++        return tuple(
++            tuple(
++                tuple(row)
++                for row in tx.exec_driver_sql(f"SELECT * FROM {table} ORDER BY 1").fetchall()
++            )
++            for table in tables
++        )
+ 
+-    def forbidden(*args: Any, **kwargs: Any) -> None:
+-        pytest.fail("metadata read invoked a payload decoder")
++    async def exercise() -> None:
++        def forbidden(*args: Any, **kwargs: Any) -> None:
++            pytest.fail("metadata read invoked a payload decoder")
+ 
+-    monkeypatch.setattr(ProfileCrypto, "open_traits", forbidden)
+-    monkeypatch.setattr(ProfileCrypto, "open_display_label", forbidden)
+-    monkeypatch.setattr(SqlCipherFaceTemplateCodec, "decrypted_face_template", forbidden)
+-    before = snapshot()
+-    await rt.reader.enrollment(rt.context, enrollment)
+-    assert snapshot() == before
++        monkeypatch.setattr(ProfileCrypto, "open_traits", forbidden)
++        monkeypatch.setattr(ProfileCrypto, "open_display_label", forbidden)
++        monkeypatch.setattr(SqlCipherFaceTemplateCodec, "decrypted_face_template", forbidden)
++        before = await _canonical_sql(rt.factory, snapshot)
++        await reader.enrollment(rt.context, enrollment)
++        assert await _canonical_sql(rt.factory, snapshot) == before
+ 
++    await _canonical_await(rt.factory, exercise())
+ 
++
+ @pytest.mark.parametrize("lockout_case", ["identity_base"], indirect=True)
+ @pytest.mark.parametrize("mutation", ["label_bounds", "version_type", "noncanonical_uuid"])
+ async def test_invalid_lookahead_shape_precedes_every_label_decode(
+@@ -1560,18 +1646,36 @@
+     await _canonical_await(rt.factory, exercise())
+ 
+ 
++@pytest.mark.parametrize("lockout_case", ["identity_base"], indirect=True)
+ async def test_unexpected_adult_expiry_and_template_creation_after_approval_fail(
+-    runtime: Runtime,
++    persona_metadata_runtime: Any,
+ ) -> None:
+-    rt = runtime
+-    subject = _profile(rt)
+-    enrollment, template, _ = _enrollment(rt, subject, child=True)
+-    with pytest.raises(PermissionError, match="owner_metadata_unavailable"):
+-        await rt.reader.enrollment(rt.context, enrollment)
+-    with rt.engine.begin() as tx:
+-        tx.exec_driver_sql(
+-            "UPDATE biometric_templates SET expires_at=NULL,created_at=? WHERE id=?",
+-            (utc_storage(auth._NOW + timedelta(minutes=2)), str(template)),
+-        )
+-    with pytest.raises(PermissionError, match="owner_metadata_unavailable"):
+-        await rt.reader.enrollment(rt.context, enrollment)
++    rt = persona_metadata_runtime
++    assert importlib.util.find_spec(MODULE) is not None, "owner metadata reader is required"
++    reader = importlib.import_module(MODULE).SqlOwnerMetadataReader(
++        household_id=rt.household,
++        async_uow_factory=rt.factory,
++        clock=rt.clock,
++        keys=rt.keys,
++        authority=rt.service,
++    )
++    subject = await _canonical_await(rt.factory, _accepted_profile(rt))
++    enrollment, template, _ = await _canonical_await(
++        rt.factory, _accepted_enrollment(rt, subject, child=True)
++    )
++
++    async def exercise() -> None:
++        with pytest.raises(PermissionError, match="owner_metadata_unavailable"):
++            await reader.enrollment(rt.context, enrollment)
++
++        def mutate(tx: Any) -> None:
++            tx.exec_driver_sql(
++                "UPDATE biometric_templates SET expires_at=NULL,created_at=? WHERE id=?",
++                (utc_storage(auth._NOW + timedelta(minutes=2)), str(template)),
++            )
++
++        await _canonical_sql(rt.factory, mutate, commit=True)
++        with pytest.raises(PermissionError, match="owner_metadata_unavailable"):
++            await reader.enrollment(rt.context, enrollment)
++
++    await _canonical_await(rt.factory, exercise())

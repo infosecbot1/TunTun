@@ -1,0 +1,2547 @@
+--- a/apps/core/src/tuntun_core/services/personalized_turn_context.py
++++ b/apps/core/src/tuntun_core/services/personalized_turn_context.py
+@@ -23,6 +23,7 @@
+     require_stt_language,
+     require_transcript_text,
+ )
++from tuntun_core.services.search.subject_binding import SearchSubjectCapture
+ 
+ _REPLY_MODES = frozenset({"en", "hi", "hi_romanized", "hinglish"})
+ _STT_LANGUAGES = frozenset({"en", "hi", "hinglish", "unknown"})
+@@ -105,6 +106,34 @@
+     def now(self) -> datetime: ...
+ 
+ 
++class SearchSubjectContextPort(Protocol):
++    def bind_producer(self, producer: PersonalizedTurnContextProvider) -> None: ...
++
++    async def prepare_subject(
++        self,
++        producer: PersonalizedTurnContextProvider,
++        session: ActiveSessionContext,
++        turn_id: UUID,
++    ) -> tuple[PersonaProjection, SearchSubjectCapture]: ...
++
++    def bind_context(
++        self,
++        producer: PersonalizedTurnContextProvider,
++        capture: SearchSubjectCapture,
++        context: ProviderTurnContext,
++    ) -> None: ...
++
++    def release_turn(self, producer: PersonalizedTurnContextProvider, turn_id: UUID) -> None: ...
++
++    def release_capture(
++        self, producer: PersonalizedTurnContextProvider, capture: SearchSubjectCapture
++    ) -> None: ...
++
++    def release_session(
++        self, producer: PersonalizedTurnContextProvider, session_id: UUID
++    ) -> None: ...
++
++
+ class SessionLanguageRegistry:
+     """Ephemeral same-session language prior; never persisted or shared."""
+ 
+@@ -153,6 +182,8 @@
+         languages: SessionLanguageRegistry,
+         contexts: ContextBuilder,
+         clock: ClockPort,
++        *,
++        search_subjects: SearchSubjectContextPort | None = None,
+     ) -> None:
+         self._sessions = sessions
+         self._identity = identity
+@@ -160,36 +191,57 @@
+         self._languages = languages
+         self._contexts = contexts
+         self._clock = clock
++        self._search_subjects = search_subjects
++        if search_subjects is not None:
++            search_subjects.bind_producer(self)
+ 
+     async def prepare(self, turn_id: UUID, transcript: TranscribedTurn) -> ProviderTurnContext:
+         if type(turn_id) is not UUID:
+             raise TypeError("turn_id must be an exact UUID")
+         if type(transcript) is not TranscribedTurn:
+             raise TypeError("transcript must be an exact TranscribedTurn")
+-        async with self._sessions.active_context_lease(turn_id) as session:
+-            decision = await self._identity.require_current_for_turn(turn_id)
+-            observed_at = self._clock.now()
+-            subject_id = _safe_current_subject_id(decision, observed_at)
+-            if subject_id is None:
+-                projection = _GUEST_PROJECTION
+-            else:
+-                projection = await self._profiles.get_persona_projection(
+-                    session.household_id,
+-                    subject_id,
+-                    observed_at,
++        source = self._search_subjects
++        capture = None
++        try:
++            async with self._sessions.active_context_lease(turn_id) as session:
++                if source is not None:
++                    projection, capture = await source.prepare_subject(self, session, turn_id)
++                else:
++                    decision = await self._identity.require_current_for_turn(turn_id)
++                    observed_at = self._clock.now()
++                    subject_id = _safe_current_subject_id(decision, observed_at)
++                    projection = (
++                        _GUEST_PROJECTION
++                        if subject_id is None
++                        else await self._profiles.get_persona_projection(
++                            session.household_id, subject_id, observed_at
++                        )
++                    )
++                if type(projection) is not PersonaProjection:
++                    raise TypeError("profile projection must be an exact PersonaProjection")
++                mode = self._languages.detect(session.id, transcript)
++                messages = self._contexts.messages(projection, mode, transcript.text)
++                context = ProviderTurnContext(
++                    messages=messages,
++                    reply_mode=mode,
++                    prompt_bundle_sha256=self._contexts.prompt_bundle_sha256,
++                    provider_messages_sha256=provider_messages_sha256(messages),
+                 )
+-            if type(projection) is not PersonaProjection:
+-                raise TypeError("profile projection must be an exact PersonaProjection")
+-            mode = self._languages.detect(session.id, transcript)
+-            messages = self._contexts.messages(projection, mode, transcript.text)
+-            return ProviderTurnContext(
+-                messages=messages,
+-                reply_mode=mode,
+-                prompt_bundle_sha256=self._contexts.prompt_bundle_sha256,
+-                provider_messages_sha256=provider_messages_sha256(messages),
+-            )
++                if source is not None and capture is not None:
++                    source.bind_context(self, capture, context)
++                return context
++        except BaseException:
++            if source is not None and capture is not None:
++                source.release_capture(self, capture)
++            raise
+ 
++    def on_turn_ended(self, turn_id: UUID) -> None:
++        if self._search_subjects is not None:
++            self._search_subjects.release_turn(self, turn_id)
++
+     async def on_session_ended(self, session_id: UUID) -> None:
++        if self._search_subjects is not None:
++            self._search_subjects.release_session(self, session_id)
+         self._languages.clear(session_id)
+ 
+ 
+
+--- a/apps/core/src/tuntun_core/services/search/status_writes.py
++++ b/apps/core/src/tuntun_core/services/search/status_writes.py
+@@ -10,7 +10,9 @@
+ from typing import TYPE_CHECKING, Literal, NoReturn, Protocol, cast
+ from uuid import UUID, uuid4
+ 
++from tuntun_core.services.personalized_turn_context import ProviderTurnContext
+ from tuntun_core.services.search.status_lifecycle import SearchOperationKey, SearchOperationPhase
++from tuntun_core.services.search.subject_binding import SearchSubjectCapture, SearchSubjectSnapshot
+ from tuntun_core.services.storage_time import parse_utc_storage, utc_storage
+ from tuntun_core.services.transactions.protocols import (
+     AsyncUnitOfWorkProtocol,
+@@ -80,6 +82,7 @@
+     _turn_id: UUID
+     _context_session_id: UUID
+     _admitted_at: datetime
++    _subject: SearchSubjectSnapshot | None
+ 
+     def __init__(self) -> None:
+         raise TypeError("search_status_permit_opaque")
+@@ -128,6 +131,16 @@
+ 
+ 
+ @dataclass(slots=True)
++class _SubjectPreparation:
++    capture: SearchSubjectCapture
++    household_id: UUID
++    turn_id: UUID
++    context_session_id: UUID
++    subject: SearchSubjectSnapshot | None = None
++    context: ProviderTurnContext | None = None
++
++
++@dataclass(slots=True)
+ class _StatusSlot:
+     start: SearchStatusStartPermit | None
+     body_task: asyncio.Task[object] | None
+@@ -960,6 +973,11 @@
+     def __init__(self, bridge: _SearchStatusBridge) -> None:
+         self.__bridge = bridge
+ 
++    def subject_for_start(
++        self, permit: SearchStatusStartPermit, transaction: UnitOfWorkProtocol
++    ) -> SearchSubjectSnapshot | None:
++        return self.__bridge._subject_for_start(permit, transaction)
++
+     def claim(self, permit: _Permit, transaction: UnitOfWorkProtocol) -> None:
+         self.__bridge._worker(permit, transaction, claiming=True)
+ 
+@@ -1023,9 +1041,145 @@
+         self._lock = Lock()
+         self._slot: _StatusSlot | None = None
+         self._facet = _WorkerFacet(self)
++        self._subject_source: object | None = None
++        self._subject_preparation: _SubjectPreparation | None = None
++
++    def _configure_subject_source(self, source: object) -> None:
++        if source is None:
++            _reject()
++        with self._lock:
++            if self._subject_source is not None or self._slot is not None:
++                _reject()
++            self._subject_source = source
++
++    def _require_subject_source(self, source: object) -> None:
++        with self._lock:
++            if self._subject_source is None or self._subject_source is not source:
++                _reject()
++
++    def _prepare_subject(
++        self, source: object, household: UUID, turn: UUID, session: UUID
++    ) -> SearchSubjectCapture:
++        for value in (household, turn, session):
++            _uuid(value)
++        with self._lock:
++            if (
++                source is None
++                or self._subject_source is not source
++                or self._subject_preparation is not None
++            ):
++                _reject()
++            slot = self._slot
++            if slot is not None and (
++                not slot.retired
++                or slot.route_removal is not None
++                or (slot.attempt is not None and slot.attempt.original is not None)
++            ):
++                _reject()
++            capture = object.__new__(SearchSubjectCapture)
++            self._subject_preparation = _SubjectPreparation(capture, household, turn, session)
++            return capture
++
++    def _set_subject(
++        self, source: object, capture: SearchSubjectCapture, subject: SearchSubjectSnapshot
++    ) -> None:
++        if type(subject) is not SearchSubjectSnapshot:
++            _reject()
++        with self._lock:
++            prepared = self._subject_preparation
++            if (
++                self._subject_source is not source
++                or prepared is None
++                or prepared.capture is not capture
++                or prepared.subject is not None
++                or (prepared.household_id, prepared.turn_id, prepared.context_session_id)
++                != (subject.household_id, subject.turn_id, subject.context_session_id)
++            ):
++                _reject()
++            prepared.subject = subject
++
++    def _bind_subject_context(
++        self, source: object, capture: SearchSubjectCapture, context: ProviderTurnContext
++    ) -> None:
++        if type(context) is not ProviderTurnContext:
++            _reject()
++        now = self.clock.now()
++        with self._lock:
++            prepared = self._subject_preparation
++            if (
++                self._subject_source is not source
++                or prepared is None
++                or prepared.capture is not capture
++                or prepared.subject is None
++                or prepared.context is not None
++                or prepared.subject.expires_at <= now
++            ):
++                _reject()
++            prepared.context = context
++
++    def _release_subject_capture(self, source: object, capture: SearchSubjectCapture) -> None:
++        with self._lock:
++            if self._subject_source is not source:
++                _reject()
++            prepared = self._subject_preparation
++            if prepared is not None and prepared.capture is capture:
++                self._subject_preparation = None
+ 
++    def _subject_for_context(
++        self, turn: UUID, context: ProviderTurnContext
++    ) -> SearchSubjectSnapshot | None:
++        with self._lock:
++            if self._subject_source is None:
++                return None
++            prepared = self._subject_preparation
++            if (
++                prepared is None
++                or prepared.turn_id != turn
++                or prepared.context is not context
++                or prepared.subject is None
++            ):
++                _reject()
++            return prepared.subject
++
++    def _release_subject_preparation(
++        self, source: object, *, turn: UUID | None = None, session: UUID | None = None
++    ) -> None:
++        with self._lock:
++            if self._subject_source is not source:
++                _reject()
++            prepared = self._subject_preparation
++            if prepared is not None and (
++                (turn is not None and prepared.turn_id == turn)
++                or (session is not None and prepared.context_session_id == session)
++            ):
++                self._subject_preparation = None
++
++    def _release_subject_context(self, turn: UUID, context: ProviderTurnContext) -> None:
++        with self._lock:
++            prepared = self._subject_preparation
++            if prepared is not None and prepared.turn_id == turn and prepared.context is context:
++                self._subject_preparation = None
++
++    def _subject_for_start(
++        self, permit: SearchStatusStartPermit, transaction: UnitOfWorkProtocol
++    ) -> SearchSubjectSnapshot | None:
++        self._worker(permit, transaction, claiming=False)
++        with self._lock:
++            slot = self._slot
++            if slot is None or slot.start is not permit:
++                _reject()
++            if self._subject_source is not None and permit._subject is None:
++                _reject()
++            return permit._subject
++
+     def _begin(
+-        self, household: UUID, turn: UUID, session: UUID | None, owner: asyncio.Task[object] | None
++        self,
++        household: UUID,
++        turn: UUID,
++        session: UUID | None,
++        owner: asyncio.Task[object] | None,
++        *,
++        provider_context: ProviderTurnContext | None = None,
+     ) -> _StatusSlot:
+         for value in (household, turn, session):
+             _uuid(value)
+@@ -1034,19 +1188,6 @@
+         now = self.clock.now()
+         if type(now) is not datetime or now.tzinfo is None or now.utcoffset() is None:
+             raise ValueError("search_status_admitted_at")
+-        start = _mint(
+-            SearchStatusStartPermit,
+-            _issuer_id=self._issuer,
+-            _process_epoch=self.process_epoch,
+-            _owner_nonce=uuid4(),
+-            _household_id=household,
+-            _operation_id=uuid4(),
+-            _turn_id=turn,
+-            _context_session_id=session,
+-            _admitted_at=now.astimezone(UTC),
+-        )
+-        slot = _StatusSlot(start, owner)
+-        slot.attempt = _attempt(start)
+         with self._lock:
+             if self._slot is not None and (
+                 not self._slot.retired
+@@ -1054,8 +1195,37 @@
+                 or (self._slot.attempt is not None and self._slot.attempt.original is not None)
+             ):
+                 _reject()
++            subject = None
++            if self._subject_source is not None:
++                prepared = self._subject_preparation
++                if (
++                    prepared is None
++                    or prepared.context is None
++                    or prepared.context is not provider_context
++                    or prepared.subject is None
++                    or (prepared.household_id, prepared.turn_id, prepared.context_session_id)
++                    != (household, turn, session)
++                    or prepared.subject.expires_at <= now
++                ):
++                    _reject()
++                subject = prepared.subject
++            start = _mint(
++                SearchStatusStartPermit,
++                _issuer_id=self._issuer,
++                _process_epoch=self.process_epoch,
++                _owner_nonce=uuid4(),
++                _household_id=household,
++                _operation_id=uuid4(),
++                _turn_id=turn,
++                _context_session_id=session,
++                _admitted_at=now.astimezone(UTC),
++                _subject=subject,
++            )
++            slot = _StatusSlot(start, owner)
++            slot.attempt = _attempt(start)
+             self._slot = slot
+-        return slot
++            self._subject_preparation = None
++            return slot
+ 
+     def _body(self, slot: _StatusSlot, owner: asyncio.Task[object] | None) -> None:
+         with self._lock:
+
+--- a/apps/core/src/tuntun_core/services/search/operation_handoff.py
++++ b/apps/core/src/tuntun_core/services/search/operation_handoff.py
+@@ -12,6 +12,7 @@
+ from typing import Literal, Protocol, Self
+ from uuid import UUID
+ 
++from tuntun_core.services.personalized_turn_context import ProviderTurnContext
+ from tuntun_core.services.privacy.operation_lifetime import (
+     CoverageFaultCode,
+     OperationLease,
+@@ -503,7 +504,9 @@
+         )
+         return admission, binding
+ 
+-    def begin(self, turn_id: UUID) -> _Record:
++    def begin(
++        self, turn_id: UUID, *, provider_context: ProviderTurnContext | None = None
++    ) -> _Record:
+         admission, binding = self._admitted(turn_id)
+         previous = self.current
+         if previous is not None and (
+@@ -519,6 +522,7 @@
+                 turn_id,
+                 admission.context_session_id,
+                 asyncio.current_task(),
++                provider_context=provider_context,
+             )
+             record = _Record(
+                 binding, admission, lease, asyncio.get_running_loop().create_future(), status=slot
+
+--- a/apps/core/src/tuntun_core/services/search/workflow.py
++++ b/apps/core/src/tuntun_core/services/search/workflow.py
+@@ -935,29 +935,61 @@
+         self._commitment_root = _require_commitment_root(commitment_root)
+         self._request_commitment_key_id = _require_key_id(request_commitment_key_id)
+ 
+-    async def decide(
+-        self,
+-        turn_id: UUID,
+-        context: ProviderTurnContext,
+-    ) -> SearchBranchDecision:
++    async def decide(self, turn_id: UUID, context: ProviderTurnContext) -> SearchBranchDecision:
+         checked_turn_id = _require_turn_id(turn_id)
+         if type(context) is not ProviderTurnContext:
+             raise TypeError("exact provider turn context required")
+-        record = self._handoff.begin(checked_turn_id)
+         try:
+-            ownership = self._handoff.status_start(record)
+-            await self._start_status(record, ownership=ownership)
+-            await self._enter_decision(record)
+-            branch = await self._decide(checked_turn_id, context, record)
+-            self._handoff.check(record)
+-            if type(branch) is ControlledSearchPlannedBranch:
+-                self._handoff.publish_plan(record, branch)
+-            else:
+-                self._handoff.finish(record, "NO_WEB")
+-            return branch
+-        except BaseException as error:
+-            await self._handoff.failed(record, error)
+-            raise
++            # Preserve actual admission before any authority/provider read, but
++            # always retire this exact preparation if admission was withdrawn.
++            admission, _binding = self._handoff._admitted(checked_turn_id)
++            try:
++                subject = self._handoff.status._subject_for_context(checked_turn_id, context)
++                authority = await self._authority_provider.prepare(
++                    turn_id=checked_turn_id, provider_context=context
++                )
++            except PermissionError:
++                return _fail_closed_offline("search_authority_unavailable")
++            except (TypeError, ValueError, RuntimeError):
++                return _fail_closed_no_web("search_authority_unavailable")
++            if type(authority) is not SearchTurnAuthorityContext:
++                raise TypeError("exact search turn authority context required")
++            if (
++                authority.turn_id != checked_turn_id
++                or authority.household_id != admission.household_id
++                or authority.session_id != admission.context_session_id
++            ):
++                raise PermissionError("search_authority_admission_mismatch")
++            if subject is not None and (
++                authority.subject_id != subject.subject_id
++                or authority.profile_class is not subject.profile_class
++                or authority.subject_authority_generation
++                != (
++                    1
++                    if subject.subject_authority_generation is None
++                    else subject.subject_authority_generation
++                )
++                or authority.identity_state
++                != ("guest" if subject.kind == "guest" else "identified")
++            ):
++                raise PermissionError("search_authority_subject_mismatch")
++            record = self._handoff.begin(checked_turn_id, provider_context=context)
++            try:
++                ownership = self._handoff.status_start(record)
++                await self._start_status(record, ownership=ownership)
++                await self._enter_decision(record)
++                branch = await self._decide(checked_turn_id, context, record, authority)
++                self._handoff.check(record)
++                if type(branch) is ControlledSearchPlannedBranch:
++                    self._handoff.publish_plan(record, branch)
++                else:
++                    self._handoff.finish(record, "NO_WEB")
++                return branch
++            except BaseException as error:
++                await self._handoff.failed(record, error)
++                raise
++        finally:
++            self._handoff.status._release_subject_context(checked_turn_id, context)
+ 
+     async def _start_status(self, record: _Record, *, ownership: SearchStatusStartPermit) -> None:
+         self._handoff.check(record)
+@@ -1229,27 +1261,13 @@
+             raise PermissionError("search_start_ownership_mismatch")
+ 
+     async def _decide(
+-        self, checked_turn_id: UUID, context: ProviderTurnContext, record: _Record
++        self,
++        checked_turn_id: UUID,
++        context: ProviderTurnContext,
++        record: _Record,
++        authority: SearchTurnAuthorityContext,
+     ) -> SearchBranchDecision:
+-        try:
+-            authority = await self._authority_provider.prepare(
+-                turn_id=checked_turn_id,
+-                provider_context=context,
+-            )
+-        except PermissionError:
+-            return _fail_closed_offline("search_authority_unavailable")
+-        except (TypeError, ValueError, RuntimeError):
+-            return _fail_closed_no_web("search_authority_unavailable")
+         self._handoff.check(record)
+-        if type(authority) is not SearchTurnAuthorityContext:
+-            raise TypeError("exact search turn authority context required")
+-        if authority.turn_id != checked_turn_id:
+-            raise PermissionError("search_authority_turn_mismatch")
+-        if (
+-            authority.household_id != record.admission.household_id
+-            or authority.session_id != record.admission.context_session_id
+-        ):
+-            raise PermissionError("search_authority_admission_mismatch")
+         try:
+             intent = self._intent_builder.build(provider_context=context, authority=authority)
+         except (TypeError, ValueError, RuntimeError, PermissionError):
+
+--- a/apps/core/src/tuntun_core/adapters/sqlcipher/search_status_repository.py
++++ b/apps/core/src/tuntun_core/adapters/sqlcipher/search_status_repository.py
+@@ -12,6 +12,7 @@
+ from sqlalchemy.exc import SQLAlchemyError
+ from tuntun_contracts.budget import MAX_CHARGE_MICROS_SGD
+ from tuntun_contracts.search import SearchRouteAuthorization
++from tuntun_core.adapters.sqlcipher.search_subject_authority import require_current_search_subject
+ from tuntun_core.services.budget.evidence import BudgetEvidenceService
+ from tuntun_core.services.budget.guard import (
+     _prepared_reservation_from_input,
+@@ -389,6 +390,23 @@
+             ownership._admitted_at,
+         ):
+             raise SearchStatusWriteConflict("admission_mismatch")
++        subject = self._status.subject_for_start(ownership, uow)
++        if subject is not None:
++            if (subject.household_id, subject.turn_id, subject.context_session_id) != (
++                household_id,
++                turn_id,
++                context_session_id,
++            ) or subject.expires_at <= now:
++                raise PermissionError("search_subject_binding_expired_or_mismatched")
++            if subject.subject_id is not None:
++                current_class, current_generation = require_current_search_subject(
++                    uow, household_id=household_id, subject_id=subject.subject_id
++                )
++                if (
++                    current_class != subject.profile_class.value
++                    or current_generation != subject.subject_authority_generation
++                ):
++                    raise PermissionError("search_subject_binding_stale")
+         self._coverage(uow)
+         watermark, current = self._household(uow, household_id, now)
+         if current is not None:
+
+--- a/apps/core/src/tuntun_core/bootstrap/container.py
++++ b/apps/core/src/tuntun_core/bootstrap/container.py
+@@ -100,6 +100,7 @@
+ )
+ from tuntun_core.adapters.sqlcipher.profile_crypto import ProfileCrypto
+ from tuntun_core.adapters.sqlcipher.search_status_repository import SqlSearchStatusRepository
++from tuntun_core.adapters.sqlcipher.search_subject_authority import require_current_search_subject
+ from tuntun_core.adapters.sqlcipher.subject_revocation_effect_repository import (
+     SubjectRevocationEffectRepository,
+ )
+@@ -273,6 +274,7 @@
+ from tuntun_core.services.models.registry import ModelRegistry
+ from tuntun_core.services.persona_builder import PersonaBuilder
+ from tuntun_core.services.personalized_turn_context import (
++    _GUEST_PROJECTION,
+     ActiveSessionContext,
+     IdentityContextPort,
+     PersonalizedTurnContextProvider,
+@@ -380,6 +382,7 @@
+     _SearchStatusBridge,
+     _WorkerFacet,
+ )
++from tuntun_core.services.search.subject_binding import SearchSubjectCapture, SearchSubjectSnapshot
+ from tuntun_core.services.search.workflow import (
+     AttemptBackedSearchOrchestratorFactory,
+     ControlledSearchWorkflow,
+@@ -2109,6 +2112,7 @@
+         privacy_authority: _PrivacyReceiptAuthorityPort,
+         consent_evidence: _SearchConsentEvidencePort,
+         clock: ClockPort,
++        status: _SearchStatusBridge | None = None,
+     ) -> None:
+         if type(sessions) is not SessionManager:
+             raise TypeError("production session manager required")
+@@ -2131,7 +2135,149 @@
+         self._privacy_authority = privacy_authority
+         self._consent_evidence = consent_evidence
+         self._clock = clock
++        self._status = status
++        self._context_producer: PersonalizedTurnContextProvider | None = None
++
++    def _binding_status(self) -> _SearchStatusBridge:
++        status = self._status
++        if type(status) is not _SearchStatusBridge:
++            raise PermissionError("search_subject_binding_required")
++        status._require_subject_source(self)
++        return status
++
++    def bind_producer(self, producer: PersonalizedTurnContextProvider) -> None:
++        self._binding_status()
++        if (
++            type(producer) is not PersonalizedTurnContextProvider
++            or self._context_producer is not None
++            or producer._sessions is not self._sessions
++            or producer._identity is not self._identity
++            or producer._profiles is not self._profiles
++            or producer._clock is not self._clock
++            or producer._search_subjects is not self
++        ):
++            raise PermissionError("search_context_producer_mismatch")
++        self._context_producer = producer
++
++    def require_producer(self, producer: PersonalizedTurnContextProvider) -> None:
++        self._binding_status()
++        if (
++            type(producer) is not PersonalizedTurnContextProvider
++            or producer is not self._context_producer
++        ):
++            raise PermissionError("search_context_producer_mismatch")
++
++    def _release_unstarted_producer(self, producer: PersonalizedTurnContextProvider) -> None:
++        self.require_producer(producer)
++        status = self._binding_status()
++        # Installation is synchronous. Never reset an issued capture or original
++        # in order to make a failed installation retryable.
++        with status._lock:
++            if status._subject_preparation is not None or status._slot is not None:
++                raise RuntimeError("search_context_producer_already_used")
++            self._context_producer = None
++
++    async def prepare_subject(
++        self,
++        producer: PersonalizedTurnContextProvider,
++        session: ActiveSessionContext,
++        turn_id: UUID,
++    ) -> tuple[PersonaProjection, SearchSubjectCapture]:
++        self.require_producer(producer)
++        status = self._binding_status()
++        capture = status._prepare_subject(self, session.household_id, turn_id, session.id)
++        try:
++            decision = await self._identity.require_current_for_turn(turn_id)
++            now = self._clock.now()
++            if (
++                type(decision) is not IdentityDecision
++                or type(decision.status) is not IdentityStatus
++                or type(decision.expires_at) is not datetime
++                or decision.expires_at.tzinfo is None
++                or decision.expires_at.utcoffset() is None
++                or decision.expires_at <= now
++            ):
++                raise PermissionError("search_identity_unavailable")
++            subject_id = decision.subject_id
++            if decision.status is IdentityStatus.VERIFIED:
++                if type(subject_id) is not UUID or subject_id.int == 0:
++                    raise PermissionError("search_identity_unavailable")
+ 
++                def read(tx: UnitOfWorkProtocol) -> tuple[str, int]:
++                    assert subject_id is not None
++                    return require_current_search_subject(
++                        tx, household_id=session.household_id, subject_id=subject_id
++                    )
++
++                async with self._uow_factory() as uow:
++                    class_value, generation = await uow.run_sync(read)
++                    await uow.rollback()
++                subject = SearchSubjectSnapshot(
++                    session.household_id,
++                    turn_id,
++                    session.id,
++                    "verified",
++                    subject_id,
++                    generation,
++                    ProfileClass(class_value),
++                    decision.expires_at,
++                )
++            else:
++                if subject_id is not None:
++                    raise PermissionError("search_identity_unavailable")
++                subject = SearchSubjectSnapshot(
++                    session.household_id,
++                    turn_id,
++                    session.id,
++                    "guest",
++                    None,
++                    None,
++                    ProfileClass.GUEST,
++                    decision.expires_at,
++                )
++            if subject.expires_at <= self._clock.now():
++                raise PermissionError("search_identity_unavailable")
++            status._set_subject(self, capture, subject)
++            projection = (
++                _GUEST_PROJECTION
++                if subject.subject_id is None
++                else await self._profiles.get_persona_projection(
++                    subject.household_id, subject.subject_id, now
++                )
++            )
++            if (
++                type(projection) is not PersonaProjection
++                or projection.role != subject.profile_class.value
++            ):
++                raise PermissionError("search_profile_projection_stale")
++            return projection, capture
++        except BaseException:
++            status._release_subject_capture(self, capture)
++            raise
++
++    def bind_context(
++        self,
++        producer: PersonalizedTurnContextProvider,
++        capture: SearchSubjectCapture,
++        context: ProviderTurnContext,
++    ) -> None:
++        self.require_producer(producer)
++        self._binding_status()._bind_subject_context(self, capture, context)
++
++    def release_turn(self, producer: PersonalizedTurnContextProvider, turn_id: UUID) -> None:
++        self.require_producer(producer)
++        self._binding_status()._release_subject_preparation(self, turn=turn_id)
++
++    def release_capture(
++        self, producer: PersonalizedTurnContextProvider, capture: SearchSubjectCapture
++    ) -> None:
++        self.require_producer(producer)
++        self._binding_status()._release_subject_capture(self, capture)
++
++    def release_session(self, producer: PersonalizedTurnContextProvider, session_id: UUID) -> None:
++        self.require_producer(producer)
++        self._binding_status()._release_subject_preparation(self, session=session_id)
++
+     async def prepare(
+         self,
+         *,
+@@ -2144,19 +2290,22 @@
+             raise TypeError("exact provider turn context required")
+         async with self._sessions.active_context_lease(turn_id) as session:
+             now = self._clock.now()
+-            decision = await self._identity.require_current_for_turn(turn_id)
+-            subject_id = _verified_subject_id(decision, now)
+-            if subject_id is None:
+-                profile_class = ProfileClass.GUEST
+-                identity_state = "guest"
+-                subject_generation = 1
+-            else:
+-                profile_class, subject_generation = await self._subject_authority(
+-                    session,
+-                    subject_id,
+-                    now,
+-                )
+-                identity_state = "identified"
++            subject = self._binding_status()._subject_for_context(turn_id, provider_context)
++            if (
++                subject is None
++                or subject.household_id != session.household_id
++                or subject.context_session_id != session.id
++                or subject.expires_at <= now
++            ):
++                raise PermissionError("search_subject_binding_required")
++            subject_id = subject.subject_id
++            profile_class = subject.profile_class
++            identity_state = "guest" if subject.kind == "guest" else "identified"
++            subject_generation = (
++                1
++                if subject.subject_authority_generation is None
++                else subject.subject_authority_generation
++            )
+             self._privacy_authority.require_open()
+             privacy_generation = getattr(self._privacy_authority, "current_generation", None)
+             if type(privacy_generation) is not int or privacy_generation < 1:
+@@ -2237,32 +2386,9 @@
+             raise PermissionError("search_profile_projection_stale") from None
+ 
+         def require_subject(transaction: UnitOfWorkProtocol) -> tuple[str, int]:
+-            row = transaction.exec_driver_sql(
+-                "SELECT s.profile_class,s.active,s.revoked_at,s.authority_generation,"
+-                "EXISTS(SELECT 1 FROM idempotency_receipts AS jobs "
+-                "WHERE jobs.operation='profile.delete' AND jobs.scope=?) "
+-                "FROM subjects AS s WHERE s.id=? AND s.household_id=?",
+-                (f"profile:{subject_id}", str(subject_id), str(session.household_id)),
+-            ).fetchone()
+-            if row is None:
+-                raise PermissionError("search_subject_authority_unavailable")
+-            profile_value, active, revoked_at, generation, deletion_exists = row
+-            if (
+-                type(profile_value) is not str
+-                or profile_value not in {"owner", "adult", "k2", "n1"}
+-                or type(active) is not int
+-                or active != 1
+-                or revoked_at is not None
+-                or type(generation) is not int
+-                or not 1 <= generation <= 9_223_372_036_854_775_807
+-                or type(deletion_exists) is not int
+-                or deletion_exists not in (0, 1)
+-            ):
+-                raise PermissionError("search_subject_authority_unavailable")
+-            if deletion_exists == 1:
+-                raise PermissionError("search_subject_deletion_pending")
+-            # Keep the native worker result primitive; construct enum on-loop.
+-            return profile_value, generation
++            return require_current_search_subject(
++                transaction, household_id=session.household_id, subject_id=subject_id
++            )
+ 
+         async with self._uow_factory() as uow:
+             profile_value, authority_generation = await uow.run_sync(require_subject)
+@@ -3254,23 +3380,25 @@
+             citation_registries = InMemoryCitationRegistryManager(
+                 source_gate=source_gate,
+                 head_transport=head_transport,
++                clock=clock,
++            )
++            subject_contexts = _ProductionSearchTurnAuthorityProvider(
++                sessions=sessions,
++                identity=identity,
++                profiles=profiles,
++                uow_factory=uow_factory,
++                privacy_authority=privacy_authority,
++                consent_evidence=cast(
++                    _SearchConsentEvidencePort,
++                    self.task1_identity.identity_services.consent_evidence,
++                ),
+                 clock=clock,
++                status=status,
+             )
+             workflow = ControlledSearchWorkflow(
+                 operations=cast(PrivacyOperationTracker, self.core.operations),
+                 resolve_admission=resolve_search_admission,
+-                authority_provider=_ProductionSearchTurnAuthorityProvider(
+-                    sessions=sessions,
+-                    identity=identity,
+-                    profiles=profiles,
+-                    uow_factory=uow_factory,
+-                    privacy_authority=privacy_authority,
+-                    consent_evidence=cast(
+-                        _SearchConsentEvidencePort,
+-                        self.task1_identity.identity_services.consent_evidence,
+-                    ),
+-                    clock=clock,
+-                ),
++                authority_provider=subject_contexts,
+                 intent_builder=ProviderContextSearchIntentBuilder(),
+                 mode_policy=WebModePolicy(
+                     clock=clock.now,
+@@ -3367,6 +3495,7 @@
+                 workflow=workflow,
+                 citation_inspection=citation_registries,
+             )
++            status._configure_subject_source(subject_contexts)
+             self.controlled_search = runtime
+             return runtime
+         except BaseException:
+@@ -3715,141 +3844,191 @@
+             raise RuntimeError("simulated_guest_roots_unavailable")
+         if type(provider_egress) is not ProviderEgressAuthorizer:
+             raise TypeError("production provider egress authorizer required")
+-        if context_provider is None:
+-            if identity is None or profiles is None:
+-                raise TypeError("personalized identity and profile ports required")
+-            context_builder = ContextBuilder(PersonaBuilder.from_directory(prompt_root))
+-            context_provider = PersonalizedTurnContextProvider(
+-                self.session_manager,
+-                identity,
+-                profiles,
+-                SessionLanguageRegistry(),
+-                context_builder,
+-                self.core.clock,
+-            )
+-        effective_controlled_search = controlled_search
+-        citation_inspection: CitationInspectionPort | None = None
++        subject_contexts: _ProductionSearchTurnAuthorityProvider | None = None
+         if self.controlled_search is not None:
+-            citation_inspection = self.controlled_search.citation_inspection
+-            if effective_controlled_search is None:
+-                effective_controlled_search = self.controlled_search.workflow
+-            elif effective_controlled_search is not self.controlled_search.workflow:
+-                raise TypeError("simulated guest controlled search must use production runtime")
+-        if (
+-            offline_recognizer is None
+-            and offline_actions is None
+-            and turn_context_factory is None
+-            and self._can_build_default_offline_stack()
+-        ):
+-            if identity is None:
+-                raise TypeError("offline identity context port required")
+-            stack = self._build_default_offline_stack(
+-                identity=identity,
+-                model_registry=offline_model_registry,
+-                asr_decoder=offline_asr_decoder,
+-                confirmation_prompt_player=offline_confirmation_prompt_player,
+-                confirmation_responses=offline_confirmation_responses,
+-            )
+-            offline_recognizer = stack.recognizer
+-            offline_actions = stack.actions
+-            turn_context_factory = stack.turn_context_factory
+-        if turn_context_factory is None and (
+-            offline_recognizer is not None or offline_actions is not None
+-        ):
+-            if identity is None:
+-                raise TypeError("offline identity context port required")
+-            consent_challenges = self._default_consent_challenge_source()
+-            turn_context_factory = OfflineTurnRequestContextFactory(
+-                sessions=self.session_manager,
+-                identity=identity,
+-                clock=self.core.clock,
+-                consent_challenges=consent_challenges,
+-            )
+-        self.session_manager.register_session_ended_handler(context_provider.on_session_ended)
+-        linear_engine: LinearConversationEngine | None = None
+-        langgraph_engine: LangGraphConversationEngine | None = None
+-        if workflow_name == "linear":
+-            linear_engine = LinearConversationEngine(
++            search_workflow = self.controlled_search.workflow
++            if type(search_workflow) is not ControlledSearchWorkflow:
++                raise TypeError("production search subject binding required")
++            authority = search_workflow._authority_provider
++            if type(authority) is not _ProductionSearchTurnAuthorityProvider:
++                raise TypeError("production search subject binding required")
++            if (
++                self.task1_identity is None
++                or self.privacy_post_response is None
++                or authority._sessions is not self.session_manager
++                or authority._clock is not self.core.clock
++                or authority._uow_factory is not self.core.sqlcipher_uow_factory
++                or authority._status is not self._search_status_bridge
++                or authority._privacy_authority is not self.privacy_post_response.authority
++                or authority._consent_evidence
++                is not self.task1_identity.identity_services.consent_evidence
++                or search_workflow._uow_factory is not self.core.sqlcipher_uow_factory
++                or search_workflow._status_repository is not self._search_status_repository
++                or search_workflow._operations is not self.core.operations
++                or search_workflow._handoff.status is not self._search_status_bridge
++                or search_workflow._handoff._uow_factory is not self.core.sqlcipher_uow_factory
++                or search_workflow._handoff._status_repository is not self._search_status_repository
++                or search_workflow._handoff.operations is not self.core.operations
++            ):
++                raise TypeError("production search receiving root mismatch")
++            authority._binding_status()
++            subject_contexts = authority
++            if identity is not None and identity is not authority._identity:
++                raise TypeError("production search identity context mismatch")
++            if profiles is not None and profiles is not authority._profiles:
++                raise TypeError("production search profile projection mismatch")
++            identity = authority._identity
++            profiles = authority._profiles
++        elif controlled_search is not None:
++            raise TypeError("production search subject binding required")
++        created_context_provider: PersonalizedTurnContextProvider | None = None
++        try:
++            if context_provider is None:
++                if identity is None or profiles is None:
++                    raise TypeError("personalized identity and profile ports required")
++                context_builder = ContextBuilder(PersonaBuilder.from_directory(prompt_root))
++                context_provider = PersonalizedTurnContextProvider(
++                    self.session_manager,
++                    identity,
++                    profiles,
++                    SessionLanguageRegistry(),
++                    context_builder,
++                    self.core.clock,
++                    search_subjects=subject_contexts,
++                )
++                created_context_provider = context_provider
++            if subject_contexts is not None:
++                subject_contexts.require_producer(context_provider)
++            effective_controlled_search = controlled_search
++            citation_inspection: CitationInspectionPort | None = None
++            if self.controlled_search is not None:
++                citation_inspection = self.controlled_search.citation_inspection
++                if effective_controlled_search is None:
++                    effective_controlled_search = self.controlled_search.workflow
++                elif effective_controlled_search is not self.controlled_search.workflow:
++                    raise TypeError("simulated guest controlled search must use production runtime")
++            if (
++                offline_recognizer is None
++                and offline_actions is None
++                and turn_context_factory is None
++                and self._can_build_default_offline_stack()
++            ):
++                if identity is None:
++                    raise TypeError("offline identity context port required")
++                stack = self._build_default_offline_stack(
++                    identity=identity,
++                    model_registry=offline_model_registry,
++                    asr_decoder=offline_asr_decoder,
++                    confirmation_prompt_player=offline_confirmation_prompt_player,
++                    confirmation_responses=offline_confirmation_responses,
++                )
++                offline_recognizer = stack.recognizer
++                offline_actions = stack.actions
++                turn_context_factory = stack.turn_context_factory
++            if turn_context_factory is None and (
++                offline_recognizer is not None or offline_actions is not None
++            ):
++                if identity is None:
++                    raise TypeError("offline identity context port required")
++                consent_challenges = self._default_consent_challenge_source()
++                turn_context_factory = OfflineTurnRequestContextFactory(
++                    sessions=self.session_manager,
++                    identity=identity,
++                    clock=self.core.clock,
++                    consent_challenges=consent_challenges,
++                )
++            linear_engine: LinearConversationEngine | None = None
++            langgraph_engine: LangGraphConversationEngine | None = None
++            if workflow_name == "linear":
++                linear_engine = LinearConversationEngine(
++                    ports,
++                    context_provider=context_provider,
++                    provider_egress=provider_egress,
++                    controlled_search=effective_controlled_search,
++                    offline_recognizer=offline_recognizer,
++                    offline_actions=offline_actions,
++                    accepts_results=self.session_manager.accepts_results,
++                )
++                engine: ConversationEngine = linear_engine
++            elif workflow_name == "langgraph":
++                langgraph_engine = LangGraphConversationEngine(
++                    cast(WorkflowPorts, ports),
++                    context_provider=context_provider,
++                    provider_egress=provider_egress,
++                    controlled_search=effective_controlled_search,
++                    offline_recognizer=offline_recognizer,
++                    offline_actions=offline_actions,
++                    accepts_results=self.session_manager.accepts_results,
++                )
++                engine = langgraph_engine
++            else:
++                raise ValueError("unknown workflow")
++            workflow = build_workflow(
+                 ports,
++                completed_audio,
++                self.turn_coordinator,
+                 context_provider=context_provider,
+                 provider_egress=provider_egress,
+                 controlled_search=effective_controlled_search,
+                 offline_recognizer=offline_recognizer,
+                 offline_actions=offline_actions,
+-                accepts_results=self.session_manager.accepts_results,
++                turn_context_factory=turn_context_factory,
++                engine=engine,
++                session_manager=self.session_manager,
++                workflow_name=workflow_name,
+             )
+-            engine: ConversationEngine = linear_engine
+-        elif workflow_name == "langgraph":
+-            langgraph_engine = LangGraphConversationEngine(
+-                cast(WorkflowPorts, ports),
+-                context_provider=context_provider,
+-                provider_egress=provider_egress,
+-                controlled_search=effective_controlled_search,
+-                offline_recognizer=offline_recognizer,
+-                offline_actions=offline_actions,
+-                accepts_results=self.session_manager.accepts_results,
+-            )
+-            engine = langgraph_engine
+-        else:
+-            raise ValueError("unknown workflow")
+-        workflow = build_workflow(
+-            ports,
+-            completed_audio,
+-            self.turn_coordinator,
+-            context_provider=context_provider,
+-            provider_egress=provider_egress,
+-            controlled_search=effective_controlled_search,
+-            offline_recognizer=offline_recognizer,
+-            offline_actions=offline_actions,
+-            turn_context_factory=turn_context_factory,
+-            engine=engine,
+-            session_manager=self.session_manager,
+-            workflow_name=workflow_name,
+-        )
+-        dependencies = SimulatedGuestAppDependencies(
+-            session_manager=self.session_manager,
+-            workflow=workflow,
+-            household_id=household_id,
+-            device_id=device_id,
+-            loopback_host=loopback_host,
+-            readiness_dependencies=self.readiness_dependencies,
+-            citation_inspection=citation_inspection,
+-        )
+-        app = create_app(dependencies)
+-        route_id_sequence = tuple(
+-            route.name for route in app.router.routes if isinstance(route, APIRoute)
+-        )
+-        duplicate_route_ids = _duplicate_route_ids(route_id_sequence)
+-        route_ids = set(route_id_sequence)
+-        expected_route_names = (
+-            _SIMULATED_GUEST_SEARCH_ROUTE_NAMES
+-            if citation_inspection is not None
+-            else _SIMULATED_GUEST_ROUTE_NAMES
+-        )
+-        if frozenset(route_ids) != expected_route_names or duplicate_route_ids:
+-            raise RuntimeError("simulated_guest_route_inventory_mismatch")
+-        installed = InstalledSimulatedGuestApp(
+-            composition=SimulatedGuestComposition(
+-                app=app,
++            dependencies = SimulatedGuestAppDependencies(
++                session_manager=self.session_manager,
+                 workflow=workflow,
+-                dependencies=dependencies,
+-                linear_engine=linear_engine,
+-                langgraph_engine=langgraph_engine,
+-                context_provider=context_provider,
+-            ),
+-            coordinator=self.turn_coordinator,
+-            session_manager=self.session_manager,
+-            household_id=household_id,
+-            device_id=device_id,
+-            loopback_host=loopback_host,
+-            readiness_dependencies=self.readiness_dependencies,
+-            route_ids=route_ids,
+-            duplicate_route_ids=duplicate_route_ids,
+-            listener_bindings=_LOOPBACK_LISTENER_BINDINGS,
+-        )
+-        self.offline_asr_lifecycle.bind(offline_recognizer)
+-        self.simulated_guest_app = installed
+-        return installed
++                household_id=household_id,
++                device_id=device_id,
++                loopback_host=loopback_host,
++                readiness_dependencies=self.readiness_dependencies,
++                citation_inspection=citation_inspection,
++            )
++            app = create_app(dependencies)
++            route_id_sequence = tuple(
++                route.name for route in app.router.routes if isinstance(route, APIRoute)
++            )
++            duplicate_route_ids = _duplicate_route_ids(route_id_sequence)
++            route_ids = set(route_id_sequence)
++            expected_route_names = (
++                _SIMULATED_GUEST_SEARCH_ROUTE_NAMES
++                if citation_inspection is not None
++                else _SIMULATED_GUEST_ROUTE_NAMES
++            )
++            if frozenset(route_ids) != expected_route_names or duplicate_route_ids:
++                raise RuntimeError("simulated_guest_route_inventory_mismatch")
++            installed = InstalledSimulatedGuestApp(
++                composition=SimulatedGuestComposition(
++                    app=app,
++                    workflow=workflow,
++                    dependencies=dependencies,
++                    linear_engine=linear_engine,
++                    langgraph_engine=langgraph_engine,
++                    context_provider=context_provider,
++                ),
++                coordinator=self.turn_coordinator,
++                session_manager=self.session_manager,
++                household_id=household_id,
++                device_id=device_id,
++                loopback_host=loopback_host,
++                readiness_dependencies=self.readiness_dependencies,
++                route_ids=route_ids,
++                duplicate_route_ids=duplicate_route_ids,
++                listener_bindings=_LOOPBACK_LISTENER_BINDINGS,
++            )
++            self.offline_asr_lifecycle.bind(offline_recognizer)
++            self.session_manager.register_session_ended_handler(context_provider.on_session_ended)
++            self.simulated_guest_app = installed
++            return installed
++        except BaseException as primary:
++            if subject_contexts is not None and created_context_provider is not None:
++                try:
++                    subject_contexts._release_unstarted_producer(created_context_provider)
++                except BaseException:
++                    primary.add_note("unstarted search context producer rollback was denied")
++            raise
+ 
+ 
+ def production_installed_phase1_application(
+
+--- a/apps/core/src/tuntun_core/workflows/conversation.py
++++ b/apps/core/src/tuntun_core/workflows/conversation.py
+@@ -10,7 +10,11 @@
+ from tuntun_contracts.base import Commitment
+ from tuntun_contracts.search import SearchRouteAuthorization, WebModeDecision
+ from tuntun_core.domain.offline import ConsentChallenge
+-from tuntun_core.services.personalized_turn_context import ProviderTurnContext, TranscribedTurn
++from tuntun_core.services.personalized_turn_context import (
++    PersonalizedTurnContextProvider,
++    ProviderTurnContext,
++    TranscribedTurn,
++)
+ from tuntun_core.services.providers.route_authorization import (
+     ConsentEvidenceReader,
+     ConsentReceiptAttachable,
+@@ -23,6 +27,11 @@
+     route_post_wake,
+ )
+ from tuntun_core.workflows.ephemeral_turn_context import EphemeralTurnContext
++
++
++def _release_context_preparation(provider: object, turn_id: UUID) -> None:
++    if type(provider) is PersonalizedTurnContextProvider:
++        provider.on_turn_ended(turn_id)
+ 
+ 
+ @dataclass(frozen=True, slots=True)
+@@ -480,6 +489,10 @@
+             raise
+         finally:
+             cleanup_error: BaseException | None = None
++            try:
++                _release_context_preparation(self._context_provider, turn.turn_id)
++            except BaseException as error:
++                cleanup_error = error
+             decision_failed_before_branch = (
+                 primary_error is not None and search_decision_started and search_branch is None
+             )
+@@ -502,8 +515,11 @@
+                     controlled_search.close_turn(turn.turn_id, reason)
+                 )
+                 if close_error is not None:
+-                    cleanup_error = close_error
+-                elif cancellation_observed and primary_error is None:
++                    if cleanup_error is None:
++                        cleanup_error = close_error
++                    else:
++                        cleanup_error.add_note("additional controlled search close failure")
++                elif cancellation_observed and primary_error is None and cleanup_error is None:
+                     cleanup_error = asyncio.CancelledError()
+             try:
+                 self.ephemeral.clear(turn.turn_id)
+
+--- a/apps/core/src/tuntun_core/workflows/langgraph_adapter.py
++++ b/apps/core/src/tuntun_core/workflows/langgraph_adapter.py
+@@ -21,6 +21,7 @@
+     TurnOutcome,
+     TurnRequest,
+     WorkflowPorts,
++    _release_context_preparation,
+     _require_controlled_search,
+     _require_provider_egress,
+ )
+@@ -304,6 +305,11 @@
+             raise
+         finally:
+             cleanup_errors: list[BaseException] = []
++            try:
++                _release_context_preparation(self._context_provider, turn_id)
++            except BaseException as error:
++                cleanup_errors.append(error)
++                self.cleanup_reason_codes.append("context_preparation_release_failed")
+             cancellation_observed = False
+             if ephemeral_written:
+                 cleanup_context: dict[str, object] | None = None
+
+--- a/tests/integration/search/test_search_subject_binding_baseline.py
++++ b/tests/integration/search/test_search_subject_binding_baseline.py
+@@ -84,14 +84,6 @@
+         admission = await sessions.open(f.adult.household_id, uuid4(), context_session_id=uuid4())
+         identity = _Identity(f.adult.id, f.clock.now())
+         profiles = f.identity_services.profiles
+-        provider = PersonalizedTurnContextProvider(
+-            sessions,
+-            identity,
+-            profiles,
+-            SessionLanguageRegistry(),
+-            ContextBuilder(PersonaBuilder.from_directory(Path("prompts"))),
+-            f.clock,
+-        )
+         authority = _ProductionSearchTurnAuthorityProvider(
+             sessions=sessions,
+             identity=identity,
+@@ -100,7 +92,19 @@
+             privacy_authority=f.privacy,
+             consent_evidence=f.identity_services.consent_evidence,
+             clock=f.clock,
++            status=f.bridge,
+         )
++        f.bridge._configure_subject_source(authority)
++        provider = PersonalizedTurnContextProvider(
++            sessions,
++            identity,
++            profiles,
++            SessionLanguageRegistry(),
++            ContextBuilder(PersonaBuilder.from_directory(Path("prompts"))),
++            f.clock,
++            search_subjects=authority,
++        )
++        sessions.register_session_ended_handler(provider.on_session_ended)
+         try:
+             context = await provider.prepare(
+                 admission.turn_id, TranscribedTurn("current synthetic weather", "en")
+@@ -109,7 +113,9 @@
+             identity.subject = uuid4()
+             result = failure = None
+             try:
+-                result = await authority.prepare(turn_id=admission.turn_id, provider_context=context)
++                result = await authority.prepare(
++                    turn_id=admission.turn_id, provider_context=context
++                )
+             except Exception as error:
+                 failure = error
+             assert identity.calls == 1, "search reread identity after persona A was constructed"
+
+--- a/tests/integration/search/test_search_status_graph.py
++++ b/tests/integration/search/test_search_status_graph.py
+@@ -11,13 +11,21 @@
+ import stat
+ import sys
+ from contextlib import asynccontextmanager, contextmanager, suppress
++from pathlib import Path
+ from uuid import uuid4
+ 
+ import pytest
+ from tuntun_core.adapters.sqlcipher.async_unit_of_work import AsyncUnitOfWorkFactory
+ from tuntun_core.adapters.sqlcipher.search_status_repository import SqlSearchStatusRepository
++from tuntun_core.bootstrap import container as container_module
+ from tuntun_core.bootstrap.container import _SqlSearchRoutePersistence
+ from tuntun_core.offline.actions import OfflineTurnRequestContextFactory
++from tuntun_core.services.context_builder import ContextBuilder
++from tuntun_core.services.persona_builder import PersonaBuilder
++from tuntun_core.services.personalized_turn_context import (
++    PersonalizedTurnContextProvider,
++    SessionLanguageRegistry,
++)
+ from tuntun_core.services.providers.search_capability_probe import SearchAdapterRegistry
+ from tuntun_core.services.search.active_tasks import SearchFirstPassTaskCanceller
+ from tuntun_core.services.search.consent_budget import SearchBudgetService
+@@ -26,6 +34,7 @@
+ from tuntun_core.services.search.status_writes import _SearchStatusBridge
+ from tuntun_core.services.search.workflow import ControlledSearchWorkflow
+ from tuntun_core.workflows.conversation import LinearConversationEngine
++from tuntun_core.workflows.langgraph_adapter import LangGraphConversationEngine
+ 
+ from tests.integration.api.test_guest_bootstrap import (
+     _CompletedAudio,
+@@ -99,10 +108,10 @@
+         yield
+ 
+ 
+-def _compose(production):
++def _compose(production, *, identity=None, profiles=None):
+     return production.compose_controlled_search(
+-        identity=_Identity(uuid4()),
+-        profiles=_Profiles(),
++        identity=_Identity(uuid4()) if identity is None else identity,
++        profiles=_Profiles() if profiles is None else profiles,
+         citation_head_transport=_HeadTransport(),
+         source_resolver=_UnusedResolver(),
+         commitment_root=b"s" * 32,
+@@ -387,17 +396,17 @@
+ 
+ 
+ @pytest.mark.asyncio
+-async def test_install_and_fresh_linear_engine_reuse_actual_composed_workflow(
+-    tmp_path, migrated_sqlcipher_engine, clock, monkeypatch
++@pytest.mark.parametrize("runner", ("linear", "langgraph"))
++async def test_install_and_fresh_engine_reuse_actual_bound_composed_workflow(
++    tmp_path, migrated_sqlcipher_engine, clock, monkeypatch, runner
+ ):
+     async with _production(tmp_path, migrated_sqlcipher_engine.engine, clock) as (
+         production,
+         factory,
+     ):
+         retained = _graph(production)
+-        identity = _Identity(uuid4())
+-        ports = _Ports()
+-        egress = _provider_egress()  # Actual authorizer with unused fixture ports.
++        identity, profiles, ports = _Identity(uuid4()), _Profiles(), _Ports()
++        egress = _provider_egress()
+         context_factory = OfflineTurnRequestContextFactory(
+             sessions=production.session_manager,
+             identity=identity,
+@@ -405,7 +414,7 @@
+             consent_challenges=production._default_consent_challenge_source(),
+         )
+         with _forbid_composition_dispatch(monkeypatch, production):
+-            runtime = _compose(production)
++            runtime = _compose(production, identity=identity, profiles=profiles)
+             installed = production.install_simulated_guest_app(
+                 ports=ports,
+                 completed_audio=_CompletedAudio(),
+@@ -413,32 +422,146 @@
+                 device_id=uuid4(),
+                 loopback_host="127.0.0.1",
+                 identity=identity,
+-                profiles=_Profiles(),
++                profiles=profiles,
+                 provider_egress=egress,
+                 turn_context_factory=context_factory,
++                workflow_name=runner,
++            )
++            engine_type = (
++                LinearConversationEngine if runner == "linear" else LangGraphConversationEngine
+             )
+-            first_engine = installed.composition.linear_engine
+-            assert type(first_engine) is LinearConversationEngine
+-            assert first_engine._controlled_search is runtime.workflow
+-            assert installed.composition.workflow._engine is first_engine
++            first = (
++                installed.composition.linear_engine
++                if runner == "linear"
++                else installed.composition.langgraph_engine
++            )
++            assert type(first) is engine_type
++            assert first._controlled_search is runtime.workflow
++            assert installed.composition.workflow._engine is first
+             assert installed.composition.workflow._turn_context_factory is context_factory
++            provider = installed.composition.context_provider
++            source = runtime.workflow._authority_provider
++            assert provider._search_subjects is source
++            assert source._context_producer is provider
++            assert source._identity is provider._identity is identity
++            assert source._profiles is provider._profiles is profiles
++            assert source._status is production._search_status_bridge
++            assert source._status._subject_source is source
+             assert (
+                 installed.composition.dependencies.citation_inspection
+                 is runtime.citation_inspection
+             )
+-            rebuilt_engine = LinearConversationEngine(
++            assert installed.route_ids == {
++                "health.ready",
++                "session.simulated_end",
++                "session.simulated_turn",
++                "citations.inspect_copy_only",
++            }
++            rebuilt = engine_type(
+                 ports,
+-                context_provider=installed.composition.context_provider,
++                context_provider=provider,
+                 provider_egress=egress,
+                 controlled_search=runtime.workflow,
+                 accepts_results=production.session_manager.accepts_results,
+             )
+-            assert rebuilt_engine is not first_engine
+-            assert rebuilt_engine._controlled_search is runtime.workflow
++            assert rebuilt is not first and rebuilt._controlled_search is runtime.workflow
+         assert ports.events == []
+         _assert_composed_graph(production, factory, clock, runtime, retained)
++
++
++@pytest.mark.asyncio
++@pytest.mark.parametrize("mismatch", ("identity", "profiles", "provider"))
++async def test_install_rejects_independent_subject_ports_or_prebuilt_context(
++    tmp_path, migrated_sqlcipher_engine, clock, monkeypatch, mismatch
++):
++    async with _production(tmp_path, migrated_sqlcipher_engine.engine, clock) as (
++        production,
++        _factory,
++    ):
++        identity, profiles = _Identity(uuid4()), _Profiles()
++        with _forbid_composition_dispatch(monkeypatch, production):
++            runtime = _compose(production, identity=identity, profiles=profiles)
++            kwargs = dict(identity=identity, profiles=profiles)
++            if mismatch == "identity":
++                kwargs["identity"] = _Identity(uuid4())
++                expected = "production search identity context mismatch"
++            elif mismatch == "profiles":
++                kwargs["profiles"] = _Profiles()
++                expected = "production search profile projection mismatch"
++            else:
++                kwargs["context_provider"] = PersonalizedTurnContextProvider(
++                    production.session_manager,
++                    identity,
++                    profiles,
++                    SessionLanguageRegistry(),
++                    ContextBuilder(PersonaBuilder.from_directory(Path("prompts"))),
++                    clock,
++                )
++                expected = "search_context_producer_mismatch"
++            before = production.session_manager._session_end_handlers
++            with pytest.raises((TypeError, PermissionError), match=f"^{expected}$"):
++                production.install_simulated_guest_app(
++                    ports=_Ports(),
++                    completed_audio=_CompletedAudio(),
++                    household_id=uuid4(),
++                    device_id=uuid4(),
++                    loopback_host="127.0.0.1",
++                    provider_egress=_provider_egress(),
++                    turn_context_factory=object(),
++                    **kwargs,
++                )
++            assert production.simulated_guest_app is None
++            assert production.session_manager._session_end_handlers == before
++            assert runtime.workflow._authority_provider._context_producer is None
++            assert production._search_status_bridge._subject_preparation is None
++            assert production._search_status_bridge._slot is None
++
++
++@pytest.mark.asyncio
++async def test_failed_unstarted_install_releases_only_its_producer_and_retry_succeeds(
++    tmp_path, migrated_sqlcipher_engine, clock, monkeypatch
++):
++    async with _production(tmp_path, migrated_sqlcipher_engine.engine, clock) as (
++        production,
++        _factory,
++    ):
++        identity, profiles = _Identity(uuid4()), _Profiles()
++        with _forbid_composition_dispatch(monkeypatch, production):
++            runtime = _compose(production, identity=identity, profiles=profiles)
++            source = runtime.workflow._authority_provider
++            before = production.session_manager._session_end_handlers
++            failed_producers = []
+ 
++            def fail_app(_dependencies):
++                failed_producers.append(source._context_producer)
++                raise RuntimeError("synthetic installation failure")
+ 
++            kwargs = dict(
++                ports=_Ports(),
++                completed_audio=_CompletedAudio(),
++                household_id=uuid4(),
++                device_id=uuid4(),
++                loopback_host="127.0.0.1",
++                provider_egress=_provider_egress(),
++                identity=identity,
++                profiles=profiles,
++                turn_context_factory=object(),
++            )
++            with monkeypatch.context() as fault:
++                fault.setattr(container_module, "create_app", fail_app)
++                with pytest.raises(RuntimeError, match="^synthetic installation failure$"):
++                    production.install_simulated_guest_app(**kwargs)
++            assert len(failed_producers) == 1 and failed_producers[0] is not None
++            assert source._context_producer is None
++            assert production.simulated_guest_app is None
++            assert production.session_manager._session_end_handlers == before
++            assert source._status._subject_preparation is None and source._status._slot is None
++            installed = production.install_simulated_guest_app(**kwargs)
++            assert source._context_producer is installed.composition.context_provider
++            assert source._context_producer is not failed_producers[0]
++            assert len(production.session_manager._session_end_handlers) == len(before) + 1
++
++
+ @pytest.mark.asyncio
+ @pytest.mark.parametrize(
+     ("constructor_name", "missing"),
+@@ -540,3 +663,76 @@
+             ):
+                 constructor(*args, **kwargs)
+         _assert_composed_graph(production, factory, clock, runtime, retained)
++
++
++@pytest.mark.asyncio
++async def test_install_rejects_genuine_foreign_runtime_and_prebound_producer(
++    tmp_path, migrated_sqlcipher_engine, clock, monkeypatch
++):
++    async with (
++        _production(tmp_path, migrated_sqlcipher_engine.engine, clock) as (home, home_factory),
++        _production(tmp_path, migrated_sqlcipher_engine.engine, clock) as (
++            foreign,
++            foreign_factory,
++        ),
++    ):
++        assert home_factory is not foreign_factory
++        assert home.core_process_lease.path.parent != foreign.core_process_lease.path.parent
++        with (
++            _forbid_composition_dispatch(monkeypatch, home),
++            _forbid_composition_dispatch(monkeypatch, foreign),
++        ):
++            own_runtime = _compose(home)
++            foreign_runtime = _compose(foreign)
++            source = foreign_runtime.workflow._authority_provider
++            provider = PersonalizedTurnContextProvider(
++                foreign.session_manager,
++                source._identity,
++                source._profiles,
++                SessionLanguageRegistry(),
++                ContextBuilder(PersonaBuilder.from_directory(Path("prompts"))),
++                clock,
++                search_subjects=source,
++            )
++            # Normal constructor inputs, not mutation of runtime/provider fields.
++            recipient = container_module.ProductionContainer(
++                core=home.core,
++                core_process_lease=home.core_process_lease,
++                budget_reconciler=home.budget_reconciler,
++                startup_turn_recovery=home.startup_turn_recovery,
++                budget_lifecycle=home.budget_lifecycle,
++                turn_coordinator=home.turn_coordinator,
++                session_manager=home.session_manager,
++                task1_identity=home.task1_identity,
++                identity_lifecycle=home.identity_lifecycle,
++                privacy_post_response=home.privacy_post_response,
++                controlled_search=foreign_runtime,
++                resilience=home.resilience,
++                search_status_lifecycle=home._search_status_lifecycle,
++                search_status_bridge=home._search_status_bridge,
++                search_status_repository=home._search_status_repository,
++            )
++            home_handlers = home.session_manager._session_end_handlers
++            foreign_handlers = foreign.session_manager._session_end_handlers
++            foreign_preparation = source._status._subject_preparation
++            foreign_slot = source._status._slot
++            with pytest.raises(TypeError, match="^production search receiving root mismatch$"):
++                recipient.install_simulated_guest_app(
++                    ports=_Ports(),
++                    completed_audio=_CompletedAudio(),
++                    household_id=uuid4(),
++                    device_id=uuid4(),
++                    loopback_host="127.0.0.1",
++                    context_provider=provider,
++                    provider_egress=_provider_egress(),
++                    turn_context_factory=object(),
++                )
++            assert recipient.simulated_guest_app is None
++            assert home.controlled_search is own_runtime
++            assert source._context_producer is provider
++            assert source._status._subject_preparation is foreign_preparation
++            assert source._status._slot is foreign_slot
++            assert home.session_manager._session_end_handlers == home_handlers
++            assert foreign.session_manager._session_end_handlers == foreign_handlers
++            assert home._search_status_bridge._subject_preparation is None
++            assert home._search_status_bridge._slot is None
+
+--- a/tests/integration/api/test_guest_bootstrap.py
++++ b/tests/integration/api/test_guest_bootstrap.py
+@@ -1396,9 +1396,10 @@
+         "controlled-search-runtime",
+     )
+ 
++    identity, profiles = _Identity(uuid4()), _Profiles()
+     runtime = container.compose_controlled_search(
+-        identity=_Identity(uuid4()),
+-        profiles=_Profiles(),
++        identity=identity,
++        profiles=profiles,
+         citation_head_transport=_HeadTransport(),
+         commitment_root=b"s" * 32,
+         commitment_key_id="search-wire-v1",
+@@ -1464,8 +1465,8 @@
+         household_id=uuid4(),
+         device_id=uuid4(),
+         loopback_host="127.0.0.1",
+-        identity=_Identity(uuid4()),
+-        profiles=_Profiles(),
++        identity=identity,
++        profiles=profiles,
+         provider_egress=_provider_egress(),
+         turn_context_factory=object(),  # type: ignore[arg-type]
+     )
+@@ -1641,7 +1642,7 @@
+ 
+ @pytest.mark.asyncio
+ @pytest.mark.parametrize("workflow_name", ("linear", "langgraph"))
+-async def test_production_container_installs_owned_controlled_search_and_citation_routes(
++async def test_production_container_rejects_forged_controlled_search_runtime(
+     workflow_name: str,
+ ) -> None:
+     reachy = _Reachy()
+@@ -1673,53 +1674,22 @@
+         controlled_search=runtime,
+     )
+ 
+-    installed = container.install_simulated_guest_app(
+-        ports=_Ports(),
+-        completed_audio=_CompletedAudio(),
+-        household_id=uuid4(),
+-        device_id=uuid4(),
+-        loopback_host="127.0.0.1",
+-        identity=_Identity(uuid4()),
+-        profiles=_Profiles(),
+-        provider_egress=_provider_egress(),
+-        workflow_name=workflow_name,  # type: ignore[arg-type]
+-    )
+-
+-    selected_engine = (
+-        installed.composition.linear_engine
+-        if workflow_name == "linear"
+-        else installed.composition.langgraph_engine
+-    )
+-    assert selected_engine is not None
+-    assert selected_engine._controlled_search is controlled_search  # noqa: SLF001
+-    assert installed.composition.dependencies.citation_inspection is citation_inspection
+-    assert installed.route_ids == {
+-        "health.ready",
+-        "session.simulated_end",
+-        "session.simulated_turn",
+-        "citations.inspect_copy_only",
+-    }
+-
+-    turn_id = uuid4()
+-    transport = httpx.ASGITransport(
+-        app=installed.composition.app,
+-        client=("127.0.0.1", 42_000),
+-    )
+-    async with httpx.AsyncClient(transport=transport, base_url="http://testserver") as client:
+-        response = await client.get(
+-            f"/citations/cit_000000000000000000000001/inspect?turn_id={turn_id}"
++    with pytest.raises(TypeError, match="^production search subject binding required$"):
++        container.install_simulated_guest_app(
++            ports=_Ports(),
++            completed_audio=_CompletedAudio(),
++            household_id=uuid4(),
++            device_id=uuid4(),
++            loopback_host="127.0.0.1",
++            identity=_Identity(uuid4()),
++            profiles=_Profiles(),
++            provider_egress=_provider_egress(),
++            workflow_name=workflow_name,
+         )
++    assert container.simulated_guest_app is None
++    assert citation_inspection.calls == []
+ 
+-    assert response.status_code == 200
+-    assert citation_inspection.calls == [
+-        (
+-            "cit_000000000000000000000001",
+-            turn_id,
+-            installed.composition.dependencies.context_session_id,
+-        )
+-    ]
+ 
+-
+ @pytest.mark.parametrize("provider_egress", (None, SYNTHETIC_NO_PROVIDER_TRANSPORT))
+ def test_production_container_install_requires_provider_egress_authorizer(
+     provider_egress,
+
+--- a/tests/integration/search/test_controlled_search_workflow_composition.py
++++ b/tests/integration/search/test_controlled_search_workflow_composition.py
+@@ -27,7 +27,10 @@
+     ProviderTurnContext,
+     provider_messages_sha256,
+ )
+-from tuntun_core.services.privacy.operation_lifetime import PrivacyOperationTracker
++from tuntun_core.services.privacy.operation_lifetime import (
++    CoverageFaultCode,
++    PrivacyOperationTracker,
++)
+ from tuntun_core.services.search.mode_policy import CloudPreflight
+ from tuntun_core.services.search.operation_handoff import _Cleanup, _OperationHandoff, _Record
+ from tuntun_core.services.search.status_writes import _SearchStatusBridge
+@@ -465,7 +468,7 @@
+ async def test_first_pass_commitment_is_exact_before_web_mode_policy_decides(status_graph) -> None:
+     from tuntun_core.services.search import workflow as search_workflow
+ 
+-    workflow, intent_builder, mode_policy, _, _, _, _, events = _workflow_fixture(
++    workflow, intent_builder, mode_policy, _, _, _, route_lifecycle, events = _workflow_fixture(
+         search_workflow, status_graph
+     )
+ 
+@@ -478,7 +481,19 @@
+     assert not hasattr(mode_policy.contexts[0], "messages")
+     assert not hasattr(mode_policy.contexts[0], "reasoning")
+     assert events == ["authority.prepare", "intent.build", "mode.decide"]
+-    await workflow.close_turn(TURN_ID, "cancel")
++    with pytest.raises(PermissionError, match="^search_status_pending_recovery$") as caught:
++        await workflow.close_turn(TURN_ID, "cancel")
++    assert len(route_lifecycle.owned_calls) == 1
++    handoff, record, cleanup = route_lifecycle.owned_calls[0]
++    assert handoff is workflow._handoff and record is handoff.current
++    assert cleanup.owner is not None and cleanup.owner.done()
++    assert cleanup.settlement.done()
++    assert cleanup.owner.result().error is caught.value
++    assert cleanup.settlement.result().error is caught.value
++    assert record.lease is None and record.cleanup is None
++    assert record.status.cursor.phase == "deciding"
++    assert record.status.retired is False
++    assert handoff.operations._fault is CoverageFaultCode.CLEANUP_REQUEST_FAILED
+ 
+ 
+ @pytest.mark.asyncio
+
+--- a/apps/core/src/tuntun_core/services/search/subject_binding.py
++++ b/apps/core/src/tuntun_core/services/search/subject_binding.py
+@@ -0,0 +1,56 @@
++from __future__ import annotations
++
++from dataclasses import dataclass
++from datetime import datetime
++from typing import Literal
++from uuid import UUID
++
++from tuntun_core.domain.profile import ProfileClass
++
++
++@dataclass(frozen=True, slots=True, init=False, eq=False, repr=False)
++class SearchSubjectCapture:
++    def __init__(self) -> None:
++        raise TypeError("search_subject_capture_opaque")
++
++
++@dataclass(frozen=True, slots=True)
++class SearchSubjectSnapshot:
++    household_id: UUID
++    turn_id: UUID
++    context_session_id: UUID
++    kind: Literal["verified", "guest"]
++    subject_id: UUID | None
++    subject_authority_generation: int | None
++    profile_class: ProfileClass
++    expires_at: datetime
++
++    def __post_init__(self) -> None:
++        for value in (self.household_id, self.turn_id, self.context_session_id):
++            if type(value) is not UUID or value.int == 0:
++                raise ValueError("search_subject_binding_invalid")
++        if (
++            type(self.expires_at) is not datetime
++            or self.expires_at.tzinfo is None
++            or self.expires_at.utcoffset() is None
++            or type(self.profile_class) is not ProfileClass
++        ):
++            raise ValueError("search_subject_binding_invalid")
++        if self.kind == "guest":
++            valid = (
++                self.subject_id is None
++                and self.subject_authority_generation is None
++                and self.profile_class is ProfileClass.GUEST
++            )
++        elif self.kind == "verified":
++            valid = (
++                type(self.subject_id) is UUID
++                and self.subject_id.int != 0
++                and type(self.subject_authority_generation) is int
++                and 1 <= self.subject_authority_generation <= (1 << 63) - 1
++                and self.profile_class is not ProfileClass.GUEST
++            )
++        else:
++            valid = False
++        if type(self.kind) is not str or not valid:
++            raise ValueError("search_subject_binding_invalid")
+
+--- a/apps/core/src/tuntun_core/adapters/sqlcipher/search_subject_authority.py
++++ b/apps/core/src/tuntun_core/adapters/sqlcipher/search_subject_authority.py
+@@ -0,0 +1,35 @@
++from uuid import UUID
++
++from tuntun_core.services.transactions.protocols import UnitOfWorkProtocol
++
++
++def require_current_search_subject(
++    transaction: UnitOfWorkProtocol, *, household_id: UUID, subject_id: UUID
++) -> tuple[str, int]:
++    if any(type(value) is not UUID or value.int == 0 for value in (household_id, subject_id)):
++        raise PermissionError("search_subject_authority_unavailable")
++    row = transaction.exec_driver_sql(
++        "SELECT s.profile_class,s.active,s.revoked_at,s.authority_generation,"
++        "EXISTS(SELECT 1 FROM idempotency_receipts AS jobs "
++        "WHERE jobs.operation='profile.delete' AND jobs.scope=?) "
++        "FROM subjects AS s WHERE s.id=? AND s.household_id=?",
++        (f"profile:{subject_id}", str(subject_id), str(household_id)),
++    ).fetchone()
++    if row is None:
++        raise PermissionError("search_subject_authority_unavailable")
++    profile_value, active, revoked_at, generation, deletion_exists = row
++    if (
++        type(profile_value) is not str
++        or profile_value not in {"owner", "adult", "k2", "n1"}
++        or type(active) is not int
++        or active != 1
++        or revoked_at is not None
++        or type(generation) is not int
++        or not 1 <= generation <= 9_223_372_036_854_775_807
++        or type(deletion_exists) is not int
++        or deletion_exists not in (0, 1)
++    ):
++        raise PermissionError("search_subject_authority_unavailable")
++    if deletion_exists == 1:
++        raise PermissionError("search_subject_deletion_pending")
++    return profile_value, generation
+
+--- a/tests/integration/search/test_search_subject_binding.py
++++ b/tests/integration/search/test_search_subject_binding.py
+@@ -0,0 +1,378 @@
++from __future__ import annotations
++
++import asyncio
++from contextlib import asynccontextmanager
++from copy import copy
++from dataclasses import replace
++from datetime import timedelta
++from pathlib import Path
++from types import SimpleNamespace
++from uuid import uuid4
++
++import pytest
++from tuntun_contracts.identity import IdentityDecision, IdentityStatus
++from tuntun_core.bootstrap.container import _ProductionSearchTurnAuthorityProvider
++from tuntun_core.services.context_builder import ContextBuilder
++from tuntun_core.services.persona_builder import PersonaBuilder
++from tuntun_core.services.personalized_turn_context import (
++    PersonalizedTurnContextProvider,
++    SessionLanguageRegistry,
++    TranscribedTurn,
++)
++from tuntun_core.services.privacy.operation_lifetime import CoverageFaultCode
++from tuntun_core.services.search.workflow import ControlledSearchWorkflow
++from tuntun_core.services.sessions.manager import SessionManager
++from tuntun_core.services.sessions.turn_coordinator import (
++    CoordinatorState,
++    SafetyBlockedError,
++    TurnCoordinator,
++)
++from tuntun_core.workflows.conversation import OfflineOnlyBranch
++
++from tests.fixtures.search_answer_path import answer_fixture
++from tests.integration.api.test_guest_bootstrap import _Budget, _Reachy
++from tests.integration.search.test_production_search_subject_read import _seed_job
++from tests.integration.search.test_search_status_budget_writes import (
++    _snapshot,
++    database,
++    route_clock,
++)
++
++pytest_plugins = ("tests.fixtures.budget",)
++pytestmark = pytest.mark.asyncio
++__all__ = ["database", "route_clock"]
++
++
++class _NoDispatch:
++    def __init__(self, fixture):
++        self.fixture = fixture
++
++    def build_for(self, **kwargs):
++        raise AssertionError("binding test cannot construct provider execution")
++
++
++class _Identity:
++    def __init__(self, decision):
++        self.decision = decision
++        self.calls = 0
++
++    async def require_current_for_turn(self, turn_id):
++        self.calls += 1
++        return self.decision
++
++
++class _Profiles:
++    def __init__(self, inner):
++        self.inner = inner
++        self.calls = []
++        self.after_projection = lambda: None
++        self.hold = False
++        self.entered = asyncio.Event()
++        self.release = asyncio.Event()
++
++    async def get_persona_projection(self, household, subject, now):
++        self.calls.append(subject)
++        result = await self.inner.get_persona_projection(household, subject, now)
++        self.after_projection()
++        if self.hold:
++            self.entered.set()
++            await self.release.wait()
++        return result
++
++
++def _verified(subject, now):
++    return IdentityDecision(
++        status=IdentityStatus.VERIFIED,
++        subject_id=subject,
++        reason_code="synthetic-trusted-composition",
++        expires_at=now + timedelta(seconds=30),
++    )
++
++
++@asynccontextmanager
++async def binding_case(database, route_clock, catalog, budget_evidence):
++    async def forbidden(payload):
++        raise AssertionError("binding test cannot dispatch a provider request")
++
++    async with answer_fixture(
++        database,
++        route_clock,
++        catalog,
++        budget_evidence,
++        invoke=forbidden,
++        orchestrators=_NoDispatch,
++    ) as f:
++        # Retire only the fixture's genuine empty admission before the real
++        # manager opens a new turn under the same max_turns=1 tracker.
++        assert f.workflow._handoff.current is None and f.bridge._slot is None
++        fixture_binding = f.tracker.require_active_turn(
++            household_id=f.admission.household_id, turn_id=f.admission.turn_id
++        )
++        f.tracker.seal_turn(fixture_binding).require_drained()
++        f.tracker.retire_turn(fixture_binding)
++        sessions = SessionManager(
++            TurnCoordinator(
++                _Budget(),
++                _Reachy(),
++                f.clock,
++                privacy_authority=f.privacy,
++                operations=f.tracker,
++            )
++        )
++        admission = await sessions.open(f.adult.household_id, uuid4(), context_session_id=uuid4())
++        identity = _Identity(_verified(f.adult.id, f.clock.now()))
++        profiles = _Profiles(f.identity_services.profiles)
++        source = _ProductionSearchTurnAuthorityProvider(
++            sessions=sessions,
++            identity=identity,
++            profiles=profiles,
++            uow_factory=database.factory,
++            privacy_authority=f.privacy,
++            consent_evidence=f.identity_services.consent_evidence,
++            clock=f.clock,
++            status=f.bridge,
++        )
++        f.bridge._configure_subject_source(source)
++        provider = PersonalizedTurnContextProvider(
++            sessions,
++            identity,
++            profiles,
++            SessionLanguageRegistry(),
++            ContextBuilder(PersonaBuilder.from_directory(Path("prompts"))),
++            f.clock,
++            search_subjects=source,
++        )
++        sessions.register_session_ended_handler(provider.on_session_ended)
++        old = f.workflow
++        workflow = ControlledSearchWorkflow(
++            operations=f.tracker,
++            resolve_admission=lambda turn: sessions.active,
++            authority_provider=source,
++            intent_builder=old._intent_builder,
++            mode_policy=old._mode_policy,
++            adapter_authorizer=old._adapter_authorizer,
++            orchestrator_factory=old._orchestrator_factory,
++            citation_registries=old._citation_registries,
++            route_lifecycle=old._route_lifecycle,
++            first_pass_wire_body_builder=old._first_pass_wire_body_builder,
++            commitment_root=old._commitment_root,
++            request_commitment_key_id=old._request_commitment_key_id,
++            uow_factory=database.factory,
++            status=f.bridge,
++            status_repository=f.repository,
++        )
++        f.admission = admission
++        f.workflow = workflow
++        case = SimpleNamespace(
++            f=f,
++            sessions=sessions,
++            identity=identity,
++            profiles=profiles,
++            source=source,
++            provider=provider,
++            workflow=workflow,
++            admission=admission,
++        )
++        try:
++            yield case
++        finally:
++            provider.on_turn_ended(admission.turn_id)
++            record = workflow._handoff.current
++            if record is not None and record.lease is not None:
++                # No positive durable cleanup assertion. This test-owned body
++                # performs no provider execution and every original is terminal.
++                assert record.status.attempt is None or record.status.attempt.original is None
++                record.lease.finish_body()
++                record.lease = None
++            async with asyncio.timeout(10):
++                await sessions.finish(admission.turn_id)
++
++
++async def _prepare(case):
++    return await case.provider.prepare(
++        case.admission.turn_id, TranscribedTurn("current synthetic weather", "en")
++    )
++
++
++class _AdmissionObserved(RuntimeError):
++    pass
++
++
++async def test_persona_a_and_actual_start_keep_a_when_identity_changes_to_b(
++    database, route_clock, catalog, budget_evidence, monkeypatch
++):
++    observed = []
++    cleanup_owners = []
++    observed_expected_failure = False
++    # This case intentionally fails after real start and invokes the fixture's
++    # genuine unavailable-resource cleanup. Only this case expects blocked finish.
++    with pytest.raises(
++        SafetyBlockedError, match="^turn_safety_blocked:provider_operations_unproven$"
++    ):
++        async with binding_case(database, route_clock, catalog, budget_evidence) as c:
++            context = await _prepare(c)
++            captured = c.f.bridge._subject_for_context(c.admission.turn_id, context)
++            assert captured.subject_id == c.f.adult.id
++            assert c.profiles.calls == [c.f.adult.id]
++            c.identity.decision = _verified(uuid4(), c.f.clock.now())
++            original_close = c.workflow._route_lifecycle.close_owned_turn
++
++            async def observe_real_cleanup(**kwargs):
++                cleanup_owners.append(kwargs["cleanup"])
++                await original_close(**kwargs)
++
++            async def stop_after_start(turn, actual_context, record, authority):
++                assert actual_context is context
++                assert record.status.cursor.phase == "deciding"
++                assert record.status.start._subject is captured
++                assert authority.subject_id == captured.subject_id
++                assert (
++                    authority.subject_authority_generation == captured.subject_authority_generation
++                )
++                observed.append(authority)
++                raise _AdmissionObserved("real original start observed")
++
++            monkeypatch.setattr(
++                c.workflow._route_lifecycle, "close_owned_turn", observe_real_cleanup
++            )
++            monkeypatch.setattr(c.workflow, "_decide", stop_after_start)
++            with pytest.raises(_AdmissionObserved):
++                await c.workflow.decide(c.admission.turn_id, context)
++            observed_expected_failure = True
++    assert observed_expected_failure
++    assert len(observed) == 1 and c.identity.calls == 1
++    assert c.f.bridge._subject_preparation is None
++    assert len(cleanup_owners) == 1
++    cleanup = cleanup_owners[0]
++    assert cleanup.owner is not None and cleanup.owner.done()
++    assert cleanup.settlement.done()
++    error = cleanup.owner.result().error
++    assert type(error) is AssertionError
++    assert str(error) == "these fixtures never claim resource cleanup"
++    assert cleanup.settlement.result().error is error
++    record = c.workflow._handoff.current
++    assert record.phase == "CLEANUP_FAILED" and record.lease is None
++    assert record.cleanup is None and record.producer_quiescent is None
++    assert c.f.tracker._fault is CoverageFaultCode.CLEANUP_REQUEST_FAILED
++    assert len(observed) == 1
++    coordinator = c.sessions._coordinator
++    assert coordinator.state is CoordinatorState.SAFETY_BLOCKED
++    assert c.f.tracker._fault is CoverageFaultCode.CLEANUP_REQUEST_FAILED
++    assert all(task.done() for task in coordinator._background)
++    assert all(task.done() for task in coordinator._cancelling.values())
++    assert all(task.done() for task in c.sessions._operations.values())
++
++
++@pytest.mark.parametrize("case", ("copy", "replace", "expired"))
++async def test_copied_replaced_or_expired_context_never_creates_status(
++    database, route_clock, catalog, budget_evidence, case
++):
++    async with binding_case(database, route_clock, catalog, budget_evidence) as c:
++        context = await _prepare(c)
++        if case == "copy":
++            supplied = copy(context)
++        elif case == "replace":
++            supplied = replace(context)
++        else:
++            supplied = context
++            c.f.clock.advance(31)
++        before = await _snapshot(database)
++        assert type(await c.workflow.decide(c.admission.turn_id, supplied)) is OfflineOnlyBranch
++        assert c.workflow._handoff.current is None
++        assert await _snapshot(database) == before
++        assert c.identity.calls == 1
++
++
++async def test_deliberate_guest_remains_guest_without_second_identity_observation(
++    database, route_clock, catalog, budget_evidence
++):
++    async with binding_case(database, route_clock, catalog, budget_evidence) as c:
++        c.identity.decision = IdentityDecision(
++            status=IdentityStatus.UNKNOWN,
++            subject_id=None,
++            reason_code="deliberate-guest",
++            expires_at=c.f.clock.now() + timedelta(seconds=30),
++        )
++        context = await _prepare(c)
++        subject = c.f.bridge._subject_for_context(c.admission.turn_id, context)
++        c.identity.decision = _verified(c.f.adult.id, c.f.clock.now())
++        assert subject.kind == "guest" and subject.subject_id is None
++        assert subject.subject_authority_generation is None and c.profiles.calls == []
++        record = c.workflow._handoff.begin(c.admission.turn_id, provider_context=context)
++        await c.workflow._start_status(record, ownership=c.workflow._handoff.status_start(record))
++        assert record.status.start._subject is subject and c.identity.calls == 1
++        with pytest.raises(PermissionError):
++            c.workflow._handoff.begin(c.admission.turn_id, provider_context=context)
++        assert c.f.bridge._subject_preparation is None
++
++
++@pytest.mark.parametrize("case", ("generation", "delete", "expiry_after_begin"))
++async def test_original_start_writer_denies_stale_capture_without_projection_or_watermark(
++    database, route_clock, catalog, budget_evidence, case
++):
++    async with binding_case(database, route_clock, catalog, budget_evidence) as c:
++        context = await _prepare(c)
++        record = c.workflow._handoff.begin(c.admission.turn_id, provider_context=context)
++        permit = c.workflow._handoff.status_start(record)
++        if case == "generation":
++            async with database.factory() as original:
++                await original.run_sync(lambda tx: _advance_subject_generation(tx, c.f.adult.id))
++                await original.commit()
++            message = "search_subject_binding_stale"
++        elif case == "delete":
++            await _seed_job(c.f, subject_id=c.f.adult.id, state="open", expired=True)
++            message = "search_subject_deletion_pending"
++        else:
++            c.f.clock.advance(31)
++            message = "search_subject_binding_expired_or_mismatched"
++        before = await _snapshot(database)
++        with pytest.raises(PermissionError, match=f"^{message}$"):
++            await c.workflow._start_status(record, ownership=permit)
++        assert record.status.acknowledgment == "rolled_back"
++        assert record.status.cursor is None
++        assert await _snapshot(database) == before
++        assert permit._subject.subject_id == c.f.adult.id
++        assert permit._subject.subject_authority_generation == 1
++        c.provider.on_turn_ended(c.admission.turn_id)
++        assert record.status.start is permit and permit._subject is not None
++
++
++def _advance_subject_generation(tx, subject):
++    tx.exec_driver_sql(
++        "UPDATE subjects SET authority_generation=authority_generation+1 WHERE id=?",
++        (str(subject),),
++    )
++
++
++@pytest.mark.parametrize("decision", (None, "malformed"))
++async def test_unknown_object_is_not_guest_and_preparation_is_released(
++    database, route_clock, catalog, budget_evidence, decision
++):
++    async with binding_case(database, route_clock, catalog, budget_evidence) as c:
++        c.identity.decision = decision
++        with pytest.raises(PermissionError, match="search_identity_unavailable"):
++            await _prepare(c)
++        assert c.f.bridge._subject_preparation is None
++        assert c.workflow._handoff.current is None
++
++
++async def test_lease_exit_cancellation_releases_the_exact_bound_preparation(
++    database, route_clock, catalog, budget_evidence, monkeypatch
++):
++    async with binding_case(database, route_clock, catalog, budget_evidence) as c:
++        original_lease = SessionManager.active_context_lease
++
++        @asynccontextmanager
++        async def cancel_at_exit(manager, turn):
++            async with original_lease(manager, turn) as session:
++                yield session
++            # Real lease has exited. Inject cancellation at the surrounding
++            # exit boundary without leaking a real manager lease counter.
++            raise asyncio.CancelledError()
++
++        with monkeypatch.context() as fault:
++            fault.setattr(SessionManager, "active_context_lease", cancel_at_exit)
++            with pytest.raises(asyncio.CancelledError):
++                await _prepare(c)
++        assert c.f.bridge._subject_preparation is None
++        assert c.sessions._context_leases == {}
+
+--- a/tests/integration/search/test_search_subject_preparation_cleanup.py
++++ b/tests/integration/search/test_search_subject_preparation_cleanup.py
+@@ -0,0 +1,285 @@
++"""Bounded preparation lifetime; synthetic source, real provider/bridge/runners."""
++
++# mypy: disable-error-code="no-untyped-def"
++from __future__ import annotations
++
++import asyncio
++from contextlib import asynccontextmanager
++from datetime import UTC, datetime, timedelta
++from pathlib import Path
++from uuid import uuid4
++
++import pytest
++from tuntun_contracts.identity import PersonaProjection
++from tuntun_core.domain.profile import ProfileClass
++from tuntun_core.services.context_builder import ContextBuilder
++from tuntun_core.services.persona_builder import PersonaBuilder
++from tuntun_core.services.personalized_turn_context import (
++    ActiveSessionContext,
++    PersonalizedTurnContextProvider,
++    SessionLanguageRegistry,
++    TranscribedTurn,
++)
++from tuntun_core.services.search.status_writes import _SearchStatusBridge
++from tuntun_core.services.search.subject_binding import SearchSubjectSnapshot
++from tuntun_core.workflows.conversation import (
++    SYNTHETIC_NO_PROVIDER_TRANSPORT,
++    LinearConversationEngine,
++    TurnRequest,
++)
++from tuntun_core.workflows.langgraph_adapter import LangGraphConversationEngine
++
++pytestmark = pytest.mark.asyncio
++NOW = datetime(2026, 9, 24, tzinfo=UTC)
++GUEST = PersonaProjection(
++    role="guest", context="general", tone="neutral", depth="brief", learning_level="none"
++)
++TRANSCRIPT = TranscribedTurn("Hello", "en")
++
++
++class _Clock:
++    def now(self):
++        return NOW
++
++
++class _Sessions:
++    """Deterministic lease exit boundary, not a session-admission authority."""
++
++    def __init__(self):
++        self.context = ActiveSessionContext(uuid4(), uuid4())
++        self.gate_exit = False
++        self.exit_entered = asyncio.Event()
++        self.exit_release = asyncio.Event()
++        self.exit_error = None
++
++    @asynccontextmanager
++    async def active_context_lease(self, turn_id):
++        del turn_id
++        try:
++            yield self.context
++        finally:
++            if self.gate_exit:
++                self.exit_entered.set()
++                await self.exit_release.wait()
++            if self.exit_error is not None:
++                raise self.exit_error
++
++
++class _ForbiddenFallback:
++    async def require_current_for_turn(self, turn_id):
++        raise AssertionError("bound source must not read independent identity")
++
++    async def get_persona_projection(self, *args):
++        raise AssertionError("bound source must not read independent profile")
++
++
++class _Source:
++    """Synthetic port; uses genuine bridge captures without claiming production issuance."""
++
++    def __init__(self):
++        self.bridge = _SearchStatusBridge(process_epoch=uuid4(), clock=_Clock())
++        self.bridge._configure_subject_source(self)
++        self.producer = None
++        self.context = None
++        self.capture = None
++        self.bound = False
++        self.hold_next = False
++        self.prepare_entered = asyncio.Event()
++        self.prepare_release = asyncio.Event()
++        self.turn_releases = []
++
++    def bind_producer(self, producer):
++        assert self.producer is None
++        self.producer = producer
++
++    async def prepare_subject(self, producer, session, turn_id):
++        assert producer is self.producer
++        capture = self.bridge._prepare_subject(self, session.household_id, turn_id, session.id)
++        self.capture = capture
++        self.bridge._set_subject(
++            self,
++            capture,
++            SearchSubjectSnapshot(
++                session.household_id,
++                turn_id,
++                session.id,
++                "guest",
++                None,
++                None,
++                ProfileClass.GUEST,
++                NOW + timedelta(minutes=1),
++            ),
++        )
++        try:
++            if self.hold_next:
++                self.hold_next = False
++                self.prepare_entered.set()
++                await self.prepare_release.wait()
++            return GUEST, capture
++        except BaseException:
++            self.bridge._release_subject_capture(self, capture)
++            raise
++
++    def bind_context(self, producer, capture, context):
++        assert producer is self.producer
++        self.bridge._bind_subject_context(self, capture, context)
++        self.context = context
++        self.bound = True
++
++    def release_capture(self, producer, capture):
++        assert producer is self.producer
++        self.bridge._release_subject_capture(self, capture)
++
++    def release_turn(self, producer, turn_id):
++        assert producer is self.producer
++        self.turn_releases.append(turn_id)
++        self.bridge._release_subject_preparation(self, turn=turn_id)
++
++    def release_session(self, producer, session_id):
++        assert producer is self.producer
++        self.bridge._release_subject_preparation(self, session=session_id)
++
++
++def _case():
++    sessions, source = _Sessions(), _Source()
++    provider = PersonalizedTurnContextProvider(
++        sessions,
++        _ForbiddenFallback(),
++        _ForbiddenFallback(),
++        SessionLanguageRegistry(),
++        ContextBuilder(PersonaBuilder.from_directory(Path("prompts"))),
++        _Clock(),
++        search_subjects=source,
++    )
++    return provider, sessions, source
++
++
++@pytest.mark.parametrize("failure", ("cancel", "exit_error"))
++async def test_preparation_is_retired_when_lease_exit_does_not_return(failure):
++    provider, sessions, source = _case()
++    turn_id = uuid4()
++    sessions.gate_exit = True
++    expected_error = RuntimeError("synthetic lease exit failure")
++    if failure == "exit_error":
++        sessions.exit_error = expected_error
++    task = asyncio.create_task(provider.prepare(turn_id, TRANSCRIPT))
++    try:
++        await asyncio.wait_for(sessions.exit_entered.wait(), 2)
++        assert source.bound
++        assert source.bridge._subject_preparation is not None
++        if failure == "cancel":
++            task.cancel("synthetic exit cancellation")
++            with pytest.raises(asyncio.CancelledError, match="synthetic exit cancellation"):
++                await asyncio.wait_for(task, 2)
++        else:
++            sessions.exit_release.set()
++            with pytest.raises(RuntimeError) as caught:
++                await asyncio.wait_for(task, 2)
++            assert caught.value is expected_error
++        assert source.bridge._subject_preparation is None
++        assert source.bridge._slot is None
++    finally:
++        sessions.exit_release.set()
++        if not task.done():
++            task.cancel()
++        await asyncio.wait_for(asyncio.gather(task, return_exceptions=True), 2)
++
++
++async def test_late_builder_cannot_publish_or_clear_replacement_capture():
++    provider, _sessions, source = _case()
++    turn_id = uuid4()
++    source.hold_next = True
++    late = asyncio.create_task(provider.prepare(turn_id, TRANSCRIPT))
++    try:
++        await asyncio.wait_for(source.prepare_entered.wait(), 2)
++        old_capture = source.capture
++        provider.on_turn_ended(turn_id)
++        current = await asyncio.wait_for(provider.prepare(turn_id, TRANSCRIPT), 2)
++        current_capture = source.capture
++        assert current_capture is not old_capture
++        source.prepare_release.set()
++        with pytest.raises(PermissionError):
++            await asyncio.wait_for(late, 2)
++        # A late source/provider finally must not erase the newer same-turn token.
++        assert source.bridge._subject_preparation.capture is current_capture
++        assert source.bridge._subject_for_context(turn_id, current).kind == "guest"
++        assert source.bridge._slot is None
++    finally:
++        source.prepare_release.set()
++        if not late.done():
++            late.cancel()
++        await asyncio.wait_for(asyncio.gather(late, return_exceptions=True), 2)
++        provider.on_turn_ended(turn_id)
++
++
++async def test_session_end_retires_capture_and_clears_language_without_status():
++    provider, sessions, source = _case()
++    turn_id = uuid4()
++    await provider.prepare(turn_id, TRANSCRIPT)
++    assert provider._languages.contains(sessions.context.id)
++    await provider.on_session_ended(sessions.context.id)
++    assert not provider._languages.contains(sessions.context.id)
++    assert source.bridge._subject_preparation is None
++    assert source.bridge._slot is None
++
++
++class _Ports:
++    def __init__(self):
++        self.finished = []
++        self.generated = 0
++
++    async def start(self, turn_id):
++        pass
++
++    async def transcribe(self, wav):
++        return TRANSCRIPT
++
++    async def generate(self, context):
++        self.generated += 1
++        return "Synthetic answer"
++
++    async def synthesize(self, answer):
++        return b"synthetic-pcm"
++
++    async def play(self, turn_id, pcm):
++        pass
++
++    async def finish(self, turn_id):
++        self.finished.append(turn_id)
++
++
++class _UnreachedSearch:
++    async def decide(self, turn_id, context):
++        raise AssertionError("rejected results must not start a search decision")
++
++    async def answer(self, turn_id, plan):
++        raise AssertionError("rejected results must not answer")
++
++    async def close_turn(self, turn_id, reason):
++        raise AssertionError("preparation-only cleanup must not invent a search owner")
++
++
++@pytest.mark.parametrize("runner", ("linear", "langgraph"))
++@pytest.mark.parametrize("stop_before_search", (True, False))
++async def test_runner_always_retires_preparation(runner, stop_before_search):
++    provider, _sessions, source = _case()
++    ports, turn_id = _Ports(), uuid4()
++    engine_type = LinearConversationEngine if runner == "linear" else LangGraphConversationEngine
++    engine = engine_type(
++        ports,
++        context_provider=provider,
++        provider_egress=SYNTHETIC_NO_PROVIDER_TRANSPORT,
++        controlled_search=_UnreachedSearch() if stop_before_search else None,
++        accepts_results=lambda _turn: not (stop_before_search and source.bound),
++    )
++    result = await asyncio.wait_for(engine.run(TurnRequest(turn_id, b"synthetic-wav")), 3)
++    assert result.spoken is (not stop_before_search)
++    assert ports.generated == (0 if stop_before_search else 1)
++    assert ports.finished == [turn_id]
++    assert source.turn_releases == [turn_id]
++    assert source.bridge._subject_preparation is None
++    assert source.bridge._slot is None
++    assert not engine.cleanup_reason_codes
++    if runner == "langgraph":
++        assert engine.checkpoint_count() == 0
++        assert engine.cancellation_count() == 0

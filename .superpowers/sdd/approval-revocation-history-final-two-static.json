@@ -1,0 +1,19 @@
+{
+  "command": "PYTHONDONTWRITEBYTECODE=1 .venv/bin/python -B '/private/tmp/tuntun-revocation-history.ZeH54N/verify-final-two.py' && .venv/bin/ruff check tests/integration/storage/test_action_approval_revocation_history.py && .venv/bin/ruff format --check tests/integration/storage/test_action_approval_revocation_history.py",
+  "initial": {
+    "chunk_id": "6f3249",
+    "wall_time_seconds": 0.230438875,
+    "exit_code": 1,
+    "original_token_count": 127,
+    "output": "Traceback (most recent call last):\n  File \"/private/tmp/tuntun-revocation-history.ZeH54N/verify-final-two.py\", line 54, in <module>\n    assert [norm(n) for n in ast.walk(current) if isinstance(n,ast.Assert)] == [norm(n) for n in ast.walk(prior) if isinstance(n,ast.Assert)],name\n           ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^\nAssertionError: test_production_identity_builder_injects_matching_action_closure_keys\n"
+  },
+  "terminal": {
+    "chunk_id": "fd0bc1",
+    "wall_time_seconds": 0.371105209,
+    "exit_code": 0,
+    "original_token_count": 72,
+    "output": "PASS:exact3proposal blocks;2 original main transaction bodies/14asserts/1raises/all7SQL calls;foreign4UUID5INSERT fixedtime/generation/return exact;5othertests/allhelpers unchanged;only unusedseedimport removed;7defs19cases (11native+8noSQL)\nAll checks passed!\n1 file already formatted\n"
+  },
+  "source_hash": "da338bc547bed233bfc98508988b6540e3a821dc1e2975c6694869afe9a55423",
+  "note": "Initial verifier used breadth-first ast.walk assertion order; owned read context changes nesting, not lexical execution order. Changed verifier to lexical source order, no implementation change. Exact proposal and original main intervals/SQL/seed also checked."
+}

@@ -1,0 +1,41 @@
+{
+  "command": ".venv/bin/python -m pytest -q tests/unit/reachy/test_core_time_issuer_health.py tests/integration/reachy/test_wss_lifecycle.py::test_time_issuer_signs_current_endpoint_cert_bound_nonce_once_per_sequence tests/integration/reachy/test_wss_lifecycle.py::test_time_issuer_rejects_endpoint_mutation_across_authority_await tests/integration/reachy/test_wss_lifecycle.py::test_time_issuer_rejects_endpoint_mutation_across_sequence_await tests/integration/reachy/test_wss_lifecycle.py::test_time_issuer_requires_exact_aware_datetime tests/integration/reachy/test_wss_lifecycle.py::test_server_time_bootstrap_one_proof_then_close_without_dispatch tests/integration/reachy/test_wss_lifecycle.py::test_server_time_bootstrap_success_close_is_bounded tests/security/test_reachy_secure_time.py tests/contract/test_v1_types_and_ports.py::test_core_time_contracts_require_canonical_nonce_and_signature_bytes tests/contract/test_v1_types_and_ports.py::test_core_time_proof_signing_payload_is_the_canonical_unsigned_mapping tests/contract/test_v1_types_and_ports.py::test_core_time_proof_requires_utc_offset_zero_and_publishes_runtime_metadata --tb=short",
+  "launch": {
+    "chunk_id": "d439c0",
+    "wall_time_seconds": 1.00144875,
+    "session_id": 67003,
+    "original_token_count": 0,
+    "output": ""
+  },
+  "terminal": {
+    "chunk_id": "0330bd",
+    "wall_time_seconds": 0.000007125,
+    "exit_code": 0,
+    "original_token_count": 303,
+    "output": "........................................................................ [ 96%]\n...                                                                      [100%]\n=============================== warnings summary ===============================\n.venv/lib/python3.12/site-packages/langgraph/checkpoint/base/__init__.py:17\n  /Users/smishra9/Applications/funProj/Projec_TunTun/Project_TunTun/.worktrees/live-cloud-production-composition/.venv/lib/python3.12/site-packages/langgraph/checkpoint/base/__init__.py:17: LangChainPendingDeprecationWarning: The default value of `allowed_objects` will change in a future version. Pass an explicit value (e.g., allowed_objects='messages' or allowed_objects='core') to suppress this warning.\n    from langgraph.checkpoint.serde.jsonplus import JsonPlusSerializer\n\napps/edge/src/tuntun_edge/audio/converter.py:4\n  /Users/smishra9/Applications/funProj/Projec_TunTun/Project_TunTun/.worktrees/live-cloud-production-composition/apps/edge/src/tuntun_edge/audio/converter.py:4: DeprecationWarning: 'audioop' is deprecated and slated for removal in Python 3.13\n    import audioop\n\n-- Docs: https://docs.pytest.org/en/stable/how-to/capture-warnings.html\n75 passed, 2 warnings in 1.10s\n"
+  },
+  "ruff": {
+    "cmd": ".venv/bin/ruff check apps/core/src/tuntun_core/adapters/reachy/time_issuer.py tests/unit/reachy/test_core_time_issuer_health.py",
+    "chunk_id": "5c0824",
+    "wall_time_seconds": 0.17907625,
+    "exit_code": 0,
+    "original_token_count": 5,
+    "output": "All checks passed!\n"
+  },
+  "format": {
+    "cmd": ".venv/bin/ruff format --check apps/core/src/tuntun_core/adapters/reachy/time_issuer.py tests/unit/reachy/test_core_time_issuer_health.py",
+    "chunk_id": "c303e2",
+    "wall_time_seconds": 0.261479625,
+    "exit_code": 0,
+    "original_token_count": 7,
+    "output": "2 files already formatted\n"
+  },
+  "mypy": {
+    "cmd": "env MYPYPATH=apps/core/src:apps/edge/src:packages/contracts/src:packages/privacy_atomic/src:packages/testing/src .venv/bin/mypy --strict --follow-imports=silent apps/core/src/tuntun_core/adapters/reachy/time_issuer.py tests/unit/reachy/test_core_time_issuer_health.py",
+    "chunk_id": "899d20",
+    "wall_time_seconds": 0.541781042,
+    "exit_code": 0,
+    "original_token_count": 35,
+    "output": "pyproject.toml: note: unused section(s): module = ['LocalAuthentication', 'Quartz', 'Security']\nSuccess: no issues found in 2 source files\n"
+  }
+}

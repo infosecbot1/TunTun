@@ -1,0 +1,44 @@
+{
+  "testsInitial": {
+    "chunk_id": "492991",
+    "wall_time_seconds": 10.000239083,
+    "session_id": 6750,
+    "original_token_count": 22,
+    "output": "........................................................................ [ 78%]\n....."
+  },
+  "testsTerminal": {
+    "chunk_id": "71ffdc",
+    "wall_time_seconds": 0.000015959,
+    "exit_code": 0,
+    "original_token_count": 204,
+    "output": "...............                                                     [100%]\n=============================== warnings summary ===============================\n.venv/lib/python3.12/site-packages/langgraph/checkpoint/base/__init__.py:17\n  /Users/smishra9/Applications/funProj/Projec_TunTun/Project_TunTun/.worktrees/live-cloud-production-composition/.venv/lib/python3.12/site-packages/langgraph/checkpoint/base/__init__.py:17: LangChainPendingDeprecationWarning: The default value of `allowed_objects` will change in a future version. Pass an explicit value (e.g., allowed_objects='messages' or allowed_objects='core') to suppress this warning.\n    from langgraph.checkpoint.serde.jsonplus import JsonPlusSerializer\n\n-- Docs: https://docs.pytest.org/en/stable/how-to/capture-warnings.html\n92 passed, 1 warning in 11.17s\n"
+  },
+  "ruff": {
+    "chunk_id": "5484b5",
+    "wall_time_seconds": 0.569051083,
+    "exit_code": 0,
+    "original_token_count": 5,
+    "output": "All checks passed!\n"
+  },
+  "format": {
+    "chunk_id": "f90561",
+    "wall_time_seconds": 1.08014075,
+    "exit_code": 0,
+    "original_token_count": 7,
+    "output": "6 files already formatted\n"
+  },
+  "mypy": {
+    "chunk_id": "ce8416",
+    "wall_time_seconds": 7.276546875,
+    "exit_code": 0,
+    "original_token_count": 35,
+    "output": "pyproject.toml: note: unused section(s): module = ['LocalAuthentication', 'Quartz', 'Security']\nSuccess: no issues found in 3 source files\n"
+  },
+  "hashes": {
+    "chunk_id": "844e6d",
+    "wall_time_seconds": 0.554957417,
+    "exit_code": 0,
+    "original_token_count": 186,
+    "output": "6f72a02855b3f1d52928415a34e4a89bb374721765ab1ee01cb5e662d724a17d  apps/core/src/tuntun_core/adapters/sqlcipher/connection.py\nd0b52c83b6a5ea3bc3e521a08816f3993937e59ca1741ca2088d1847a539c884  apps/core/src/tuntun_core/adapters/sqlcipher/native_terminal.py\n79a28c971bd8dfad203efa3a166fd651740bd36776bd1a60186ac6164b4c71f4  apps/core/src/tuntun_core/adapters/sqlcipher/unit_of_work.py\n230eb26c090d75f6e7bbc6af36cd8afc88c0b5e80d5f017b8f752fc6bd95a0a3  tests/integration/storage/test_transactions.py\n00caced813487e7ccc85027862257dfa791e893bcaefa046fae7a43d3427a2d8  tests/integration/storage/test_native_terminal_lifetime.py\n3e64501c2b80f6f3e79f5acbbdacdc115e9552db21a8883078bdfc3d8cd7b430  tests/integration/storage/test_transaction_outcomes.py\n"
+  }
+}

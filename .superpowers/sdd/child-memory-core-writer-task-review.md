@@ -1,0 +1,47 @@
+### Spec Compliance
+
+- ❌ Issues found: the lower replacement helper does not bind its actual update target to the decision proof. This misses Task 1's exact prepared-result/target requirement at the explicitly protected lower-helper boundary (`apps/core/src/tuntun_core/adapters/sqlcipher/memory_repository.py:428-463`).
+- ✅ The public core writer reuses the production action registry and existing proposal service, with one provider for exactly approve/edit_approve/reject and no provider-owned commit or second grant consumption (`apps/core/src/tuntun_core/services/actions/providers/memory.py:24-71`; `apps/core/src/tuntun_core/bootstrap/action_memory.py:668-696`).
+- ✅ Typed optional child evidence is registered, limited to decision actions, and preserves evidence-free adult contracts. The canonical parameter function binds the complete original proposal, evidence, final/edited content, ordered sources through the full proposal, target/version and explicit nulls (`packages/contracts/src/tuntun_contracts/actions.py:164-210`; `packages/contracts/src/tuntun_contracts/actions.py:225-303`; `apps/core/src/tuntun_core/services/actions/parameter_binding.py:26-65`).
+- ✅ The writer validates actual consumed authentication and persisted action, original signed proposal/current receipt, current child/guardian generations, distinct action/memory identities and actual owner authority before persistence. It retains the original captured K2/N1 class without requiring current class equality (`apps/core/src/tuntun_core/adapters/sqlcipher/child_memory_decisions.py:132-278`; `apps/core/src/tuntun_core/adapters/sqlcipher/local_memory.py:815-912`).
+- ✅ Record and final-claim commitments use separate purposes and exact key/algorithm/constant-time comparisons; record evidence carries only metadata and commitments. Create/replace, prepared IDs, episodic default retention, exact replacement deadlines, history insertion and decision audit remain in the supplied UoW (`apps/core/src/tuntun_core/services/memory/child_authority.py:46-175`; `apps/core/src/tuntun_core/adapters/sqlcipher/child_memory_decisions.py:280-410`).
+- ⚠️ Cannot verify from this component diff: the full migration/package contract and byte-for-byte baseline preservation are owned by the separate frozen packaging review. The core tests assert version-history preservation and no FK violations, but do not replace that review (`tests/integration/memory/test_child_memory_decisions.py:338-429`; `.superpowers/sdd/child-memory-approved-path-task-1-report.md:117-124`).
+- ⚠️ Cannot verify from this component diff: Task 2 shared metadata-first recall/export and Task 3 actual prepared mapper/handle/WebAuthn ceremony remain pending. The core credential fixture explicitly seeds the approval grant; this is not proof of real WebAuthn issuance (`tests/integration/memory/test_child_memory_decisions.py:185-218`; `.superpowers/sdd/child-memory-approved-path-spec.md:162-262`). Separate assurance/owner component approval is not treated as full-path success.
+- ⚠️ Generated schema/OpenAPI/TypeScript additions were inspected, but several long generated canonical-fixture sections were truncated by tool output; their complete byte-level drift result remains the implementer's reported generator checks. No independent full-suite or isolated-wheel result is claimed (`.superpowers/sdd/child-memory-approved-path-task-1-report.md:128-159,201-207`).
+
+### Strengths
+
+- The new provider is narrowly scoped and validates its returned receipt; the bootstrap injects the same authentication, proposals, consent, parameters, clock and audit dependencies used by the runtime (`apps/core/src/tuntun_core/services/actions/providers/memory.py:24-71`; `apps/core/src/tuntun_core/bootstrap/action_memory.py:676-696`).
+- Lower helpers do substantially more than trust an `ApprovedMemory` or signed DTO: they compare the persisted grant binding, action parameter key/HMAC, pending action/proposal, exact final memory fields and canonical decision parameters (`apps/core/src/tuntun_core/adapters/sqlcipher/memory_repository.py:44-163`). The finding below concerns the remaining independent replacement arguments.
+- The tests exercise real SQL, registry dispatch, staging/provenance, consent and coordinator consumption. Six-kind create/replace history and final claims, owner-only checks, exact retention, replacement metadata races, action reload and row-only floor downgrade are covered (`tests/integration/memory/test_child_memory_decisions.py:338-429,492-513,554-736`).
+- The fault test observes consumed-grant SQL and authority insertion before raising at the audit boundary, then checks rollback of consumption, proposal states, records, history and action receipts (`tests/integration/memory/test_child_memory_decisions.py:516-551`).
+- The supplied report distinguishes credential-boundary fixtures from real WebAuthn and documents expected RED results, 304 memory passes, subsequent focused 4/8 passes, generators, strict typing and existing validation limitations (`.superpowers/sdd/child-memory-approved-path-task-1-report.md:46-115,128-159,175-207`). Those suites were not rerun.
+
+### Issues
+
+#### Critical (Must Fix)
+
+- None identified in this task-scoped static review.
+
+#### Important (Should Fix)
+
+- **Bind the lower replacement helper's actual target and operation to the checked decision.** `apps/core/src/tuntun_core/adapters/sqlcipher/memory_repository.py:428-463` checks the proof against `memory.memory_id`, but then loads and updates the separately supplied `memory_id`. The intervening checks establish only household, subject and the separately supplied version; there is no equality check between the actual target and the prepared result/target, nor an explicit requirement that this helper is executing the authorized replacement operation/version. Consequently the checked proof and the row selected for mutation can refer to different records. The production caller supplies matching arguments, but Task 1 expressly requires lower helpers to enforce this boundary themselves. Derive the update identity/version from the validated decision, or reject any mismatch before mutation, and cover the replacement helper's independent arguments with focused invariant tests. Existing constructed-proof tests cover the insertion helper only (`tests/integration/memory/test_child_memory_decisions.py:250-311`).
+
+#### Minor (Nice to Have)
+
+- `.superpowers/sdd/child-memory-approved-path-task-1-report.md:95,186-188` records inherited `LangChainPendingDeprecationWarning` noise and an unused mypy override note. This is documented rather than concealed, but the verification output is not pristine; track cleanup at the owning dependency/configuration boundary without expanding this patch into dependency changes.
+
+### Review Checks and Limits
+
+- Reviewed the supplied incremental core-writer v1 package for base/HEAD `f779ee813929fdcf142d4adc681d2704c83f3a09`; no Git commands, source/test changes, installs, live services or test suites were run. The only written file is this review.
+- Changed-function continuation reads: `MemoryActionDraft.exact_memory_operation_shape` (`packages/contracts/src/tuntun_contracts/actions.py:202-303`) because its diff stopped inside the operation validator, and `_replace_memory_record` (`apps/core/src/tuntun_core/adapters/sqlcipher/memory_repository.py:418-476`) because its diff stopped before the actual target update. These were necessary to judge operation and target binding. A truncated initial parameter/provider diff segment was recovered without rereading the rest of the diff.
+- Focused unchanged-code check, named risk: new writer calls might omit active/scoped guardian checks or weaken accepted child audience/target policy. Inspected only the called helpers at `apps/core/src/tuntun_core/adapters/sqlcipher/local_memory.py:815-948`; they check active same-household profiles, current adult guardian, durable allowed audiences, exact consent actor/relation and replacement metadata without selecting the old body.
+- Focused unchanged-code check, named risk: measuring consumption freshness could conceal an old/future grant. Inspected `LocalAuthenticationService.consume_in_uow` and `require_consumed_context_in_uow` at `apps/core/src/tuntun_core/services/auth/local.py:659-724`, plus its grant lifetime constant/issuance references at `:49,894-895`. The normal coordinator path rejects future/expired grants and issues them for 120 seconds; the writer also checks consumption age and exact consumed context.
+- Focused unchanged-code check, named risk: actor separation might leave draft and binding identities inconsistent. Inspected `ValidatedActionProposal.draft_matches_binding` at `packages/contracts/src/tuntun_contracts/actions.py:809-820`; it binds proposal/resource/action/parameters while deliberately not equating the child draft subject with guardian binding subject.
+- No independent verification of the implementation of the current-owner repository method was completed; the diff visibly invokes that method and the six-kind/owner-negative tests exercise it. No broad repository crawl was performed.
+
+### Assessment
+
+**Task quality:** Needs fixes.
+
+**Reasoning:** The production writer is carefully integrated and its main transaction has strong exact-authority and rollback coverage. The lower replacement helper still leaves the actual mutation target outside the checked proof, so this high-risk Task 1 boundary should not be approved until that mismatch is closed and verified.

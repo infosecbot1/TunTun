@@ -1,0 +1,51 @@
+{
+  "group": "Route14",
+  "command": "tuntun_entry_partial_sql_route14=$(mktemp -d /private/tmp/tuntun-entry-partial-sql-route14.XXXXXX) && PYTHONDONTWRITEBYTECODE=1 .venv/bin/python -c '\nimport os, signal, subprocess, sys\ndisk = os.statvfs(\".\")\nif disk.f_bavail * disk.f_frsize < 512 * 1024 * 1024:\n    raise SystemExit(\"insufficient scratch space: test not launched\")\ndef interrupted(signum, frame):\n    raise KeyboardInterrupt\nsignal.signal(signal.SIGTERM, interrupted)\nchild_env = dict(os.environ, TMPDIR=\"/private/tmp\", PYTHONDONTWRITEBYTECODE=\"1\")\nchild = subprocess.Popen(sys.argv[1:], start_new_session=True, env=child_env)\ntry:\n    result = child.wait(timeout=180)\nexcept BaseException:\n    try:\n        os.killpg(child.pid, signal.SIGKILL)\n    except ProcessLookupError:\n        pass\n    child.wait(timeout=10)\n    raise\nraise SystemExit(result)\n'  .venv/bin/python -B -m pytest -q --tb=short -p no:cacheprovider --basetemp=\"$tuntun_entry_partial_sql_route14\" 'tests/integration/search/test_search_owned_route_empty_released.py' 'tests/integration/search/test_search_route_persistence.py'",
+  "nodes": [
+    "tests/integration/search/test_search_owned_route_empty_released.py::test_owned_empty_route_is_read_only_and_fully_released[never_started]",
+    "tests/integration/search/test_search_owned_route_empty_released.py::test_owned_empty_route_is_read_only_and_fully_released[rolled_back_start]",
+    "tests/integration/search/test_search_owned_route_empty_released.py::test_owned_empty_route_is_read_only_and_fully_released[deciding]",
+    "tests/integration/search/test_search_owned_route_empty_released.py::test_owned_already_released_unsent_route_removes_only_owned_sources[False]",
+    "tests/integration/search/test_search_owned_route_empty_released.py::test_owned_already_released_unsent_route_removes_only_owned_sources[True]",
+    "tests/integration/search/test_search_owned_route_empty_released.py::test_owned_no_cursor_orphan_receipt_rejects_empty_capture[never_started]",
+    "tests/integration/search/test_search_owned_route_empty_released.py::test_owned_no_cursor_orphan_receipt_rejects_empty_capture[rolled_back_start]",
+    "tests/integration/search/test_search_route_persistence.py::test_route_attempt_survives_read_reopen_and_drives_real_consume",
+    "tests/integration/search/test_search_route_persistence.py::test_turn_lifecycle_releases_real_unsent_route_and_preserves_status_integrity[False]",
+    "tests/integration/search/test_search_route_persistence.py::test_turn_lifecycle_releases_real_unsent_route_and_preserves_status_integrity[True]",
+    "tests/integration/search/test_search_route_persistence.py::test_turn_lifecycle_reconciles_real_in_flight_route_without_unsent_release",
+    "tests/integration/search/test_search_route_persistence.py::test_persist_rejects_route_budget_attempt_mismatch",
+    "tests/integration/search/test_search_route_persistence.py::test_consume_rejects_invalid_time_before_real_mutation[naive]",
+    "tests/integration/search/test_search_route_persistence.py::test_consume_rejects_invalid_time_before_real_mutation[expired]"
+  ],
+  "manifest": "dd7d6c7fb3e8b0aa3473df76e54dd8a538baaec9ce9ded35f4248aa1297c64e0",
+  "raw": [
+    {
+      "chunk_id": "14471f",
+      "wall_time_seconds": 1.000792167,
+      "session_id": 50495,
+      "original_token_count": 0,
+      "output": ""
+    },
+    {
+      "chunk_id": "ca7ea3",
+      "wall_time_seconds": 5.001192791,
+      "session_id": 50495,
+      "original_token_count": 1,
+      "output": "...."
+    },
+    {
+      "chunk_id": "29b335",
+      "wall_time_seconds": 5.001741667,
+      "session_id": 50495,
+      "original_token_count": 2,
+      "output": "....."
+    },
+    {
+      "chunk_id": "35acdb",
+      "wall_time_seconds": 0.000009875,
+      "exit_code": 0,
+      "original_token_count": 206,
+      "output": ".....                                                           [100%]\n=============================== warnings summary ===============================\n.venv/lib/python3.12/site-packages/langgraph/checkpoint/base/__init__.py:17\n  /Users/smishra9/Applications/funProj/Projec_TunTun/Project_TunTun/.worktrees/live-cloud-production-composition/.venv/lib/python3.12/site-packages/langgraph/checkpoint/base/__init__.py:17: LangChainPendingDeprecationWarning: The default value of `allowed_objects` will change in a future version. Pass an explicit value (e.g., allowed_objects='messages' or allowed_objects='core') to suppress this warning.\n    from langgraph.checkpoint.serde.jsonplus import JsonPlusSerializer\n\n-- Docs: https://docs.pytest.org/en/stable/how-to/capture-warnings.html\n14 passed, 1 warning in 67.14s (0:01:07)\n"
+    }
+  ]
+}

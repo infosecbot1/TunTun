@@ -1,0 +1,12 @@
+{
+  "apps/core/src/tuntun_core/services/auth/owner_recovery_epoch.py": "315b065a733810710385cc90945034d607406446d0f6103c68a40d1ea490bf8d",
+  "apps/core/src/tuntun_core/services/auth/owner_passkeys.py": "c5af5ab0114555d6bae6132d1d7425be68fafa451dc6f9ae09bfd0cd1218181e",
+  "apps/core/src/tuntun_core/services/auth/local_presence.py": "8c33209ad2283facd575229fa42ef62c67e67f2d92a1cc574ddcd50a200005f3",
+  "tests/integration/storage/test_owner_producer_epoch_fences.py": "7904183032316c1b1842de8512078bfc62dd7cc295b4619a070b94870b29f75f",
+  "tests/unit/auth/test_owner_recovery_epoch.py": "166be4fbce61827ce34d63559823d9c274f9058228d6971189ff19a1c66f4d21",
+  "tests/unit/auth/test_login_options_authority.py": "373846b47fc5cf041057593b4ae269c3a529a0f459635c8c29530b16976dd6e3",
+  "tests/integration/storage/test_production_owner_passkeys.py": "be8ceb267c294e5901a4f9ab882cc492a1980d175d7040686e92cfd6ec6e0fa2",
+  "tests/security/test_local_presence.py": "c9842a8811f3cf21899e50dc506f15d9cc3f09f010cf5211c6d205c859cfbe0b",
+  "tests/security/test_recovery.py": "9722e61267749612c7e04d06387cb92d23c76171b5452ef07ed37092d73aa62c",
+  "tests/integration/storage/test_owner_recovery_runtime.py": "cc969008d98e32ba08ca1cea471de2dec82b46ff09be19b219bf8b250ffbb1b0"
+}

@@ -1,0 +1,9 @@
+3f31dd2849bcb0133b93df7c813d6a823cd40e40e5d9d97295d1f69387a3733e  .superpowers/sdd/owner-approval-memory-closure-before/tests/integration/memory/test_child_memory_consent_revocation.py
+bac5b65018491b3c436c329863dad9f9b7beac9003380ea73553b67c95103e32  .superpowers/sdd/owner-approval-memory-closure-before/tests/integration/data_lifecycle/test_export_delete.py
+8c4339a6a922c9988e955019c3bc30bedd94b45b31bf4b2c4154ad8b1b4a3676  .superpowers/sdd/owner-approval-memory-closure-before/tests/integration/storage/test_owner_overview_snapshots.py
+1d7c069a75e5dc3ad05948effa45d7ddd9cbda94d9e33f82b0fc5f0afb3cf8b5  .superpowers/sdd/owner-approval-memory-closure-before/apps/core/src/tuntun_core/services/identity/subject_revocation.py
+66264312cd08ede315db65d8240949a2b8d6fd14c83bc11feea7ac5b40bd3345  .superpowers/sdd/owner-approval-memory-closure-before/apps/core/src/tuntun_core/services/identity/revocation_handlers.py
+23e8ea4834696bc5dee3dd659d70928a85174928cbe9c05f1ad48367603d2ba4  .superpowers/sdd/owner-approval-memory-closure-before/apps/core/src/tuntun_core/adapters/sqlcipher/data_lifecycle.py
+2bd6d95e8c9480c6e111730240d839e04e4e9b327ea4064ad7881d8140b5852a  .superpowers/sdd/owner-approval-memory-closure-before/apps/core/src/tuntun_core/bootstrap/container.py
+9d69a3dbae50af2c9b0c54823e0bd62ba74deb6e399c1607f7fa20ea321f7c67  .superpowers/sdd/owner-approval-memory-closure-before/apps/core/src/tuntun_core/bootstrap/action_memory.py
+4411d38e8fba5c271649e5076b3e7ebf0005c01aa790756e399aa9db53fbaef3  .superpowers/sdd/owner-approval-memory-closure-before/tests/integration/memory/test_sql_memory.py

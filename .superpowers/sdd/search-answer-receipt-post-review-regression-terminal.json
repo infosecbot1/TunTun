@@ -1,0 +1,42 @@
+{
+  "nodes": [
+    "tests/integration/search/test_search_receipts.py::test_receipt_reopens_real_settlement_and_persists_only_commitments tests/integration/search/test_search_receipts.py::test_receipt_retry_is_idempotent_but_changed_result_conflicts tests/integration/search/test_search_receipts.py::test_receipt_rejects_forged_unknown_and_unsettled_routes tests/integration/search/test_search_receipts.py::test_receipt_rejects_expired_transient_excerpts tests/integration/search/test_search_receipts.py::test_receipt_enforces_decision_source_and_usage_evidence_bindings tests/integration/search/test_search_receipts.py::test_receipt_rejects_matching_forged_terminal_usage_evidence tests/integration/search/test_search_receipts.py::test_receipt_records_zero_source_limitation_without_private_bodies tests/integration/search/test_search_receipts.py::test_receipt_writer_has_no_caller_supplied_settlement_or_cost_seam",
+    "tests/integration/search/test_search_answer_capture_fixture.py tests/integration/search/test_search_answer_capture_fixture_faults.py"
+  ],
+  "raw": [
+    [
+      {
+        "chunk_id": "ef9426",
+        "wall_time_seconds": 1.001861833,
+        "session_id": 56417,
+        "original_token_count": 0,
+        "output": ""
+      },
+      {
+        "chunk_id": "bd2572",
+        "wall_time_seconds": 0.000007833,
+        "exit_code": 0,
+        "original_token_count": 303,
+        "output": "........                                                                 [100%]\n=============================== warnings summary ===============================\n.venv/lib/python3.12/site-packages/langgraph/checkpoint/base/__init__.py:17\n  /Users/smishra9/Applications/funProj/Projec_TunTun/Project_TunTun/.worktrees/live-cloud-production-composition/.venv/lib/python3.12/site-packages/langgraph/checkpoint/base/__init__.py:17: LangChainPendingDeprecationWarning: The default value of `allowed_objects` will change in a future version. Pass an explicit value (e.g., allowed_objects='messages' or allowed_objects='core') to suppress this warning.\n    from langgraph.checkpoint.serde.jsonplus import JsonPlusSerializer\n\n.venv/lib/python3.12/site-packages/_pytest/config/__init__.py:833\n  /Users/smishra9/Applications/funProj/Projec_TunTun/Project_TunTun/.worktrees/live-cloud-production-composition/.venv/lib/python3.12/site-packages/_pytest/config/__init__.py:833: PytestAssertRewriteWarning: Module already imported so cannot be rewritten; tests.fixtures.provider_routes\n    self.import_plugin(import_spec)\n\n-- Docs: https://docs.pytest.org/en/stable/how-to/capture-warnings.html\n8 passed, 2 warnings in 10.85s\n"
+      }
+    ],
+    [
+      {
+        "chunk_id": "477759",
+        "wall_time_seconds": 1.001381042,
+        "session_id": 41962,
+        "original_token_count": 0,
+        "output": ""
+      },
+      {
+        "chunk_id": "3e3fa0",
+        "wall_time_seconds": 0.00000275,
+        "exit_code": 0,
+        "original_token_count": 205,
+        "output": ".......                                                                  [100%]\n=============================== warnings summary ===============================\n.venv/lib/python3.12/site-packages/langgraph/checkpoint/base/__init__.py:17\n  /Users/smishra9/Applications/funProj/Projec_TunTun/Project_TunTun/.worktrees/live-cloud-production-composition/.venv/lib/python3.12/site-packages/langgraph/checkpoint/base/__init__.py:17: LangChainPendingDeprecationWarning: The default value of `allowed_objects` will change in a future version. Pass an explicit value (e.g., allowed_objects='messages' or allowed_objects='core') to suppress this warning.\n    from langgraph.checkpoint.serde.jsonplus import JsonPlusSerializer\n\n-- Docs: https://docs.pytest.org/en/stable/how-to/capture-warnings.html\n7 passed, 1 warning in 13.29s\n"
+      }
+    ]
+  ],
+  "answer_adapter_sha": "79164d73008a9effb946caa39e60608e6bbc9e6eac2f6f78dd5452cbfc8e94b2",
+  "positive_close_boundary": "Not included in these8 because already separately run2cases bothfailed at real pending-recovery/nativecleanup; not claimed fullreceiptGREEN."
+}

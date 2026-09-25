@@ -1,0 +1,30 @@
+[
+  {
+    "path": "apps/core/src/tuntun_core/adapters/openai/poc_voice.py",
+    "sha256": "6496e500cbb24bcc7ca8ccb9416e1bb0eaf2f14a0005d7aa456bc1a88cf6b92e"
+  },
+  {
+    "path": "apps/core/src/tuntun_core/adapters/reachy/production_ptt.py",
+    "sha256": "0914f8b58a49f1cbca8cea2afe0e0ebb53ff00a34671ca7058f70b78847c7c28"
+  },
+  {
+    "path": "apps/core/src/tuntun_core/services/poc/live_voice_turn.py",
+    "sha256": "4e7a1bf2b45bbd02704f060350bf739ff59e7171254dedbb8b7647b2d6ef6e8e"
+  },
+  {
+    "path": "apps/core/src/tuntun_core/bootstrap/live_voice.py",
+    "sha256": "7c1bd1ca6f88a2bcc0c6da87151b2e2466d6b7f6694fead56d0ed7a0e3849426"
+  },
+  {
+    "path": "tests/unit/poc/test_openai_poc_voice.py",
+    "sha256": "598a35f17442414a66d63ffc23eb7c2d9cc06f6bba1f26b6884f920be194a48d"
+  },
+  {
+    "path": "tests/integration/test_live_voice_sql_sessions.py",
+    "sha256": "1080b96c7a97c0b20ae9b6ba39591368e9436aac31aa227ed5b50cd9ccc4edb9"
+  },
+  {
+    "path": "tests/integration/test_installed_guest_ptt_offline.py",
+    "sha256": "2fc5fde109805e7c34105555ee7de747b8c63f4aa11dd79f31732d15f248b453"
+  }
+]

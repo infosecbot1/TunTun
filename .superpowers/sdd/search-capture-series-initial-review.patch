@@ -1,0 +1,610 @@
+diff --git a/.superpowers/sdd/capture-series-before/search_subject_capture.py b/tests/fixtures/search_subject_capture.py
+index a6b7739..95f4757 100644
+--- a/.superpowers/sdd/capture-series-before/search_subject_capture.py
++++ b/tests/fixtures/search_subject_capture.py
+@@ -550,3 +550,364 @@ async def existing_search_subject_capture(
+         raise
+     finally:
+         await close_search_subject_capture(capture, record=capture.record, primary=primary)
++
++
++@dataclass(eq=False)
++class SearchCaptureTurn:
++    admission: SessionAdmission
++    setup_originals: list = field(default_factory=list)
++    adult: Profile | None = None
++    context: ProviderTurnContext | None = None
++    subject: SearchSubjectSnapshot | None = None
++    record: _Record | None = None
++    opened: bool = False
++    body_released: bool = False
++    session_finished: bool = False
++    finish_task: asyncio.Task[None] | None = None
++    setup_error: BaseException | None = None
++    cleanup_errors: list[BaseException] = field(default_factory=list)
++    identity_calls: int = 0
++    projection_calls: int = 0
++
++
++_CAPTURE_SERIES_CUSTODY: list[SearchCaptureSeries] = []
++
++
++class _SeriesIdentity:
++    def __init__(self, series):
++        self.series = series
++
++    async def require_current_for_turn(self, turn_id):
++        turn = self.series._selected_turn()
++        assert turn.admission.turn_id == turn_id and turn.adult is not None
++        turn.identity_calls += 1
++        return IdentityDecision(
++            status=IdentityStatus.VERIFIED,
++            subject_id=turn.adult.id,
++            reason_code="synthetic-upstream-identity-for-sql-capture-fixture",
++            expires_at=self.series.clock.now() + timedelta(minutes=5),
++        )
++
++
++class _SeriesProfiles:
++    def __init__(self, series):
++        self.series = series
++
++    async def get_persona_projection(self, household_id, subject_id, observed_at):
++        turn = self.series._selected_turn()
++        assert turn.adult is not None
++        reader = _NeutralProfiles(
++            self.series.database.factory,
++            self.series.keys,
++            turn.setup_originals,
++            turn.adult,
++        )
++        result = await reader.get_persona_projection(household_id, subject_id, observed_at)
++        assert reader.calls == 1
++        turn.projection_calls += 1
++        return result
++
++
++async def _finish_series_turn(series, turn):
++    assert await series.sessions.finish(turn.admission.turn_id)
++    if not turn.admission.one_turn_context:
++        assert await series.sessions.end_context_session(turn.admission.context_session_id)
++    assert series.sessions.active is None
++    assert series.sessions.inflight_operation_count == 0
++
++
++class SearchCaptureSeries:
++    def __init__(self, *, database, clock, bridge, tracker, originals):
++        assert type(database.factory) is AsyncUnitOfWorkFactory
++        assert type(bridge) is _SearchStatusBridge and bridge.clock is clock
++        assert type(tracker) is PrivacyOperationTracker
++        assert bridge._slot is None and bridge._subject_preparation is None
++        assert bridge._subject_source is None
++        self.database, self.clock, self.bridge = database, clock, bridge
++        self.tracker, self.originals = tracker, originals
++        self.turns: list[SearchCaptureTurn] = []
++        self.current: SearchCaptureTurn | None = None
++        self.closed = False
++        self.keys = task1_test_identity_keys()
++        privacy = tracker.authority
++        if privacy is None:
++            privacy = PrivacyAuthorityStore(bridge.process_epoch)
++            privacy.reopen_after_verified_owner(privacy.observe_closed_for_verified_owner())
++        else:
++            assert type(privacy) is PrivacyAuthorityStore
++            assert privacy.state_snapshot().process_epoch == bridge.process_epoch
++            privacy.require_open()
++        self.source_privacy = privacy
++        self.sessions = SessionManager(
++            TurnCoordinator(
++                _Budget(),
++                _Reachy(),
++                clock,
++                privacy_authority=tracker.authority,
++                operations=tracker,
++            )
++        )
++        self.identity, self.profiles = _SeriesIdentity(self), _SeriesProfiles(self)
++        _CAPTURE_SERIES_CUSTODY.append(self)
++        try:
++            self.source = _ProductionSearchTurnAuthorityProvider(
++                sessions=self.sessions,
++                identity=self.identity,
++                profiles=self.profiles,
++                uow_factory=database.factory,
++                privacy_authority=privacy,
++                consent_evidence=_UnusedSourceConsent(),
++                clock=clock,
++                status=bridge,
++            )
++            bridge._configure_subject_source(self.source)
++            self.provider = PersonalizedTurnContextProvider(
++                self.sessions,
++                self.identity,
++                self.profiles,
++                SessionLanguageRegistry(),
++                ContextBuilder(PersonaBuilder.from_directory(Path("prompts"))),
++                clock,
++                search_subjects=self.source,
++            )
++            self.sessions.register_session_ended_handler(self.provider.on_session_ended)
++        except BaseException as error:
++            database.additional_cleanup_errors.append(error)
++            raise
++
++    def _require_turn(self, turn):
++        if (
++            self.closed
++            or type(turn) is not SearchCaptureTurn
++            or not any(item is turn for item in self.turns)
++            or self.current is not turn
++            or turn.session_finished
++        ):
++            raise RuntimeError("search_capture_series_wrong_or_closed_turn")
++
++    def _selected_turn(self):
++        turn = self.current
++        self._require_turn(turn)
++        assert turn is not None and turn.opened
++        assert self.sessions.active is turn.admission
++        return turn
++
++    def _require_originals_drained(self):
++        factory = self.database.factory
++        if (
++            factory.terminal_cleanup_quarantined
++            or factory._active_owner is not None
++            or factory._transaction_lock.locked()
++            or any(not original.terminal_release_complete for original in self.originals)
++            or any(
++                not original.terminal_release_complete
++                for turn in self.turns
++                for original in turn.setup_originals
++            )
++        ):
++            raise RuntimeError("search_capture_fixture_original_pending")
++
++    async def open_turn(self, admission):
++        if self.closed:
++            raise RuntimeError("search_capture_series_closed")
++        if len(self.turns) >= 5:
++            raise RuntimeError("search_capture_series_turn_limit")
++        if self.database.additional_cleanup_errors:
++            raise RuntimeError("search_capture_series_cleanup_held")
++        assert type(admission) is SessionAdmission
++        assert not admission.one_turn_context or admission.context_session_id == admission.turn_id
++        if self.current is not None and not self.current.session_finished:
++            raise RuntimeError("search_capture_series_turn_open")
++        assert self.sessions.active is None
++        assert all(
++            old.admission.turn_id != admission.turn_id
++            and old.admission.context_session_id != admission.context_session_id
++            for old in self.turns
++        )
++        self._require_originals_drained()
++        turn = SearchCaptureTurn(admission)
++        self.turns.append(turn)
++        self.current = turn
++        try:
++            async with asyncio.timeout(10):
++                now, subject_id = self.clock.now(), uuid4()
++                crypto = ProfileCrypto(self.keys.profile.root_key, key_id=self.keys.profile.key_id)
++                turn.adult = Profile(
++                    id=subject_id,
++                    household_id=admission.household_id,
++                    guardian_id=None,
++                    guardian_generation=0,
++                    profile_class=ProfileClass.ADULT,
++                    encrypted_display_label=crypto.seal_display_label(
++                        admission.household_id, subject_id, 1, "Synthetic search adult"
++                    ),
++                    encrypted_persona_traits=None,
++                    current_consent_receipt_ids=(),
++                    active=True,
++                    authority_generation=1,
++                    version=1,
++                    next_reenrollment_reminder_at=None,
++                    created_at=now,
++                    updated_at=now,
++                    revoked_at=None,
++                )
++                original = self.database.factory()
++                turn.setup_originals.append(original)
++                async with original:
++
++                    def ensure_household(tx):
++                        present = tx.exec_driver_sql(
++                            "SELECT id FROM households WHERE id=?",
++                            (str(admission.household_id),),
++                        ).scalar_one_or_none()
++                        if present is None:
++                            assert (
++                                tx.exec_driver_sql(
++                                    "INSERT INTO households("
++                                    "id,display_label_ciphertext,timezone,created_at)"
++                                    " VALUES(?,?,?,?)",
++                                    (
++                                        str(admission.household_id),
++                                        b"synthetic-household-label",
++                                        "Asia/Singapore",
++                                        utc_storage(now),
++                                    ),
++                                ).rowcount
++                                == 1
++                            )
++                        else:
++                            assert present == str(admission.household_id)
++
++                    await original.run_sync(ensure_household)
++                    repository = SqlProfileRepository(
++                        original, PrivateCommitmentService(self.keys.audit_payload)
++                    )
++                    await repository.insert(turn.adult)
++                    assert (
++                        await repository.get_scoped(turn.adult.household_id, turn.adult.id)
++                        == turn.adult
++                    )
++                    await original.commit()
++                assert original.terminal_release_complete
++                assert original.transaction_outcome.state == "committed"
++                opened = await self.sessions.open(
++                    admission.household_id,
++                    admission.turn_id,
++                    context_session_id=None
++                    if admission.one_turn_context
++                    else admission.context_session_id,
++                )
++                assert opened == admission
++                turn.admission = opened
++                turn.opened = True
++                return turn
++        except BaseException as error:
++            turn.setup_error = error
++            self.database.additional_cleanup_errors.append(error)
++            raise
++
++    async def prepare_context(self, turn):
++        self._require_turn(turn)
++        assert turn.opened and self.sessions.active is turn.admission
++        if turn.setup_error is not None or turn.context is not None or turn.record is not None:
++            raise RuntimeError("search_capture_series_context_unavailable")
++        self._require_originals_drained()
++        # Expected predecessor refusal occurs before SQL or context preparation.
++        # No fixture error is recorded for this intentional ordering denial.
++        slot = self.bridge._slot
++        if slot is not None and (
++            not slot.retired
++            or slot.route_removal is not None
++            or (slot.attempt is not None and slot.attempt.original is not None)
++        ):
++            raise PermissionError("search_capture_series_predecessor_pending")
++        assert self.bridge._subject_source is self.source
++        try:
++            async with asyncio.timeout(10):
++                context = await self.provider.prepare(
++                    turn.admission.turn_id, TranscribedTurn("Synthetic fixture query", "en")
++                )
++                subject = self.bridge._subject_for_context(turn.admission.turn_id, context)
++                assert turn.adult is not None and subject is not None
++                assert subject.subject_id == turn.adult.id
++                assert subject.subject_authority_generation == turn.adult.authority_generation
++                assert subject.profile_class is ProfileClass.ADULT
++                assert subject.household_id == turn.admission.household_id
++                assert subject.context_session_id == turn.admission.context_session_id
++                assert turn.identity_calls == turn.projection_calls == 1
++                assert all(old.context is not context for old in self.turns if old is not turn)
++                turn.context, turn.subject = context, subject
++                return context
++        except BaseException as error:
++            turn.setup_error = error
++            self.database.additional_cleanup_errors.append(error)
++            raise
++
++    async def finish_turn(self, turn, *, record, primary=None):
++        # Caller misuse is rejected without modifying another turn's custody.
++        self._require_turn(turn)
++        try:
++            if not turn.opened or turn.setup_error is not None:
++                raise RuntimeError("search_capture_fixture_setup_unproven")
++            assert record is turn.record
++            self._require_originals_drained()
++            if record is not None:
++                assert record.admission == turn.admission
++                slot = record.status
++                if slot is not None and (
++                    slot.route_removal is not None
++                    or (slot.attempt is not None and slot.attempt.original is not None)
++                ):
++                    raise RuntimeError("search_capture_fixture_status_original_pending")
++            if not turn.body_released:
++                self.provider.on_turn_ended(turn.admission.turn_id)
++                if record is not None and record.lease is not None:
++                    record.lease.finish_body()
++                turn.body_released = True
++            if turn.finish_task is None:
++                coroutine = _finish_series_turn(self, turn)
++                try:
++                    turn.finish_task = asyncio.create_task(coroutine)
++                except BaseException:
++                    with suppress(BaseException):
++                        coroutine.close()
++                    raise
++                self.database.additional_cleanup_tasks.append(turn.finish_task)
++            done, _ = await asyncio.wait({turn.finish_task}, timeout=10)
++            if turn.finish_task not in done:
++                raise RuntimeError("search_capture_fixture_finish_pending")
++            turn.finish_task.result()
++            turn.session_finished = True
++        except BaseException as error:
++            turn.cleanup_errors.append(error)
++            self.database.additional_cleanup_errors.append(error)
++            if primary is None:
++                raise
++            with suppress(BaseException):
++                BaseException.add_note(
++                    primary, f"Search capture series custody retained: {type(error).__name__}"
++                )
++
++    async def close(self, primary=None):
++        if self.closed:
++            return
++        turn = self.current
++        if turn is not None and not turn.session_finished:
++            await self.finish_turn(turn, record=turn.record, primary=primary)
++        if self.database.additional_cleanup_errors:
++            if primary is None:
++                raise RuntimeError("search_capture_series_cleanup_held")
++            with suppress(BaseException):
++                BaseException.add_note(primary, "Search capture series roots remain held.")
++            return
++        assert all(
++            item.session_finished
++            and item.finish_task is not None
++            and item.finish_task.done()
++            and not item.finish_task.cancelled()
++            and item.finish_task.exception() is None
++            for item in self.turns
++        )
++        assert self.sessions.active is None and self.sessions.inflight_operation_count == 0
++        self.closed = True
++        _CAPTURE_SERIES_CUSTODY.remove(self)
+
+diff --git a/tests/integration/search/test_search_capture_series_fixture.py b/tests/integration/search/test_search_capture_series_fixture.py
+new file mode 100644
+index 0000000..2f03a5c
+--- /dev/null
++++ b/tests/integration/search/test_search_capture_series_fixture.py
+@@ -0,0 +1,234 @@
++"""Qualify bounded multi-turn subject capture before receipt activation."""
++
++from __future__ import annotations
++
++import sys
++from uuid import uuid4
++
++import pytest
++from tuntun_core.adapters.sqlcipher.async_unit_of_work import AsyncUnitOfWorkFactory
++from tuntun_core.bootstrap.container import _ProductionSearchTurnAuthorityProvider
++from tuntun_core.bootstrap.search_process_binding import _SearchProcessBinding
++from tuntun_core.domain.profile import ProfileClass
++from tuntun_core.services.personalized_turn_context import ProviderTurnContext
++from tuntun_core.services.privacy.operation_lifetime import PrivacyOperationTracker
++from tuntun_core.services.search.status_writes import _SearchStatusBridge
++from tuntun_core.services.sessions.manager import SessionAdmission, SessionManager
++from tuntun_testing.fake_clock import FakeClock  # type: ignore[import-untyped]
++
++from tests.fixtures import search_subject_capture as capture_fixture
++from tests.integration.search.test_search_status_budget_writes import (
++    _snapshot,
++    database,
++    route_clock,
++)
++
++__all__ = ["database", "route_clock"]
++pytestmark = pytest.mark.asyncio
++
++
++async def test_series_five_actual_capture_turns_share_roots_and_reject_sixth_before_sql(
++    database, route_clock
++):
++    series_api = getattr(capture_fixture, "SearchCaptureSeries", None)
++    assert callable(series_api), "SearchCaptureSeries API is required"
++    series_custody = getattr(capture_fixture, "_CAPTURE_SERIES_CUSTODY", None)
++    assert type(series_custody) is list, "SearchCaptureSeries custody is required"
++    assert type(route_clock) is FakeClock
++
++    bridge = _SearchStatusBridge(process_epoch=database.process_epoch, clock=route_clock)
++    process_binding = _SearchProcessBinding(
++        lease=database.process_lease,
++        factory=database.factory,
++        database=database.path,
++        epoch=database.process_epoch,
++    )
++    bridge._configure_process_binding(process_binding)
++    tracker = PrivacyOperationTracker(None)
++    operation_originals = []
++    custody_before = tuple(series_custody)
++    series = series_api(
++        database=database,
++        clock=route_clock,
++        bridge=bridge,
++        tracker=tracker,
++        originals=operation_originals,
++    )
++
++    assert tuple(series_custody) == (*custody_before, series)
++    assert series.database is database and series.clock is route_clock
++    assert series.bridge is bridge and series.tracker is tracker
++    assert type(series.sessions) is SessionManager
++    assert type(series.source) is _ProductionSearchTurnAuthorityProvider
++    assert series.source._sessions is series.sessions
++    assert series.source._uow_factory is database.factory
++    assert series.source._status is bridge
++    assert series.source._context_producer is series.provider
++    assert series.provider._sessions is series.sessions
++    assert series.provider._search_subjects is series.source
++    assert series.sessions._coordinator.operations is tracker
++    assert bridge._subject_source is series.source
++    assert bridge._process_binding is process_binding
++    assert process_binding._lease is database.process_lease
++    assert process_binding._factory is database.factory
++    assert process_binding._database == database.path
++    assert process_binding._epoch == database.process_epoch
++    assert database.factory._engine is database.engine
++    engine, pool = database.engine, database.engine.pool
++    sessions, provider, source = series.sessions, series.provider, series.source
++
++    def require_stable_capture_roots():
++        assert series.sessions is sessions
++        assert series.provider is provider
++        assert series.source is source
++        assert bridge._subject_source is source
++        assert source._sessions is sessions and source._context_producer is provider
++        assert provider._sessions is sessions and provider._search_subjects is source
++
++    finished_turns = []
++    primary = None
++    try:
++        for _ in range(5):
++            admission = SessionAdmission(
++                household_id=uuid4(),
++                turn_id=uuid4(),
++                context_session_id=uuid4(),
++                one_turn_context=False,
++            )
++            turn = await series.open_turn(admission)
++            assert turn.admission == admission and series.current is turn
++            assert series.sessions.active is turn.admission
++            require_stable_capture_roots()
++            assert series.sessions is series.source._sessions
++            assert series.provider._sessions is series.sessions
++            assert series.source._context_producer is series.provider
++            assert series.tracker is tracker
++            assert series.database.factory is database.factory
++            assert database.factory._engine is engine
++            assert database.engine is engine and database.engine.pool is pool
++            assert database.process_lease is process_binding._lease
++            assert bridge.process_epoch == process_binding._epoch == database.process_epoch
++
++            context = await series.prepare_context(turn)
++            require_stable_capture_roots()
++            assert type(context) is ProviderTurnContext and turn.context is context
++            assert turn.adult is not None and turn.adult.profile_class is ProfileClass.ADULT
++            assert turn.subject is not None and turn.subject.subject_id == turn.adult.id
++            assert turn.subject.household_id == admission.household_id
++            assert turn.subject.turn_id == admission.turn_id
++            assert turn.subject.context_session_id == admission.context_session_id
++            assert turn.subject.subject_authority_generation == turn.adult.authority_generation
++            assert turn.subject.profile_class is ProfileClass.ADULT
++            assert turn.identity_calls == turn.projection_calls == 1
++            assert bridge._subject_for_context(admission.turn_id, context) is turn.subject
++            assert turn.record is None and bridge._slot is None
++
++            await series.finish_turn(turn, record=None)
++            require_stable_capture_roots()
++            assert turn.session_finished and turn.body_released
++            assert turn.finish_task is not None and turn.finish_task.done()
++            assert not turn.finish_task.cancelled()
++            assert turn.finish_task.exception() is None and turn.finish_task.result() is None
++            assert any(
++                retained is turn.finish_task for retained in database.additional_cleanup_tasks
++            )
++            assert series.sessions.active is None
++            assert series.sessions.inflight_operation_count == 0
++            assert bridge._subject_preparation is None and bridge._slot is None
++            with pytest.raises(RuntimeError, match="^operation_unknown_turn$"):
++                tracker.require_active_turn(
++                    household_id=admission.household_id,
++                    turn_id=admission.turn_id,
++                )
++            finished_turns.append(turn)
++
++        assert len({turn.adult.id for turn in finished_turns}) == 5
++        assert len({id(turn.context) for turn in finished_turns}) == 5
++        assert len({id(turn.subject) for turn in finished_turns}) == 5
++        assert len({turn.admission.turn_id for turn in finished_turns}) == 5
++        assert len({turn.admission.context_session_id for turn in finished_turns}) == 5
++        assert all(turn.record is None for turn in finished_turns)
++        assert operation_originals == []
++
++        before_sixth_sql = await _snapshot(database)
++        before_sixth_tables = dict(before_sixth_sql)
++        expected_generations = {
++            (str(turn.adult.id), str(turn.adult.household_id)): turn.adult.authority_generation
++            for turn in finished_turns
++        }
++        assert {
++            (row[0], row[1]): row[9] for row in before_sixth_tables["subjects"]
++        } == expected_generations
++        assert before_sixth_tables["search_status_current"] == ()
++        assert before_sixth_tables["search_status_route_index"] == ()
++        assert before_sixth_tables["search_operation_subject_bindings"] == ()
++
++        turns_before = tuple(series.turns)
++        setup_originals_before = tuple(tuple(turn.setup_originals) for turn in series.turns)
++        cleanup_tasks_before = tuple(database.additional_cleanup_tasks)
++        sixth = SessionAdmission(
++            household_id=uuid4(),
++            turn_id=uuid4(),
++            context_session_id=uuid4(),
++            one_turn_context=False,
++        )
++        allocations, admissions = [], []
++        make_original, open_session = AsyncUnitOfWorkFactory.__call__, SessionManager.open
++
++        def observe_allocation(factory, *args, **kwargs):
++            if factory is database.factory:
++                allocations.append(factory)
++            return make_original(factory, *args, **kwargs)
++
++        async def observe_admission(manager, *args, **kwargs):
++            if manager is sessions:
++                admissions.append(manager)
++            return await open_session(manager, *args, **kwargs)
++
++        with pytest.MonkeyPatch.context() as patch:
++            patch.setattr(AsyncUnitOfWorkFactory, "__call__", observe_allocation)
++            patch.setattr(SessionManager, "open", observe_admission)
++            with pytest.raises(RuntimeError, match="^search_capture_series_turn_limit$"):
++                await series.open_turn(sixth)
++        assert allocations == admissions == []
++        require_stable_capture_roots()
++
++        assert tuple(series.turns) == turns_before
++        assert tuple(tuple(turn.setup_originals) for turn in series.turns) == (
++            setup_originals_before
++        )
++        assert tuple(database.additional_cleanup_tasks) == cleanup_tasks_before
++        assert series.sessions.active is None
++        with pytest.raises(RuntimeError, match="^operation_unknown_turn$"):
++            tracker.require_active_turn(
++                household_id=sixth.household_id,
++                turn_id=sixth.turn_id,
++            )
++        assert database.factory._active_owner is None
++        assert not database.factory._transaction_lock.locked()
++        assert not database.factory.terminal_cleanup_quarantined
++        assert await _snapshot(database) == before_sixth_sql
++        database.process_lease.require_held()
++    except BaseException:
++        primary = sys.exception()
++        raise
++    finally:
++        await series.close(primary=primary)
++
++    assert series.closed and tuple(series_custody) == custody_before
++    assert database.additional_cleanup_errors == []
++    # These are retained manager-lifetime tasks; no handoff/status owner existed.
++    assert tuple(database.additional_cleanup_tasks) == tuple(
++        turn.finish_task for turn in finished_turns
++    )
++    assert all(
++        task is not None
++        and task.done()
++        and not task.cancelled()
++        and task.exception() is None
++        and task.result() is None
++        for task in database.additional_cleanup_tasks
++    )
++    assert bridge._slot is None and bridge._subject_preparation is None
++    assert operation_originals == []
++    database.process_lease.require_held()

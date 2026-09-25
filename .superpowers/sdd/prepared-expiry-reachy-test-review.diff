@@ -1,0 +1,97 @@
+diff --git a/tests/integration/reachy/test_production_composition.py b/tests/integration/reachy/test_production_composition.py
+index 1833601..4a105ee 100644
+--- a/tests/integration/reachy/test_production_composition.py
++++ b/tests/integration/reachy/test_production_composition.py
+@@ -960,27 +960,25 @@ async def test_production_reachy_lifecycle_owns_stop_loop_until_authority_withdr
+     )
+ 
+     await lifecycle.start()
+     await asyncio.wait_for(stop_loop.started.wait(), timeout=1)
+     await lifecycle.stop()
+ 
+     assert events.index("stop_loop.run") < events.index("budget.start")
+     assert events.index("stop_loop.cancelled") < events.index("current.withdraw_authority")
+     assert events.index("stop_loop.cancelled") < events.index("lease.release")
+ 
+ 
+ @pytest.mark.asyncio
+-async def test_production_reachy_lifecycle_fails_closed_when_stop_loop_dies_after_start() -> (
+-    None
+-):
++async def test_production_reachy_lifecycle_fails_closed_when_stop_loop_dies_after_start() -> None:
+     from tuntun_core.bootstrap.lifecycle import ProductionReachyLifecycle
+ 
+     events: list[str] = []
+     lease = _LifecycleProcessLease(events)
+     failure = RuntimeError("synthetic_stop_loop_failed")
+     stop_loop = _FailingLifecycleStopLoop(events, failure)
+     lifecycle = ProductionReachyLifecycle(
+         wss_server=_LifecycleWss(events),
+         current_session=_LifecycleCurrentSession(events),
+         disconnect_safety=_LifecycleSafety(events),
+         budget_lifecycle=_LifecycleBudget(events, lease),
+         process_lease=lease,
+@@ -997,27 +995,25 @@ async def test_production_reachy_lifecycle_fails_closed_when_stop_loop_dies_afte
+     await _await_lifecycle_not_stopping(lifecycle)
+ 
+     assert events.index("current.withdraw_readiness") < events.index("safety.close")
+     assert events.index("safety.close") < events.index("current.withdraw_authority")
+     assert events.index("wss.close") < events.index("current.withdraw_authority")
+     assert events[-2:] == ["budget.stop", "lease.release"]
+     with pytest.raises(RuntimeError, match="synthetic_stop_loop_failed") as raised:
+         await lifecycle.stop()
+     assert raised.value is failure
+ 
+ 
+ @pytest.mark.asyncio
+-async def test_production_reachy_lifecycle_normalizes_unexpected_stop_loop_cancellation() -> (
+-    None
+-):
++async def test_production_reachy_lifecycle_normalizes_unexpected_stop_loop_cancellation() -> None:
+     from tuntun_core.bootstrap.lifecycle import ProductionReachyLifecycle
+ 
+     events: list[str] = []
+     lease = _LifecycleProcessLease(events)
+     stop_loop = _CancellingLifecycleStopLoop(events)
+     lifecycle = ProductionReachyLifecycle(
+         wss_server=_LifecycleWss(events),
+         current_session=_LifecycleCurrentSession(events),
+         disconnect_safety=_LifecycleSafety(events),
+         budget_lifecycle=_LifecycleBudget(events, lease),
+         process_lease=lease,
+         session_ready_timeout=0.05,
+@@ -1471,29 +1467,32 @@ async def test_production_failed_start_unproven_close_surfaces_both_causes_and_b
+     try:
+         with pytest.raises(RuntimeError, match="reachy_production_start_failed") as raised:
+             await production.start()
+ 
+         assert _exception_tree_contains(
+             raised.value,
+             "reachy_authenticated_session_unavailable",
+         )
+         assert _exception_tree_contains(raised.value, "reachy_server_close_unproven")
+         assert production.reachy_wss_server._server is serve_factory.server
+         _assert_lease_held(lock_path)
+ 
++        with pytest.raises(RuntimeError, match="production_container_already_started"):
++            await production.start()
++        assert production.reachy_transport_lifecycle is not None
+         with pytest.raises(
+             RuntimeError,
+             match="reachy_production_lifecycle_cleanup_pending",
+         ):
+-            await production.start()
++            await production.reachy_transport_lifecycle.start()
+         assert len(serve_factory.calls) == 1
+ 
+         serve_factory.server.close_raises = False
+         await production.stop()
+         assert production.reachy_wss_server._server is None
+         _assert_lease_released(lock_path)
+     finally:
+         serve_factory.server.close_raises = False
+         if production.reachy_wss_server._server is not None:
+             with contextlib.suppress(BaseException):
+                 await production.stop()
+ 
+

@@ -1,0 +1,1182 @@
+# Review package: 22c1c5e..c5d8490
+
+## Commits
+c5d8490 feat: add ssh wake playback bridge
+
+## Files changed
+ .../sdd/ssh-wake-playback-bridge-report.md         |  59 ++
+ .../adapters/reachy/ssh_wake_playback.py           | 432 ++++++++++++++
+ tests/unit/poc/test_ssh_wake_playback.py           | 661 +++++++++++++++++++++
+ 3 files changed, 1152 insertions(+)
+
+## Diff
+diff --git a/.superpowers/sdd/ssh-wake-playback-bridge-report.md b/.superpowers/sdd/ssh-wake-playback-bridge-report.md
+new file mode 100644
+index 0000000..f338553
+--- /dev/null
++++ b/.superpowers/sdd/ssh-wake-playback-bridge-report.md
+@@ -0,0 +1,59 @@
++# SSH Wake Playback Bridge Implementation Report
++
++## Scope
++
++Implemented a Core-side playback-only SSH bridge for the dedicated
++`run_wake_playback` forced-command path.  The bridge binds the already-captured
++turn to the exact active deployment generation, validates both directions with
++`WakePlaybackDuplexGuard`, and supplies the existing `PttBridgePort` contract to
++the captured-turn supervisor.
++
++## TDD evidence
++
++The first focused test failed at collection because
++`tuntun_core.adapters.reachy.ssh_wake_playback` did not exist.  Subsequent RED
++tests exposed and drove repairs for:
++
++- a test process incorrectly presenting itself as already exited before
++  dispatch;
++- public close suppressing an SSH-process close failure;
++- an already-received incomplete receipt being skipped rather than negatively
++  acknowledged;
++- `close()` not fencing later sends synchronously at call time;
++- scalar fatal cleanup failures being hidden behind an ordinary stream error;
++- peer EOF being converted into a second bridge exception rather than the
++  transport's empty-read signal.
++
++## Implemented invariants
++
++- `connect()` requires exact UUID/value types, a positive captured handoff
++  generation, active `reachy_local` state, exact state-generation equality, and
++  the exact turn-bound ready response.
++- Dispatcher stdin stays open after `RUN_WAKE_PLAYBACK` and the subsequent
++  binary frames are validated with independent per-direction sequences.
++- Core capture/PTT frames and all Edge PCM fail closed.
++- A cancelled write after synchronous stdin admission resolves as committed and
++  immediately starts retained cleanup.
++- The first `close()` call synchronously fences future sends/receives and starts
++  one retained cleanup task; cancelled/repeated waiters cannot cancel it.
++- Existing complete or incomplete receipts are always acknowledged with the
++  matching boolean before process teardown.  `guard.finish()` preserves Edge
++  STOP/CANCEL/ERROR outcomes instead of rewriting them as completion.
++- Missing/malformed receipts, failed ACKs, failed process close, and poisoned
++  guards remain cleanup-incomplete.  A public close surfaces that state to the
++  supervisor.
++- Caller cancellation and scalar fatal errors retain precedence while ordinary
++  failures expose only `SshWakePlaybackBridgeError`.
++
++## Verification
++
++- `tests/unit/poc/test_ssh_wake_playback.py`: 17 tests collected and passed.
++- Bridge plus forced-dispatch contract: 25 passed.
++- Ruff check/format: passed.
++- Strict mypy for the new production module: passed.
++- Python project-venv compile: passed.
++- `git diff --check`: passed.
++
++No hardware, network, provider, Keychain, model, or `/opt` access was used.
++Physical SSH/Reachy behavior remains part of the later owner-attended POC
++qualification gate.
+diff --git a/apps/core/src/tuntun_core/adapters/reachy/ssh_wake_playback.py b/apps/core/src/tuntun_core/adapters/reachy/ssh_wake_playback.py
+new file mode 100644
+index 0000000..a1b6dbb
+--- /dev/null
++++ b/apps/core/src/tuntun_core/adapters/reachy/ssh_wake_playback.py
+@@ -0,0 +1,432 @@
++"""Playback-only bridge over a pinned Reachy forced-command SSH process."""
++
++from __future__ import annotations
++
++import asyncio
++import contextlib
++from collections.abc import Awaitable
++from uuid import UUID
++
++from tuntun_contracts.poc.framing import (
++    MAX_FEED_BYTES,
++    AckPayload,
++    ControlFrame,
++    ControlKind,
++    FrameDecoder,
++    FrameErrorCode,
++    FrameProtocolError,
++    PcmFrame,
++    PttControl,
++    PttErrorReason,
++    PttInputMode,
++    PttSafetyReceipt,
++    PttSessionOutcome,
++    SafetyPayload,
++    StreamDirection,
++    WakePlaybackDuplexGuard,
++    encode_control_frame,
++)
++from tuntun_core.services.poc.ports import PttSendCommit
++
++from .commissioning import (
++    ReachyA05CommissioningRepository,
++    ReachyA05StateExpectation,
++    ReachyA05StateStatus,
++)
++from .ssh_forced import (
++    DispatchVerb,
++    ProcessFactory,
++    SshBridgeError,
++    SshForcedCommandProcess,
++    SshStderrSummary,
++)
++
++WAKE_PLAYBACK_CLEANUP_SECONDS = 3.5
++
++
++class SshWakePlaybackBridgeError(PermissionError):
++    """Content-free wake-playback bridge failure."""
++
++    def __init__(self) -> None:
++        super().__init__("ssh-wake-playback-bridge-rejected")
++
++    def __repr__(self) -> str:
++        return "SshWakePlaybackBridgeError()"
++
++
++class SshWakePlaybackBridge:
++    """Validate a capture-free playback stream bound to one turn/generation."""
++
++    def __init__(
++        self,
++        *,
++        process: SshForcedCommandProcess,
++        turn_id: UUID,
++        expected_generation: int,
++    ) -> None:
++        if (
++            type(turn_id) is not UUID
++            or type(expected_generation) is not int
++            or expected_generation < 1
++        ):
++            raise SshWakePlaybackBridgeError()
++        self._process = process
++        self._turn_id = turn_id
++        self._expected_generation = expected_generation
++        self._guard = WakePlaybackDuplexGuard(turn_id=turn_id)
++        self._receive_decoder = FrameDecoder()
++        self._closed = False
++        self._cleanup_started = False
++        self._guard_poisoned = False
++        self._final_outcome: PttSessionOutcome | None = None
++        self._final_safety_receipt: PttSafetyReceipt | None = None
++        self._next_core_sequence = 0
++        self._next_edge_sequence = 0
++        self._now = 0.0
++        self._close_task: asyncio.Task[None] | None = None
++
++    @classmethod
++    async def connect(
++        cls,
++        repository: ReachyA05CommissioningRepository,
++        *,
++        turn_id: UUID,
++        operation_id: UUID,
++        expected_state_generation: int,
++        expectation: ReachyA05StateExpectation,
++        process_factory: ProcessFactory | None = None,
++    ) -> SshWakePlaybackBridge:
++        if (
++            type(repository) is not ReachyA05CommissioningRepository
++            or type(turn_id) is not UUID
++            or type(operation_id) is not UUID
++            or type(expected_state_generation) is not int
++            or expected_state_generation < 1
++            or type(expectation) is not ReachyA05StateExpectation
++            or (process_factory is not None and not callable(process_factory))
++        ):
++            raise SshWakePlaybackBridgeError()
++        process: SshForcedCommandProcess | None = None
++        try:
++            process = await SshForcedCommandProcess.spawn(
++                repository,
++                expectation=expectation,
++                process_factory=process_factory,
++            )
++            if (
++                process.target.status is not ReachyA05StateStatus.ACTIVE
++                or process.target.ptt_input_mode is not PttInputMode.REACHY_LOCAL
++                or process.target.state_generation != expected_state_generation
++            ):
++                raise SshWakePlaybackBridgeError()
++            bridge = cls(
++                process=process,
++                turn_id=turn_id,
++                expected_generation=expected_state_generation,
++            )
++            response = await process.dispatch(
++                DispatchVerb.RUN_WAKE_PLAYBACK,
++                operation_id=operation_id,
++                expected_generation=expected_state_generation,
++                payload={"turn_id": str(turn_id)},
++            )
++            if response.payload != {
++                "input_mode": PttInputMode.REACHY_LOCAL.value,
++                "ready": True,
++                "turn_id": str(turn_id),
++            }:
++                raise SshWakePlaybackBridgeError()
++            return bridge
++        except asyncio.CancelledError:
++            if process is not None:
++                await _close_process(process)
++            raise
++        except BaseException as error:
++            if process is not None:
++                await _close_process(process)
++            if not isinstance(error, Exception):
++                raise
++            raise SshWakePlaybackBridgeError() from None
++
++    @property
++    def final_outcome(self) -> PttSessionOutcome | None:
++        return self._final_outcome
++
++    @property
++    def final_safety_receipt(self) -> PttSafetyReceipt | None:
++        return self._final_safety_receipt
++
++    @property
++    def stderr_summary(self) -> SshStderrSummary:
++        return self._process.stderr_summary
++
++    async def send(self, frame: bytes, *, priority: bool = False) -> PttSendCommit:
++        if self._closed or type(priority) is not bool:
++            raise SshWakePlaybackBridgeError()
++        parsed: ControlFrame | PcmFrame | None = None
++        try:
++            parsed = _decode_one_frame(frame)
++            self._guard.accept(StreamDirection.CORE_TO_EDGE, parsed, now=self._tick())
++            self._next_core_sequence = max(self._next_core_sequence, parsed.sequence + 1)
++            await self._process.write(frame)
++            self._observe_committed_core_frame(parsed)
++            return PttSendCommit.COMMITTED
++        except asyncio.CancelledError as error:
++            if parsed is not None:
++                self._observe_committed_core_frame(parsed)
++            await self._fail_closed(primary_error=error)
++            return PttSendCommit.COMMITTED
++        except (SshWakePlaybackBridgeError, FrameProtocolError, SshBridgeError):
++            bridge_error = SshWakePlaybackBridgeError()
++            self._guard_poisoned = True
++            await self._fail_closed(primary_error=bridge_error)
++            raise bridge_error from None
++        except BaseException as error:
++            self._guard_poisoned = True
++            await self._fail_closed(primary_error=error)
++            if not isinstance(error, Exception):
++                raise
++            raise SshWakePlaybackBridgeError() from None
++
++    async def receive(self, max_bytes: int) -> bytes:
++        if self._closed:
++            raise SshWakePlaybackBridgeError()
++        try:
++            if type(max_bytes) is not int or not 1 <= max_bytes <= MAX_FEED_BYTES:
++                raise SshWakePlaybackBridgeError()
++            raw = await self._process.read(max_bytes)
++            if not raw:
++                await self._fail_closed(primary_error=SshWakePlaybackBridgeError())
++                return b""
++            frames = self._receive_decoder.feed(raw)
++            for frame in frames:
++                self._guard.accept(StreamDirection.EDGE_TO_CORE, frame, now=self._tick())
++                self._next_edge_sequence = max(self._next_edge_sequence, frame.sequence + 1)
++                if isinstance(frame, ControlFrame):
++                    self._observe_edge_control(frame.control)
++            return raw
++        except asyncio.CancelledError as error:
++            await self._fail_closed(primary_error=error)
++            raise
++        except (SshWakePlaybackBridgeError, FrameProtocolError, SshBridgeError):
++            bridge_error = SshWakePlaybackBridgeError()
++            self._guard_poisoned = True
++            await self._fail_closed(primary_error=bridge_error)
++            raise bridge_error from None
++        except BaseException as error:
++            self._guard_poisoned = True
++            await self._fail_closed(primary_error=error)
++            if not isinstance(error, Exception):
++                raise
++            raise SshWakePlaybackBridgeError() from None
++
++    def close(
++        self,
++        *,
++        reason: PttErrorReason = PttErrorReason.TURN_CANCELLED,
++    ) -> Awaitable[None]:
++        task = self._claim_close(reason=reason, primary_error=None)
++        return self._await_close(task)
++
++    @staticmethod
++    async def _await_close(task: asyncio.Task[None]) -> None:
++        await asyncio.shield(task)
++
++    async def _fail_closed(self, *, primary_error: BaseException | None = None) -> None:
++        task = self._claim_close(
++            reason=PttErrorReason.PROTOCOL_REJECTED,
++            primary_error=primary_error,
++        )
++        try:
++            await asyncio.shield(task)
++        except asyncio.CancelledError:
++            if primary_error is not None:
++                return
++            raise
++
++    def _claim_close(
++        self,
++        *,
++        reason: PttErrorReason,
++        primary_error: BaseException | None,
++    ) -> asyncio.Task[None]:
++        if self._close_task is None:
++            self._closed = True
++            operation = self._cleanup_and_close(reason, primary_error=primary_error)
++            try:
++                self._close_task = asyncio.create_task(
++                    operation,
++                    name="ssh-wake-playback-close",
++                )
++            except BaseException:
++                operation.close()
++                raise
++        return self._close_task
++
++    async def _cleanup_and_close(
++        self,
++        reason: PttErrorReason,
++        *,
++        primary_error: BaseException | None,
++    ) -> None:
++        local_error = primary_error
++        caller_cancelled = isinstance(primary_error, asyncio.CancelledError)
++        fatal_error = (
++            primary_error
++            if primary_error is not None and _is_scalar_fatal(primary_error)
++            else None
++        )
++        try:
++            await self._cleanup_protocol(reason)
++        except BaseException as error:
++            self._force_cleanup_incomplete()
++            if fatal_error is None and not caller_cancelled and _is_scalar_fatal(error):
++                fatal_error = error
++            if local_error is None:
++                local_error = error
++            else:
++                local_error.add_note("additional wake playback cleanup failure")
++        try:
++            await self._process.close()
++        except BaseException as error:
++            self._force_cleanup_incomplete()
++            if fatal_error is None and not caller_cancelled and _is_scalar_fatal(error):
++                fatal_error = error
++            if local_error is None:
++                local_error = error
++            else:
++                local_error.add_note("additional SSH process close failure")
++        if fatal_error is not None:
++            raise fatal_error
++        if local_error is not None and primary_error is None:
++            if not isinstance(local_error, Exception):
++                raise local_error
++            raise SshWakePlaybackBridgeError() from None
++        if primary_error is None and self._final_outcome is PttSessionOutcome.CLEANUP_INCOMPLETE:
++            raise SshWakePlaybackBridgeError() from None
++
++    def _force_cleanup_incomplete(self) -> None:
++        self._final_outcome = PttSessionOutcome.CLEANUP_INCOMPLETE
++
++    async def _cleanup_protocol(self, reason: PttErrorReason) -> None:
++        if self._final_outcome is not None:
++            return
++        if self._guard_poisoned:
++            self._force_cleanup_incomplete()
++            return
++        if not self._cleanup_started:
++            abort = encode_control_frame(
++                sequence=self._next_core_sequence,
++                control=PttControl.abort(self._turn_id, reason),
++            )
++            try:
++                parsed_abort = _decode_one_frame(abort)
++                self._guard.accept(
++                    StreamDirection.CORE_TO_EDGE,
++                    parsed_abort,
++                    now=self._tick(),
++                )
++                self._next_core_sequence += 1
++                self._cleanup_started = True
++                await self._process.write(abort)
++            except (SshBridgeError, FrameProtocolError):
++                self._force_cleanup_incomplete()
++                return
++        received_receipt = self._final_safety_receipt
++        if received_receipt is None:
++            try:
++                receipt = await asyncio.wait_for(
++                    self._read_until_receipt(),
++                    timeout=WAKE_PLAYBACK_CLEANUP_SECONDS,
++                )
++            except (TimeoutError, SshBridgeError, FrameProtocolError):
++                self._force_cleanup_incomplete()
++                return
++            if receipt is None:
++                self._force_cleanup_incomplete()
++                return
++            received_receipt = receipt.receipt
++        accepted = received_receipt.is_complete()
++        ack = encode_control_frame(
++            sequence=self._next_core_sequence,
++            control=PttControl.safety_ack(self._turn_id, accepted=accepted),
++        )
++        try:
++            parsed_ack = _decode_one_frame(ack)
++            self._guard.accept(StreamDirection.CORE_TO_EDGE, parsed_ack, now=self._tick())
++            self._next_core_sequence += 1
++            await self._process.write(ack)
++            self._observe_committed_core_frame(parsed_ack)
++        except (SshBridgeError, FrameProtocolError):
++            self._force_cleanup_incomplete()
++
++    async def _read_until_receipt(self) -> SafetyPayload | None:
++        while True:
++            raw = await self._process.read(MAX_FEED_BYTES)
++            if not raw:
++                return None
++            frames = self._receive_decoder.feed(raw)
++            for frame in frames:
++                self._guard.accept(StreamDirection.EDGE_TO_CORE, frame, now=self._tick())
++                self._next_edge_sequence = max(self._next_edge_sequence, frame.sequence + 1)
++                if isinstance(frame, ControlFrame):
++                    self._observe_edge_control(frame.control)
++                    if frame.control.kind is ControlKind.SAFETY_RECEIPT:
++                        if not isinstance(frame.control.payload, SafetyPayload):
++                            raise FrameProtocolError(FrameErrorCode.INVALID_CONTROL)
++                        return frame.control.payload
++
++    def _observe_edge_control(self, control: PttControl) -> None:
++        if control.kind in {
++            ControlKind.STOP,
++            ControlKind.CANCEL,
++            ControlKind.ERROR,
++            ControlKind.SAFETY_RECEIPT,
++        }:
++            self._cleanup_started = True
++        if control.kind is ControlKind.SAFETY_RECEIPT and isinstance(
++            control.payload, SafetyPayload
++        ):
++            self._final_safety_receipt = control.payload.receipt
++
++    def _observe_committed_core_frame(self, frame: ControlFrame | PcmFrame) -> None:
++        if not isinstance(frame, ControlFrame):
++            return
++        if frame.control.kind in {ControlKind.ABORT, ControlKind.ERROR}:
++            self._cleanup_started = True
++        if frame.control.kind is not ControlKind.SAFETY_ACK:
++            return
++        if not isinstance(frame.control.payload, AckPayload):
++            self._force_cleanup_incomplete()
++            return
++        try:
++            self._final_outcome = self._guard.finish()
++        except FrameProtocolError:
++            self._force_cleanup_incomplete()
++
++    def _tick(self) -> float:
++        self._now += 0.001
++        return self._now
++
++
++def _decode_one_frame(raw: bytes) -> ControlFrame | PcmFrame:
++    if type(raw) is not bytes:
++        raise SshWakePlaybackBridgeError()
++    decoder = FrameDecoder()
++    frames = decoder.feed(raw)
++    decoder.finish()
++    if len(frames) != 1:
++        raise SshWakePlaybackBridgeError()
++    return frames[0]
++
++
++async def _close_process(process: SshForcedCommandProcess) -> None:
++    with contextlib.suppress(Exception):
++        await process.close()
++
++
++def _is_scalar_fatal(error: BaseException) -> bool:
++    return not isinstance(error, (Exception, asyncio.CancelledError, BaseExceptionGroup))
++
++
++__all__ = ["SshWakePlaybackBridge", "SshWakePlaybackBridgeError"]
+diff --git a/tests/unit/poc/test_ssh_wake_playback.py b/tests/unit/poc/test_ssh_wake_playback.py
+new file mode 100644
+index 0000000..95e96a8
+--- /dev/null
++++ b/tests/unit/poc/test_ssh_wake_playback.py
+@@ -0,0 +1,661 @@
++from __future__ import annotations
++
++import asyncio
++from pathlib import Path
++from uuid import UUID
++
++import pytest
++from tuntun_contracts.poc.framing import (
++    MAX_FEED_BYTES,
++    TRANSPORT_AUDIO_FORMAT,
++    ControlFrame,
++    FrameDecoder,
++    PcmFrame,
++    PttControl,
++    PttInputMode,
++    PttSafetyReceipt,
++    PttSessionOutcome,
++    encode_control_frame,
++    encode_pcm_frame,
++)
++from tuntun_core.adapters.reachy.commissioning import (
++    ReachyA05CommissioningRepository,
++    ReachyA05CommissioningStateV1,
++    ReachyA05StateStatus,
++)
++from tuntun_core.adapters.reachy.ssh_forced import SshDispatcherResponse
++from tuntun_core.adapters.reachy.ssh_wake_playback import (
++    SshWakePlaybackBridge,
++    SshWakePlaybackBridgeError,
++)
++from tuntun_core.services.poc.ports import PttSendCommit
++
++from tests.fixtures.reachy_a05_commissioning import (
++    private_repository,
++    publish_state_with_status,
++    valid_expectation,
++)
++
++TURN_ID = UUID("69000000-0000-4000-8000-abcdef000001")
++OPERATION_ID = UUID("69000000-0000-4000-8000-abcdef000002")
++
++
++def _active_repository(
++    tmp_path: Path,
++) -> tuple[ReachyA05CommissioningRepository, ReachyA05CommissioningStateV1]:
++    repository = private_repository(tmp_path)
++    state = publish_state_with_status(repository, ReachyA05StateStatus.ACTIVE)
++    return repository, state
++
++
++def _complete_receipt() -> PttSafetyReceipt:
++    return PttSafetyReceipt(
++        turn_id=TURN_ID,
++        new_capture_rejected=True,
++        recording_stopped=True,
++        playback_stopped=True,
++        motion_stopped=True,
++        audio_reactive_disabled=True,
++        owned_buffers_cleared=True,
++    )
++
++
++class _DuplexProcess:
++    def __init__(self, inbound: list[bytes]) -> None:
++        self.inbound = list(inbound)
++        self.writes: list[bytes] = []
++        self.closed = 0
++
++    async def write(self, data: bytes) -> None:
++        self.writes.append(data)
++
++    async def read(self, max_bytes: int) -> bytes:
++        assert 1 <= max_bytes <= MAX_FEED_BYTES
++        if not self.inbound:
++            return b""
++        return self.inbound.pop(0)
++
++    async def close(self) -> None:
++        self.closed += 1
++
++
++class _CloseFailingProcess(_DuplexProcess):
++    async def close(self) -> None:
++        self.closed += 1
++        raise RuntimeError("private close detail")
++
++
++class _AdmittedThenCancelledProcess(_DuplexProcess):
++    async def write(self, data: bytes) -> None:
++        self.writes.append(data)
++        if len(self.writes) == 1:
++            raise asyncio.CancelledError
++
++
++class _FatalSignal(BaseException):
++    pass
++
++
++class _FatalReadProcess(_DuplexProcess):
++    def __init__(self, fatal: BaseException) -> None:
++        super().__init__([])
++        self.fatal = fatal
++
++    async def read(self, max_bytes: int) -> bytes:
++        assert 1 <= max_bytes <= MAX_FEED_BYTES
++        raise self.fatal
++
++
++class _FatalWriteProcess(_DuplexProcess):
++    def __init__(self, fatal: BaseException) -> None:
++        super().__init__([])
++        self.fatal = fatal
++
++    async def write(self, data: bytes) -> None:
++        self.writes.append(data)
++        raise self.fatal
++
++
++class _BlockingCloseProcess(_DuplexProcess):
++    def __init__(self, inbound: list[bytes]) -> None:
++        super().__init__(inbound)
++        self.close_started = asyncio.Event()
++        self.release_close = asyncio.Event()
++
++    async def close(self) -> None:
++        self.closed += 1
++        self.close_started.set()
++        await self.release_close.wait()
++
++
++class _WriteFailureFatalCloseProcess(_DuplexProcess):
++    def __init__(self, fatal: BaseException) -> None:
++        super().__init__([])
++        self.fatal = fatal
++
++    async def write(self, data: bytes) -> None:
++        self.writes.append(data)
++        raise RuntimeError("private write detail")
++
++    async def close(self) -> None:
++        self.closed += 1
++        raise self.fatal
++
++
++class _FakeStdin:
++    def __init__(self) -> None:
++        self.writes: list[bytes] = []
++        self.events: list[str] = []
++
++    def write(self, data: bytes) -> None:
++        self.events.append("write")
++        self.writes.append(data)
++
++    async def drain(self) -> None:
++        self.events.append("drain")
++
++    def close(self) -> None:
++        self.events.append("stdin.close")
++
++    async def wait_closed(self) -> None:
++        self.events.append("stdin.wait_closed")
++
++
++class _BytesStdout:
++    def __init__(self, body: bytes) -> None:
++        self.body = bytearray(body)
++
++    async def readexactly(self, count: int) -> bytes:
++        if len(self.body) < count:
++            partial = bytes(self.body)
++            self.body.clear()
++            raise asyncio.IncompleteReadError(partial=partial, expected=count)
++        result = bytes(self.body[:count])
++        del self.body[:count]
++        return result
++
++    async def read(self, count: int = -1) -> bytes:
++        if not self.body:
++            return b""
++        if count < 0:
++            count = len(self.body)
++        result = bytes(self.body[:count])
++        del self.body[:count]
++        return result
++
++
++class _SpawnedProcess:
++    def __init__(self, stdout: bytes) -> None:
++        self.stdin = _FakeStdin()
++        self.stdout = _BytesStdout(stdout)
++        self.stderr = _BytesStdout(b"private child stderr")
++        self.pid = 99682
++        self.returncode: int | None = None
++
++    async def wait(self) -> int:
++        if self.returncode is None:
++            self.returncode = 0
++        return self.returncode
++
++
++def _ready_response(*, generation: int, turn_id: UUID = TURN_ID) -> bytes:
++    return SshDispatcherResponse(
++        version=1,
++        operation_id=OPERATION_ID,
++        ok=True,
++        state_generation=generation,
++        status="active",
++        payload={
++            "input_mode": PttInputMode.REACHY_LOCAL.value,
++            "ready": True,
++            "turn_id": str(turn_id),
++        },
++    ).to_wire_bytes()
++
++
++def _decode_one(raw: bytes) -> ControlFrame | PcmFrame:
++    decoder = FrameDecoder()
++    frames = decoder.feed(raw)
++    decoder.finish()
++    assert len(frames) == 1
++    return frames[0]
++
++
++@pytest.mark.asyncio
++async def test_connect_binds_run_wake_playback_to_exact_turn_and_generation(
++    tmp_path: Path,
++) -> None:
++    repository, state = _active_repository(tmp_path)
++    generation = state.deployment.state_generation
++    cleanup_receipt = encode_control_frame(
++        sequence=0,
++        control=PttControl.safety_receipt(TURN_ID, _complete_receipt()),
++    )
++    process = _SpawnedProcess(_ready_response(generation=generation) + cleanup_receipt)
++
++    async def factory(*_argv: str, **_kwargs: object) -> _SpawnedProcess:
++        return process
++
++    bridge = await SshWakePlaybackBridge.connect(
++        repository,
++        turn_id=TURN_ID,
++        operation_id=OPERATION_ID,
++        expected_state_generation=generation,
++        expectation=valid_expectation(state),
++        process_factory=factory,
++    )
++
++    assert len(process.stdin.writes) == 1
++    request = process.stdin.writes[0]
++    assert b'"verb":"run_wake_playback"' in request
++    assert f'"expected_state_generation":{generation}'.encode() in request
++    assert f'"turn_id":"{TURN_ID}"'.encode() in request
++    assert "stdin.close" not in process.stdin.events
++
++    await bridge.close()
++    assert "stdin.close" in process.stdin.events
++
++
++@pytest.mark.asyncio
++async def test_connect_rejects_stale_captured_generation_before_dispatch(
++    tmp_path: Path,
++) -> None:
++    repository, state = _active_repository(tmp_path)
++    generation = state.deployment.state_generation
++    process = _SpawnedProcess(b"")
++
++    async def factory(*_argv: str, **_kwargs: object) -> _SpawnedProcess:
++        return process
++
++    with pytest.raises(SshWakePlaybackBridgeError):
++        await SshWakePlaybackBridge.connect(
++            repository,
++            turn_id=TURN_ID,
++            operation_id=OPERATION_ID,
++            expected_state_generation=generation + 1,
++            expectation=valid_expectation(state),
++            process_factory=factory,
++        )
++
++    assert process.stdin.writes == []
++    assert "stdin.close" in process.stdin.events
++
++
++@pytest.mark.asyncio
++async def test_connect_rejects_invalid_generation_without_spawning(tmp_path: Path) -> None:
++    repository, state = _active_repository(tmp_path)
++    spawned = False
++
++    async def factory(*_argv: str, **_kwargs: object) -> _SpawnedProcess:
++        nonlocal spawned
++        spawned = True
++        return _SpawnedProcess(b"")
++
++    with pytest.raises(SshWakePlaybackBridgeError):
++        await SshWakePlaybackBridge.connect(
++            repository,
++            turn_id=TURN_ID,
++            operation_id=OPERATION_ID,
++            expected_state_generation=0,
++            expectation=valid_expectation(state),
++            process_factory=factory,
++        )
++
++    assert spawned is False
++
++
++@pytest.mark.asyncio
++async def test_wake_playback_bridge_admits_only_exact_playback_flow() -> None:
++    session_ready = encode_control_frame(
++        sequence=0,
++        control=PttControl.session_ready(TURN_ID, PttInputMode.REACHY_LOCAL),
++    )
++    receipt = encode_control_frame(
++        sequence=1,
++        control=PttControl.safety_receipt(TURN_ID, _complete_receipt()),
++    )
++    process = _DuplexProcess([session_ready, receipt])
++    bridge = SshWakePlaybackBridge(
++        process=process,  # type: ignore[arg-type]
++        turn_id=TURN_ID,
++        expected_generation=7,
++    )
++    core_frames = (
++        encode_control_frame(
++            sequence=0,
++            control=PttControl.session_open(TURN_ID, PttInputMode.REACHY_LOCAL),
++        ),
++        encode_control_frame(
++            sequence=1,
++            control=PttControl.playback_start(TURN_ID, TRANSPORT_AUDIO_FORMAT),
++        ),
++        encode_pcm_frame(turn_id=TURN_ID, sequence=2, pcm=b"\x01\x00\x02\x00"),
++        encode_control_frame(sequence=3, control=PttControl.playback_end(TURN_ID)),
++    )
++
++    assert await bridge.send(core_frames[0], priority=True) is PttSendCommit.COMMITTED
++    assert await bridge.receive(MAX_FEED_BYTES) == session_ready
++    for frame in core_frames[1:]:
++        assert await bridge.send(frame, priority=False) is PttSendCommit.COMMITTED
++    assert await bridge.receive(MAX_FEED_BYTES) == receipt
++    final_ack = encode_control_frame(
++        sequence=4,
++        control=PttControl.safety_ack(TURN_ID, accepted=True),
++    )
++    assert await bridge.send(final_ack, priority=True) is PttSendCommit.COMMITTED
++
++    assert bridge.final_outcome is PttSessionOutcome.COMPLETED
++    assert bridge.final_safety_receipt == _complete_receipt()
++    assert [_decode_one(frame) for frame in process.writes] == [
++        *(_decode_one(frame) for frame in core_frames),
++        _decode_one(final_ack),
++    ]
++    await bridge.close()
++    await bridge.close()
++    assert process.closed == 1
++
++
++@pytest.mark.asyncio
++async def test_wake_playback_bridge_rejects_capture_control_and_closes() -> None:
++    process = _DuplexProcess([])
++    bridge = SshWakePlaybackBridge(
++        process=process,  # type: ignore[arg-type]
++        turn_id=TURN_ID,
++        expected_generation=7,
++    )
++    capture = encode_control_frame(
++        sequence=0,
++        control=PttControl.capture_start(TURN_ID, TRANSPORT_AUDIO_FORMAT),
++    )
++
++    with pytest.raises(SshWakePlaybackBridgeError):
++        await bridge.send(capture, priority=False)
++
++    assert process.closed == 1
++
++
++@pytest.mark.asyncio
++async def test_wake_playback_bridge_rejects_edge_pcm_and_closes() -> None:
++    edge_pcm = encode_pcm_frame(
++        turn_id=TURN_ID,
++        sequence=0,
++        pcm=b"\x01\x00",
++    )
++    process = _DuplexProcess([edge_pcm])
++    bridge = SshWakePlaybackBridge(
++        process=process,  # type: ignore[arg-type]
++        turn_id=TURN_ID,
++        expected_generation=7,
++    )
++
++    with pytest.raises(SshWakePlaybackBridgeError):
++        await bridge.receive(MAX_FEED_BYTES)
++
++    assert process.closed == 1
++
++
++@pytest.mark.asyncio
++async def test_wake_playback_bridge_preserves_edge_stop_outcome_after_ack() -> None:
++    session_ready = encode_control_frame(
++        sequence=0,
++        control=PttControl.session_ready(TURN_ID, PttInputMode.REACHY_LOCAL),
++    )
++    stop_and_receipt = encode_control_frame(
++        sequence=1,
++        control=PttControl.stop(TURN_ID),
++    ) + encode_control_frame(
++        sequence=2,
++        control=PttControl.safety_receipt(TURN_ID, _complete_receipt()),
++    )
++    process = _DuplexProcess([session_ready, stop_and_receipt])
++    bridge = SshWakePlaybackBridge(
++        process=process,  # type: ignore[arg-type]
++        turn_id=TURN_ID,
++        expected_generation=7,
++    )
++    session_open = encode_control_frame(
++        sequence=0,
++        control=PttControl.session_open(TURN_ID, PttInputMode.REACHY_LOCAL),
++    )
++
++    await bridge.send(session_open, priority=True)
++    await bridge.receive(MAX_FEED_BYTES)
++    await bridge.receive(MAX_FEED_BYTES)
++    final_ack = encode_control_frame(
++        sequence=1,
++        control=PttControl.safety_ack(TURN_ID, accepted=True),
++    )
++    await bridge.send(final_ack, priority=True)
++
++    assert bridge.final_outcome is PttSessionOutcome.CANCELLED
++    await bridge.close()
++    assert process.closed == 1
++
++
++@pytest.mark.asyncio
++async def test_wake_playback_send_cancellation_after_admission_is_committed() -> None:
++    receipt = encode_control_frame(
++        sequence=0,
++        control=PttControl.safety_receipt(TURN_ID, _complete_receipt()),
++    )
++    process = _AdmittedThenCancelledProcess([receipt])
++    bridge = SshWakePlaybackBridge(
++        process=process,  # type: ignore[arg-type]
++        turn_id=TURN_ID,
++        expected_generation=7,
++    )
++    session_open = encode_control_frame(
++        sequence=0,
++        control=PttControl.session_open(TURN_ID, PttInputMode.REACHY_LOCAL),
++    )
++
++    result = await bridge.send(session_open, priority=False)
++
++    assert result is PttSendCommit.COMMITTED
++    assert process.writes[0] == session_open
++    assert process.closed == 1
++
++
++@pytest.mark.asyncio
++async def test_wake_playback_public_close_surfaces_process_close_failure() -> None:
++    receipt = encode_control_frame(
++        sequence=0,
++        control=PttControl.safety_receipt(TURN_ID, _complete_receipt()),
++    )
++    process = _CloseFailingProcess([receipt])
++    bridge = SshWakePlaybackBridge(
++        process=process,  # type: ignore[arg-type]
++        turn_id=TURN_ID,
++        expected_generation=7,
++    )
++
++    with pytest.raises(SshWakePlaybackBridgeError) as rejected:
++        await bridge.close()
++
++    assert "private close detail" not in repr(rejected.value)
++    assert process.closed == 1
++    assert bridge.final_outcome is PttSessionOutcome.CLEANUP_INCOMPLETE
++
++
++@pytest.mark.asyncio
++async def test_close_acknowledges_already_received_incomplete_receipt_as_negative() -> None:
++    incomplete = _complete_receipt().model_copy(update={"motion_stopped": False})
++    session_ready = encode_control_frame(
++        sequence=0,
++        control=PttControl.session_ready(TURN_ID, PttInputMode.REACHY_LOCAL),
++    )
++    receipt = encode_control_frame(
++        sequence=1,
++        control=PttControl.safety_receipt(TURN_ID, incomplete),
++    )
++    process = _DuplexProcess([session_ready, receipt])
++    bridge = SshWakePlaybackBridge(
++        process=process,  # type: ignore[arg-type]
++        turn_id=TURN_ID,
++        expected_generation=7,
++    )
++    core_frames = (
++        encode_control_frame(
++            sequence=0,
++            control=PttControl.session_open(TURN_ID, PttInputMode.REACHY_LOCAL),
++        ),
++        encode_control_frame(
++            sequence=1,
++            control=PttControl.playback_start(TURN_ID, TRANSPORT_AUDIO_FORMAT),
++        ),
++        encode_pcm_frame(turn_id=TURN_ID, sequence=2, pcm=b"\x01\x00"),
++        encode_control_frame(sequence=3, control=PttControl.playback_end(TURN_ID)),
++    )
++
++    await bridge.send(core_frames[0], priority=True)
++    await bridge.receive(MAX_FEED_BYTES)
++    for frame in core_frames[1:]:
++        await bridge.send(frame, priority=False)
++    await bridge.receive(MAX_FEED_BYTES)
++    with pytest.raises(SshWakePlaybackBridgeError):
++        await bridge.close()
++
++    final = _decode_one(process.writes[-1])
++    assert isinstance(final, ControlFrame)
++    assert final.control == PttControl.safety_ack(TURN_ID, accepted=False)
++    assert bridge.final_outcome is PttSessionOutcome.CLEANUP_INCOMPLETE
++    assert process.closed == 1
++
++
++@pytest.mark.asyncio
++@pytest.mark.parametrize("operation", ("read", "write"))
++async def test_scalar_fatal_stream_failure_is_rethrown_after_process_cleanup(
++    operation: str,
++) -> None:
++    fatal = _FatalSignal()
++    process: _DuplexProcess = (
++        _FatalReadProcess(fatal) if operation == "read" else _FatalWriteProcess(fatal)
++    )
++    bridge = SshWakePlaybackBridge(
++        process=process,  # type: ignore[arg-type]
++        turn_id=TURN_ID,
++        expected_generation=7,
++    )
++    session_open = encode_control_frame(
++        sequence=0,
++        control=PttControl.session_open(TURN_ID, PttInputMode.REACHY_LOCAL),
++    )
++
++    with pytest.raises(_FatalSignal) as raised:
++        if operation == "read":
++            await bridge.receive(MAX_FEED_BYTES)
++        else:
++            await bridge.send(session_open, priority=True)
++
++    assert raised.value is fatal
++    assert process.closed == 1
++    assert bridge.final_outcome is PttSessionOutcome.CLEANUP_INCOMPLETE
++
++
++@pytest.mark.asyncio
++async def test_calling_close_synchronously_fences_future_send_before_await() -> None:
++    receipt = encode_control_frame(
++        sequence=0,
++        control=PttControl.safety_receipt(TURN_ID, _complete_receipt()),
++    )
++    process = _DuplexProcess([receipt])
++    bridge = SshWakePlaybackBridge(
++        process=process,  # type: ignore[arg-type]
++        turn_id=TURN_ID,
++        expected_generation=7,
++    )
++    frame = encode_control_frame(
++        sequence=0,
++        control=PttControl.session_open(TURN_ID, PttInputMode.REACHY_LOCAL),
++    )
++
++    close_awaitable = bridge.close()
++    with pytest.raises(SshWakePlaybackBridgeError):
++        await bridge.send(frame, priority=True)
++    await close_awaitable
++
++    assert process.writes[0] != frame
++    assert process.closed == 1
++
++
++@pytest.mark.asyncio
++async def test_cancelled_close_waiter_cannot_cancel_shared_process_cleanup() -> None:
++    receipt = encode_control_frame(
++        sequence=0,
++        control=PttControl.safety_receipt(TURN_ID, _complete_receipt()),
++    )
++    process = _BlockingCloseProcess([receipt])
++    bridge = SshWakePlaybackBridge(
++        process=process,  # type: ignore[arg-type]
++        turn_id=TURN_ID,
++        expected_generation=7,
++    )
++    first = asyncio.create_task(bridge.close())
++    await asyncio.wait_for(process.close_started.wait(), timeout=0.2)
++
++    first.cancel()
++    with pytest.raises(asyncio.CancelledError):
++        await first
++    assert process.closed == 1
++
++    second = asyncio.create_task(bridge.close())
++    await asyncio.sleep(0)
++    assert not second.done()
++    process.release_close.set()
++    await asyncio.wait_for(second, timeout=0.2)
++
++    assert process.closed == 1
++
++
++@pytest.mark.asyncio
++async def test_public_close_without_safety_receipt_reports_cleanup_incomplete() -> None:
++    process = _DuplexProcess([])
++    bridge = SshWakePlaybackBridge(
++        process=process,  # type: ignore[arg-type]
++        turn_id=TURN_ID,
++        expected_generation=7,
++    )
++
++    with pytest.raises(SshWakePlaybackBridgeError):
++        await bridge.close()
++
++    assert bridge.final_outcome is PttSessionOutcome.CLEANUP_INCOMPLETE
++    assert process.closed == 1
++
++
++@pytest.mark.asyncio
++async def test_scalar_fatal_cleanup_failure_displaces_ordinary_stream_error() -> None:
++    fatal = _FatalSignal()
++    process = _WriteFailureFatalCloseProcess(fatal)
++    bridge = SshWakePlaybackBridge(
++        process=process,  # type: ignore[arg-type]
++        turn_id=TURN_ID,
++        expected_generation=7,
++    )
++    session_open = encode_control_frame(
++        sequence=0,
++        control=PttControl.session_open(TURN_ID, PttInputMode.REACHY_LOCAL),
++    )
++
++    with pytest.raises(_FatalSignal) as raised:
++        await bridge.send(session_open, priority=True)
++
++    assert raised.value is fatal
++    assert process.closed == 1
++    assert bridge.final_outcome is PttSessionOutcome.CLEANUP_INCOMPLETE
++
++
++@pytest.mark.asyncio
++async def test_peer_eof_returns_empty_after_fail_closed_process_cleanup() -> None:
++    process = _DuplexProcess([])
++    bridge = SshWakePlaybackBridge(
++        process=process,  # type: ignore[arg-type]
++        turn_id=TURN_ID,
++        expected_generation=7,
++    )
++
++    received = await bridge.receive(MAX_FEED_BYTES)
++
++    assert received == b""
++    assert process.closed == 1
++    assert bridge.final_outcome is PttSessionOutcome.CLEANUP_INCOMPLETE

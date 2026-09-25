@@ -1,0 +1,15 @@
+{
+  "date": "2026-09-24",
+  "worktree": "/Users/smishra9/Applications/funProj/Projec_TunTun/Project_TunTun/.worktrees/live-cloud-production-composition",
+  "hash_command_result": "a5ad99",
+  "sha256": {
+    "apps/core/src/tuntun_core/services/auth/owner_lockout_ports.py": "197c29308fa8886943d48cb4281a63e09be7ca1374eab479b79e29451513116f",
+    "apps/core/src/tuntun_core/adapters/sqlcipher/owner_lockout_repositories.py": "f6faab0d1f75abcd4fb2106c6111e3364e26a361466f8ff60091d4113f06c27f",
+    "apps/core/src/tuntun_core/services/auth/recovery.py": "6397c6f02bfdb4bf6a49d4f4c7ef6ebb03f97c3b774fd2c18f0b68ddad9acae3",
+    "apps/core/src/tuntun_core/services/auth/local_presence.py": "9651063825109023650b6b2ad2bedee46699112fb81d1d8920b46b6b5d5780bb",
+    "tests/owner_lockout_support.py": "ff3fd0b7ade2f54af9fd43bd76ee0394fed066c678b51840a36bcef658ebcbfe",
+    "tests/integration/storage/test_recovery_factor_writer_time.py": "cd93e1017c1990fe018141a92afd49489ff40ee245bd18888591100a57fc0715",
+    "tests/integration/storage/test_owner_lockout_factor_recorder.py": "15b23e1f4c85679714264a02d93e0a92f87b766612b1bd7d19b84ce08eace09e",
+    "tests/integration/storage/test_owner_lockout_factor_deadline.py": "60878f5dfab0cf5c7e9700009443bc3aeea5aa4fb255e78debcefdce87d52d0d"
+  }
+}

@@ -1,0 +1,23 @@
+{
+  "ruffCorrected": {
+    "chunk_id": "15a2d8",
+    "wall_time_seconds": 0.30703475,
+    "exit_code": 0,
+    "original_token_count": 5,
+    "output": "All checks passed!\n"
+  },
+  "formatCorrected": {
+    "chunk_id": "137db4",
+    "wall_time_seconds": 0.2712345,
+    "exit_code": 0,
+    "original_token_count": 7,
+    "output": "5 files already formatted\n"
+  },
+  "astCorrected": {
+    "chunk_id": "f92999",
+    "wall_time_seconds": 0.274101167,
+    "exit_code": 0,
+    "original_token_count": 93,
+    "output": "AST exact reviewed successor: tests/fixtures/owner_lockout_custody.py\nAST exact reviewed successor: tests/owner_lockout_support.py\nAST exact reviewed successor: tests/fixtures/owner_search_capture.py\nAST exact reviewed successor: tests/integration/storage/test_owner_search_capture_accepted.py\nAST exact reviewed successor: tests/unit/test_owner_search_capture_control.py\n"
+  }
+}

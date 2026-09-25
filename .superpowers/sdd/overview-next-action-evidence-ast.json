@@ -1,0 +1,7 @@
+{
+  "chunk_id": "298e79",
+  "wall_time_seconds": 0.400963375,
+  "exit_code": 0,
+  "original_token_count": 40,
+  "output": "{\"untouched_top_level_nonimport_nodes\": 32, \"original_assertions\": 2, \"read_callbacks_and_rollback\": \"exact\", \"canonical_workers\": 1, \"public_stage_calls\": 1}\n"
+}

@@ -1,0 +1,314 @@
+[
+  {
+    "path": "packages/contracts/src/tuntun_contracts/actions.py",
+    "sha256": "192ef0e8cb1a60eda69aab00903c8ba38eee62bf16ad25b706a54f88f39f1e1f"
+  },
+  {
+    "path": "packages/contracts/src/tuntun_contracts/__init__.py",
+    "sha256": "b7a6884dc1f680df68269fef589e3496fc17d412c8810f215c8d7fb540e7fe38"
+  },
+  {
+    "path": "apps/core/src/tuntun_core/services/memory/child_authority.py",
+    "sha256": "3697c964cd2ec0d0b6ada21833b21abbaef851b412fa422a188d8fee68d0de09"
+  },
+  {
+    "path": "apps/core/src/tuntun_core/services/actions/parameter_binding.py",
+    "sha256": "f7bb4249bbed7732cb32bd5ba9e95e5a8ceef4ef63ad08cbb1dac343fdb4439b"
+  },
+  {
+    "path": "apps/core/src/tuntun_core/services/actions/providers/memory.py",
+    "sha256": "c554f17c1b449b61d7e830230dc9b5971faf2806f8422524ea0af6157abe4500"
+  },
+  {
+    "path": "apps/core/src/tuntun_core/adapters/sqlcipher/child_memory_decisions.py",
+    "sha256": "29176230fadce608b64628e4e31cd059b81110318e6d3556896a9a829fc5addf"
+  },
+  {
+    "path": "apps/core/src/tuntun_core/adapters/sqlcipher/local_memory.py",
+    "sha256": "e8fae4d54c914336011e4694c9e6cc818823c1ef557287fbca2d6494529432bf"
+  },
+  {
+    "path": "apps/core/src/tuntun_core/adapters/sqlcipher/memory_repository.py",
+    "sha256": "3d4cedaabd7952167068a2e7ad7ade8188f796f9a90a8c7b1aa8c9002aa3c907"
+  },
+  {
+    "path": "apps/core/src/tuntun_core/bootstrap/action_memory.py",
+    "sha256": "a7e65c087f803f7ec042e7ae1b050e01cbf7c99854da7955ee3781835f174b7e"
+  },
+  {
+    "path": "tests/integration/memory/test_child_memory_decisions.py",
+    "sha256": "a643a103f8bcabf61fff0a1683d3fa8d61f3edc814f115acfd4481766aeb5643"
+  },
+  {
+    "path": "tests/unit/memory/test_child_authority.py",
+    "sha256": "5ae38fe91fd32cdfd3dae9c9a42a5f70a87ef3071a08e0b8f61dffe820544671"
+  },
+  {
+    "path": "tests/contract/test_v1_fixtures.py",
+    "sha256": "69ce9fbeb4d76b46045f54b1a7566d73b961a593ff1eca23911a7c34d5339074"
+  },
+  {
+    "path": "scripts/contract_fixture_builders.py",
+    "sha256": "b2e2f0b76bdee7118bb9ed15fbaa9a530dfb76e76cca0a760c6e209119cb899b"
+  },
+  {
+    "path": "packages/contracts/schema/v1/contracts.schema.json",
+    "sha256": "de06f6a79a738ae7c57d363350a5ebb62b0188a33ec0842b472dd1e6e9a10989"
+  },
+  {
+    "path": "packages/contracts/fixtures/v1/actions.json",
+    "sha256": "3e05b88da15023fcbeac15f8423001e9666388d55a4bdd3329c4648708592e81"
+  },
+  {
+    "path": "packages/contracts/fixtures/v1/audit.json",
+    "sha256": "be66d5431b2955fcad6b6d24d8e8ef162f9c095c337558785a8c5acd97011a9c"
+  },
+  {
+    "path": "packages/contracts/fixtures/v1/budget.json",
+    "sha256": "b22dd87a1480f0de1e1093d9ce2f3b293c5b56a43962a0e705b272f2eccc1dac"
+  },
+  {
+    "path": "packages/contracts/fixtures/v1/events.json",
+    "sha256": "dc6b4a1be3e3181c4843504b595db946cda912ac404dcbd2d5fe8d227e5d6e24"
+  },
+  {
+    "path": "packages/contracts/fixtures/v1/identity.json",
+    "sha256": "5b50cef2c95ac97af3bcbe4eec21e3a634b2b590337ca3ce0b5c510cd203e25d"
+  },
+  {
+    "path": "packages/contracts/fixtures/v1/memory.json",
+    "sha256": "bb424a02796bb22892cf3fc13ee81e9bef272bc2fd4dfc64ce69848424917e4a"
+  },
+  {
+    "path": "packages/contracts/fixtures/v1/policy.json",
+    "sha256": "683b2ff32afe1e4c133b32b1e42157ffc9c9324d312988b48c32540e4de4cd14"
+  },
+  {
+    "path": "packages/contracts/fixtures/v1/privacy.json",
+    "sha256": "d34da1cc8effd9b8c1c3ee847c32f4bdd9c708de43e106ee36210c2bfbcf5e83"
+  },
+  {
+    "path": "packages/contracts/fixtures/v1/provider.json",
+    "sha256": "4364cc73da2f39c3c6ce94bdd831d35dd6901e81ec3182971f87fe67536d0822"
+  },
+  {
+    "path": "packages/contracts/fixtures/v1/reachy.json",
+    "sha256": "934509bd341afb0f28106dd6b6ca4427bec70559dea173c6687f0f1efd928799"
+  },
+  {
+    "path": "packages/contracts/fixtures/v1/release_preflight.json",
+    "sha256": "23918ca0875738b2ea87116aaa672234292de105eb7dc5dd34af29964a578d79"
+  },
+  {
+    "path": "packages/contracts/fixtures/v1/search.json",
+    "sha256": "96a11eba022708cc4a4a3cb9881b0d2a44137d0c78d8a8b78c2e0cdfd23e9721"
+  },
+  {
+    "path": "packages/contracts/fixtures/v1/speech.json",
+    "sha256": "85c2405177c25e67646f0f15b5807e6f2bb6a4de0fd8df2a7fdda6e05362da67"
+  },
+  {
+    "path": "packages/contracts/openapi/admin-v1.yaml",
+    "sha256": "ed02991fe85d12930a46c8e1a13fd22354819a0fa8479e940aac4b7c4749ce5b"
+  },
+  {
+    "path": "apps/admin/src/api/generated/admin-v1.ts",
+    "sha256": "431a26ef1bdbc6115d64c9e015d4599c54b215ed915d54fa40a8f0a981100f55"
+  },
+  {
+    "path": "apps/core/migrations/versions/0020_child_memory_record_auth.py",
+    "sha256": "e7948fdf919b1e3df0f8d065597852d7ac8e79e14fa7b023cda6c6efce066dc5"
+  },
+  {
+    "path": "apps/core/pyproject.toml",
+    "sha256": "c280755c029b805abbd2d73b0c9abb105706448fc5dc8f43811d1d576cb0d8bd"
+  },
+  {
+    "path": "Makefile",
+    "sha256": "baba6b7972bf9f423cfab50c87a9a4063e5da3c11ee4491a057e00ab940bd228"
+  },
+  {
+    "path": "tests/integration/storage/test_child_memory_record_authority_migration.py",
+    "sha256": "7d57377f6ae5c25fd13e11bcfd8f237677c8ae89c60c9704006cb437a67b321a"
+  },
+  {
+    "path": "tests/integration/storage/test_migrations.py",
+    "sha256": "b2d2ca84649292b403e665bc1d547a33f62ae1622d6803e1356ee7cad055782c"
+  },
+  {
+    "path": "tests/integration/storage/test_owner_action_sessions.py",
+    "sha256": "05f7087f1ed4944f88f08daa491dcc39ea733c4777126b40a92659c083dc0d2b"
+  },
+  {
+    "path": "tests/integration/storage/test_durable_face_liveness.py",
+    "sha256": "3ededc90b039dc5017416c9b484ddfcfaeb577489b8bbe6d8a45082a66a3222e"
+  },
+  {
+    "path": "tests/integration/storage/test_enrolled_face_templates.py",
+    "sha256": "a858ee51234e0b94dd2eb56963ba5c118e596ecd7dc602628691985176698e77"
+  },
+  {
+    "path": "tests/integration/deploy/test_core_macos_lifecycle.py",
+    "sha256": "b0e18905eba484a67cd076f11c478f7b01de65baafde97fc963002856440fb40"
+  },
+  {
+    "path": "tests/security/test_identity_negative_reachability.py",
+    "sha256": "275cd1cb9ac01a754719e704654d64eb16f7ba9148700909a8d44aee8dbd8946"
+  },
+  {
+    "path": "tests/security/test_scenario_guard.py",
+    "sha256": "3775a71a58adab5c013b9e34d8c88d46cd1663f7bb9480b0b871d4e609412653"
+  },
+  {
+    "path": "tests/unit/test_package_smoke.py",
+    "sha256": "a232bbe555b8e7d929e711b228c74b309b0cccebaef7b7e132edefacf36c136e"
+  },
+  {
+    "path": "apps/core/src/tuntun_core/services/actions/assurance.py",
+    "sha256": "47a68e944a59ad45a35023f41099ba66c11cb9552b4135ef07546540ed225ad4"
+  },
+  {
+    "path": "apps/core/src/tuntun_core/services/actions/validator.py",
+    "sha256": "5842da1e094e627da267cf1ab4452f21a70f686637c7ba1e4acc5ce27dd77ddf"
+  },
+  {
+    "path": "apps/core/src/tuntun_core/services/actions/policy_requests.py",
+    "sha256": "7456a511d1238ae75c30a40163d45781ef5e3c92335210877cd2c99d7b370c67"
+  },
+  {
+    "path": "apps/core/src/tuntun_core/services/actions/executor.py",
+    "sha256": "289c2b0617c82cf402bb84b3cd2b9f3564a8b75378f2652af8930678ff50d0a5"
+  },
+  {
+    "path": "apps/core/src/tuntun_core/services/policy/engine.py",
+    "sha256": "b99085ab328f72aa642ed4c7ed542907bdbe6ce03aa4e4612be7ff2213e1359a"
+  },
+  {
+    "path": "packages/contracts/src/tuntun_contracts/policy.py",
+    "sha256": "a622eb30050ba5e049cba23225268e4264b5c096e602e0e897794b550f98be91"
+  },
+  {
+    "path": "tests/unit/actions/test_action_validator.py",
+    "sha256": "e793ae838ea1332eb32ec07677f9aa78a252f2cc672ed907fe59d10175c529df"
+  },
+  {
+    "path": "tests/unit/actions/test_policy_requests.py",
+    "sha256": "867926f18c185abb31963e3e0c16f52975d5cf9e59ee96c8a43de332718664d9"
+  },
+  {
+    "path": "tests/unit/actions/test_executor.py",
+    "sha256": "0a05e691ce529b2fb4253d2a1c6c2e7c1b94d7ac677e40b964e849c02578d665"
+  },
+  {
+    "path": "tests/unit/policy/test_risk_matrix.py",
+    "sha256": "ef1659fed3644a46ebfb641239a58998c9808a2feb1b5846f2c780d1904c79e8"
+  },
+  {
+    "path": "apps/core/src/tuntun_core/services/auth/owner_passkeys.py",
+    "sha256": "4fd5973833cfa7e48924502547be2f4899e9fe48144b99119223f07c6c30d5f0"
+  },
+  {
+    "path": "tests/integration/storage/test_production_owner_passkeys.py",
+    "sha256": "57cd2e3423b416b7bf21365d448bd3751f551dbea9345186d9bd2b7b49aa9fe3"
+  },
+  {
+    "path": "tests/integration/identity/test_production_container_wiring.py",
+    "sha256": "86af63e6ce2f70cb4d7b02b7678f8e342fad28aea4e8f22636ee8c427d7dbeaf"
+  },
+  {
+    "path": "apps/core/src/tuntun_core/adapters/sqlcipher/memory_approval_locators.py",
+    "sha256": "6e9ae61551b2e217dd55b56e18f56560d03c79727cf249b1f6b319d9d6412a3b"
+  },
+  {
+    "path": "apps/core/src/tuntun_core/api/memory_action_mapper.py",
+    "sha256": "8a5b4164daf9a0a2c1f01ce63008feb92a90fa8065670b9615ece7c2b00ca888"
+  },
+  {
+    "path": "apps/core/src/tuntun_core/api/memory_review.py",
+    "sha256": "46e767f491da6d06c31bd73ab9654389be7e914b1db75611b03c4b9901da269e"
+  },
+  {
+    "path": "apps/core/src/tuntun_core/api/mutations.py",
+    "sha256": "56271f7acc1180238e3fed22647066a3da8d50c4bcf538ec862df56b58f03813"
+  },
+  {
+    "path": "apps/core/src/tuntun_core/bootstrap/owner_mutations.py",
+    "sha256": "2bbd89440f55870ca7390dd9f42493843fe8fbdc33596978dac0aa6d4f8426df"
+  },
+  {
+    "path": "tests/integration/storage/test_owner_memory_mutations.py",
+    "sha256": "816ea5d263e73c0c245ee9426afcdfc195c8e6190131eaa097901bcf4a435eff"
+  },
+  {
+    "path": "tests/unit/api/test_memory_action_mapper.py",
+    "sha256": "955e84445627bfce4309588a22631d4d595b2836209a32e73edd22111651c369"
+  },
+  {
+    "path": "tests/unit/api/test_owner_mutation_coordinator.py",
+    "sha256": "3c8699285ef6a109a6708e45e2c62f1c07afd14238703d99078b5a25b7607944"
+  },
+  {
+    "path": "tests/integration/storage/test_owner_profile_mutations.py",
+    "sha256": "cf6b6dda220e842379719b3453922802d4ec75a598609308347b5ec82c89f000"
+  },
+  {
+    "path": "apps/core/migrations/versions/0021_child_memory_locators.py",
+    "sha256": "a934116d52e649fc00743a4b206561194853955a33440639ddccfb2095b1f422"
+  },
+  {
+    "path": "tests/integration/storage/test_child_memory_approval_locator_migration.py",
+    "sha256": "9d2667761121e7f02834d9e707d5a4e488d24e7d474766e874d334358231ea2a"
+  },
+  {
+    "path": "apps/core/src/tuntun_core/adapters/sqlcipher/memory_projection.py",
+    "sha256": "eb9d0bdaabe1bae9081fedfa30d486bb21133f77e1ddf47fb91c518d9951c2d7"
+  },
+  {
+    "path": "apps/core/src/tuntun_core/adapters/sqlcipher/data_lifecycle.py",
+    "sha256": "23e8ea4834696bc5dee3dd659d70928a85174928cbe9c05f1ad48367603d2ba4"
+  },
+  {
+    "path": "apps/core/src/tuntun_core/services/data_lifecycle/export.py",
+    "sha256": "486f544b632e3b39a683bef7459d605be86fe08e4fdb6606956495a6f63a7396"
+  },
+  {
+    "path": "apps/core/src/tuntun_core/services/data_lifecycle/__init__.py",
+    "sha256": "0c0b6bf356b6510f0273d1e4359890bc37905e36e7bb8112ba6f6e25a39bd2e3"
+  },
+  {
+    "path": "tests/integration/memory/test_child_memory_projection.py",
+    "sha256": "645dae0ba9dd1216593632c810b997dee0198a8800c616ed5c0221c7b4ec5912"
+  },
+  {
+    "path": "tests/integration/memory/test_sql_memory.py",
+    "sha256": "152d952ecfa45682bdf3ca6c039ad71967c057d742bd9ceb609cd1dfecbbe9d1"
+  },
+  {
+    "path": "tests/integration/data_lifecycle/test_export_delete.py",
+    "sha256": "bac5b65018491b3c436c329863dad9f9b7beac9003380ea73553b67c95103e32"
+  },
+  {
+    "path": "tests/integration/data_lifecycle/test_memory_export_projection.py",
+    "sha256": "9afd8f75ce2ab473035ef7406fc7816b615f756115e6cd643ef24e5eb762e187"
+  },
+  {
+    "path": "tests/integration/data_lifecycle/test_profile_export_authority_gate.py",
+    "sha256": "cfb3e9878c76acb35116950e01fbbcdcee1493181f3aba028e8e044a232fd13c"
+  },
+  {
+    "path": "tests/integration/data_lifecycle/test_profile_export_source_bounds.py",
+    "sha256": "c045b9e472cc0d7c31f05b91424016048c5096ce916e52c9596baaf382fd685c"
+  },
+  {
+    "path": "tests/integration/memory/test_child_memory_end_to_end.py",
+    "sha256": "0246cd4917e4ed8e115535a6bd7e7dcc1166f8d4a323a5d13533da0725a18d5f"
+  },
+  {
+    "path": "tests/unit/actions/test_parameter_binding.py",
+    "sha256": "6fe2f96dd27d2b24ae73d3c670f47d14132e963afccfb5a1d134515ed1bbab0e"
+  },
+  {
+    "path": "tests/contract/test_v1_types_and_ports.py",
+    "sha256": "600f7795d73915576f830603ae3a33e04a11d3af95d1b1281a74a91d8583578f"
+  }
+]

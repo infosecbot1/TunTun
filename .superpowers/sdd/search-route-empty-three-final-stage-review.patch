@@ -1,0 +1,60 @@
+--- .superpowers/sdd/route-empty-three-final-before/test_search_owned_route_empty_released.py	2026-09-24 13:14:58
++++ tests/integration/search/test_search_owned_route_empty_released.py	2026-09-24 13:16:09
+@@ -38,11 +38,14 @@
+ 
+ 
+ @pytest.mark.parametrize("stage", ("never_started", "rolled_back_start", "deciding"))
+-async def test_owned_empty_route_is_read_only_and_fully_released(
+-    database, route_clock, catalog, budget_evidence, monkeypatch, stage
+-):
+-    await _run_owned_empty_route_is_read_only_and_fully_released(
+-        database, route_clock, catalog, budget_evidence, monkeypatch, stage
++async def test_owned_empty_route_is_read_only_and_fully_released(tmp_path, stage):
++    run_empty_capture_child(
++        tmp_path,
++        {
++            "never_started": "empty_never_started",
++            "rolled_back_start": "empty_rolled_back_start",
++            "deciding": "empty_deciding",
++        }[stage],
+     )
+ 
+ 
+@@ -236,14 +239,6 @@
+                 allocations=capture_evidence["setup"]["allocations"],
+             )
+             capture_evidence["body_complete"] = True
+-
+-
+-async def test_owned_empty_route_capture_representative_never_started(tmp_path):
+-    run_empty_capture_child(tmp_path, "empty_never_started")
+-
+-
+-async def test_owned_empty_route_capture_representative_deciding(tmp_path):
+-    run_empty_capture_child(tmp_path, "empty_deciding")
+ 
+ 
+ @pytest.mark.parametrize("consumed", (False, True))
+--- .superpowers/sdd/route-empty-three-final-before/search_route_empty_capture_probe.py	2026-09-24 13:14:58
++++ tests/fixtures/search_route_empty_capture_probe.py	2026-09-24 13:16:21
+@@ -14,6 +14,7 @@
+ _PROBE_ROOTS: list[object] = []
+ _SCENARIOS = {
+     "empty_never_started": "never_started",
++    "empty_rolled_back_start": "rolled_back_start",
+     "empty_deciding": "deciding",
+ }
+ 
+@@ -180,6 +181,12 @@
+             assert not initial_settlement.done()
+             assert slot.cursor is None and setup["before_cursor"] is None
+             assert slot.acknowledged is None and slot.acknowledgment == "unclaimed"
++        elif stage == "rolled_back_start":
++            assert initial_settlement.done() and initial_settlement.result() is None
++            assert type(initial.transaction_id) is UUID and initial.transaction_id.int != 0
++            assert initial.claimed
++            assert slot.cursor is None and setup["before_cursor"] is None
++            assert slot.acknowledged is start and slot.acknowledgment == "rolled_back"
+         else:
+             assert stage == "deciding"
+             assert initial_settlement.done() and initial_settlement.result() is None

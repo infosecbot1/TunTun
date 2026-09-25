@@ -1,0 +1,13 @@
+{
+  "date": "2026-09-25",
+  "stage": "custody-before-family-guard",
+  "files": {
+    "apps/core/src/tuntun_core/services/auth/owner_lockout_ports.py": "b6cbe382d3098e716be61868733f17688b30cd5b7f129553247ee75788028187",
+    "apps/core/src/tuntun_core/services/transactions/installation_mutation_scope.py": "2d52d19803122399efe77c5a2ea6fbcaead59e64eb528b3b9ba5930dab8e50ce",
+    "tests/integration/storage/test_installation_mutation_scope.py": "5e1e07ea76c25a99f932de5067cf3b1ef77fff78ab5722353c8d0ef383a58399",
+    "tests/integration/storage/test_installation_mutation_scope_boundaries.py": "be5fc3cdd7f2d1b14f8cf21d61b09f80cd8f76b957b9f361d6d124ba210bc2c0",
+    "tests/unit/transactions/test_installation_mutation_scope_failures.py": "0b1a4c221bfa90008eba21b5e3979b24db866f44cfe37adecf8c6121f964b853",
+    "tests/fixtures/installation_mutation_terminal_probe.py": "db8b88a0a1b69236491588ae5fc44fb3aeb449aba1d5cef04c820df0c030812f",
+    "tests/integration/storage/test_installation_mutation_scope_terminal.py": "00798630e9694fae56397d7290e920306c581f933af126329c5f16fd9b5cbb42"
+  }
+}

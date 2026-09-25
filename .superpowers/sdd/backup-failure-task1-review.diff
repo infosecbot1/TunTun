@@ -1,0 +1,871 @@
+# Task 1 exact baseline review package
+
+Uncommitted work; HEAD unchanged f779ee813929fdcf142d4adc681d2704c83f3a09. Prior dirty changes excluded using captured beforecopy; new files diff /dev/null. Only this repair is under review.
+
+diff --git a/apps/core/migrations/versions/0017_failed_backup_creation.py b/apps/core/migrations/versions/0017_failed_backup_creation.py
+new file mode 100644
+index 0000000..d877eeb
+--- /dev/null
++++ b/apps/core/migrations/versions/0017_failed_backup_creation.py
+@@ -0,0 +1,108 @@
++from __future__ import annotations
++
++from alembic import op
++from sqlalchemy.engine import Connection
++
++revision = "0017_failed_backup_creation"
++down_revision = "0016_private_beta_child_trial_consent"
++branch_labels = None
++depends_on = None
++
++_OLD_STATE_CHECK = (
++    "CHECK ((state='creating' AND manifest_json IS NULL AND manifest_sha256 IS NULL "
++    "AND archive_id IS NULL AND completed_at IS NULL) OR (state<>'creating' "
++    "AND manifest_json IS NOT NULL AND manifest_sha256 IS NOT NULL "
++    "AND archive_id IS NOT NULL AND completed_at IS NOT NULL))"
++)
++_FAILED_CREATION_ALTERNATIVE = (
++    "(state='failed' AND integrity_state='failed' AND manifest_json IS NULL "
++    "AND manifest_sha256 IS NULL AND archive_id IS NULL AND completed_at IS NOT NULL "
++    "AND confirmation_label IS NULL AND verified_at IS NULL AND content_indexed_at IS NULL "
++    "AND restore_run_id IS NULL AND restore_started_at IS NULL AND restored_at IS NULL)"
++)
++_NEW_STATE_CHECK = _OLD_STATE_CHECK[:-1] + " OR " + _FAILED_CREATION_ALTERNATIVE + ")"
++
++
++def upgrade() -> None:
++    _rewrite_managed_backups_schema(op.get_bind(), upgrading=True)
++
++
++def downgrade() -> None:
++    connection = op.get_bind()
++    if (
++        connection.exec_driver_sql(
++            "SELECT 1 FROM managed_backups "
++            "WHERE state='failed' AND manifest_json IS NULL LIMIT 1"
++        ).first()
++        is not None
++    ):
++        raise RuntimeError("failed backup creation downgrade refused")
++    _rewrite_managed_backups_schema(connection, upgrading=False)
++
++
++def _rewrite_managed_backups_schema(
++    connection: Connection,
++    *,
++    upgrading: bool,
++) -> None:
++    current_sql = connection.exec_driver_sql(
++        "SELECT sql FROM sqlite_master WHERE type='table' AND name='managed_backups'"
++    ).scalar_one_or_none()
++    if not isinstance(current_sql, str) or not _has_expected_shape(
++        current_sql,
++        upgrading=upgrading,
++    ):
++        raise RuntimeError("managed_backups state schema shape unexpected")
++    updated_sql = (
++        current_sql.replace(_OLD_STATE_CHECK, _NEW_STATE_CHECK, 1)
++        if upgrading
++        else current_sql.replace(_NEW_STATE_CHECK, _OLD_STATE_CHECK, 1)
++    )
++    schema_version = int(connection.exec_driver_sql("PRAGMA schema_version").scalar_one())
++    connection.exec_driver_sql("PRAGMA writable_schema=ON")
++    try:
++        changed = connection.exec_driver_sql(
++            "UPDATE sqlite_master SET sql=? WHERE type='table' AND name='managed_backups'",
++            (updated_sql,),
++        ).rowcount
++        if changed != 1:
++            raise RuntimeError("managed_backups schema rewrite row count unexpected")
++        readback = connection.exec_driver_sql(
++            "SELECT sql FROM sqlite_master WHERE type='table' AND name='managed_backups'"
++        ).scalar_one_or_none()
++        if readback != updated_sql:
++            raise RuntimeError("managed_backups schema rewrite readback mismatch")
++        connection.exec_driver_sql(f"PRAGMA schema_version={schema_version + 1}")
++    finally:
++        connection.exec_driver_sql("PRAGMA writable_schema=OFF")
++        if int(connection.exec_driver_sql("PRAGMA writable_schema").scalar_one()) != 0:
++            raise RuntimeError("managed_backups writable_schema remained enabled")
++    _require_sqlite_integrity(connection)
++
++
++def _has_expected_shape(current_sql: str, *, upgrading: bool) -> bool:
++    if upgrading:
++        return (
++            current_sql.count(_OLD_STATE_CHECK) == 1
++            and current_sql.count(_NEW_STATE_CHECK) == 0
++            and current_sql.count(_FAILED_CREATION_ALTERNATIVE) == 0
++        )
++    return (
++        current_sql.count(_NEW_STATE_CHECK) == 1
++        and current_sql.count(_OLD_STATE_CHECK) == 0
++        and current_sql.count(_FAILED_CREATION_ALTERNATIVE) == 1
++    )
++
++
++def _require_sqlite_integrity(connection: Connection) -> None:
++    integrity_rows = [
++        tuple(row) for row in connection.exec_driver_sql("PRAGMA integrity_check").all()
++    ]
++    if integrity_rows != [("ok",)]:
++        raise RuntimeError(
++            "sqlite integrity check failed after failed backup creation schema change"
++        )
++    if connection.exec_driver_sql("PRAGMA foreign_key_check").all() != []:
++        raise RuntimeError(
++            "sqlite foreign key check failed after failed backup creation schema change"
++        )
+
+diff --git a/tests/integration/storage/test_failed_backup_creation_migration.py b/tests/integration/storage/test_failed_backup_creation_migration.py
+new file mode 100644
+index 0000000..7974a79
+--- /dev/null
++++ b/tests/integration/storage/test_failed_backup_creation_migration.py
+@@ -0,0 +1,409 @@
++from __future__ import annotations
++
++import os
++from pathlib import Path
++
++import pytest
++from alembic import command
++from alembic.config import Config
++from sqlalchemy.engine import Connection
++from sqlcipher3 import dbapi2 as sqlcipher3  # type: ignore[import-untyped]
++from tuntun_core.adapters.sqlcipher.connection import open_sqlcipher
++
++KEY = bytes(range(32))
++OLD_REVISION = "0016_private_beta_child_trial_consent"
++NEW_REVISION = "0017_failed_backup_creation"
++TIMESTAMP = "2026-09-20T01:02:03.000004Z"
++
++_OLD_STATE_FRAGMENT = (
++    "CHECK ((state='creating' AND manifest_json IS NULL AND manifest_sha256 IS NULL "
++    "AND archive_id IS NULL AND completed_at IS NULL) OR (state<>'creating' "
++    "AND manifest_json IS NOT NULL AND manifest_sha256 IS NOT NULL "
++    "AND archive_id IS NOT NULL AND completed_at IS NOT NULL))"
++)
++_FAILED_CREATION_ALTERNATIVE = (
++    "(state='failed' AND integrity_state='failed' AND manifest_json IS NULL "
++    "AND manifest_sha256 IS NULL AND archive_id IS NULL AND completed_at IS NOT NULL "
++    "AND confirmation_label IS NULL AND verified_at IS NULL AND content_indexed_at IS NULL "
++    "AND restore_run_id IS NULL AND restore_started_at IS NULL AND restored_at IS NULL)"
++)
++
++_INSERT_BACKUP = """INSERT INTO managed_backups
++    (backup_id,household_id,proposal_id,create_idempotency_key,recipient_key_id,path,
++     confirmation_label,manifest_json,manifest_sha256,archive_id,state,integrity_state,
++     created_at,completed_at,verified_at,content_indexed_at,restore_run_id,
++     restore_started_at,restored_at,last_error)
++    VALUES
++    (:backup_id,:household_id,:proposal_id,:create_idempotency_key,:recipient_key_id,:path,
++     :confirmation_label,:manifest_json,:manifest_sha256,:archive_id,:state,:integrity_state,
++     :created_at,:completed_at,:verified_at,:content_indexed_at,:restore_run_id,
++     :restore_started_at,:restored_at,:last_error)"""
++
++
++def _private_path(tmp_path: Path, name: str) -> Path:
++    root = Path(os.path.realpath(tmp_path)) / "private"
++    root.mkdir(mode=0o700, exist_ok=True)
++    root.chmod(0o700)
++    return root / name
++
++
++def _config(path: Path) -> Config:
++    config = Config("apps/core/alembic.ini")
++    config.attributes["sqlcipher_path"] = path
++    config.attributes["sqlcipher_key"] = KEY
++    return config
++
++
++def _backup_row(number: int, **overrides: object) -> dict[str, object]:
++    suffix = f"{number:012d}"
++    row: dict[str, object] = {
++        "backup_id": f"00000000-0000-0000-0000-{suffix}",
++        "household_id": "00000000-0000-0000-0000-000000000101",
++        "proposal_id": f"10000000-0000-0000-0000-{suffix}",
++        "create_idempotency_key": f"20000000-0000-0000-0000-{suffix}",
++        "recipient_key_id": "synthetic-recipient-v1",
++        "path": f"/synthetic/backup-{number}.tuntun",
++        "confirmation_label": None,
++        "manifest_json": None,
++        "manifest_sha256": None,
++        "archive_id": None,
++        "state": "creating",
++        "integrity_state": "not_verified",
++        "created_at": TIMESTAMP,
++        "completed_at": None,
++        "verified_at": None,
++        "content_indexed_at": None,
++        "restore_run_id": None,
++        "restore_started_at": None,
++        "restored_at": None,
++        "last_error": None,
++    }
++    row.update(overrides)
++    return row
++
++
++def _completed_row(number: int) -> dict[str, object]:
++    return _backup_row(
++        number,
++        confirmation_label="synthetic-complete",
++        manifest_json="{}",
++        manifest_sha256="a" * 64,
++        archive_id="b" * 32,
++        state="available",
++        integrity_state="not_verified",
++        completed_at=TIMESTAMP,
++    )
++
++
++def _schema(db: sqlcipher3.Connection) -> str:
++    value = db.execute(
++        "SELECT sql FROM sqlite_master WHERE type='table' AND name='managed_backups'"
++    ).fetchone()[0]
++    assert isinstance(value, str)
++    return value
++
++
++def _schema_version(db: sqlcipher3.Connection) -> int:
++    return int(db.execute("PRAGMA schema_version").fetchone()[0])
++
++
++def _index_definitions(db: sqlcipher3.Connection) -> list[tuple[object, ...]]:
++    return db.execute(
++        "SELECT name,sql FROM sqlite_master "
++        "WHERE type='index' AND tbl_name='managed_backups' ORDER BY name"
++    ).fetchall()
++
++
++def _assert_integrity(db: sqlcipher3.Connection) -> None:
++    assert db.execute("PRAGMA writable_schema").fetchone() == (0,)
++    assert db.execute("PRAGMA integrity_check").fetchall() == [("ok",)]
++    assert db.execute("PRAGMA foreign_key_check").fetchall() == []
++
++
++def test_upgrade_preserves_completed_rows_children_and_indexes_and_allows_failure(
++    tmp_path: Path,
++) -> None:
++    path = _private_path(tmp_path, "failed-creation-upgrade.db")
++    config = _config(path)
++    command.upgrade(config, OLD_REVISION)
++    creating = _backup_row(1)
++    completed = _completed_row(2)
++    db = open_sqlcipher(path, KEY)
++    try:
++        db.execute(_INSERT_BACKUP, creating)
++        db.execute(_INSERT_BACKUP, completed)
++        db.execute(
++            "INSERT INTO managed_backup_profile_index "
++            "(backup_id,profile_id,evidence_sha256,indexed_at) VALUES(?,?,?,?)",
++            (
++                completed["backup_id"],
++                "30000000-0000-0000-0000-000000000002",
++                "c" * 64,
++                TIMESTAMP,
++            ),
++        )
++        db.commit()
++        old_schema = _schema(db)
++        indexes_before = _index_definitions(db)
++        with pytest.raises(sqlcipher3.IntegrityError):
++            db.execute(
++                "UPDATE managed_backups SET state='failed',integrity_state='failed',"
++                "completed_at=?,last_error=? WHERE backup_id=?",
++                (TIMESTAMP, "synthetic creation failure", creating["backup_id"]),
++            )
++        db.rollback()
++        rows_before = db.execute(
++            "SELECT * FROM managed_backups ORDER BY backup_id"
++        ).fetchall()
++        children_before = db.execute(
++            "SELECT * FROM managed_backup_profile_index ORDER BY backup_id,profile_id"
++        ).fetchall()
++        schema_version_before = _schema_version(db)
++    finally:
++        db.close()
++
++    command.upgrade(config, NEW_REVISION)
++    db = open_sqlcipher(path, KEY)
++    try:
++        assert _schema(db) == old_schema.replace(
++            _OLD_STATE_FRAGMENT,
++            _OLD_STATE_FRAGMENT[:-1] + " OR " + _FAILED_CREATION_ALTERNATIVE + ")",
++            1,
++        )
++        assert db.execute(
++            "SELECT * FROM managed_backups ORDER BY backup_id"
++        ).fetchall() == rows_before
++        assert db.execute(
++            "SELECT * FROM managed_backup_profile_index ORDER BY backup_id,profile_id"
++        ).fetchall() == children_before
++        assert _index_definitions(db) == indexes_before
++        assert _schema_version(db) == schema_version_before + 1
++        db.execute(
++            "UPDATE managed_backups SET state='failed',integrity_state='failed',"
++            "completed_at=?,last_error=? WHERE backup_id=?",
++            (TIMESTAMP, "synthetic creation failure", creating["backup_id"]),
++        )
++        db.commit()
++        assert db.execute(
++            "SELECT state,integrity_state,manifest_json,completed_at,last_error "
++            "FROM managed_backups WHERE backup_id=?",
++            (creating["backup_id"],),
++        ).fetchone() == (
++            "failed",
++            "failed",
++            None,
++            TIMESTAMP,
++            "synthetic creation failure",
++        )
++        _assert_integrity(db)
++    finally:
++        db.close()
++
++
++@pytest.mark.parametrize(
++    "mutation",
++    [
++        {"integrity_state": "not_verified"},
++        {"manifest_json": "{}"},
++        {"manifest_sha256": "a" * 64},
++        {"archive_id": "b" * 32},
++        {"completed_at": None},
++        {"confirmation_label": "not-confirmed"},
++        {"verified_at": TIMESTAMP},
++        {"content_indexed_at": TIMESTAMP},
++        {"restore_run_id": "40000000-0000-0000-0000-000000000001"},
++        {"restore_started_at": TIMESTAMP},
++        {"restored_at": TIMESTAMP},
++    ],
++)
++def test_failed_creation_rejects_partial_metadata_or_false_claims(
++    tmp_path: Path,
++    mutation: dict[str, object],
++) -> None:
++    path = _private_path(tmp_path, "failed-creation-invalid.db")
++    command.upgrade(_config(path), NEW_REVISION)
++    db = open_sqlcipher(path, KEY)
++    try:
++        invalid = _backup_row(
++            10,
++            state="failed",
++            integrity_state="failed",
++            completed_at=TIMESTAMP,
++            last_error="synthetic creation failure",
++        ) | mutation
++        with pytest.raises(sqlcipher3.IntegrityError):
++            db.execute(_INSERT_BACKUP, invalid)
++        db.rollback()
++        assert db.execute("SELECT count(*) FROM managed_backups").fetchone() == (0,)
++        _assert_integrity(db)
++    finally:
++        db.close()
++
++
++def test_downgrade_without_failed_creation_rows_restores_old_check(
++    tmp_path: Path,
++) -> None:
++    path = _private_path(tmp_path, "failed-creation-downgrade.db")
++    config = _config(path)
++    command.upgrade(config, NEW_REVISION)
++    completed = _completed_row(20)
++    db = open_sqlcipher(path, KEY)
++    try:
++        db.execute(_INSERT_BACKUP, completed)
++        db.commit()
++        indexes_before = _index_definitions(db)
++        new_schema = _schema(db)
++    finally:
++        db.close()
++
++    command.downgrade(config, OLD_REVISION)
++    db = open_sqlcipher(path, KEY)
++    try:
++        assert _schema(db) == new_schema.replace(
++            _OLD_STATE_FRAGMENT[:-1] + " OR " + _FAILED_CREATION_ALTERNATIVE + ")",
++            _OLD_STATE_FRAGMENT,
++            1,
++        )
++        assert _index_definitions(db) == indexes_before
++        assert db.execute(
++            "SELECT state,manifest_json FROM managed_backups WHERE backup_id=?",
++            (completed["backup_id"],),
++        ).fetchone() == ("available", "{}")
++        with pytest.raises(sqlcipher3.IntegrityError):
++            db.execute(
++                _INSERT_BACKUP,
++                _backup_row(
++                    21,
++                    state="failed",
++                    integrity_state="failed",
++                    completed_at=TIMESTAMP,
++                ),
++            )
++        db.rollback()
++        _assert_integrity(db)
++    finally:
++        db.close()
++
++
++def test_downgrade_refuses_failed_creation_rows_without_mutation(
++    tmp_path: Path,
++) -> None:
++    path = _private_path(tmp_path, "failed-creation-downgrade-refusal.db")
++    config = _config(path)
++    command.upgrade(config, NEW_REVISION)
++    failed = _backup_row(
++        30,
++        state="failed",
++        integrity_state="failed",
++        completed_at=TIMESTAMP,
++        last_error="synthetic creation failure",
++    )
++    db = open_sqlcipher(path, KEY)
++    try:
++        db.execute(_INSERT_BACKUP, failed)
++        db.commit()
++        schema_before = _schema(db)
++        schema_version_before = _schema_version(db)
++        indexes_before = _index_definitions(db)
++    finally:
++        db.close()
++
++    with pytest.raises(RuntimeError, match="failed backup creation downgrade refused"):
++        command.downgrade(config, OLD_REVISION)
++
++    db = open_sqlcipher(path, KEY)
++    try:
++        assert _schema(db) == schema_before
++        assert _schema_version(db) == schema_version_before
++        assert _index_definitions(db) == indexes_before
++        assert db.execute("SELECT state FROM managed_backups").fetchall() == [("failed",)]
++        assert db.execute("SELECT version_num FROM alembic_version").fetchall() == [
++            (NEW_REVISION,)
++        ]
++        _assert_integrity(db)
++    finally:
++        db.close()
++
++
++def test_upgrade_foreign_key_failure_rolls_back_schema_and_revision(
++    tmp_path: Path,
++) -> None:
++    path = _private_path(tmp_path, "failed-creation-fk-rollback.db")
++    config = _config(path)
++    command.upgrade(config, OLD_REVISION)
++    db = open_sqlcipher(path, KEY)
++    try:
++        db.execute("PRAGMA foreign_keys=OFF")
++        db.execute(
++            "INSERT INTO managed_backup_profile_index "
++            "(backup_id,profile_id,evidence_sha256,indexed_at) VALUES(?,?,?,?)",
++            (
++                "00000000-0000-0000-0000-000000000099",
++                "30000000-0000-0000-0000-000000000099",
++                "c" * 64,
++                TIMESTAMP,
++            ),
++        )
++        db.commit()
++        schema_before = _schema(db)
++        schema_version_before = _schema_version(db)
++    finally:
++        db.close()
++
++    with pytest.raises(
++        RuntimeError,
++        match="sqlite foreign key check failed after failed backup creation schema change",
++    ):
++        command.upgrade(config, NEW_REVISION)
++
++    db = open_sqlcipher(path, KEY)
++    try:
++        assert _schema(db) == schema_before
++        assert _schema_version(db) == schema_version_before
++        assert db.execute("SELECT version_num FROM alembic_version").fetchall() == [
++            (OLD_REVISION,)
++        ]
++        assert db.execute("PRAGMA writable_schema").fetchone() == (0,)
++    finally:
++        db.close()
++
++
++def test_upgrade_integrity_failure_rolls_back_schema_and_revision(
++    tmp_path: Path,
++    monkeypatch: pytest.MonkeyPatch,
++) -> None:
++    path = _private_path(tmp_path, "failed-creation-integrity-rollback.db")
++    config = _config(path)
++    command.upgrade(config, OLD_REVISION)
++    db = open_sqlcipher(path, KEY)
++    schema_before = _schema(db)
++    schema_version_before = _schema_version(db)
++    db.close()
++    original = Connection.exec_driver_sql
++
++    class _SyntheticRows:
++        def all(self) -> list[tuple[str]]:
++            return [("synthetic-integrity-failure",)]
++
++    def injected(self, statement, parameters=None, execution_options=None):
++        if statement == "PRAGMA integrity_check":
++            return _SyntheticRows()
++        return original(self, statement, parameters, execution_options)
++
++    monkeypatch.setattr(Connection, "exec_driver_sql", injected)
++    with pytest.raises(
++        RuntimeError,
++        match="sqlite integrity check failed after failed backup creation schema change",
++    ):
++        command.upgrade(config, NEW_REVISION)
++
++    db = open_sqlcipher(path, KEY)
++    try:
++        assert _schema(db) == schema_before
++        assert _schema_version(db) == schema_version_before
++        assert db.execute("SELECT version_num FROM alembic_version").fetchall() == [
++            (OLD_REVISION,)
++        ]
++        assert db.execute("PRAGMA writable_schema").fetchone() == (0,)
++    finally:
++        db.close()
+
+diff --git a/.superpowers/sdd/backup-failure-migrations-tests-before.py b/tests/integration/storage/test_migrations.py
+index 9a25c7c..928b637 100644
+--- a/.superpowers/sdd/backup-failure-migrations-tests-before.py
++++ b/tests/integration/storage/test_migrations.py
+@@ -263,27 +263,30 @@ def _private_path(tmp_path: Path, name: str) -> Path:
+     return root / name
+ 
+ 
+ def _config(path: Path, key: bytes = KEY) -> Config:
+     config = Config("apps/core/alembic.ini")
+     config.attributes["sqlcipher_path"] = path
+     config.attributes["sqlcipher_key"] = key
+     return config
+ 
+ 
+-def test_release_migration_graph_has_single_child_trial_head(
++def test_release_migration_graph_has_single_failed_backup_creation_head(
+     tmp_path: Path,
+ ) -> None:
+     config = _config(_private_path(tmp_path, "single-head.db"))
+     script = ScriptDirectory.from_config(config)
+ 
+-    assert script.get_heads() == ["0016_private_beta_child_trial_consent"]
++    assert script.get_heads() == ["0017_failed_backup_creation"]
++    assert script.get_revision("0017_failed_backup_creation").down_revision == (
++        "0016_private_beta_child_trial_consent"
++    )
+     assert script.get_revision("0016_private_beta_child_trial_consent").down_revision == (
+         "0015_owner_action_sessions"
+     )
+     assert script.get_revision("0015_owner_action_sessions").down_revision == (
+         "0014_argon2id_human_credentials"
+     )
+     assert script.get_revision("0014_argon2id_human_credentials").down_revision == (
+         "0013_restore_webauthn_challenge_compat"
+     )
+ 
+@@ -359,21 +362,21 @@ def test_upgrade_from_old_0010_rebuilds_webauthn_challenge_restore_checks(
+             _insert_restore_webauthn_challenge(
+                 db,
+                 challenge_id=_owner_auth_uuid(9703),
+                 purpose="restore_admin",
+             )
+         assert db.execute(
+             "SELECT purpose FROM webauthn_challenges WHERE id=?",
+             (_owner_auth_uuid(9702),),
+         ).fetchone() == ("restore",)
+         assert db.execute("SELECT version_num FROM alembic_version").fetchall() == [
+-            ("0016_private_beta_child_trial_consent",)
++            ("0017_failed_backup_creation",)
+         ]
+     finally:
+         db.close()
+ 
+ 
+ def test_0014_argon2id_migration_preserves_legacy_verifier_rows(
+     tmp_path: Path,
+ ) -> None:
+     path = _private_path(tmp_path, "argon2-legacy-preserve.db")
+     config = _config(path)
+@@ -391,21 +394,21 @@ def test_0014_argon2id_migration_preserves_legacy_verifier_rows(
+             digest=b"d" * 32,
+         )
+     finally:
+         db.close()
+ 
+     command.upgrade(config, "head")
+ 
+     db = open_sqlcipher(path, KEY)
+     try:
+         assert db.execute("SELECT version_num FROM alembic_version").fetchall() == [
+-            ("0016_private_beta_child_trial_consent",)
++            ("0017_failed_backup_creation",)
+         ]
+         assert db.execute(
+             "SELECT verifier_scheme,verifier_salt,verifier_hmac FROM auth_credentials WHERE id=?",
+             (credential_id,),
+         ).fetchone() == ("scrypt-sha256-v1", b"s" * 16, b"d" * 32)
+     finally:
+         db.close()
+ 
+     command.downgrade(config, "0013_restore_webauthn_challenge_compat")
+ 
+@@ -442,21 +445,21 @@ def test_0014_argon2id_downgrade_refuses_new_verifiers_fail_closed(
+         )
+     finally:
+         db.close()
+ 
+     with pytest.raises(RuntimeError, match="argon2id verifier downgrade refused"):
+         command.downgrade(config, "0013_restore_webauthn_challenge_compat")
+ 
+     db = open_sqlcipher(path, KEY)
+     try:
+         assert db.execute("SELECT version_num FROM alembic_version").fetchall() == [
+-            ("0016_private_beta_child_trial_consent",)
++            ("0017_failed_backup_creation",)
+         ]
+         assert db.execute(
+             "SELECT verifier_scheme FROM auth_credentials WHERE id=?",
+             (credential_id,),
+         ).fetchone() == ("argon2id-v1$m=65536,t=3,p=1",)
+     finally:
+         db.close()
+ 
+ 
+ def test_0014_argon2id_migration_rejects_legacy_factor_scheme_mismatch_before_rewrite(
+@@ -1737,43 +1740,43 @@ def test_foundation_upgrade_downgrade_upgrade(tmp_path: Path) -> None:
+ 
+ def test_lifecycle_migration_state_verifier_accepts_exact_main_head_and_absent_search(
+     tmp_path: Path,
+ ) -> None:
+     path = _private_path(tmp_path, "lifecycle-state.db")
+     command.upgrade(_config(path), "head")
+ 
+     assert storage_commands._verify_installed_migration_state(
+         path,
+         KEY,
+-        "0016_private_beta_child_trial_consent",
++        "0017_failed_backup_creation",
+     ) == {
+-        "database_head": "0016_private_beta_child_trial_consent",
++        "database_head": "0017_failed_backup_creation",
+         "search_feature": "absent",
+     }
+ 
+ 
+ def test_lifecycle_migration_state_verifier_rejects_arbitrary_main_head(
+     tmp_path: Path,
+ ) -> None:
+     path = _private_path(tmp_path, "lifecycle-main-drift.db")
+     command.upgrade(_config(path), "head")
+     db = open_sqlcipher(path, KEY)
+     db.execute("DELETE FROM alembic_version")
+     db.execute("INSERT INTO alembic_version (version_num) VALUES (?)", ("9999_backdoor",))
+     db.commit()
+     db.close()
+ 
+     with pytest.raises(storage_commands.InstallationError, match="phase1 migration graph mismatch"):
+         storage_commands._verify_installed_migration_state(
+             path,
+             KEY,
+-            "0016_private_beta_child_trial_consent",
++            "0017_failed_backup_creation",
+         )
+ 
+ 
+ def test_lifecycle_migration_state_verifier_rejects_arbitrary_search_namespace(
+     tmp_path: Path,
+ ) -> None:
+     path = _private_path(tmp_path, "lifecycle-search-drift.db")
+     command.upgrade(_config(path), "head")
+     db = open_sqlcipher(path, KEY)
+     db.execute(
+@@ -1783,39 +1786,39 @@ def test_lifecycle_migration_state_verifier_rejects_arbitrary_search_namespace(
+         "INSERT INTO alembic_version_experimental_search (version_num) VALUES (?)",
+         ("search_9999_backdoor",),
+     )
+     db.commit()
+     db.close()
+ 
+     with pytest.raises(storage_commands.InstallationError, match="phase1 migration graph mismatch"):
+         storage_commands._verify_installed_migration_state(
+             path,
+             KEY,
+-            "0016_private_beta_child_trial_consent",
++            "0017_failed_backup_creation",
+         )
+ 
+ 
+ def test_lifecycle_migration_state_verifier_rejects_search_tables_without_namespace(
+     tmp_path: Path,
+ ) -> None:
+     path = _private_path(tmp_path, "lifecycle-search-table-without-namespace.db")
+     command.upgrade(_config(path), "head")
+     db = open_sqlcipher(path, KEY)
+     db.execute("CREATE TABLE search_capabilities (id TEXT PRIMARY KEY)")
+     db.commit()
+     db.close()
+ 
+     with pytest.raises(storage_commands.InstallationError, match="phase1 migration graph mismatch"):
+         storage_commands._verify_installed_migration_state(
+             path,
+             KEY,
+-            "0016_private_beta_child_trial_consent",
++            "0017_failed_backup_creation",
+         )
+ 
+ 
+ def test_lifecycle_migration_state_verifier_accepts_exact_search_namespace(
+     tmp_path: Path,
+ ) -> None:
+     path = _private_path(tmp_path, "lifecycle-search-exact.db")
+     command.upgrade(_config(path), "head")
+     db = open_sqlcipher(path, KEY)
+     db.execute(
+@@ -1826,23 +1829,23 @@ def test_lifecycle_migration_state_verifier_accepts_exact_search_namespace(
+         ("search_0001_experimental_search",),
+     )
+     db.execute("CREATE TABLE search_capabilities (id TEXT PRIMARY KEY)")
+     db.execute("CREATE TABLE experimental_search_attempts (id TEXT PRIMARY KEY)")
+     db.commit()
+     db.close()
+ 
+     assert storage_commands._verify_installed_migration_state(
+         path,
+         KEY,
+-        "0016_private_beta_child_trial_consent",
++        "0017_failed_backup_creation",
+     ) == {
+-        "database_head": "0016_private_beta_child_trial_consent",
++        "database_head": "0017_failed_backup_creation",
+         "search_feature": "present",
+     }
+ 
+ 
+ def test_lifecycle_migration_state_verifier_rejects_search_namespace_missing_table(
+     tmp_path: Path,
+ ) -> None:
+     path = _private_path(tmp_path, "lifecycle-search-missing-table.db")
+     command.upgrade(_config(path), "head")
+     db = open_sqlcipher(path, KEY)
+@@ -1854,21 +1857,21 @@ def test_lifecycle_migration_state_verifier_rejects_search_namespace_missing_tab
+         ("search_0001_experimental_search",),
+     )
+     db.execute("CREATE TABLE search_capabilities (id TEXT PRIMARY KEY)")
+     db.commit()
+     db.close()
+ 
+     with pytest.raises(storage_commands.InstallationError, match="phase1 migration graph mismatch"):
+         storage_commands._verify_installed_migration_state(
+             path,
+             KEY,
+-            "0016_private_beta_child_trial_consent",
++            "0017_failed_backup_creation",
+         )
+ 
+ 
+ @pytest.mark.parametrize(
+     "extra_table",
+     (
+         "alembic_version_experimental_search_shadow",
+         "experimental_search_shadow",
+         "search_capabilities_shadow",
+     ),
+@@ -1890,21 +1893,21 @@ def test_lifecycle_migration_state_verifier_rejects_unexpected_search_feature_ta
+     db.execute("CREATE TABLE search_capabilities (id TEXT PRIMARY KEY)")
+     db.execute("CREATE TABLE experimental_search_attempts (id TEXT PRIMARY KEY)")
+     db.execute(f"CREATE TABLE {extra_table} (id TEXT PRIMARY KEY)")
+     db.commit()
+     db.close()
+ 
+     with pytest.raises(storage_commands.InstallationError, match="phase1 migration graph mismatch"):
+         storage_commands._verify_installed_migration_state(
+             path,
+             KEY,
+-            "0016_private_beta_child_trial_consent",
++            "0017_failed_backup_creation",
+         )
+ 
+ 
+ def test_lifecycle_migration_state_verifier_rejects_unexpected_search_feature_view(
+     tmp_path: Path,
+ ) -> None:
+     path = _private_path(tmp_path, "lifecycle-search-extra-view.db")
+     command.upgrade(_config(path), "head")
+     db = open_sqlcipher(path, KEY)
+     db.execute(
+@@ -1917,21 +1920,21 @@ def test_lifecycle_migration_state_verifier_rejects_unexpected_search_feature_vi
+     db.execute("CREATE TABLE search_capabilities (id TEXT PRIMARY KEY)")
+     db.execute("CREATE TABLE experimental_search_attempts (id TEXT PRIMARY KEY)")
+     db.execute("CREATE VIEW experimental_search_shadow AS SELECT id FROM search_capabilities")
+     db.commit()
+     db.close()
+ 
+     with pytest.raises(storage_commands.InstallationError, match="phase1 migration graph mismatch"):
+         storage_commands._verify_installed_migration_state(
+             path,
+             KEY,
+-            "0016_private_beta_child_trial_consent",
++            "0017_failed_backup_creation",
+         )
+ 
+ 
+ def test_revision_0001_ignores_tables_added_to_future_application_metadata(
+     tmp_path: Path,
+ ) -> None:
+     future = Table("future_phase_table", metadata, Column("id", Integer, primary_key=True))
+     try:
+         path = _private_path(tmp_path, "frozen-0001.db")
+         command.upgrade(_config(path), "0001_foundation")
+@@ -1997,21 +2000,21 @@ def test_downgrade_ddl_is_atomic_when_revision_fails(
+         raise RuntimeError("injected downgrade failure")
+ 
+     monkeypatch.setattr(MetaData, "drop_all", drop_then_fail)
+     with pytest.raises(RuntimeError, match="injected downgrade failure"):
+         command.downgrade(config, "base")
+ 
+     db = open_sqlcipher(path, KEY)
+     assert _non_sqlite_tables(db) == EXPECTED_HEAD_TABLES
+     assert _triggers(db) == EXPECTED_HEAD_TRIGGERS
+     assert db.execute("SELECT version_num FROM alembic_version").fetchall() == [
+-        ("0016_private_beta_child_trial_consent",)
++        ("0017_failed_backup_creation",)
+     ]
+     db.close()
+ 
+ 
+ def test_enrollment_template_binding_columns_are_migrated(
+     tmp_path: Path,
+ ) -> None:
+     path = _private_path(tmp_path, "biometric-template-binding.db")
+     command.upgrade(_config(path), "head")
+     db = open_sqlcipher(path, KEY)
+@@ -2074,21 +2077,21 @@ def test_enrollment_template_binding_columns_are_migrated(
+     db = open_sqlcipher(path, KEY)
+     reupgraded_template_columns = {
+         str(row[1]): tuple(row) for row in db.execute("PRAGMA table_info('biometric_templates')")
+     }
+     reupgraded_enrollment_columns = {
+         str(row[1]): tuple(row) for row in db.execute("PRAGMA table_info('enrollment_sessions')")
+     }
+     assert "enrollment_session_id" in reupgraded_template_columns
+     assert "synthetic_template_id" in reupgraded_enrollment_columns
+     assert db.execute("SELECT version_num FROM alembic_version").fetchall() == [
+-        ("0016_private_beta_child_trial_consent",)
++        ("0017_failed_backup_creation",)
+     ]
+     db.close()
+ 
+ 
+ def test_0007_adds_content_minimized_privacy_post_response_jobs(
+     tmp_path: Path,
+ ) -> None:
+     path = _private_path(tmp_path, "privacy-post-response.db")
+     config = _config(path)
+     command.upgrade(config, "0007_privacy_post_response_jobs")

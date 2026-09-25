@@ -1,0 +1,466 @@
+Base and HEAD: f779ee813929fdcf142d4adc681d2704c83f3a09 (uncommitted task; no commits)
+Tracked files were clean before this task. Includes all five task paths only.
+
+ scripts/collect_target_runtime.py                 |  5 ++--
+ scripts/run_release_ceremony.py                   | 16 +++++++----
+ tests/release/test_release_ceremony_production.py | 33 ++++++++++++++++++-----
+ tests/security/task5_evidence_support.py          |  3 ++-
+ 4 files changed, 43 insertions(+), 14 deletions(-)
+
+New file: tests/unit/test_installed_release_record_location.py
+
+diff --git a/scripts/collect_target_runtime.py b/scripts/collect_target_runtime.py
+index bce1858..e69632f 100644
+--- a/scripts/collect_target_runtime.py
++++ b/scripts/collect_target_runtime.py
+@@ -27,20 +27,21 @@ COMMANDS = {
+     "sockets": ("lsof", "-nP", "-i"),
+ }
+ PACKET_FACT_COMMAND = ("/usr/sbin/tcpdump", "-q", "-n", "-tt", "-l")
+ HARDWARE_ID_COMMAND = ("ioreg", "-rd1", "-c", "IOPlatformExpertDevice")
+ BOOT_ID_COMMAND = ("sysctl", "-n", "kern.boottime")
+ DEFAULT_RUNTIME_ROOT = Path.home() / "Library/Application Support/Tuntun/runtime"
+ DEFAULT_CONFIG_ROOT = Path.home() / "Library/Application Support/Tuntun/config"
+ STREAM_BYTES = 1024 * 1024
+ MAX_CONFIG_FILES = 100_000
+ MAX_CONTROL_BYTES = 1_048_576
++INSTALLED_RELEASE_RECORD_SUFFIX = ".installed-release.json"
+ 
+ 
+ def _read_frozen_bytes(path: Path, limit: int = MAX_CONTROL_BYTES) -> bytes:
+     named = path.stat(follow_symlinks=False)
+     fd = os.open(path, os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0))
+     try:
+         opened = os.fstat(fd)
+         if (
+             not stat.S_ISREG(opened.st_mode)
+             or opened.st_size > limit
+@@ -163,23 +164,23 @@ def _installed_binding(
+     runtime_root: Path,
+     config_root: Path,
+     runner: Any,
+     commissioning: Mapping[str, Any],
+ ) -> dict[str, Any]:
+     releases = (runtime_root / "releases").resolve(strict=True)
+     current_link = runtime_root / "current"
+     if not current_link.is_symlink():
+         raise RuntimeError("installed release link invalid")
+     current = current_link.resolve(strict=True)
+-    if not current.is_relative_to(releases):
++    if current == releases or not current.is_relative_to(releases) or not current.is_dir():
+         raise RuntimeError("installed release link invalid")
+-    manifest_path = current / "release-manifest.json"
++    manifest_path = current.with_name(current.name + INSTALLED_RELEASE_RECORD_SUFFIX)
+     if manifest_path.is_symlink() or not manifest_path.is_file():
+         raise RuntimeError("installed release manifest invalid")
+     manifest_bytes = _read_frozen_bytes(manifest_path)
+     manifest = parse_control_json_bytes(manifest_bytes, max_bytes=65_536, require_canonical=True)
+     if (
+         set(manifest) != {"schema_version", "version", "commit", "installed_artifact_sha256"}
+         or manifest["schema_version"] != "tuntun.installed-release.v1"
+     ):
+         raise RuntimeError("installed release manifest invalid")
+     if (
+diff --git a/scripts/run_release_ceremony.py b/scripts/run_release_ceremony.py
+index 7e407ec..bc592dc 100644
+--- a/scripts/run_release_ceremony.py
++++ b/scripts/run_release_ceremony.py
+@@ -27,21 +27,24 @@ from cryptography import x509
+ from cryptography.exceptions import InvalidSignature
+ from cryptography.hazmat.primitives import hashes, serialization
+ from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
+ from cryptography.x509.oid import NameOID
+ 
+ ROOT = Path(__file__).resolve().parents[1]
+ if str(ROOT) not in sys.path:
+     sys.path.insert(0, str(ROOT))
+ 
+ from scripts.collect_release_evidence import collect  # noqa: E402
+-from scripts.collect_target_runtime import PACKET_FACT_COMMAND  # noqa: E402
++from scripts.collect_target_runtime import (  # noqa: E402
++    INSTALLED_RELEASE_RECORD_SUFFIX,
++    PACKET_FACT_COMMAND,
++)
+ from scripts.commission_release_target import (  # noqa: E402
+     TARGET_EVIDENCE_NAMESPACE,
+     commission_target,
+ )
+ from scripts.evidence import (  # noqa: E402
+     MAX_SIGNED_EVIDENCE_BYTES,
+     Clock,
+     EvidenceSigningService,
+     KeychainEvidenceSigner,
+     SignedEvidence,
+@@ -261,27 +264,27 @@ def _copy_tree_regular_files(source: Path, destination: Path) -> None:
+         target.parent.mkdir(parents=True, exist_ok=True)
+         shutil.copyfile(source / relative, target)
+ 
+ 
+ def _current_release_dir(runtime_root: Path) -> Path:
+     releases = (runtime_root / "releases").resolve(strict=True)
+     current_link = runtime_root / "current"
+     if not current_link.is_symlink():
+         raise RuntimeError("installed release link invalid")
+     current = current_link.resolve(strict=True)
+-    if not current.is_relative_to(releases):
++    if current == releases or not current.is_relative_to(releases) or not current.is_dir():
+         raise RuntimeError("installed release link invalid")
+     return current
+ 
+ 
+ def _read_installed_manifest(release_dir: Path) -> Mapping[str, Any]:
+-    manifest_path = release_dir / "release-manifest.json"
++    manifest_path = release_dir.with_name(release_dir.name + INSTALLED_RELEASE_RECORD_SUFFIX)
+     if manifest_path.is_symlink() or not manifest_path.is_file():
+         raise RuntimeError("installed release manifest invalid")
+     manifest = parse_control_json(manifest_path, max_bytes=65_536, require_canonical=True)
+     if (
+         not isinstance(manifest, Mapping)
+         or set(manifest) != {"schema_version", "version", "commit", "installed_artifact_sha256"}
+         or manifest["schema_version"] != "tuntun.installed-release.v1"
+     ):
+         raise RuntimeError("installed release manifest invalid")
+     return manifest
+@@ -1078,21 +1081,21 @@ class ProductionReleaseRunner:
+     ) -> None:
+         release_dir = _current_release_dir(self.runtime_root)
+         manifest = _read_installed_manifest(release_dir)
+         if manifest != {
+             "schema_version": "tuntun.installed-release.v1",
+             "version": qualified.payload["candidate_version"],
+             "commit": qualified.payload["commit"],
+             "installed_artifact_sha256": expected_tree.root_sha256,
+         }:
+             raise RuntimeError("installed release manifest invalid")
+-        installed_tree = _tree_manifest_excluding(release_dir, frozenset({"release-manifest.json"}))
++        installed_tree = _tree_manifest(release_dir)
+         if installed_tree != expected_tree:
+             raise RuntimeError("qualified artifact mismatch")
+         marker = self._read_evidence_pending_marker()
+         if (
+             marker.get("target_host_id") != commissioning_payload["target_host_id"]
+             or marker.get("qualification_manifest_sha256") != qualification_sha
+             or type(marker.get("core_leaf_sha256")) is not str
+             or DIGEST_RE.fullmatch(marker["core_leaf_sha256"]) is None
+         ):
+             raise RuntimeError("qualification ceremony incomplete")
+@@ -1132,21 +1135,24 @@ class ProductionReleaseRunner:
+         _remove_specific_tree(config_tmp)
+         runtime_release = runtime_tmp / "releases" / release_name
+         runtime_release.mkdir(parents=True)
+         _copy_tree_regular_files(self.config.release_candidate_dir, runtime_release)
+         installed_manifest = {
+             "schema_version": "tuntun.installed-release.v1",
+             "version": qualified.payload["candidate_version"],
+             "commit": qualified.payload["commit"],
+             "installed_artifact_sha256": tree.root_sha256,
+         }
+-        (runtime_release / "release-manifest.json").write_bytes(canonical(installed_manifest))
++        installed_record = runtime_release.with_name(
++            runtime_release.name + INSTALLED_RELEASE_RECORD_SUFFIX
++        )
++        installed_record.write_bytes(canonical(installed_manifest))
+         (runtime_tmp / "current").symlink_to(Path("releases") / release_name)
+         config_tmp.mkdir(parents=True)
+         self._write_core_tls_material(config_tmp, commissioning_payload, qualification_sha)
+         config_tmp.rename(self.config_root)
+         runtime_tmp.rename(self.runtime_root)
+         self._verify_evidence_pending_install(
+             qualified, commissioning_payload, qualification_sha, tree
+         )
+ 
+     def verify_evidence_pending_install(
+diff --git a/tests/release/test_release_ceremony_production.py b/tests/release/test_release_ceremony_production.py
+index 9eced7e..e4cae10 100644
+--- a/tests/release/test_release_ceremony_production.py
++++ b/tests/release/test_release_ceremony_production.py
+@@ -226,24 +226,21 @@ def test_qualification_reachy_artifacts_keep_assembler_tar_gz_sidecar_names(
+             version="0.1.0-beta.1",
+             commit="4a9af98b3851ac97f04c391454a0a2712f41cb4b",
+             source_date_epoch=1_777_777_777,
+             installed_artifact_sha256="0" * 64,
+         ),
+         "qualification-a",
+     )
+ 
+     by_role = {item["role"]: item for item in snapshot.artifacts}
+     assert by_role["reachy_package"]["path"] == "dist/tuntun-edge-0.1.0-beta.1.tar.gz"
+-    assert (
+-        by_role["reachy_package_sha256"]["path"]
+-        == "dist/tuntun-edge-0.1.0-beta.1.tar.gz.sha256"
+-    )
++    assert by_role["reachy_package_sha256"]["path"] == "dist/tuntun-edge-0.1.0-beta.1.tar.gz.sha256"
+     assert (
+         by_role["reachy_package_manifest"]["path"]
+         == "dist/tuntun-edge-0.1.0-beta.1.tar.gz.manifest.json"
+     )
+ 
+ 
+ def test_production_tool_versions_match_signed_security_payload_shape() -> None:
+     from scripts.run_release_ceremony import ROOT, ProductionReleaseRunner, ReleaseCeremonyConfig
+     from scripts.verify_release_evidence import REQUIRED_SECURITY_TOOL_NAMES
+ 
+@@ -577,36 +574,48 @@ def test_network_scanner_verifies_target_evidence_peer_with_commissioning_bound_
+         "192.168.50.10",
+         "--namespace",
+         "tuntun.release.qualification-target.v1",
+         "--key-id",
+         "target-evidence-ed25519-v1:abcdef0123456789",
+         "--cert-fingerprint",
+         "c" * 64,
+     ) in executor.calls
+ 
+ 
++@pytest.mark.parametrize(
++    "candidate_manifest_names",
++    [
++        (),
++        ("release-manifest.json",),
++        ("installed-release.json",),
++        ("release-manifest.json", "installed-release.json"),
++    ],
++)
+ def test_production_runner_installs_and_verifies_exact_bytes_on_clean_target(
+-    tmp_path, monkeypatch
++    tmp_path, monkeypatch, candidate_manifest_names: tuple[str, ...]
+ ) -> None:
+     from scripts.run_release_ceremony import (
+         PHYSICAL_GATE_ENV,
+         ProductionReleaseRunner,
+         ReleaseCeremonyConfig,
+         _tree_manifest,
+     )
+ 
+     candidate = Candidate()
+     keys = signer_specs()
+     candidate_dir = tmp_path / "candidate"
+     qualification_runner = __import__(
+         "tests.security.task5_evidence_support", fromlist=["QualificationRunner"]
+     ).QualificationRunner(candidate_dir, candidate)
++    candidate_manifest = b'{"synthetic_signed_candidate":"preserve-exact-bytes"}'
++    for name in candidate_manifest_names:
++        (candidate_dir / name).write_bytes(candidate_manifest)
+     qualification = make_qualification_envelope(
+         candidate, qualification_runner, keys["qualification"].signer
+     )
+     commissioning = make_commissioning_envelope(
+         qualification_runner,
+         keys["target_commissioning"].signer,
+         evidence.signed_envelope_sha256(qualification),
+     )
+     registry_dir = tmp_path / "registry"
+     build_registry(registry_dir, keys)
+@@ -628,22 +637,25 @@ def test_production_runner_installs_and_verifies_exact_bytes_on_clean_target(
+ 
+     runner.install_evidence_pending_exact_bytes(
+         qualification,
+         commissioning,
+         expected_manifest_sha256=evidence.signed_envelope_sha256(qualification),
+     )
+ 
+     current = runner.runtime_root / "current"
+     assert current.is_symlink()
+     installed_release = current.resolve(strict=True)
++    for name in candidate_manifest_names:
++        assert (installed_release / name).read_bytes() == candidate_manifest
++    assert _tree_manifest(installed_release) == _tree_manifest(candidate_dir)
+     manifest = evidence.parse_control_json(
+-        installed_release / "release-manifest.json",
++        installed_release.with_name(installed_release.name + ".installed-release.json"),
+         max_bytes=65_536,
+         require_canonical=True,
+     )
+     installed_artifact_sha256 = _tree_manifest(candidate_dir).root_sha256
+     assert manifest == {
+         "schema_version": "tuntun.installed-release.v1",
+         "version": candidate.version,
+         "commit": candidate.commit,
+         "installed_artifact_sha256": installed_artifact_sha256,
+     }
+@@ -651,20 +663,29 @@ def test_production_runner_installs_and_verifies_exact_bytes_on_clean_target(
+         assert (installed_release / artifact["path"]).read_bytes() == (
+             candidate_dir / artifact["path"]
+         ).read_bytes()
+     assert (runner.config_root / "tls" / "core-cert.pem").is_file()
+ 
+     runner.verify_evidence_pending_install(
+         qualification,
+         commissioning,
+         expected_manifest_sha256=evidence.signed_envelope_sha256(qualification),
+     )
++    for candidate_manifest_name in candidate_manifest_names:
++        (installed_release / candidate_manifest_name).write_bytes(b"changed candidate manifest")
++        with pytest.raises(RuntimeError, match="qualified artifact mismatch"):
++            runner.verify_evidence_pending_install(
++                qualification,
++                commissioning,
++                expected_manifest_sha256=evidence.signed_envelope_sha256(qualification),
++            )
++        (installed_release / candidate_manifest_name).write_bytes(candidate_manifest)
+     (installed_release / qualification.payload["artifacts"][0]["path"]).write_text(
+         "tampered\n", encoding="utf-8"
+     )
+     with pytest.raises(RuntimeError, match="qualified artifact mismatch"):
+         runner.verify_evidence_pending_install(
+             qualification,
+             commissioning,
+             expected_manifest_sha256=evidence.signed_envelope_sha256(qualification),
+         )
+ 
+diff --git a/tests/security/task5_evidence_support.py b/tests/security/task5_evidence_support.py
+index 27ce800..4c37268 100644
+--- a/tests/security/task5_evidence_support.py
++++ b/tests/security/task5_evidence_support.py
+@@ -498,21 +498,22 @@ class ReleaseEvidenceRunner:
+ 
+     def _install_runtime_dirs(self) -> None:
+         release = self.runtime_root / "releases" / VERSION
+         release.mkdir(parents=True)
+         manifest = {
+             "schema_version": "tuntun.installed-release.v1",
+             "version": VERSION,
+             "commit": COMMIT,
+             "installed_artifact_sha256": DIGEST_B,
+         }
+-        (release / "release-manifest.json").write_bytes(evidence.canonical(manifest))
++        installed_record = release.with_name(release.name + ".installed-release.json")
++        installed_record.write_bytes(evidence.canonical(manifest))
+         (self.runtime_root / "current").symlink_to(release)
+         (self.config_root / "tls").mkdir(parents=True)
+         (self.config_root / "tls" / "core-cert.pem").write_text(
+             "synthetic cert\n", encoding="utf-8"
+         )
+         (self.config_root / "config.json").write_bytes(b'{"schema_version":"synthetic"}')
+ 
+     def run(self, argv: tuple[str, ...]) -> ToolResult:
+         self.calls.append(argv)
+         if argv[:3] == ("uv", "run", "python") and argv[3] == "scripts/verify_private_data.py":
+
+diff --git a/tests/unit/test_installed_release_record_location.py b/tests/unit/test_installed_release_record_location.py
+new file mode 100644
+index 0000000..b33ef18
+--- /dev/null
++++ b/tests/unit/test_installed_release_record_location.py
+@@ -0,0 +1,122 @@
++from __future__ import annotations
++
++from hashlib import sha256
++from pathlib import Path
++
++import pytest
++
++from scripts import collect_target_runtime as collector
++from scripts import run_release_ceremony as ceremony
++from scripts.evidence import canonical
++from tests.security.task5_evidence_support import make_target_receipts
++
++RECORD = {
++    "schema_version": "tuntun.installed-release.v1",
++    "version": "0.1.0-beta.1",
++    "commit": "a" * 40,
++    "installed_artifact_sha256": "b" * 64,
++}
++
++
++class ForbiddenCollector:
++    def run_checked(self, command: tuple[str, ...]) -> None:
++        raise AssertionError("invalid metadata reached an external command")
++
++
++def layout(tmp_path: Path) -> tuple[Path, Path]:
++    runtime = tmp_path / "runtime"
++    release = runtime / "releases" / "candidate"
++    release.mkdir(parents=True)
++    (runtime / "current").symlink_to(Path("releases/candidate"))
++    return runtime, release
++
++
++def record_path(release: Path) -> Path:
++    return release.with_name(release.name + ".installed-release.json")
++
++
++def observe(reader: str, runtime: Path) -> object:
++    if reader == "ceremony":
++        return ceremony._read_installed_manifest(ceremony._current_release_dir(runtime))
++    return collector._installed_binding(
++        runtime, runtime.parent / "config", ForbiddenCollector(), {}
++    )
++
++
++def test_ceremony_reads_only_release_sibling_record(tmp_path: Path) -> None:
++    runtime, release = layout(tmp_path)
++    record_path(release).write_bytes(canonical(RECORD))
++    (release / "release-manifest.json").write_bytes(b"original signed candidate bytes")
++    (release / "installed-release.json").write_bytes(b"candidate-owned same-name file")
++    assert observe("ceremony", runtime) == RECORD
++
++
++def test_collector_hashes_sibling_record_with_both_candidate_names(tmp_path: Path) -> None:
++    receipts = make_target_receipts(tmp_path)
++    runtime = receipts.runner.runtime_root
++    release = (runtime / "current").resolve(strict=True)
++    for name in ("release-manifest.json", "installed-release.json"):
++        (release / name).write_bytes(b"candidate-owned bytes, not an installed observation")
++    binding = collector._installed_binding(
++        runtime,
++        receipts.runner.config_root,
++        receipts.runner.target_runner,
++        receipts.commissioning.payload,
++    )
++    assert (
++        binding["installed_manifest_sha256"]
++        == sha256(record_path(release).read_bytes()).hexdigest()
++    )
++    assert binding["commit"] == receipts.candidate.commit
++
++
++@pytest.mark.parametrize("reader", ["ceremony", "collector"])
++@pytest.mark.parametrize("record_state", ["missing", "symlink"])
++def test_invalid_sibling_record_never_falls_back_to_candidate_files(
++    tmp_path: Path, reader: str, record_state: str
++) -> None:
++    runtime, release = layout(tmp_path)
++    for path in (
++        runtime / "installed-release.json",
++        release / "release-manifest.json",
++        release / "installed-release.json",
++    ):
++        path.write_bytes(canonical(RECORD))
++    if record_state == "symlink":
++        record_path(release).symlink_to(release / "installed-release.json")
++    with pytest.raises(RuntimeError, match="installed release manifest invalid"):
++        observe(reader, runtime)
++
++
++@pytest.mark.parametrize("reader", ["ceremony", "collector"])
++def test_current_switch_never_reuses_previous_release_record(tmp_path: Path, reader: str) -> None:
++    runtime, release = layout(tmp_path)
++    record_path(release).write_bytes(canonical(RECORD))
++    replacement = release.with_name("replacement")
++    replacement.mkdir()
++    (runtime / "current").unlink()
++    (runtime / "current").symlink_to(Path("releases/replacement"))
++    with pytest.raises(RuntimeError, match="installed release manifest invalid"):
++        observe(reader, runtime)
++    assert record_path(release).read_bytes() == canonical(RECORD)
++
++
++@pytest.mark.parametrize("reader", ["ceremony", "collector"])
++@pytest.mark.parametrize("target_kind", ["releases_root", "regular_file", "outside"])
++def test_sibling_lookup_requires_contained_release_directory(
++    tmp_path: Path, reader: str, target_kind: str
++) -> None:
++    runtime, release = layout(tmp_path)
++    if target_kind == "releases_root":
++        target = release.parent
++    elif target_kind == "regular_file":
++        target = release.with_name("not-a-directory")
++        target.write_bytes(b"not a release")
++    else:
++        target = tmp_path / "outside"
++        target.mkdir()
++    record_path(target).write_bytes(canonical(RECORD))
++    (runtime / "current").unlink()
++    (runtime / "current").symlink_to(target)
++    with pytest.raises(RuntimeError, match="installed release link invalid"):
++        observe(reader, runtime)

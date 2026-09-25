@@ -1,0 +1,18 @@
+[
+  {
+    "path": "apps/core/src/tuntun_core/bootstrap/container.py",
+    "sha256": "a41f66841aeeaf7797e0b4f1d7df3ccd0f797a2cb6b12eda6c4d013239ff253c"
+  },
+  {
+    "path": "apps/core/src/tuntun_core/workflows/langgraph_adapter.py",
+    "sha256": "3a2a3ecd01cd2d9db878c4062301f24707fcfd0cb2a5daa9917c13f7dd74676e"
+  },
+  {
+    "path": "tests/integration/api/test_guest_bootstrap.py",
+    "sha256": "57548274efc254863dc10bdddaa5294dd56427d9635cb78ca432f9da4f31772d"
+  },
+  {
+    "path": "tests/integration/search/test_search_operation_engine_handoff.py",
+    "sha256": "e59a652cb2b58d1379882b983739489eee32c8537f2109fe3d857d9c7079c05d"
+  }
+]

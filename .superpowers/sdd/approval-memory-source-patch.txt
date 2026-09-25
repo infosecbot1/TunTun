@@ -1,0 +1,131 @@
+*** Begin Patch
+*** Update File: /Users/smishra9/Applications/funProj/Projec_TunTun/Project_TunTun/.worktrees/live-cloud-production-composition/tests/integration/storage/test_owner_approval_evidence_producers.py
+@@
+ from tuntun_core.adapters.sqlcipher.approval_evidence import ApprovalEvidenceRepository
++from tuntun_core.adapters.sqlcipher.memory_repository import SqlMemoryRepository
++from tuntun_core.adapters.sqlcipher.profile_crypto import ProfileCrypto
+ from tuntun_core.bootstrap.action_memory import build_sqlcipher_action_memory_runtime
+@@
+ from tests.integration.actions.test_external_execution import (
+     head_sqlcipher_engine as head_sqlcipher_engine,
+ )
++from tests.integration.memory import test_sql_memory as memory_support
+ from tests.integration.memory.test_child_memory_proposal_authority import (
+@@
+     _context,
+     _draft,
+     _proposal_service,
+-    _repository,
+-    _uow_factory,
+ )
+-from tests.integration.memory.test_sql_memory import memory_database as memory_database
+@@
+-@pytest.mark.asyncio
+-async def test_actual_memory_stage_persists_request_in_same_uow(memory_database):
+-    factory = _uow_factory(memory_database)
+-    service = _proposal_service(factory, _repository(memory_database), _Clock())
+-    try:
+-        async with factory() as uow:
+-            draft = _draft()
+-            await service.stage_in_uow(uow, draft, _context())
+-            result = await uow.run_sync(
+-                lambda tx: tuple(
+-                    tx.exec_driver_sql(
+-                        "SELECT approval_evidence_format FROM memory_proposals WHERE proposal_id=?",
+-                        (str(draft.proposal_id),),
+-                    ).one()
+-                )
+-            )
+-            assert result == (1,)
+-            count = await uow.run_sync(
+-                lambda tx: tx.exec_driver_sql(
+-                    "SELECT COUNT(*) FROM memory_approval_request_evidence WHERE request_id=?",
+-                    (str(draft.proposal_id),),
+-                ).scalar_one()
+-            )
+-            assert count == 1
+-            await uow.rollback()
+-    finally:
+-        await factory.aclose()
++@pytest.mark.asyncio
++@pytest.mark.parametrize("lockout_case", ["guest_identity_base"], indirect=True)
++async def test_actual_memory_stage_persists_request_in_same_uow(lockout_case):
++    case = lockout_case
++    memory_clock = _Clock()
++    repository = SqlMemoryRepository(case.factory, memory_clock)
++    service = _proposal_service(case.factory, repository, memory_clock)
++
++    profile_crypto = ProfileCrypto(case.keys.profile.root_key, key_id=case.keys.profile.key_id)
++    sealed_labels = {
++        subject_id: profile_crypto.seal_display_label(
++            memory_support.HOUSEHOLD_ID,
++            subject_id,
++            1,
++            "memory-test-subject-label",
++        )
++        for subject_id in (memory_support.SUBJECT_ID, memory_support.OTHER_SUBJECT_ID)
++    }
++
++    def seed(connection):
++        connection.exec_driver_sql(
++            "INSERT INTO households(id,display_label_ciphertext,timezone,created_at) "
++            "VALUES(?,?,?,?)",
++            (
++                str(memory_support.HOUSEHOLD_ID),
++                b"memory-test-household-label",
++                "Asia/Singapore",
++                utc_storage(memory_support.NOW),
++            ),
++        )
++        for subject_id in (memory_support.SUBJECT_ID, memory_support.OTHER_SUBJECT_ID):
++            connection.exec_driver_sql(
++                "INSERT INTO subjects "
++                "(id,household_id,guardian_id,guardian_generation,profile_class,"
++                "encrypted_display_label,encrypted_persona_traits,current_consent_receipt_ids,"
++                "active,authority_generation,version,next_reenrollment_reminder_at,"
++                "created_at,updated_at,revoked_at) "
++                "VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
++                (
++                    str(subject_id),
++                    str(memory_support.HOUSEHOLD_ID),
++                    None,
++                    0,
++                    "adult",
++                    sealed_labels[subject_id],
++                    None,
++                    b"[]",
++                    1,
++                    1,
++                    1,
++                    None,
++                    utc_storage(memory_support.NOW),
++                    utc_storage(memory_support.NOW),
++                    None,
++                ),
++            )
++
++    async def exercise():
++        await lockout_support._canonical_sql(case.factory, seed, commit=True)
++        async with owner_original(case.factory) as uow:
++            draft = _draft()
++            await service.stage_in_uow(uow, draft, _context())
++            result = await uow.run_sync(
++                lambda tx: tuple(
++                    tx.exec_driver_sql(
++                        "SELECT approval_evidence_format FROM memory_proposals WHERE proposal_id=?",
++                        (str(draft.proposal_id),),
++                    ).one()
++                )
++            )
++            assert result == (1,)
++            count = await uow.run_sync(
++                lambda tx: tx.exec_driver_sql(
++                    "SELECT COUNT(*) FROM memory_approval_request_evidence WHERE request_id=?",
++                    (str(draft.proposal_id),),
++                ).scalar_one()
++            )
++            assert count == 1
++            await uow.rollback()
++
++    await lockout_support._canonical_await(case.factory, exercise())
+*** End Patch

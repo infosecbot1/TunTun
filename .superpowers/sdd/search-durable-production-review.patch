@@ -1,0 +1,1518 @@
+diff --git a/Makefile b/Makefile
+index 279e7d8..ea09818 100644
+--- a/Makefile
++++ b/Makefile
+@@ -90,14 +90,14 @@ core-wheel-smoke:
+ 	export UV_CACHE_DIR="$$smoke/uv-cache"; \
+ 	uv build --package tuntun-contracts --wheel --out-dir "$$smoke/dist"; \
+ 	uv build --package tuntun-privacy-atomic --wheel --out-dir "$$smoke/dist"; \
+ 	uv build --package tuntun-core --out-dir "$$smoke/dist"; \
+ 	set -- "$$smoke"/dist/tuntun_core-*.whl; \
+ 	[ "$$#" -eq 1 ] && [ -f "$$1" ]; \
+ 	core_wheel="$$1"; \
+ 	uv venv --python 3.12 "$$smoke/venv"; \
+ 	uv pip install --resolution highest --find-links "$$smoke/dist" --python "$$smoke/venv/bin/python" "$$core_wheel"; \
+ 	mkdir -m 700 "$$smoke/private-db"; \
+-	TUNTUN_CORE_WHEEL_DB="$$smoke/private-db/identity.db" env -u PYTHONPATH "$$smoke/venv/bin/python" -c 'import importlib.util as u, json, os; from importlib.metadata import requires, version; from pathlib import Path; from uuid import UUID; assert u.find_spec("tuntun_testing") is None; from typer.testing import CliRunner; from tuntun_core.cli.main import app; import tuntun_core.cli.commands.simulate; from tuntun_core.adapters.sqlcipher import migrations as migration_module; from tuntun_core.adapters.sqlcipher.connection import open_sqlcipher; from tuntun_core.adapters.sqlcipher.crypto import RecordCipher, RecordContext; assert "tuntun-contracts==0.1.0-beta.1" in (requires("tuntun-core") or []); assert version("tuntun-contracts") == "0.1.0b1"; config_path = migration_module._migration_config_path(); assert "_migration_assets" in config_path.parts; assert (config_path.parent / "migrations" / "versions" / "0003_biometric_template_enrollment_binding.py").is_file(); assert (config_path.parent / "migrations" / "versions" / "0004_authentication.py").is_file(); assert (config_path.parent / "migrations" / "versions" / "0005_memory.py").is_file(); assert (config_path.parent / "migrations" / "versions" / "0006_timers.py").is_file(); assert (config_path.parent / "migrations" / "versions" / "0007_privacy_post_response_jobs.py").is_file(); assert (config_path.parent / "migrations" / "versions" / "0008_prepared_mutations.py").is_file(); assert (config_path.parent / "migrations" / "versions" / "0009_lifecycle_action_results.py").is_file(); assert (config_path.parent / "migrations" / "versions" / "0010_production_webauthn.py").is_file(); assert (config_path.parent / "migrations" / "versions" / "0011_local_presence_recovery.py").is_file(); assert (config_path.parent / "migrations" / "versions" / "0012_managed_backups.py").is_file(); assert (config_path.parent / "migrations" / "versions" / "0013_restore_webauthn_challenge_compat.py").is_file(); assert (config_path.parent / "migrations" / "versions" / "0014_argon2id_human_credentials.py").is_file(); assert (config_path.parent / "migrations" / "versions" / "0015_owner_action_sessions.py").is_file(); assert (config_path.parent / "migrations" / "versions" / "0016_private_beta_child_trial_consent.py").is_file(); assert (config_path.parent / "migrations" / "versions" / "0017_failed_backup_creation.py").is_file(); assert (config_path.parent / "migrations" / "versions" / "0018_owner_backup_page_index.py").is_file(); assert (config_path.parent / "migrations" / "versions" / "0019_child_memory_proposal_auth.py").is_file(); assert (config_path.parent / "migrations" / "versions" / "0020_child_memory_record_auth.py").is_file(); assert (config_path.parent / "migrations" / "versions" / "0021_child_memory_locators.py").is_file(); assert (config_path.parent / "migrations" / "versions" / "0022_owner_approval_evidence.py").is_file(); assert (config_path.parent / "migrations" / "versions" / "0023_search_status_lifecycle.py").is_file(); assert (config_path.parent / "migrations" / "versions" / "0024_installation_ownership.py").is_file(); key = bytes(range(32)); db_path = Path(os.environ["TUNTUN_CORE_WHEEL_DB"]); migration_module.upgrade_encrypted(db_path, key, None); db = open_sqlcipher(db_path, key); assert db.execute("SELECT version_num FROM alembic_version").fetchall() == [("0024_installation_ownership",)]; consent_schema = db.execute("SELECT sql FROM sqlite_master WHERE type=? AND name=?", ("table", "consent_receipts")).fetchone()[0]; assert "private_beta_child_trial" in consent_schema; assert "guardian_generation IS NOT NULL" in consent_schema; enrollment_columns = {row[1] for row in db.execute("PRAGMA table_info(enrollment_sessions)")}; template_columns = {row[1] for row in db.execute("PRAGMA table_info(biometric_templates)")}; memory_columns = {row[1] for row in db.execute("PRAGMA table_info(memory_records)")}; proposal_columns = {row[1] for row in db.execute("PRAGMA table_info(memory_proposals)")}; timer_columns = {row[1] for row in db.execute("PRAGMA table_info(timers)")}; privacy_tables = {row[0] for row in db.execute("SELECT name FROM sqlite_master WHERE type=? AND name LIKE ?", ("table", "privacy_post_response_%"))}; prepared_columns = {row[1] for row in db.execute("PRAGMA table_info(prepared_mutations)")}; lan_session_fk = {(row[2], row[3], row[4]) for row in db.execute("PRAGMA foreign_key_list(lan_admin_sessions)")}; lifecycle_tables = {row[0] for row in db.execute("SELECT name FROM sqlite_master WHERE type=?", ("table",))}; managed_backup_columns = {row[1] for row in db.execute("PRAGMA table_info(managed_backups)")}; assert "synthetic_template_id" in enrollment_columns; assert "enrollment_session_id" in template_columns; assert "content_json" in memory_columns; assert "confidence_micros" in proposal_columns; assert {"state", "claim_id", "announcement_receipt_id"} <= timer_columns; assert {"privacy_post_response_jobs", "privacy_post_response_component_jobs"} <= privacy_tables; assert {"admin_session_id", "owner_generation", "intent_commitment_hmac"} <= prepared_columns; assert ("admin_sessions", "admin_session_id", "id") in lan_session_fk; assert "lifecycle_action_results" in lifecycle_tables; assert "webauthn_credentials" in lifecycle_tables; assert "local_presence_receipts" in lifecycle_tables; assert "managed_backups" in lifecycle_tables; assert "managed_backup_profile_index" in lifecycle_tables; assert "backup_recovery_recipients" in lifecycle_tables; assert "memory_record_child_authorities" in lifecycle_tables; assert "child_memory_approval_locators" in lifecycle_tables; assert {name for name in lifecycle_tables if name.startswith("search_status_")} == {"search_status_coverage", "search_status_household", "search_status_current", "search_status_route_index"}; assert db.execute("SELECT singleton,projection_version,writer_protocol_version,state,admission_baseline,installed_route_count,installed_receipt_count FROM search_status_coverage").fetchall() == [(1, 1, 1, "incomplete", 0, None, None)]; assert db.execute("SELECT COUNT(*) FROM search_status_household").fetchone() == (0,); assert db.execute("SELECT COUNT(*) FROM search_status_current").fetchone() == (0,); assert db.execute("SELECT COUNT(*) FROM search_status_route_index").fetchone() == (0,); assert "content_indexed_at" in managed_backup_columns; db.close(); context = RecordContext(household_id=UUID(int=1), table="biometric_templates", row_id=UUID(int=2), purpose="voice-template", schema_version="1.0"); cipher = RecordCipher(bytes(range(32))); encrypted = cipher.encrypt(b"isolated-wheel-record-sentinel", context); assert cipher.decrypt(encrypted, context) == b"isolated-wheel-record-sentinel"; result = CliRunner().invoke(app, ["version"]); assert result.exit_code == 0 and result.stdout == "0.1.0-beta.1\n"; missing = CliRunner().invoke(app, ["simulate", "--scenario", "missing.yaml"]); assert missing.exit_code == 2 and missing.stdout == "" and missing.stderr == "simulation-extra-required\n"; models = CliRunner().invoke(app, ["models", "list"]); assert models.exit_code == 0; model_payload = json.loads(models.stdout); assert [entry["id"] for entry in model_payload] == ["vosk-small-en-us-0.15", "vosk-small-hi-0.22"]'; \
++	TUNTUN_CORE_WHEEL_DB="$$smoke/private-db/identity.db" env -u PYTHONPATH "$$smoke/venv/bin/python" -c 'import importlib.util as u, json, os; from importlib.metadata import requires, version; from pathlib import Path; from uuid import UUID; assert u.find_spec("tuntun_testing") is None; from typer.testing import CliRunner; from tuntun_core.cli.main import app; import tuntun_core.cli.commands.simulate; from tuntun_core.adapters.sqlcipher import migrations as migration_module; from tuntun_core.adapters.sqlcipher.connection import open_sqlcipher; from tuntun_core.adapters.sqlcipher.crypto import RecordCipher, RecordContext; assert "tuntun-contracts==0.1.0-beta.1" in (requires("tuntun-core") or []); assert version("tuntun-contracts") == "0.1.0b1"; config_path = migration_module._migration_config_path(); assert "_migration_assets" in config_path.parts; assert (config_path.parent / "migrations" / "versions" / "0003_biometric_template_enrollment_binding.py").is_file(); assert (config_path.parent / "migrations" / "versions" / "0004_authentication.py").is_file(); assert (config_path.parent / "migrations" / "versions" / "0005_memory.py").is_file(); assert (config_path.parent / "migrations" / "versions" / "0006_timers.py").is_file(); assert (config_path.parent / "migrations" / "versions" / "0007_privacy_post_response_jobs.py").is_file(); assert (config_path.parent / "migrations" / "versions" / "0008_prepared_mutations.py").is_file(); assert (config_path.parent / "migrations" / "versions" / "0009_lifecycle_action_results.py").is_file(); assert (config_path.parent / "migrations" / "versions" / "0010_production_webauthn.py").is_file(); assert (config_path.parent / "migrations" / "versions" / "0011_local_presence_recovery.py").is_file(); assert (config_path.parent / "migrations" / "versions" / "0012_managed_backups.py").is_file(); assert (config_path.parent / "migrations" / "versions" / "0013_restore_webauthn_challenge_compat.py").is_file(); assert (config_path.parent / "migrations" / "versions" / "0014_argon2id_human_credentials.py").is_file(); assert (config_path.parent / "migrations" / "versions" / "0015_owner_action_sessions.py").is_file(); assert (config_path.parent / "migrations" / "versions" / "0016_private_beta_child_trial_consent.py").is_file(); assert (config_path.parent / "migrations" / "versions" / "0017_failed_backup_creation.py").is_file(); assert (config_path.parent / "migrations" / "versions" / "0018_owner_backup_page_index.py").is_file(); assert (config_path.parent / "migrations" / "versions" / "0019_child_memory_proposal_auth.py").is_file(); assert (config_path.parent / "migrations" / "versions" / "0020_child_memory_record_auth.py").is_file(); assert (config_path.parent / "migrations" / "versions" / "0021_child_memory_locators.py").is_file(); assert (config_path.parent / "migrations" / "versions" / "0022_owner_approval_evidence.py").is_file(); assert (config_path.parent / "migrations" / "versions" / "0023_search_status_lifecycle.py").is_file(); assert (config_path.parent / "migrations" / "versions" / "0024_installation_ownership.py").is_file(); assert (config_path.parent / "migrations" / "versions" / "0025_search_operation_subject_binding.py").is_file(); key = bytes(range(32)); db_path = Path(os.environ["TUNTUN_CORE_WHEEL_DB"]); migration_module.upgrade_encrypted(db_path, key, None); db = open_sqlcipher(db_path, key); assert db.execute("SELECT version_num FROM alembic_version").fetchall() == [("0025_search_operation_subject_binding",)]; consent_schema = db.execute("SELECT sql FROM sqlite_master WHERE type=? AND name=?", ("table", "consent_receipts")).fetchone()[0]; assert "private_beta_child_trial" in consent_schema; assert "guardian_generation IS NOT NULL" in consent_schema; enrollment_columns = {row[1] for row in db.execute("PRAGMA table_info(enrollment_sessions)")}; template_columns = {row[1] for row in db.execute("PRAGMA table_info(biometric_templates)")}; memory_columns = {row[1] for row in db.execute("PRAGMA table_info(memory_records)")}; proposal_columns = {row[1] for row in db.execute("PRAGMA table_info(memory_proposals)")}; timer_columns = {row[1] for row in db.execute("PRAGMA table_info(timers)")}; privacy_tables = {row[0] for row in db.execute("SELECT name FROM sqlite_master WHERE type=? AND name LIKE ?", ("table", "privacy_post_response_%"))}; prepared_columns = {row[1] for row in db.execute("PRAGMA table_info(prepared_mutations)")}; lan_session_fk = {(row[2], row[3], row[4]) for row in db.execute("PRAGMA foreign_key_list(lan_admin_sessions)")}; lifecycle_tables = {row[0] for row in db.execute("SELECT name FROM sqlite_master WHERE type=?", ("table",))}; managed_backup_columns = {row[1] for row in db.execute("PRAGMA table_info(managed_backups)")}; assert "synthetic_template_id" in enrollment_columns; assert "enrollment_session_id" in template_columns; assert "content_json" in memory_columns; assert "confidence_micros" in proposal_columns; assert {"state", "claim_id", "announcement_receipt_id"} <= timer_columns; assert {"privacy_post_response_jobs", "privacy_post_response_component_jobs"} <= privacy_tables; assert {"admin_session_id", "owner_generation", "intent_commitment_hmac"} <= prepared_columns; assert ("admin_sessions", "admin_session_id", "id") in lan_session_fk; assert "lifecycle_action_results" in lifecycle_tables; assert "webauthn_credentials" in lifecycle_tables; assert "local_presence_receipts" in lifecycle_tables; assert "managed_backups" in lifecycle_tables; assert "managed_backup_profile_index" in lifecycle_tables; assert "backup_recovery_recipients" in lifecycle_tables; assert "memory_record_child_authorities" in lifecycle_tables; assert "child_memory_approval_locators" in lifecycle_tables; assert {name for name in lifecycle_tables if name.startswith("search_status_")} == {"search_status_coverage", "search_status_household", "search_status_current", "search_status_route_index"}; assert db.execute("SELECT singleton,projection_version,writer_protocol_version,state,admission_baseline,installed_route_count,installed_receipt_count FROM search_status_coverage").fetchall() == [(1, 1, 1, "incomplete", 0, None, None)]; assert db.execute("SELECT COUNT(*) FROM search_status_household").fetchone() == (0,); assert db.execute("SELECT COUNT(*) FROM search_status_current").fetchone() == (0,); assert db.execute("SELECT COUNT(*) FROM search_status_route_index").fetchone() == (0,); assert db.execute("SELECT COUNT(*) FROM search_operation_subject_bindings").fetchone() == (0,); assert "search_operation_subject_bindings" in lifecycle_tables; assert "content_indexed_at" in managed_backup_columns; db.close(); context = RecordContext(household_id=UUID(int=1), table="biometric_templates", row_id=UUID(int=2), purpose="voice-template", schema_version="1.0"); cipher = RecordCipher(bytes(range(32))); encrypted = cipher.encrypt(b"isolated-wheel-record-sentinel", context); assert cipher.decrypt(encrypted, context) == b"isolated-wheel-record-sentinel"; result = CliRunner().invoke(app, ["version"]); assert result.exit_code == 0 and result.stdout == "0.1.0-beta.1\n"; missing = CliRunner().invoke(app, ["simulate", "--scenario", "missing.yaml"]); assert missing.exit_code == 2 and missing.stdout == "" and missing.stderr == "simulation-extra-required\n"; models = CliRunner().invoke(app, ["models", "list"]); assert models.exit_code == 0; model_payload = json.loads(models.stdout); assert [entry["id"] for entry in model_payload] == ["vosk-small-en-us-0.15", "vosk-small-hi-0.22"]'; \
+ 	env -u PYTHONPATH "$$smoke/venv/bin/python" -c 'from datetime import UTC, datetime; from importlib.resources import files as resource_files; from tuntun_core.resources.live_cloud_bundle import load_packaged_live_cloud_poc_resource_bundle; from tuntun_core.services.policy.action_registry import ActionRegistry; policy = resource_files("tuntun_core").joinpath("_policy_assets/default.yaml"); assert policy.is_file(); assert ActionRegistry.default().version == "phase1-v1"; bundle = load_packaged_live_cloud_poc_resource_bundle(); bundle.require_current(datetime(2026, 9, 9, tzinfo=UTC)); assert bundle.resource_sha256("provider-defaults") != "0" * 64; assert bundle.provider_defaults_path.is_file(); assert bundle.resource_sha256("offline-prompt-timer-due") != "0" * 64; assert bundle.offline_prompt_manifest.ids == ("confirm", "unavailable", "timer_due"); assert bundle.offline_prompt_manifest_path.is_file(); assert [row.model for row in bundle.price_catalog.prices] == ["gpt-5.6-sol", "gpt-transcribe", "tts-1"]; assert [entry.model_id for entry in bundle.model_registry.models] == ["vosk-small-en-us-0.15", "vosk-small-hi-0.22"]'; \
+ 	TUNTUN_CORE_WHEEL_DB="$$smoke/private-db/identity.db" env -u PYTHONPATH "$$smoke/venv/bin/python" -c 'import os; from pathlib import Path; from tuntun_core.adapters.sqlcipher.connection import open_sqlcipher; key = bytes(range(32)); db = open_sqlcipher(Path(os.environ["TUNTUN_CORE_WHEEL_DB"]), key); tables = {row[0] for row in db.execute("SELECT name FROM sqlite_master WHERE type=? AND name LIKE ?", ("table", "action_%"))}; assert {"action_proposals", "action_execution_claims", "action_receipts"} <= tables; db.close()'
+ check: lint typecheck test test-security test-contract web-test web-build verify-private-data scenario-typecheck scenario-check privacy-atomic-wheel-smoke core-wheel-smoke
+diff --git a/apps/core/pyproject.toml b/apps/core/pyproject.toml
+index ab36c1f..0c78408 100644
+--- a/apps/core/pyproject.toml
++++ b/apps/core/pyproject.toml
+@@ -72,13 +72,14 @@ path = "hatch_build.py"
+ "migrations/versions/0015_owner_action_sessions.py" = "tuntun_core/_migration_assets/migrations/versions/0015_owner_action_sessions.py"
+ "migrations/versions/0016_private_beta_child_trial_consent.py" = "tuntun_core/_migration_assets/migrations/versions/0016_private_beta_child_trial_consent.py"
+ "migrations/versions/0017_failed_backup_creation.py" = "tuntun_core/_migration_assets/migrations/versions/0017_failed_backup_creation.py"
+ "migrations/versions/0018_owner_backup_page_index.py" = "tuntun_core/_migration_assets/migrations/versions/0018_owner_backup_page_index.py"
+ "migrations/versions/0019_child_memory_proposal_auth.py" = "tuntun_core/_migration_assets/migrations/versions/0019_child_memory_proposal_auth.py"
+ "migrations/versions/0020_child_memory_record_auth.py" = "tuntun_core/_migration_assets/migrations/versions/0020_child_memory_record_auth.py"
+ "migrations/versions/0021_child_memory_locators.py" = "tuntun_core/_migration_assets/migrations/versions/0021_child_memory_locators.py"
+ "migrations/versions/0022_owner_approval_evidence.py" = "tuntun_core/_migration_assets/migrations/versions/0022_owner_approval_evidence.py"
+ "migrations/versions/0023_search_status_lifecycle.py" = "tuntun_core/_migration_assets/migrations/versions/0023_search_status_lifecycle.py"
+ "migrations/versions/0024_installation_ownership.py" = "tuntun_core/_migration_assets/migrations/versions/0024_installation_ownership.py"
++"migrations/versions/0025_search_operation_subject_binding.py" = "tuntun_core/_migration_assets/migrations/versions/0025_search_operation_subject_binding.py"
+ "src/tuntun_core/_preflight_artifacts/native/preflight-bootstrap/main.c" = "tuntun_core/_preflight_artifacts/native/preflight-bootstrap/main.c"
+ "src/tuntun_core/_preflight_artifacts/native/preflight-spawn/preflight_spawn.c" = "tuntun_core/_preflight_artifacts/native/preflight-spawn/preflight_spawn.c"
+ "src/tuntun_core/_preflight_artifacts/security/phase1-preflight-source-policy-v1.json" = "tuntun_core/_preflight_artifacts/security/phase1-preflight-source-policy-v1.json"
+diff --git a/apps/core/src/tuntun_core/adapters/sqlcipher/search_status_repository.py b/apps/core/src/tuntun_core/adapters/sqlcipher/search_status_repository.py
+index 0d9febc..722ccfa 100644
+--- a/apps/core/src/tuntun_core/adapters/sqlcipher/search_status_repository.py
++++ b/apps/core/src/tuntun_core/adapters/sqlcipher/search_status_repository.py
+@@ -6,20 +6,21 @@ from collections.abc import Iterator, Sequence
+ from dataclasses import dataclass
+ from datetime import UTC, datetime
+ from typing import Any, Literal, Protocol, cast, get_args
+ from uuid import UUID
+ 
+ from sqlalchemy.engine import Row, RowMapping
+ from sqlalchemy.exc import SQLAlchemyError
+ from tuntun_contracts.budget import MAX_CHARGE_MICROS_SGD
+ from tuntun_contracts.search import SearchRouteAuthorization
+ from tuntun_core.adapters.sqlcipher.search_subject_authority import require_current_search_subject
++from tuntun_core.adapters.sqlcipher.search_subject_bindings import SqlSearchSubjectBindings
+ from tuntun_core.services.budget.evidence import BudgetEvidenceService
+ from tuntun_core.services.budget.guard import (
+     _prepared_reservation_from_input,
+     _require_prepared_reservation_source,
+ )
+ from tuntun_core.services.search.receipts import (
+     SearchSourceVerificationError,
+     VerifiedSearchAccounting,
+     VerifiedSearchReceipt,
+     parse_persisted_search_receipt,
+@@ -348,23 +349,39 @@ def _receipt_snapshot(value: VerifiedSearchReceipt) -> _RouteReceipt8:
+         value.outcome,
+         utc_storage(value.occurred_at),
+     )
+ 
+ 
+ class SqlSearchStatusRepository:
+     def __init__(
+         self, *, budget_evidence: BudgetEvidenceService, clock: _Clock, status: _WorkerFacet
+     ) -> None:
+         self._budget_evidence = budget_evidence
++        self._subject_bindings = SqlSearchSubjectBindings(budget_evidence)
+         self._clock = clock
+         self._status = status
+ 
++    def _require_subject_binding(
++        self,
++        uow: UnitOfWorkProtocol,
++        row: _StatusRow,
++        route: SearchRouteAuthorization | None = None,
++    ) -> None:
++        if row.key is not None:
++            self._subject_bindings.require(
++                uow,
++                key=row.key,
++                turn_id=row.turn_id,
++                admitted_at=row.admitted_at,
++                route=route,
++            )
++
+     def start_in_uow(
+         self,
+         uow: UnitOfWorkProtocol,
+         *,
+         household_id: UUID,
+         operation_id: UUID,
+         turn_id: UUID,
+         context_session_id: UUID,
+         admitted_at: datetime,
+         ownership: SearchStatusStartPermit,
+@@ -385,20 +402,22 @@ class SqlSearchStatusRepository:
+         ) != (
+             ownership._household_id,
+             ownership._operation_id,
+             ownership._turn_id,
+             ownership._context_session_id,
+             ownership._admitted_at,
+         ):
+             raise SearchStatusWriteConflict("admission_mismatch")
+         subject = self._status.subject_for_start(ownership, uow)
+         self._status.require_start_process(ownership, uow)
++        if subject is None:
++            raise PermissionError("search_subject_binding_required")
+         if subject is not None:
+             if (subject.household_id, subject.turn_id, subject.context_session_id) != (
+                 household_id,
+                 turn_id,
+                 context_session_id,
+             ) or subject.expires_at <= now:
+                 raise PermissionError("search_subject_binding_expired_or_mismatched")
+             if subject.subject_id is not None:
+                 current_class, current_generation = require_current_search_subject(
+                     uow, household_id=household_id, subject_id=subject.subject_id
+@@ -408,21 +427,25 @@ class SqlSearchStatusRepository:
+                     or current_generation != subject.subject_authority_generation
+                 ):
+                     raise PermissionError("search_subject_binding_stale")
+         self._coverage(uow)
+         watermark, current = self._household(uow, household_id, now)
+         if current is not None:
+             self._prove(uow, current, now)
+             # Positive replacement needs the real terminal/completion writer
+             # chain. No source-less phase or caller cleanup flag unlocks it.
+             raise SearchStatusWriteConflict("current_operation_exists")
+-        for table in ("search_status_current", "search_status_route_index"):
++        for table in (
++            "search_status_current",
++            "search_status_route_index",
++            "search_operation_subject_bindings",
++        ):
+             if (
+                 _read_one(
+                     uow,
+                     f"SELECT 1 FROM {table} WHERE operation_id=? LIMIT 1",
+                     (operation_id.bytes,),
+                 )
+                 is not None
+             ):
+                 raise SearchStatusWriteConflict("operation_exists")
+         retained_raw = _read_mapping(
+@@ -450,20 +473,27 @@ class SqlSearchStatusRepository:
+         previous = 0 if watermark is None else watermark
+         if previous == _MAX_INT:
+             raise SearchStatusWriteConflict("sequence_exhausted")
+         key = SearchOperationKey(household_id, operation_id, previous + 1)
+         if watermark is None:
+             self._write_one(
+                 uow,
+                 "INSERT INTO search_status_household VALUES(?,0,NULL,NULL)",
+                 (household_id.bytes,),
+             )
++        self._subject_bindings.insert(
++            uow,
++            key=key,
++            subject=subject,
++            epoch=ownership._process_epoch,
++            admitted_at=admitted_at,
++        )
+         self._write_one(
+             uow,
+             "INSERT INTO search_status_current "
+             "(household_id,operation_id,admission_sequence,turn_id,context_session_id,"
+             "revision,phase,validation_entered,cleanup_complete,admitted_at,transitioned_at,"
+             "reservation_id,route_authorization_id,receipt_id,decision_audit_receipt_id) "
+             "VALUES(?,?,?,?,?,0,'starting',0,0,?,?,NULL,NULL,NULL,NULL)",
+             (
+                 household_id.bytes,
+                 operation_id.bytes,
+@@ -666,20 +696,21 @@ class SqlSearchStatusRepository:
+         _uuid(route_authorization_id)
+         _uuid(budget_reservation_id)
+         now = self._now()
+         _time(issued_at, now)
+         self._coverage(uow)
+         _, current = self._household(uow, key.household_id, now)
+         if current is None or current.key != key or current.revision != expected_revision:
+             raise SearchStatusWriteConflict("current_cursor_mismatch")
+         self._prove(uow, current, now)
+         route = self._route(uow, route_authorization_id, now)
++        self._require_subject_binding(uow, current, route)
+         _require_route_input(
+             route, key=key, expected_revision=expected_revision, ownership=ownership
+         )
+         if (
+             current.phase != "reserved"
+             or current.validation
+             or current.route_id is not None
+             or current.receipt_id is not None
+             or current.reservation_id != budget_reservation_id
+             or route.budget_reservation_id != budget_reservation_id
+@@ -1145,20 +1176,21 @@ class SqlSearchStatusRepository:
+                 removed_operation_revision=None,
+             ),
+         )
+ 
+     def install_legacy_index_in_uow(self, uow: UnitOfWorkProtocol) -> None:
+         """Install or validate under the caller's quiesced, single transaction barrier."""
+         now = self._now()
+         fresh = self._coverage(uow, allow_incomplete=True) == "incomplete"
+         if fresh:
+             for table in (
++                "search_operation_subject_bindings",
+                 "search_status_route_index",
+                 "search_status_current",
+                 "search_status_household",
+             ):
+                 _require(
+                     _read_one(uow, f"SELECT 1 FROM {table} LIMIT 1") is None,
+                     "coverage_mismatch",
+                 )
+         route_count = receipt_count = 0
+         for key, raw in self._settings_pages(uow, _ROUTE_PREFIX):
+@@ -1430,28 +1462,31 @@ class SqlSearchStatusRepository:
+                 route.route_authorization_id,
+                 route.budget_reservation_id,
+             ),
+             "source_binding",
+         )
+         if row.issued_at is not None:
+             _require(row.issued_at == route.issued_at, "source_binding")
+         if row.session_id is not None:
+             _require(row.session_id == route.session_id, "source_binding")
+ 
+-    @staticmethod
+-    def _index(uow: UnitOfWorkProtocol, route_id: UUID, now: datetime) -> _StatusRow | None:
++    def _index(self, uow: UnitOfWorkProtocol, route_id: UUID, now: datetime) -> _StatusRow | None:
+         raw = _read_mapping(
+             uow,
+             "SELECT * FROM search_status_route_index WHERE route_authorization_id=?",
+             (route_id.bytes,),
+         )
+-        return None if raw is None else _status_row(raw, now, current=False)
++        if raw is None:
++            return None
++        indexed = _status_row(raw, now, current=False)
++        self._require_subject_binding(uow, indexed)
++        return indexed
+ 
+     @staticmethod
+     def _same_copy(current: _StatusRow, index: _StatusRow) -> None:
+         _require(
+             (
+                 current.key,
+                 current.household_id,
+                 current.turn_id,
+                 current.revision,
+                 current.phase,
+@@ -1494,20 +1529,21 @@ class SqlSearchStatusRepository:
+         watermark = _integer(pointer["last_sequence"])
+         operation = _blob(pointer["current_operation_id"], optional=True)
+         sequence = pointer["current_sequence"]
+         if operation is None:
+             _require(sequence is None and raw is None, "coverage_mismatch")
+             return watermark, None
+         sequence = _integer(sequence, 1)
+         _require(sequence <= watermark and raw is not None, "coverage_mismatch")
+         assert raw is not None
+         current = _status_row(raw, now, current=True)
++        self._require_subject_binding(uow, current)
+         _require(
+             current.key == SearchOperationKey(household_id, operation, sequence),
+             "coverage_mismatch",
+         )
+         if current.route_id is not None:
+             indexed = self._index(uow, current.route_id, now)
+             _require(indexed is not None, "coverage_mismatch")
+             assert indexed is not None
+             self._same_copy(current, indexed)
+             self._match_route(indexed, self._route(uow, current.route_id, now))
+@@ -1519,20 +1555,21 @@ class SqlSearchStatusRepository:
+                     (operation.bytes,),
+                 )
+                 is None,
+                 "coverage_mismatch",
+             )
+         return watermark, current
+ 
+     def _validate_index_owner(
+         self, uow: UnitOfWorkProtocol, row: _StatusRow, now: datetime
+     ) -> None:
++        self._require_subject_binding(uow, row)
+         watermark, current = self._household(uow, row.household_id, now)
+         if row.key is not None:
+             _require(
+                 watermark is not None and row.key.admission_sequence <= watermark,
+                 "coverage_mismatch",
+             )
+             if current is not None:
+                 assert current.key is not None
+                 if current.key.admission_sequence == row.key.admission_sequence:
+                     self._same_copy(current, row)
+@@ -1654,20 +1691,21 @@ class SqlSearchStatusRepository:
+                 (value.route_authorization_id, value.turn_id, value.reservation_id)
+                 == (route.route_authorization_id, route.turn_id, route.budget_reservation_id),
+                 "source_binding",
+             )
+         return value
+ 
+     def _prove(
+         self, uow: UnitOfWorkProtocol, row: _StatusRow, now: datetime
+     ) -> SearchStatusEvidence:
+         route = None if row.route_id is None else self._route(uow, row.route_id, now)
++        self._require_subject_binding(uow, row, route)
+         if route is not None:
+             self._match_route(row, route)
+         accounting = (
+             None
+             if row.reservation_id is None
+             else self._accounting(
+                 uow, row.reservation_id, row.household_id, row.turn_id, route, now
+             )
+         )
+         raw_receipt = _read_one(
+@@ -1810,23 +1848,22 @@ class SqlSearchStatusRepository:
+             return None
+         household = _blob(row[0])
+         operation = _blob(row[2], optional=True)
+         assert household is not None
+         last = _integer(row[1])
+         sequence = None if row[3] is None else _integer(row[3], 1)
+         _require((operation is None) == (sequence is None), "coverage_mismatch")
+         _require(sequence is None or sequence <= last, "coverage_mismatch")
+         return household.bytes, last, _uuid_bytes(operation), sequence
+ 
+-    @staticmethod
+     def _route_current_snapshot(
+-        uow: UnitOfWorkProtocol, household_id: UUID, now: datetime
++        self, uow: UnitOfWorkProtocol, household_id: UUID, now: datetime
+     ) -> _RouteCurrent15 | None:
+         row = _read_one(
+             uow,
+             "SELECT household_id,operation_id,admission_sequence,turn_id,"
+             "context_session_id,revision,phase,validation_entered,cleanup_complete,"
+             "admitted_at,transitioned_at,reservation_id,route_authorization_id,"
+             "receipt_id,decision_audit_receipt_id FROM search_status_current "
+             "WHERE household_id=?",
+             (household_id.bytes,),
+         )
+@@ -1834,46 +1871,47 @@ class SqlSearchStatusRepository:
+             return None
+         values = _primitive_row(row, 15)
+         mapping = _read_mapping(
+             uow,
+             "SELECT * FROM search_status_current WHERE household_id=?",
+             (household_id.bytes,),
+         )
+         _require(mapping is not None, "coverage_mismatch")
+         assert mapping is not None
+         parsed = _status_row(mapping, now, current=True)
++        self._require_subject_binding(uow, parsed)
+         _require(parsed.household_id == household_id, "coverage_mismatch")
+         return cast(_RouteCurrent15, values)
+ 
+-    @staticmethod
+     def _route_index_inventory(
+-        uow: UnitOfWorkProtocol, turn_id: UUID, now: datetime
++        self, uow: UnitOfWorkProtocol, turn_id: UUID, now: datetime
+     ) -> tuple[_RouteIndex12, ...]:
+         rows = _read_many(
+             uow,
+             "SELECT route_authorization_id,household_id,turn_id,reservation_id,"
+             "issued_at,receipt_id,ordering_kind,operation_id,admission_sequence,"
+             "revision,phase,validation_entered FROM search_status_route_index "
+             "WHERE turn_id=? ORDER BY route_authorization_id",
+             (turn_id.bytes,),
+         )
+         result: list[_RouteIndex12] = []
+         for row in rows:
+             values = _primitive_row(row, 12)
+             mapping = _read_mapping(
+                 uow,
+                 "SELECT * FROM search_status_route_index WHERE route_authorization_id=?",
+                 (values[0],),
+             )
+             _require(mapping is not None, "coverage_mismatch")
+             assert mapping is not None
+             parsed = _status_row(mapping, now, current=False)
++            self._require_subject_binding(uow, parsed)
+             _require(parsed.turn_id == turn_id, "source_binding")
+             result.append(cast(_RouteIndex12, values))
+         return tuple(result)
+ 
+     def _route_canonical_inventory(
+         self, uow: UnitOfWorkProtocol, turn_id: UUID, now: datetime
+     ) -> tuple[tuple[_RouteCanonical, SearchRouteAuthorization], ...]:
+         result: list[tuple[_RouteCanonical, SearchRouteAuthorization]] = []
+         cursor = ""
+         while True:
+diff --git a/tests/integration/search/test_search_status_schema.py b/tests/integration/search/test_search_status_schema.py
+index 4cf9ccb..82bd93a 100644
+--- a/tests/integration/search/test_search_status_schema.py
++++ b/tests/integration/search/test_search_status_schema.py
+@@ -8,21 +8,21 @@ import pytest
+ from alembic import command
+ from alembic.config import Config
+ from alembic.operations import Operations
+ from sqlcipher3 import dbapi2 as sqlcipher3  # type: ignore[import-untyped]
+ from tuntun_core.adapters.sqlcipher.connection import open_sqlcipher
+ from tuntun_core.adapters.sqlcipher.migrations import upgrade_encrypted
+ 
+ _KEY = bytes(range(32))
+ _PREVIOUS = "0022_owner_approval_evidence"
+ _HEAD = "0023_search_status_lifecycle"
+-_CURRENT_HEAD = "0024_installation_ownership"
++_CURRENT_HEAD = "0025_search_operation_subject_binding"
+ _NOW = "2026-09-23T09:00:00.000000Z"
+ _TABLES = (
+     "search_status_coverage",
+     "search_status_household",
+     "search_status_current",
+     "search_status_route_index",
+ )
+ _TERMINAL = ("answered", "rejected", "no_web", "interrupted", "failed")
+ _ACTIVE = ("starting", "deciding", "reserved", "first_pass", "validating", "closing")
+ _UUID_FIELDS = {
+diff --git a/apps/core/migrations/versions/0025_search_operation_subject_binding.py b/apps/core/migrations/versions/0025_search_operation_subject_binding.py
+new file mode 100644
+index 0000000..c5918ca
+--- /dev/null
++++ b/apps/core/migrations/versions/0025_search_operation_subject_binding.py
+@@ -0,0 +1,83 @@
++from __future__ import annotations
++
++from alembic import op
++
++revision = "0025_search_operation_subject_binding"
++down_revision = "0024_installation_ownership"
++branch_labels = None
++depends_on = None
++
++
++def _blob_uuid(name: str) -> str:
++    return (
++        f"typeof({name})='blob' AND length({name})=16 "
++        f"AND {name}<>X'00000000000000000000000000000000'"
++    )
++
++
++def upgrade() -> None:
++    op.execute(
++        "CREATE TABLE search_operation_subject_bindings ("
++        "operation_id BLOB PRIMARY KEY NOT NULL,"
++        "household_id BLOB NOT NULL REFERENCES search_status_household(household_id) "
++        "ON DELETE RESTRICT,admission_sequence INTEGER NOT NULL,turn_id BLOB NOT NULL,"
++        "binding_kind TEXT NOT NULL,subject_id TEXT REFERENCES subjects(id) ON DELETE RESTRICT,"
++        "subject_authority_generation INTEGER,profile_class TEXT NOT NULL,"
++        "process_epoch BLOB NOT NULL,admitted_at TEXT NOT NULL,"
++        "integrity_key_id TEXT NOT NULL,integrity_hmac BLOB NOT NULL,"
++        "UNIQUE(household_id,admission_sequence),"
++        f"CHECK({_blob_uuid('operation_id')}),CHECK({_blob_uuid('household_id')}),"
++        f"CHECK({_blob_uuid('turn_id')}),CHECK({_blob_uuid('process_epoch')}),"
++        "CHECK(typeof(admission_sequence)='integer' AND admission_sequence>=1),"
++        "CHECK(typeof(binding_kind)='text' AND binding_kind IN ('verified','guest')),"
++        "CHECK(typeof(profile_class)='text' "
++        "AND profile_class IN ('owner','adult','k2','n1','guest')),"
++        "CHECK((binding_kind='guest' AND subject_id IS NULL "
++        "AND subject_authority_generation IS NULL AND profile_class='guest') OR "
++        "(binding_kind='verified' AND subject_id IS NOT NULL "
++        "AND typeof(subject_id)='text' AND length(subject_id)=36 "
++        "AND length(CAST(subject_id AS BLOB))=36 "
++        "AND substr(subject_id,9,1)='-' AND substr(subject_id,14,1)='-' "
++        "AND substr(subject_id,19,1)='-' AND substr(subject_id,24,1)='-' "
++        "AND length(replace(subject_id,'-',''))=32 "
++        "AND replace(subject_id,'-','') NOT GLOB '*[^0-9a-f]*' "
++        "AND replace(subject_id,'-','')<>'00000000000000000000000000000000' "
++        "AND subject_authority_generation IS NOT NULL "
++        "AND typeof(subject_authority_generation)='integer' "
++        "AND subject_authority_generation>=1 AND profile_class<>'guest')),"
++        "CHECK(typeof(admitted_at)='text' AND length(admitted_at)=27 "
++        "AND length(CAST(admitted_at AS BLOB))=27),"
++        "CHECK(typeof(integrity_key_id)='text' AND length(integrity_key_id) BETWEEN 8 AND 128 "
++        "AND integrity_key_id NOT GLOB '*[^A-Za-z0-9_.:-]*'),"
++        "CHECK(typeof(integrity_hmac)='blob' AND length(integrity_hmac)=32))"
++    )
++    op.execute(
++        "CREATE INDEX search_operation_subject_target ON search_operation_subject_bindings"
++        "(household_id,subject_id,operation_id)"
++    )
++    op.execute(
++        "CREATE TRIGGER search_operation_subject_no_update "
++        "BEFORE UPDATE ON search_operation_subject_bindings "
++        "BEGIN SELECT RAISE(ABORT,'search operation subject is immutable'); END"
++    )
++    op.execute(
++        "CREATE TRIGGER search_operation_subject_owned_no_delete "
++        "BEFORE DELETE ON search_operation_subject_bindings "
++        "WHEN EXISTS(SELECT 1 FROM search_status_current WHERE operation_id=OLD.operation_id) "
++        "OR EXISTS(SELECT 1 FROM search_status_route_index WHERE operation_id=OLD.operation_id) "
++        "BEGIN SELECT RAISE(ABORT,'search operation subject still owned'); END"
++    )
++
++
++def downgrade() -> None:
++    if (
++        op.get_bind()
++        .exec_driver_sql("SELECT 1 FROM search_operation_subject_bindings LIMIT 1")
++        .first()
++        is not None
++    ):
++        raise RuntimeError("search_operation_subject_downgrade_has_evidence")
++    op.execute("DROP TRIGGER search_operation_subject_owned_no_delete")
++    op.execute("DROP TRIGGER search_operation_subject_no_update")
++    op.execute("DROP INDEX search_operation_subject_target")
++    op.execute("DROP TABLE search_operation_subject_bindings")
+diff --git a/apps/core/src/tuntun_core/adapters/sqlcipher/search_subject_bindings.py b/apps/core/src/tuntun_core/adapters/sqlcipher/search_subject_bindings.py
+new file mode 100644
+index 0000000..642f8d1
+--- /dev/null
++++ b/apps/core/src/tuntun_core/adapters/sqlcipher/search_subject_bindings.py
+@@ -0,0 +1,196 @@
++from __future__ import annotations
++
++import base64
++import hmac
++import re
++from dataclasses import dataclass
++from datetime import datetime
++from typing import cast
++from uuid import UUID
++
++from tuntun_contracts.base import canonical_mapping_bytes
++from tuntun_contracts.commitments import commit_private
++from tuntun_contracts.search import SearchRouteAuthorization
++from tuntun_core.domain.profile import ProfileClass
++from tuntun_core.services.budget.evidence import BudgetEvidenceService
++from tuntun_core.services.search.status_lifecycle import SearchOperationKey
++from tuntun_core.services.search.subject_binding import SearchSubjectSnapshot
++from tuntun_core.services.storage_time import parse_utc_storage, utc_storage
++from tuntun_core.services.transactions.protocols import UnitOfWorkProtocol
++
++_PURPOSE = "search.operation-subject-binding.v1"
++_FIELDS = (
++    "operation_id",
++    "household_id",
++    "admission_sequence",
++    "turn_id",
++    "binding_kind",
++    "subject_id",
++    "subject_authority_generation",
++    "profile_class",
++    "process_epoch",
++    "admitted_at",
++    "integrity_key_id",
++    "integrity_hmac",
++)
++
++
++def _require(ok: bool) -> None:
++    if not ok:
++        raise PermissionError("search_operation_subject_unavailable")
++
++
++def _uuid(value: object) -> UUID:
++    _require(type(value) is bytes and len(cast(bytes, value)) == 16)
++    result = UUID(bytes=cast(bytes, value))
++    _require(result.int != 0)
++    return result
++
++
++def _positive(value: object) -> int:
++    _require(type(value) is int and 1 <= cast(int, value) <= (1 << 63) - 1)
++    return cast(int, value)
++
++
++@dataclass(frozen=True, slots=True)
++class SearchOperationSubjectBinding:
++    key: SearchOperationKey
++    turn_id: UUID
++    kind: str
++    subject_id: UUID | None
++    generation: int | None
++    profile_class: ProfileClass
++    process_epoch: UUID
++    admitted_at: datetime
++
++
++class SqlSearchSubjectBindings:
++    def __init__(self, evidence: BudgetEvidenceService) -> None:
++        if type(evidence) is not BudgetEvidenceService:
++            raise TypeError("exact_budget_evidence_required")
++        root, key_id = evidence._root, evidence._key_id
++        if (
++            type(root) is not bytes
++            or len(root) != 32
++            or type(key_id) is not str
++            or re.fullmatch(r"[A-Za-z0-9_.:-]{8,128}", key_id) is None
++        ):
++            raise ValueError("search_operation_subject_key_invalid")
++        self._root, self._key_id = root, key_id
++
++    def _mac(self, values: tuple[object, ...]) -> bytes:
++        # Decimal strings preserve the full signed64 range beyond JSON's safe
++        # integer range. Every persisted field except the MAC is authenticated.
++        body = {
++            name: value.hex()
++            if type(value) is bytes
++            else str(value)
++            if type(value) is int
++            else value
++            for name, value in zip(_FIELDS[:-1], values, strict=True)
++        }
++        commitment = commit_private(
++            self._root, self._key_id, _PURPOSE, canonical_mapping_bytes(body)
++        )
++        return base64.b64decode(commitment.value_b64, validate=True)
++
++    def insert(
++        self,
++        tx: UnitOfWorkProtocol,
++        *,
++        key: SearchOperationKey,
++        subject: SearchSubjectSnapshot,
++        epoch: UUID,
++        admitted_at: datetime,
++    ) -> None:
++        _require(type(subject) is SearchSubjectSnapshot and type(epoch) is UUID and epoch.int != 0)
++        _require(subject.household_id == key.household_id)
++        values: tuple[object, ...] = (
++            key.operation_id.bytes,
++            key.household_id.bytes,
++            key.admission_sequence,
++            subject.turn_id.bytes,
++            subject.kind,
++            None if subject.subject_id is None else str(subject.subject_id),
++            subject.subject_authority_generation,
++            subject.profile_class.value,
++            epoch.bytes,
++            utc_storage(admitted_at),
++            self._key_id,
++        )
++        tx.exec_driver_sql(
++            "INSERT INTO search_operation_subject_bindings (" + ",".join(_FIELDS) + ") "
++            "VALUES(?,?,?,?,?,?,?,?,?,?,?,?)",
++            (*values, self._mac(values)),
++        )
++        self.require(tx, key=key, turn_id=subject.turn_id, admitted_at=admitted_at)
++
++    def require(
++        self,
++        tx: UnitOfWorkProtocol,
++        *,
++        key: SearchOperationKey,
++        turn_id: UUID,
++        admitted_at: datetime | None,
++        route: SearchRouteAuthorization | None = None,
++    ) -> SearchOperationSubjectBinding:
++        raw = tx.exec_driver_sql(
++            "SELECT "
++            + ",".join(_FIELDS)
++            + " FROM search_operation_subject_bindings WHERE operation_id=?",
++            (key.operation_id.bytes,),
++        ).one_or_none()
++        _require(raw is not None)
++        assert raw is not None
++        values = tuple(raw)
++        try:
++            operation, household = _uuid(values[0]), _uuid(values[1])
++            sequence, turn = _positive(values[2]), _uuid(values[3])
++            kind, subject_raw, generation = values[4:7]
++            _require(type(kind) is str and kind in {"verified", "guest"})
++            _require(type(values[7]) is str)
++            profile_class = ProfileClass(values[7])
++            epoch = _uuid(values[8])
++            _require(type(values[9]) is str)
++            admitted = parse_utc_storage(values[9])
++            _require(utc_storage(admitted) == values[9])
++            _require(type(values[10]) is str and values[10] == self._key_id)
++            _require(type(values[11]) is bytes and len(values[11]) == 32)
++            subject_id = None
++            if kind == "guest":
++                _require(
++                    subject_raw is None
++                    and generation is None
++                    and profile_class is ProfileClass.GUEST
++                )
++            else:
++                _require(type(subject_raw) is str)
++                subject_id = UUID(subject_raw)
++                _require(subject_id.int != 0 and str(subject_id) == subject_raw)
++                generation = _positive(generation)
++                _require(profile_class is not ProfileClass.GUEST)
++            _require(hmac.compare_digest(values[11], self._mac(values[:-1])))
++            observed_key = SearchOperationKey(household, operation, sequence)
++            _require(observed_key == key and turn == turn_id)
++            _require(admitted_at is None or admitted == admitted_at)
++            if route is not None:
++                _require(
++                    kind == "verified"
++                    and route.subject_id == subject_id
++                    and route.subject_authority_generation == generation
++                    and route.household_id == household
++                    and route.turn_id == turn
++                    and route.issued_at >= admitted
++                )
++        except (ValueError, TypeError, OverflowError) as error:
++            raise PermissionError("search_operation_subject_unavailable") from error
++        return SearchOperationSubjectBinding(
++            observed_key,
++            turn,
++            kind,
++            subject_id,
++            cast(int | None, generation),
++            profile_class,
++            epoch,
++            admitted,
++        )
+diff --git a/tests/integration/search/test_search_durable_subject_binding.py b/tests/integration/search/test_search_durable_subject_binding.py
+new file mode 100644
+index 0000000..e4d18ed
+--- /dev/null
++++ b/tests/integration/search/test_search_durable_subject_binding.py
+@@ -0,0 +1,347 @@
++from __future__ import annotations
++
++from contextlib import asynccontextmanager
++from datetime import timedelta
++from pathlib import Path
++from types import SimpleNamespace
++from uuid import uuid4
++
++import pytest
++from sqlalchemy.exc import IntegrityError
++from tuntun_contracts.identity import IdentityDecision, IdentityStatus
++from tuntun_core.adapters.sqlcipher.profile_crypto import ProfileCrypto
++from tuntun_core.adapters.sqlcipher.search_subject_bindings import SqlSearchSubjectBindings
++from tuntun_core.domain.profile import Profile, ProfileClass
++from tuntun_core.services.budget.evidence import BudgetEvidenceService
++from tuntun_core.services.context_builder import ContextBuilder
++from tuntun_core.services.persona_builder import PersonaBuilder
++from tuntun_core.services.personalized_turn_context import (
++    PersonalizedTurnContextProvider,
++    SessionLanguageRegistry,
++    TranscribedTurn,
++)
++
++from tests.identity_support import StaticTask1IdentityKeyProvider
++from tests.integration.identity.test_profile_consent_migration import _insert_household
++from tests.integration.search.test_search_process_binding_baseline import (
++    _Guest,
++    _NoNetwork,
++    _NoProfiles,
++    _production_case,
++    _snapshot,
++    route_clock,
++)
++
++__all__ = ["route_clock"]
++pytestmark = pytest.mark.asyncio
++
++
++class _Verified:
++    def __init__(self, subject, clock):
++        self.subject, self.clock = subject, clock
++
++    async def require_current_for_turn(self, turn_id):
++        return IdentityDecision(
++            status=IdentityStatus.VERIFIED,
++            subject_id=self.subject,
++            reason_code="synthetic-trusted-identity-input",
++            expires_at=self.clock.now() + timedelta(seconds=30),
++        )
++
++
++async def _profile(factory, clock):
++    household, subject = uuid4(), uuid4()
++    keys = StaticTask1IdentityKeyProvider().current_keys()
++    crypto = ProfileCrypto(keys.profile.root_key, key_id=keys.profile.key_id)
++    now = clock.now()
++    adult = Profile(
++        id=subject,
++        household_id=household,
++        guardian_id=None,
++        guardian_generation=0,
++        profile_class=ProfileClass.ADULT,
++        encrypted_display_label=crypto.seal_display_label(household, subject, 1, "Synthetic adult"),
++        encrypted_persona_traits=None,
++        current_consent_receipt_ids=(),
++        active=True,
++        authority_generation=1,
++        version=1,
++        next_reenrollment_reminder_at=None,
++        created_at=now,
++        updated_at=now,
++        revoked_at=None,
++    )
++    async with factory() as original:
++        await original.run_sync(lambda tx: _insert_household(tx, household, now))
++        await original.profiles.insert(adult)
++        await original.commit()
++    return adult
++
++
++@asynccontextmanager
++async def _case(tmp_path, clock, *, verified=True):
++    async with _production_case(tmp_path, clock) as (production, factory):
++        adult = await _profile(factory, clock) if verified else None
++        identity = _Verified(adult.id, clock) if adult is not None else _Guest(clock)
++        profiles = (
++            production.task1_identity.identity_services.profiles if verified else _NoProfiles()
++        )
++        network = _NoNetwork()
++        runtime = production.compose_controlled_search(
++            identity=identity,
++            profiles=profiles,
++            citation_head_transport=network,
++            source_resolver=network,
++            commitment_root=b"s" * 32,
++            commitment_key_id="durable-search-test-v1",
++        )
++        sessions = production.session_manager
++        privacy = production.privacy_post_response.authority
++        privacy.reopen_after_verified_owner(privacy.observe_closed_for_verified_owner())
++        provider = PersonalizedTurnContextProvider(
++            sessions,
++            identity,
++            profiles,
++            SessionLanguageRegistry(),
++            ContextBuilder(PersonaBuilder.from_directory(Path("prompts"))),
++            clock,
++            search_subjects=runtime.workflow._authority_provider,
++        )
++        sessions.register_session_ended_handler(provider.on_session_ended)
++        admission = await sessions.open(
++            adult.household_id if adult is not None else uuid4(),
++            uuid4(),
++            context_session_id=uuid4(),
++        )
++        context = await provider.prepare(admission.turn_id, TranscribedTurn("hello", "en"))
++        workflow = runtime.workflow
++        record = workflow._handoff.begin(admission.turn_id, provider_context=context)
++        permit = workflow._handoff.status_start(record)
++        yield SimpleNamespace(
++            production=production,
++            factory=factory,
++            adult=adult,
++            workflow=workflow,
++            record=record,
++            permit=permit,
++            admission=admission,
++            clock=clock,
++            repository=production._search_status_repository,
++        )
++
++
++async def _start(c):
++    await c.workflow._start_status(c.record, ownership=c.permit)
++    assert c.record.status.acknowledgment == "committed"
++    assert c.record.status.cursor is not None
++
++
++async def _binding_row(c):
++    async with c.factory() as original:
++        row = await original.run_sync(
++            lambda tx: tuple(
++                tx.exec_driver_sql(
++                    "SELECT * FROM search_operation_subject_bindings WHERE operation_id=?",
++                    (c.record.status.cursor.key.operation_id.bytes,),
++                ).one()
++            )
++        )
++        await original.rollback()
++    assert original.terminal_release_complete
++    assert original.transaction_outcome.state == "rolled_back"
++    return row
++
++
++async def _select(c):
++    def select_and_assert(tx):
++        # SearchStatusEvidence is not an allowed native worker result.
++        evidence = c.repository.select_in_uow(tx, household_id=c.admission.household_id)
++        assert evidence is not None
++        assert evidence.operation_key == c.record.status.cursor.key
++        assert evidence.phase == "starting"
++        # Implicit None: no custom object or side-channel leaves this worker.
++
++    async with c.factory() as original:
++        await original.run_sync(select_and_assert)
++        await original.rollback()
++    assert original.terminal_release_complete
++    assert original.transaction_outcome.state == "rolled_back"
++    assert original.transaction_outcome.exit_complete
++
++
++@pytest.mark.parametrize("verified", [True, False])
++async def test_actual_start_commits_authenticated_subject_current_and_watermark(
++    tmp_path, route_clock, verified
++):
++    async with _case(tmp_path, route_clock, verified=verified) as c:
++        await _start(c)
++        row = await _binding_row(c)
++        key = c.record.status.cursor.key
++        assert row[:4] == (
++            key.operation_id.bytes,
++            key.household_id.bytes,
++            key.admission_sequence,
++            c.admission.turn_id.bytes,
++        )
++        assert row[4:8] == (
++            ("verified", str(c.adult.id), 1, "adult")
++            if verified
++            else ("guest", None, None, "guest")
++        )
++        assert row[8] == c.permit._process_epoch.bytes
++        assert len(row[11]) == 32
++        await _select(c)  # Exact key/phase assertions run inside the original worker.
++        async with c.factory() as original:
++            pointer = await original.run_sync(
++                lambda tx: tuple(
++                    tx.exec_driver_sql(
++                        "SELECT last_sequence,current_operation_id,current_sequence "
++                        "FROM search_status_household WHERE household_id=?",
++                        (key.household_id.bytes,),
++                    ).one()
++                )
++            )
++            await original.rollback()
++        assert original.terminal_release_complete
++        assert original.transaction_outcome.state == "rolled_back"
++        assert pointer == (key.admission_sequence, key.operation_id.bytes, key.admission_sequence)
++
++
++@pytest.mark.parametrize(
++    ("table", "event"),
++    [
++        ("search_operation_subject_bindings", "INSERT"),
++        ("search_status_current", "INSERT"),
++        ("search_status_household", "UPDATE"),
++    ],
++    ids=["sidecar", "current", "watermark"],
++)
++async def test_start_write_failure_rolls_back_subject_current_and_sequence(
++    tmp_path, route_clock, table, event
++):
++    async with _case(tmp_path, route_clock) as c:
++
++        def install_failure(tx):
++            tx.exec_driver_sql(
++                f"CREATE TRIGGER synthetic_start_failure BEFORE {event} ON {table} "
++                "BEGIN SELECT RAISE(ABORT,'synthetic admission write failure'); END"
++            )
++
++        async with c.factory() as original:
++            await original.run_sync(install_failure)
++            await original.commit()
++        before = await _snapshot(c.factory)
++        with pytest.raises(IntegrityError, match="synthetic admission write failure"):
++            await c.workflow._start_status(c.record, ownership=c.permit)
++        assert c.record.status.acknowledgment == "rolled_back"
++        assert c.record.status.cursor is None
++        assert await _snapshot(c.factory) == before
++
++
++@pytest.mark.parametrize("damage", ["missing", "mac", "epoch", "turn", "key_id"])
++async def test_admitted_projection_rejects_missing_or_tampered_binding(
++    tmp_path, route_clock, damage
++):
++    async with _case(tmp_path, route_clock) as c:
++        await _start(c)
++        operation = c.record.status.cursor.key.operation_id.bytes
++
++        def damage_private_database(tx):
++            # Adversarial scratch-data corruption, not a repository erase path.
++            if damage == "missing":
++                tx.exec_driver_sql("DROP TRIGGER search_operation_subject_owned_no_delete")
++                tx.exec_driver_sql(
++                    "DELETE FROM search_operation_subject_bindings WHERE operation_id=?",
++                    (operation,),
++                )
++            else:
++                tx.exec_driver_sql("DROP TRIGGER search_operation_subject_no_update")
++                column, value = {
++                    "mac": ("integrity_hmac", b"x" * 32),
++                    "epoch": ("process_epoch", uuid4().bytes),
++                    "turn": ("turn_id", uuid4().bytes),
++                    "key_id": ("integrity_key_id", "unknown-test-key"),
++                }[damage]
++                tx.exec_driver_sql(
++                    f"UPDATE search_operation_subject_bindings SET {column}=? WHERE operation_id=?",
++                    (value, operation),
++                )
++
++        async with c.factory() as original:
++            await original.run_sync(damage_private_database)
++            await original.commit()
++        before = await _snapshot(c.factory)
++        with pytest.raises(PermissionError, match="search_operation_subject_unavailable"):
++            await _select(c)
++        assert await _snapshot(c.factory) == before
++
++
++async def test_committed_readback_authenticates_history_without_renewing_identity(
++    tmp_path, route_clock
++):
++    async with _case(tmp_path, route_clock) as c:
++        await _start(c)
++        binding = await _binding_row(c)
++        c.clock.advance(31)
++
++        def revoke_subject(tx):
++            tx.exec_driver_sql(
++                "UPDATE subjects SET authority_generation=authority_generation+1,"
++                "active=0 WHERE id=?",
++                (str(c.adult.id),),
++            )
++
++        async with c.factory() as original:
++            await original.run_sync(revoke_subject)
++            await original.commit()
++        await _select(c)  # Historical key/phase authenticated without renewing identity.
++        assert await _binding_row(c) == binding
++        async with c.factory() as original:
++            await original.run_sync(
++                lambda tx: c.repository.verify_started_in_uow(
++                    tx,
++                    key=c.record.status.cursor.key,
++                    household_id=c.admission.household_id,
++                    operation_id=c.record.status.cursor.key.operation_id,
++                    turn_id=c.admission.turn_id,
++                    context_session_id=c.admission.context_session_id,
++                    admitted_at=c.permit._admitted_at,
++                )
++            )
++            await original.rollback()
++        assert original.terminal_release_complete
++        assert original.transaction_outcome.state == "rolled_back"
++
++
++async def test_unknown_retained_mac_root_does_not_authenticate_existing_binding(
++    tmp_path, route_clock
++):
++    async with _case(tmp_path, route_clock) as c:
++        await _start(c)
++        wrong = SqlSearchSubjectBindings(
++            BudgetEvidenceService(
++                b"z" * 32,
++                c.repository._budget_evidence._key_id,
++                route_clock,
++            )
++        )
++
++        def require_wrong_root(tx):
++            # The negative oracle must be the codec refusal, not rejection of a
++            # SearchOperationSubjectBinding returned across the worker boundary.
++            wrong.require(
++                tx,
++                key=c.record.status.cursor.key,
++                turn_id=c.admission.turn_id,
++                admitted_at=c.permit._admitted_at,
++            )
++
++        before = await _snapshot(c.factory)
++        async with c.factory() as original:
++            with pytest.raises(PermissionError, match="^search_operation_subject_unavailable$"):
++                await original.run_sync(require_wrong_root)
++            await original.rollback()
++        assert original.terminal_release_complete
++        assert original.transaction_outcome.state == "rolled_back"
++        assert original.transaction_outcome.exit_complete
++        assert await _snapshot(c.factory) == before
+diff --git a/tests/integration/search/test_search_subject_binding_migration.py b/tests/integration/search/test_search_subject_binding_migration.py
+new file mode 100644
+index 0000000..441c6e3
+--- /dev/null
++++ b/tests/integration/search/test_search_subject_binding_migration.py
+@@ -0,0 +1,438 @@
++from __future__ import annotations
++
++import asyncio
++import os
++import sys
++import tomllib
++from collections.abc import AsyncIterator, Callable
++from contextlib import asynccontextmanager, suppress
++from dataclasses import dataclass, field
++from datetime import UTC, datetime
++from pathlib import Path
++from uuid import UUID, uuid4
++
++import pytest
++import pytest_asyncio
++from alembic import command
++from alembic.config import Config
++from alembic.script import ScriptDirectory
++from sqlalchemy import Engine
++from sqlalchemy.exc import IntegrityError
++from tuntun_core.adapters.sqlcipher.async_unit_of_work import (
++    AsyncUnitOfWork,
++    AsyncUnitOfWorkFactory,
++)
++from tuntun_core.adapters.sqlcipher.engine import create_sqlcipher_engine
++from tuntun_core.adapters.sqlcipher.search_status_repository import SqlSearchStatusRepository
++from tuntun_core.adapters.sqlcipher.unit_of_work import UnitOfWork
++from tuntun_core.bootstrap.lifecycle import CoreProcessLease
++from tuntun_core.services.budget.evidence import BudgetEvidenceService
++from tuntun_core.services.search.status_writes import _SearchStatusBridge
++from tuntun_core.services.transactions.protocols import UnitOfWorkProtocol
++from tuntun_testing.fake_clock import FakeClock
++
++_OLD = "0024_installation_ownership"
++_NEW = "0025_search_operation_subject_binding"
++_KEY = bytes(range(32))
++_NOW = "2026-09-24T00:00:00.000000Z"
++_HH, _OP, _TURN, _SESSION = (UUID(int=i).bytes for i in (11, 12, 13, 14))
++
++
++@dataclass(eq=False)
++class _Migration:
++    path: Path
++    lease: CoreProcessLease | None = None
++    engine: Engine | None = None
++    factory: AsyncUnitOfWorkFactory | None = None
++    originals: list[AsyncUnitOfWork] = field(default_factory=list)
++    shutdown: asyncio.Task[None] | None = None
++    cleanup_errors: list[BaseException] = field(default_factory=list)
++
++
++_MIGRATION_CUSTODY: list[_Migration] = []
++
++
++def _require_terminal(original: AsyncUnitOfWork) -> None:
++    if not (
++        original.terminal_release_complete
++        and original.transaction_outcome.exit_complete
++        and original.transaction_outcome.state in {"committed", "rolled_back"}
++    ):
++        raise RuntimeError("migration_original_terminal_unproven")
++
++
++async def _run(
++    case: _Migration, action: Callable[[UnitOfWork], None], *, commit: bool = False
++) -> None:
++    if case.cleanup_errors:
++        raise case.cleanup_errors[0]
++    assert case.factory is not None
++    assert case.lease is not None
++    case.lease.require_held()
++    original = case.factory()
++    case.originals.append(original)  # Retain before __aenter__ or any other await.
++
++    def invoke(tx: UnitOfWorkProtocol) -> None:
++        if not isinstance(tx, UnitOfWork):
++            raise TypeError("migration_original_sqlcipher_uow_required")
++        action(tx)  # Discard even an accidentally returned cursor/evidence.
++
++    try:
++        async with original:
++            await original.run_sync(invoke)
++            if commit:
++                await original.commit()
++            else:
++                await original.rollback()
++    finally:
++        primary = sys.exception()
++        try:
++            _require_terminal(original)
++        except BaseException as cleanup:
++            case.cleanup_errors.append(cleanup)
++            if primary is None:
++                raise
++            # Retain the real failure as well as the unproven original.
++            case.cleanup_errors.append(primary)
++            with suppress(BaseException):
++                BaseException.add_note(primary, "migration original cleanup unproven")
++    assert original.transaction_outcome.state == ("committed" if commit else "rolled_back")
++
++
++async def _migrate(case: _Migration, revision: str, *, downgrade: bool = False) -> None:
++    def migrate(tx: UnitOfWork) -> None:
++        assert tx.connection is not None and tx.active
++        config = Config("apps/core/alembic.ini")
++        config.attributes["sqlcipher_path"] = case.path
++        config.attributes["sqlcipher_key"] = _KEY
++        config.attributes["sqlalchemy_connection"] = tx.connection
++        try:
++            if downgrade:
++                command.downgrade(config, revision)
++            else:
++                command.upgrade(config, revision)
++        finally:
++            del config.attributes["sqlalchemy_connection"]
++
++    await _run(case, migrate, commit=True)
++
++
++@asynccontextmanager
++async def _migration_at(tmp_path: Path) -> AsyncIterator[_Migration]:
++    private = Path(os.path.realpath(tmp_path)) / "durable-migration"
++    private.mkdir(mode=0o700)
++    case = _Migration(private / "state.db")
++    _MIGRATION_CUSTODY.append(case)
++    try:
++        case.lease = CoreProcessLease.acquire(private / "core-process.lock")
++        case.engine = create_sqlcipher_engine(case.path, _KEY)
++        case.factory = AsyncUnitOfWorkFactory(case.engine)
++        await _migrate(case, _OLD)
++        yield case
++    finally:
++        primary = sys.exception()
++        try:
++            if case.cleanup_errors:
++                raise case.cleanup_errors[0]
++            for original in case.originals:
++                _require_terminal(original)
++            if case.factory is not None:
++                coroutine = case.factory.aclose()
++                try:
++                    case.shutdown = asyncio.create_task(coroutine)
++                except BaseException as error:
++                    case.cleanup_errors.append(error)
++                    with suppress(BaseException):
++                        coroutine.close()
++                    raise
++                done, _ = await asyncio.wait({case.shutdown}, timeout=10)
++                if case.shutdown not in done:
++                    raise RuntimeError("migration_factory_shutdown_pending")
++                case.shutdown.result()
++                if (
++                    case.factory.terminal_cleanup_quarantined
++                    or case.factory._active_owner is not None
++                    or case.factory._transaction_lock.locked()
++                ):
++                    raise RuntimeError("migration_factory_terminal_unproven")
++            if case.engine is not None:
++                case.engine.dispose()
++            if case.lease is not None:
++                case.lease.require_held()
++                for candidate in (case.path, Path(f"{case.path}-wal"), Path(f"{case.path}-shm")):
++                    candidate.unlink(missing_ok=True)
++                case.lease.release_after_shutdown()
++        except BaseException as cleanup:
++            case.cleanup_errors.append(cleanup)
++            if primary is None:
++                raise
++            with suppress(BaseException):
++                BaseException.add_note(
++                    primary, f"migration fixture cleanup: {type(cleanup).__name__}"
++                )
++        else:
++            _MIGRATION_CUSTODY.remove(case)
++
++
++@pytest_asyncio.fixture
++async def migration(tmp_path: Path) -> AsyncIterator[_Migration]:
++    async with _migration_at(tmp_path) as case:
++        yield case
++
++
++async def _rows(case: _Migration, sql: str) -> tuple[tuple[object, ...], ...]:
++    rows: list[tuple[object, ...]] = []
++
++    def read(tx: UnitOfWork) -> None:
++        # Materialize only primitive cells; never retain the native result/row.
++        rows.extend(tuple(row) for row in tx.exec_driver_sql(sql).fetchall())
++
++    await _run(case, read)
++    return tuple(rows)
++
++
++async def _old_rows(case: _Migration) -> tuple[object, ...]:
++    rows = []
++
++    def read(tx: UnitOfWork) -> None:
++        for name in (
++            "search_status_household",
++            "search_status_current",
++            "search_status_route_index",
++            "search_status_coverage",
++            "installation_ownership",
++        ):
++            values = tuple(
++                tuple(row) for row in tx.exec_driver_sql(f"SELECT * FROM {name} ORDER BY 1")
++            )
++            rows.append((name, values))
++
++    await _run(case, read)
++    return tuple(rows)
++
++
++def _legacy_current(tx: UnitOfWork) -> None:
++    # Schema-shape-only old projection; never authenticated guest authority.
++    tx.exec_driver_sql("INSERT INTO search_status_household VALUES(?,1,?,1)", (_HH, _OP))
++    tx.exec_driver_sql(
++        "INSERT INTO search_status_current "
++        "(household_id,operation_id,admission_sequence,turn_id,context_session_id,"
++        "revision,phase,validation_entered,cleanup_complete,admitted_at,transitioned_at) "
++        "VALUES(?,?,1,?,?,0,'starting',0,0,?,?)",
++        (_HH, _OP, _TURN, _SESSION, _NOW, _NOW),
++    )
++    tx.exec_driver_sql(
++        "UPDATE search_status_coverage SET state='complete',installed_route_count=0,"
++        "installed_receipt_count=0"
++    )
++
++
++def _row(**changes):
++    values = dict(
++        operation_id=_OP,
++        household_id=_HH,
++        admission_sequence=1,
++        turn_id=_TURN,
++        binding_kind="guest",
++        subject_id=None,
++        subject_authority_generation=None,
++        profile_class="guest",
++        process_epoch=uuid4().bytes,
++        admitted_at=_NOW,
++        integrity_key_id="schema-only-key-v1",
++        integrity_hmac=b"x" * 32,
++    )
++    values.update(changes)
++    return values
++
++
++def _insert(tx: UnitOfWork, values) -> None:
++    # Fixed digest probes schema only; it is NOT authentication evidence.
++    tx.exec_driver_sql(
++        "INSERT INTO search_operation_subject_bindings ("
++        + ",".join(values)
++        + ") VALUES("
++        + ",".join("?" for _ in values)
++        + ")",
++        tuple(values.values()),
++    )
++
++
++@pytest.mark.asyncio
++async def test_upgrade_preserves_old_rows_foreign_keys_and_all_old_triggers(migration):
++    await _run(migration, _legacy_current, commit=True)
++    before = await _old_rows(migration)
++    triggers = dict(
++        await _rows(migration, "SELECT name,sql FROM sqlite_master WHERE type='trigger'")
++    )
++    await _migrate(migration, _NEW)
++    assert await _old_rows(migration) == before
++    assert await _rows(migration, "SELECT * FROM search_operation_subject_bindings") == ()
++    after = dict(await _rows(migration, "SELECT name,sql FROM sqlite_master WHERE type='trigger'"))
++    assert all(after[name] == sql for name, sql in triggers.items())
++    assert await _rows(migration, "PRAGMA foreign_key_check") == ()
++    foreign = {
++        (r[2], r[3], r[4], r[6])
++        for r in await _rows(
++            migration, "PRAGMA foreign_key_list(search_operation_subject_bindings)"
++        )
++    }
++    assert foreign == {
++        ("subjects", "subject_id", "id", "RESTRICT"),
++        ("search_status_household", "household_id", "household_id", "RESTRICT"),
++    }
++
++
++@pytest.mark.asyncio
++@pytest.mark.parametrize(
++    "changes",
++    [
++        {"operation_id": b"short"},
++        {"turn_id": b"\x00" * 16},
++        {"process_epoch": b"\x00" * 16},
++        {"admission_sequence": 0},
++        {"admission_sequence": b"1"},
++        {"binding_kind": "unknown"},
++        {"binding_kind": "verified"},
++        {"subject_authority_generation": 1},
++        {"profile_class": "adult"},
++        {"integrity_key_id": "short"},
++        {"integrity_hmac": b"short"},
++        {"admitted_at": "not-a-time"},
++    ],
++)
++async def test_binding_schema_rejects_invalid_stored_shape_and_null_groups(migration, changes):
++    await _run(migration, _legacy_current, commit=True)
++    await _migrate(migration, _NEW)
++
++    def insert_invalid(tx: UnitOfWork) -> None:
++        _insert(tx, _row(**changes))
++
++    # SQLAlchemy wraps the genuine SQLCipher integrity failure.
++    with pytest.raises(IntegrityError):
++        await _run(migration, insert_invalid, commit=True)
++    assert not migration.cleanup_errors
++    assert migration.originals[-1].transaction_outcome.state == "rolled_back"
++    assert await _rows(migration, "SELECT COUNT(*) FROM search_operation_subject_bindings") == (
++        (0,),
++    )
++
++
++@pytest.mark.asyncio
++async def test_immutable_owned_row_unique_sequence_and_affinity_are_honest(migration):
++    await _run(migration, _legacy_current, commit=True)
++    await _migrate(migration, _NEW)
++
++    def insert_affinity(tx: UnitOfWork) -> None:
++        _insert(tx, _row(admission_sequence="1"))
++
++    await _run(migration, insert_affinity, commit=True)
++    assert await _rows(
++        migration, "SELECT typeof(admission_sequence) FROM search_operation_subject_bindings"
++    ) == (("integer",),)
++    # SQLite canonicalizes bound text under INTEGER affinity; no input-type claim.
++    for sql in (
++        "UPDATE search_operation_subject_bindings SET integrity_hmac=integrity_hmac",
++        "DELETE FROM search_operation_subject_bindings",
++    ):
++
++        def forbidden(tx: UnitOfWork, sql: str = sql) -> None:
++            tx.exec_driver_sql(sql)
++
++        with pytest.raises(IntegrityError):
++            await _run(migration, forbidden, commit=True)
++        assert not migration.cleanup_errors
++        assert migration.originals[-1].transaction_outcome.state == "rolled_back"
++
++    def duplicate_sequence(tx: UnitOfWork) -> None:
++        _insert(tx, _row(operation_id=uuid4().bytes))
++
++    with pytest.raises(IntegrityError):
++        await _run(migration, duplicate_sequence, commit=True)
++    assert not migration.cleanup_errors
++    assert migration.originals[-1].transaction_outcome.state == "rolled_back"
++
++
++@pytest.mark.asyncio
++async def test_empty_downgrade_preserves_old_rows_but_binding_evidence_refuses(migration):
++    await _run(migration, _legacy_current, commit=True)
++    before = await _old_rows(migration)
++    await _migrate(migration, _NEW)
++    await _migrate(migration, _OLD, downgrade=True)
++    assert await _old_rows(migration) == before
++    await _migrate(migration, _NEW)
++
++    def insert_shape_only(tx: UnitOfWork) -> None:
++        _insert(tx, _row())
++
++    await _run(migration, insert_shape_only, commit=True)
++    bound = await _rows(migration, "SELECT * FROM search_operation_subject_bindings")
++    with pytest.raises(RuntimeError, match="^search_operation_subject_downgrade_has_evidence$"):
++        await _migrate(migration, _OLD, downgrade=True)
++    assert not migration.cleanup_errors
++    assert migration.originals[-1].transaction_outcome.state == "rolled_back"
++    assert await _rows(migration, "SELECT version_num FROM alembic_version") == ((_NEW,),)
++    assert await _old_rows(migration) == before
++    assert await _rows(migration, "SELECT * FROM search_operation_subject_bindings") == bound
++
++
++@pytest.mark.asyncio
++async def test_upgrade_does_not_adopt_unresolved_legacy_preroute_projection(migration):
++    await _run(migration, _legacy_current, commit=True)
++    await _migrate(migration, _NEW)
++    before = await _old_rows(migration)
++    clock = FakeClock(datetime(2026, 9, 24, tzinfo=UTC))
++    repository = SqlSearchStatusRepository(
++        budget_evidence=BudgetEvidenceService(b"e" * 32, "legacy-denial-key", clock),
++        clock=clock,
++        status=_SearchStatusBridge(process_epoch=uuid4(), clock=clock)._worker_facet(),
++    )
++
++    def select_for_denial(tx: UnitOfWork) -> None:
++        repository.select_in_uow(tx, household_id=UUID(bytes=_HH))
++
++    # Read-only legacy denial: no start, fabricated capture, or process permission.
++    with pytest.raises(PermissionError, match="^search_operation_subject_unavailable$"):
++        await _run(migration, select_for_denial)
++    assert not migration.cleanup_errors
++    assert migration.originals[-1].transaction_outcome.state == "rolled_back"
++    assert await _old_rows(migration) == before
++    assert await _rows(migration, "SELECT * FROM search_operation_subject_bindings") == ()
++
++
++def test_single_packaged_head_and_source_smoke_assertions():
++    config = Config("apps/core/alembic.ini")
++    assert ScriptDirectory.from_config(config).get_heads() == [_NEW]
++    packaging = tomllib.loads(Path("apps/core/pyproject.toml").read_text())
++    includes = packaging["tool"]["hatch"]["build"]["targets"]["wheel"]["force-include"]
++    assert includes["migrations/versions/0025_search_operation_subject_binding.py"] == (
++        "tuntun_core/_migration_assets/migrations/versions/0025_search_operation_subject_binding.py"
++    )
++    recipe = Path("Makefile").read_text().split("core-wheel-smoke:\n", 1)[1]
++    recipe = recipe.split("\ncheck:", 1)[0]
++    commands = [
++        line
++        for line in recipe.splitlines()
++        if line.startswith("\tTUNTUN_CORE_WHEEL_DB=")
++        and "migration_module.upgrade_encrypted(db_path, key, None)" in line
++    ]
++    assert len(commands) == 1
++    smoke = commands[0]
++    asset = (
++        'assert (config_path.parent / "migrations" / "versions" / '
++        '"0025_search_operation_subject_binding.py").is_file();'
++    )
++    empty = (
++        'assert db.execute("SELECT COUNT(*) FROM search_operation_subject_bindings")'
++        ".fetchone() == (0,);"
++    )
++    member = 'assert "search_operation_subject_bindings" in lifecycle_tables;'
++    assert asset in smoke
++    assert 'fetchall() == [("0025_search_operation_subject_binding",)];' in smoke
++    assert smoke.index(asset) < smoke.index("migration_module.upgrade_encrypted(")
++    assert smoke.index("db = open_sqlcipher(") < smoke.index(empty) < smoke.index("db.close()")
++    assert smoke.index("lifecycle_tables = ") < smoke.index(member) < smoke.index("db.close()")
++    assert (
++        'if name.startswith("search_status_")} == {"search_status_coverage", '
++        '"search_status_household", "search_status_current", "search_status_route_index"};'
++    ) in smoke

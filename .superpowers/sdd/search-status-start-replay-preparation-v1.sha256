@@ -1,0 +1,3 @@
+edb9d52def97f170cbef2d8785906d8d0c6e354d065b6a310bcfcc0568cd6ceb  tests/integration/search/test_search_status_start_replay.py
+0d2bba1d0461ffe0d026a4f76e10bc907efd304753ed4043b0a033f0a47f398d  .superpowers/sdd/search-status-start-replay-preparation-report.md
+3190c0b2b7b807e21fd4bb3e391cefbf205254c910a5fbb6362a315565cd2710  .superpowers/sdd/search-status-start-replay-preparation-v1-new-files.patch

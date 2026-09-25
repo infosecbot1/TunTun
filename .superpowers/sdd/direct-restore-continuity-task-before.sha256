@@ -1,0 +1,8 @@
+fa493c578f1b6c0a9d670064851e00425ac79f49964d6f17488dc4a908417acb  apps/core/src/tuntun_core/adapters/sqlcipher/restore_ownership.py
+fa493c578f1b6c0a9d670064851e00425ac79f49964d6f17488dc4a908417acb  .superpowers/sdd/direct-restore-continuity-task-before/apps/core/src/tuntun_core/adapters/sqlcipher/restore_ownership.py
+d055cdd8b2303edf6e07c89b356d7eb88c5d198dc259197b238075fe1421b5b0  apps/core/src/tuntun_core/adapters/sqlcipher/probe.py
+d055cdd8b2303edf6e07c89b356d7eb88c5d198dc259197b238075fe1421b5b0  .superpowers/sdd/direct-restore-continuity-task-before/apps/core/src/tuntun_core/adapters/sqlcipher/probe.py
+b6feac026089a8ca255f9de1883272ad4ef8e7dc6e26ea4c1965ffb3a4a09897  apps/core/src/tuntun_core/cli/commands/storage_probe.py
+b6feac026089a8ca255f9de1883272ad4ef8e7dc6e26ea4c1965ffb3a4a09897  .superpowers/sdd/direct-restore-continuity-task-before/apps/core/src/tuntun_core/cli/commands/storage_probe.py
+1bb16905c4bf4db4b1d69ef6d6718e16e3bdca27b334a7633baca52a18fbcad4  tests/integration/cli/test_installed_storage_cli.py
+1bb16905c4bf4db4b1d69ef6d6718e16e3bdca27b334a7633baca52a18fbcad4  .superpowers/sdd/direct-restore-continuity-task-before/tests/integration/cli/test_installed_storage_cli.py

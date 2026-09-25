@@ -1,0 +1,10 @@
+[
+  {
+    "path": "apps/core/src/tuntun_core/adapters/sqlcipher/owner_offline_views.py",
+    "sha256": "5fd99e54eac261ff756fd6d0a55781dcece55c9f615730da87ad01e6397ec3d5"
+  },
+  {
+    "path": "tests/integration/storage/test_owner_offline_views.py",
+    "sha256": "e23ce1c29843c89d8235b8216f2eca5bc8084d669dfa75f0c89aafb692d4b4a3"
+  }
+]

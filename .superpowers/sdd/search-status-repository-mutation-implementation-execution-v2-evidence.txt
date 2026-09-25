@@ -1,0 +1,166 @@
+## persistencev1
+chunk=d29981; session=terminal; exit=0
+
+..           [100%]
+=============================== warnings summary ===============================
+.venv/lib/python3.12/site-packages/langgraph/checkpoint/base/__init__.py:17
+  /Users/smishra9/Applications/funProj/Projec_TunTun/Project_TunTun/.worktrees/live-cloud-production-composition/.venv/lib/python3.12/site-packages/langgraph/checkpoint/base/__init__.py:17: LangChainPendingDeprecationWarning: The default value of `allowed_objects` will change in a future version. Pass an explicit value (e.g., allowed_objects='messages' or allowed_objects='core') to suppress this warning.
+    from langgraph.checkpoint.serde.jsonplus import JsonPlusSerializer
+
+-- Docs: https://docs.pytest.org/en/stable/how-to/capture-warnings.html
+62 passed, 1 warning in 357.96s (0:05:57)
+
+## i1red
+chunk=1782f0; session=terminal; exit=1
+
+FFF                                                                      [100%]
+=================================== FAILURES ===================================
+______ test_start_rejects_retained_new_index_without_valid_owner[absent] _______
+tests/integration/search/test_search_status_mutations.py:1111: in test_start_rejects_retained_new_index_without_valid_owner
+    await _reject(
+tests/integration/search/test_search_status_mutations.py:285: in _reject
+    await original.run_sync(reject_in_worker)
+apps/core/src/tuntun_core/adapters/sqlcipher/async_unit_of_work.py:376: in run_sync
+    return cast(ResultT, await self._terminal_call(invoke))
+                         ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+apps/core/src/tuntun_core/adapters/sqlcipher/async_unit_of_work.py:169: in _terminal_call
+    result = worker_call.result()
+             ^^^^^^^^^^^^^^^^^^^^
+apps/core/src/tuntun_core/adapters/sqlcipher/async_unit_of_work.py:134: in _call
+    return await loop.run_in_executor(self._executor, operation)
+           ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+/Users/smishra9/.local/share/uv/python/cpython-3.12.14-macos-aarch64-none/lib/python3.12/concurrent/futures/thread.py:59: in run
+    result = self.fn(*self.args, **self.kwargs)
+             ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+apps/core/src/tuntun_core/adapters/sqlcipher/async_unit_of_work.py:371: in invoke
+    operation(sync),
+    ^^^^^^^^^^^^^^^
+tests/integration/search/test_search_status_mutations.py:276: in reject_in_worker
+    with pytest.raises(error):
+         ^^^^^^^^^^^^^^^^^^^^
+E   Failed: DID NOT RAISE <class 'tuntun_core.adapters.sqlcipher.search_status_repository.SearchStatusSourceUnavailable'>
+______ test_start_rejects_retained_new_index_without_valid_owner[behind] _______
+tests/integration/search/test_search_status_mutations.py:1111: in test_start_rejects_retained_new_index_without_valid_owner
+    await _reject(
+tests/integration/search/test_search_status_mutations.py:285: in _reject
+    await original.run_sync(reject_in_worker)
+apps/core/src/tuntun_core/adapters/sqlcipher/async_unit_of_work.py:376: in run_sync
+    return cast(ResultT, await self._terminal_call(invoke))
+                         ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+apps/core/src/tuntun_core/adapters/sqlcipher/async_unit_of_work.py:169: in _terminal_call
+    result = worker_call.result()
+             ^^^^^^^^^^^^^^^^^^^^
+apps/core/src/tuntun_core/adapters/sqlcipher/async_unit_of_work.py:134: in _call
+    return await loop.run_in_executor(self._executor, operation)
+           ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+/Users/smishra9/.local/share/uv/python/cpython-3.12.14-macos-aarch64-none/lib/python3.12/concurrent/futures/thread.py:59: in run
+    result = self.fn(*self.args, **self.kwargs)
+             ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+apps/core/src/tuntun_core/adapters/sqlcipher/async_unit_of_work.py:371: in invoke
+    operation(sync),
+    ^^^^^^^^^^^^^^^
+tests/integration/search/test_search_status_mutations.py:276: in reject_in_worker
+    with pytest.raises(error):
+         ^^^^^^^^^^^^^^^^^^^^
+E   Failed: DID NOT RAISE <class 'tuntun_core.adapters.sqlcipher.search_status_repository.SearchStatusSourceUnavailable'>
+__ test_start_rejects_retained_new_index_without_valid_owner[active_unowned] ___
+tests/integration/search/test_search_status_mutations.py:1111: in test_start_rejects_retained_new_index_without_valid_owner
+    await _reject(
+tests/integration/search/test_search_status_mutations.py:285: in _reject
+    await original.run_sync(reject_in_worker)
+apps/core/src/tuntun_core/adapters/sqlcipher/async_unit_of_work.py:376: in run_sync
+    return cast(ResultT, await self._terminal_call(invoke))
+                         ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+apps/core/src/tuntun_core/adapters/sqlcipher/async_unit_of_work.py:169: in _terminal_call
+    result = worker_call.result()
+             ^^^^^^^^^^^^^^^^^^^^
+apps/core/src/tuntun_core/adapters/sqlcipher/async_unit_of_work.py:134: in _call
+    return await loop.run_in_executor(self._executor, operation)
+           ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+/Users/smishra9/.local/share/uv/python/cpython-3.12.14-macos-aarch64-none/lib/python3.12/concurrent/futures/thread.py:59: in run
+    result = self.fn(*self.args, **self.kwargs)
+             ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+apps/core/src/tuntun_core/adapters/sqlcipher/async_unit_of_work.py:371: in invoke
+    operation(sync),
+    ^^^^^^^^^^^^^^^
+tests/integration/search/test_search_status_mutations.py:276: in reject_in_worker
+    with pytest.raises(error):
+         ^^^^^^^^^^^^^^^^^^^^
+E   Failed: DID NOT RAISE <class 'tuntun_core.adapters.sqlcipher.search_status_repository.SearchStatusSourceUnavailable'>
+=============================== warnings summary ===============================
+.venv/lib/python3.12/site-packages/langgraph/checkpoint/base/__init__.py:17
+  /Users/smishra9/Applications/funProj/Projec_TunTun/Project_TunTun/.worktrees/live-cloud-production-composition/.venv/lib/python3.12/site-packages/langgraph/checkpoint/base/__init__.py:17: LangChainPendingDeprecationWarning: The default value of `allowed_objects` will change in a future version. Pass an explicit value (e.g., allowed_objects='messages' or allowed_objects='core') to suppress this warning.
+    from langgraph.checkpoint.serde.jsonplus import JsonPlusSerializer
+
+-- Docs: https://docs.pytest.org/en/stable/how-to/capture-warnings.html
+=========================== short test summary info ============================
+FAILED tests/integration/search/test_search_status_mutations.py::test_start_rejects_retained_new_index_without_valid_owner[absent]
+FAILED tests/integration/search/test_search_status_mutations.py::test_start_rejects_retained_new_index_without_valid_owner[behind]
+FAILED tests/integration/search/test_search_status_mutations.py::test_start_rejects_retained_new_index_without_valid_owner[active_unowned]
+3 failed, 69 deselected, 1 warning in 1.90s
+
+## green72
+chunk=384b53; session=99845; exit=pending
+
+................................................
+## green72terminal
+chunk=239dd9; session=terminal; exit=0
+
+........................ [100%]
+=============================== warnings summary ===============================
+.venv/lib/python3.12/site-packages/langgraph/checkpoint/base/__init__.py:17
+  /Users/smishra9/Applications/funProj/Projec_TunTun/Project_TunTun/.worktrees/live-cloud-production-composition/.venv/lib/python3.12/site-packages/langgraph/checkpoint/base/__init__.py:17: LangChainPendingDeprecationWarning: The default value of `allowed_objects` will change in a future version. Pass an explicit value (e.g., allowed_objects='messages' or allowed_objects='core') to suppress this warning.
+    from langgraph.checkpoint.serde.jsonplus import JsonPlusSerializer
+
+-- Docs: https://docs.pytest.org/en/stable/how-to/capture-warnings.html
+72 passed, 1 warning in 37.03s
+
+## formatv2diff
+chunk=83ba8b; session=terminal; exit=1
+
+--- tests/integration/search/test_search_status_mutations.py
++++ tests/integration/search/test_search_status_mutations.py
+@@ -1075,7 +1075,9 @@
+ 
+ @pytest.mark.parametrize("watermark", [None, 9, 10], ids=["absent", "behind", "active_unowned"])
+ async def test_start_rejects_retained_new_index_without_valid_owner(
+-    database, budget_evidence, watermark,
++    database,
++    budget_evidence,
++    watermark,
+ ):
+     with _owner(budget_evidence) as owner:
+         await _install(database, owner)
+@@ -1092,8 +1094,14 @@
+             tx.exec_driver_sql(
+                 "INSERT INTO search_status_route_index VALUES(?,?,?,?,?,NULL,"
+                 "'admission_sequence',?,10,0,'reserved',0)",
+-                (uuid4().bytes, owner.start._household_id.bytes, uuid4().bytes,
+-                 uuid4().bytes, utc_storage(_NOW), uuid4().bytes),
++                (
++                    uuid4().bytes,
++                    owner.start._household_id.bytes,
++                    uuid4().bytes,
++                    uuid4().bytes,
++                    utc_storage(_NOW),
++                    uuid4().bytes,
++                ),
+             )
+ 
+         async with database.factory() as original:
+@@ -1108,6 +1116,4 @@
+                 assert error.reason == "coverage_mismatch"
+                 raise
+ 
+-        await _reject(
+-            database, owner, owner.start, rejected_start, SearchStatusSourceUnavailable
+-        )
++        await _reject(database, owner, owner.start, rejected_start, SearchStatusSourceUnavailable)
+
+1 file would be reformatted, 2 files already formatted
+
+## mypyv2
+chunk=d31cfb; session=terminal; exit=0
+
+pyproject.toml: note: unused section(s): module = ['LocalAuthentication', 'Quartz', 'Security']
+Success: no issues found in 1 source file

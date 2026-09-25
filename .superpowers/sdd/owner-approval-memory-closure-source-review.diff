@@ -1,0 +1,782 @@
+# Memory closure — preliminary production-five review
+
+Base is immutable owner-approval-memory-closure-before copies, NOT HEAD.
+Snapshot review only; full test/runtime acceptance remains pending.
+Pure closure three already accepted separately; review five actual hooks/composition paths.
+
+0808f2e0cae35c3ae6284fc32729b2f9f9e3a81e904032bd35cafbffd92dcc01  apps/core/src/tuntun_core/services/identity/subject_revocation.py
+9d661750f81d99b3d3dd50f409c4cc8f0e27dc555ab5a639ff7d77b6ab000659  apps/core/src/tuntun_core/services/identity/revocation_handlers.py
+05de71700414891a3013793706f3323d020f27a7fca6432c8565f6aa09ebabc7  apps/core/src/tuntun_core/adapters/sqlcipher/data_lifecycle.py
+644729b23473d9981733f2c7bba15f3578bad7807dd6137a150e3a1d5a91124d  apps/core/src/tuntun_core/bootstrap/container.py
+76073ce4286c0682651050f163044a63c29465d833cb25b7c71527536b0368c1  apps/core/src/tuntun_core/bootstrap/action_memory.py
+
+--- .superpowers/sdd/owner-approval-memory-closure-before/apps/core/src/tuntun_core/services/identity/subject_revocation.py	2026-09-22 03:16:57
++++ apps/core/src/tuntun_core/services/identity/subject_revocation.py	2026-09-22 03:21:18
+@@ -1,22 +1,23 @@
+ from __future__ import annotations
+ 
+ from collections.abc import Mapping
+ from dataclasses import dataclass
+ from datetime import datetime
+ from typing import Literal, Protocol
+ from uuid import UUID
+ 
+ from tuntun_contracts.policy import AuthContext
+ from tuntun_core.domain.profile import ConsentPurpose, Profile
++from tuntun_core.services.actions.approval_closure_port import ApprovalClosureHistoryPort
+ from tuntun_core.services.providers.route_authorization import (
+     _authorization_id_from_runtime_key,
+     _consumption_exists,
+     _consumption_exists_any_scope,
+     _parse_persisted_route_envelope,
+ )
+ from tuntun_core.services.storage_time import utc_storage
+ from tuntun_core.services.transactions.identity_uow import (
+     IdentityUnitOfWork,
+     SubjectRevocationOutboxPort,
+ )
+ from tuntun_core.services.transactions.protocols import UnitOfWorkProtocol
+@@ -423,49 +424,71 @@
+             raise RuntimeError("search_capability_revocation_repository_required")
+         await self._search_capabilities.revoke_subject_authorities_in_uow(
+             uow,
+             household_id=household_id,
+             subject_id=subject_id,
+             through_generation=through_generation,
+             reason=reason,
+             now=now,
+         )
+ 
+ 
+ class MemorySubjectAuthorityRevocationHandler(_SqlFamilyRevocationHandler):
+-    def __init__(self) -> None:
++    def __init__(self, *, closures: ApprovalClosureHistoryPort) -> None:
+         super().__init__("memory_authorities")
++        self._closures = closures
+ 
+     async def revoke_in_uow(
+         self,
+         uow: IdentityUnitOfWork,
+         *,
+         household_id: UUID,
+         subject_id: UUID,
+         through_generation: int,
+         reason: str,
+         now: datetime,
+     ) -> None:
+         del through_generation, reason
+         now_text = utc_storage(now)
+ 
+         def expire_pending(tx: UnitOfWorkProtocol) -> None:
+             if not _table_exists(tx, "memory_proposals"):
+                 return
++            pending = tx.exec_driver_sql(
++                "SELECT proposal_id,proposal_version FROM memory_proposals "
++                "WHERE household_id=? AND subject_id=? AND status='pending'",
++                (str(household_id), str(subject_id)),
++            ).all()
+             tx.exec_driver_sql(
+                 "UPDATE memory_proposals SET status='expired',decided_at=?,"
+                 "decided_by_subject_id=?,decision_grant_id=NULL "
+                 "WHERE household_id=? AND subject_id=? AND status='pending'",
+                 (now_text, str(subject_id), str(household_id), str(subject_id)),
+             )
++            for raw_id, raw_version in pending:
++                if type(raw_id) is not str or type(raw_version) is not int or raw_version != 1:
++                    raise ValueError("invalid closure source identity")
++                request_id = UUID(raw_id)
++                if str(request_id) != raw_id:
++                    raise ValueError("invalid closure source identity")
++                self._closures.preserve_first_closure_in_tx(
++                    tx,
++                    namespace="memory",
++                    request_id=request_id,
++                    request_version=raw_version,
++                    household_id=household_id,
++                    cause="subject_revoked",
++                    actor_subject_id=None,
++                    closed_at=now,
++                )
+ 
+         await uow.run_sync(expire_pending)
+ 
+ 
+ class SubjectAuthorityRevocationCascade:
+     def __init__(
+         self,
+         handlers: Mapping[str, SubjectAuthorityRevocationHandler],
+         outbox: SubjectRevocationOutboxPort,
+     ) -> None:
+         if set(handlers) != set(REQUIRED_SUBJECT_AUTHORITY_FAMILIES):
+             raise RuntimeError("complete_subject_revocation_handlers_required")
+
+--- .superpowers/sdd/owner-approval-memory-closure-before/apps/core/src/tuntun_core/services/identity/revocation_handlers.py	2026-09-22 03:16:58
++++ apps/core/src/tuntun_core/services/identity/revocation_handlers.py	2026-09-22 03:39:39
+@@ -1,56 +1,77 @@
+ from __future__ import annotations
+ 
+ from datetime import datetime
+ from typing import Protocol
+ from uuid import UUID
+ 
+ from tuntun_contracts.audit import AuditDraft
+ from tuntun_contracts.policy import AuthContext
+ from tuntun_core.domain.profile import ConsentPurpose, ConsentReceipt
++from tuntun_core.services.actions.approval_closure_port import ApprovalClosureHistoryPort
+ from tuntun_core.services.storage_time import utc_storage
+ from tuntun_core.services.transactions.identity_uow import IdentityUnitOfWork
+ from tuntun_core.services.transactions.protocols import UnitOfWorkProtocol
+ 
+ _MANAGED_ERASURE_STORES = ("sqlcipher_wal", "managed_backup")
+ 
+ 
+ class AuditLedgerPort(Protocol):
+     async def append(self, uow: IdentityUnitOfWork, draft: AuditDraft) -> None: ...
+ 
+ 
+ class ChildMemoryConsentRevocationHandler:
+     """Expire pending child-memory work captured under the replaced receipt."""
+ 
++    def __init__(self, *, closures: ApprovalClosureHistoryPort) -> None:
++        self._closures = closures
++
+     async def apply_in_uow(
+         self,
+         uow: IdentityUnitOfWork,
+         receipt: ConsentReceipt,
+         auth: AuthContext,
+         now: datetime,
+         *,
+         replaced_receipt_id: UUID,
+     ) -> None:
+         if (
+             receipt.purpose is not ConsentPurpose.CHILD_DURABLE_MEMORY
+             or receipt.granted
+             or type(replaced_receipt_id) is not UUID
+             or receipt.id == replaced_receipt_id
+             or receipt.guardian_id is None
+             or receipt.actor_id != receipt.guardian_id
+             or auth.subject_id != receipt.actor_id
+         ):
+             raise RuntimeError("child_memory_consent_revocation_input_mismatch")
+ 
+         def expire_captured_work(tx: UnitOfWorkProtocol) -> None:
++            memory_rows = tx.exec_driver_sql(
++                "SELECT proposal_id,proposal_version FROM memory_proposals "
++                "WHERE status='pending' AND household_id=? AND subject_id=? "
++                "AND EXISTS(SELECT 1 FROM memory_proposal_child_authorities AS authority "
++                "WHERE authority.proposal_id=memory_proposals.proposal_id "
++                "AND authority.proposal_version=memory_proposals.proposal_version "
++                "AND authority.household_id=? AND authority.subject_id=? "
++                "AND authority.child_consent_receipt_id=? AND authority.guardian_id=?)",
++                (
++                    str(receipt.household_id),
++                    str(receipt.subject_id),
++                    str(receipt.household_id),
++                    str(receipt.subject_id),
++                    str(replaced_receipt_id),
++                    str(receipt.guardian_id),
++                ),
++            ).fetchall()
+             action_rows = tx.exec_driver_sql(
+                 "SELECT DISTINCT action.id,action.admin_session_id,action.idempotency_key "
+                 "FROM action_proposals AS action "
+                 "JOIN memory_proposals AS memory ON memory.proposal_id=action.resource_id "
+                 "JOIN memory_proposal_child_authorities AS authority "
+                 "ON authority.proposal_id=memory.proposal_id "
+                 "AND authority.proposal_version=memory.proposal_version "
+                 "WHERE memory.status='pending' AND memory.household_id=? "
+                 "AND memory.subject_id=? AND authority.household_id=? "
+                 "AND authority.subject_id=? AND authority.child_consent_receipt_id=? "
+                 "AND authority.guardian_id=? AND action.status='pending' "
+                 "AND action.household_id=? AND action.subject_id=? "
+@@ -73,61 +94,111 @@
+                     tx.exec_driver_sql(
+                         "UPDATE prepared_mutations SET state='expired' "
+                         "WHERE state='open' AND proposal_id=? AND admin_session_id=? "
+                         "AND idempotency_key=? AND grant_id IS NULL AND claim_id IS NULL "
+                         "AND provider_name IS NULL AND receipt_id IS NULL "
+                         "AND executed_at IS NULL "
+                         "AND NOT EXISTS(SELECT 1 FROM action_execution_claims AS claim "
+                         "WHERE claim.proposal_id=prepared_mutations.proposal_id) "
+                         "AND NOT EXISTS(SELECT 1 FROM action_receipts AS receipt_row "
+                         "WHERE receipt_row.proposal_id=prepared_mutations.proposal_id)",
+                         (action_id, admin_session_id, idempotency_key),
+                     )
++                selected = tx.exec_driver_sql(
++                    "SELECT id,1 FROM action_proposals "
++                    "WHERE id=? AND household_id=? AND subject_id=? AND status='pending' "
++                    "AND resource_type='memory' "
++                    "AND action_name IN "
++                    "('memory.approve','memory.edit_approve','memory.reject') "
++                    "AND execution_receipt_id IS NULL "
++                    "AND NOT EXISTS(SELECT 1 FROM action_execution_claims AS claim "
++                    "WHERE claim.proposal_id=action_proposals.id) "
++                    "AND NOT EXISTS(SELECT 1 FROM action_receipts AS receipt_row "
++                    "WHERE receipt_row.proposal_id=action_proposals.id)",
++                    (
++                        action_id,
++                        str(receipt.household_id),
++                        str(receipt.guardian_id),
++                    ),
++                ).fetchone()
+                 tx.exec_driver_sql(
+                     "UPDATE action_proposals SET status='expired' "
+                     "WHERE id=? AND household_id=? AND subject_id=? AND status='pending' "
+                     "AND resource_type='memory' "
+                     "AND action_name IN "
+                     "('memory.approve','memory.edit_approve','memory.reject') "
+                     "AND execution_receipt_id IS NULL "
+                     "AND NOT EXISTS(SELECT 1 FROM action_execution_claims AS claim "
+                     "WHERE claim.proposal_id=action_proposals.id) "
+                     "AND NOT EXISTS(SELECT 1 FROM action_receipts AS receipt_row "
+                     "WHERE receipt_row.proposal_id=action_proposals.id)",
+                     (
+                         action_id,
+                         str(receipt.household_id),
+                         str(receipt.guardian_id),
+                     ),
+                 )
++                if selected is not None:
++                    raw_id, raw_version = selected
++                    if type(raw_id) is not str or type(raw_version) is not int or raw_version != 1:
++                        raise ValueError("invalid closure source identity")
++                    request_id = UUID(raw_id)
++                    if str(request_id) != raw_id:
++                        raise ValueError("invalid closure source identity")
++                    self._closures.preserve_first_closure_in_tx(
++                        tx,
++                        namespace="action",
++                        request_id=request_id,
++                        request_version=raw_version,
++                        household_id=receipt.household_id,
++                        cause="consent_revoked",
++                        actor_subject_id=receipt.actor_id,
++                        closed_at=now,
++                    )
+             tx.exec_driver_sql(
+                 "UPDATE memory_proposals SET status='expired',decided_at=?,"
+                 "decided_by_subject_id=?,decision_grant_id=NULL "
+                 "WHERE status='pending' AND household_id=? AND subject_id=? "
+                 "AND EXISTS(SELECT 1 FROM memory_proposal_child_authorities AS authority "
+                 "WHERE authority.proposal_id=memory_proposals.proposal_id "
+                 "AND authority.proposal_version=memory_proposals.proposal_version "
+                 "AND authority.household_id=? AND authority.subject_id=? "
+                 "AND authority.child_consent_receipt_id=? AND authority.guardian_id=?)",
+                 (
+                     utc_storage(now),
+                     str(receipt.actor_id),
+                     str(receipt.household_id),
+                     str(receipt.subject_id),
+                     str(receipt.household_id),
+                     str(receipt.subject_id),
+                     str(replaced_receipt_id),
+                     str(receipt.guardian_id),
+                 ),
+             )
++            for raw_id, raw_version in memory_rows:
++                if type(raw_id) is not str or type(raw_version) is not int or raw_version != 1:
++                    raise ValueError("invalid closure source identity")
++                request_id = UUID(raw_id)
++                if str(request_id) != raw_id:
++                    raise ValueError("invalid closure source identity")
++                self._closures.preserve_first_closure_in_tx(
++                    tx,
++                    namespace="memory",
++                    request_id=request_id,
++                    request_version=raw_version,
++                    household_id=receipt.household_id,
++                    cause="consent_revoked",
++                    actor_subject_id=receipt.actor_id,
++                    closed_at=now,
++                )
+             return None
+ 
+         await uow.run_sync(expire_captured_work)
+ 
+ 
+ class BiometricConsentRevocationHandler:
+     """Cancel active ceremonies and revoke face/voice templates for a consent revoke."""
+ 
+     _MODALITIES = {
+         ConsentPurpose.FACE: "face",
+         ConsentPurpose.VOICE: "voice",
+     }
+
+--- .superpowers/sdd/owner-approval-memory-closure-before/apps/core/src/tuntun_core/adapters/sqlcipher/data_lifecycle.py	2026-09-22 03:16:59
++++ apps/core/src/tuntun_core/adapters/sqlcipher/data_lifecycle.py	2026-09-22 03:34:02
+@@ -9,42 +9,43 @@
+ import os
+ import secrets
+ import shutil
+ import stat
+ from collections.abc import Callable, Mapping, Sequence
+ from contextlib import suppress
+ from dataclasses import dataclass, replace
+ from datetime import UTC, datetime, timedelta
+ from enum import Enum
+ from functools import partial
+ from json import JSONDecodeError
+ from pathlib import Path
+-from typing import Protocol, cast
++from typing import Literal, Protocol, cast
+ from uuid import NAMESPACE_URL, UUID, uuid4, uuid5
+ 
+ from pydantic import ValidationError
+ from sqlalchemy import Engine
+ from sqlalchemy.exc import IntegrityError as SqlAlchemyIntegrityError
+ from sqlalchemy.exc import OperationalError as SqlAlchemyOperationalError
+ from tuntun_contracts.actions import ActionReceipt
+ from tuntun_contracts.memory import MemoryReadContext, MemoryRecord
+ from tuntun_contracts.policy import AuthContext
+ from tuntun_contracts.ports import ClockPort
+ from tuntun_core.adapters.sqlcipher.async_unit_of_work import AsyncUnitOfWorkFactory
+ from tuntun_core.adapters.sqlcipher.connection import _registry_snapshot, open_sqlcipher
+ from tuntun_core.adapters.sqlcipher.local_memory import LocalMemoryQueryService
+ from tuntun_core.adapters.sqlcipher.memory_projection import current_memory_owner_generation
+ from tuntun_core.adapters.sqlcipher.profile_crypto import ProfileCrypto
+ from tuntun_core.config.secure_paths import ensure_private_directory
+ from tuntun_core.domain.profile import Profile
++from tuntun_core.services.actions.approval_closure_port import ApprovalClosureHistoryPort
+ from tuntun_core.services.data_lifecycle.backup import (
+     BackupCreateCommand,
+     BackupIntegrityState,
+     BackupLifecycleState,
+     BackupRestoreReceipt,
+     FailedBackupCreation,
+     ManagedBackup,
+ )
+ from tuntun_core.services.data_lifecycle.backup_format import (
+     BackupManifest,
+     BackupRecipient,
+     VerifiedBackup,
+@@ -1891,25 +1892,67 @@
+         raise PermissionError("profile_deletion_job_state_invalid")
+ 
+ 
+ def _close_profile_deletion_inventories(
+     tx: UnitOfWorkProtocol,
+     *,
+     household_id: UUID,
+     profile_id: UUID,
+     actor_id: UUID,
+     proposal_id: UUID,
+     idempotency_key: UUID,
+     now_text: str,
++    closures: ApprovalClosureHistoryPort,
+ ) -> None:
++    closed_at = parse_utc_storage(now_text)
++    action_rows = (
++        tx.exec_driver_sql(
++            "SELECT id,1 FROM action_proposals "
++            "WHERE household_id=? AND subject_id=? AND status='pending' AND id<>?",
++            (str(household_id), str(profile_id), str(proposal_id)),
++        ).fetchall()
++        if _table_exists(tx, "action_proposals")
++        else ()
++    )
++    memory_rows = (
++        tx.exec_driver_sql(
++            "SELECT proposal_id,proposal_version FROM memory_proposals "
++            "WHERE household_id=? AND subject_id=? AND status='pending'",
++            (str(household_id), str(profile_id)),
++        ).fetchall()
++        if _table_exists(tx, "memory_proposals")
++        else ()
++    )
++
++    def preserve_closures(
++        namespace: Literal["action", "memory"],
++        rows: Sequence[Sequence[object]],
++    ) -> None:
++        for raw_id, raw_version in rows:
++            if type(raw_id) is not str or type(raw_version) is not int or raw_version != 1:
++                raise ValueError("invalid closure source identity")
++            request_id = UUID(raw_id)
++            if str(request_id) != raw_id:
++                raise ValueError("invalid closure source identity")
++            closures.preserve_first_closure_in_tx(
++                tx,
++                namespace=namespace,
++                request_id=request_id,
++                request_version=raw_version,
++                household_id=household_id,
++                cause="profile_deleted",
++                actor_subject_id=actor_id,
++                closed_at=closed_at,
++            )
++
+     tx.exec_driver_sql(
+         "UPDATE sessions SET speaker_subject_id=NULL,last_activity_at=? "
+         "WHERE speaker_subject_id=? AND closed_at IS NULL",
+         (now_text, str(profile_id)),
+     )
+     if _table_exists(tx, "current_owner_authority"):
+         tx.exec_driver_sql(
+             "DELETE FROM current_owner_authority WHERE household_id=? AND subject_id=?",
+             (str(household_id), str(profile_id)),
+         )
+     if _table_exists(tx, "consent_receipts"):
+         tx.exec_driver_sql(
+@@ -1965,24 +2008,25 @@
+     if _table_exists(tx, "admin_sessions"):
+         tx.exec_driver_sql(
+             "UPDATE admin_sessions SET revoked_at=? "
+             "WHERE household_id=? AND subject_id=? AND revoked_at IS NULL",
+             (now_text, str(household_id), str(profile_id)),
+         )
+     if _table_exists(tx, "action_proposals"):
+         tx.exec_driver_sql(
+             "UPDATE action_proposals SET status='expired' "
+             "WHERE household_id=? AND subject_id=? AND status='pending' AND id<>?",
+             (str(household_id), str(profile_id), str(proposal_id)),
+         )
++        preserve_closures("action", action_rows)
+     _terminalize_action_results_bound_to_profile(
+         tx,
+         household_id=household_id,
+         profile_id=profile_id,
+         now_text=now_text,
+     )
+     if _table_exists(tx, "memory_records"):
+         tx.exec_driver_sql(
+             "UPDATE memory_records SET deleted_at=?,deleted_by_subject_id=?,"
+             "deleted_proposal_id=?,updated_at=? "
+             "WHERE household_id=? AND subject_id=? AND deleted_at IS NULL",
+             (
+@@ -1992,24 +2036,25 @@
+                 now_text,
+                 str(household_id),
+                 str(profile_id),
+             ),
+         )
+     if _table_exists(tx, "memory_proposals"):
+         tx.exec_driver_sql(
+             "UPDATE memory_proposals SET status='expired',decided_at=?,"
+             "decided_by_subject_id=?,decision_grant_id=NULL "
+             "WHERE household_id=? AND subject_id=? AND status='pending'",
+             (now_text, str(actor_id), str(household_id), str(profile_id)),
+         )
++        preserve_closures("memory", memory_rows)
+     if _table_exists(tx, "timers"):
+         tx.exec_driver_sql(
+             "UPDATE timers SET state='cancelled',version=version+1,claim_id=NULL,"
+             "claimed_at=NULL,announcement_receipt_id=NULL,terminal_at=?,"
+             "cancel_idempotency_key=? "
+             "WHERE household_id=? AND subject_id=? AND state IN ('scheduled','announcing')",
+             (
+                 now_text,
+                 str(_timer_cancel_idempotency_key(profile_id, idempotency_key)),
+                 str(household_id),
+                 str(profile_id),
+             ),
+@@ -2733,28 +2778,30 @@
+ 
+         async with self._uow_factory() as uow:
+             await uow.run_sync(revoke_in_tx)
+             await uow.commit()
+ 
+ 
+ class SqlProfileDataDestroyer:
+     def __init__(
+         self,
+         uow_factory: AsyncUnitOfWorkFactory,
+         clock: ClockPort,
+         *,
++        closures: ApprovalClosureHistoryPort,
+         subject_revocations: SubjectAuthorityRevocationCascade | None = None,
+     ) -> None:
+         self._uow_factory = uow_factory
+         self._clock = clock
++        self._closures = closures
+         self._subject_revocations = subject_revocations
+ 
+     async def destroy_profile_data(
+         self,
+         profile_id: UUID,
+         expected_version: int,
+         auth: AuthContext,
+     ) -> UUID:
+         if type(profile_id) is not UUID or type(expected_version) is not int:
+             raise TypeError("profile data destruction requires exact profile identity")
+         if expected_version < 1 or type(auth) is not AuthContext or auth.subject_id is None:
+             raise PermissionError("profile_deletion_not_authorized")
+@@ -2813,24 +2860,25 @@
+                         profile_id=profile_id,
+                         idempotency_key=auth.binding.idempotency_key,
+                         now_text=now_text,
+                     )
+                     _close_profile_deletion_inventories(
+                         tx,
+                         household_id=current.household_id,
+                         profile_id=profile_id,
+                         actor_id=actor_id,
+                         proposal_id=auth.binding.proposal_id,
+                         idempotency_key=auth.binding.idempotency_key,
+                         now_text=now_text,
++                        closures=self._closures,
+                     )
+ 
+                 await uow.run_sync(fence_and_close)
+                 await uow.commit()
+                 return tombstone_receipt_id
+             if current.version != expected_version or not current.active or current.revoked_at:
+                 raise PermissionError("profile_deletion_not_authorized")
+             await uow.run_sync(
+                 lambda tx: _mark_deletion_job_tombstone_pending(
+                     tx,
+                     profile_id=profile_id,
+                     idempotency_key=auth.binding.idempotency_key,
+@@ -2853,24 +2901,25 @@
+                 now,
+                 auth,
+             )
+             await uow.run_sync(
+                 lambda tx: _close_profile_deletion_inventories(
+                     tx,
+                     household_id=current.household_id,
+                     profile_id=profile_id,
+                     actor_id=actor_id,
+                     proposal_id=auth.binding.proposal_id,
+                     idempotency_key=auth.binding.idempotency_key,
+                     now_text=now_text,
++                    closures=self._closures,
+                 )
+             )
+             await uow.commit()
+         return tombstone_receipt_id
+ 
+     async def _dispose_open_action_claims_for_profile(
+         self,
+         uow: IdentityUnitOfWork,
+         current: Profile,
+         now: object,
+         auth: AuthContext,
+     ) -> None:
+@@ -2925,43 +2974,45 @@
+                     profile_id=profile_id,
+                     idempotency_key=auth.binding.idempotency_key,
+                     now_text=now_text,
+                 )
+                 _close_profile_deletion_inventories(
+                     tx,
+                     household_id=household_id,
+                     profile_id=profile_id,
+                     actor_id=cast(UUID, auth.subject_id),
+                     proposal_id=auth.binding.proposal_id,
+                     idempotency_key=auth.binding.idempotency_key,
+                     now_text=now_text,
++                    closures=self._closures,
+                 )
+                 return tombstone_receipt_id
+             if version != expected_version or active != 1 or row["revoked_at"] is not None:
+                 raise PermissionError("profile_deletion_not_authorized")
+             _mark_deletion_job_tombstone_pending(
+                 tx,
+                 profile_id=profile_id,
+                 idempotency_key=auth.binding.idempotency_key,
+                 now_text=now_text,
+             )
+             actor_id = cast(UUID, auth.subject_id)
+             _close_profile_deletion_inventories(
+                 tx,
+                 household_id=household_id,
+                 profile_id=profile_id,
+                 actor_id=actor_id,
+                 proposal_id=auth.binding.proposal_id,
+                 idempotency_key=auth.binding.idempotency_key,
+                 now_text=now_text,
++                closures=self._closures,
+             )
+             updated = tx.exec_driver_sql(
+                 "UPDATE subjects SET active=0,authority_generation=authority_generation+1,"
+                 "version=version+1,updated_at=?,revoked_at=? "
+                 "WHERE id=? AND version=? AND active=1 AND revoked_at IS NULL",
+                 (now_text, now_text, str(profile_id), expected_version),
+             )
+             if updated.rowcount != 1:
+                 raise PermissionError("profile_deletion_not_authorized")
+             return tombstone_receipt_id
+ 
+         async with self._uow_factory() as uow:
+
+--- .superpowers/sdd/owner-approval-memory-closure-before/apps/core/src/tuntun_core/bootstrap/container.py	2026-09-22 03:17:00
++++ apps/core/src/tuntun_core/bootstrap/container.py	2026-09-22 03:34:19
+@@ -151,24 +151,25 @@
+     OfflineTimerTargetService,
+     OfflineTurnRequestContextFactory,
+     SqlLiveConsentChallengeSource,
+ )
+ from tuntun_core.offline.confirmation import OfflineConfirmationAdapter
+ from tuntun_core.offline.local_asr import (
+     LocalAsrDecoder,
+     LocalAsrRecognizer,
+     ModelRegistryPort,
+     VoskZipLocalAsrDecoder,
+ )
+ from tuntun_core.offline.readiness import OfflineAsrStatusLifecycle
++from tuntun_core.services.actions.approval_closures import ApprovalClosureHistory
+ from tuntun_core.services.actions.approval_evidence import ApprovalEvidenceCommitments
+ from tuntun_core.services.actions.parameter_binding import (
+     ActionBindingVerifier,
+     ActionParameterBindingVerifier,
+ )
+ from tuntun_core.services.audit.ledger import AsyncAuditLedger, AuditLedger
+ from tuntun_core.services.auth.local import (
+     ActionAuthoritySubjectRevocationHandler,
+     LocalAuthenticationService,
+ )
+ from tuntun_core.services.auth.prepared_expiry import (
+     ExpiredPreparedMutationReconciler,
+@@ -3757,25 +3758,33 @@
+         key_id=keys.action_parameters.key_id,
+     )
+     binding_verifier = ActionBindingVerifier()
+     audit_commitments = PrivateCommitmentService(keys.audit_payload)
+     cloud_route_revocation = CloudRouteConsentRevocationHandler(
+         _DiscardingCloudRouteRevocation(SqlProviderRouteAuthorityRevocation())
+     )
+     search_route_revocation = SearchRouteConsentRevocationHandler(
+         SqlSearchRouteAuthorizations(),
+         search_route_revocation_effects,
+     )
+     biometric_revocation = BiometricConsentRevocationHandler(identity_audit_ledger)
+-    child_memory_revocation = ChildMemoryConsentRevocationHandler()
++    child_memory_closure_commitments = ApprovalEvidenceCommitments(
++        PrivateCommitmentService(keys.action_parameters)
++    )
++    child_memory_revocation = ChildMemoryConsentRevocationHandler(
++        closures=ApprovalClosureHistory(
++            evidence=ApprovalEvidenceRepository(commitments=child_memory_closure_commitments),
++            commitments=child_memory_closure_commitments,
++        )
++    )
+     consent_revocations = ConsentRevocationCascade(
+         {
+             ConsentPurpose.FACE: biometric_revocation,
+             ConsentPurpose.VOICE: biometric_revocation,
+             ConsentPurpose.CLOUD_STT: cloud_route_revocation,
+             ConsentPurpose.CLOUD_REASONING: cloud_route_revocation,
+             ConsentPurpose.CLOUD_TTS: cloud_route_revocation,
+             ConsentPurpose.WEB_SEARCH: search_route_revocation,
+             ConsentPurpose.CHILD_DURABLE_MEMORY: child_memory_revocation,
+         },
+         Task1ConsentRevocationAuditMapper(audit_commitments),
+         identity_audit_ledger,
+@@ -3926,40 +3935,49 @@
+         search_route_revocation_outbox,
+         search_active_tasks,
+         cast(ProviderCallsRevocationPort, search_provider_calls),
+         runtime_clock,
+     )
+     action_approval_commitments = ApprovalEvidenceCommitments(
+         PrivateCommitmentService(keys.action_parameters)
+     )
+     action_approval_closures = SqlActionApprovalClosureWriter(
+         evidence=ApprovalEvidenceRepository(commitments=action_approval_commitments),
+         commitments=action_approval_commitments,
+     )
++    memory_closure_commitments = ApprovalEvidenceCommitments(
++        PrivateCommitmentService(keys.action_parameters)
++    )
++    memory_approval_closures = ApprovalClosureHistory(
++        evidence=ApprovalEvidenceRepository(commitments=memory_closure_commitments),
++        commitments=memory_closure_commitments,
++    )
+     transactional_subject_revocation_handlers: dict[str, SubjectAuthorityRevocationHandler] = {
+         "sessions": SessionSubjectAuthorityRevocationHandler(),
+         "consents": ConsentSubjectAuthorityRevocationHandler(),
+         "enrollments": EnrollmentSubjectAuthorityRevocationHandler(),
+         "biometric_templates": BiometricTemplateSubjectAuthorityRevocationHandler(),
+         "provider_routes": ProviderRouteSubjectAuthorityRevocationHandler(
+             search_route_authorizations=SqlSearchRouteAuthorizations(),
+         ),
+         "search_capabilities": SearchCapabilitySubjectAuthorityRevocationHandler(
+             stage,
+             feature_state=search_feature_state,
+         ),
+         "action_authorities": ActionAuthoritySubjectRevocationHandler(
+             closures=action_approval_closures
+         ),
+-        "memory_authorities": MemorySubjectAuthorityRevocationHandler(),
++        "memory_authorities": MemorySubjectAuthorityRevocationHandler(
++            closures=memory_approval_closures
++        ),
+     }
+     subject_revocation_cascade = SubjectAuthorityRevocationCascade(
+         transactional_subject_revocation_handlers,
+         revocation_outbox,
+     )
+     identity_services = _build_task1_identity_services(
+         async_uow_factory,
+         identity_uow_factory,
+         subject_revocation_cascade,
+         SearchRouteRevocationEffects(search_route_revocation_outbox),
+         runtime_clock,
+         keys,
+
+--- .superpowers/sdd/owner-approval-memory-closure-before/apps/core/src/tuntun_core/bootstrap/action_memory.py	2026-09-22 03:17:01
++++ apps/core/src/tuntun_core/bootstrap/action_memory.py	2026-09-22 03:34:32
+@@ -38,24 +38,25 @@
+     SqlProfileExportSource,
+     SqlProfileSessionRevocations,
+     action_result_repository_facades,
+ )
+ from tuntun_core.adapters.sqlcipher.local_memory import (
+     ChildMemoryConsentVerifierPort,
+     LocalMemoryProposalService,
+     LocalMemoryQueryService,
+ )
+ from tuntun_core.adapters.sqlcipher.memory_repository import SqlMemoryRepository
+ from tuntun_core.adapters.sqlcipher.profile_crypto import ProfileCrypto
+ from tuntun_core.bootstrap.local_presence import build_local_presence_service
++from tuntun_core.services.actions.approval_closures import ApprovalClosureHistory
+ from tuntun_core.services.actions.approval_evidence import ApprovalEvidenceCommitments
+ from tuntun_core.services.actions.approval_history import AcceptedActionApprovalHistory
+ from tuntun_core.services.actions.claim_audit import ActionClaimAuditMapper
+ from tuntun_core.services.actions.claims import (
+     ActionExecutionClaimAuthenticator,
+     ActionExecutionClaimAuthorityService,
+ )
+ from tuntun_core.services.actions.evidence import ActionSourceEvidenceService
+ from tuntun_core.services.actions.executor import ActionExecutor, ActionMutationCoordinator
+ from tuntun_core.services.actions.parameter_binding import (
+     ActionBindingVerifier,
+     ActionParameterBindingVerifier,
+@@ -529,29 +530,36 @@
+             ),
+             keys=SecretProviderBackupKeyProvider(secret_provider, keys),
+             catalog=sql_backup_catalog,
+             destination_resolver=post_deletion_destination,
+             content_indexer=SqlCipherBackupContentIndexer(),
+             quarantine_dir=destination_root / ".post-deletion-quarantine",
+         )
+         backup_catalog = sql_backup_catalog
+     else:
+         backup_catalog = backups
+         post_deletion_backups = None
+ 
++    profile_closure_commitments = ApprovalEvidenceCommitments(
++        PrivateCommitmentService(keys.action_parameters)
++    )
+     profile_deletions = ProfileDeletionService(
+         sessions=SqlProfileSessionRevocations(async_uow_factory, clock),
+         profile_data=SqlProfileDataDestroyer(
+             async_uow_factory,
+             clock,
++            closures=ApprovalClosureHistory(
++                evidence=ApprovalEvidenceRepository(commitments=profile_closure_commitments),
++                commitments=profile_closure_commitments,
++            ),
+             subject_revocations=subject_revocations,
+         ),
+         deletion_jobs=SqlProfileDeletionJobRepository(async_uow_factory, clock),
+         backups=backup_catalog,
+         database=SqlDatabaseMaintenance(async_uow_factory),
+         binding_verifier=binding_verifier,
+         parameter_verifier=parameter_verifier,
+         post_deletion_backups=post_deletion_backups,
+         action_results=action_results,
+         privacy_authority=privacy_authority,
+     )
+     return LifecycleExternalActionProvider(

@@ -1,0 +1,10 @@
+{
+  "date": "2026-09-24",
+  "files": {
+    "apps/core/src/tuntun_core/services/auth/owner_lockout_ports.py": "403a2352e6300af29adda3f8a2634904f83fe908dac5f3dbb0802e7472d7ac19",
+    "apps/core/src/tuntun_core/adapters/sqlcipher/owner_lockout_repositories.py": "ef007893161e07af4101aeca00a0fd61a9ff84bb0d74b04657d2d08a52818610",
+    "apps/core/src/tuntun_core/deploy/owner_lockout_scope.py": "6906bff57a94dd0056c68586894bc78fcc96c833c5df37eba530770fc7a803e5",
+    "tests/integration/storage/test_owner_lockout_current_scope.py": "56744df5ca513435dad1f6cff3b48aacee17457a60a8da186c422324cbf8d485"
+  },
+  "source_chunk": "65992b"
+}

@@ -1,0 +1,1419 @@
+# Cumulative v2 task-only review packet: owner recovery runtime
+
+HEAD unchanged f779ee813929fdcf142d4adc681d2704c83f3a09. No task commits. Compared with immutable pre-task copies; new files against /dev/null. Addresses both v1 review findings; only container.py and new test changed since v1.
+
+## apps/core/src/tuntun_core/bootstrap/action_memory.py
+
+diff --git a/private/tmp/tuntun-recovery-runtime-before.PFfcpJ/action_memory.py b/apps/core/src/tuntun_core/bootstrap/action_memory.py
+index 72e25c3..6fb6ff2 100644
+--- a/private/tmp/tuntun-recovery-runtime-before.PFfcpJ/action_memory.py
++++ b/apps/core/src/tuntun_core/bootstrap/action_memory.py
+@@ -1,196 +1,195 @@
+ from __future__ import annotations
+ 
+ import re
+ from dataclasses import dataclass
+ from datetime import datetime, timedelta
+ from pathlib import Path
+ from typing import Any, cast
+ from uuid import UUID, uuid4
+ 
+ import rfc8785
+ from rfc8785._impl import _Value as Rfc8785Value
+ from tuntun_contracts.actions import ActionReceipt, ValidatedActionProposal
+ from tuntun_contracts.audit import AuditDraft
+ from tuntun_contracts.base import Commitment, canonical_bytes, canonical_mapping_bytes
+ from tuntun_contracts.ports import ClockPort
+ from tuntun_core.adapters.keychain.provider import SecretProvider
+ from tuntun_core.adapters.sqlcipher.action_claim_repositories import (
+     action_claim_repository_facades,
+ )
+ from tuntun_core.adapters.sqlcipher.action_proposal_crypto import ActionProposalCrypto
+ from tuntun_core.adapters.sqlcipher.action_repositories import (
+     action_receipt_repository_facades,
+     action_repository_facades,
+ )
+ from tuntun_core.adapters.sqlcipher.async_unit_of_work import AsyncUnitOfWorkFactory
+ from tuntun_core.adapters.sqlcipher.data_lifecycle import (
+     SqlBackupRecipientRepository,
+     SqlBackupRestoreSwitcher,
+     SqlCipherBackupContentIndexer,
+     SqlDatabaseMaintenance,
+     SqlManagedBackupCatalog,
+     SqlMemoryBodyDecryptor,
+     SqlMemoryExportProjectionPolicy,
+     SqlOneTimeActionResultStore,
+     SqlProfileDataDestroyer,
+     SqlProfileDeletionJobRepository,
+     SqlProfileExportSource,
+     SqlProfileSessionRevocations,
+     action_result_repository_facades,
+ )
+ from tuntun_core.adapters.sqlcipher.local_memory import (
+     LocalMemoryProposalService,
+     LocalMemoryQueryService,
+ )
+ from tuntun_core.adapters.sqlcipher.memory_repository import SqlMemoryRepository
+ from tuntun_core.adapters.sqlcipher.profile_crypto import ProfileCrypto
++from tuntun_core.bootstrap.local_presence import build_local_presence_service
+ from tuntun_core.services.actions.claim_audit import ActionClaimAuditMapper
+ from tuntun_core.services.actions.claims import (
+     ActionExecutionClaimAuthenticator,
+     ActionExecutionClaimAuthorityService,
+ )
+ from tuntun_core.services.actions.evidence import ActionSourceEvidenceService
+ from tuntun_core.services.actions.executor import ActionExecutor, ActionMutationCoordinator
+ from tuntun_core.services.actions.parameter_binding import (
+     ActionBindingVerifier,
+     ActionParameterBindingVerifier,
+     ActionResourceScopeBuilder,
+ )
+ from tuntun_core.services.actions.policy_requests import ActionPolicyRequestFactory
+ from tuntun_core.services.actions.proposals import (
+     ActionProposalService,
+     ActionProposalUnitOfWorkFactory,
+     StagedActionProposal,
+ )
+ from tuntun_core.services.actions.provenance import (
+     ActionProposalProvenance,
+ )
+ from tuntun_core.services.actions.provider_registry import ActionProviderRegistry
+ from tuntun_core.services.actions.providers.timer import ActionReceiptFactoryPort
+ from tuntun_core.services.actions.receipt_audit import ActionReceiptAuditMapper
+ from tuntun_core.services.actions.receipts import ActionReceiptAuthenticator, ActionReceiptValidator
+ from tuntun_core.services.actions.source_receipts import AuditActionSourceReceiptService
+ from tuntun_core.services.actions.validator import ActionValidator
+ from tuntun_core.services.audit.ledger import AsyncAuditLedger, AuditLedger
+ from tuntun_core.services.auth.local_presence import (
+-    LocalPresenceKeychainAuthority,
+     LocalPresenceService,
+     MacOSLocalConsoleInspector,
+ )
+ from tuntun_core.services.budget.evidence import BudgetEvidenceService
+ from tuntun_core.services.data_lifecycle.backup import (
+     BackupExternalActionProvider,
+     BackupLifecycleActionCommandMapper,
+     BackupLocalPresenceVerifier,
+     BackupOperationsPort,
+     BackupService,
+     BackupSwitcherPort,
+     PostDeletionBackupArchiveCreator,
+     SecretProviderBackupKeyProvider,
+     SecretProviderProfileExportIdentityProvider,
+     SecretProviderProfileExportKeyProvider,
+ )
+ from tuntun_core.services.data_lifecycle.deletion import (
+     ManagedBackupCatalogPort,
+     ProfileDeletionService,
+ )
+ from tuntun_core.services.data_lifecycle.export import (
+     LifecycleActionCommandMapper,
+     LifecycleExternalActionProvider,
+     MemoryExportService,
+     ProfileExportArchiveVerifierPort,
+     ProfileExportArchiveWriterPort,
+     ProfileExportService,
+     ProfileExportTtbkVerifier,
+     ProfileExportTtbkWriter,
+ )
+ from tuntun_core.services.identity.runtime import (
+     PrivateCommitmentService,
+     Task1IdentityKeyBundle,
+     Task1IdentityMutationServices,
+ )
+ from tuntun_core.services.identity.subject_revocation import SubjectAuthorityRevocationCascade
+ from tuntun_core.services.policy.action_registry import ActionRegistry
+ from tuntun_core.services.providers.output_validator import AssistantTurn
+ from tuntun_core.services.providers.proposal_staging import (
+     AssistantProposalMapperFactoryPort,
+     AssistantProposalStager,
+     CurrentTurnProposalMapperFactory,
+     ProposalStagingPort,
+     ProviderResponseReceiptVerifierPort,
+ )
+ from tuntun_core.services.providers.response_receipts import (
+     ProviderResponseReceiptRepository,
+     ProviderResponseReceiptService,
+ )
+-from tuntun_core.services.transactions.identity_uow import IdentityUnitOfWorkFactory
+ from tuntun_core.services.transactions.mutation_scope import AtomicMutationScope
+ 
+ _ACTION_PROPOSAL_AUDIT_PURPOSE = "action.proposal.audit.v1"
+ _ACTION_RECEIPT_AUDIT_PURPOSE = "action.receipt.audit.v1"
+ _ACTOR_PSEUDONYM_PURPOSE = "audit.actor.subject"
+ _PROVIDER_NAME = re.compile(r"^[a-z][a-z0-9_.-]{0,63}$", re.ASCII)
+ 
+ 
+ class UuidFactory:
+     def uuid4(self) -> UUID:
+         return uuid4()
+ 
+ 
+ class ActionActorPseudonymService:
+     def __init__(self, commitments: PrivateCommitmentService) -> None:
+         self._commitments = commitments
+ 
+     def for_subject(self, household_id: UUID, subject_id: UUID | None) -> str:
+         if type(household_id) is not UUID or (
+             subject_id is not None and type(subject_id) is not UUID
+         ):
+             raise TypeError("action actor pseudonym scope requires exact UUID values")
+         if subject_id is None:
+             return "actor:guest"
+         payload = rfc8785.dumps(
+             cast(
+                 Rfc8785Value,
+                 {
+                     "actor_subject_id": str(subject_id),
+                     "household_id": str(household_id),
+                 },
+             )
+         )
+         commitment = self._commitments.commit_private(_ACTOR_PSEUDONYM_PURPOSE, payload)
+         return f"actor:pseudonym:v1:{commitment.value_b64}"
+ 
+ 
+ class ActionReceiptCommitmentService:
+     def __init__(self, commitments: PrivateCommitmentService) -> None:
+         self._commitments = commitments
+ 
+     def commit_private(self, purpose: str, payload: bytes) -> Commitment:
+         return self._commitments.commit_private(purpose, payload)
+ 
+     def action_receipt(self, receipt: ActionReceipt) -> Commitment:
+         if type(receipt) is not ActionReceipt:
+             raise PermissionError("action_receipt_audit_binding_mismatch")
+         return self._commitments.commit_private(
+             _ACTION_RECEIPT_AUDIT_PURPOSE,
+             canonical_bytes(receipt),
+         )
+ 
+ 
+ class ActionProposalAuditMapper:
+     def __init__(
+         self,
+         ids: UuidFactory,
+         pseudonyms: ActionActorPseudonymService,
+         commitments: ActionReceiptCommitmentService,
+     ) -> None:
+         self._ids = ids
+         self._pseudonyms = pseudonyms
+         self._commitments = commitments
+ 
+     def staged(self, proposal: StagedActionProposal) -> AuditDraft:
+         if type(proposal) is not StagedActionProposal:
+             raise PermissionError("action_proposal_audit_binding_mismatch")
+         binding = proposal.validated.binding
+         return AuditDraft(
+             event_id=self._ids.uuid4(),
+@@ -267,150 +266,147 @@ class ActionMemoryRuntime:
+ 
+ 
+ def install_lifecycle_external_action_provider(
+     registry: ActionProviderRegistry,
+     provider: LifecycleExternalActionProvider,
+ ) -> LifecycleExternalActionProvider:
+     if type(registry) is not ActionProviderRegistry:
+         raise TypeError("lifecycle action provider registry must be exact")
+     if type(provider) is not LifecycleExternalActionProvider:
+         raise TypeError("lifecycle external action provider must be exact")
+     registry.register_external(provider, replay_policy="idempotent_resume")
+     return provider
+ 
+ 
+ def require_lifecycle_external_action_provider_ready(
+     registry: ActionProviderRegistry,
+ ) -> None:
+     if type(registry) is not ActionProviderRegistry:
+         raise TypeError("lifecycle action provider registry must be exact")
+     for action_name in LifecycleExternalActionProvider.action_names:
+         try:
+             registration = registry.get(action_name)
+         except PermissionError as error:
+             raise RuntimeError("lifecycle_external_provider_required") from error
+         if (
+             registration.effect_kind != "external_post_commit"
+             or registration.replay_policy != "idempotent_resume"
+             or registration.provider_name != LifecycleExternalActionProvider.provider_name
+             or registration.provider is None
+         ):
+             raise RuntimeError("lifecycle_external_provider_required")
+ 
+ 
+ def install_backup_external_action_provider(
+     registry: ActionProviderRegistry,
+     provider: BackupExternalActionProvider,
+ ) -> BackupExternalActionProvider:
+     if type(registry) is not ActionProviderRegistry:
+         raise TypeError("backup action provider registry must be exact")
+     if type(provider) is not BackupExternalActionProvider:
+         raise TypeError("backup external action provider must be exact")
+     registry.register_external(provider, replay_policy="idempotent_resume")
+     return provider
+ 
+ 
+ def require_backup_external_action_provider_ready(
+     registry: ActionProviderRegistry,
+ ) -> None:
+     if type(registry) is not ActionProviderRegistry:
+         raise TypeError("backup action provider registry must be exact")
+     for action_name in BackupExternalActionProvider.action_names:
+         try:
+             registration = registry.get(action_name)
+         except PermissionError as error:
+             raise RuntimeError("backup_external_provider_required") from error
+         if (
+             registration.effect_kind != "external_post_commit"
+             or registration.replay_policy != "idempotent_resume"
+             or registration.provider_name != BackupExternalActionProvider.provider_name
+             or registration.provider is None
+         ):
+             raise RuntimeError("backup_external_provider_required")
+ 
+ 
+ def _build_local_presence_service(
+     *,
+     async_uow_factory: AsyncUnitOfWorkFactory,
+     clock: ClockPort,
+     keys: Task1IdentityKeyBundle,
+ ) -> LocalPresenceService:
+-    return LocalPresenceService(
+-        cast(IdentityUnitOfWorkFactory, async_uow_factory),
+-        clock,
+-        LocalPresenceKeychainAuthority(
+-            keys.receipt.root_key,
+-            key_id=keys.receipt.key_id,
++    return build_local_presence_service(
++        async_uow_factory=async_uow_factory,
++        clock=clock,
++        keys=keys,
++        audit=AsyncAuditLedger(
++            AuditLedger(keys.audit_chain.key_id, keys.audit_chain.root_key, clock)
+         ),
+-        AsyncAuditLedger(AuditLedger(keys.audit_chain.key_id, keys.audit_chain.root_key, clock)),
+-        audit_root=keys.audit_payload.root_key,
+-        audit_key_id=keys.audit_payload.key_id,
+     )
+ 
+ 
+ def _backup_local_presence_receipt_source(
+     local_presence: LocalPresenceService,
+ ) -> Any:
+     console = MacOSLocalConsoleInspector()
+ 
+     async def issue(
+         proposal: ValidatedActionProposal,
+         auth: Any,
+     ) -> object:
+         if proposal.binding != auth.binding:
+             raise PermissionError("backup_owner_presence_receipt_mismatch")
+         return await local_presence.issue(console.observe(), auth.binding)
+ 
+     return issue
+ 
+ 
+ def build_backup_external_action_provider(
+     keys: Task1IdentityKeyBundle,
+     *,
+     receipts: ProductionActionReceiptFactory,
+     destination_root: Path,
+     async_uow_factory: AsyncUnitOfWorkFactory | None = None,
+     clock: ClockPort | None = None,
+     secret_provider: SecretProvider | None = None,
+     switcher: BackupSwitcherPort | None = None,
+     backups: BackupOperationsPort | None = None,
+ ) -> BackupExternalActionProvider:
+     if (
+         type(keys) is not Task1IdentityKeyBundle
+         or type(receipts) is not ProductionActionReceiptFactory
+     ):
+         raise TypeError("backup provider production composition incomplete")
+     if not isinstance(destination_root, Path) or not destination_root.is_absolute():
+         raise TypeError("backup destination root must be an absolute path")
+ 
+     def destination_resolver(backup_id: UUID) -> Path:
+         if type(backup_id) is not UUID:
+             raise TypeError("backup destination id must be exact UUID")
+         return destination_root / f"{backup_id}.ttbk"
+ 
+     if backups is None:
+         if (
+             type(async_uow_factory) is not AsyncUnitOfWorkFactory
+             or clock is None
+             or secret_provider is None
+         ):
+             raise TypeError("backup provider production composition incomplete")
+         if switcher is None:
+             switcher = SqlBackupRestoreSwitcher(async_uow_factory)
+         local_presence = _build_local_presence_service(
+             async_uow_factory=async_uow_factory,
+             clock=clock,
+             keys=keys,
+         )
+         backups = BackupService(
+             database=SqlDatabaseMaintenance(
+                 async_uow_factory,
+                 snapshot_root=destination_root / ".online-snapshots",
+             ),
+             keys=SecretProviderBackupKeyProvider(secret_provider, keys),
+             recipients=SqlBackupRecipientRepository(async_uow_factory, clock=clock.now),
+             catalog=SqlManagedBackupCatalog(async_uow_factory, clock=clock.now),
+             presence=BackupLocalPresenceVerifier(
+                 local_presence=local_presence,
+                 clock=clock.now,
+             ),
+             binding_verifier=ActionBindingVerifier(),
+
+## apps/core/src/tuntun_core/bootstrap/container.py
+
+diff --git a/private/tmp/tuntun-recovery-runtime-before.PFfcpJ/container.py b/apps/core/src/tuntun_core/bootstrap/container.py
+index 1284183..495b22e 100644
+--- a/private/tmp/tuntun-recovery-runtime-before.PFfcpJ/container.py
++++ b/apps/core/src/tuntun_core/bootstrap/container.py
+@@ -47,184 +47,187 @@ from tuntun_core.adapters.reachy.current_session import (
+ )
+ from tuntun_core.adapters.reachy.gateway import ReachyGateway
+ from tuntun_core.adapters.reachy.sequence_store import PersistentSequenceStore
+ from tuntun_core.adapters.reachy.session import CoreReachySession, ReachyTransportSupervisorState
+ from tuntun_core.adapters.reachy.signed_event_ingress import ProductionReachySignedEventIngress
+ from tuntun_core.adapters.reachy.stop_input import ReachySignedStopInputPort
+ from tuntun_core.adapters.reachy.wss_server import (
+     DeviceRegistry as ReachyDeviceRegistry,
+ )
+ from tuntun_core.adapters.reachy.wss_server import (
+     DuplexState as ReachyDuplexState,
+ )
+ from tuntun_core.adapters.reachy.wss_server import (
+     Endpoint as ReachyEndpoint,
+ )
+ from tuntun_core.adapters.reachy.wss_server import (
+     Handler as ReachyHandler,
+ )
+ from tuntun_core.adapters.reachy.wss_server import (
+     PairingKeys as ReachyPairingKeys,
+ )
+ from tuntun_core.adapters.reachy.wss_server import (
+     ReachyWssServer,
+ )
+ from tuntun_core.adapters.reachy.wss_server import (
+     SessionFactory as ReachySessionFactory,
+ )
+ from tuntun_core.adapters.reachy.wss_server import (
+     TimeIssuer as ReachyTimeIssuer,
+ )
+ from tuntun_core.adapters.sqlcipher.async_unit_of_work import AsyncUnitOfWorkFactory
+ from tuntun_core.adapters.sqlcipher.identity_repositories import (
+     SqlBudgetReservationsRevocationPort,
+     SqlProviderCallsRevocationPort,
+     task1_identity_repository_facades,
+ )
+ from tuntun_core.adapters.sqlcipher.owner_auth_repositories import (
+     owner_auth_repository_facades,
+ )
+ from tuntun_core.adapters.sqlcipher.profile_crypto import ProfileCrypto
+ from tuntun_core.adapters.sqlcipher.subject_revocation_effect_repository import (
+     SubjectRevocationEffectRepository,
+ )
+ from tuntun_core.adapters.sqlcipher.subject_revocation_outbox_repository import (
+     SubjectRevocationOutboxRepository,
+ )
+ from tuntun_core.api.app import create_app
+ from tuntun_core.api.dependencies import (
+     CitationInspectionPort,
+     ReadinessDependency,
+     SimulatedGuestAppDependencies,
+ )
+ from tuntun_core.bootstrap.action_memory import (
+     ActionMemoryRuntime,
+     build_backup_external_action_provider,
+     build_sqlcipher_action_memory_runtime,
+     build_sqlcipher_lifecycle_external_action_provider,
+     install_backup_external_action_provider,
+     install_lifecycle_external_action_provider,
+     require_backup_external_action_provider_ready,
+     require_lifecycle_external_action_provider_ready,
+ )
+ from tuntun_core.bootstrap.lifecycle import (
+     BudgetReconciliationSupervisor,
+     CoreProcessLease,
+     PrivacyPostResponseLifecycle,
+     ProductionReachyLifecycle,
+     StartupTurnRecovery,
+     start_identity_runtime,
+ )
++from tuntun_core.bootstrap.local_presence import build_local_presence_service
+ from tuntun_core.bootstrap.operational_views import (
+     OperationalViews,
+     build_production_operational_views,
+ )
+ from tuntun_core.bootstrap.timers import (
+     FixedPromptPlayerPort,
+     TimerRuntime,
+     TimerRuntimeSupervisor,
+     build_sqlcipher_timer_runtime,
+     install_timer_action_provider,
+ )
+ from tuntun_core.config.paths import ApplicationPaths
+ from tuntun_core.domain.profile import ConsentPurpose, ConsentReceipt, ProfileClass
+ from tuntun_core.offline.actions import (
+     OfflineActionRouter,
+     OfflineGuestConsentChallengeService,
+     OfflineLocalActionProvenance,
+     OfflinePreemptivePrivacyService,
+     OfflineQueryService,
+     OfflineTimerDraftMapper,
+     OfflineTimerTargetService,
+     OfflineTurnRequestContextFactory,
+     SqlLiveConsentChallengeSource,
+ )
+ from tuntun_core.offline.confirmation import OfflineConfirmationAdapter
+ from tuntun_core.offline.local_asr import (
+     LocalAsrDecoder,
+     LocalAsrRecognizer,
+     ModelRegistryPort,
+     VoskZipLocalAsrDecoder,
+ )
+ from tuntun_core.services.actions.parameter_binding import (
+     ActionBindingVerifier,
+     ActionParameterBindingVerifier,
+ )
+ from tuntun_core.services.audit.ledger import AsyncAuditLedger, AuditLedger
+ from tuntun_core.services.auth.local import (
+     ActionAuthoritySubjectRevocationHandler,
+     LocalAuthenticationService,
+ )
+ from tuntun_core.services.auth.prepared_expiry import (
+     ExpiredPreparedMutationReconciler,
+     PreparedExpiryUnitOfWorkFactoryPort,
+ )
++from tuntun_core.services.auth.recovery import AuditPort as RecoveryAuditPort
++from tuntun_core.services.auth.recovery import RecoveryService
+ from tuntun_core.services.budget.catalog import PriceCatalog
+ from tuntun_core.services.budget.evidence import BudgetEvidenceService
+ from tuntun_core.services.budget.guard import BudgetGuard
+ from tuntun_core.services.budget.reconciler import ExpiredBudgetReconciler
+ from tuntun_core.services.context_builder import ContextBuilder
+ from tuntun_core.services.data_lifecycle.recovery import (
+     DataLifecycleStartupReconciler,
+     KeychainRecoveryStager,
+     KeychainRestoreSwitcher,
+ )
+ from tuntun_core.services.identity.capability_state import (
+     CAPABILITY_FACADE_NAMES as _CAPABILITY_FACADE_NAMES,
+ )
+ from tuntun_core.services.identity.capability_state import (
+     CAPABILITY_SCHEMA_NAMES as _CAPABILITY_SCHEMA_NAMES,
+ )
+ from tuntun_core.services.identity.capability_state import (
+     PRECREATED_CAPABILITY_SCHEMA_FAMILIES as _PRECREATED_CAPABILITY_SCHEMA_FAMILIES,
+ )
+ from tuntun_core.services.identity.capability_state import (
+     SEARCH_FEATURE_HEAD,
+     SEARCH_VERSION_TABLE,
+     require_capability_schema_and_facade_absent,
+ )
+ from tuntun_core.services.identity.consent import (
+     CloudRouteConsentRevocationHandler,
+     ConsentRevocationCascade,
+     ConsentService,
+     GuestSessionConsentService,
+     IdentityMutationCoordinator,
+ )
+ from tuntun_core.services.identity.enrollment import (
+     EnrollmentMutationCoordinator,
+     EnrollmentService,
+ )
+ from tuntun_core.services.identity.guest_cloud_consent import (
+     GuestCloudConsentBootstrapService,
+ )
+ from tuntun_core.services.identity.profiles import ProfileService
+ from tuntun_core.services.identity.revocation_handlers import BiometricConsentRevocationHandler
+ from tuntun_core.services.identity.runtime import (
+     HmacReceiptSigner,
+     IdentityAuditLedger,
+     IdentityUnitOfWorkContextFactory,
+     PrivateCommitmentService,
+     SqlIdentityMutationScope,
+     Task1ConsentRevocationAuditMapper,
+     Task1IdentityKeyBundle,
+     Task1IdentityKeyProviderPort,
+     Task1IdentityMutationServices,
+ )
+ from tuntun_core.services.identity.subject_revocation import (
+     BiometricTemplateSubjectAuthorityRevocationHandler,
+     CapabilityStagePort,
+     ConsentSubjectAuthorityRevocationHandler,
+     EnrollmentSubjectAuthorityRevocationHandler,
+     MemorySubjectAuthorityRevocationHandler,
+     ProviderRouteSubjectAuthorityRevocationHandler,
+     SearchCapabilitySubjectAuthorityRevocationHandler,
+     SessionSubjectAuthorityRevocationHandler,
+     SqlProviderRouteAuthorityRevocation,
+     SubjectAuthorityRevocationCascade,
+     SubjectAuthorityRevocationHandler,
+ )
+ from tuntun_core.services.identity.subject_revocation_handlers import (
+     ActionAuthorityRevocationHandler,
+     BudgetReservationsRevocationPort,
+     LeaseHeartbeatRunner,
+     MemoryAuthorityRevocationHandler,
+     NotInstalledAuthorityRevocationHandler,
+@@ -3586,174 +3589,191 @@ def _build_task1_identity_services(
+         keys.receipt.root_key,
+         key_id=keys.receipt.key_id,
+     )
+     parameter_verifier = ActionParameterBindingVerifier(
+         keys.action_parameters.root_key,
+         key_id=keys.action_parameters.key_id,
+     )
+     binding_verifier = ActionBindingVerifier()
+     audit_commitments = PrivateCommitmentService(keys.audit_payload)
+     cloud_route_revocation = CloudRouteConsentRevocationHandler(
+         _DiscardingCloudRouteRevocation(SqlProviderRouteAuthorityRevocation())
+     )
+     search_route_revocation = SearchRouteConsentRevocationHandler(
+         SqlSearchRouteAuthorizations(),
+         search_route_revocation_effects,
+     )
+     biometric_revocation = BiometricConsentRevocationHandler(identity_audit_ledger)
+     consent_revocations = ConsentRevocationCascade(
+         {
+             ConsentPurpose.FACE: biometric_revocation,
+             ConsentPurpose.VOICE: biometric_revocation,
+             ConsentPurpose.CLOUD_STT: cloud_route_revocation,
+             ConsentPurpose.CLOUD_REASONING: cloud_route_revocation,
+             ConsentPurpose.CLOUD_TTS: cloud_route_revocation,
+             ConsentPurpose.WEB_SEARCH: search_route_revocation,
+         },
+         Task1ConsentRevocationAuditMapper(audit_commitments),
+         identity_audit_ledger,
+     )
+     consents = ConsentService(
+         identity_uow_factory,
+         mutation_scope,
+         identity_audit_ledger,
+         receipt_signer,
+         parameter_verifier,
+         binding_verifier,
+         consent_revocations,
+         clock,
+     )
+     enrollments = EnrollmentService(
+         identity_uow_factory,
+         mutation_scope,
+         consents,
+         parameter_verifier,
+         binding_verifier,
+         identity_audit_ledger,
+         clock,
+         privacy_authority=privacy_authority,
+     )
+     profiles = ProfileService(
+         identity_uow_factory,
+         mutation_scope,
+         identity_audit_ledger,
+         consents,
+         subject_revocations,
+         ProfileCrypto(keys.profile.root_key, key_id=keys.profile.key_id),
+         parameter_verifier,
+         binding_verifier,
+         clock,
+     )
+     authentication = LocalAuthenticationService(
+         identity_uow_factory,
+         clock,
+         binding_verifier,
+         parameter_verifier,
+         secret_root=keys.receipt.root_key,
+         secret_key_id=keys.receipt.key_id,
+         binding_root=keys.action_parameters.root_key,
+         binding_key_id=keys.action_parameters.key_id,
+     )
++    local_presence = build_local_presence_service(
++        async_uow_factory=async_uow_factory,
++        clock=clock,
++        keys=keys,
++        audit=audit_ledger,
++    )
++    recovery = RecoveryService(
++        identity_uow_factory,
++        clock,
++        authentication,
++        local_presence,
++        cast(RecoveryAuditPort, audit_ledger),
++        audit_root=keys.audit_payload.root_key,
++        audit_key_id=keys.audit_payload.key_id,
++    )
+     mutations = IdentityMutationCoordinator(
+         mutation_scope,
+         authentication,
+         profiles,
+         consents,
+     )
+     enrollment_mutations = EnrollmentMutationCoordinator(
+         mutation_scope,
+         authentication,
+         enrollments,
+     )
+     guest_consents = GuestSessionConsentService(
+         identity_uow_factory,
+         identity_audit_ledger,
+         receipt_signer,
+     )
+     guest_cloud_consents = GuestCloudConsentBootstrapService(
+         guest_consents=guest_consents,
+         clock=clock,
+     )
+     consent_evidence = ConsentEvidenceService(consents, guest_consents)
+     consent_hmac_verifier = ConsentHmacVerifier(receipt_signer, consents, clock)
+     policy = PolicyEngine(ActionRegistry.default(), profiles, clock)
+     return Task1IdentityMutationServices(
+         profiles=profiles,
+         consents=consents,
+         guest_consents=guest_consents,
+         guest_cloud_consents=guest_cloud_consents,
+         enrollments=enrollments,
+         mutations=mutations,
+         enrollment_mutations=enrollment_mutations,
+         consent_evidence=consent_evidence,
+         consent_hmac_verifier=consent_hmac_verifier,
+         authentication=authentication,
++        local_presence=local_presence,
++        recovery=recovery,
+         policy=policy,
+         audit_ledger=identity_audit_ledger,
+     )
+ 
+ 
+ @dataclass(frozen=True, slots=True)
+ class Task1IdentityContainer:
+     uow_factory: AsyncUnitOfWorkFactory
+     identity_services: Task1IdentityMutationServices
+     search_route_revocation_outbox: SearchRouteRevocationOutbox
+     search_active_tasks: SearchActiveTaskRegistry
+     search_route_revocation_worker: SearchRouteRevocationWorker
+     revocation_outbox: SubjectRevocationOutboxRepository
+     revocation_effects: SubjectRevocationEffectRepository
+     revocation_heartbeats: LeaseHeartbeatRunner
+     transactional_subject_revocation_handlers: Mapping[str, SubjectAuthorityRevocationHandler]
+     subject_revocation_cascade: SubjectAuthorityRevocationCascade
+     post_commit_revocation_handlers: Mapping[str, _OnceHandler]
+     revocation_processor: SubjectRevocationProcessor
+     revocation_worker: SubjectRevocationWorker
+ 
+ 
+ def build_task1_identity_container(
+     async_uow_factory: AsyncUnitOfWorkFactory,
+     clock: ClockPort,
+     keys: Task1IdentityKeyBundle,
+     *,
+     capability_stage: CapabilityStagePort | None = None,
+     search_feature_state: Literal["absent", "present"] = "absent",
+     action_authorities_installed: bool = False,
+     privacy_authority: Any | None = None,
+ ) -> Task1IdentityContainer:
+     if type(action_authorities_installed) is not bool:
+         raise TypeError("action authority install state must be boolean")
+     _require_task1_identity_facades(async_uow_factory)
+     stage = (
+         Task1CapabilityStage.from_uow_factory(async_uow_factory)
+         if capability_stage is None
+         else capability_stage
+     )
+     runtime_clock = _Task1RuntimeClock(clock)
+     identity_uow_factory = cast(IdentityUnitOfWorkFactory, async_uow_factory)
+     revocation_clock = cast(RevocationHandlerClockPort, runtime_clock)
+     worker_clock = cast(RevocationWorkerClockPort, runtime_clock)
+     revocation_outbox = SubjectRevocationOutboxRepository(identity_uow_factory)
+     revocation_effects = SubjectRevocationEffectRepository(identity_uow_factory)
+     revocation_heartbeats = LeaseHeartbeatRunner(revocation_clock)
+     search_route_revocation_outbox = SearchRouteRevocationOutbox(identity_uow_factory)
+     search_active_tasks = SearchActiveTaskRegistry()
+     search_provider_calls = SqlProviderCallsRevocationPort(identity_uow_factory, clock.now)
+     search_route_revocation_worker = SearchRouteRevocationWorker(
+         search_route_revocation_outbox,
+         search_active_tasks,
+         cast(ProviderCallsRevocationPort, search_provider_calls),
+         runtime_clock,
+     )
+     transactional_subject_revocation_handlers: dict[str, SubjectAuthorityRevocationHandler] = {
+         "sessions": SessionSubjectAuthorityRevocationHandler(),
+         "consents": ConsentSubjectAuthorityRevocationHandler(),
+         "enrollments": EnrollmentSubjectAuthorityRevocationHandler(),
+         "biometric_templates": BiometricTemplateSubjectAuthorityRevocationHandler(),
+         "provider_routes": ProviderRouteSubjectAuthorityRevocationHandler(
+             search_route_authorizations=SqlSearchRouteAuthorizations(),
+         ),
+         "search_capabilities": SearchCapabilitySubjectAuthorityRevocationHandler(
+             stage,
+             feature_state=search_feature_state,
+         ),
+         "action_authorities": ActionAuthoritySubjectRevocationHandler(),
+         "memory_authorities": MemorySubjectAuthorityRevocationHandler(),
+
+## apps/core/src/tuntun_core/services/identity/runtime.py
+
+diff --git a/private/tmp/tuntun-recovery-runtime-before.PFfcpJ/runtime.py b/apps/core/src/tuntun_core/services/identity/runtime.py
+index a65824e..c980b4c 100644
+--- a/private/tmp/tuntun-recovery-runtime-before.PFfcpJ/runtime.py
++++ b/apps/core/src/tuntun_core/services/identity/runtime.py
+@@ -1,91 +1,93 @@
+ from __future__ import annotations
+ 
+ import asyncio
+ import hmac
+ import json
+ import re
+ from contextlib import AbstractAsyncContextManager
+ from contextvars import ContextVar, Token
+ from dataclasses import dataclass
+ from types import MappingProxyType, TracebackType
+ from typing import Literal, Protocol, cast
+ from uuid import UUID, uuid4
+ 
+ import rfc8785
+ from rfc8785._impl import _Value as Rfc8785Value
+ from tuntun_contracts.audit import AuditDraft
+ from tuntun_contracts.base import Commitment
+ from tuntun_contracts.commitments import commit_private
+ from tuntun_contracts.policy import AuthContext
+ from tuntun_contracts.ports import PolicyEnginePort
+ from tuntun_core.services.audit.ledger import AsyncAuditLedger
++from tuntun_core.services.auth.local_presence import LocalPresenceService
++from tuntun_core.services.auth.recovery import RecoveryService
+ from tuntun_core.services.identity.consent import (
+     AuthenticationPort,
+     ConsentService,
+     GuestSessionConsentService,
+     IdentityMutationCoordinator,
+ )
+ from tuntun_core.services.identity.enrollment import (
+     EnrollmentMutationCoordinator,
+     EnrollmentService,
+ )
+ from tuntun_core.services.identity.guest_cloud_consent import GuestCloudConsentBootstrapService
+ from tuntun_core.services.identity.profiles import ProfileService
+ from tuntun_core.services.providers.consent_guard import (
+     ConsentEvidenceService,
+     ConsentHmacVerifier,
+ )
+ from tuntun_core.services.transactions.identity_uow import IdentityUnitOfWork
+ 
+ _KEY_ID_PATTERN = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_.:-]{7,127}$", flags=re.ASCII)
+ _TASK1_SECRET_MATERIAL_SLOTS = MappingProxyType(
+     {
+         "profile": ("tuntun.identity.profile", "root-v1", "key-id-v1"),
+         "receipt": ("tuntun.identity.receipts", "root-v1", "key-id-v1"),
+         "action_parameters": (
+             "tuntun.identity.action-parameters",
+             "root-v1",
+             "key-id-v1",
+         ),
+         "audit_chain": ("tuntun.identity.audit-chain", "root-v1", "key-id-v1"),
+         "audit_payload": ("tuntun.identity.audit-payload", "root-v1", "key-id-v1"),
+     }
+ )
+ 
+ 
+ @dataclass(frozen=True, slots=True)
+ class Task1IdentityKeyMaterial:
+     root_key: bytes
+     key_id: str
+ 
+ 
+ @dataclass(frozen=True, slots=True)
+ class Task1IdentityKeyBundle:
+     profile: Task1IdentityKeyMaterial
+     receipt: Task1IdentityKeyMaterial
+     action_parameters: Task1IdentityKeyMaterial
+     audit_chain: Task1IdentityKeyMaterial
+     audit_payload: Task1IdentityKeyMaterial
+ 
+     def __post_init__(self) -> None:
+         materials = (
+             self.profile,
+             self.receipt,
+             self.action_parameters,
+             self.audit_chain,
+             self.audit_payload,
+         )
+         roots = tuple(_require_task1_root(item.root_key) for item in materials)
+         key_ids = tuple(_require_task1_key_id(item.key_id) for item in materials)
+         if len(set(roots)) != len(roots):
+             raise ValueError("task1 identity key roots must be distinct")
+         if len(set(key_ids)) != len(key_ids):
+             raise ValueError("task1 identity key ids must be distinct")
+ 
+ 
+ Task1IdentityKeySlot = Literal[
+     "profile",
+     "receipt",
+     "action_parameters",
+     "audit_chain",
+     "audit_payload",
+@@ -107,140 +109,142 @@ class SecretProviderTask1IdentityKeyProvider:
+     def current_keys(self) -> Task1IdentityKeyBundle:
+         try:
+             return Task1IdentityKeyBundle(
+                 profile=self._load("profile"),
+                 receipt=self._load("receipt"),
+                 action_parameters=self._load("action_parameters"),
+                 audit_chain=self._load("audit_chain"),
+                 audit_payload=self._load("audit_payload"),
+             )
+         except Exception:
+             raise RuntimeError("task1_identity_key_material_invalid") from None
+ 
+     def _load(self, slot: Task1IdentityKeySlot) -> Task1IdentityKeyMaterial:
+         service, root_account, key_id_account = _TASK1_SECRET_MATERIAL_SLOTS[slot]
+         root = self._provider.get(service, root_account)
+         key_id_bytes = self._provider.get(service, key_id_account)
+         if type(key_id_bytes) is not bytes:
+             raise ValueError("task1 identity key id must be bytes")
+         try:
+             key_id = key_id_bytes.decode("ascii")
+         except UnicodeDecodeError:
+             raise ValueError("task1 identity key id must be ASCII") from None
+         return Task1IdentityKeyMaterial(
+             _require_task1_root(root),
+             _require_task1_key_id(key_id),
+         )
+ 
+ 
+ class PrivateCommitmentService:
+     def __init__(self, material: Task1IdentityKeyMaterial) -> None:
+         self._root_key = _require_task1_root(material.root_key)
+         self.key_id = _require_task1_key_id(material.key_id)
+ 
+     def commit_private(self, purpose: str, payload: bytes) -> Commitment:
+         return commit_private(self._root_key, self.key_id, purpose, payload)
+ 
+ 
+ def _require_task1_root(value: object) -> bytes:
+     if type(value) is not bytes or len(value) != 32:
+         raise ValueError("task1 identity key root must be exact 32 bytes")
+     root = value
+     if len(set(root)) == 1:
+         raise ValueError("task1 identity key root must not be a known deterministic fixture")
+     return root
+ 
+ 
+ def _require_task1_key_id(value: object) -> str:
+     if type(value) is not str or _KEY_ID_PATTERN.fullmatch(value) is None:
+         raise ValueError("task1 identity key id must be bounded canonical ASCII")
+     return value
+ 
+ 
+ @dataclass(frozen=True, slots=True)
+ class _ActiveIdentityScope:
+     uow: IdentityUnitOfWork
+     owner: asyncio.Task[object]
+ 
+ 
+ @dataclass(frozen=True, slots=True)
+ class Task1IdentityMutationServices:
+     profiles: ProfileService
+     consents: ConsentService
+     guest_consents: GuestSessionConsentService
+     guest_cloud_consents: GuestCloudConsentBootstrapService
+     enrollments: EnrollmentService
+     mutations: IdentityMutationCoordinator
+     enrollment_mutations: EnrollmentMutationCoordinator
+     consent_evidence: ConsentEvidenceService
+     consent_hmac_verifier: ConsentHmacVerifier
+     authentication: AuthenticationPort
++    local_presence: LocalPresenceService
++    recovery: RecoveryService
+     policy: PolicyEnginePort
+     audit_ledger: IdentityAuditLedger
+ 
+ 
+ class IdentityUnitOfWorkContextFactory(Protocol):
+     def __call__(self) -> AbstractAsyncContextManager[IdentityUnitOfWork]: ...
+ 
+ 
+ class SqlIdentityMutationScope:
+     def __init__(self, uow_factory: IdentityUnitOfWorkContextFactory) -> None:
+         self._uow_factory = uow_factory
+         self._active: ContextVar[_ActiveIdentityScope | None] = ContextVar(
+             f"task1_identity_active_uow_{id(self)}",
+             default=None,
+         )
+ 
+     def open(self) -> AbstractAsyncContextManager[IdentityUnitOfWork]:
+         return _SqlIdentityMutationContext(self)
+ 
+     def require_active_uow(self) -> IdentityUnitOfWork:
+         active = self._active.get()
+         current = asyncio.current_task()
+         if active is None or current is None or active.owner is not current:
+             raise RuntimeError("no active atomic mutation scope")
+         return active.uow
+ 
+     def _reject_nested_active(self) -> None:
+         current = asyncio.current_task()
+         if current is None:
+             raise RuntimeError("identity mutation scope requires an asyncio task")
+         active = self._active.get()
+         if active is not None and active.owner is current:
+             raise RuntimeError("nested identity mutation scope")
+ 
+     def _set_active(self, uow: IdentityUnitOfWork) -> Token[_ActiveIdentityScope | None]:
+         current = asyncio.current_task()
+         if current is None:
+             raise RuntimeError("identity mutation scope requires an asyncio task")
+         active = self._active.get()
+         if active is not None and active.owner is current:
+             raise RuntimeError("nested identity mutation scope")
+         return self._active.set(_ActiveIdentityScope(uow, current))
+ 
+     def _clear_active(self, token: Token[_ActiveIdentityScope | None]) -> None:
+         self._active.reset(token)
+ 
+     def _open_uow(self) -> AbstractAsyncContextManager[IdentityUnitOfWork]:
+         return self._uow_factory()
+ 
+ 
+ class _SqlIdentityMutationContext:
+     def __init__(self, scope: SqlIdentityMutationScope) -> None:
+         self._scope = scope
+         self._context: AbstractAsyncContextManager[IdentityUnitOfWork] | None = None
+         self._uow: IdentityUnitOfWork | None = None
+         self._token: Token[_ActiveIdentityScope | None] | None = None
+ 
+     async def __aenter__(self) -> IdentityUnitOfWork:
+         self._scope._reject_nested_active()
+         context = self._scope._open_uow()
+         uow = await context.__aenter__()
+         self._context = context
+         self._uow = uow
+         try:
+             self._token = self._scope._set_active(uow)
+         except BaseException as activation_error:
+             try:
+                 await context.__aexit__(
+                     type(activation_error),
+                     activation_error,
+
+## apps/core/src/tuntun_core/bootstrap/local_presence.py
+
+diff --git a/apps/core/src/tuntun_core/bootstrap/local_presence.py b/apps/core/src/tuntun_core/bootstrap/local_presence.py
+new file mode 100644
+index 0000000..3ac7251
+--- /dev/null
++++ b/apps/core/src/tuntun_core/bootstrap/local_presence.py
+@@ -0,0 +1,30 @@
++from __future__ import annotations
++
++from typing import cast
++
++from tuntun_contracts.ports import ClockPort
++from tuntun_core.adapters.sqlcipher.async_unit_of_work import AsyncUnitOfWorkFactory
++from tuntun_core.services.audit.ledger import AsyncAuditLedger
++from tuntun_core.services.auth.local_presence import (
++    LocalPresenceKeychainAuthority,
++    LocalPresenceService,
++)
++from tuntun_core.services.identity.runtime import Task1IdentityKeyBundle
++from tuntun_core.services.transactions.identity_uow import IdentityUnitOfWorkFactory
++
++
++def build_local_presence_service(
++    *,
++    async_uow_factory: AsyncUnitOfWorkFactory,
++    clock: ClockPort,
++    keys: Task1IdentityKeyBundle,
++    audit: AsyncAuditLedger,
++) -> LocalPresenceService:
++    return LocalPresenceService(
++        cast(IdentityUnitOfWorkFactory, async_uow_factory),
++        clock,
++        LocalPresenceKeychainAuthority(keys.receipt.root_key, key_id=keys.receipt.key_id),
++        audit,
++        audit_root=keys.audit_payload.root_key,
++        audit_key_id=keys.audit_payload.key_id,
++    )
+
+## tests/integration/storage/test_owner_recovery_runtime.py
+
+diff --git a/tests/integration/storage/test_owner_recovery_runtime.py b/tests/integration/storage/test_owner_recovery_runtime.py
+new file mode 100644
+index 0000000..51b0c6c
+--- /dev/null
++++ b/tests/integration/storage/test_owner_recovery_runtime.py
+@@ -0,0 +1,375 @@
++from __future__ import annotations
++
++from collections.abc import AsyncIterator
++from dataclasses import dataclass
++from datetime import UTC, datetime, timedelta
++from typing import cast
++from uuid import UUID, uuid4
++
++import pytest
++import pytest_asyncio
++import sqlalchemy as sa
++from tuntun_contracts.actions import ActionBinding
++from tuntun_contracts.base import canonical_mapping_bytes
++from tuntun_contracts.commitments import commit_private
++from tuntun_contracts.policy import (
++    AssuranceLevel,
++    AuthenticationRequest,
++    AuthenticationResponse,
++    AuthGrant,
++)
++from tuntun_core.adapters.sqlcipher.async_unit_of_work import AsyncUnitOfWorkFactory
++from tuntun_core.bootstrap.container import (
++    build_task1_identity_container,
++    build_task1_sqlcipher_uow_factory,
++)
++from tuntun_core.services.actions.parameter_binding import access_change_parameters
++from tuntun_core.services.auth.local import (
++    LocalAuthenticationService,
++    LocalCredentialBootstrapService,
++)
++from tuntun_core.services.auth.local_presence import (
++    LocalConsoleObservation,
++    LocalPresenceKeychainAuthority,
++    LocalPresenceReceipt,
++    MacOSLocalConsoleInspector,
++    MacOSLocalUserPresenceVerifier,
++)
++from tuntun_core.services.identity.runtime import (
++    Task1IdentityKeyBundle,
++    Task1IdentityMutationServices,
++)
++from tuntun_core.services.policy.assurance import assurance_satisfies
++from tuntun_core.services.storage_time import utc_storage
++from tuntun_testing.fake_clock import FakeClock  # type: ignore[import-untyped]
++
++from tests.identity_support import task1_test_identity_keys
++from tests.integration.storage.conftest import MigratedDatabase
++
++pytestmark = pytest.mark.asyncio
++
++NOW = datetime(2026, 9, 20, tzinfo=UTC)
++HOUSEHOLD_ID = UUID("00000000-0000-4000-8000-000000009201")
++OWNER_ID = UUID("00000000-0000-4000-8000-000000009202")
++PIN = "runtime owner pin 753951"
++RECOVERY_CODE = "runtime recovery code 246810"
++
++
++@dataclass(frozen=True, slots=True)
++class RecoveryRuntime:
++    engine: sa.Engine
++    clock: FakeClock
++    keys: Task1IdentityKeyBundle
++    factory: AsyncUnitOfWorkFactory
++    services: Task1IdentityMutationServices
++
++
++def seed_owner(engine: sa.Engine, now: datetime) -> None:
++    with engine.begin() as connection:
++        connection.exec_driver_sql(
++            "INSERT INTO households(id,display_label_ciphertext,timezone,created_at) "
++            "VALUES(?,?,?,?)",
++            (
++                str(HOUSEHOLD_ID),
++                b"recovery-runtime-household",
++                "Asia/Singapore",
++                utc_storage(now),
++            ),
++        )
++        connection.exec_driver_sql(
++            "INSERT INTO subjects "
++            "(id,household_id,guardian_id,guardian_generation,profile_class,"
++            "encrypted_display_label,encrypted_persona_traits,current_consent_receipt_ids,"
++            "active,authority_generation,version,next_reenrollment_reminder_at,"
++            "created_at,updated_at,revoked_at) "
++            "VALUES (?,?,NULL,0,'owner',?,NULL,?,1,1,1,NULL,?,?,NULL)",
++            (
++                str(OWNER_ID),
++                str(HOUSEHOLD_ID),
++                b"recovery-runtime-owner",
++                b"[]",
++                utc_storage(now),
++                utc_storage(now),
++            ),
++        )
++        connection.exec_driver_sql(
++            "INSERT INTO current_owner_authority"
++            "(household_id,subject_id,owner_generation,changed_at) VALUES (?,?,1,?)",
++            (str(HOUSEHOLD_ID), str(OWNER_ID), utc_storage(now)),
++        )
++
++
++def binding(keys: Task1IdentityKeyBundle) -> ActionBinding:
++    return ActionBinding(
++        household_id=HOUSEHOLD_ID,
++        proposal_id=uuid4(),
++        turn_id=uuid4(),
++        idempotency_key=uuid4(),
++        action_name="access.change",
++        resource_type="access",
++        resource_id=None,
++        parameter_commitment=commit_private(
++            keys.action_parameters.root_key,
++            keys.action_parameters.key_id,
++            "action.parameters",
++            canonical_mapping_bytes(access_change_parameters("loopback", 1)),
++        ),
++        policy_version="phase1-v1",
++        session_id=uuid4(),
++        subject_id=OWNER_ID,
++    )
++
++
++async def prepare_factors(
++    runtime: RecoveryRuntime,
++    action_binding: ActionBinding,
++) -> tuple[AuthGrant, LocalPresenceReceipt]:
++    authentication = cast(LocalAuthenticationService, runtime.services.authentication)
++    bootstrap = LocalCredentialBootstrapService(authentication)
++    for factor, secret in (("pin", PIN), ("recovery", RECOVERY_CODE)):
++        await bootstrap.provision_credential(
++            household_id=HOUSEHOLD_ID,
++            subject_id=OWNER_ID,
++            factor=factor,
++            capability="owner_admin",
++            secret=secret,
++        )
++    challenge = await authentication.start(
++        AuthenticationRequest(
++            subject_id=OWNER_ID,
++            binding=action_binding,
++            requested_assurance=AssuranceLevel.PIN_VERIFIED,
++        )
++    )
++    pin_grant = await authentication.verify(
++        AuthenticationResponse(
++            challenge_id=challenge.challenge_id,
++            response=PIN,
++            occurred_at=runtime.clock.now(),
++        )
++    )
++    receipt = await runtime.services.local_presence.issue(
++        LocalConsoleObservation(
++            interactive=True,
++            remote=False,
++            ssh_connection=False,
++            os_user_confirmed=True,
++            login_session_id="recovery-runtime-console",
++        ),
++        action_binding,
++    )
++    return pin_grant, receipt
++
++
++def factor_state_from_connection(
++    connection: sa.Connection,
++    pin_grant_id: UUID,
++    presence_receipt_id: UUID,
++) -> tuple[object, object, int]:
++    pin_consumed = connection.exec_driver_sql(
++        "SELECT consumed_at FROM authentication_grants WHERE id=?",
++        (str(pin_grant_id),),
++    ).scalar_one()
++    presence_consumed = connection.exec_driver_sql(
++        "SELECT consumed_at FROM local_presence_receipts WHERE id=?",
++        (str(presence_receipt_id),),
++    ).scalar_one()
++    active_recovery_count = connection.exec_driver_sql(
++        "SELECT count(*) FROM auth_credentials WHERE factor='recovery' AND active=1"
++    ).scalar_one()
++    return pin_consumed, presence_consumed, active_recovery_count
++
++
++def factor_state(
++    engine: sa.Engine,
++    pin_grant_id: UUID,
++    presence_receipt_id: UUID,
++) -> tuple[object, object, int]:
++    with engine.connect() as connection:
++        return factor_state_from_connection(connection, pin_grant_id, presence_receipt_id)
++
++
++@pytest_asyncio.fixture
++async def recovery_runtime(
++    migrated_database: MigratedDatabase,
++) -> AsyncIterator[RecoveryRuntime]:
++    clock = FakeClock(NOW)
++    keys = task1_test_identity_keys()
++    seed_owner(migrated_database.engine, clock.now())
++    factory = build_task1_sqlcipher_uow_factory(migrated_database.engine, clock, keys)
++    try:
++        services = build_task1_identity_container(factory, clock, keys).identity_services
++        yield RecoveryRuntime(migrated_database.engine, clock, keys, factory, services)
++    finally:
++        await factory.aclose()
++
++
++async def test_production_container_composes_recovery_without_native_side_effects(
++    migrated_database: MigratedDatabase,
++    monkeypatch: pytest.MonkeyPatch,
++) -> None:
++    def reject_native_side_effect(*_args: object, **_kwargs: object) -> None:
++        raise AssertionError("container construction invoked a native presence side effect")
++
++    monkeypatch.setattr(MacOSLocalConsoleInspector, "observe", reject_native_side_effect)
++    monkeypatch.setattr(MacOSLocalUserPresenceVerifier, "verify", reject_native_side_effect)
++    monkeypatch.setattr(
++        LocalPresenceKeychainAuthority,
++        "from_secret_provider",
++        reject_native_side_effect,
++    )
++    clock = FakeClock(NOW)
++    keys = task1_test_identity_keys()
++    factory = build_task1_sqlcipher_uow_factory(migrated_database.engine, clock, keys)
++    try:
++        services = build_task1_identity_container(factory, clock, keys).identity_services
++        assert services.recovery._authentication is services.authentication
++        assert services.recovery._presence is services.local_presence
++        assert services.recovery._uow_factory is factory
++        assert services.local_presence._uow_factory is factory
++        assert services.recovery._clock is services.local_presence._clock
++        assert services.recovery._clock is services.authentication._clock
++        assert services.recovery._audit is services.local_presence._audit
++        assert services.recovery._audit is services.audit_ledger._ledger
++        assert services.recovery._audit_root == keys.audit_payload.root_key
++        assert services.recovery._audit_key_id == keys.audit_payload.key_id
++        assert services.local_presence._audit_root == keys.audit_payload.root_key
++        assert services.local_presence._audit_key_id == keys.audit_payload.key_id
++        assert services.local_presence._authority._root_key == keys.receipt.root_key
++        assert services.local_presence._authority.key_id == keys.receipt.key_id
++    finally:
++        await factory.aclose()
++
++
++async def test_composed_recovery_is_atomic_single_use_and_not_passkey_authority(
++    recovery_runtime: RecoveryRuntime,
++) -> None:
++    services = recovery_runtime.services
++    action_binding = binding(recovery_runtime.keys)
++    pin_grant, receipt = await prepare_factors(recovery_runtime, action_binding)
++
++    grant = await services.recovery.consume(
++        pin_grant.grant_id,
++        RECOVERY_CODE,
++        receipt,
++        action_binding,
++    )
++
++    assert grant.binding == action_binding
++    assert grant.subject_id == OWNER_ID
++    assert grant.assurance is AssuranceLevel.RECOVERY_VERIFIED
++    assert grant.assurance_source == "recovery"
++    assert recovery_runtime.clock.now() < grant.expires_at
++    assert grant.expires_at <= recovery_runtime.clock.now() + timedelta(seconds=120)
++    assert not assurance_satisfies(
++        AssuranceLevel.RECOVERY_VERIFIED,
++        AssuranceLevel.PASSKEY_VERIFIED,
++    )
++    authentication = cast(LocalAuthenticationService, services.authentication)
++    with pytest.raises(PermissionError, match="local_admin_passkey_required"):
++        await authentication.open_local_admin_session(
++            grant.grant_id,
++            action_binding,
++            access_mode="loopback",
++        )
++    with pytest.raises(PermissionError):
++        await services.recovery.consume(
++            pin_grant.grant_id,
++            RECOVERY_CODE,
++            receipt,
++            action_binding,
++        )
++
++    with recovery_runtime.engine.connect() as connection:
++        persisted_factor_state = factor_state_from_connection(
++            connection,
++            pin_grant.grant_id,
++            receipt.receipt_id,
++        )
++        recovery_credential = (
++            connection.exec_driver_sql(
++                "SELECT active,revoked_at FROM auth_credentials WHERE factor='recovery'"
++            )
++            .mappings()
++            .one()
++        )
++        recovery_grant = (
++            connection.exec_driver_sql(
++                "SELECT c.factor,c.requested_assurance,g.assurance,g.assurance_source,"
++                "g.consumed_at "
++                "FROM authentication_grants g "
++                "JOIN authentication_challenges c ON c.id=g.challenge_id "
++                "WHERE c.factor='recovery'"
++            )
++            .mappings()
++            .one()
++        )
++        recovery_pair_count = connection.exec_driver_sql(
++            "SELECT count(*) FROM authentication_grants g "
++            "JOIN authentication_challenges c ON c.id=g.challenge_id "
++            "WHERE c.factor='recovery'"
++        ).scalar_one()
++        admin_session_count = connection.exec_driver_sql(
++            "SELECT count(*) FROM admin_sessions"
++        ).scalar_one()
++        audit_bodies = [
++            str(row[0])
++            for row in connection.exec_driver_sql(
++                "SELECT canonical_body_json FROM audit_receipts ORDER BY ordinal"
++            )
++        ]
++    assert persisted_factor_state == (
++        utc_storage(recovery_runtime.clock.now()),
++        utc_storage(recovery_runtime.clock.now()),
++        0,
++    )
++    assert recovery_credential["active"] == 0
++    assert recovery_credential["revoked_at"] == utc_storage(recovery_runtime.clock.now())
++    assert recovery_grant["factor"] == "recovery"
++    assert recovery_grant["requested_assurance"] == "recovery_verified"
++    assert recovery_grant["assurance"] == "recovery_verified"
++    assert recovery_grant["assurance_source"] == "recovery"
++    assert recovery_grant["consumed_at"] is None
++    assert recovery_pair_count == 1
++    assert admin_session_count == 0
++    assert any("auth.recovery.code_consumed" in body for body in audit_bodies)
++    assert any("auth.recovery.grant_issued" in body for body in audit_bodies)
++    assert all(PIN not in body for body in audit_bodies)
++    assert all(RECOVERY_CODE not in body for body in audit_bodies)
++
++
++async def test_composed_recovery_preserves_exact_binding_until_auth_consumption(
++    recovery_runtime: RecoveryRuntime,
++) -> None:
++    services = recovery_runtime.services
++    action_binding = binding(recovery_runtime.keys)
++    pin_grant, receipt = await prepare_factors(recovery_runtime, action_binding)
++    other = action_binding.model_copy(update={"idempotency_key": uuid4()})
++
++    with pytest.raises(PermissionError, match="auth_grant_binding_mismatch"):
++        await services.recovery.consume(
++            pin_grant.grant_id,
++            RECOVERY_CODE,
++            receipt,
++            other,
++        )
++    assert factor_state(
++        recovery_runtime.engine,
++        pin_grant.grant_id,
++        receipt.receipt_id,
++    ) == (None, None, 1)
++
++    grant = await services.recovery.consume(
++        pin_grant.grant_id,
++        RECOVERY_CODE,
++        receipt,
++        action_binding,
++    )
++    authentication = cast(LocalAuthenticationService, services.authentication)
++    with pytest.raises(PermissionError, match="auth_grant_binding_mismatch"):
++        await authentication.consume(grant.grant_id, other)
++    context = await authentication.consume(grant.grant_id, action_binding)
++    assert context.assurance is AssuranceLevel.RECOVERY_VERIFIED
++    assert context.assurance_source == "recovery"
++    with pytest.raises(PermissionError, match="auth_grant_already_consumed"):
++        await authentication.consume(grant.grant_id, action_binding)

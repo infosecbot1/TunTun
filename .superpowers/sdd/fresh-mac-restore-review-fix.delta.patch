@@ -1,0 +1,142 @@
+--- .superpowers/sdd/fresh-mac-restore-review-fix-before/apps/core/src/tuntun_core/services/data_lifecycle/recovery.py	2026-09-24 03:19:12
++++ apps/core/src/tuntun_core/services/data_lifecycle/recovery.py	2026-09-24 03:21:51
+@@ -1503,20 +1503,7 @@
+         except BaseException as error:
+             primary = error
+         finally:
+-            cleanups: tuple[Callable[[], None], ...] = (
+-                lambda: _delete_staging_inventory_for_temp(self._temp),
+-                self._release_recovery_lock,
+-            )
+-            for cleanup in cleanups:
+-                try:
+-                    cleanup()
+-                except BaseException as error:
+-                    if primary is None:
+-                        primary = error
+-                        if completed_import:
+-                            await self._record_pending_preserving(primary)
+-                    else:
+-                        _note_recovery_cleanup(primary, error)
++            primary = await self._finish_cleanup(primary, completed_import=completed_import)
+         if primary is not None:
+             raise primary.with_traceback(primary.__traceback__)
+         assert receipt is not None
+@@ -1534,18 +1521,40 @@
+             _note_recovery_cleanup(primary, error)
+ 
+     async def abort(self) -> None:
++        primary: BaseException | None = None
+         try:
+-            if self._closed:
+-                return
+-            await _rollback_preserving(
+-                switcher=self._switcher,
+-                temp=self._temp,
+-                states=self._states,
+-                primary=PermissionError("restore_stage_aborted"),
+-            )
++            if not self._closed:
++                await _rollback_preserving(
++                    switcher=self._switcher,
++                    temp=self._temp,
++                    states=self._states,
++                    primary=PermissionError("restore_stage_aborted"),
++                )
++        except BaseException as error:
++            primary = error
+         finally:
+-            _delete_staging_inventory_for_temp(self._temp)
+-            self._release_recovery_lock()
++            primary = await self._finish_cleanup(primary, completed_import=False)
++        if primary is not None:
++            raise primary.with_traceback(primary.__traceback__)
++
++    async def _finish_cleanup(
++        self, primary: BaseException | None, *, completed_import: bool
++    ) -> BaseException | None:
++        cleanups: tuple[Callable[[], None], ...] = (
++            lambda: _delete_staging_inventory_for_temp(self._temp),
++            self._release_recovery_lock,
++        )
++        for cleanup in cleanups:
++            try:
++                cleanup()
++            except BaseException as error:
++                if primary is None:
++                    primary = error
++                    if completed_import:
++                        await self._record_pending_preserving(primary)
++                else:
++                    _note_recovery_cleanup(primary, error)
++        return primary
+ 
+     def _release_recovery_lock(self) -> None:
+         if self._closed:
+--- .superpowers/sdd/fresh-mac-restore-review-fix-before/tests/integration/data_lifecycle/test_fresh_mac_restore_continuity.py	2026-09-24 03:19:13
++++ tests/integration/data_lifecycle/test_fresh_mac_restore_continuity.py	2026-09-24 03:21:02
+@@ -669,3 +669,64 @@
+     assert _assert_import(provider, target)[0] == "closed_restore"
+     assert not inventory.exists()
+     lock.acquire().release()
++
++
++@pytest.mark.asyncio
++@pytest.mark.parametrize("body_fails,release_fails", [(False, False), (False, True), (True, True)])
++async def test_fresh_abort_inventory_failure_releases_recovery_lock(
++    tmp_path, monkeypatch, body_fails, release_fails
++):
++    staged, switcher, provider, states, target, inventory, lock = await _pipeline(tmp_path)
++    inventory_error = OSError("inventory unlink denied before deletion")
++    body_error = RuntimeError("abort body failed after staged rollback")
++    primary = body_error if body_fails else inventory_error
++    primary.__notes__ = ()
++    release_error = RuntimeError("distinct recovery release diagnostic")
++    observed = []
++    real_delete = recovery_module._delete_staging_inventory_for_temp
++    real_release = staged._recovery_lock_lease.release
++    real_rollback = recovery_module._rollback_preserving
++
++    def fail_delete(temp):
++        assert temp is staged._temp
++        assert inventory.exists()
++        observed.append("inventory")
++        raise inventory_error
++
++    def release():
++        observed.append("release")
++        real_release()
++        if release_fails:
++            raise release_error
++
++    async def rollback(**kwargs):
++        await real_rollback(**kwargs)
++        if body_fails:
++            raise body_error
++
++    monkeypatch.setattr(recovery_module, "_delete_staging_inventory_for_temp", fail_delete)
++    monkeypatch.setattr(staged._recovery_lock_lease, "release", release)
++    monkeypatch.setattr(recovery_module, "_rollback_preserving", rollback)
++    try:
++        with pytest.raises(BaseException) as caught:
++            await staged.abort()
++        assert caught.value is primary
++        assert primary.__notes__ == ()
++        assert observed == ["inventory", "release"]
++        assert staged._closed
++        # Keep the staged object alive: release must not depend on its destructor.
++        lock.acquire().release()
++        assert inventory.exists()
++        assert not target.exists() and not switcher._journal_path.exists()
++        assert states.records[-1].phase == "rolled_back"
++        assert states.records[-1].primary_error == "restore_stage_aborted"
++        assert not provider._values
++        # An already closed abort retains the existing single-release behavior.
++        monkeypatch.setattr(recovery_module, "_delete_staging_inventory_for_temp", real_delete)
++        await staged.abort()
++        assert observed == ["inventory", "release"]
++        assert not inventory.exists()
++    finally:
++        # Physical fixture cleanup also runs on the defective baseline.
++        real_release()
++        real_delete(staged._temp)

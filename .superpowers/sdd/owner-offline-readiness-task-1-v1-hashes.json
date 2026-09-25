@@ -1,0 +1,14 @@
+[
+  {
+    "path": "apps/core/src/tuntun_core/offline/local_asr.py",
+    "sha256": "ed30c2e36b05e8fa94b99f8dc77859cefe1c0d8126570b1b52fe340d8fd8e4b4"
+  },
+  {
+    "path": "tests/unit/offline/test_local_asr_defensive.py",
+    "sha256": "fd1d2b33f14918bc1782c418f5b36c0b44507cbe67c79a121d8a4b68aa372875"
+  },
+  {
+    "path": "tests/unit/offline/test_local_asr_readiness.py",
+    "sha256": "4a5e7a43da6d2d88edfb967b35ee9c7df95fc55304629c9aac945ad0b2daea1d"
+  }
+]

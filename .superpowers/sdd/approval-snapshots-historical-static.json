@@ -1,0 +1,23 @@
+{
+  "initial": {
+    "chunk_id": "e9d356",
+    "ast": "passed; snapshot0b49547b",
+    "ruff": "F401 legacy _seed_owner_authority import newly unused; removed only unusedimport; originalsharedhelper unchanged"
+  },
+  "final": [
+    {
+      "chunk_id": "e63c6d",
+      "wall_time_seconds": 0.211744875,
+      "exit_code": 0,
+      "original_token_count": 84,
+      "output": "{\"original_test_bodies_normalized_exact\": true, \"callback_counts\": [2, 2, 2, 2, 2, 1], \"assert_counts\": [7, 2, 3, 3, 5, 5], \"read_counts\": [2, 2, 2, 2, 2, 1], \"helper_drafts_and_staging_exact\": true, \"unchanged_nonimport_nodes\": 38, \"new_cases\": 10, \"target_sha256\": \"205f234e11361bf340e09518b07425d279fb2d98ae149b917b3bd386828618d5\"}\n"
+    },
+    {
+      "chunk_id": "15d9aa",
+      "wall_time_seconds": 0.157153417,
+      "exit_code": 0,
+      "original_token_count": 11,
+      "output": "All checks passed!\n1 file already formatted\n"
+    }
+  ]
+}

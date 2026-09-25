@@ -1,0 +1,10 @@
+[
+  {
+    "path": "apps/core/src/tuntun_core/adapters/reachy/ssh_ptt.py",
+    "sha256": "057b6f5640071a7967e16f15f151e22361fb975b89b8f9bb5ae4ef3ccae3d45a"
+  },
+  {
+    "path": "tests/unit/poc/test_ssh_ptt.py",
+    "sha256": "23c1b841d24e49d4ba8e3679dab4f679b3ae888df07f1de6ea1b64d8e69af273"
+  }
+]

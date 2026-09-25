@@ -1,0 +1,460 @@
+--- apps/core/src/tuntun_core/adapters/sqlcipher/search_status_repository.py.reviewed-v1
++++ apps/core/src/tuntun_core/adapters/sqlcipher/search_status_repository.py
+@@ -2,13 +2,13 @@
+ 
+ from __future__ import annotations
+ 
+-from collections.abc import Iterator
++from collections.abc import Iterator, Sequence
+ from dataclasses import dataclass
+ from datetime import UTC, datetime
+ from typing import Any, Literal, Protocol, cast, get_args
+ from uuid import UUID
+ 
+-from sqlalchemy.engine import CursorResult, RowMapping
++from sqlalchemy.engine import Row, RowMapping
+ from sqlalchemy.exc import SQLAlchemyError
+ from tuntun_contracts.budget import MAX_CHARGE_MICROS_SGD
+ from tuntun_contracts.search import SearchRouteAuthorization
+@@ -131,15 +131,44 @@
+     return _time(result, now)
+ 
+ 
+-def _read(
++def _read_one(
+     uow: UnitOfWorkProtocol, sql: str, parameters: tuple[object, ...] = ()
+-) -> CursorResult[Any]:
++) -> Row[Any] | None:
++    # A live CursorResult can fail while fetching, after execute has succeeded.
++    # Keep each complete read inside this boundary; installer writes stay direct.
+     try:
+-        return uow.exec_driver_sql(sql, parameters)
++        return uow.exec_driver_sql(sql, parameters).fetchone()
+     except SQLAlchemyError:
+         raise SearchStatusSourceUnavailable("accounting_unavailable") from None
+ 
+ 
++def _read_many(
++    uow: UnitOfWorkProtocol, sql: str, parameters: tuple[object, ...] = ()
++) -> Sequence[Row[Any]]:
++    try:
++        return uow.exec_driver_sql(sql, parameters).fetchall()
++    except SQLAlchemyError:
++        raise SearchStatusSourceUnavailable("accounting_unavailable") from None
++
++
++def _read_mapping(
++    uow: UnitOfWorkProtocol, sql: str, parameters: tuple[object, ...] = ()
++) -> RowMapping | None:
++    try:
++        return uow.exec_driver_sql(sql, parameters).mappings().first()
++    except SQLAlchemyError:
++        raise SearchStatusSourceUnavailable("accounting_unavailable") from None
++
++
++def _read_mappings(
++    uow: UnitOfWorkProtocol, sql: str, parameters: tuple[object, ...] = ()
++) -> Sequence[RowMapping]:
++    try:
++        return uow.exec_driver_sql(sql, parameters).mappings().all()
++    except SQLAlchemyError:
++        raise SearchStatusSourceUnavailable("accounting_unavailable") from None
++
++
+ @dataclass(frozen=True, slots=True)
+ class _StatusRow:
+     household_id: UUID
+@@ -234,7 +263,7 @@
+                 "search_status_household",
+             ):
+                 _require(
+-                    _read(uow, f"SELECT 1 FROM {table} LIMIT 1").fetchone() is None,
++                    _read_one(uow, f"SELECT 1 FROM {table} LIMIT 1") is None,
+                     "coverage_mismatch",
+                 )
+         route_count = receipt_count = 0
+@@ -303,15 +332,11 @@
+         cursor: bytes | None = None
+         while True:
+             predicate = "" if cursor is None else "WHERE route_authorization_id>? "
+-            rows = (
+-                _read(
+-                    uow,
+-                    "SELECT * FROM search_status_route_index "
+-                    f"{predicate}ORDER BY route_authorization_id LIMIT 256",
+-                    () if cursor is None else (cursor,),
+-                )
+-                .mappings()
+-                .all()
++            rows = _read_mappings(
++                uow,
++                "SELECT * FROM search_status_route_index "
++                f"{predicate}ORDER BY route_authorization_id LIMIT 256",
++                () if cursor is None else (cursor,),
+             )
+             if not rows:
+                 break
+@@ -342,12 +367,12 @@
+                 cursor = None
+                 while True:
+                     predicate = "" if cursor is None else "WHERE household_id>? "
+-                    household_rows = _read(
++                    household_rows = _read_many(
+                         uow,
+                         f"SELECT household_id FROM {table} {predicate}"
+                         "ORDER BY household_id LIMIT 256",
+                         () if cursor is None else (cursor,),
+-                    ).fetchall()
++                    )
+                     if not household_rows:
+                         break
+                     for (raw_id,) in household_rows:
+@@ -365,15 +390,11 @@
+         now = self._now()
+         self._coverage(uow)
+         watermark, current = self._household(uow, household_id, now)
+-        raw = (
+-            _read(
+-                uow,
+-                "SELECT * FROM search_status_route_index WHERE household_id=? "
+-                "AND ordering_kind='admission_sequence' ORDER BY admission_sequence DESC LIMIT 1",
+-                (household_id.bytes,),
+-            )
+-            .mappings()
+-            .first()
++        raw = _read_mapping(
++            uow,
++            "SELECT * FROM search_status_route_index WHERE household_id=? "
++            "AND ordering_kind='admission_sequence' ORDER BY admission_sequence DESC LIMIT 1",
++            (household_id.bytes,),
+         )
+         retained = None if raw is None else _status_row(raw, now, current=False)
+         if retained is not None:
+@@ -396,26 +417,22 @@
+             ):
+                 selected = retained
+         if selected is None:
+-            raw = (
+-                _read(
+-                    uow,
+-                    "SELECT * FROM search_status_route_index WHERE household_id=? "
+-                    "AND ordering_kind='legacy_issue_time' "
+-                    "ORDER BY issued_at DESC,route_authorization_id DESC LIMIT 1",
+-                    (household_id.bytes,),
+-                )
+-                .mappings()
+-                .first()
++            raw = _read_mapping(
++                uow,
++                "SELECT * FROM search_status_route_index WHERE household_id=? "
++                "AND ordering_kind='legacy_issue_time' "
++                "ORDER BY issued_at DESC,route_authorization_id DESC LIMIT 1",
++                (household_id.bytes,),
+             )
+             if raw is not None:
+                 selected = _status_row(raw, now, current=False)
+         if selected is None:
+             _require(
+-                _read(
++                _read_one(
+                     uow,
+                     "SELECT 1 FROM search_status_route_index WHERE household_id=? LIMIT 1",
+                     (household_id.bytes,),
+-                ).fetchone()
++                )
+                 is None,
+                 "coverage_mismatch",
+             )
+@@ -437,7 +454,7 @@
+ 
+     @staticmethod
+     def _coverage(uow: UnitOfWorkProtocol, *, allow_incomplete: bool = False) -> str:
+-        rows = _read(uow, "SELECT * FROM search_status_coverage LIMIT 2").mappings().all()
++        rows = _read_mappings(uow, "SELECT * FROM search_status_coverage LIMIT 2")
+         _require(bool(rows), "coverage_missing")
+         _require(len(rows) == 1, "coverage_mismatch")
+         row = rows[0]
+@@ -467,12 +484,12 @@
+         while True:
+             # Only the two fixed private prefixes reach this SQL; GLOB includes
+             # malformed suffixes, which canonical full-key validation must see.
+-            rows = _read(
++            rows = _read_many(
+                 uow,
+                 f"SELECT key,value_json FROM runtime_settings WHERE key GLOB '{prefix}*' "
+                 "AND key>? ORDER BY key COLLATE BINARY LIMIT 256",
+                 (cursor,),
+-            ).fetchall()
++            )
+             if not rows:
+                 return
+             for key, raw in rows:
+@@ -504,7 +521,7 @@
+         self, uow: UnitOfWorkProtocol, route_id: UUID, now: datetime
+     ) -> SearchRouteAuthorization:
+         key = f"{_ROUTE_PREFIX}{route_id}"
+-        row = _read(uow, "SELECT value_json FROM runtime_settings WHERE key=?", (key,)).fetchone()
++        row = _read_one(uow, "SELECT value_json FROM runtime_settings WHERE key=?", (key,))
+         _require(row is not None, "source_missing")
+         assert row is not None
+         return self._parse_route(key, row[0], now)
+@@ -528,14 +545,10 @@
+ 
+     @staticmethod
+     def _index(uow: UnitOfWorkProtocol, route_id: UUID, now: datetime) -> _StatusRow | None:
+-        raw = (
+-            _read(
+-                uow,
+-                "SELECT * FROM search_status_route_index WHERE route_authorization_id=?",
+-                (route_id.bytes,),
+-            )
+-            .mappings()
+-            .first()
++        raw = _read_mapping(
++            uow,
++            "SELECT * FROM search_status_route_index WHERE route_authorization_id=?",
++            (route_id.bytes,),
+         )
+         return None if raw is None else _status_row(raw, now, current=False)
+ 
+@@ -570,23 +583,15 @@
+     def _household(
+         self, uow: UnitOfWorkProtocol, household_id: UUID, now: datetime
+     ) -> tuple[int | None, _StatusRow | None]:
+-        pointer = (
+-            _read(
+-                uow,
+-                "SELECT * FROM search_status_household WHERE household_id=?",
+-                (household_id.bytes,),
+-            )
+-            .mappings()
+-            .first()
++        pointer = _read_mapping(
++            uow,
++            "SELECT * FROM search_status_household WHERE household_id=?",
++            (household_id.bytes,),
+         )
+-        raw = (
+-            _read(
+-                uow,
+-                "SELECT * FROM search_status_current WHERE household_id=?",
+-                (household_id.bytes,),
+-            )
+-            .mappings()
+-            .first()
++        raw = _read_mapping(
++            uow,
++            "SELECT * FROM search_status_current WHERE household_id=?",
++            (household_id.bytes,),
+         )
+         if pointer is None:
+             _require(raw is None, "coverage_mismatch")
+@@ -614,11 +619,11 @@
+             self._match_route(indexed, self._route(uow, current.route_id, now))
+         else:
+             _require(
+-                _read(
++                _read_one(
+                     uow,
+                     "SELECT 1 FROM search_status_route_index WHERE operation_id=? LIMIT 1",
+                     (operation.bytes,),
+-                ).fetchone()
++                )
+                 is None,
+                 "coverage_mismatch",
+             )
+@@ -641,12 +646,12 @@
+                 # A summary is replaceable only after source-backed terminal
+                 # completion. Active retained metadata cannot lose its owner.
+                 _require(row.phase in _TERMINAL, "coverage_mismatch")
+-            other = _read(
++            other = _read_one(
+                 uow,
+                 "SELECT household_id,admission_sequence FROM search_status_current "
+                 "WHERE operation_id=?",
+                 (row.key.operation_id.bytes,),
+-            ).fetchone()
++            )
+             if other is not None:
+                 _require(
+                     (_blob(other[0]), _integer(other[1], 1))
+@@ -771,11 +776,11 @@
+                 uow, row.reservation_id, row.household_id, row.turn_id, route, now
+             )
+         )
+-        raw_receipt = _read(
++        raw_receipt = _read_one(
+             uow,
+             "SELECT value_json FROM runtime_settings WHERE key=?",
+             (f"{_RECEIPT_PREFIX}{row.turn_id}",),
+-        ).fetchone()
++        )
+         _require((raw_receipt is None) == (row.receipt_id is None), "source_binding")
+         receipt = None
+         if raw_receipt is not None:
+--- tests/integration/search/test_search_status_persistence.py.reviewed-v1
++++ tests/integration/search/test_search_status_persistence.py
+@@ -13,7 +13,7 @@
+ from alembic import command
+ from alembic.config import Config
+ from sqlalchemy import Engine, event
+-from sqlalchemy.exc import DatabaseError
++from sqlalchemy.exc import DatabaseError, OperationalError
+ from tuntun_contracts.base import canonical_mapping_bytes
+ from tuntun_contracts.budget import (
+     BudgetReservationRequest,
+@@ -2077,3 +2077,154 @@
+     async with legacy_database.factory() as uow:
+         await uow.run_sync(corrupt_and_read)
+         await uow.rollback()
++
++
++class _DeferredReadFailure:
++    """Test-only fault after the original result has executed and been consumed."""
++
++    def __init__(self, result, events):
++        self.result = result
++        self.events = events
++
++    def mappings(self):
++        return _DeferredReadFailure(self.result.mappings(), self.events)
++
++    def _fail(self, method):
++        self.events.append(method)
++        raise OperationalError(
++            "synthetic private read statement",
++            ("synthetic private parameter",),
++            RuntimeError("synthetic deferred fetch failure"),
++        )
++
++    def all(self):
++        assert self.result.all()
++        self._fail("all")
++
++    def first(self):
++        assert self.result.first() is not None
++        self._fail("first")
++
++    def fetchone(self):
++        assert self.result.fetchone() is not None
++        self._fail("fetchone")
++
++    def fetchall(self):
++        assert self.result.fetchall()
++        self._fail("fetchall")
++
++
++@pytest.mark.asyncio
++@pytest.mark.parametrize(
++    ("target", "method"),
++    [("coverage", "all"), ("route", "fetchone"), ("index", "first")],
++)
++async def test_deferred_read_failure_is_closed_after_successful_execute(
++    installed_source, legacy_database, monkeypatch, target, method
++):
++    chain, repository = installed_source
++    before = await _coverage_integrity_snapshot(legacy_database)
++    events = []
++
++    def read_with_fault(db):
++        original_execute = db.exec_driver_sql
++
++        def execute(statement, parameters=()):
++            result = original_execute(statement, parameters)
++            matched = (
++                (
++                    target == "coverage"
++                    and statement == "SELECT * FROM search_status_coverage LIMIT 2"
++                )
++                or (
++                    target == "route"
++                    and statement == "SELECT value_json FROM runtime_settings WHERE key=?"
++                    and parameters
++                    == (f"search.route.authorization.{chain.spec.route_authorization_id}",)
++                )
++                or (
++                    target == "index"
++                    and "ordering_kind='legacy_issue_time'" in statement
++                    and statement.startswith("SELECT * FROM search_status_route_index")
++                )
++            )
++            if matched:
++                events.append("executed")
++                return _DeferredReadFailure(result, events)
++            return result
++
++        # Keep the actual original UoW and connection; only one real result's
++        # consumption is faulted, after the original execute has succeeded.
++        with monkeypatch.context() as patch:
++            patch.setattr(db, "exec_driver_sql", execute)
++            repository.select_in_uow(db, household_id=chain.spec.household_id)
++
++    with pytest.raises(SearchStatusSourceUnavailable) as unavailable:
++        async with legacy_database.factory() as uow:
++            await uow.run_sync(read_with_fault)
++    _assert_reason(unavailable, "accounting_unavailable")
++    assert str(unavailable.value) == "accounting_unavailable"
++    assert unavailable.value.__cause__ is None
++    assert events == ["executed", method]
++    assert await _coverage_integrity_snapshot(legacy_database) == before
++
++
++@pytest.mark.asyncio
++async def test_deferred_installer_page_failure_rolls_back_tentative_route_index(
++    legacy_database, route_clock, catalog, provider_reviews, budget_evidence, monkeypatch
++):
++    await _create_legacy_sources(
++        database=legacy_database,
++        route_clock=route_clock,
++        catalog=catalog,
++        provider_reviews=provider_reviews,
++        budget_evidence=budget_evidence,
++        specs=(
++            _spec(
++                1,
++                household_id=UUID(int=2901),
++                subject_id=UUID(int=2902),
++                issued_at=_BASE_TIME,
++                receipt_outcome="answered_with_citations",
++            ),
++        ),
++    )
++    await legacy_database.migrate_to_head()
++    repository = _repository(budget_evidence, route_clock)
++    before = await _coverage_integrity_snapshot(legacy_database)
++    events = []
++
++    def install_with_fault(db):
++        original_execute = db.exec_driver_sql
++
++        def execute(statement, parameters=()):
++            result = original_execute(statement, parameters)
++            if "key GLOB 'search.receipt.*'" in statement:
++                _assert_bounded_keyset_query(LegacyPageQuery("receipt", statement, parameters))
++                assert parameters == ("",)
++                assert (
++                    original_execute("SELECT COUNT(*) FROM search_status_route_index").scalar_one()
++                    == 1
++                )
++                assert (
++                    original_execute("SELECT state FROM search_status_coverage").scalar_one()
++                    == "incomplete"
++                )
++                events.append("executed_after_tentative_index")
++                return _DeferredReadFailure(result, events)
++            return result
++
++        with monkeypatch.context() as patch:
++            patch.setattr(db, "exec_driver_sql", execute)
++            repository.install_legacy_index_in_uow(db)
++
++    with pytest.raises(SearchStatusSourceUnavailable) as unavailable:
++        async with legacy_database.factory() as uow:
++            await uow.run_sync(install_with_fault)
++            await uow.commit()
++    _assert_reason(unavailable, "accounting_unavailable")
++    assert str(unavailable.value) == "accounting_unavailable"
++    assert unavailable.value.__cause__ is None
++    assert events == ["executed_after_tentative_index", "fetchall"]
++    assert await _coverage_integrity_snapshot(legacy_database) == before
++    assert await _coverage_and_index_count(legacy_database) == ("incomplete", 0)

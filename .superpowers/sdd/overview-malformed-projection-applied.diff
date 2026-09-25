@@ -1,0 +1,110 @@
+--- /private/tmp/tuntun-overview-malformed-projection.8pspCm/before.py	2026-09-25 05:53:47
++++ tests/integration/storage/test_owner_overview_snapshots.py	2026-09-25 05:57:23
+@@ -1153,11 +1153,12 @@
+     assert overview_snapshot_from_data(elapsed).pending_operation_count == 0
+ 
+ 
++@pytest.mark.parametrize("lockout_case", ["identity_base"], indirect=True)
+ async def test_corrupt_subject_metadata_fails_closed_and_restores_constraints(
+-    metadata_runtime,
++    persona_metadata_runtime: Any,
+ ) -> None:
+-    rt = metadata_runtime
+-    with rt.engine.connect() as connection:
++    rt = persona_metadata_runtime
++    with owner_sync_connection(rt.base.custody) as connection:
+         connection.exec_driver_sql("PRAGMA ignore_check_constraints=ON")
+         try:
+             connection.exec_driver_sql("UPDATE subjects SET active=2 WHERE id=?", (str(rt.owner),))
+@@ -1168,6 +1169,7 @@
+             connection.exec_driver_sql("PRAGMA ignore_check_constraints=OFF")
+ 
+ 
++@pytest.mark.parametrize("lockout_case", ["identity_base"], indirect=True)
+ @pytest.mark.parametrize(
+     ("field", "value"),
+     [
+@@ -1180,11 +1182,12 @@
+     ],
+ )
+ async def test_subject_projection_rejects_malformed_metadata(
+-    metadata_runtime, field: str, value: object
++    persona_metadata_runtime: Any, field: str, value: object
+ ) -> None:
+-    rt = metadata_runtime
+-    with rt.engine.connect() as connection:
+-        row = dict(
++    rt = persona_metadata_runtime
++
++    def read_row(connection: Any) -> dict[str, object]:
++        return dict(
+             connection.exec_driver_sql(
+                 "SELECT id,household_id,profile_class,active,revoked_at,created_at,updated_at "
+                 "FROM subjects WHERE id=?",
+@@ -1193,11 +1196,17 @@
+             .mappings()
+             .one()
+         )
+-    row[field] = value
+-    with pytest.raises(ValueError):
+-        snapshots._subject(row, rt.household, rt.clock.now())
+ 
++    async def exercise() -> None:
++        row = await _canonical_sql(rt.factory, read_row)
++        row[field] = value
++        with pytest.raises(ValueError):
++            snapshots._subject(row, rt.household, rt.clock.now())
+ 
++    await _canonical_await(rt.factory, exercise())
++
++
++@pytest.mark.parametrize("lockout_case", ["identity_base"], indirect=True)
+ @pytest.mark.parametrize(
+     ("field", "value"),
+     [
+@@ -1214,26 +1223,34 @@
+     ],
+ )
+ async def test_operation_projection_rejects_broken_bindings_and_state(
+-    metadata_runtime, field: str, value: object
++    persona_metadata_runtime: Any, field: str, value: object
+ ) -> None:
+-    rt = metadata_runtime
+-    rt.factory.register_repository_facades(action_repository_facades())
+-    async with rt.factory() as uow:
+-        await _prepared_pair(rt, uow, 1)
+-        await uow.commit()
+-    with rt.engine.connect() as connection:
+-        row = dict(
++    rt = persona_metadata_runtime
++
++    def read_row(connection: Any) -> dict[str, object]:
++        return dict(
+             connection.exec_driver_sql(
+                 snapshots._OPERATION_QUERY, (str(rt.household), str(rt.household))
+             )
+             .mappings()
+             .one()
+         )
+-    row[field] = value
+-    with pytest.raises(ValueError):
+-        snapshots._operation_expiry(row, rt.household, rt.clock.now())
+ 
++    async def exercise() -> None:
++        async with owner_original(rt.factory) as uow:
++            uow.action_proposals = action_repository_facades()["action_proposals"].bind(uow)
++            await _prepared_pair(rt, uow, 1)
++            await uow.commit()
++        assert uow.transaction_outcome.state == "committed"
++        assert uow.transaction_outcome.exit_complete and uow.terminal_release_complete
++        row = await _canonical_sql(rt.factory, read_row)
++        row[field] = value
++        with pytest.raises(ValueError):
++            snapshots._operation_expiry(row, rt.household, rt.clock.now())
+ 
++    await _canonical_await(rt.factory, exercise())
++
++
+ async def test_snapshot_data_reconstruction_is_strict() -> None:
+     subject_id = uuid4()
+     expected = OverviewSnapshot((OverviewSubject(subject_id, ProfileClass.OWNER, True),), 0, None)

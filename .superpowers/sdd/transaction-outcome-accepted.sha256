@@ -1,0 +1,4 @@
+58b4dec526db40eee402939b82fdaed20e0e84981872b9726fc7f70776872518  apps/core/src/tuntun_core/services/transactions/protocols.py
+1280ff9480dd838fd84d77c179d1556254c12d7f2fdccfebe7d483d3219045cb  apps/core/src/tuntun_core/adapters/sqlcipher/unit_of_work.py
+abd65d2e5e3f08169923e4fe3d96ff1193abf6a59490a037e6240d69795d0968  apps/core/src/tuntun_core/adapters/sqlcipher/async_unit_of_work.py
+010aa71ef4f3655db875b5b76790200bbcc534d3e6f42f6a3d0709b0d6ba540a  tests/integration/storage/test_transaction_outcomes.py

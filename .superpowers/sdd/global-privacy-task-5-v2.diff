@@ -1,0 +1,1244 @@
+# Global Privacy Task 5 — review package v2
+
+Uncommitted task-scoped diff against preserved exact pre-task files or /dev/null. HEAD/base f779ee813929fdcf142d4adc681d2704c83f3a09 unchanged; no commits. V2 includes the single formatting correction after root check; no semantic change from v1.
+
+
+## apps/core/src/tuntun_core/bootstrap/container.py
+
+diff --git a/.superpowers/sdd/global-privacy-before/apps/core/src/tuntun_core/bootstrap/container.py b/apps/core/src/tuntun_core/bootstrap/container.py
+index 52f8125..8d2e7e8 100644
+--- a/.superpowers/sdd/global-privacy-before/apps/core/src/tuntun_core/bootstrap/container.py
++++ b/apps/core/src/tuntun_core/bootstrap/container.py
+@@ -152,50 +152,53 @@ from tuntun_core.offline.confirmation import OfflineConfirmationAdapter
+ from tuntun_core.offline.local_asr import (
+     LocalAsrDecoder,
+     LocalAsrRecognizer,
+     ModelRegistryPort,
+     VoskZipLocalAsrDecoder,
+ )
+ from tuntun_core.offline.readiness import OfflineAsrStatusLifecycle
+ from tuntun_core.services.actions.parameter_binding import (
+     ActionBindingVerifier,
+     ActionParameterBindingVerifier,
+ )
+ from tuntun_core.services.audit.ledger import AsyncAuditLedger, AuditLedger
+ from tuntun_core.services.auth.local import (
+     ActionAuthoritySubjectRevocationHandler,
+     LocalAuthenticationService,
+ )
+ from tuntun_core.services.auth.prepared_expiry import (
+     ExpiredPreparedMutationReconciler,
+     PreparedExpiryUnitOfWorkFactoryPort,
+ )
+ from tuntun_core.services.auth.recovery import AuditPort as RecoveryAuditPort
+ from tuntun_core.services.auth.recovery import RecoveryService
+ from tuntun_core.services.budget.catalog import PriceCatalog
+ from tuntun_core.services.budget.evidence import BudgetEvidenceService
+ from tuntun_core.services.budget.guard import BudgetGuard
++from tuntun_core.services.budget.privacy_reconciliation import (
++    PrivacyBudgetReconciliationAdapter,
++)
+ from tuntun_core.services.budget.reconciler import ExpiredBudgetReconciler
+ from tuntun_core.services.context_builder import ContextBuilder
+ from tuntun_core.services.data_lifecycle.recovery import (
+     DataLifecycleStartupReconciler,
+     KeychainRecoveryStager,
+     KeychainRestoreSwitcher,
+ )
+ from tuntun_core.services.identity.capability_state import (
+     CAPABILITY_FACADE_NAMES as _CAPABILITY_FACADE_NAMES,
+ )
+ from tuntun_core.services.identity.capability_state import (
+     CAPABILITY_SCHEMA_NAMES as _CAPABILITY_SCHEMA_NAMES,
+ )
+ from tuntun_core.services.identity.capability_state import (
+     PRECREATED_CAPABILITY_SCHEMA_FAMILIES as _PRECREATED_CAPABILITY_SCHEMA_FAMILIES,
+ )
+ from tuntun_core.services.identity.capability_state import (
+     SEARCH_FEATURE_HEAD,
+     SEARCH_VERSION_TABLE,
+     require_capability_schema_and_facade_absent,
+ )
+ from tuntun_core.services.identity.consent import (
+     CloudRouteConsentRevocationHandler,
+     ConsentRevocationCascade,
+     ConsentService,
+@@ -249,51 +252,55 @@ from tuntun_core.services.identity.subject_revocation_handlers import (
+     SearchAuthorityRevocationHandler,
+     _OnceHandler,
+ )
+ from tuntun_core.services.identity.subject_revocation_handlers import (
+     ClockPort as RevocationHandlerClockPort,
+ )
+ from tuntun_core.services.identity.subject_revocation_processor import SubjectRevocationProcessor
+ from tuntun_core.services.models.registry import ModelRegistry
+ from tuntun_core.services.persona_builder import PersonaBuilder
+ from tuntun_core.services.personalized_turn_context import (
+     ActiveSessionContext,
+     IdentityContextPort,
+     PersonalizedTurnContextProvider,
+     ProfileProjectionPort,
+     ProviderTurnContext,
+     SessionLanguageRegistry,
+ )
+ from tuntun_core.services.policy.action_registry import ActionRegistry
+ from tuntun_core.services.policy.engine import PolicyEngine
+ from tuntun_core.services.privacy.authority_store import PrivacyAuthorityStore
+ from tuntun_core.services.privacy.component_reconciliation import (
+     ACK_NAMES,
+     PrivacyComponentReconciler,
+ )
+ from tuntun_core.services.privacy.operation_lifetime import PrivacyOperationTracker
++from tuntun_core.services.privacy.reconciliation_boundary import PrivacyReconciliationBoundary
+ from tuntun_core.services.privacy.route_receipts import PrivacyRouteReceiptRepository
++from tuntun_core.services.privacy.transport_reconciliation import (
++    PrivacyTransportReconciliationAdapter,
++)
+ from tuntun_core.services.providers.attempts import (
+     AttemptRunner,
+     AttemptTemplate,
+     TransientProviderError,
+ )
+ from tuntun_core.services.providers.call_repository import ProviderCallRepository
+ from tuntun_core.services.providers.consent_guard import ConsentEvidenceService, ConsentHmacVerifier
+ from tuntun_core.services.providers.defaults import (
+     ProviderDefaultsDocumentV1,
+     load_provider_defaults,
+ )
+ from tuntun_core.services.providers.evaluation_gate import (
+     DerivedQwenFallbackGateStateStore,
+     QwenActivationGate,
+     SqlQwenFallbackEligibilityStore,
+ )
+ from tuntun_core.services.providers.fallback import (
+     GatewayBackedReasoningClient,
+     ProductionReasoningTemplateFactory,
+     SqlProviderRouteClaimStore,
+ )
+ from tuntun_core.services.providers.gateway import ProviderGateway
+ from tuntun_core.services.providers.qwen_activation import (
+     SqlQwenActivationStore,
+     VerifiedQwenActivationMaterial,
+@@ -2240,52 +2247,50 @@ class ProductionContainer:
+         *,
+         reachy: Any,
+         sqlcipher_uow_factory: AsyncUnitOfWorkFactory,
+         timer_prompt_player: FixedPromptPlayerPort,
+         task1_identity_key_provider: Task1IdentityKeyProviderPort,
+         clock: ClockPort,
+         price_catalog: PriceCatalog,
+         budget_evidence: BudgetEvidenceService,
+         provider_defaults_path: Path,
+         task1_capability_stage: CapabilityStagePort | None = None,
+         task1_search_feature_state: Literal["absent", "present"] = "absent",
+         reachy_endpoint: Any | None = None,
+         reachy_tls_context: object | None = None,
+         reachy_device_registry: Any | None = None,
+         reachy_pairing_keys: Any | None = None,
+         reachy_duplex_state: Any | None = None,
+         reachy_handler: Any | None = None,
+         reachy_time_issuer: Any | None = None,
+         reachy_serve_factory: Any | None = None,
+         reachy_client_certificate_verifier: Any | None = None,
+         reachy_session_ready_timeout: float = 2.0,
+         timer_tick_seconds: float = 1.0,
+         privacy_post_response_enabled: bool = False,
+         privacy_process_epoch: UUID | None = None,
+         privacy_component_ports: Mapping[str, object] | None = None,
+-        privacy_transport_reconciler: object | None = None,
+-        privacy_budget_reconciler: object | None = None,
+         privacy_audit_appender: object | None = None,
+     ) -> ProductionContainer:
+         application_paths = ApplicationPaths.create()
+         configured_state_root = application_paths.data
+         if type(application_paths) is not ApplicationPaths:
+             raise TypeError("production_application_paths_required")
+         application_paths.revalidate()
+         if not configured_state_root.is_absolute():
+             raise ValueError("production_state_root_requires_absolute_path")
+         if configured_state_root != application_paths.data:
+             raise ValueError("production_state_root_application_paths_mismatch")
+         provider_defaults = load_provider_defaults(provider_defaults_path)
+         lease = CoreProcessLease.acquire(
+             configured_state_root / "core-process.lock",
+         )
+         try:
+             required_reachy_transport_parts = (
+                 reachy_endpoint,
+                 reachy_tls_context,
+                 reachy_device_registry,
+                 reachy_pairing_keys,
+                 reachy_duplex_state,
+                 reachy_handler,
+                 reachy_time_issuer,
+             )
+@@ -2471,60 +2476,50 @@ class ProductionContainer:
+                 restore_stager=KeychainRecoveryStager(
+                     secret_provider=secrets,
+                     staging_inventory_path=configured_state_root / _RECOVERY_STAGING_INVENTORY_NAME,
+                 ),
+                 profile_deletions=lifecycle_provider.profile_deletions,
+                 action_results=action_memory.action_results,
+             )
+             startup_recovery = StartupTurnRecovery(
+                 reachy_runtime,
+                 reconciler,
+                 sqlcipher_uow_factory,
+                 clock,
+                 lease,
+                 data_lifecycle_reconciler=data_lifecycle_reconciler,
+             )
+             resilience = replace(
+                 resilience,
+                 restart_recovery=startup_recovery.restart_recovery,
+             )
+             core.resilience = resilience
+             lifecycle = BudgetReconciliationSupervisor(
+                 reconciler,
+                 startup_recovery,
+                 before_lease_release=identity_lifecycle.stop_prepared_mutations,
+             )
+-            privacy_post_response = cls._build_privacy_post_response_runtime(
+-                enabled=privacy_post_response_enabled,
+-                authority=privacy_authority,
+-                sqlcipher_uow_factory=sqlcipher_uow_factory,
+-                clock=clock,
+-                component_ports=privacy_component_ports,
+-                transport_reconciler=privacy_transport_reconciler,
+-                budget_reconciler=privacy_budget_reconciler,
+-                audit_appender=privacy_audit_appender,
+-            )
+             turn_coordinator = TurnCoordinator(
+                 core.budget_guard,
+                 reachy_runtime,
+                 clock,
+                 privacy_authority=privacy_authority,
+                 operations=operations,
+             )
+             if owns_reachy_transport:
+                 if (
+                     reachy_endpoint is None
+                     or reachy_tls_context is None
+                     or reachy_device_registry is None
+                     or reachy_pairing_keys is None
+                     or reachy_duplex_state is None
+                     or reachy_handler is None
+                     or reachy_time_issuer is None
+                     or reachy_transport_supervisor is None
+                     or current_reachy_session is None
+                     or disconnect_safety is None
+                     or reachy_gateway is None
+                 ):
+                     raise TypeError("production reachy transport composition incomplete")
+                 reachy_stop_input = ReachySignedStopInputPort()
+                 reachy_stop_loop = ReachyStopLoop(
+                     stop_input=reachy_stop_input,
+@@ -2541,50 +2536,60 @@ class ProductionContainer:
+                     event_ingress=ProductionReachySignedEventIngress(
+                         PersistentSequenceStore(sqlcipher_uow_factory),
+                         stop_input=reachy_stop_input,
+                     ),
+                     sessions=current_reachy_session,
+                     readiness=reachy_transport_supervisor,
+                     time_issuer=cast(ReachyTimeIssuer, reachy_time_issuer),
+                     clock=clock,
+                     session_factory=cast(ReachySessionFactory, CoreReachySession),
+                     serve_factory=reachy_serve_factory,
+                     client_certificate_verifier=reachy_client_certificate_verifier,
+                 )
+                 reachy_transport_lifecycle = ProductionReachyLifecycle(
+                     wss_server=reachy_wss_server,
+                     current_session=current_reachy_session,
+                     disconnect_safety=disconnect_safety,
+                     budget_lifecycle=lifecycle,
+                     process_lease=lease,
+                     session_ready_timeout=reachy_session_ready_timeout,
+                     stop_loop=reachy_stop_loop,
+                 )
+             else:
+                 reachy_wss_server = None
+                 reachy_transport_lifecycle = None
+             session_manager = SessionManager(turn_coordinator)
++            privacy_post_response = cls._build_privacy_post_response_runtime(
++                enabled=privacy_post_response_enabled,
++                core=core,
++                sessions=session_manager,
++                coordinator=turn_coordinator,
++                reconciler=reconciler,
++                clock=clock,
++                component_ports=privacy_component_ports,
++                audit_appender=privacy_audit_appender,
++            )
+             install_timer_action_provider(
+                 action_memory.action_provider_registry,
+                 timer_runtime,
+                 action_memory.action_receipts,
+             )
+             install_lifecycle_external_action_provider(
+                 action_memory.action_provider_registry,
+                 lifecycle_provider,
+             )
+             require_lifecycle_external_action_provider_ready(
+                 action_memory.action_provider_registry,
+             )
+             backup_provider = build_backup_external_action_provider(
+                 task1_keys,
+                 receipts=action_memory.action_receipts,
+                 destination_root=configured_state_root / "backups",
+                 async_uow_factory=sqlcipher_uow_factory,
+                 clock=clock,
+                 secret_provider=secrets,
+             )
+             install_backup_external_action_provider(
+                 action_memory.action_provider_registry,
+                 backup_provider,
+             )
+             require_backup_external_action_provider_ready(
+@@ -2925,107 +2930,115 @@ class ProductionContainer:
+                 route_lifecycle=SearchRouteTurnLifecycle(
+                     uow_factory=cast(Any, uow_factory),
+                     revocation_effects=SearchRouteRevocationEffects(
+                         self.task1_identity.search_route_revocation_outbox,
+                     ),
+                     clock=clock.now,
+                 ),
+                 first_pass_wire_body_builder=build_first_pass_wire_body,
+                 commitment_root=commitment_root,
+                 request_commitment_key_id=commitment_key_id,
+             )
+             runtime = ControlledSearchProductionRuntime(
+                 workflow=workflow,
+                 citation_inspection=citation_registries,
+             )
+             self.controlled_search = runtime
+             return runtime
+         except BaseException:
+             self.task1_identity.search_active_tasks.unregister(active_canceller_name)
+             raise
+ 
+     @staticmethod
+     def _build_privacy_post_response_runtime(
+         *,
+         enabled: bool,
+-        authority: Any | None,
+-        sqlcipher_uow_factory: AsyncUnitOfWorkFactory,
++        core: CoreContainer,
++        sessions: SessionManager,
++        coordinator: TurnCoordinator,
++        reconciler: ExpiredBudgetReconciler,
+         clock: ClockPort,
+         component_ports: Mapping[str, object] | None,
+-        transport_reconciler: object | None,
+-        budget_reconciler: object | None,
+         audit_appender: object | None,
+     ) -> PrivacyPostResponseProductionRuntime | None:
+         if not enabled:
+             return None
+-        if authority is None:
+-            raise RuntimeError("privacy_post_response_authority_missing")
+         missing: list[str] = []
+         if component_ports is None:
+             missing.append("privacy_component_ports")
+-        if transport_reconciler is None:
+-            missing.append("privacy_transport_reconciler")
+-        if budget_reconciler is None:
+-            missing.append("privacy_budget_reconciler")
+         if audit_appender is None:
+             missing.append("privacy_audit_appender")
+         if missing:
+             raise RuntimeError(
+                 "privacy_post_response_production_adapters_missing:" + ",".join(missing)
+             )
+         if component_ports is None:
+             raise AssertionError("unreachable")
+         provided = frozenset(component_ports)
+         required = frozenset(ACK_NAMES)
+         if provided != required:
+             raise RuntimeError("privacy_post_response_ack_adapters_incomplete")
+         for name in ACK_NAMES:
+             method = getattr(component_ports[name], "acknowledge_privacy_component", None)
+             if not callable(method) or not inspect.iscoroutinefunction(method):
+                 raise TypeError("privacy_ack_port_must_be_async")
+         from tuntun_core.adapters.sqlcipher.privacy_post_response_job_repository import (
+             PrivacyPostResponseJobRepository,
+         )
+         from tuntun_core.services.privacy.finish_registry import PrivacyFinishRegistry
+         from tuntun_core.services.privacy.supervisor import (
+             CancellationSafePrivacyActivationLock,
+             PrivacySupervisor,
+         )
+ 
++        boundary = PrivacyReconciliationBoundary.from_production_core(
++            core=core,
++            sessions=sessions,
++            coordinator=coordinator,
++            reconciler=reconciler,
++        )
++        authority = boundary.authority
++        transport = PrivacyTransportReconciliationAdapter(boundary)
++        budget = PrivacyBudgetReconciliationAdapter(
++            core.budget_guard,
++            reconciliation_boundary=boundary,
++            reconciler=reconciler,
++        )
+         finish_registry = PrivacyFinishRegistry()
+-        job_repository = PrivacyPostResponseJobRepository(sqlcipher_uow_factory)
++        job_repository = PrivacyPostResponseJobRepository(core.sqlcipher_uow_factory)
+         component_reconciler = PrivacyComponentReconciler(
+             cast(Mapping[Any, Any], component_ports),
+         )
+         worker = PrivacyPostResponseWorker(
+             repository=job_repository,
+             components=component_reconciler,
+-            transport=transport_reconciler,
+-            budget=budget_reconciler,
++            transport=transport,
++            budget=budget,
+             audit=audit_appender,
+             receipt_factory=PrivacyRecoveryReceiptFactory(),
+             clock=_PrivacyRuntimeClock(clock),
++            reconciliation_boundary=boundary,
+             authority=authority,
+         )
+         supervisor = PrivacySupervisor(
+             authority=authority,
+             finish_registry=finish_registry,
+             post_response=worker,
+             components=component_reconciler,
+             activation_lock=CancellationSafePrivacyActivationLock(),
+         )
+         lifecycle = PrivacyPostResponseLifecycle(worker=worker)
+         return PrivacyPostResponseProductionRuntime(
+             authority=authority,
+             finish_registry=finish_registry,
+             job_repository=job_repository,
+             component_reconciler=component_reconciler,
+             worker=worker,
+             supervisor=supervisor,
+             lifecycle=lifecycle,
+         )
+ 
+     async def start(self) -> None:
+         # The process lease and shared storage belong to one lifetime startup.
+         # Reject duplicate/concurrent calls before they can enter owned cleanup.
+         if self._start_claimed or self._stop_requested:
+             raise RuntimeError("production_container_already_started")
+
+
+## packages/testing/src/tuntun_testing/privacy_supervisor_probe.py
+
+diff --git a/.superpowers/sdd/global-privacy-before/packages/testing/src/tuntun_testing/privacy_supervisor_probe.py b/packages/testing/src/tuntun_testing/privacy_supervisor_probe.py
+index 67515d9..5c042e9 100644
+--- a/.superpowers/sdd/global-privacy-before/packages/testing/src/tuntun_testing/privacy_supervisor_probe.py
++++ b/packages/testing/src/tuntun_testing/privacy_supervisor_probe.py
+@@ -12,51 +12,50 @@ from typing import Protocol, cast
+ from uuid import NAMESPACE_URL, UUID, uuid5
+ 
+ from tuntun_contracts.memory import ProposalContext
+ from tuntun_contracts.privacy import PrivacyActivation
+ from tuntun_contracts.reachy import SafetyReceipt
+ from tuntun_core.adapters.sqlcipher.async_unit_of_work import AsyncUnitOfWorkFactory
+ from tuntun_core.adapters.sqlcipher.engine import create_sqlcipher_engine
+ from tuntun_core.bootstrap import container as container_module
+ from tuntun_core.bootstrap.container import ProductionContainer
+ from tuntun_core.config.paths import ApplicationPaths
+ from tuntun_core.domain.offline import OfflineMatch
+ from tuntun_core.offline.actions import OfflinePreemptivePrivacyService
+ from tuntun_core.services.budget.catalog import FxRecord, PriceCatalog, PriceRecord
+ from tuntun_core.services.budget.evidence import BudgetEvidenceService
+ from tuntun_core.services.identity.runtime import Task1IdentityKeyBundle, Task1IdentityKeyMaterial
+ from tuntun_core.services.privacy.component_ack_adapters import DiscardingPrivacyAckAdapter
+ from tuntun_core.services.privacy.component_reconciliation import (
+     ACK_NAMES,
+     PrivacyAckName,
+     PrivacyComponentAckPort,
+     PrivacyComponentAckReceipt,
+     PrivacyComponentAckRequest,
+     ReachyPrivacyAckAdapter,
+ )
+ from tuntun_core.services.privacy.post_response_jobs import (
+-    PrivacyEffectName,
+     PrivacyPostResponseEffectReceipt,
+     PrivacyPostResponseJobDraft,
+ )
+ from tuntun_core.services.privacy.supervisor import PrivacyActivationReceipt
+ from tuntun_core.services.providers.review import RuntimeProviderIdentity
+ from tuntun_core.services.resilience.backpressure import PriorityLane, WorkQueueFullError
+ from tuntun_core.services.timers.service import PlaybackReceiptPort
+ 
+ from tuntun_testing.openai_runtime_identity import (
+     installed_test_production_openai_runtime_identity,
+ )
+ 
+ _NOW = datetime(2026, 8, 27, 1, 2, 3, tzinfo=UTC)
+ _MEASUREMENT_SLOW_ACK_DELAY_SECONDS = 0.02
+ _EVIDENCE_SLOW_ACK_DELAY_SECONDS = 0.60
+ _SLOW_ACK_NAMES: tuple[PrivacyAckName, ...] = (
+     "stt",
+     "llm",
+     "tts",
+     "outputs",
+     "graph",
+     "ephemeral",
+     "identity_buffers",
+     "admin_cache",
+ )
+@@ -376,81 +375,88 @@ class _QueuedReachyStopAll:
+             self.work_queue_full_observed = True
+         try:
+             await self._lane.put_work("overflow-provider")
+         except WorkQueueFullError:
+             self.work_queue_full_observed = True
+         await self._lane.put_safety("older-safety-stop")
+ 
+     async def stop_all(self, turn_id: UUID | None) -> SafetyReceipt:
+         self.stop_calls.append(turn_id)
+         await self._lane.put_safety("privacy-stop")
+         admitted = await self._lane.next()
+         if admitted != "privacy-stop":
+             raise AssertionError("privacy stop did not preempt ordinary work")
+         return SafetyReceipt(
+             turn_id=turn_id,
+             playback_stopped=True,
+             motion_stopped=True,
+             buffers_cleared=True,
+         )
+ 
+     @property
+     def safety_queue_evictions(self) -> int:
+         return int(self._lane.snapshot().evicted_safety_items)
+ 
+ 
+-class _NoopPrivacyEffectPort:
+-    def __init__(self, effect_name: PrivacyEffectName) -> None:
+-        self._effect_name = effect_name
+-
+-    async def reconcile_open_once(
+-        self,
+-        job: object,
+-        *,
+-        idempotency_key: str,
+-    ) -> PrivacyPostResponseEffectReceipt:
+-        return self._receipt(job, idempotency_key=idempotency_key)
+-
++class _NoopPrivacyAuditAppender:
+     async def append_privacy_once(
+         self,
+         job: object,
+         *,
+         idempotency_key: str,
+     ) -> PrivacyPostResponseEffectReceipt:
+         return self._receipt(job, idempotency_key=idempotency_key)
+ 
+     def _receipt(self, job: object, *, idempotency_key: str) -> PrivacyPostResponseEffectReceipt:
+         job_id = getattr(job, "job_id", None)
+         authority_generation = getattr(job, "authority_generation", None)
+         if type(job_id) is not UUID or type(authority_generation) is not int:
+             raise TypeError("privacy job contract mismatch")
+         return PrivacyPostResponseEffectReceipt(
+             job_id=job_id,
+-            effect_name=self._effect_name,
++            effect_name="audit",
++            authority_generation=authority_generation,
++            idempotency_key=idempotency_key,
++            downstream_receipt_id=uuid5(job_id, "b2-effect:audit"),
++        )
++
++    async def append_global_privacy_recovery_once(
++        self,
++        receipt: object,
++        *,
++        idempotency_key: str,
++    ) -> PrivacyPostResponseEffectReceipt:
++        receipt_id = getattr(receipt, "receipt_id", None)
++        authority_generation = getattr(receipt, "authority_generation", None)
++        if type(receipt_id) is not UUID or type(authority_generation) is not int:
++            raise TypeError("privacy recovery receipt contract mismatch")
++        return PrivacyPostResponseEffectReceipt(
++            job_id=receipt_id,
++            effect_name="audit",
+             authority_generation=authority_generation,
+             idempotency_key=idempotency_key,
+-            downstream_receipt_id=uuid5(job_id, f"b2-effect:{self._effect_name}"),
++            downstream_receipt_id=uuid5(receipt_id, "b2-global-effect:audit"),
+         )
+ 
+ 
+ def _draft_for_prefill(
+     turn_index: int,
+     *,
+     missing_all_components: bool,
+ ) -> PrivacyPostResponseJobDraft:
+     process_epoch = uuid5(NAMESPACE_URL, f"tuntun-b2-prefill:{turn_index}")
+     return PrivacyPostResponseJobDraft(
+         job_id=uuid5(process_epoch, "post-response-job"),
+         activation_receipt_id=uuid5(process_epoch, "activation-receipt"),
+         authority_generation=1,
+         activation=PrivacyActivation(
+             source="watchdog",
+             turn_id=uuid5(process_epoch, "turn"),
+         ),
+         receipt_state="degraded_local_blocked" if missing_all_components else "active",
+         local_authority_closed=True,
+         edge_acknowledged=not missing_all_components,
+         missing_ack_codes=ACK_NAMES if missing_all_components else (),
+         recovery_state="queued_job",
+         created_at=_NOW,
+     )
+ 
+@@ -495,53 +501,51 @@ class _ProductionPrivacyHarness:
+             },
+         }
+         self.slow_ports = {
+             name: port
+             for name, port in self.ack_ports.items()
+             if isinstance(port, _BoundedSlowAckPort)
+         }
+         with installed_test_production_openai_runtime_identity(
+             container_module,
+             self.application_paths,
+         ):
+             self.container = ProductionContainer.build(
+                 reachy=self.reachy,
+                 sqlcipher_uow_factory=self.factory,
+                 timer_prompt_player=_UnusedTimerPromptPlayer(),
+                 task1_identity_key_provider=_StaticTask1IdentityKeyProvider(),
+                 clock=self.clock,
+                 price_catalog=_price_catalog(),
+                 budget_evidence=BudgetEvidenceService(
+                     bytes(range(32)), "budget-evidence-v1", self.clock
+                 ),
+                 provider_defaults_path=_write_provider_defaults(self.root),
+                 privacy_post_response_enabled=True,
+                 privacy_process_epoch=uuid5(NAMESPACE_URL, "tuntun-b2-production-privacy"),
+                 privacy_component_ports=cast(Mapping[str, object], self.ack_ports),
+-                privacy_transport_reconciler=_NoopPrivacyEffectPort("transport"),
+-                privacy_budget_reconciler=_NoopPrivacyEffectPort("budget"),
+-                privacy_audit_appender=_NoopPrivacyEffectPort("audit"),
++                privacy_audit_appender=_NoopPrivacyAuditAppender(),
+             )
+         if self.container.privacy_post_response is None:
+             raise AssertionError("privacy production runtime was not bootstrapped")
+         self.runtime = cast(_ProductionRuntimePort, self.container.privacy_post_response)
+         self._seeded_repository = False
+         self._prefill_index = 0
+ 
+     @property
+     def slow_provider_delay_ms(self) -> int:
+         return int(self._slow_ack_delay_seconds * 1000)
+ 
+     async def aclose(self) -> None:
+         if self._closed:
+             return
+         self._closed = True
+         worker = self.runtime.worker
+         await asyncio.sleep(min(self._slow_ack_delay_seconds + 0.05, 0.70))
+         forget_terminal = getattr(worker, "_forget_terminal_owned_tasks", None)
+         if callable(forget_terminal):
+             forget_terminal()
+         live_ack_tasks = tuple(getattr(worker, "_live_ack_tasks", {}).values())
+         still_pending = tuple(task for task in live_ack_tasks if not task.done())
+         for task in still_pending:
+             task.cancel()
+         if still_pending:
+
+
+## tests/integration/identity/test_production_container_wiring.py
+
+diff --git a/.superpowers/sdd/global-privacy-before/tests/integration/identity/test_production_container_wiring.py b/tests/integration/identity/test_production_container_wiring.py
+index e617071..65806c0 100644
+--- a/.superpowers/sdd/global-privacy-before/tests/integration/identity/test_production_container_wiring.py
++++ b/tests/integration/identity/test_production_container_wiring.py
+@@ -39,74 +39,82 @@ from tuntun_core.bootstrap.action_memory import ActionMemoryRuntime, ProductionA
+ from tuntun_core.bootstrap.container import (
+     PrivacyPostResponseProductionRuntime,
+     ProductionContainer,
+ )
+ from tuntun_core.bootstrap.timers import (
+     TimerRuntime,
+     TimerRuntimeSupervisor,
+ )
+ from tuntun_core.config.paths import ApplicationPaths
+ from tuntun_core.domain.profile import RequestEnrollment
+ from tuntun_core.offline.actions import (
+     OfflineActionRouter,
+     OfflineTurnRequestContextFactory,
+     SqlLiveConsentChallengeSource,
+ )
+ from tuntun_core.offline.local_asr import LocalAsrRecognizer
+ from tuntun_core.offline.readiness import OfflineAsrStatusLifecycle
+ from tuntun_core.services.actions.evidence import ActionSourceEvidenceService
+ from tuntun_core.services.actions.provider_registry import ActionProviderRegistry
+ from tuntun_core.services.actions.providers.memory import MemoryLocalActionProvider
+ from tuntun_core.services.actions.providers.timer import TimerLocalActionProvider
+ from tuntun_core.services.auth.local import ActionAuthoritySubjectRevocationHandler
+ from tuntun_core.services.auth.local_presence import LocalPresenceService
+ from tuntun_core.services.budget.catalog import FxRecord, PriceCatalog, PriceRecord
+ from tuntun_core.services.budget.evidence import BudgetEvidenceService
++from tuntun_core.services.budget.privacy_reconciliation import (
++    PrivacyBudgetReconciliationAdapter,
++)
++from tuntun_core.services.budget.reconciler import ExpiredBudgetReconciler
+ from tuntun_core.services.data_lifecycle.backup import BackupExternalActionProvider, BackupService
+ from tuntun_core.services.data_lifecycle.export import (
+     ActionResult,
+     LifecycleExternalActionProvider,
+ )
+ from tuntun_core.services.data_lifecycle.recovery import (
+     DataLifecycleStartupReconciler,
+     KeychainRecoveryStager,
+     KeychainRestoreSwitcher,
+ )
+ from tuntun_core.services.identity.subject_revocation import (
+     MemorySubjectAuthorityRevocationHandler,
+ )
+ from tuntun_core.services.identity.subject_revocation_handlers import (
+     ActionAuthorityRevocationHandler,
+     MemoryAuthorityRevocationHandler,
+ )
+ from tuntun_core.services.privacy.authority_store import PrivacyAuthorityStore
+ from tuntun_core.services.privacy.component_reconciliation import (
+     ACK_NAMES,
+     PrivacyComponentAckReceipt,
+     PrivacyComponentAckRequest,
+ )
+ from tuntun_core.services.privacy.post_response_jobs import PrivacyPostResponseEffectReceipt
++from tuntun_core.services.privacy.reconciliation_boundary import PrivacyReconciliationBoundary
++from tuntun_core.services.privacy.transport_reconciliation import (
++    PrivacyTransportReconciliationAdapter,
++)
+ from tuntun_core.services.providers.attempts import RetryPolicy
+ from tuntun_core.services.providers.output_pipeline import (
+     OutputContext,
+     ValidatedAssistantOutput,
+ )
+ from tuntun_core.services.providers.output_validator import AssistantTurn
+ from tuntun_core.services.providers.response_receipts import VerifiedProviderResponseReceipt
+ from tuntun_core.services.providers.review import RuntimeProviderIdentity
+ from tuntun_core.services.resilience import (
+     CircuitBreaker,
+     FaultPolicy,
+     PriorityLane,
+     ProductionResilienceRuntime,
+     RestartRecovery,
+ )
+ from tuntun_core.services.search.route_authorization import (
+     SearchActiveTaskRegistry,
+     SearchRouteRevocationOutbox,
+     SearchRouteRevocationWorker,
+ )
+ from tuntun_core.services.sessions.manager import SessionRejected
+ from tuntun_core.services.storage_time import utc_storage
+ from tuntun_core.services.timers.service import TimerService
+ from tuntun_core.workflows.conversation import ProviderEgressAuthorizer
+ from tuntun_testing.openai_runtime_identity import (
+@@ -189,102 +197,72 @@ class _RuntimeProviderIdentities:
+ 
+ 
+ class _PrivacyAckPort:
+     async def acknowledge_privacy_component(
+         self,
+         request: PrivacyComponentAckRequest,
+     ) -> PrivacyComponentAckReceipt:
+         safety = None
+         if request.component_code == "reachy":
+             safety = SafetyReceipt(
+                 turn_id=request.turn_id,
+                 playback_stopped=True,
+                 motion_stopped=True,
+                 buffers_cleared=True,
+             )
+         return PrivacyComponentAckReceipt(
+             job_id=request.job_id,
+             component_code=request.component_code,
+             authority_generation=request.authority_generation,
+             idempotency_key=request.idempotency_key,
+             downstream_receipt_id=uuid4(),
+             reachy_safety_receipt=safety,
+         )
+ 
+ 
+-class _PrivacyEffectReconciler:
+-    def __init__(self, effect_name: str) -> None:
+-        self._effect_name = effect_name
+-
+-    async def reconcile_open_once(
++class _PrivacyAuditAppender:
++    async def append_privacy_once(
+         self,
+         job,
+         *,
+         idempotency_key: str,
+     ) -> PrivacyPostResponseEffectReceipt:
+         return PrivacyPostResponseEffectReceipt.for_job(
+             job.job_id,
+-            self._effect_name,
++            "audit",
+             authority_generation=job.authority_generation,
+             downstream_receipt_id=uuid4(),
+         )
+ 
+-    async def reconcile_all_open_once(
+-        self,
+-        *,
+-        authority_generation: int,
+-        idempotency_key: str,
+-    ) -> PrivacyPostResponseEffectReceipt:
+-        return PrivacyPostResponseEffectReceipt(
+-            job_id=uuid4(),
+-            effect_name=self._effect_name,
+-            authority_generation=authority_generation,
+-            idempotency_key=idempotency_key,
+-            downstream_receipt_id=uuid4(),
+-        )
+-
+-
+-class _PrivacyAuditAppender(_PrivacyEffectReconciler):
+-    def __init__(self) -> None:
+-        super().__init__("audit")
+-
+-    async def append_privacy_once(
+-        self,
+-        job,
+-        *,
+-        idempotency_key: str,
+-    ) -> PrivacyPostResponseEffectReceipt:
+-        return await self.reconcile_open_once(job, idempotency_key=idempotency_key)
+-
+     async def append_global_privacy_recovery_once(
+         self,
+         receipt,
+         *,
+         idempotency_key: str,
+     ) -> PrivacyPostResponseEffectReceipt:
+         return PrivacyPostResponseEffectReceipt(
+-            job_id=uuid4(),
++            job_id=receipt.receipt_id,
+             effect_name="audit",
+             authority_generation=receipt.authority_generation,
+             idempotency_key=idempotency_key,
+             downstream_receipt_id=uuid4(),
+         )
+ 
+ 
+ def _privacy_component_ports() -> dict[str, _PrivacyAckPort]:
+     return {name: _PrivacyAckPort() for name in ACK_NAMES}
+ 
+ 
+ class _UnusedTimerPromptPlayer:
+     def require_prompt(self, prompt_id: str) -> None:
+         if prompt_id != "timer_due":
+             raise ValueError("offline prompt asset unknown")
+ 
+     async def play(self, prompt_id: str, turn_id):
+         raise AssertionError((prompt_id, turn_id))
+ 
+ 
+ class _OfflinePromptPlayer:
+     async def play_exact(self, display_text: str) -> None:
+         raise AssertionError(f"unexpected offline confirmation prompt: {display_text}")
+ 
+ 
+@@ -422,96 +400,90 @@ def _ensure_lifecycle_action_result_schema(
+             migration_0007.op = Operations(context)  # type: ignore[attr-defined]
+             migration_0007.upgrade()
+         context = MigrationContext.configure(connection)
+         if not inspector.has_table("lifecycle_action_results"):
+             migration_0009 = importlib.import_module(
+                 "apps.core.migrations.versions.0009_lifecycle_action_results"
+             )
+             migration_0009.op = Operations(context)  # type: ignore[attr-defined]
+             migration_0009.upgrade()
+         migration_0011 = importlib.import_module(
+             "apps.core.migrations.versions.0012_managed_backups"
+         )
+         migration_0011.op = Operations(context)  # type: ignore[attr-defined]
+         migration_0011.upgrade()
+ 
+ 
+ def _build_production_container(
+     *,
+     tmp_path: Path,
+     async_uow_factory: AsyncUnitOfWorkFactory,
+     clock,
+     reachy: _ReachyStartupSafety | None = None,
+     timer_prompt_player: _UnusedTimerPromptPlayer | None = None,
+     privacy_post_response_enabled: bool = False,
+     privacy_component_ports: dict[str, object] | None = None,
+-    privacy_transport_reconciler: object | None = None,
+-    privacy_budget_reconciler: object | None = None,
+     privacy_audit_appender: object | None = None,
+ ) -> ProductionContainer:
+     _ensure_timer_schema(async_uow_factory)
+     _ensure_lifecycle_action_result_schema(async_uow_factory)
+     application_paths = _application_paths(tmp_path)
+     with installed_test_production_openai_runtime_identity(
+         container_module,
+         application_paths,
+     ):
+         return ProductionContainer.build(
+             reachy=_ReachyStartupSafety() if reachy is None else reachy,
+             sqlcipher_uow_factory=async_uow_factory,
+             timer_prompt_player=(
+                 _UnusedTimerPromptPlayer() if timer_prompt_player is None else timer_prompt_player
+             ),
+             task1_identity_key_provider=StaticTask1IdentityKeyProvider(),
+             clock=clock,
+             price_catalog=_price_catalog(),
+             budget_evidence=_budget_evidence(clock),
+             provider_defaults_path=_provider_defaults_path(tmp_path),
+             privacy_post_response_enabled=privacy_post_response_enabled,
+             privacy_component_ports=privacy_component_ports,
+-            privacy_transport_reconciler=privacy_transport_reconciler,
+-            privacy_budget_reconciler=privacy_budget_reconciler,
+             privacy_audit_appender=privacy_audit_appender,
+         )
+ 
+ 
+ def _build_privacy_enabled_production_container(
+     *,
+     tmp_path: Path,
+     async_uow_factory: AsyncUnitOfWorkFactory,
+     clock,
+     reachy: _ReachyStartupSafety | None = None,
+ ) -> ProductionContainer:
+     return _build_production_container(
+         tmp_path=tmp_path,
+         async_uow_factory=async_uow_factory,
+         clock=clock,
+         reachy=reachy,
+         privacy_post_response_enabled=True,
+         privacy_component_ports=_privacy_component_ports(),
+-        privacy_transport_reconciler=_PrivacyEffectReconciler("transport"),
+-        privacy_budget_reconciler=_PrivacyEffectReconciler("budget"),
+         privacy_audit_appender=_PrivacyAuditAppender(),
+     )
+ 
+ 
+ @pytest.mark.asyncio
+ @pytest.mark.parametrize("native_privacy", (False, True))
+ async def test_production_provider_operation_tracker_is_shared_before_reservation(
+     tmp_path, migrated_sqlcipher_engine, clock, native_privacy: bool, monkeypatch
+ ) -> None:
+     factory = AsyncUnitOfWorkFactory(migrated_sqlcipher_engine.engine)
+     builder = (
+         _build_privacy_enabled_production_container
+         if native_privacy
+         else _build_production_container
+     )
+     production = None
+     try:
+         production = builder(
+             tmp_path=tmp_path,
+             async_uow_factory=factory,
+             clock=clock,
+             reachy=_ReachyTurnSafety(),
+         )
+         tracker = getattr(production.core, "operations", None)
+         assert tracker is not None, "ordinary and native production both require operation coverage"
+@@ -642,64 +614,178 @@ def _closed_authority_action_auth(result: ActionResult, now: datetime) -> AuthCo
+     )
+ 
+ 
+ def test_production_container_build_requires_explicit_task1_key_provider() -> None:
+     parameter = inspect.signature(ProductionContainer.build).parameters[
+         "task1_identity_key_provider"
+     ]
+ 
+     assert parameter.default is inspect.Parameter.empty
+ 
+ 
+ def test_production_container_build_requires_action_registry_boundary() -> None:
+     parameters = inspect.signature(ProductionContainer.build).parameters
+ 
+     assert "action_provider_registry" not in parameters
+     assert "action_receipts" not in parameters
+     assert parameters["timer_prompt_player"].default is inspect.Parameter.empty
+ 
+ 
+ @pytest.mark.asyncio
+ async def test_production_container_privacy_enabled_fails_closed_without_required_adapters(
+     migrated_sqlcipher_engine,
+     clock,
+     tmp_path: Path,
+ ) -> None:
++    parameters = inspect.signature(ProductionContainer.build).parameters
++    assert "privacy_transport_reconciler" not in parameters
++    assert "privacy_budget_reconciler" not in parameters
+     async_uow_factory = AsyncUnitOfWorkFactory(migrated_sqlcipher_engine.engine)
+     with pytest.raises(
+         RuntimeError,
+-        match="privacy_post_response_production_adapters_missing",
++        match=(
++            "privacy_post_response_production_adapters_missing:"
++            "privacy_component_ports,privacy_audit_appender"
++        ),
+     ):
+         _build_production_container(
+             tmp_path=tmp_path,
+             async_uow_factory=async_uow_factory,
+             clock=clock,
+             privacy_post_response_enabled=True,
+         )
+     await async_uow_factory.aclose()
+ 
+ 
++@pytest.mark.asyncio
++async def test_production_container_native_privacy_disabled_cannot_issue_proof(
++    migrated_sqlcipher_engine,
++    clock,
++    tmp_path: Path,
++) -> None:
++    async_uow_factory = AsyncUnitOfWorkFactory(migrated_sqlcipher_engine.engine)
++    production = _build_production_container(
++        tmp_path=tmp_path,
++        async_uow_factory=async_uow_factory,
++        clock=clock,
++    )
++    try:
++        assert production.privacy_post_response is None
++        assert production.core.operations.authority is None
++        assert production.session_manager is not None
++        assert production.turn_coordinator is not None
++        with pytest.raises(
++            TypeError,
++            match="privacy_reconciliation_native_authority_required",
++        ):
++            PrivacyReconciliationBoundary.from_production_core(
++                core=production.core,
++                sessions=production.session_manager,
++                coordinator=production.turn_coordinator,
++                reconciler=production.budget_reconciler,
++            )
++    finally:
++        production.core_process_lease.release_after_shutdown()
++        await async_uow_factory.aclose()
++
++
++@pytest.mark.asyncio
++async def test_production_container_builds_one_native_privacy_reconciliation_graph(
++    migrated_sqlcipher_engine,
++    clock,
++    tmp_path: Path,
++) -> None:
++    async_uow_factory = AsyncUnitOfWorkFactory(migrated_sqlcipher_engine.engine)
++    statements: list[str] = []
++
++    def record_statement(_connection, _cursor, statement, _parameters, _context, _many) -> None:
++        statements.append(statement)
++
++    sa.event.listen(
++        migrated_sqlcipher_engine.engine,
++        "before_cursor_execute",
++        record_statement,
++    )
++    production: ProductionContainer | None = None
++    try:
++        production = _build_privacy_enabled_production_container(
++            tmp_path=tmp_path,
++            async_uow_factory=async_uow_factory,
++            clock=clock,
++        )
++        container = production
++        assert container.privacy_post_response is not None
++        worker = container.privacy_post_response.worker
++        boundary = worker._reconciliation_boundary
++        assert type(boundary) is PrivacyReconciliationBoundary
++        assert type(worker._transport) is PrivacyTransportReconciliationAdapter
++        assert type(worker._budget) is PrivacyBudgetReconciliationAdapter
++        assert worker._transport._boundary is boundary
++        assert worker._budget._reconciliation_boundary is boundary
++        assert boundary._tracker is container.core.operations
++        assert boundary._guard is container.core.budget_guard
++        assert boundary._uow_factory is container.core.sqlcipher_uow_factory
++        assert boundary._reconciler is worker._budget._reconciler
++        assert boundary._sessions._coordinator is boundary._coordinator
++
++        authority = container.privacy_post_response.authority
++        authority.close_and_capture()
++        receipt = await worker.global_reconcile_once(authority, "periodic_recovery")
++        assert receipt.authority_generation == authority.current_generation
++        assert any(
++            "SELECT COUNT(*),MAX(id) FROM budget_reservations" in statement
++            for statement in statements
++        )
++        assert any(
++            "SELECT COUNT(*) FROM budget_reservations" in statement for statement in statements
++        )
++
++        foreign_reconciler = ExpiredBudgetReconciler(
++            async_uow_factory,
++            clock,
++            container.core.budget_guard,
++        )
++        with pytest.raises(
++            RuntimeError,
++            match="privacy_budget_global_configuration_invalid",
++        ):
++            PrivacyBudgetReconciliationAdapter(
++                container.core.budget_guard,
++                reconciliation_boundary=boundary,
++                reconciler=foreign_reconciler,
++            )
++    finally:
++        sa.event.remove(
++            migrated_sqlcipher_engine.engine,
++            "before_cursor_execute",
++            record_statement,
++        )
++        if production is not None:
++            production.core_process_lease.release_after_shutdown()
++        await async_uow_factory.aclose()
++
++
+ @pytest.mark.asyncio
+ @pytest.mark.parametrize("operation", ("publish", "recover", "consume"))
+ async def test_production_container_wires_privacy_authority_into_action_result_store(
+     migrated_sqlcipher_engine,
+     clock,
+     tmp_path: Path,
+     operation: str,
+ ) -> None:
+     async_uow_factory = AsyncUnitOfWorkFactory(migrated_sqlcipher_engine.engine)
+     production = _build_privacy_enabled_production_container(
+         tmp_path=tmp_path,
+         async_uow_factory=async_uow_factory,
+         clock=clock,
+     )
+     try:
+         assert production.privacy_post_response is not None
+         authority = production.privacy_post_response.authority
+         assert type(authority) is PrivacyAuthorityStore
+         store = production.action_memory.action_results
+         assert store._privacy_authority is authority
+ 
+         authority.close_and_capture()
+         result = _closed_authority_action_result(clock.now())
+         auth = _closed_authority_action_auth(result, clock.now())
+ 
+
+
+## tests/integration/providers/test_gateway_runtime_wiring.py
+
+diff --git a/.superpowers/sdd/global-privacy-before/tests/integration/providers/test_gateway_runtime_wiring.py b/tests/integration/providers/test_gateway_runtime_wiring.py
+index 1082546..ef4afee 100644
+--- a/.superpowers/sdd/global-privacy-before/tests/integration/providers/test_gateway_runtime_wiring.py
++++ b/tests/integration/providers/test_gateway_runtime_wiring.py
+@@ -84,61 +84,55 @@ class _CountingSecretProvider:
+ 
+     def get(self, service: str, account: str) -> bytes:
+         self.gets.append((service, account))
+         return self.values[(service, account)]
+ 
+     def set(self, service: str, account: str, value: bytes) -> None:
+         self.values[(service, account)] = value
+ 
+     def delete(self, service: str, account: str) -> None:
+         self.values.pop((service, account), None)
+ 
+     def exists(self, service: str, account: str) -> bool:
+         return (service, account) in self.values
+ 
+ 
+ class _UnusedTimerPromptPlayer:
+     def require_prompt(self, prompt_id: str) -> None:
+         if prompt_id != "timer_due":
+             raise ValueError("offline prompt asset unknown")
+ 
+     async def play(self, prompt_id: str, turn_id: object) -> object:
+         raise AssertionError((prompt_id, turn_id))
+ 
+ 
+ class _UnusedPrivacyPort:
+-    """Synthetic lifecycle ports: these route-only tests never start the worker."""
++    """Synthetic component/audit ports: route-only tests never start the worker."""
+ 
+     async def acknowledge_privacy_component(self, *_args, **_kwargs):
+         raise AssertionError("privacy component work is outside route fixture")
+ 
+-    async def reconcile_open_once(self, *_args, **_kwargs):
+-        raise AssertionError("privacy reconciliation is outside route fixture")
+-
+-    async def reconcile_all_open_once(self, *_args, **_kwargs):
+-        raise AssertionError("global reconciliation is outside route fixture")
+-
+     async def append_privacy_once(self, *_args, **_kwargs):
+         raise AssertionError("privacy audit is outside route fixture")
+ 
+     async def append_global_privacy_recovery_once(self, *_args, **_kwargs):
+         raise AssertionError("global privacy audit is outside route fixture")
+ 
+ 
+ _GUEST_DISCLOSURE_VERSION = "phase1-disclosure-v1"
+ 
+ 
+ def _commitment() -> Commitment:
+     return Commitment(
+         algorithm="HMAC-SHA-256",
+         key_id="route-hmac-v1",
+         value_b64="AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=",
+     )
+ 
+ 
+ def _reasoning_template():
+     from tuntun_core.services.providers.attempts import AttemptTemplate
+ 
+     return AttemptTemplate(
+         request_id=uuid4(),
+         purpose="cloud_reasoning",
+         household_id=uuid4(),
+@@ -378,52 +372,50 @@ def _build_test_production_container(
+     privacy_enabled: bool = False,
+ ):
+     from tuntun_core.bootstrap import container as container_module
+ 
+     application_paths = _application_paths(tmp_path, f"production-state-{uuid4()}")
+     defaults_path = tmp_path / f"provider-defaults-{uuid4()}.yaml"
+     shutil.copyfile(PROJECT_ROOT / "config/providers/default.yaml", defaults_path)
+     defaults_path.chmod(0o600)
+     with installed_test_production_openai_runtime_identity(
+         container_module,
+         application_paths,
+     ):
+         return container_module.ProductionContainer.build(
+             reachy=object(),
+             sqlcipher_uow_factory=async_uow_factory,
+             timer_prompt_player=_UnusedTimerPromptPlayer(),
+             task1_identity_key_provider=StaticTask1IdentityKeyProvider(),
+             clock=route_clock,
+             price_catalog=catalog,
+             budget_evidence=budget_evidence,
+             provider_defaults_path=defaults_path,
+             privacy_post_response_enabled=privacy_enabled,
+             privacy_component_ports=(
+                 {name: _UnusedPrivacyPort() for name in ACK_NAMES} if privacy_enabled else None
+             ),
+-            privacy_transport_reconciler=_UnusedPrivacyPort() if privacy_enabled else None,
+-            privacy_budget_reconciler=_UnusedPrivacyPort() if privacy_enabled else None,
+             privacy_audit_appender=_UnusedPrivacyPort() if privacy_enabled else None,
+         )
+ 
+ 
+ def _production_privacy_route_receipts(production) -> PrivacyRouteReceiptRepository:
+     authorizer = production.core.route_authorizer
+     assert type(authorizer) is RouteAuthorizationService
+     prerequisites = authorizer._prerequisites
+     assert type(prerequisites) is SqlRoutePrerequisites
+     receipts = prerequisites._privacy_receipts
+     assert type(receipts) is PrivacyRouteReceiptRepository
+     return receipts
+ 
+ 
+ async def _issue_guest_consent(
+     production,
+     async_uow_factory,
+     route_clock,
+     *,
+     household_id: UUID,
+     session_id: UUID,
+     purpose: str,
+ ) -> UUID:
+     task1_identity = production.task1_identity
+     assert task1_identity is not None
+
+

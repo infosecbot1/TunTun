@@ -1,0 +1,18 @@
+{
+  "originalChars": 34230,
+  "finalChars": 42259,
+  "exactReconstruction": true,
+  "definitionNames": [
+    "test_real_production_five_kinds_capture_selected_rule_and_scope",
+    "test_actual_reference_actions_capture_exact_original_key",
+    "test_actual_action_staging_preserves_sql_authority_generation_above_jcs_count_range",
+    "test_async_existing_request_authenticates_after_primitive_worker_transfer",
+    "test_actual_child_decision_shape_retains_existing_passkey_floor",
+    "test_repository_rejects_subclassed_request_keys_before_lookup",
+    "test_intended_memory_scope_mismatch_rolls_back_action_source",
+    "test_actual_action_retry_retains_original_link_and_actor_generation",
+    "test_identical_repository_retry_and_conflicting_signed_value"
+  ],
+  "changes": "9 complete definitions;3 accepted-only helpers;utc_storage/owner_original/module-alias import+plugin;generation seed correction;5 mechanical formatting hunks",
+  "sourceHash": "ea5aa100436cbdd0d5350f63882721158e62be98da002779de1f0b760862a1c6"
+}

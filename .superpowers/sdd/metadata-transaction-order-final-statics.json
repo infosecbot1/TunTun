@@ -1,0 +1,30 @@
+{
+  "formatApply": {
+    "chunk_id": "a668d1",
+    "wall_time_seconds": 0.577658166,
+    "exit_code": 0,
+    "original_token_count": 5,
+    "output": "1 file reformatted\n"
+  },
+  "ruffFinal": {
+    "chunk_id": "6bd328",
+    "wall_time_seconds": 0.319103375,
+    "exit_code": 0,
+    "original_token_count": 5,
+    "output": "All checks passed!\n"
+  },
+  "formatFinal": {
+    "chunk_id": "c0fc1c",
+    "wall_time_seconds": 0.260658,
+    "exit_code": 0,
+    "original_token_count": 7,
+    "output": "1 file already formatted\n"
+  },
+  "astFinal": {
+    "chunk_id": "5083ad",
+    "wall_time_seconds": 0.312309583,
+    "exit_code": 0,
+    "original_token_count": 36,
+    "output": "All 53 neighboring top-level nodes unchanged\nEntire original function AST restored after only documented ownership/composition transformations\n"
+  }
+}

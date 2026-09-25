@@ -1,0 +1,88 @@
+[
+  {
+    "command": "PYTHONDONTWRITEBYTECODE=1 .venv/bin/python -c '\nimport os, signal, subprocess, sys\ndisk = os.statvfs(\".\")\nif disk.f_bavail * disk.f_frsize < 512 * 1024 * 1024:\n    raise SystemExit(\"insufficient scratch space: test not launched\")\ndef interrupted(signum, frame):\n    raise KeyboardInterrupt\nsignal.signal(signal.SIGTERM, interrupted)\nchild_env = dict(os.environ, TMPDIR=\"/private/tmp\", PYTHONDONTWRITEBYTECODE=\"1\")\nchild = subprocess.Popen(sys.argv[1:], start_new_session=True, env=child_env)\ntry:\n    result = child.wait(timeout=180)\nexcept BaseException:\n    try:\n        os.killpg(child.pid, signal.SIGKILL)\n    except ProcessLookupError:\n        pass\n    child.wait(timeout=10)\n    raise\nraise SystemExit(result)\n' .venv/bin/pytest -p no:cacheprovider -q -x -s --tb=short tests/integration/search/test_search_subject_capture_fixture_faults.py"
+  },
+  {
+    "chunk_id": "c6d7db",
+    "wall_time_seconds": 1.000574583,
+    "session_id": 95211,
+    "original_token_count": 0,
+    "output": ""
+  },
+  {
+    "chunk_id": "6b8baf",
+    "wall_time_seconds": 5.0025535,
+    "session_id": 95211,
+    "original_token_count": 418,
+    "output": "/Users/smishra9/Applications/funProj/Projec_TunTun/Project_TunTun/.worktrees/live-cloud-production-composition/.venv/lib/python3.12/site-packages/langgraph/checkpoint/base/__init__.py:17: LangChainPendingDeprecationWarning: The default value of `allowed_objects` will change in a future version. Pass an explicit value (e.g., allowed_objects='messages' or allowed_objects='core') to suppress this warning.\n  from langgraph.checkpoint.serde.jsonplus import JsonPlusSerializer\ncapture fault setup_error: exact child exited normally; database hold retained\n./Users/smishra9/Applications/funProj/Projec_TunTun/Project_TunTun/.worktrees/live-cloud-production-composition/.venv/lib/python3.12/site-packages/langgraph/checkpoint/base/__init__.py:17: LangChainPendingDeprecationWarning: The default value of `allowed_objects` will change in a future version. Pass an explicit value (e.g., allowed_objects='messages' or allowed_objects='core') to suppress this warning.\n  from langgraph.checkpoint.serde.jsonplus import JsonPlusSerializer\ncapture fault pending_original: exact child exited normally; database hold retained\n./Users/smishra9/Applications/funProj/Projec_TunTun/Project_TunTun/.worktrees/live-cloud-production-composition/.venv/lib/python3.12/site-packages/langgraph/checkpoint/base/__init__.py:17: LangChainPendingDeprecationWarning: The default value of `allowed_objects` will change in a future version. Pass an explicit value (e.g., allowed_objects='messages' or allowed_objects='core') to suppress this warning.\n  from langgraph.checkpoint.serde.jsonplus import JsonPlusSerializer\ncapture fault wait_cancel: exact child exited normally; database hold retained\n."
+  },
+  {
+    "chunk_id": "07293a",
+    "wall_time_seconds": 0.000008042,
+    "exit_code": 0,
+    "original_token_count": 465,
+    "output": "/Users/smishra9/Applications/funProj/Projec_TunTun/Project_TunTun/.worktrees/live-cloud-production-composition/.venv/lib/python3.12/site-packages/langgraph/checkpoint/base/__init__.py:17: LangChainPendingDeprecationWarning: The default value of `allowed_objects` will change in a future version. Pass an explicit value (e.g., allowed_objects='messages' or allowed_objects='core') to suppress this warning.\n  from langgraph.checkpoint.serde.jsonplus import JsonPlusSerializer\ncapture fault wait_timeout: exact child exited normally; database hold retained\n./Users/smishra9/Applications/funProj/Projec_TunTun/Project_TunTun/.worktrees/live-cloud-production-composition/.venv/lib/python3.12/site-packages/langgraph/checkpoint/base/__init__.py:17: LangChainPendingDeprecationWarning: The default value of `allowed_objects` will change in a future version. Pass an explicit value (e.g., allowed_objects='messages' or allowed_objects='core') to suppress this warning.\n  from langgraph.checkpoint.serde.jsonplus import JsonPlusSerializer\ncapture fault task_construction: exact child exited normally; database hold retained\n.\n=============================== warnings summary ===============================\n.venv/lib/python3.12/site-packages/langgraph/checkpoint/base/__init__.py:17\n  /Users/smishra9/Applications/funProj/Projec_TunTun/Project_TunTun/.worktrees/live-cloud-production-composition/.venv/lib/python3.12/site-packages/langgraph/checkpoint/base/__init__.py:17: LangChainPendingDeprecationWarning: The default value of `allowed_objects` will change in a future version. Pass an explicit value (e.g., allowed_objects='messages' or allowed_objects='core') to suppress this warning.\n    from langgraph.checkpoint.serde.jsonplus import JsonPlusSerializer\n\n-- Docs: https://docs.pytest.org/en/stable/how-to/capture-warnings.html\n5 passed, 1 warning in 23.74s\n"
+  },
+  {
+    "command": ".venv/bin/ruff check --no-cache tests/fixtures/search_subject_capture.py tests/integration/search/test_search_subject_capture_fixture.py tests/fixtures/search_capture_fault_probe.py tests/integration/search/test_search_subject_capture_fixture_faults.py",
+    "chunk_id": "09caaa",
+    "wall_time_seconds": 0.260628708,
+    "exit_code": 1,
+    "original_token_count": 410,
+    "output": "E501 Line too long (102 > 100)\n   --> tests/fixtures/search_capture_fault_probe.py:127:101\n    |\n126 |         assert await original.run_sync(write) == 1\n127 |         with pytest.raises(RuntimeError, match=\"^search_capture_fixture_original_pending$\") as caught:\n    |                                                                                                     ^^\n128 |             await support.close_search_subject_capture(capture, record=None)\n129 |         error = caught.value\n    |\n\nE501 Line too long (107 > 100)\n  --> tests/integration/search/test_search_subject_capture_fixture_faults.py:25:101\n   |\n23 |     environment[\"PYTHONPATH\"] = os.pathsep.join(str(Path(path).resolve()) for path in sys.path)\n24 |     with subprocess.Popen(\n25 |         [sys.executable, \"-B\", \"-m\", \"tests.fixtures.search_capture_fault_probe\", scenario, str(tmp_path)],\n   |                                                                                                     ^^^^^^^\n26 |         cwd=_ROOT,\n27 |         env=environment,\n   |\n\nE501 Line too long (101 > 100)\n  --> tests/integration/search/test_search_subject_capture_fixture_faults.py:39:101\n   |\n37 |             child.kill()\n38 |             stdout, stderr = child.communicate(timeout=5)\n39 |             pytest.fail(f\"capture probe timed out: {scenario}\\nstdout:\\n{stdout}\\nstderr:\\n{stderr}\")\n   |                                                                                                     ^\n40 |         assert child.poll() == child.returncode == 0, (\n41 |             f\"capture probe failed: {scenario}\\nstdout:\\n{stdout}\\nstderr:\\n{stderr}\"\n   |\n\nFound 3 errors.\n"
+  },
+  {
+    "command": ".venv/bin/ruff format --check --no-cache tests/fixtures/search_subject_capture.py tests/integration/search/test_search_subject_capture_fixture.py tests/fixtures/search_capture_fault_probe.py tests/integration/search/test_search_subject_capture_fixture_faults.py",
+    "chunk_id": "91fa77",
+    "wall_time_seconds": 0.1730005,
+    "exit_code": 1,
+    "original_token_count": 425,
+    "output": "unformatted: File would be reformatted\n   --> tests/fixtures/search_capture_fault_probe.py:120:1\n    |\n119 |     async with original:\n120 +\n121 |         def write(tx):\n--------------------------------------------------------------------------------\n127 |         assert await original.run_sync(write) == 1\n    -         with pytest.raises(RuntimeError, match=\"^search_capture_fixture_original_pending$\") as caught:\n128 +         with pytest.raises(\n129 +             RuntimeError, match=\"^search_capture_fixture_original_pending$\"\n130 +         ) as caught:\n131 |             await support.close_search_subject_capture(capture, record=None)\n    |\n\nunformatted: File would be reformatted\n  --> tests/integration/search/test_search_subject_capture_fixture_faults.py:25:10\n   |\n24 |     with subprocess.Popen(\n   -         [sys.executable, \"-B\", \"-m\", \"tests.fixtures.search_capture_fault_probe\", scenario, str(tmp_path)],\n25 +         [\n26 +             sys.executable,\n27 +             \"-B\",\n28 +             \"-m\",\n29 +             \"tests.fixtures.search_capture_fault_probe\",\n30 +             scenario,\n31 +             str(tmp_path),\n32 +         ],\n33 |         cwd=_ROOT,\n--------------------------------------------------------------------------------\n45 |             stdout, stderr = child.communicate(timeout=5)\n   -             pytest.fail(f\"capture probe timed out: {scenario}\\nstdout:\\n{stdout}\\nstderr:\\n{stderr}\")\n46 +             pytest.fail(\n47 +                 f\"capture probe timed out: {scenario}\\nstdout:\\n{stdout}\\nstderr:\\n{stderr}\"\n48 +             )\n49 |         assert child.poll() == child.returncode == 0, (\n   |\n\n2 files would be reformatted, 2 files already formatted\n"
+  },
+  {
+    "command": ".venv/bin/ruff format --no-cache tests/fixtures/search_capture_fault_probe.py tests/integration/search/test_search_subject_capture_fixture_faults.py",
+    "chunk_id": "240ede",
+    "wall_time_seconds": 0.191754667,
+    "exit_code": 0,
+    "original_token_count": 5,
+    "output": "2 files reformatted\n"
+  },
+  {
+    "command": "PYTHONDONTWRITEBYTECODE=1 .venv/bin/python -c '\nimport os, signal, subprocess, sys\ndisk = os.statvfs(\".\")\nif disk.f_bavail * disk.f_frsize < 512 * 1024 * 1024:\n    raise SystemExit(\"insufficient scratch space: test not launched\")\ndef interrupted(signum, frame):\n    raise KeyboardInterrupt\nsignal.signal(signal.SIGTERM, interrupted)\nchild_env = dict(os.environ, TMPDIR=\"/private/tmp\", PYTHONDONTWRITEBYTECODE=\"1\")\nchild = subprocess.Popen(sys.argv[1:], start_new_session=True, env=child_env)\ntry:\n    result = child.wait(timeout=180)\nexcept BaseException:\n    try:\n        os.killpg(child.pid, signal.SIGKILL)\n    except ProcessLookupError:\n        pass\n    child.wait(timeout=10)\n    raise\nraise SystemExit(result)\n' .venv/bin/pytest -p no:cacheprovider -q -s --tb=short tests/integration/search/test_search_subject_capture_fixture.py tests/integration/search/test_search_subject_capture_fixture_faults.py tests/integration/search/test_search_process_binding_baseline.py tests/integration/search/test_search_subject_binding.py",
+    "chunk_id": "345ecb",
+    "wall_time_seconds": 1.00227775,
+    "session_id": 84970,
+    "original_token_count": 0,
+    "output": ""
+  },
+  {
+    "chunk_id": "be964f",
+    "wall_time_seconds": 5.002577167,
+    "session_id": 84970,
+    "original_token_count": 699,
+    "output": "......./Users/smishra9/Applications/funProj/Projec_TunTun/Project_TunTun/.worktrees/live-cloud-production-composition/.venv/lib/python3.12/site-packages/langgraph/checkpoint/base/__init__.py:17: LangChainPendingDeprecationWarning: The default value of `allowed_objects` will change in a future version. Pass an explicit value (e.g., allowed_objects='messages' or allowed_objects='core') to suppress this warning.\n  from langgraph.checkpoint.serde.jsonplus import JsonPlusSerializer\ncapture fault setup_error: exact child exited normally; database hold retained\n./Users/smishra9/Applications/funProj/Projec_TunTun/Project_TunTun/.worktrees/live-cloud-production-composition/.venv/lib/python3.12/site-packages/langgraph/checkpoint/base/__init__.py:17: LangChainPendingDeprecationWarning: The default value of `allowed_objects` will change in a future version. Pass an explicit value (e.g., allowed_objects='messages' or allowed_objects='core') to suppress this warning.\n  from langgraph.checkpoint.serde.jsonplus import JsonPlusSerializer\ncapture fault pending_original: exact child exited normally; database hold retained\n./Users/smishra9/Applications/funProj/Projec_TunTun/Project_TunTun/.worktrees/live-cloud-production-composition/.venv/lib/python3.12/site-packages/langgraph/checkpoint/base/__init__.py:17: LangChainPendingDeprecationWarning: The default value of `allowed_objects` will change in a future version. Pass an explicit value (e.g., allowed_objects='messages' or allowed_objects='core') to suppress this warning.\n  from langgraph.checkpoint.serde.jsonplus import JsonPlusSerializer\ncapture fault wait_cancel: exact child exited normally; database hold retained\n./Users/smishra9/Applications/funProj/Projec_TunTun/Project_TunTun/.worktrees/live-cloud-production-composition/.venv/lib/python3.12/site-packages/langgraph/checkpoint/base/__init__.py:17: LangChainPendingDeprecationWarning: The default value of `allowed_objects` will change in a future version. Pass an explicit value (e.g., allowed_objects='messages' or allowed_objects='core') to suppress this warning.\n  from langgraph.checkpoint.serde.jsonplus import JsonPlusSerializer\ncapture fault wait_timeout: exact child exited normally; database hold retained\n.capture fault task_construction: exact child exited normally; database hold retained\n./Users/smishra9/Applications/funProj/Projec_TunTun/Project_TunTun/.worktrees/live-cloud-production-composition/.venv/lib/python3.12/site-packages/langgraph/checkpoint/base/__init__.py:17: LangChainPendingDeprecationWarning: The default value of `allowed_objects` will change in a future version. Pass an explicit value (e.g., allowed_objects='messages' or allowed_objects='core') to suppress this warning.\n  from langgraph.checkpoint.serde.jsonplus import JsonPlusSerializer\n"
+  },
+  {
+    "chunk_id": "195504",
+    "wall_time_seconds": 0.422836542,
+    "exit_code": 0,
+    "original_token_count": 189,
+    "output": "..............\n=============================== warnings summary ===============================\n.venv/lib/python3.12/site-packages/langgraph/checkpoint/base/__init__.py:17\n  /Users/smishra9/Applications/funProj/Projec_TunTun/Project_TunTun/.worktrees/live-cloud-production-composition/.venv/lib/python3.12/site-packages/langgraph/checkpoint/base/__init__.py:17: LangChainPendingDeprecationWarning: The default value of `allowed_objects` will change in a future version. Pass an explicit value (e.g., allowed_objects='messages' or allowed_objects='core') to suppress this warning.\n    from langgraph.checkpoint.serde.jsonplus import JsonPlusSerializer\n\n-- Docs: https://docs.pytest.org/en/stable/how-to/capture-warnings.html\n26 passed, 1 warning in 30.86s\n"
+  },
+  {
+    "command": ".venv/bin/ruff check --no-cache tests/fixtures/search_subject_capture.py tests/integration/search/test_search_subject_capture_fixture.py tests/fixtures/search_capture_fault_probe.py tests/integration/search/test_search_subject_capture_fixture_faults.py",
+    "chunk_id": "745340",
+    "wall_time_seconds": 0.227258792,
+    "exit_code": 0,
+    "original_token_count": 5,
+    "output": "All checks passed!\n"
+  },
+  {
+    "command": ".venv/bin/ruff format --check --no-cache tests/fixtures/search_subject_capture.py tests/integration/search/test_search_subject_capture_fixture.py tests/fixtures/search_capture_fault_probe.py tests/integration/search/test_search_subject_capture_fixture_faults.py",
+    "chunk_id": "006418",
+    "wall_time_seconds": 0.195895875,
+    "exit_code": 0,
+    "original_token_count": 7,
+    "output": "4 files already formatted\n"
+  }
+]

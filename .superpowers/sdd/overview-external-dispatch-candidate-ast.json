@@ -1,0 +1,7 @@
+{
+  "chunk_id": "c99458",
+  "wall_time_seconds": 0.581886875,
+  "exit_code": 0,
+  "original_token_count": 44,
+  "output": "{\"untouched_snapshot_definitions\": 28, \"untouched_helper_definitions\": 35, \"original_assertions\": 12, \"candidate_assertions\": 13, \"raises\": 4, \"sql_and_matrix\": \"preserved\"}\n"
+}

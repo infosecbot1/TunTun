@@ -1,0 +1,30 @@
+[
+  {
+    "path": "apps/core/src/tuntun_core/adapters/reachy/ssh_ptt.py",
+    "sha256": "057b6f5640071a7967e16f15f151e22361fb975b89b8f9bb5ae4ef3ccae3d45a"
+  },
+  {
+    "path": "tests/unit/poc/test_ssh_ptt.py",
+    "sha256": "23c1b841d24e49d4ba8e3679dab4f679b3ae888df07f1de6ea1b64d8e69af273"
+  },
+  {
+    "path": "tests/fixtures/offline_reachy_ptt.py",
+    "sha256": "3079bbc2cabf02a2e321294894f382958e3a30d77db41488d1c6a2eb7079de58"
+  },
+  {
+    "path": "tests/integration/test_offline_reachy_ptt_boundary.py",
+    "sha256": "b8d8285b175846c2d1e53c8bcf793adfa6a1437b33ec262163ea3c735bab5b45"
+  },
+  {
+    "path": "tests/integration/test_installed_guest_ptt_offline.py",
+    "sha256": "1fc7720a6bee237681860715e01311d0b26adbea4a179aaea1d71d3e5d80ce53"
+  },
+  {
+    "path": "docs/superpowers/specs/2026-09-21-ptt-retained-receipt-design.md",
+    "sha256": "c9ab766139925ed4399e6aaff13143b78a204ae02c8f323e8aa9e44923a0016a"
+  },
+  {
+    "path": "docs/superpowers/plans/2026-09-21-ptt-retained-receipt.md",
+    "sha256": "ea5db787dc35e148b9cb18139c2088e6b88bb7e4f2834f981142f248aed615cf"
+  }
+]

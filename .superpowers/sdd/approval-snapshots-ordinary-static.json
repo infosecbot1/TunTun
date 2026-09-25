@@ -1,0 +1,32 @@
+{
+  "ast": {
+    "cmd": "PYTHONDONTWRITEBYTECODE=1 .venv/bin/python -B /private/tmp/tuntun-direct-composition.SPfLAR/verify-ordinary.py",
+    "result": {
+      "chunk_id": "52b513",
+      "wall_time_seconds": 0.253542625,
+      "exit_code": 0,
+      "original_token_count": 78,
+      "output": "{\"original_bodies_normalized_exact\": true, \"matrices_exact\": true, \"mutation_callbacks\": [0, 1, 1, 1, 1], \"sql_expression_counts\": [0, 2, 3, 1, 1], \"unchanged_top_level_nodes\": 58, \"accepted_definitions\": 7, \"new_cases\": 9, \"target_sha256\": \"e590568ebc3b1728655e0bde7af8fc6cb9ac68cd8d5e71cc4092774edc54433d\"}\n"
+    }
+  },
+  "ruff": {
+    "cmd": "PYTHONDONTWRITEBYTECODE=1 .venv/bin/ruff check --no-cache tests/integration/storage/test_owner_approval_snapshots.py",
+    "result": {
+      "chunk_id": "0e1ead",
+      "wall_time_seconds": 0.17982675,
+      "exit_code": 0,
+      "original_token_count": 5,
+      "output": "All checks passed!\n"
+    }
+  },
+  "format": {
+    "cmd": "PYTHONDONTWRITEBYTECODE=1 .venv/bin/ruff format --check --no-cache tests/integration/storage/test_owner_approval_snapshots.py",
+    "result": {
+      "chunk_id": "92ba32",
+      "wall_time_seconds": 0.120190208,
+      "exit_code": 0,
+      "original_token_count": 7,
+      "output": "1 file already formatted\n"
+    }
+  }
+}

@@ -1,0 +1,7 @@
+{
+  "chunk_id": "2afa10",
+  "wall_time_seconds": 0.000008291,
+  "exit_code": 1,
+  "original_token_count": 120,
+  "output": "apps/core/src/tuntun_core/services/auth/dpop.py:94: error: Argument 1 to \"require_dpop_iat_freshness\" has incompatible type \"Any | None\"; expected \"int\"  [arg-type]\napps/core/src/tuntun_core/services/auth/dpop.py:109: error: Argument \"iat\" to \"LoopbackDpopVerification\" has incompatible type \"Any | None\"; expected \"int\"  [arg-type]\npyproject.toml: note: unused section(s): module = ['LocalAuthentication', 'Quartz', 'Security']\nFound 2 errors in 1 file (checked 1 source file)\n"
+}

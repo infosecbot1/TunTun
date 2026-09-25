@@ -1,0 +1,63 @@
+*** Begin Patch
+*** Update File: tests/unit/test_package_smoke.py
+@@
+         '"0021_child_memory_locators.py").is_file()'
+     ) in makefile
+     assert (
++        force_include["migrations/versions/0022_owner_approval_evidence.py"]
++        == "tuntun_core/_migration_assets/migrations/versions/"
++        "0022_owner_approval_evidence.py"
++    )
++    assert (
++        'assert (config_path.parent / "migrations" / "versions" / '
++        '"0022_owner_approval_evidence.py").is_file()'
++    ) in makefile
++    assert (
++        force_include["migrations/versions/0023_search_status_lifecycle.py"]
++        == "tuntun_core/_migration_assets/migrations/versions/"
++        "0023_search_status_lifecycle.py"
++    )
++    assert (
++        'assert (config_path.parent / "migrations" / "versions" / '
++        '"0023_search_status_lifecycle.py").is_file()'
++    ) in makefile
++    assert (
+         'assert db.execute("SELECT version_num FROM alembic_version").fetchall() '
+-        '== [("0021_child_memory_locators",)]'
++        '== [("0023_search_status_lifecycle",)]'
+     ) in makefile
+     assert "private_beta_child_trial" in makefile
+     assert "guardian_generation IS NOT NULL" in makefile
+     assert '"webauthn_credentials" in lifecycle_tables' in makefile
+     assert '"child_memory_approval_locators" in lifecycle_tables' in makefile
++    assert (
++        'assert {name for name in lifecycle_tables if name.startswith("search_status_")} '
++        '== {"search_status_coverage", "search_status_household", '
++        '"search_status_current", "search_status_route_index"}'
++    ) in makefile
++    assert (
++        'assert db.execute("SELECT singleton,projection_version,writer_protocol_version,'
++        'state,admission_baseline,installed_route_count,installed_receipt_count '
++        'FROM search_status_coverage").fetchall() '
++        '== [(1, 1, 1, "incomplete", 0, None, None)]'
++    ) in makefile
++    for table in (
++        "search_status_household",
++        "search_status_current",
++        "search_status_route_index",
++    ):
++        assert f'assert db.execute("SELECT COUNT(*) FROM {table}").fetchone() == (0,)' in makefile
+ 
+ 
+ def test_core_wheel_smoke_assertions_track_live_cloud_resource_bundle() -> None:
+*** Update File: tests/integration/deploy/test_core_macos_lifecycle.py
+@@
+ 
+     assert (
+         storage_commands._verify_linear_migration_graph(root / "apps/core/migrations/versions")
+-        == "0021_child_memory_locators"
++        == "0023_search_status_lifecycle"
+     )
+ 
+ 
+*** End Patch

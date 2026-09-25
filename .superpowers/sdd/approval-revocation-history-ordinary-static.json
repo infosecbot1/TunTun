@@ -1,0 +1,11 @@
+{
+  "command": "PYTHONDONTWRITEBYTECODE=1 .venv/bin/python -B '/private/tmp/tuntun-revocation-history.ZeH54N/verify-ordinary.py' && .venv/bin/ruff check tests/integration/storage/test_action_approval_revocation_history.py && .venv/bin/ruff format --check tests/integration/storage/test_action_approval_revocation_history.py",
+  "terminal": {
+    "chunk_id": "bb1ce6",
+    "wall_time_seconds": 0.312873292,
+    "exit_code": 0,
+    "original_token_count": 69,
+    "output": "PASS:4 exact normalized original bodies/9cases;19asserts/1raises/5originals;2 exacthelperproposal blocks + original stage semantics;3other tests/alllegacyhelpers/class/importexports preserved;only approved additive imports/plugin\nAll checks passed!\n1 file already formatted\n"
+  },
+  "note": "Initial lint81d353 E501 103characters: split one identical SQL literal; formatter applied; exact AST verified afterward."
+}

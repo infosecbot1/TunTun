@@ -1,0 +1,30 @@
+*** Begin Patch
+*** Update File: tests/unit/api/test_owner_search_projection.py
+@@
+-def test_provider_membership_is_openai_plus_optional_qwen_only() -> None:
++@pytest.mark.parametrize("query", ("no-match", " \u3000 "))
++def test_profile_corpus_overflow_fails_before_query_filtering(query: str) -> None:
++    profiles = tuple(_profile(1_000 + index, f"Profile {index:02d}") for index in range(17))
++
++    with pytest.raises(ValueError, match="owner search profile corpus is invalid"):
++        _project(query, profiles=profiles)
++
++
++@pytest.mark.parametrize("query", ("no-match", " \u3000 "))
++def test_backup_corpus_overflow_fails_before_query_filtering(query: str) -> None:
++    alphabet = "ABCDEFGHIJKLMNOPQRSTUVWXYZ234567"
++    backups = tuple(
++        _backup(
++            2_000 + index,
++            f"backup-boundary-{index:03d}",
++            handle=BACKUP_HANDLE[:-2] + alphabet[index // 32] + alphabet[index % 32],
++        )
++        for index in range(257)
++    )
++
++    with pytest.raises(ValueError, match="owner search backup corpus is invalid"):
++        _project(query, backups=backups)
++
++
++def test_provider_membership_is_openai_plus_optional_qwen_only() -> None:
+*** End Patch

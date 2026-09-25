@@ -1,0 +1,45 @@
+{
+  "command": "PYTHONDONTWRITEBYTECODE=1 .venv/bin/python -c '\nimport os, signal, subprocess, sys\ndisk = os.statvfs(\".\")\nif disk.f_bavail * disk.f_frsize < 512 * 1024 * 1024:\n    raise SystemExit(\"insufficient scratch space: test not launched\")\ndef interrupted(signum, frame):\n    raise KeyboardInterrupt\nsignal.signal(signal.SIGTERM, interrupted)\nchild_env = dict(os.environ, TMPDIR=\"/private/tmp\", PYTHONDONTWRITEBYTECODE=\"1\")\nchild = subprocess.Popen(sys.argv[1:], start_new_session=True, env=child_env)\ntry:\n    result = child.wait(timeout=180)\nexcept BaseException:\n    try:\n        os.killpg(child.pid, signal.SIGKILL)\n    except ProcessLookupError:\n        pass\n    child.wait(timeout=10)\n    raise\nraise SystemExit(result)\n' .venv/bin/python -B -m pytest -q --tb=short -p no:cacheprovider --basetemp='/private/tmp/tuntun-action-memory-batch.CwnGoE/final50' 'tests/integration/storage/test_owner_approval_evidence_producers.py::test_real_production_five_kinds_capture_selected_rule_and_scope' 'tests/integration/storage/test_owner_approval_evidence_producers.py::test_actual_reference_actions_capture_exact_original_key' 'tests/integration/storage/test_owner_approval_evidence_producers.py::test_actual_action_staging_preserves_sql_authority_generation_above_jcs_count_range' 'tests/integration/storage/test_owner_approval_evidence_producers.py::test_async_existing_request_authenticates_after_primitive_worker_transfer' 'tests/integration/storage/test_owner_approval_evidence_producers.py::test_actual_child_decision_shape_retains_existing_passkey_floor' 'tests/integration/storage/test_owner_approval_evidence_producers.py::test_repository_rejects_subclassed_request_keys_before_lookup' 'tests/integration/storage/test_owner_approval_evidence_producers.py::test_intended_memory_scope_mismatch_rolls_back_action_source' 'tests/integration/storage/test_owner_approval_evidence_producers.py::test_actual_action_retry_retains_original_link_and_actor_generation' 'tests/integration/storage/test_owner_approval_evidence_producers.py::test_identical_repository_retry_and_conflicting_signed_value' 'tests/integration/storage/test_owner_approval_evidence_producers.py::test_actual_action_stage_persists_request_evidence' 'tests/integration/storage/test_owner_approval_evidence_producers.py::test_actual_memory_stage_persists_request_in_same_uow' 'tests/integration/storage/test_owner_approval_evidence_producers.py::test_real_underlying_memory_records_exact_facts_and_full_draft' 'tests/integration/storage/test_owner_approval_evidence_producers.py::test_retained_memory_metadata_drift_is_rejected' 'tests/integration/storage/test_owner_approval_evidence_producers.py::test_intended_stage_and_independent_underlying_writer_agree' 'tests/integration/storage/test_owner_approval_evidence_producers.py::test_production_composition_shares_exact_signer_repository_and_factory' 'tests/integration/storage/test_owner_approval_evidence_producers.py::test_retry_preserves_signed_bytes_and_original_time' 'tests/integration/storage/test_owner_approval_evidence_producers.py::test_retry_marker_integrity_and_legacy_no_backfill' 'tests/integration/storage/test_owner_approval_evidence_producers.py::test_actual_staging_failure_rolls_back_entire_request' 'tests/integration/storage/test_owner_approval_evidence_producers.py::test_expired_memory_return_inserts_neither_source_nor_evidence' 'tests/integration/storage/test_owner_approval_evidence_producers.py::test_cancellation_after_actual_evidence_write_rolls_back_request' 'tests/integration/identity/test_subject_revocation_handlers.py::test_task1_identity_services_container_composes_without_provider_workers'",
+  "selectors": [
+    "tests/integration/storage/test_owner_approval_evidence_producers.py::test_real_production_five_kinds_capture_selected_rule_and_scope",
+    "tests/integration/storage/test_owner_approval_evidence_producers.py::test_actual_reference_actions_capture_exact_original_key",
+    "tests/integration/storage/test_owner_approval_evidence_producers.py::test_actual_action_staging_preserves_sql_authority_generation_above_jcs_count_range",
+    "tests/integration/storage/test_owner_approval_evidence_producers.py::test_async_existing_request_authenticates_after_primitive_worker_transfer",
+    "tests/integration/storage/test_owner_approval_evidence_producers.py::test_actual_child_decision_shape_retains_existing_passkey_floor",
+    "tests/integration/storage/test_owner_approval_evidence_producers.py::test_repository_rejects_subclassed_request_keys_before_lookup",
+    "tests/integration/storage/test_owner_approval_evidence_producers.py::test_intended_memory_scope_mismatch_rolls_back_action_source",
+    "tests/integration/storage/test_owner_approval_evidence_producers.py::test_actual_action_retry_retains_original_link_and_actor_generation",
+    "tests/integration/storage/test_owner_approval_evidence_producers.py::test_identical_repository_retry_and_conflicting_signed_value",
+    "tests/integration/storage/test_owner_approval_evidence_producers.py::test_actual_action_stage_persists_request_evidence",
+    "tests/integration/storage/test_owner_approval_evidence_producers.py::test_actual_memory_stage_persists_request_in_same_uow",
+    "tests/integration/storage/test_owner_approval_evidence_producers.py::test_real_underlying_memory_records_exact_facts_and_full_draft",
+    "tests/integration/storage/test_owner_approval_evidence_producers.py::test_retained_memory_metadata_drift_is_rejected",
+    "tests/integration/storage/test_owner_approval_evidence_producers.py::test_intended_stage_and_independent_underlying_writer_agree",
+    "tests/integration/storage/test_owner_approval_evidence_producers.py::test_production_composition_shares_exact_signer_repository_and_factory",
+    "tests/integration/storage/test_owner_approval_evidence_producers.py::test_retry_preserves_signed_bytes_and_original_time",
+    "tests/integration/storage/test_owner_approval_evidence_producers.py::test_retry_marker_integrity_and_legacy_no_backfill",
+    "tests/integration/storage/test_owner_approval_evidence_producers.py::test_actual_staging_failure_rolls_back_entire_request",
+    "tests/integration/storage/test_owner_approval_evidence_producers.py::test_expired_memory_return_inserts_neither_source_nor_evidence",
+    "tests/integration/storage/test_owner_approval_evidence_producers.py::test_cancellation_after_actual_evidence_write_rolls_back_request",
+    "tests/integration/identity/test_subject_revocation_handlers.py::test_task1_identity_services_container_composes_without_provider_workers"
+  ],
+  "initial": {
+    "chunk_id": "a42bc2",
+    "wall_time_seconds": 1.00136,
+    "session_id": 12596,
+    "original_token_count": 0,
+    "output": ""
+  },
+  "intermediate": {
+    "chunk_id": "58b6e3",
+    "session_id": 12596,
+    "output": "........................"
+  },
+  "terminal": {
+    "chunk_id": "63ebf1",
+    "wall_time_seconds": 0.000007667,
+    "exit_code": 0,
+    "original_token_count": 296,
+    "output": "..........................                       [100%]\n=============================== warnings summary ===============================\n.venv/lib/python3.12/site-packages/langgraph/checkpoint/base/__init__.py:17\n  /Users/smishra9/Applications/funProj/Projec_TunTun/Project_TunTun/.worktrees/live-cloud-production-composition/.venv/lib/python3.12/site-packages/langgraph/checkpoint/base/__init__.py:17: LangChainPendingDeprecationWarning: The default value of `allowed_objects` will change in a future version. Pass an explicit value (e.g., allowed_objects='messages' or allowed_objects='core') to suppress this warning.\n    from langgraph.checkpoint.serde.jsonplus import JsonPlusSerializer\n\n.venv/lib/python3.12/site-packages/_pytest/config/__init__.py:833\n  /Users/smishra9/Applications/funProj/Projec_TunTun/Project_TunTun/.worktrees/live-cloud-production-composition/.venv/lib/python3.12/site-packages/_pytest/config/__init__.py:833: PytestAssertRewriteWarning: Module already imported so cannot be rewritten; tests.owner_lockout_support\n    self.import_plugin(import_spec)\n\n-- Docs: https://docs.pytest.org/en/stable/how-to/capture-warnings.html\n50 passed, 2 warnings in 32.33s\n"
+  }
+}

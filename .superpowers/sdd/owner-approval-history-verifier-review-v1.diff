@@ -1,0 +1,1998 @@
+diff --git a/.superpowers/sdd/owner-approval-history-verifier-before/apps/core/src/tuntun_core/services/actions/approval_evidence.py b/apps/core/src/tuntun_core/services/actions/approval_evidence.py
+index 2a78003..aa5d292 100644
+--- a/.superpowers/sdd/owner-approval-history-verifier-before/apps/core/src/tuntun_core/services/actions/approval_evidence.py
++++ b/apps/core/src/tuntun_core/services/actions/approval_evidence.py
+@@ -251,30 +251,58 @@ class ApprovalDecisionEvidence:
+     household_id: UUID
+     request_commitment: CommitmentValue
+     decision: Literal["approved", "rejected"]
+-    cause: Literal["accepted_action", "memory_decision"]
++    cause: Literal["accepted_action", "memory_decision", "direct_memory_decision"]
+     actor_subject_id: UUID | None
+     reviewed_at: datetime
+     grant_consumed_at: datetime
+     grant_id: UUID
+-    decision_action_id: UUID
++    decision_action_id: UUID | None
+     claim_id: UUID | None
+     receipt_id: UUID | None
++    enrollment_id: UUID | None
+ 
+     def __post_init__(self) -> None:
+         _event(self.key, self.household_id, self.request_commitment, self.actor_subject_id)
+         _literal(self.decision, ("approved", "rejected"))
+-        _literal(self.cause, ("accepted_action", "memory_decision"))
++        _literal(self.cause, ("accepted_action", "memory_decision", "direct_memory_decision"))
+         _require((self.cause == "accepted_action") == (self.key.namespace == "action"))
+         _time(self.reviewed_at)
+         _time(self.grant_consumed_at)
+         _require(self.grant_consumed_at <= self.reviewed_at)
+         if self.cause == "accepted_action":
+             _require(self.grant_consumed_at == self.reviewed_at)
+-        for value in (self.grant_id, self.decision_action_id):
+-            _exact(value, UUID)
+-        for optional_id in (self.claim_id, self.receipt_id):
++        _exact(self.grant_id, UUID)
++        for optional_id in (
++            self.decision_action_id,
++            self.claim_id,
++            self.receipt_id,
++            self.enrollment_id,
++        ):
+             if optional_id is not None:
+                 _exact(optional_id, UUID)
++        if self.cause == "accepted_action":
++            _require(
++                self.decision == "approved"
++                and self.decision_action_id == self.key.request_id
++                and ((self.claim_id is None) != (self.receipt_id is None))
++            )
++        elif self.cause == "memory_decision":
++            _require(
++                self.actor_subject_id is not None
++                and self.decision_action_id is not None
++                and self.decision_action_id != self.key.request_id
++                and self.claim_id is None
++                and self.receipt_id is None
++                and self.enrollment_id is None
++            )
++        else:
++            _require(
++                self.actor_subject_id is not None
++                and self.decision_action_id is None
++                and self.claim_id is None
++                and self.receipt_id is None
++                and self.enrollment_id is None
++            )
+ 
+ 
+ @dataclass(frozen=True, slots=True)
+
+diff --git a/.superpowers/sdd/owner-approval-history-verifier-before/apps/core/src/tuntun_core/adapters/sqlcipher/owner_approval_history.py b/apps/core/src/tuntun_core/adapters/sqlcipher/owner_approval_history.py
+index 12b4f44..e637147 100644
+--- a/.superpowers/sdd/owner-approval-history-verifier-before/apps/core/src/tuntun_core/adapters/sqlcipher/owner_approval_history.py
++++ b/apps/core/src/tuntun_core/adapters/sqlcipher/owner_approval_history.py
+@@ -3,6 +3,7 @@
+ from __future__ import annotations
+ 
+ import base64
++import re
+ from collections.abc import Callable
+ from dataclasses import dataclass
+ from datetime import datetime, timedelta
+@@ -10,14 +11,31 @@ from typing import Literal, cast
+ from uuid import UUID
+ 
+ from tuntun_core.services.actions.approval_evidence import (
++    ApprovalClosureEvidence,
++    ApprovalDecisionEvidence,
++    ApprovalEvidenceCommitments,
++    ApprovalRequestEvidence,
++    ApprovalRequestKey,
+     CommitmentValue,
+     SealedApprovalEvidence,
+ )
+ from tuntun_core.services.actions.claims import ActionExecutionClaim, ActionExecutionClaimState
++from tuntun_core.services.identity.runtime import PrivateCommitmentService, Task1IdentityKeyMaterial
+ 
+ type HistoryScalar = None | bool | int | str | bytes | UUID | datetime
+ type HistoryFields = tuple[tuple[str, HistoryScalar], ...]
+ type ApprovalHistoryData = tuple[UUID, datetime, tuple[tuple[str, HistoryFields], ...]]
++type ApprovalSupportSelectionData = tuple[
++    UUID,
++    datetime,
++    int,
++    tuple[UUID, ...],
++    tuple[UUID, ...],
++    tuple[UUID, ...],
++    tuple[UUID, ...],
++    tuple[UUID, ...],
++    tuple[UUID, ...],
++]
+ type _Table = Literal[
+     "action",
+     "memory",
+@@ -44,6 +62,26 @@ class ApprovalHistorySnapshot:
+     rows: tuple[ApprovalSourceRow, ...]
+ 
+ 
++@dataclass(frozen=True, slots=True)
++class ApprovalHistoryVerificationKeys:
++    request_decision_material: Task1IdentityKeyMaterial
++
++
++@dataclass(frozen=True, slots=True)
++class VerifiedDecisionFacts:
++    key: ApprovalRequestKey
++    decision: Literal["approved", "rejected", "closed"]
++    reviewed_at: datetime | None
++    closed_at: datetime | None
++    cause: Literal["human", "invalidated", "terminal_unknown"]
++
++
++@dataclass(frozen=True, slots=True)
++class VerifiedApprovalHistory:
++    requests: tuple[ApprovalRequestEvidence, ...]
++    decisions: tuple[VerifiedDecisionFacts, ...]
++
++
+ def _require(valid: bool) -> None:
+     if not valid:
+         raise ValueError("invalid approval history snapshot")
+@@ -102,6 +140,12 @@ def _bytes(value: object) -> None:
+     _require(type(value) is bytes)
+ 
+ 
++def _provider(value: object) -> None:
++    _require(
++        type(value) is str and re.fullmatch(r"[a-z][a-z0-9_.-]{0,63}", value, re.ASCII) is not None
++    )
++
++
+ _UUID_OR_NONE = _optional(_uuid)
+ _TIME_OR_NONE = _optional(_time)
+ _EVIDENCE_FIELDS: dict[str, _Check] = {
+@@ -170,9 +214,11 @@ _SCHEMAS: dict[str, dict[str, _Check]] = {
+         "proposal_id": _uuid,
+         "grant_id": _UUID_OR_NONE,
+         "claim_id": _UUID_OR_NONE,
++        "provider_name": _optional(_provider),
+         "receipt_id": _UUID_OR_NONE,
+         "state": _enum("open", "external_pending", "executed", "expired"),
+         "admin_session_id": _uuid,
++        "idempotency_key": _uuid,
+         "created_at": _time,
+         "expires_at": _time,
+         "executed_at": _TIME_OR_NONE,
+@@ -301,3 +347,631 @@ def approval_history_snapshot_from_data(data: ApprovalHistoryData) -> ApprovalHi
+         seen.add(identity)
+         rows.append(ApprovalSourceRow(cast(_Table, table), tuple(fresh_fields)))
+     return ApprovalHistorySnapshot(household_id, observed_at, tuple(rows))
++
++
++def verify_approval_history(
++    snapshot: ApprovalHistorySnapshot, *, keys: ApprovalHistoryVerificationKeys
++) -> VerifiedApprovalHistory:
++    normalized, requests, decisions, closures, sources = _authenticate(snapshot, keys)
++    _candidate_relationships(requests)
++    _verify_support(normalized, requests, decisions, sources)
++    facts: list[VerifiedDecisionFacts] = []
++    for key, request in requests.items():
++        decision = decisions.get(key)
++        closure = closures.get(key)
++        source = sources[key]
++        values = dict(source.fields)
++        if decision is not None:
++            _decision_source(request, decision, values, requests, decisions)
++            if closure is not None:
++                _require(closure.closed_at >= decision.reviewed_at)
++            facts.append(
++                VerifiedDecisionFacts(key, decision.decision, decision.reviewed_at, None, "human")
++            )
++        elif closure is not None:
++            _undecided_source(request, values, has_closure=True, observed_at=normalized.observed_at)
++            facts.append(
++                VerifiedDecisionFacts(key, "closed", None, closure.closed_at, "invalidated")
++            )
++        else:
++            _undecided_source(
++                request, values, has_closure=False, observed_at=normalized.observed_at
++            )
++    ordered = sorted(
++        requests.values(),
++        key=lambda item: (
++            item.created_at,
++            item.key.namespace,
++            item.key.request_id.bytes,
++            item.key.version,
++        ),
++    )
++    by_key = {request.key: index for index, request in enumerate(ordered)}
++    facts.sort(key=lambda item: by_key[item.key])
++    return VerifiedApprovalHistory(tuple(ordered), tuple(facts))
++
++
++def approval_history_support_selection(
++    snapshot: ApprovalHistorySnapshot, *, keys: ApprovalHistoryVerificationKeys
++) -> ApprovalSupportSelectionData:
++    normalized, requests, decisions, closures, sources = _authenticate(snapshot, keys)
++    _candidate_relationships(requests)
++    _require(
++        all(
++            row.table in ("action", "memory", "request_evidence", "event_evidence")
++            for row in normalized.rows
++        )
++    )
++    for key, request in requests.items():
++        values = dict(sources[key].fields)
++        decision = decisions.get(key)
++        closure = closures.get(key)
++        if decision is not None:
++            _decision_source(request, decision, values, requests, decisions)
++            if closure is not None:
++                _require(closure.closed_at >= decision.reviewed_at)
++        else:
++            _undecided_source(
++                request,
++                values,
++                has_closure=closure is not None,
++                observed_at=normalized.observed_at,
++            )
++    action_ids = {key.request_id for key in requests if key.namespace == "action"}
++    grants = {event.grant_id for event in decisions.values()}
++    claims = {event.claim_id for event in decisions.values() if event.claim_id is not None}
++    receipts = {event.receipt_id for event in decisions.values() if event.receipt_id is not None}
++    enrollments = {
++        event.enrollment_id for event in decisions.values() if event.enrollment_id is not None
++    }
++    create_grants = {
++        event.grant_id
++        for key, event in decisions.items()
++        if requests[key].action == "identity.enroll"
++    }
++    for key, source in sources.items():
++        values = dict(source.fields)
++        if key.namespace == "action" and values["execution_receipt_id"] is not None:
++            receipts.add(cast(UUID, values["execution_receipt_id"]))
++        if key.namespace == "memory" and values["decision_grant_id"] is not None:
++            grants.add(cast(UUID, values["decision_grant_id"]))
++        request = requests[key]
++        if request.action == "identity.enrollment.cancel" and request.resource_id is not None:
++            enrollments.add(request.resource_id)
++    evidence_count = sum(
++        row.table in ("request_evidence", "event_evidence") for row in normalized.rows
++    )
++    _require(evidence_count <= 4096)
++    vectors = (action_ids, grants, claims, receipts, enrollments, create_grants)
++    _require(all(len(vector) <= 8192 for vector in vectors))
++    action_vector = tuple(sorted(action_ids, key=lambda value: value.bytes))
++    grant_vector = tuple(sorted(grants, key=lambda value: value.bytes))
++    claim_vector = tuple(sorted(claims, key=lambda value: value.bytes))
++    receipt_vector = tuple(sorted(receipts, key=lambda value: value.bytes))
++    enrollment_vector = tuple(sorted(enrollments, key=lambda value: value.bytes))
++    create_grant_vector = tuple(sorted(create_grants, key=lambda value: value.bytes))
++    return (
++        normalized.household_id,
++        normalized.observed_at,
++        evidence_count,
++        action_vector,
++        grant_vector,
++        claim_vector,
++        receipt_vector,
++        enrollment_vector,
++        create_grant_vector,
++    )
++
++
++def _snapshot_data(snapshot: ApprovalHistorySnapshot) -> ApprovalHistoryData:
++    _require(type(snapshot) is ApprovalHistorySnapshot)
++    _require(type(snapshot.rows) is tuple)
++    rows: list[tuple[str, HistoryFields]] = []
++    for row in snapshot.rows:
++        _require(type(row) is ApprovalSourceRow)
++        rows.append((row.table, row.fields))
++    return (
++        snapshot.household_id,
++        snapshot.observed_at,
++        tuple(rows),
++    )
++
++
++def _verification_signer(keys: ApprovalHistoryVerificationKeys) -> ApprovalEvidenceCommitments:
++    _require(type(keys) is ApprovalHistoryVerificationKeys)
++    material = keys.request_decision_material
++    _require(type(material) is Task1IdentityKeyMaterial)
++    commitments = PrivateCommitmentService(material)
++    return ApprovalEvidenceCommitments(commitments)
++
++
++def _sealed(values: dict[str, HistoryScalar]) -> SealedApprovalEvidence:
++    return SealedApprovalEvidence(
++        cast(bytes, values["payload"]),
++        CommitmentValue("HMAC-SHA-256", cast(str, values["key_id"]), cast(str, values["mac"])),
++    )
++
++
++def _key(values: dict[str, HistoryScalar]) -> ApprovalRequestKey:
++    return ApprovalRequestKey(
++        cast(Literal["action", "memory"], values["namespace"]),
++        cast(UUID, values["request_id"]),
++        cast(int, values["request_version"]),
++    )
++
++
++def _authenticate(
++    snapshot: ApprovalHistorySnapshot, keys: ApprovalHistoryVerificationKeys
++) -> tuple[
++    ApprovalHistorySnapshot,
++    dict[ApprovalRequestKey, ApprovalRequestEvidence],
++    dict[ApprovalRequestKey, ApprovalDecisionEvidence],
++    dict[ApprovalRequestKey, ApprovalClosureEvidence],
++    dict[ApprovalRequestKey, ApprovalSourceRow],
++]:
++    normalized = approval_history_snapshot_from_data(_snapshot_data(snapshot))
++    signer = _verification_signer(keys)
++    sources: dict[ApprovalRequestKey, ApprovalSourceRow] = {}
++    request_rows: dict[ApprovalRequestKey, ApprovalSourceRow] = {}
++    event_rows: list[ApprovalSourceRow] = []
++    for row in normalized.rows:
++        values = dict(row.fields)
++        if row.table in ("action", "memory"):
++            key = ApprovalRequestKey(row.table, cast(UUID, values["request_id"]), 1)
++            _require(key not in sources)
++            _require(values["household_id"] == normalized.household_id)
++            _require(cast(datetime, values["created_at"]) <= normalized.observed_at)
++            _require(values["approval_evidence_format"] == 1)
++            sources[key] = row
++        elif row.table == "request_evidence":
++            key = _key(values)
++            _require(key not in request_rows)
++            request_rows[key] = row
++        elif row.table == "event_evidence":
++            event_rows.append(row)
++    _require(set(request_rows) == set(sources))
++    requests: dict[ApprovalRequestKey, ApprovalRequestEvidence] = {}
++    commitments: dict[ApprovalRequestKey, CommitmentValue] = {}
++    for key, row in request_rows.items():
++        values = dict(row.fields)
++        request = signer.open_request(_sealed(values))
++        _require(request.key == key and request.household_id == normalized.household_id)
++        _match_source(request, dict(sources[key].fields))
++        requests[key] = request
++        commitments[key] = _sealed(values).commitment
++    decisions: dict[ApprovalRequestKey, ApprovalDecisionEvidence] = {}
++    closures: dict[ApprovalRequestKey, ApprovalClosureEvidence] = {}
++    for row in event_rows:
++        values = dict(row.fields)
++        key = _key(values)
++        _require(key in requests)
++        kind = values["record_kind"]
++        if kind == "decision":
++            _require(key not in decisions)
++            decision = signer.open_decision(_sealed(values))
++            _require(decision.key == key and decision.household_id == normalized.household_id)
++            _require(decision.request_commitment == commitments[key])
++            _require(requests[key].created_at <= decision.reviewed_at <= normalized.observed_at)
++            _require(decision.reviewed_at < requests[key].expires_at)
++            decisions[key] = decision
++        else:
++            _require(key not in closures)
++            closure = signer.open_closure(_sealed(values))
++            _require(closure.key == key and closure.household_id == normalized.household_id)
++            _require(closure.request_commitment == commitments[key])
++            _require(requests[key].created_at <= closure.closed_at <= normalized.observed_at)
++            closures[key] = closure
++    return normalized, requests, decisions, closures, sources
++
++
++def _match_source(request: ApprovalRequestEvidence, values: dict[str, HistoryScalar]) -> None:
++    common = {
++        "request_id": request.key.request_id,
++        "version": request.key.version,
++        "household_id": request.household_id,
++        "actor_subject_id": request.actor_subject_id,
++        "session_id": request.session_id,
++        "turn_id": request.turn_id,
++        "idempotency_key": request.idempotency_key,
++        "created_at": request.created_at,
++        "expires_at": request.expires_at,
++    }
++    _require(all(values[name] == expected for name, expected in common.items()))
++    if request.key.namespace == "action":
++        assert request.parameter_commitment is not None
++        assert request.required_assurance is not None
++        expected = {
++            "actor_authority_generation": request.actor_authority_generation,
++            "resource_type": request.resource_type,
++            "resource_id": request.resource_id,
++            "resource_scope": request.resource_scope,
++            "origin": request.origin,
++            "action": request.action,
++            "required_assurance": request.required_assurance.value,
++            "policy_version": request.policy_version,
++            "parameter_commitment_key_id": request.parameter_commitment.key_id,
++            "parameter_commitment_hmac": base64.b64decode(request.parameter_commitment.value_b64),
++        }
++    else:
++        expected = {
++            "target_subject_id": request.target_subject_id,
++            "operation": request.action.removeprefix("memory."),
++            "target_memory_id": request.resource_id,
++            "expected_memory_version": request.memory_target_version,
++            "sensitivity": request.memory_source_sensitivity,
++        }
++    _require(all(values[name] == value for name, value in expected.items()))
++
++
++def _decision_source(
++    request: ApprovalRequestEvidence,
++    event: ApprovalDecisionEvidence,
++    values: dict[str, HistoryScalar],
++    requests: dict[ApprovalRequestKey, ApprovalRequestEvidence],
++    decisions: dict[ApprovalRequestKey, ApprovalDecisionEvidence],
++) -> None:
++    if request.key.namespace == "action":
++        _require(event.cause == "accepted_action" and event.decision == "approved")
++        if event.receipt_id is not None:
++            _require(
++                values["status"] == "executed"
++                and values["execution_receipt_id"] == event.receipt_id
++            )
++        else:
++            _require(
++                event.claim_id is not None
++                and values["status"] in ("pending", "expired", "executed")
++            )
++        _require((request.action == "identity.enroll") == (event.enrollment_id is not None))
++        if request.action == "identity.enroll":
++            _require(event.receipt_id is not None and event.claim_id is None)
++        return
++    expected_status = "approved" if event.decision == "approved" else "rejected"
++    _require(
++        values["status"] == expected_status
++        and values["decided_at"] == event.reviewed_at
++        and values["decided_by_subject_id"] == event.actor_subject_id
++        and values["decision_grant_id"] == event.grant_id
++    )
++    if event.cause == "direct_memory_decision":
++        _require(event.actor_subject_id == request.target_subject_id)
++        return
++    _require(event.cause == "memory_decision" and event.decision_action_id is not None)
++    assert event.decision_action_id is not None
++    action_key = ApprovalRequestKey("action", event.decision_action_id, 1)
++    if action_key in requests:
++        action = requests[action_key]
++        _require(
++            action.memory_request == request.key
++            and action.resource_id == request.key.request_id
++            and action.target_subject_id == request.target_subject_id
++            and action.action
++            in (
++                ("memory.reject",)
++                if event.decision == "rejected"
++                else ("memory.approve", "memory.edit_approve")
++            )
++        )
++        accepted = decisions.get(action_key)
++        _require(
++            accepted is not None
++            and accepted.actor_subject_id == event.actor_subject_id
++            and accepted.grant_id == event.grant_id
++            and accepted.grant_consumed_at == event.grant_consumed_at
++        )
++
++
++def _undecided_source(
++    request: ApprovalRequestEvidence,
++    values: dict[str, HistoryScalar],
++    *,
++    has_closure: bool,
++    observed_at: datetime,
++) -> None:
++    status = values["status"]
++    if request.key.namespace == "action":
++        _require(status != "executed")
++        _require(status == "pending" or has_closure or observed_at >= request.expires_at)
++    else:
++        _require(status not in ("approved", "rejected"))
++        _require(status == "pending" or has_closure or observed_at >= request.expires_at)
++
++
++def _candidate_relationships(
++    requests: dict[ApprovalRequestKey, ApprovalRequestEvidence],
++) -> None:
++    references = {
++        "memory.approve",
++        "memory.edit_approve",
++        "memory.reject",
++        "memory.expire",
++    }
++    for request in requests.values():
++        if request.action not in references | {"memory.propose"}:
++            continue
++        assert request.memory_request is not None
++        underlying = requests.get(request.memory_request)
++        if request.action in references:
++            _require(underlying is not None)
++        if underlying is not None:
++            _require(
++                underlying.key.namespace == "memory"
++                and request.resource_id == underlying.key.request_id
++                and request.target_subject_id == underlying.target_subject_id
++            )
++            if request.action == "memory.propose":
++                _require(request.memory_draft_commitment == underlying.memory_draft_commitment)
++
++
++def _verify_support(
++    snapshot: ApprovalHistorySnapshot,
++    requests: dict[ApprovalRequestKey, ApprovalRequestEvidence],
++    decisions: dict[ApprovalRequestKey, ApprovalDecisionEvidence],
++    sources: dict[ApprovalRequestKey, ApprovalSourceRow],
++) -> None:
++    action_ids = {key.request_id for key in requests if key.namespace == "action"}
++    source_grants: dict[UUID, tuple[UUID, UUID]] = {}
++    for key, source in sources.items():
++        if key.namespace != "memory":
++            continue
++        values = dict(source.fields)
++        grant_id = values["decision_grant_id"]
++        if grant_id is None:
++            continue
++        source_binding = (
++            cast(UUID, values["household_id"]),
++            cast(UUID, values["actor_subject_id"]),
++        )
++        previous = source_grants.setdefault(cast(UUID, grant_id), source_binding)
++        _require(previous == source_binding)
++    expected_claims = {event.claim_id for event in decisions.values() if event.claim_id is not None}
++    expected_receipts = {
++        event.receipt_id for event in decisions.values() if event.receipt_id is not None
++    }
++    expected_grants = {event.grant_id for event in decisions.values()} | set(source_grants)
++    expected_enrollments = {
++        event.enrollment_id for event in decisions.values() if event.enrollment_id is not None
++    }
++    create_grants = {
++        event.grant_id
++        for key, event in decisions.items()
++        if requests[key].action == "identity.enroll"
++    }
++    cancel_targets = {
++        request.resource_id
++        for request in requests.values()
++        if request.action == "identity.enrollment.cancel" and request.resource_id is not None
++    }
++    prepared_by_proposal: dict[UUID, dict[str, HistoryScalar]] = {}
++    claims: dict[UUID, dict[str, HistoryScalar]] = {}
++    receipts: dict[UUID, dict[str, HistoryScalar]] = {}
++    grants: dict[UUID, dict[str, HistoryScalar]] = {}
++    enrollments: dict[UUID, dict[str, HistoryScalar]] = {}
++    for row in snapshot.rows:
++        values = dict(row.fields)
++        if row.table == "prepared":
++            proposal = cast(UUID, values["proposal_id"])
++            _require(proposal in action_ids and proposal not in prepared_by_proposal)
++            prepared_by_proposal[proposal] = values
++            for name, collection in (
++                ("claim_id", expected_claims),
++                ("receipt_id", expected_receipts),
++                ("grant_id", expected_grants),
++            ):
++                if values[name] is not None:
++                    collection.add(cast(UUID, values[name]))
++        elif row.table == "claim":
++            claim_id = cast(UUID, values["claim_id"])
++            _require(cast(UUID, values["proposal_id"]) in action_ids)
++            claims[claim_id] = values
++            expected_grants.add(cast(UUID, values["grant_id"]))
++            if values["receipt_id"] is not None:
++                expected_receipts.add(cast(UUID, values["receipt_id"]))
++        elif row.table == "receipt":
++            _require(cast(UUID, values["proposal_id"]) in action_ids)
++            receipts[cast(UUID, values["id"])] = values
++        elif row.table == "grant":
++            grants[cast(UUID, values["id"])] = values
++        elif row.table == "enrollment":
++            enrollments[cast(UUID, values["id"])] = values
++    _require(set(claims) <= expected_claims)
++    _require(
++        set(receipts)
++        <= expected_receipts
++        | {
++            cast(UUID, dict(source.fields)["execution_receipt_id"])
++            for source in sources.values()
++            if source.table == "action" and dict(source.fields)["execution_receipt_id"] is not None
++        }
++    )
++    _require(set(grants) <= expected_grants)
++    for grant_id, grant in grants.items():
++        original = next((event for event in decisions.values() if event.grant_id == grant_id), None)
++        if original is not None:
++            _require(
++                grant["household_id"] == snapshot.household_id
++                and grant["subject_id"] == original.actor_subject_id
++                and grant["consumed_at"] == original.grant_consumed_at
++            )
++            continue
++        reached_binding = source_grants.get(grant_id)
++        if reached_binding is not None:
++            _require(
++                grant["household_id"] == reached_binding[0]
++                and grant["subject_id"] == reached_binding[1]
++            )
++            continue
++        linked_claim = next(
++            (claim for claim in claims.values() if claim["grant_id"] == grant_id), None
++        )
++        _require(linked_claim is not None)
++        assert linked_claim is not None
++        linked_key = ApprovalRequestKey("action", cast(UUID, linked_claim["proposal_id"]), 1)
++        linked_event = decisions.get(linked_key)
++        _require(
++            linked_event is not None
++            and grant["household_id"] == snapshot.household_id
++            and grant["subject_id"] == linked_event.actor_subject_id
++        )
++    for key, event in decisions.items():
++        request = requests[key]
++        if event.grant_id in grants:
++            grant = grants[event.grant_id]
++            _require(
++                grant["household_id"] == snapshot.household_id
++                and grant["subject_id"] == event.actor_subject_id
++                and grant["consumed_at"] == event.grant_consumed_at
++            )
++        if event.receipt_id in receipts:
++            assert event.receipt_id is not None
++            _match_receipt(receipts[event.receipt_id], request, event, snapshot.observed_at)
++        if event.claim_id in claims:
++            assert event.claim_id is not None
++            claim = claims[event.claim_id]
++            _require(
++                claim["proposal_id"] == key.request_id
++                and claim["grant_id"] == event.grant_id
++                and cast(datetime, claim["created_at"]) >= event.reviewed_at
++                and cast(datetime, claim["created_at"]) <= snapshot.observed_at
++            )
++            for stamp in (claim["sent_at"], claim["finished_at"]):
++                _require(stamp is None or cast(datetime, stamp) <= snapshot.observed_at)
++            if claim["receipt_id"] is not None:
++                source_receipt = dict(sources[key].fields)["execution_receipt_id"]
++                _require(source_receipt == claim["receipt_id"])
++        if request.action == "identity.enroll":
++            assert event.enrollment_id is not None
++            by_grant = [
++                row for row in enrollments.values() if row["auth_receipt_id"] == event.grant_id
++            ]
++            if by_grant or event.enrollment_id in enrollments:
++                _require(
++                    len(by_grant) == 1
++                    and by_grant[0]["id"] == event.enrollment_id
++                    and by_grant[0]["household_id"] == snapshot.household_id
++                    and by_grant[0]["subject_id"] == request.target_subject_id
++                )
++    for claim in claims.values():
++        key = ApprovalRequestKey("action", cast(UUID, claim["proposal_id"]), 1)
++        claim_event = decisions.get(key)
++        _require(
++            claim_event is not None
++            and claim_event.claim_id == claim["claim_id"]
++            and claim["grant_id"] == claim_event.grant_id
++        )
++    for receipt in receipts.values():
++        key = ApprovalRequestKey("action", cast(UUID, receipt["proposal_id"]), 1)
++        receipt_event = decisions.get(key)
++        _require(receipt_event is not None)
++        assert receipt_event is not None
++        _match_receipt(receipt, requests[key], receipt_event, snapshot.observed_at)
++    for proposal, prepared in prepared_by_proposal.items():
++        request = requests[ApprovalRequestKey("action", proposal, 1)]
++        prepared_event = decisions.get(ApprovalRequestKey("action", proposal, 1))
++        _require(prepared["idempotency_key"] == request.idempotency_key)
++        _require(
++            cast(datetime, prepared["created_at"])
++            < cast(datetime, prepared["expires_at"])
++            <= request.expires_at
++        )
++        state = prepared["state"]
++        if state in ("open", "expired"):
++            _require(
++                all(
++                    prepared[name] is None
++                    for name in (
++                        "grant_id",
++                        "claim_id",
++                        "provider_name",
++                        "receipt_id",
++                        "executed_at",
++                    )
++                )
++            )
++        elif state == "external_pending":
++            _require(prepared_event is not None)
++            _require(
++                prepared["grant_id"] is not None
++                and prepared["claim_id"] is not None
++                and prepared["provider_name"] is not None
++                and prepared["receipt_id"] is None
++                and prepared["executed_at"] is None
++            )
++        else:
++            _require(prepared_event is not None)
++            _require(
++                prepared["grant_id"] is not None
++                and prepared["receipt_id"] is not None
++                and prepared["executed_at"] is not None
++            )
++            _require((prepared["claim_id"] is None) == (prepared["provider_name"] is None))
++            _require(
++                cast(datetime, prepared["created_at"])
++                <= cast(datetime, prepared["executed_at"])
++                < cast(datetime, prepared["expires_at"])
++            )
++            _require(cast(datetime, prepared["executed_at"]) <= snapshot.observed_at)
++        if state in ("external_pending", "executed") and prepared_event is not None:
++            _require(prepared["grant_id"] == prepared_event.grant_id)
++            if state == "external_pending":
++                _require(
++                    prepared_event.claim_id is not None
++                    and prepared["claim_id"] == prepared_event.claim_id
++                )
++            else:
++                source_receipt = dict(sources[ApprovalRequestKey("action", proposal, 1)].fields)[
++                    "execution_receipt_id"
++                ]
++                _require(source_receipt is not None and prepared["receipt_id"] == source_receipt)
++                if prepared_event.receipt_id is not None:
++                    _require(
++                        prepared["receipt_id"] == prepared_event.receipt_id
++                        and prepared["claim_id"] is None
++                        and prepared["provider_name"] is None
++                    )
++                else:
++                    _require(
++                        prepared_event.claim_id is not None
++                        and prepared["claim_id"] == prepared_event.claim_id
++                        and prepared["provider_name"] is not None
++                    )
++        if prepared["claim_id"] is not None and prepared["claim_id"] in claims:
++            claim = claims[cast(UUID, prepared["claim_id"])]
++            _require(
++                claim["provider_name"] == prepared["provider_name"]
++                and claim["grant_id"] == prepared["grant_id"]
++            )
++    for enrollment in enrollments.values():
++        _require(
++            enrollment["id"] in expected_enrollments | cancel_targets
++            or enrollment["auth_receipt_id"] in create_grants
++        )
++        if enrollment["id"] in cancel_targets:
++            cancel = next(
++                request
++                for request in requests.values()
++                if request.action == "identity.enrollment.cancel"
++                and request.resource_id == enrollment["id"]
++            )
++            _require(
++                enrollment["household_id"] == snapshot.household_id
++                and enrollment["subject_id"] == cancel.target_subject_id
++            )
++
++
++def _match_receipt(
++    receipt: dict[str, HistoryScalar],
++    request: ApprovalRequestEvidence,
++    event: ApprovalDecisionEvidence,
++    observed_at: datetime,
++) -> None:
++    _require(
++        receipt["proposal_id"] == request.key.request_id
++        and receipt["household_id"] == request.household_id
++        and receipt["action_name"] == request.action
++        and receipt["resource_scope"] == request.resource_scope
++        and receipt["resource_id"] == request.resource_id
++        and receipt["idempotency_key"] == request.idempotency_key
++        and cast(datetime, receipt["occurred_at"]) >= event.reviewed_at
++        and cast(datetime, receipt["occurred_at"]) <= observed_at
++    )
+
+diff --git a/.superpowers/sdd/owner-approval-history-verifier-before/tests/unit/actions/test_approval_evidence.py b/tests/unit/actions/test_approval_evidence.py
+index 4cc54b9..66e4ecc 100644
+--- a/.superpowers/sdd/owner-approval-history-verifier-before/tests/unit/actions/test_approval_evidence.py
++++ b/tests/unit/actions/test_approval_evidence.py
+@@ -109,6 +109,7 @@ def decision():
+         UUID(int=0),
+         None,
+         UUID(int=9),
++        None,
+     )
+ 
+ 
+@@ -665,11 +666,59 @@ def test_underlying_memory_exact_operation_target_positive(action, target):
+ 
+ def test_memory_decision_namespace_positive():
+     value = replace(
+-        decision(), key=ApprovalRequestKey("memory", UUID(int=20), 1), cause="memory_decision"
++        decision(),
++        key=ApprovalRequestKey("memory", UUID(int=20), 1),
++        cause="memory_decision",
++        decision_action_id=UUID(int=21),
++        receipt_id=None,
+     )
+     assert signer().open_decision(signer().seal_decision(value)) == value
+ 
+ 
++def test_direct_memory_decision_has_no_fabricated_action_or_execution_result():
++    value = replace(
++        decision(),
++        key=ApprovalRequestKey("memory", UUID(int=20), 1),
++        cause="direct_memory_decision",
++        decision_action_id=None,
++        receipt_id=None,
++    )
++    assert signer().open_decision(signer().seal_decision(value)) == value
++    for changes in (
++        {"decision_action_id": UUID(int=21)},
++        {"claim_id": UUID(int=22)},
++        {"receipt_id": UUID(int=23)},
++        {"enrollment_id": UUID(int=24)},
++        {"actor_subject_id": None},
++    ):
++        with pytest.raises(ERRORS):
++            replace(value, **changes)
++
++
++def test_accepted_action_requires_approved_exact_action_and_one_execution_reference():
++    value = decision()
++    for changes in (
++        {"decision": "rejected"},
++        {"decision_action_id": UUID(int=99)},
++        {"decision_action_id": None},
++        {"receipt_id": None},
++        {"claim_id": UUID(int=22)},
++    ):
++        with pytest.raises(ERRORS):
++            replace(value, **changes)
++
++
++def test_enrollment_result_id_has_one_canonical_signed_wire_member():
++    value = replace(decision(), enrollment_id=UUID(int=24))
++    sealed = signer().seal_decision(value)
++    assert signer().open_decision(sealed) == value
++    document = json.loads(sealed.payload)
++    assert document["payload"]["enrollment_id"] == str(UUID(int=24))
++    del document["payload"]["enrollment_id"]
++    with pytest.raises(ERRORS):
++        signer().open_decision(reseal(canonical_mapping_bytes(document), "decision"))
++
++
+ @pytest.mark.parametrize(
+     "assurance,accepted",
+     [("passkey_verified", True), ("confirmed", False), ("recovery_verified", False)],
+@@ -952,6 +1001,8 @@ def test_memory_transition_time_is_distinct_from_original_consumed_grant_time():
+         decision(),
+         key=memory().key,
+         cause="memory_decision",
++        decision_action_id=UUID(int=21),
++        receipt_id=None,
+         reviewed_at=NOW + timedelta(seconds=1),
+         grant_consumed_at=NOW,
+     )
+
+diff --git a/.superpowers/sdd/owner-approval-history-verifier-before/tests/unit/api/test_owner_approval_history_snapshot.py b/tests/unit/api/test_owner_approval_history_snapshot.py
+index 5c8997d..765f0b4 100644
+--- a/.superpowers/sdd/owner-approval-history-verifier-before/tests/unit/api/test_owner_approval_history_snapshot.py
++++ b/tests/unit/api/test_owner_approval_history_snapshot.py
+@@ -88,9 +88,11 @@ def _fields(table: str) -> dict[str, object]:
+             proposal_id=REQUEST,
+             grant_id=None,
+             claim_id=None,
++            provider_name=None,
+             receipt_id=None,
+             state="open",
+             admin_session_id=UUID(int=11),
++            idempotency_key=UUID(int=12),
+             created_at=NOW,
+             expires_at=LATER,
+             executed_at=None,
+@@ -321,6 +323,7 @@ def test_row_and_field_pairs_require_exact_tuple_grammar(row):
+         ("memory", "sensitivity", "unavailable"),
+         ("memory", "expected_memory_version", True),
+         ("prepared", "state", "pending"),
++        ("prepared", "provider_name", "Invalid Provider"),
+         ("claim", "state", "expired"),
+         ("receipt", "outcome", "approved"),
+         ("request_evidence", "namespace", "unknown"),
+
+diff --git a/tests/unit/api/test_owner_approval_history_verifier.py b/tests/unit/api/test_owner_approval_history_verifier.py
+new file mode 100644
+index 0000000..e2ac28b
+--- /dev/null
++++ b/tests/unit/api/test_owner_approval_history_verifier.py
+@@ -0,0 +1,1085 @@
++from __future__ import annotations
++
++import base64
++from dataclasses import replace
++from datetime import UTC, datetime, timedelta
++from uuid import UUID
++
++import pytest
++from tuntun_contracts.base import Commitment, Sensitivity
++from tuntun_contracts.memory import MemoryAudience, MemoryProposalDraft, PreferenceContent
++from tuntun_contracts.policy import AssuranceLevel
++from tuntun_core.adapters.sqlcipher.owner_approval_history import (
++    ApprovalHistoryVerificationKeys,
++    VerifiedApprovalHistory,
++    approval_history_snapshot_from_data,
++    approval_history_support_selection,
++    verify_approval_history,
++)
++from tuntun_core.services.actions.approval_evidence import (
++    ApprovalClosureEvidence,
++    ApprovalDecisionEvidence,
++    ApprovalEvidenceCommitments,
++    ApprovalRequestEvidence,
++    ApprovalRequestKey,
++    CommitmentValue,
++)
++from tuntun_core.services.identity.runtime import PrivateCommitmentService, Task1IdentityKeyMaterial
++
++HOUSEHOLD = UUID(int=1)
++ACTOR = UUID(int=2)
++TARGET = UUID(int=3)
++REQUEST = UUID(int=10)
++GRANT = UUID(int=20)
++RECEIPT = UUID(int=21)
++CLAIM = UUID(int=22)
++ENROLLMENT = UUID(int=23)
++SESSION = UUID(int=30)
++TURN = UUID(int=31)
++IDEMPOTENCY = UUID(int=32)
++CREATED = datetime(2026, 9, 21, 1, 0, tzinfo=UTC)
++REVIEWED = CREATED + timedelta(minutes=1)
++EXPIRES = CREATED + timedelta(minutes=5)
++OBSERVED = EXPIRES + timedelta(minutes=5)
++MATERIAL = Task1IdentityKeyMaterial(bytes(range(32)), "approval-history-test-v1")
++KEYS = ApprovalHistoryVerificationKeys(MATERIAL)
++INVALID = (TypeError, ValueError, PermissionError)
++
++
++def _signer(material: Task1IdentityKeyMaterial = MATERIAL) -> ApprovalEvidenceCommitments:
++    return ApprovalEvidenceCommitments(PrivateCommitmentService(material))
++
++
++def _parameter() -> CommitmentValue:
++    return CommitmentValue(
++        "HMAC-SHA-256", "parameter-history-test-v1", base64.b64encode(b"p" * 32).decode()
++    )
++
++
++def _memory_draft(request_id: UUID = REQUEST) -> MemoryProposalDraft:
++    return MemoryProposalDraft(
++        proposal_id=request_id,
++        schema_version="1.0",
++        operation="create",
++        household_id=HOUSEHOLD,
++        subject_id=ACTOR,
++        session_id=SESSION,
++        turn_id=TURN,
++        idempotency_key=IDEMPOTENCY,
++        content=PreferenceContent(
++            category="food", key="fruit", value="PRIVATE-MANGO", strength_micros=1
++        ),
++        audience=MemoryAudience.SUBJECT_PRIVATE,
++        target_memory_id=None,
++        expected_version=None,
++        sensitivity=Sensitivity.PERSONAL,
++        confidence_micros=1,
++        reason="PRIVATE-REASON",
++        claim_commitment=Commitment(
++            algorithm="HMAC-SHA-256",
++            key_id="parameter-history-test-v1",
++            value_b64=base64.b64encode(b"p" * 32).decode(),
++        ),
++        source_receipt_ids=(UUID(int=33),),
++        expires_at=EXPIRES,
++    )
++
++
++def _action_request(
++    *,
++    request_id: UUID = REQUEST,
++    action: str = "timer.create",
++    resource_type: str = "timer",
++    resource_id: UUID | None = TARGET,
++    target_subject_id: UUID | None = None,
++    memory_request: ApprovalRequestKey | None = None,
++    memory_link_kind: str | None = None,
++    origin: str = "admin",
++) -> ApprovalRequestEvidence:
++    return ApprovalRequestEvidence(
++        key=ApprovalRequestKey("action", request_id, 1),
++        household_id=HOUSEHOLD,
++        actor_subject_id=ACTOR,
++        actor_authority_generation=7,
++        target_subject_id=target_subject_id,
++        resource_type=resource_type,
++        resource_id=resource_id,
++        resource_scope=f"{resource_type}:scope",
++        session_id=SESSION,
++        turn_id=TURN,
++        idempotency_key=IDEMPOTENCY,
++        origin=origin,
++        created_at=CREATED,
++        expires_at=EXPIRES,
++        action=action,
++        kind=(
++            "identity_enrollment"
++            if action.startswith("identity.")
++            else "memory"
++            if action.startswith("memory.")
++            else "sensitive_change"
++        ),
++        required_assurance=AssuranceLevel.PASSKEY_VERIFIED,
++        parameter_commitment=_parameter(),
++        policy_version="phase1-v1",
++        policy_digest="a" * 64,
++        risk="high",
++        sensitivity="restricted",
++        storage_impact="moderate",
++        direct_target_count=1,
++        memory_request=memory_request,
++        memory_link_kind=memory_link_kind,
++        memory_draft_commitment=None,
++        memory_target_version=None,
++        memory_source_sensitivity=None,
++    )
++
++
++def _memory_request(*, request_id: UUID = REQUEST) -> ApprovalRequestEvidence:
++    return ApprovalRequestEvidence(
++        key=ApprovalRequestKey("memory", request_id, 1),
++        household_id=HOUSEHOLD,
++        actor_subject_id=ACTOR,
++        actor_authority_generation=None,
++        target_subject_id=ACTOR,
++        resource_type="memory",
++        resource_id=None,
++        resource_scope=None,
++        session_id=SESSION,
++        turn_id=TURN,
++        idempotency_key=IDEMPOTENCY,
++        origin=None,
++        created_at=CREATED,
++        expires_at=EXPIRES,
++        action="memory.create",
++        kind="memory",
++        required_assurance=None,
++        parameter_commitment=None,
++        policy_version=None,
++        policy_digest=None,
++        risk="unavailable",
++        sensitivity="moderate",
++        storage_impact="unavailable",
++        direct_target_count=1,
++        memory_request=None,
++        memory_link_kind=None,
++        memory_draft_commitment=_signer().commit_memory_draft(_memory_draft(request_id)),
++        memory_target_version=None,
++        memory_source_sensitivity="personal",
++    )
++
++
++def _decision(
++    request: ApprovalRequestEvidence,
++    *,
++    cause: str = "accepted_action",
++    decision: str = "approved",
++    claim_id: UUID | None = None,
++    receipt_id: UUID | None = RECEIPT,
++    enrollment_id: UUID | None = None,
++    decision_action_id: UUID | None = None,
++    grant_consumed_at: datetime = REVIEWED,
++    grant_id: UUID = GRANT,
++) -> ApprovalDecisionEvidence:
++    sealed = _signer().seal_request(request)
++    return ApprovalDecisionEvidence(
++        key=request.key,
++        household_id=HOUSEHOLD,
++        request_commitment=sealed.commitment,
++        decision=decision,
++        cause=cause,
++        actor_subject_id=ACTOR,
++        reviewed_at=REVIEWED,
++        grant_consumed_at=grant_consumed_at,
++        grant_id=grant_id,
++        decision_action_id=(
++            None
++            if cause == "direct_memory_decision"
++            else request.key.request_id
++            if decision_action_id is None
++            else decision_action_id
++        ),
++        claim_id=claim_id,
++        receipt_id=receipt_id,
++        enrollment_id=enrollment_id,
++    )
++
++
++def _row(table: str, **values: object) -> tuple[str, tuple[tuple[str, object], ...]]:
++    return table, tuple(values.items())
++
++
++def _evidence_row(record: object, kind: str) -> tuple[str, tuple[tuple[str, object], ...]]:
++    sealed = getattr(_signer(), f"seal_{kind}")(record)
++    key = record.key
++    values: dict[str, object] = dict(
++        namespace=key.namespace,
++        request_id=key.request_id,
++        request_version=key.version,
++    )
++    if kind != "request":
++        values["record_kind"] = kind
++    values.update(
++        payload=sealed.payload, key_id=sealed.commitment.key_id, mac=sealed.commitment.value_b64
++    )
++    return _row("request_evidence" if kind == "request" else "event_evidence", **values)
++
++
++def _action_row(request: ApprovalRequestEvidence, *, status: str, receipt_id: UUID | None):
++    assert request.parameter_commitment is not None
++    return _row(
++        "action",
++        request_id=request.key.request_id,
++        version=1,
++        household_id=HOUSEHOLD,
++        actor_subject_id=request.actor_subject_id,
++        actor_authority_generation=request.actor_authority_generation,
++        resource_type=request.resource_type,
++        resource_id=request.resource_id,
++        resource_scope=request.resource_scope,
++        session_id=request.session_id,
++        turn_id=request.turn_id,
++        idempotency_key=request.idempotency_key,
++        origin=request.origin,
++        action=request.action,
++        required_assurance=request.required_assurance.value,
++        policy_version=request.policy_version,
++        parameter_commitment_key_id=request.parameter_commitment.key_id,
++        parameter_commitment_hmac=base64.b64decode(request.parameter_commitment.value_b64),
++        created_at=request.created_at,
++        expires_at=request.expires_at,
++        status=status,
++        execution_receipt_id=receipt_id,
++        approval_evidence_format=1,
++    )
++
++
++def _memory_row(request: ApprovalRequestEvidence, *, status: str, decided: bool):
++    return _row(
++        "memory",
++        request_id=request.key.request_id,
++        version=1,
++        household_id=HOUSEHOLD,
++        actor_subject_id=ACTOR,
++        target_subject_id=ACTOR,
++        session_id=SESSION,
++        turn_id=TURN,
++        idempotency_key=IDEMPOTENCY,
++        operation="create",
++        target_memory_id=None,
++        expected_memory_version=None,
++        sensitivity="personal",
++        created_at=CREATED,
++        expires_at=EXPIRES,
++        status=status,
++        decided_at=REVIEWED if decided else None,
++        decided_by_subject_id=ACTOR if decided else None,
++        decision_grant_id=GRANT if decided else None,
++        approval_evidence_format=1,
++    )
++
++
++def _grant(*, grant_id: UUID = GRANT, consumed_at: datetime | None = REVIEWED):
++    return _row(
++        "grant", id=grant_id, household_id=HOUSEHOLD, subject_id=ACTOR, consumed_at=consumed_at
++    )
++
++
++def _receipt(request: ApprovalRequestEvidence, *, receipt_id: UUID = RECEIPT, outcome="executed"):
++    return _row(
++        "receipt",
++        id=receipt_id,
++        proposal_id=request.key.request_id,
++        household_id=HOUSEHOLD,
++        action_name=request.action,
++        resource_scope=request.resource_scope,
++        resource_id=request.resource_id,
++        idempotency_key=request.idempotency_key,
++        outcome=outcome,
++        occurred_at=REVIEWED + timedelta(seconds=1),
++    )
++
++
++def _claim(request: ApprovalRequestEvidence, state: str, *, receipt_id: UUID | None = None):
++    sent = (
++        REVIEWED + timedelta(seconds=1)
++        if state in {"sent", "succeeded", "ambiguous", "settled_subject_revoked"}
++        else None
++    )
++    finished = (
++        REVIEWED + timedelta(seconds=2)
++        if state
++        in {"succeeded", "ambiguous", "cancelled_subject_revoked", "settled_subject_revoked"}
++        else None
++    )
++    return _row(
++        "claim",
++        claim_id=CLAIM,
++        proposal_id=request.key.request_id,
++        grant_id=GRANT,
++        provider_name="reachy",
++        state=state,
++        receipt_id=receipt_id if state == "succeeded" else None,
++        created_at=REVIEWED,
++        sent_at=sent,
++        finished_at=finished,
++    )
++
++
++def _snapshot(*rows: object):
++    return approval_history_snapshot_from_data((HOUSEHOLD, OBSERVED, rows))
++
++
++def _verify(*rows: object) -> VerifiedApprovalHistory:
++    return verify_approval_history(_snapshot(*rows), keys=KEYS)
++
++
++def test_empty_verified_history_is_exact_and_has_no_facts():
++    result = _verify()
++    assert type(result) is VerifiedApprovalHistory
++    assert result.requests == () and result.decisions == ()
++
++
++def test_local_action_uses_signed_request_decision_and_exact_support():
++    request = _action_request()
++    decision = _decision(request)
++    result = _verify(
++        _action_row(request, status="executed", receipt_id=RECEIPT),
++        _evidence_row(request, "request"),
++        _evidence_row(decision, "decision"),
++        _grant(),
++        _receipt(request),
++    )
++    assert result.requests == (request,)
++    assert result.decisions[0].key == request.key
++    assert result.decisions[0].decision == "approved"
++    assert result.decisions[0].reviewed_at == REVIEWED
++    assert result.decisions[0].closed_at is None
++    assert result.decisions[0].cause == "human"
++
++
++@pytest.mark.parametrize(
++    "state,receipt_id,source_status,source_receipt",
++    [
++        ("pending", None, "pending", None),
++        ("sent", None, "pending", None),
++        ("ambiguous", None, "pending", None),
++        ("cancelled_subject_revoked", None, "expired", None),
++        ("settled_subject_revoked", None, "expired", None),
++        ("succeeded", RECEIPT, "executed", RECEIPT),
++    ],
++)
++def test_external_acceptance_survives_all_claim_states_and_later_source_changes(
++    state, receipt_id, source_status, source_receipt
++):
++    request = _action_request(origin="provider")
++    decision = _decision(request, claim_id=CLAIM, receipt_id=None)
++    rows = [
++        _action_row(request, status=source_status, receipt_id=source_receipt),
++        _evidence_row(request, "request"),
++        _evidence_row(decision, "decision"),
++        _grant(),
++        _claim(request, state, receipt_id=receipt_id),
++    ]
++    if receipt_id is not None:
++        rows.append(_receipt(request))
++    result = _verify(*rows)
++    assert result.decisions[0].decision == "approved"
++
++
++def test_profile_deletion_expired_external_source_and_closure_preserve_approval():
++    request = _action_request(origin="provider")
++    decision = _decision(request, claim_id=CLAIM, receipt_id=None)
++    closure = ApprovalClosureEvidence(
++        request.key,
++        HOUSEHOLD,
++        _signer().seal_request(request).commitment,
++        "profile_deleted",
++        None,
++        REVIEWED + timedelta(minutes=2),
++    )
++    result = _verify(
++        _action_row(request, status="expired", receipt_id=None),
++        _evidence_row(request, "request"),
++        _evidence_row(decision, "decision"),
++        _evidence_row(closure, "closure"),
++        _grant(),
++        _claim(request, "sent"),
++    )
++    assert result.decisions[0].decision == "approved"
++
++
++def test_missing_later_external_receipt_does_not_erase_signed_acceptance():
++    request = _action_request(origin="provider")
++    decision = _decision(request, claim_id=CLAIM, receipt_id=None)
++    result = _verify(
++        _action_row(request, status="executed", receipt_id=RECEIPT),
++        _evidence_row(request, "request"),
++        _evidence_row(decision, "decision"),
++        _grant(),
++        _claim(request, "succeeded", receipt_id=RECEIPT),
++    )
++    assert result.decisions[0].decision == "approved"
++
++
++def test_later_external_failure_receipt_does_not_rewrite_original_acceptance():
++    request = _action_request(origin="provider")
++    decision = _decision(request, claim_id=CLAIM, receipt_id=None)
++    result = _verify(
++        _action_row(request, status="executed", receipt_id=RECEIPT),
++        _evidence_row(request, "request"),
++        _evidence_row(decision, "decision"),
++        _claim(request, "succeeded", receipt_id=RECEIPT),
++        _receipt(request, outcome="failed"),
++    )
++    assert result.decisions[0].decision == "approved"
++
++
++@pytest.mark.parametrize("cause", ["direct_memory_decision", "memory_decision"])
++def test_memory_direct_and_action_backed_signed_decisions(cause):
++    memory = _memory_request()
++    deciding = UUID(int=90)
++    decision = _decision(
++        memory,
++        cause=cause,
++        receipt_id=None,
++        decision_action_id=None if cause == "direct_memory_decision" else deciding,
++        grant_consumed_at=CREATED - timedelta(days=1)
++        if cause == "direct_memory_decision"
++        else REVIEWED,
++    )
++    rows = [
++        _memory_row(memory, status="approved", decided=True),
++        _evidence_row(memory, "request"),
++        _evidence_row(decision, "decision"),
++        _grant(consumed_at=decision.grant_consumed_at),
++    ]
++    if cause == "memory_decision":
++        action = _action_request(
++            request_id=deciding,
++            action="memory.approve",
++            resource_type="memory",
++            resource_id=memory.key.request_id,
++            target_subject_id=ACTOR,
++            memory_request=memory.key,
++            memory_link_kind="reference",
++        )
++        action_decision = _decision(action, decision_action_id=deciding)
++        rows.extend(
++            [
++                _action_row(action, status="executed", receipt_id=RECEIPT),
++                _evidence_row(action, "request"),
++                _evidence_row(action_decision, "decision"),
++                _receipt(action),
++            ]
++        )
++    result = _verify(*rows)
++    facts = {fact.key: fact for fact in result.decisions}
++    assert facts[memory.key].decision == "approved"
++
++
++@pytest.mark.parametrize("offset,expected", [(-1, "closed"), (0, "closed"), (1, "closed")])
++def test_signed_closure_preserves_exact_time_around_deadline(offset, expected):
++    request = _action_request()
++    closed_at = EXPIRES + timedelta(microseconds=offset)
++    closure = ApprovalClosureEvidence(
++        request.key,
++        HOUSEHOLD,
++        _signer().seal_request(request).commitment,
++        "subject_revoked",
++        None,
++        closed_at,
++    )
++    result = _verify(
++        _action_row(request, status="expired", receipt_id=None),
++        _evidence_row(request, "request"),
++        _evidence_row(closure, "closure"),
++    )
++    assert result.decisions[0].decision == expected
++    assert result.decisions[0].reviewed_at is None
++    assert result.decisions[0].closed_at == closed_at
++
++
++@pytest.mark.parametrize("offset", [-1, 0, 1])
++def test_earlier_human_decision_wins_over_each_later_closure_boundary(offset):
++    request = _action_request()
++    decision = _decision(request)
++    closure = ApprovalClosureEvidence(
++        request.key,
++        HOUSEHOLD,
++        _signer().seal_request(request).commitment,
++        "consent_revoked",
++        UUID(int=99),
++        EXPIRES + timedelta(microseconds=offset),
++    )
++    result = _verify(
++        _action_row(request, status="executed", receipt_id=RECEIPT),
++        _evidence_row(request, "request"),
++        _evidence_row(decision, "decision"),
++        _evidence_row(closure, "closure"),
++    )
++    assert result.decisions[0].decision == "approved"
++    assert result.decisions[0].closed_at is None
++
++
++def test_enrollment_create_and_cancel_associations_are_exact():
++    create = _action_request(
++        action="identity.enroll",
++        resource_type="profile",
++        resource_id=TARGET,
++        target_subject_id=TARGET,
++    )
++    accepted = _decision(create, enrollment_id=ENROLLMENT)
++    cancel = _action_request(
++        request_id=UUID(int=11),
++        action="identity.enrollment.cancel",
++        resource_type="enrollment",
++        resource_id=ENROLLMENT,
++        target_subject_id=TARGET,
++    )
++    cancelled = _decision(cancel, receipt_id=UUID(int=24), grant_id=UUID(int=25))
++    result = _verify(
++        _action_row(create, status="executed", receipt_id=RECEIPT),
++        _evidence_row(create, "request"),
++        _evidence_row(accepted, "decision"),
++        _receipt(create),
++        _grant(),
++        _row(
++            "enrollment",
++            id=ENROLLMENT,
++            household_id=HOUSEHOLD,
++            subject_id=TARGET,
++            auth_receipt_id=GRANT,
++        ),
++        _action_row(cancel, status="executed", receipt_id=UUID(int=24)),
++        _evidence_row(cancel, "request"),
++        _evidence_row(cancelled, "decision"),
++        _receipt(cancel, receipt_id=UUID(int=24)),
++    )
++    assert tuple(item.key for item in result.requests) == (create.key, cancel.key)
++
++
++def test_action_backed_edit_approve_retains_its_exact_underlying_memory():
++    memory = _memory_request()
++    deciding_id = UUID(int=90)
++    action = _action_request(
++        request_id=deciding_id,
++        action="memory.edit_approve",
++        resource_type="memory",
++        resource_id=memory.key.request_id,
++        target_subject_id=ACTOR,
++        memory_request=memory.key,
++        memory_link_kind="reference",
++    )
++    memory_decision = _decision(
++        memory,
++        cause="memory_decision",
++        receipt_id=None,
++        decision_action_id=deciding_id,
++    )
++    action_decision = _decision(action)
++    result = _verify(
++        _memory_row(memory, status="approved", decided=True),
++        _evidence_row(memory, "request"),
++        _evidence_row(memory_decision, "decision"),
++        _action_row(action, status="executed", receipt_id=RECEIPT),
++        _evidence_row(action, "request"),
++        _evidence_row(action_decision, "decision"),
++        _receipt(action),
++    )
++    assert {fact.key for fact in result.decisions} == {memory.key, action.key}
++
++
++def test_authenticated_stage_one_selection_is_exact_sorted_and_keeps_signed_ids():
++    enrollment_request = _action_request(
++        action="identity.enroll",
++        resource_type="profile",
++        resource_id=TARGET,
++        target_subject_id=TARGET,
++    )
++    enrollment_decision = _decision(enrollment_request, enrollment_id=ENROLLMENT)
++    external_request = _action_request(request_id=UUID(int=11), origin="provider")
++    external_decision = _decision(external_request, claim_id=CLAIM, receipt_id=None)
++    selection = approval_history_support_selection(
++        _snapshot(
++            _action_row(enrollment_request, status="executed", receipt_id=RECEIPT),
++            _evidence_row(enrollment_request, "request"),
++            _evidence_row(enrollment_decision, "decision"),
++            _action_row(external_request, status="pending", receipt_id=None),
++            _evidence_row(external_request, "request"),
++            _evidence_row(external_decision, "decision"),
++        ),
++        keys=KEYS,
++    )
++    assert selection == (
++        HOUSEHOLD,
++        OBSERVED,
++        4,
++        (REQUEST, UUID(int=11)),
++        (GRANT,),
++        (CLAIM,),
++        (RECEIPT,),
++        (ENROLLMENT,),
++        (GRANT,),
++    )
++
++
++@pytest.mark.parametrize("consumed_at", [None, CREATED - timedelta(days=2)])
++def test_elapsed_memory_expiry_retains_source_grant_without_inventing_decision_time(
++    consumed_at,
++):
++    request = _memory_request()
++    source = _memory_row(request, status="expired", decided=True)
++    selection = approval_history_support_selection(
++        _snapshot(source, _evidence_row(request, "request")), keys=KEYS
++    )
++    assert selection == (
++        HOUSEHOLD,
++        OBSERVED,
++        1,
++        (),
++        (GRANT,),
++        (),
++        (),
++        (),
++        (),
++    )
++    result = _verify(
++        source,
++        _evidence_row(request, "request"),
++        _grant(consumed_at=consumed_at),
++    )
++    assert result.requests == (request,)
++    assert result.decisions == ()
++
++
++@pytest.mark.parametrize("field,value", [("household_id", UUID(int=99)), ("subject_id", TARGET)])
++def test_reached_expiry_scalar_grant_still_has_exact_scope_and_actor(field, value):
++    request = _memory_request()
++    source = _memory_row(request, status="expired", decided=True)
++    grant = dict(_grant(consumed_at=None)[1])
++    grant[field] = value
++    with pytest.raises(INVALID):
++        _verify(source, _evidence_row(request, "request"), _row("grant", **grant))
++
++
++@pytest.mark.parametrize(
++    "mutator",
++    [
++        lambda row: (
++            row[0],
++            tuple(
++                (name, UUID(int=999) if name == "household_id" else value) for name, value in row[1]
++            ),
++        ),
++        lambda row: (
++            row[0],
++            tuple(
++                (name, UUID(int=999) if name == "session_id" else value) for name, value in row[1]
++            ),
++        ),
++        lambda row: (
++            row[0],
++            tuple((name, "wrong.action" if name == "action" else value) for name, value in row[1]),
++        ),
++        lambda row: (
++            row[0],
++            tuple(
++                (name, 0 if name == "approval_evidence_format" else value) for name, value in row[1]
++            ),
++        ),
++    ],
++)
++def test_each_source_corruption_is_paired_with_a_valid_signed_fixture(mutator):
++    request = _action_request()
++    valid = (
++        _action_row(request, status="pending", receipt_id=None),
++        _evidence_row(request, "request"),
++    )
++    assert _verify(*valid).requests == (request,)
++    with pytest.raises(INVALID):
++        _verify(mutator(valid[0]), valid[1])
++
++
++@pytest.mark.parametrize(
++    "field,value",
++    [
++        ("actor_subject_id", UUID(int=901)),
++        ("actor_authority_generation", 8),
++        ("resource_type", "other"),
++        ("resource_id", UUID(int=902)),
++        ("resource_scope", "other:scope"),
++        ("turn_id", UUID(int=903)),
++        ("idempotency_key", UUID(int=904)),
++        ("origin", "local"),
++        ("required_assurance", "confirmed"),
++        ("policy_version", "other-v1"),
++        ("parameter_commitment_key_id", "other-parameter-v1"),
++        ("parameter_commitment_hmac", b"z" * 32),
++        ("created_at", CREATED - timedelta(microseconds=1)),
++        ("expires_at", EXPIRES + timedelta(microseconds=1)),
++    ],
++)
++def test_every_action_source_immutable_is_compared_to_signed_metadata(field, value):
++    request = _action_request()
++    row = _action_row(request, status="pending", receipt_id=None)
++    assert _verify(row, _evidence_row(request, "request")).requests == (request,)
++    changed = dict(row[1])
++    changed[field] = value
++    with pytest.raises(INVALID):
++        _verify(_row("action", **changed), _evidence_row(request, "request"))
++
++
++@pytest.mark.parametrize(
++    "field,value",
++    [
++        ("target_subject_id", UUID(int=901)),
++        ("turn_id", UUID(int=902)),
++        ("idempotency_key", UUID(int=903)),
++        ("operation", "delete"),
++        ("target_memory_id", UUID(int=904)),
++        ("expected_memory_version", 1),
++        ("sensitivity", "restricted"),
++        ("created_at", CREATED - timedelta(microseconds=1)),
++        ("expires_at", EXPIRES + timedelta(microseconds=1)),
++    ],
++)
++def test_every_memory_source_immutable_is_compared_to_signed_metadata(field, value):
++    request = _memory_request()
++    row = _memory_row(request, status="pending", decided=False)
++    assert _verify(row, _evidence_row(request, "request")).requests == (request,)
++    changed = dict(row[1])
++    changed[field] = value
++    with pytest.raises(INVALID):
++        _verify(_row("memory", **changed), _evidence_row(request, "request"))
++
++
++@pytest.mark.parametrize("corruption", ["mac", "payload", "key", "purpose"])
++def test_evidence_is_authenticated_before_payload_or_references_are_used(corruption):
++    request = _action_request()
++    row = _evidence_row(request, "request")
++    values = dict(row[1])
++    if corruption == "mac":
++        values["mac"] = base64.b64encode(b"x" * 32).decode()
++    elif corruption == "payload":
++        values["payload"] = values["payload"][:-1] + b"!"
++    elif corruption == "key":
++        values["key_id"] = "unknown-history-key-v1"
++    else:
++        sealed = _signer().seal_decision(_decision(request))
++        values.update(
++            payload=sealed.payload, key_id=sealed.commitment.key_id, mac=sealed.commitment.value_b64
++        )
++    with pytest.raises(INVALID):
++        _verify(
++            _action_row(request, status="pending", receipt_id=None),
++            _row("request_evidence", **values),
++        )
++
++
++def test_missing_or_orphan_evidence_never_returns_a_successful_subset():
++    request = _action_request()
++    source = _action_row(request, status="pending", receipt_id=None)
++    with pytest.raises(INVALID):
++        _verify(source)
++    with pytest.raises(INVALID):
++        _verify(_evidence_row(request, "request"))
++
++
++def test_event_commitment_must_bind_the_exact_request_envelope():
++    request = _action_request()
++    other = _action_request(request_id=UUID(int=99))
++    decision = replace(
++        _decision(request),
++        request_commitment=_signer().seal_request(other).commitment,
++    )
++    with pytest.raises(INVALID):
++        _verify(
++            _action_row(request, status="executed", receipt_id=RECEIPT),
++            _evidence_row(request, "request"),
++            _evidence_row(decision, "decision"),
++        )
++
++
++def test_selection_rejects_support_rows_and_stage_one_contradictions():
++    request = _action_request()
++    intermediate = (
++        _action_row(request, status="pending", receipt_id=None),
++        _evidence_row(request, "request"),
++    )
++    with pytest.raises(INVALID):
++        approval_history_support_selection(_snapshot(*intermediate, _grant()), keys=KEYS)
++    changed = (
++        intermediate[0][0],
++        tuple(
++            (name, UUID(int=99) if name == "session_id" else value)
++            for name, value in intermediate[0][1]
++        ),
++    )
++    with pytest.raises(INVALID):
++        approval_history_support_selection(_snapshot(changed, intermediate[1]), keys=KEYS)
++
++
++@pytest.mark.parametrize(
++    "field,value",
++    [
++        ("household_id", UUID(int=99)),
++        ("subject_id", UUID(int=99)),
++        ("consumed_at", REVIEWED + timedelta(microseconds=1)),
++    ],
++)
++def test_retained_original_grant_is_exact_or_may_be_absent(field, value):
++    request = _action_request()
++    decision = _decision(request)
++    base = (
++        _action_row(request, status="executed", receipt_id=RECEIPT),
++        _evidence_row(request, "request"),
++        _evidence_row(decision, "decision"),
++    )
++    assert _verify(*base).decisions[0].decision == "approved"
++    grant = dict(_grant()[1])
++    grant[field] = value
++    with pytest.raises(INVALID):
++        _verify(*base, _row("grant", **grant))
++
++
++@pytest.mark.parametrize(
++    "row_id,row_grant",
++    [(ENROLLMENT, UUID(int=99)), (UUID(int=99), GRANT)],
++)
++def test_enrollment_signed_id_or_create_grant_detachment_is_not_treated_as_missing(
++    row_id, row_grant
++):
++    request = _action_request(
++        action="identity.enroll",
++        resource_type="profile",
++        resource_id=TARGET,
++        target_subject_id=TARGET,
++    )
++    decision = _decision(request, enrollment_id=ENROLLMENT)
++    with pytest.raises(INVALID):
++        _verify(
++            _action_row(request, status="executed", receipt_id=RECEIPT),
++            _evidence_row(request, "request"),
++            _evidence_row(decision, "decision"),
++            _row(
++                "enrollment",
++                id=row_id,
++                household_id=HOUSEHOLD,
++                subject_id=TARGET,
++                auth_receipt_id=row_grant,
++            ),
++        )
++
++
++@pytest.mark.parametrize(
++    "support",
++    [
++        _row("grant", id=UUID(int=99), household_id=HOUSEHOLD, subject_id=ACTOR, consumed_at=None),
++        _row(
++            "receipt",
++            id=UUID(int=99),
++            proposal_id=UUID(int=99),
++            household_id=HOUSEHOLD,
++            action_name="timer.create",
++            resource_scope="timer:scope",
++            resource_id=TARGET,
++            idempotency_key=IDEMPOTENCY,
++            outcome="failed",
++            occurred_at=REVIEWED,
++        ),
++        _row(
++            "enrollment",
++            id=UUID(int=99),
++            household_id=HOUSEHOLD,
++            subject_id=TARGET,
++            auth_receipt_id=UUID(int=99),
++        ),
++    ],
++)
++def test_unrelated_support_is_rejected_instead_of_silently_filtered(support):
++    request = _action_request()
++    with pytest.raises(INVALID):
++        _verify(
++            _action_row(request, status="pending", receipt_id=None),
++            _evidence_row(request, "request"),
++            support,
++        )
++
++
++def test_missing_optional_support_is_allowed_but_present_conflict_fails():
++    request = _action_request()
++    decision = _decision(request)
++    base = (
++        _action_row(request, status="executed", receipt_id=RECEIPT),
++        _evidence_row(request, "request"),
++        _evidence_row(decision, "decision"),
++    )
++    assert _verify(*base).decisions[0].decision == "approved"
++    with pytest.raises(INVALID):
++        _verify(*base, _receipt(request, receipt_id=UUID(int=99)))
++
++
++def test_prepared_before_source_and_late_external_receipt_are_valid_distinct_states():
++    request = _action_request(origin="provider")
++    decision = _decision(request, claim_id=CLAIM, receipt_id=None)
++    prepared = _row(
++        "prepared",
++        id=UUID(int=40),
++        proposal_id=REQUEST,
++        grant_id=GRANT,
++        claim_id=CLAIM,
++        provider_name="reachy",
++        receipt_id=None,
++        state="external_pending",
++        admin_session_id=UUID(int=41),
++        idempotency_key=IDEMPOTENCY,
++        created_at=CREATED - timedelta(minutes=1),
++        expires_at=EXPIRES,
++        executed_at=None,
++    )
++    result = _verify(
++        _action_row(request, status="executed", receipt_id=RECEIPT),
++        _evidence_row(request, "request"),
++        _evidence_row(decision, "decision"),
++        _grant(),
++        prepared,
++        _claim(request, "succeeded", receipt_id=RECEIPT),
++        _receipt(request),
++    )
++    assert result.decisions[0].decision == "approved"
++
++
++@pytest.mark.parametrize("state", ["open", "expired"])
++def test_null_workflow_prepared_state_does_not_erase_signed_approval(state):
++    request = _action_request()
++    decision = _decision(request)
++    prepared = _row(
++        "prepared",
++        id=UUID(int=40),
++        proposal_id=REQUEST,
++        grant_id=None,
++        claim_id=None,
++        provider_name=None,
++        receipt_id=None,
++        state=state,
++        admin_session_id=UUID(int=41),
++        idempotency_key=IDEMPOTENCY,
++        created_at=CREATED - timedelta(minutes=1),
++        expires_at=EXPIRES,
++        executed_at=None,
++    )
++    result = _verify(
++        _action_row(request, status="executed", receipt_id=RECEIPT),
++        _evidence_row(request, "request"),
++        _evidence_row(decision, "decision"),
++        prepared,
++    )
++    assert result.decisions[0].decision == "approved"
++
++
++def test_local_executed_prepared_rejects_fabricated_external_claim_identity():
++    request = _action_request()
++    decision = _decision(request)
++    prepared = _row(
++        "prepared",
++        id=UUID(int=40),
++        proposal_id=REQUEST,
++        grant_id=GRANT,
++        claim_id=CLAIM,
++        provider_name="reachy",
++        receipt_id=RECEIPT,
++        state="executed",
++        admin_session_id=UUID(int=41),
++        idempotency_key=IDEMPOTENCY,
++        created_at=CREATED - timedelta(minutes=1),
++        expires_at=EXPIRES,
++        executed_at=REVIEWED + timedelta(seconds=1),
++    )
++    with pytest.raises(INVALID):
++        _verify(
++            _action_row(request, status="executed", receipt_id=RECEIPT),
++            _evidence_row(request, "request"),
++            _evidence_row(decision, "decision"),
++            prepared,
++        )
++
++
++def test_external_executed_prepared_receipt_matches_later_source_receipt():
++    request = _action_request(origin="provider")
++    decision = _decision(request, claim_id=CLAIM, receipt_id=None)
++    prepared = _row(
++        "prepared",
++        id=UUID(int=40),
++        proposal_id=REQUEST,
++        grant_id=GRANT,
++        claim_id=CLAIM,
++        provider_name="reachy",
++        receipt_id=UUID(int=99),
++        state="executed",
++        admin_session_id=UUID(int=41),
++        idempotency_key=IDEMPOTENCY,
++        created_at=CREATED - timedelta(minutes=1),
++        expires_at=EXPIRES,
++        executed_at=REVIEWED + timedelta(seconds=1),
++    )
++    with pytest.raises(INVALID):
++        _verify(
++            _action_row(request, status="executed", receipt_id=RECEIPT),
++            _evidence_row(request, "request"),
++            _evidence_row(decision, "decision"),
++            prepared,
++        )
++
++
++def test_bypassed_frozen_snapshot_and_key_dataclasses_are_revalidated():
++    snapshot = _snapshot()
++    object.__setattr__(snapshot, "household_id", "not-a-uuid")
++    with pytest.raises(INVALID):
++        verify_approval_history(snapshot, keys=KEYS)
++    bad_keys = ApprovalHistoryVerificationKeys(MATERIAL)
++    object.__setattr__(
++        bad_keys, "request_decision_material", Task1IdentityKeyMaterial(b"x" * 32, "bad")
++    )
++    with pytest.raises(INVALID):
++        verify_approval_history(_snapshot(), keys=bad_keys)
++
++
++def test_bypassed_snapshot_requires_exact_tuple_and_exact_source_rows():
++    snapshot = _snapshot()
++    object.__setattr__(snapshot, "rows", [])
++    with pytest.raises(INVALID):
++        verify_approval_history(snapshot, keys=KEYS)
++    snapshot = _snapshot(_grant())
++    object.__setattr__(snapshot, "rows", (object(),))
++    with pytest.raises(INVALID):
++        verify_approval_history(snapshot, keys=KEYS)
++
++
++def test_output_is_deterministic_and_contains_no_private_source_payloads():
++    later = replace(
++        _action_request(request_id=UUID(int=12)),
++        created_at=CREATED + timedelta(seconds=1),
++        expires_at=EXPIRES + timedelta(seconds=1),
++    )
++    first = _action_request(request_id=UUID(int=11))
++    result = _verify(
++        _action_row(later, status="pending", receipt_id=None),
++        _evidence_row(later, "request"),
++        _action_row(first, status="pending", receipt_id=None),
++        _evidence_row(first, "request"),
++    )
++    assert result.requests == (first, later)
++    assert b"PRIVATE" not in repr(result).encode()
++
++
++@pytest.mark.parametrize(
++    "kind", ["memory", "identity_enrollment", "sensitive_change", "budget", "provider"]
++)
++def test_all_signed_display_kinds_survive_without_registry_reconstruction(kind):
++    request = replace(_action_request(), kind=kind)
++    result = _verify(
++        _action_row(request, status="pending", receipt_id=None),
++        _evidence_row(request, "request"),
++    )
++    assert result.requests == (request,)

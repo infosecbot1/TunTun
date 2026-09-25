@@ -1,0 +1,17 @@
+{
+  "launch": {
+    "cmd": ".venv/bin/python -m pytest -q .superpowers/sdd/test_time_issuer_health_reproduction.py tests/integration/reachy/test_wss_lifecycle.py -k time_issuer --tb=short",
+    "chunk_id": "b18e4d",
+    "wall_time_seconds": 1.00083625,
+    "session_id": 60675,
+    "original_token_count": 0,
+    "output": ""
+  },
+  "terminal": {
+    "chunk_id": "42e9d5",
+    "wall_time_seconds": 0.00001225,
+    "exit_code": 1,
+    "original_token_count": 498,
+    "output": "FF......                                                                 [100%]\n=================================== FAILURES ===================================\n_ test_no_proof_after_time_authority_changes_during_sequence_await[unhealthy] __\n.superpowers/sdd/test_time_issuer_health_reproduction.py:79: in test_no_proof_after_time_authority_changes_during_sequence_await\n    with pytest.raises(PermissionError):\n         ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^\nE   Failed: DID NOT RAISE <class 'PermissionError'>\n_ test_no_proof_after_time_authority_changes_during_sequence_await[generation_changed] _\n.superpowers/sdd/test_time_issuer_health_reproduction.py:79: in test_no_proof_after_time_authority_changes_during_sequence_await\n    with pytest.raises(PermissionError):\n         ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^\nE   Failed: DID NOT RAISE <class 'PermissionError'>\n=============================== warnings summary ===============================\n.venv/lib/python3.12/site-packages/langgraph/checkpoint/base/__init__.py:17\n  /Users/smishra9/Applications/funProj/Projec_TunTun/Project_TunTun/.worktrees/live-cloud-production-composition/.venv/lib/python3.12/site-packages/langgraph/checkpoint/base/__init__.py:17: LangChainPendingDeprecationWarning: The default value of `allowed_objects` will change in a future version. Pass an explicit value (e.g., allowed_objects='messages' or allowed_objects='core') to suppress this warning.\n    from langgraph.checkpoint.serde.jsonplus import JsonPlusSerializer\n\n-- Docs: https://docs.pytest.org/en/stable/how-to/capture-warnings.html\n=========================== short test summary info ============================\nFAILED .superpowers/sdd/test_time_issuer_health_reproduction.py::test_no_proof_after_time_authority_changes_during_sequence_await[unhealthy]\nFAILED .superpowers/sdd/test_time_issuer_health_reproduction.py::test_no_proof_after_time_authority_changes_during_sequence_await[generation_changed]\n2 failed, 6 passed, 79 deselected, 1 warning in 0.38s\n"
+  }
+}

@@ -1,0 +1,7 @@
+{
+  "chunk_id": "1250fd",
+  "wall_time_seconds": 0.743626291,
+  "exit_code": 0,
+  "original_token_count": 85,
+  "output": "PASS:1 exact normalized original body/matrices;2asserts;1raises;1explicit original;25other tests and 40 existing helpers/tests unchanged; imports/helpers unchanged\nAll checks passed!\n1 file already formatted\n68af05889211754af8e736055565537a248b0c4f5988be1107a181c68d8ebf5c  tests/integration/storage/test_owner_approval_event_storage.py\n"
+}

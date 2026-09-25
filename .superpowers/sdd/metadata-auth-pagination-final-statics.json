@@ -1,0 +1,30 @@
+{
+  "formatApply": {
+    "chunk_id": "d964da",
+    "wall_time_seconds": 0.227222917,
+    "exit_code": 0,
+    "original_token_count": 5,
+    "output": "1 file reformatted\n"
+  },
+  "ruff": {
+    "chunk_id": "b83ebf",
+    "wall_time_seconds": 0.244052417,
+    "exit_code": 0,
+    "original_token_count": 5,
+    "output": "All checks passed!\n"
+  },
+  "format": {
+    "chunk_id": "0cf350",
+    "wall_time_seconds": 0.275535792,
+    "exit_code": 0,
+    "original_token_count": 7,
+    "output": "1 file already formatted\n"
+  },
+  "ast": {
+    "chunk_id": "3a793f",
+    "wall_time_seconds": 0.485191125,
+    "exit_code": 0,
+    "original_token_count": 107,
+    "output": "All 22 neighboring functions/classes of functions unchanged, including legacy fixtures/helper and transaction-order singleton\nAll 50 neighboring top-level nodes exact after documented imports/helper\nAll original parameter matrices, assertions, exact exceptions and forbidden-decoder failures preserved\nOriginal profile INSERT/defaults/UUID expressions, all original SQL calls and exact authority mutation dictionary preserved\n"
+  }
+}

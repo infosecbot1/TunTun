@@ -1,0 +1,84 @@
+{
+  "status": "SOURCE FROZEN; focused witness reaches genuine D failure; no integration acceptance",
+  "source": "tests/integration/search/test_search_operation_budget_drain.py",
+  "before_snapshot": ".superpowers/sdd/search-status-workflow-start-I1-fix-before.py",
+  "full_context_patch": ".superpowers/sdd/search-status-workflow-start-I1-fix.patch",
+  "source_scope": "One appended test only. All original 431 lines and other 14 Increment A files unchanged.",
+  "files": [
+    {
+      "path": "apps/core/src/tuntun_core/bootstrap/container.py",
+      "before_sha256": "775f3de48b9afe8a93aecef53af5d2ea9a811b6ac9e16eefcd91342e7f35ff4a",
+      "final_sha256": "775f3de48b9afe8a93aecef53af5d2ea9a811b6ac9e16eefcd91342e7f35ff4a"
+    },
+    {
+      "path": "apps/core/src/tuntun_core/services/search/workflow.py",
+      "before_sha256": "60f20269de06694ed419f2f40267bff365ebed0e074845c7e653a723f781ebea",
+      "final_sha256": "60f20269de06694ed419f2f40267bff365ebed0e074845c7e653a723f781ebea"
+    },
+    {
+      "path": "apps/core/src/tuntun_core/services/search/operation_handoff.py",
+      "before_sha256": "de4bf6bc77db1669f2b4dbd340ead315289a1b1927abae447d51aee492c75009",
+      "final_sha256": "de4bf6bc77db1669f2b4dbd340ead315289a1b1927abae447d51aee492c75009"
+    },
+    {
+      "path": "apps/core/src/tuntun_core/services/search/status_writes.py",
+      "before_sha256": "b11abe9a092bb43cd9fb5bc41d7abd98308fd3775cfb7e8f061e11bae27e521a",
+      "final_sha256": "b11abe9a092bb43cd9fb5bc41d7abd98308fd3775cfb7e8f061e11bae27e521a"
+    },
+    {
+      "path": "apps/core/src/tuntun_core/adapters/sqlcipher/search_status_repository.py",
+      "before_sha256": "9d94854de1fc0d512b0cf517937441ef1c92213b23af35e8c077f8b01451bf42",
+      "final_sha256": "9d94854de1fc0d512b0cf517937441ef1c92213b23af35e8c077f8b01451bf42"
+    },
+    {
+      "path": "tests/integration/search/test_search_status_graph.py",
+      "before_sha256": "ffcd6c52dc119231b439cc1eefd3c74d861758791ed4c8ddd13ed5fb03174f7a",
+      "final_sha256": "ffcd6c52dc119231b439cc1eefd3c74d861758791ed4c8ddd13ed5fb03174f7a"
+    },
+    {
+      "path": "tests/integration/search/test_search_status_start_replay.py",
+      "before_sha256": "ce05cf6a144dc08ebac8a426bee00e48380e7f90b206b08f0084f07cde032680",
+      "final_sha256": "ce05cf6a144dc08ebac8a426bee00e48380e7f90b206b08f0084f07cde032680"
+    },
+    {
+      "path": "tests/integration/search/test_search_status_workflow_shell.py",
+      "before_sha256": "4e544c6398002202223d1be4f5dba6e6ef0cfacbc03c772cf7b7c2356c33e4ce",
+      "final_sha256": "4e544c6398002202223d1be4f5dba6e6ef0cfacbc03c772cf7b7c2356c33e4ce"
+    },
+    {
+      "path": "tests/integration/search/test_controlled_search_workflow_composition.py",
+      "before_sha256": "47f81e6a75650db0f9f1ae94bf5cf3893f53911f66f53af7b5dc6ed5487470f5",
+      "final_sha256": "47f81e6a75650db0f9f1ae94bf5cf3893f53911f66f53af7b5dc6ed5487470f5"
+    },
+    {
+      "path": "tests/integration/search/test_search_operation_handoff.py",
+      "before_sha256": "af9a61b77f58ae9948c885fc2e62723a891ff1aa9e33dc6ef42db5bdd1e72072",
+      "final_sha256": "af9a61b77f58ae9948c885fc2e62723a891ff1aa9e33dc6ef42db5bdd1e72072"
+    },
+    {
+      "path": "tests/integration/search/test_search_operation_engine_handoff.py",
+      "before_sha256": "a285563c1a68a6eed35046bbd53eec4395706cebed76ee1c8ce9827343078b62",
+      "final_sha256": "a285563c1a68a6eed35046bbd53eec4395706cebed76ee1c8ce9827343078b62"
+    },
+    {
+      "path": "tests/integration/search/test_search_operation_budget_drain.py",
+      "before_sha256": "b92babd020f61b0c9f51bbd5f75eaec42ff359ecb262c6bf8030b3f0f752ed54",
+      "final_sha256": "d5db0a1024fdd1079d2fcdc01f9e1be6fd147333a0907051a4a48d99f19ea863"
+    },
+    {
+      "path": "tests/integration/privacy/test_global_reconciliation_runtime.py",
+      "before_sha256": "1110f816af4e0f83437dafff73e5d59580f198f4218ae82160671d7ef945b44c",
+      "final_sha256": "1110f816af4e0f83437dafff73e5d59580f198f4218ae82160671d7ef945b44c"
+    },
+    {
+      "path": "tests/integration/privacy/test_transport_reconciliation.py",
+      "before_sha256": "0d418e06a769c292378138e2a4661c5b2e2c7e0927537784cdfe7c5c5f612168",
+      "final_sha256": "0d418e06a769c292378138e2a4661c5b2e2c7e0927537784cdfe7c5c5f612168"
+    },
+    {
+      "path": "tests/integration/api/test_guest_bootstrap.py",
+      "before_sha256": "97bcbbd448b06abf3c7787f955106dcf7f28dd05b07c20005b9ba971d8c11356",
+      "final_sha256": "97bcbbd448b06abf3c7787f955106dcf7f28dd05b07c20005b9ba971d8c11356"
+    }
+  ]
+}

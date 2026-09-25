@@ -1,0 +1,212 @@
+--- /private/tmp/tuntun-views-concurrency.dzudZp/queued-before.py	2026-09-25 11:52:36
++++ tests/integration/storage/test_owner_approval_views.py	2026-09-25 12:00:11
+@@ -60,9 +60,11 @@
+ 
+ from tests import owner_lockout_support as lockout_support
+ from tests.fixtures.owner_lockout_custody import (
++    close_owner_original,
+     owner_original,
+     owner_sync_connection,
+     require_owner_observation,
++    require_owner_originals_released,
+ )
+ from tests.identity_support import build_test_budget_guard
+ from tests.integration.data_lifecycle.test_export_delete import (
+@@ -76,7 +78,6 @@
+ from tests.integration.storage.test_owner_memory_mutations import (
+     OwnerMemoryHarness,
+     _insert_lifecycle_subject,
+-    _owner_memory_runtime,
+     _prepare,
+     _provider_budget_sources,
+     _verify,
+@@ -2613,11 +2614,20 @@
+     require_owner_observation(case.custody)
+ 
+ 
++@pytest.mark.parametrize(
++    "lockout_case",
++    ["guest_identity_services_only_inputs"],
++    indirect=True,
++)
+ async def test_queued_contender_waits_for_real_exit_but_can_run_before_public_return(
+-    migrated_database: Any,
++    lockout_case: Any,
+     monkeypatch: pytest.MonkeyPatch,
+ ) -> None:
+-    async with _owner_memory_runtime(migrated_database) as h:
++    case = lockout_case
++
++    async def exercise() -> None:
++        h = await _accepted_owner_memory_harness(case)
++        require_owner_observation(case.custody)
+         exit_entered = asyncio.Event()
+         allow_exit = asyncio.Event()
+         actual_exit_done = asyncio.Event()
+@@ -2646,41 +2656,150 @@
+         monkeypatch.setattr(AsyncUnitOfWork, "__aexit__", gated_exit)
+         reader_task: asyncio.Task[Any] | None = None
+         contender_task: asyncio.Task[Any] | None = None
+-        handled: set[asyncio.Task[Any]] = set()
++        controller_error: BaseException | None = None
++        operation_errors: list[tuple[str, BaseException]] = []
++        settlement_errors: list[tuple[str, BaseException]] = []
++        result: Any = None
+ 
+         async def contend() -> None:
+             contender_started.set()
+-            async with h.factory() as uow:
++            original = h.factory()
++            entered = False
++            operation_error: BaseException | None = None
++            exit_error: BaseException | None = None
++            close_error: BaseException | None = None
++            release_error: BaseException | None = None
++            try:
++                owners = [owner for value, owner in case.custody["originals"] if value is original]
++                assert len(owners) == 1 and owners[0] is asyncio.current_task()
++                await original.__aenter__()
++                entered = True
+                 contender_acquired.set()
+-                await uow.rollback()
++                await original.rollback()
++            except BaseException as error:
++                operation_error = error
++            finally:
++                if entered:
++                    try:
++                        await original.__aexit__(
++                            type(operation_error) if operation_error is not None else None,
++                            operation_error,
++                            operation_error.__traceback__ if operation_error is not None else None,
++                        )
++                    except BaseException as error:
++                        exit_error = error
++                close_primary = operation_error if operation_error is not None else exit_error
++                try:
++                    await close_owner_original(h.factory, original, close_primary)
++                except BaseException as error:
++                    close_error = error
++                try:
++                    require_owner_originals_released(
++                        case.custody,
++                        worker=asyncio.current_task(),
++                    )
++                except BaseException as error:
++                    release_error = error
++                    case.custody["errors"].append(error)
+ 
+-        try:
+-            reader_task = asyncio.create_task(_reader(h).approvals(h.context, ApprovalFilter()))
++            primary = None
++            for phase, error in (
++                ("operation", operation_error),
++                ("exit", exit_error),
++                ("close", close_error),
++                ("release", release_error),
++            ):
++                if error is None:
++                    continue
++                case.custody["diagnostics"].append(error)
++                if primary is None:
++                    primary = error
++                elif error is not primary:
++                    lockout_support._cleanup_note(
++                        primary,
++                        f"queued_contender_{phase}_secondary:{type(error).__name__}",
++                    )
++            if primary is not None:
++                raise primary.with_traceback(primary.__traceback__)
++
++            outcome = original.transaction_outcome
++            assert outcome is not None and outcome.state == "rolled_back"
++            assert outcome.exit_complete and original.terminal_release_complete
++
++        try:
++            reader_task = lockout_support._tracked_worker(
++                h.factory,
++                _reader(h).approvals(h.context, ApprovalFilter()),
++            )
+             await asyncio.wait_for(exit_entered.wait(), 2)
+-            contender_task = asyncio.create_task(contend())
++            contender_task = lockout_support._tracked_worker(h.factory, contend())
+             await asyncio.wait_for(contender_started.wait(), 2)
+             await asyncio.sleep(0)
+             assert not contender_acquired.is_set()
+             allow_exit.set()
+             await asyncio.wait_for(actual_exit_done.wait(), 2)
+             await asyncio.wait_for(contender_acquired.wait(), 2)
++            # Complete the actual contender rollback/exit while publication is gated.
++            await asyncio.wait((contender_task,))
++            assert contender_task.done()
+             assert reader_task is not None and not reader_task.done()
+             allow_publication.set()
+-            try:
+-                result = await reader_task
+-            finally:
+-                handled.add(reader_task)
+-            assert result.items
+-            try:
+-                await contender_task
+-            finally:
+-                handled.add(contender_task)
++            # Observe completion without propagating controller cancellation.
++            await asyncio.wait((reader_task,))
++        except BaseException as error:
++            controller_error = error
+         finally:
+             allow_exit.set()
+             allow_publication.set()
+-            await _finish_pending_tasks(reader_task, contender_task, handled=handled)
++            for phase, task in (("reader", reader_task), ("contender", contender_task)):
++                if task is None:
++                    continue
++                try:
++                    await lockout_support._settle_worker(
++                        h.factory,
++                        task,
++                        allow_exit,
++                        controller_error,
++                    )
++                except BaseException as error:
++                    settlement_errors.append((f"{phase}_settlement", error))
++            # The first child may finish while the second settlement is awaited.
++            for phase, task in (("reader", reader_task), ("contender", contender_task)):
++                if task is not None and task.done():
++                    try:
++                        value = task.result()
++                        if phase == "reader":
++                            result = value
++                    except BaseException as error:
++                        operation_errors.append((f"{phase}_operation", error))
++
++        primary = controller_error
++        for phase, error in (
++            ("controller", controller_error),
++            *operation_errors,
++            *settlement_errors,
++        ):
++            if error is None:
++                continue
++            case.custody["diagnostics"].append(error)
++            if primary is None:
++                primary = error
++            elif error is not primary:
++                lockout_support._cleanup_note(
++                    primary,
++                    f"queued_contender_{phase}_secondary:{type(error).__name__}",
++                )
++        if primary is not None:
++            raise primary.with_traceback(primary.__traceback__)
+ 
++        assert reader_task is not None and reader_task.done()
++        assert contender_task is not None and contender_task.done()
++        assert result.items
+ 
++    await lockout_support._canonical_await(case.factory, exercise())
++    require_owner_observation(case.custody)
++
++
+ @pytest.mark.parametrize(
+     "lockout_case",
+     ["guest_identity_services_only_inputs"],

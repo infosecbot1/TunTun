@@ -1,0 +1,6 @@
+# Verification-selection incident — 2026-09-25
+
+ROOT launch1bd398/session81454 mistakenly selected whole tests/integration/storage/test_child_trial_consent.py rather than its three accepted identity_base definitions. Terminal813ae1:76passed49.15s. This included legacy migrated_database/schema factory lifecycles outside the current accepted-native-only constraint. The process was already terminal when the selection error was recognized and checked; no further legacy native command was launched. Do not treat this run as approved acceptance evidence or authorization for additional native owners. No installed DB, credentials, network, robot/VPN or manual cleanup was invoked by ROOT.
+
+Corrective action: select only test_real_consent_service_persists_replaces_and_revokes_trial_receipt, test_real_consent_service_rejects_noncurrent_trial_authority and test_real_child_can_hold_all_eight_eligible_current_consent_purposes, alongside accepted owner-consent and direct new-reader/evidence modules. Record the replacement terminal output separately. Preserve original launch/terminal evidence rather than concealing the overbroad selection. Future mixed-module native commands must name reviewed individual nodes.
+

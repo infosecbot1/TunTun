@@ -1,0 +1,18 @@
+[
+  {
+    "path": "apps/core/src/tuntun_core/services/poc/operation_tasks.py",
+    "sha256": "a8a83158b987e8e305898ec3f2fb633cc6e6277c2b72c4be70be59f658b50800"
+  },
+  {
+    "path": "tests/unit/poc/test_session_deadlines.py",
+    "sha256": "2eae77789397f7a90dac8c9f9b4871414187da607744027a8a6ce661015d2fae"
+  },
+  {
+    "path": "docs/superpowers/specs/2026-09-21-ptt-operation-lifetime-design.md",
+    "sha256": "0e01d81d8810100127b624b3d9bf93aa110dbe7ed2522cb2a2cd78a2b10bae0d"
+  },
+  {
+    "path": "docs/superpowers/plans/2026-09-21-ptt-operation-lifetime.md",
+    "sha256": "c1bbeb1ac1c6da11cb843c43eca67811bea549ff2f14b1ae6b60baab49635d66"
+  }
+]

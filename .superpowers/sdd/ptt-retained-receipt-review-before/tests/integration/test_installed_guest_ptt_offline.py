@@ -1,0 +1,811 @@
+"""One installed guest turn with real authorities and offline physical boundaries."""
+
+from __future__ import annotations
+
+import ast
+import asyncio
+import hashlib
+import json
+import shutil
+import socket
+import stat
+import subprocess
+from collections.abc import Iterator
+from datetime import UTC, datetime, timedelta
+from pathlib import Path
+from types import SimpleNamespace
+from typing import Any
+from uuid import uuid4
+
+import httpx
+import pytest
+from alembic import command
+from alembic.config import Config
+from alembic.script import ScriptDirectory
+from tuntun_contracts.base import canonical_bytes
+from tuntun_contracts.poc.framing import (
+    ControlFrame,
+    ControlKind,
+    ErrorPayload,
+    PcmFrame,
+    PttControl,
+    PttErrorReason,
+    PttInputMode,
+    PttSessionOutcome,
+)
+from tuntun_core.adapters.keychain.provider import SECRET_IDS
+from tuntun_core.adapters.openai import client as openai_client
+from tuntun_core.adapters.reachy.commissioning import ReachyA05StateStatus
+from tuntun_core.adapters.reachy.production_ptt import ReachyA05TalkRuntime
+from tuntun_core.adapters.sqlcipher.connection import _registry_snapshot
+from tuntun_core.adapters.sqlcipher.engine import create_sqlcipher_engine
+from tuntun_core.bootstrap import container as container_module
+from tuntun_core.bootstrap import installed_live_cloud_production as installed
+from tuntun_core.bootstrap.live_cloud_poc import (
+    live_cloud_talk_gate_available,
+    production_live_cloud_dependencies,
+    run_live_cloud_reachy_managed,
+)
+from tuntun_core.config.paths import ApplicationPaths
+from tuntun_core.resources import live_cloud_bundle
+from tuntun_core.services.identity.runtime import _TASK1_SECRET_MATERIAL_SLOTS
+from tuntun_core.services.providers.openai_speech_activation_commissioning import (
+    openai_speech_activation_snapshot_uuid,
+)
+from tuntun_core.services.providers.tts_activation import (
+    bind_cloud_stt_activation_evidence,
+    bind_cloud_tts_activation_evidence,
+    encode_cloud_stt_activation_evidence,
+    encode_cloud_tts_activation_evidence,
+)
+from tuntun_core.services.storage_time import utc_storage
+from tuntun_testing.openai_runtime_identity import (
+    TestProductionMacOSKeychainSecretProvider as FixtureKeychain,
+)
+from tuntun_testing.openai_runtime_identity import (
+    installed_test_production_openai_runtime_identity,
+)
+
+from tests.fixtures import reachy_a05_commissioning as commissioning
+from tests.fixtures.offline_reachy_ptt import (
+    InMemoryPttProcess,
+    _BoundaryEdgeTransport,
+    install_offline_ptt_boundary,
+)
+from tests.integration.providers.test_route_authorization_once import _openai_review
+from tests.integration.providers.test_sql_cloud_activation_evidence_store import (
+    _cloud_stt_evidence,
+    _cloud_tts_evidence,
+)
+from tests.integration.test_installed_live_cloud_context_sql import (
+    DEVICE_ID,
+    HOUSEHOLD_ID,
+    _seed_installed_scope,
+)
+
+NOW = datetime(2026, 9, 20, 4, tzinfo=UTC)
+PURPOSES = ["cloud_stt", "cloud_reasoning", "cloud_tts"]
+DATABASE_KEY = bytes([1]) * 32
+
+
+def _control_summary(frame: ControlFrame) -> tuple[str, str | None]:
+    payload = frame.control.payload
+    reason = payload.reason_code.value if isinstance(payload, ErrorPayload) else None
+    return frame.control.kind.value, reason
+
+
+@pytest.mark.parametrize("kind", [ControlKind.ERROR, ControlKind.ABORT])
+def test_ptt_failure_diagnostics_preserve_the_payload_reason(kind: ControlKind) -> None:
+    control = (
+        PttControl.error(uuid4(), PttErrorReason.SESSION_TIMEOUT)
+        if kind is ControlKind.ERROR
+        else PttControl.abort(uuid4(), PttErrorReason.SESSION_TIMEOUT)
+    )
+    frame = ControlFrame(turn_id=control.turn_id, sequence=1, control=control)
+    assert _control_summary(frame) == (kind.value, "session_timeout")
+
+
+def test_ptt_failure_diagnostics_omit_non_error_payloads() -> None:
+    control = PttControl.session_open(uuid4(), PttInputMode.CORE_TERMINAL_TOGGLE)
+    frame = ControlFrame(turn_id=control.turn_id, sequence=1, control=control)
+    assert _control_summary(frame) == ("session_open", None)
+
+
+@pytest.fixture
+def installed_offline_ptt(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Iterator[Any]:
+    def deny_external(*args: object, **kwargs: object) -> Any:
+        raise AssertionError("offline rehearsal attempted external I/O")
+
+    for name in ("connect", "connect_ex", "bind", "listen"):
+        monkeypatch.setattr(socket.socket, name, deny_external)
+    monkeypatch.setattr(socket, "getaddrinfo", deny_external)
+    monkeypatch.setattr(subprocess, "Popen", deny_external)
+    monkeypatch.setattr(asyncio, "create_subprocess_exec", deny_external)
+    monkeypatch.setattr(asyncio, "create_subprocess_shell", deny_external)
+    for name in openai_client._BLOCKED_OPENAI_ENVIRONMENT:
+        monkeypatch.delenv(name, raising=False)
+
+    paths = ApplicationPaths.create(tmp_path / "installed-tuntun")
+    database = paths.data / "tuntun.db"
+    resource_parent = tmp_path / "resources"
+    resource_parent.mkdir(mode=0o700)
+    # Editable installs lack wheel force-included resources. Reproduce only that
+    # private package path from the real build mapping, retaining every byte.
+    repository_root = Path(__file__).resolve().parents[2]
+    build_hook = ast.parse((repository_root / "apps/core/hatch_build.py").read_text())
+    resource_mapping = next(
+        ast.literal_eval(node.value)
+        for node in build_hook.body
+        if isinstance(node, ast.AnnAssign)
+        and isinstance(node.target, ast.Name)
+        and node.target.id == "CANONICAL_RESOURCE_FILES"
+    )
+    package_root = tmp_path / "package" / "tuntun_core"
+    for source_relative, target in resource_mapping:
+        relative = Path(target.removeprefix("tuntun_core/"))
+        assert relative.parts[:2] == ("resources", "live-cloud-poc")
+        destination = package_root / relative
+        destination.parent.mkdir(parents=True, mode=0o700, exist_ok=True)
+        source = repository_root / source_relative
+        shutil.copyfile(source, destination)
+        assert destination.read_bytes() == source.read_bytes()
+
+    def resource_files(package: str) -> Path:
+        assert package == "tuntun_core"
+        return package_root
+
+    monkeypatch.setattr(live_cloud_bundle, "resource_files", resource_files)
+    state = SimpleNamespace(
+        paths=paths,
+        database=database,
+        now=NOW,
+        accesses=[],
+        containers=[],
+        background_tasks=[],
+        factories=[],
+        transports=[],
+        clients=[],
+        events=[],
+        requests=[],
+        presentations=[],
+        decisions=[],
+        activations=[],
+        consent_snapshots=[],
+        control_trace=[],
+        lifecycle_trace=[],
+    )
+    trace_origin: float | None = None
+
+    def trace_lifecycle(stage: str) -> None:
+        nonlocal trace_origin
+        now = asyncio.get_running_loop().time()
+        if trace_origin is None:
+            trace_origin = now
+        state.lifecycle_trace.append((round(now - trace_origin, 6), stage))
+
+    def trace_controls(direction: str, frames: list[ControlFrame | PcmFrame]) -> None:
+        nonlocal trace_origin
+        now = asyncio.get_running_loop().time()
+        if trace_origin is None:
+            trace_origin = now
+        for frame in frames:
+            if isinstance(frame, ControlFrame):
+                state.control_trace.append(
+                    (
+                        round(now - trace_origin, 6),
+                        direction,
+                        *_control_summary(frame),
+                    )
+                )
+
+    original_write = InMemoryPttProcess.write
+    original_send = _BoundaryEdgeTransport.send
+
+    async def write(process: InMemoryPttProcess, data: bytes) -> None:
+        before = len(process.core_frames)
+        await original_write(process, data)
+        trace_controls("core", process.core_frames[before:])
+
+    async def send(transport: _BoundaryEdgeTransport, frame: bytes) -> None:
+        before = len(transport._edge_frames)
+        await original_send(transport, frame)
+        trace_controls("edge", transport._edge_frames[before:])
+
+    monkeypatch.setattr(InMemoryPttProcess, "write", write)
+    monkeypatch.setattr(_BoundaryEdgeTransport, "send", send)
+    monkeypatch.setattr(installed._SystemClock, "now", lambda self: state.now)
+    monkeypatch.setattr(installed, "_installed_application_root", lambda: paths.root)
+    monkeypatch.setattr(installed, "MacOSKeychainSecretProvider", FixtureKeychain)
+    monkeypatch.setattr(
+        live_cloud_bundle, "_resource_materialization_parent", lambda: resource_parent
+    )
+    monkeypatch.setattr(
+        installed,
+        "sys",
+        SimpleNamespace(
+            stdin=SimpleNamespace(fileno=lambda: 0),
+            stdout=SimpleNamespace(fileno=lambda: 1),
+        ),
+    )
+
+    class YesPrompt:
+        def __init__(self, *, input_fd: int, output_fd: int) -> None:
+            assert (input_fd, output_fd) == (0, 1)
+
+        async def present(self, *, purpose: str, text: str) -> None:
+            assert text and "OpenAI" in text
+            state.presentations.append(purpose)
+
+        async def decide(self, *, purpose: str, text: str) -> str:
+            assert text and state.presentations[-1] == purpose
+            state.decisions.append(purpose)
+            state.now += timedelta(seconds=1)
+            return "yes"
+
+    monkeypatch.setattr(installed, "PosixLocalGuestDisclosurePrompt", YesPrompt)
+    original_access = installed._build_installed_access
+
+    async def build_access(**kwargs: Any) -> Any:
+        access = await original_access(**kwargs)
+        state.accesses.append(access)
+        return access
+
+    monkeypatch.setattr(installed, "_build_installed_access", build_access)
+    original_activation = installed._read_current_openai_speech_activation
+
+    async def read_activation(*args: Any, **kwargs: Any) -> Any:
+        activation = await original_activation(*args, **kwargs)
+        state.activations.append(activation)
+        return activation
+
+    monkeypatch.setattr(installed, "_read_current_openai_speech_activation", read_activation)
+    original_start = container_module.ProductionContainer.start
+
+    async def start(container: Any) -> None:
+        state.containers.append(container)
+        before = asyncio.all_tasks()
+        trace_lifecycle("container_start")
+        await original_start(container)
+        trace_lifecycle("container_started")
+        state.background_tasks.extend(asyncio.all_tasks() - before)
+
+    monkeypatch.setattr(container_module.ProductionContainer, "start", start)
+    original_factory = installed._InstalledLiveCloudAssembly._build_live_factory
+
+    def build_factory(*args: Any, **kwargs: Any) -> Any:
+        trace_lifecycle("factory_build")
+        factory = original_factory(*args, **kwargs)
+        trace_lifecycle("factory_built")
+        state.factories.append(factory)
+        return factory
+
+    monkeypatch.setattr(installed._InstalledLiveCloudAssembly, "_build_live_factory", build_factory)
+    original_open = installed.OpenAILiveVoiceTurnFactory.open
+
+    async def open_voice(factory: Any, **kwargs: Any) -> Any:
+        trace_lifecycle("voice_open")
+        try:
+            return await original_open(factory, **kwargs)
+        finally:
+            trace_lifecycle("voice_open_returned")
+
+    monkeypatch.setattr(installed.OpenAILiveVoiceTurnFactory, "open", open_voice)
+
+    def require_committed_consent(event: str) -> None:
+        assert state.decisions == PURPOSES
+        with state.accesses[-1].engine.connect() as connection:
+            rows = connection.exec_driver_sql(
+                "SELECT c.id,c.session_id,c.purpose,c.granted,e.device_sequence "
+                "FROM guest_session_consent_receipts c "
+                "JOIN event_receipts e ON e.id=c.presentation_receipt_id "
+                "ORDER BY e.device_sequence"
+            ).all()
+        assert len(rows) == 3
+        assert [row.purpose for row in rows] == PURPOSES
+        assert [row.device_sequence for row in rows] == [1, 2, 3]
+        assert all(row.granted == 1 for row in rows)
+        assert len({row.session_id for row in rows}) == 1
+        state.consent_snapshots.append(tuple(tuple(row) for row in rows))
+        state.events.append(event)
+
+    original_get = FixtureKeychain.get
+
+    def get(provider: Any, service: str, account: str) -> bytes:
+        if (service, account) == SECRET_IDS["openai"]:
+            require_committed_consent("credential")
+        return original_get(provider, service, account)
+
+    monkeypatch.setattr(FixtureKeychain, "get", get)
+    original_sdk = openai_client.AsyncOpenAI
+
+    def sdk(*args: Any, **kwargs: Any) -> Any:
+        require_committed_consent("client")
+        client = original_sdk(*args, **kwargs)
+        state.clients.append(client)
+        return client
+
+    monkeypatch.setattr(openai_client, "AsyncOpenAI", sdk)
+
+    def respond(request: httpx.Request) -> httpx.Response:
+        require_committed_consent("http")
+        assert request.method == "POST"
+        assert request.url.scheme == "https" and request.url.host == "api.openai.com"
+        assert request.url.port in (None, 443) and not request.url.query
+        path = request.url.path
+        headers = {"x-request-id": f"req_offline_{len(state.requests)}"}
+        if path == "/v1/audio/transcriptions":
+            assert b'name="model"\r\n\r\ngpt-transcribe' in request.content
+            state.requests.append(("POST", path, "gpt-transcribe", None))
+            return httpx.Response(
+                200,
+                headers=headers,
+                json={
+                    "text": "Hello TunTun",
+                    "usage": {"type": "duration", "seconds": "0.02"},
+                    "languages": [{"code": "en"}],
+                },
+            )
+        body = json.loads(request.content)
+        if path == "/v1/responses":
+            assert body["model"] == "gpt-5.6-sol" and body["store"] is False
+            state.requests.append(("POST", path, body["model"], body["store"]))
+            answer = json.dumps(
+                {
+                    "answer_text": "Hello from offline rehearsal.",
+                    "answer_language": "en",
+                    "memory_proposals": [],
+                    "action_proposals": [],
+                    "uncertainty_micros": 0,
+                }
+            )
+            response = {
+                "id": "resp_offline",
+                "object": "response",
+                "created_at": int(NOW.timestamp()),
+                "status": "completed",
+                "error": None,
+                "incomplete_details": None,
+                "instructions": None,
+                "max_output_tokens": 1024,
+                "model": "gpt-5.6-sol",
+                "output": [],
+                "parallel_tool_calls": False,
+                "temperature": 1.0,
+                "tool_choice": "none",
+                "tools": [],
+                "top_p": 1.0,
+                "usage": {
+                    "input_tokens": 8,
+                    "output_tokens": 7,
+                    "total_tokens": 15,
+                    "input_tokens_details": {"cached_tokens": 0, "cache_write_tokens": 0},
+                    "output_tokens_details": {"reasoning_tokens": 0},
+                },
+            }
+            message = {
+                "id": "msg_offline",
+                "type": "message",
+                "role": "assistant",
+                "status": "in_progress",
+                "content": [],
+            }
+            part = {"type": "output_text", "text": "", "annotations": [], "logprobs": []}
+            completed = {
+                **response,
+                "output": [
+                    {**message, "status": "completed", "content": [{**part, "text": answer}]}
+                ],
+            }
+            events = [
+                {
+                    "type": "response.created",
+                    "response": {**response, "status": "in_progress", "usage": None},
+                    "sequence_number": 0,
+                },
+                {
+                    "type": "response.output_item.added",
+                    "item": message,
+                    "output_index": 0,
+                    "sequence_number": 1,
+                },
+                {
+                    "type": "response.content_part.added",
+                    "part": part,
+                    "item_id": "msg_offline",
+                    "output_index": 0,
+                    "content_index": 0,
+                    "sequence_number": 2,
+                },
+                {
+                    "type": "response.output_text.delta",
+                    "delta": answer,
+                    "sequence_number": 3,
+                    "item_id": "msg_offline",
+                    "output_index": 0,
+                    "content_index": 0,
+                    "logprobs": [],
+                },
+                {"type": "response.completed", "response": completed, "sequence_number": 4},
+            ]
+            stream = "".join(
+                f"event: {event['type']}\ndata: {json.dumps(event)}\n\n" for event in events
+            )
+            return httpx.Response(
+                200, headers={**headers, "content-type": "text/event-stream"}, content=stream
+            )
+        assert path == "/v1/audio/speech", "unexpected offline HTTP path"
+        assert body["model"] == "tts-1" and body["response_format"] == "pcm"
+        assert body["input"] == "Hello from offline rehearsal."
+        state.requests.append(("POST", path, body["model"], None))
+        return httpx.Response(
+            200,
+            headers={**headers, "content-type": "application/octet-stream"},
+            content=b"\x01\x00" * 480,
+        )
+
+    class RecordingTransport(httpx.MockTransport):
+        def __init__(self, **kwargs: Any) -> None:
+            require_committed_consent("transport")
+            assert kwargs["retries"] == 0
+            super().__init__(respond)
+            self.closed = False
+            state.transports.append(self)
+
+        async def aclose(self) -> None:
+            await super().aclose()
+            self.closed = True
+
+    monkeypatch.setattr(openai_client.httpx, "AsyncHTTPTransport", RecordingTransport)
+    state.boundary = install_offline_ptt_boundary(monkeypatch)
+
+    with installed_test_production_openai_runtime_identity(
+        container_module, paths, now=NOW
+    ) as identity:
+        for slot, (service, root_account, key_id_account) in _TASK1_SECRET_MATERIAL_SLOTS.items():
+            identity.keychain.set(
+                service, root_account, hashlib.sha256(f"installed-ptt-{slot}".encode()).digest()
+            )
+            identity.keychain.set(
+                service, key_id_account, f"installed-ptt-{slot}-v1".encode("ascii")
+            )
+        config = Config("apps/core/alembic.ini")
+        config.attributes.update(sqlcipher_path=database, sqlcipher_key=DATABASE_KEY)
+        command.upgrade(config, "head")
+        assert stat.S_IMODE(paths.root.stat().st_mode) == 0o700
+        assert stat.S_IMODE(paths.data.stat().st_mode) == 0o700
+        assert stat.S_IMODE(database.stat().st_mode) == 0o600
+        engine = create_sqlcipher_engine(database, DATABASE_KEY)
+        try:
+            with engine.connect() as connection:
+                assert connection.exec_driver_sql("PRAGMA cipher_version").scalar_one()
+                assert set(
+                    connection.exec_driver_sql("SELECT version_num FROM alembic_version").scalars()
+                ) == set(ScriptDirectory.from_config(config).get_heads())
+            _seed_installed_scope(engine)
+            with engine.begin() as connection:
+                connection.exec_driver_sql(
+                    "INSERT INTO runtime_settings(key,value_json,version,updated_at) "
+                    "VALUES(?,?,1,?)",
+                    (
+                        "provider.review.openai",
+                        canonical_bytes(_openai_review(NOW)).decode(),
+                        utc_storage(NOW),
+                    ),
+                )
+        finally:
+            engine.dispose()
+
+        async def activate() -> None:
+            access = await installed._build_installed_access()
+            try:
+                assert (
+                    access.runtime_identities.require_current("openai").credential_kind
+                    == "project_service_account"
+                )
+                policy = await access.policy_guard.require_current()
+                common = dict(
+                    review_receipt_id=openai_speech_activation_snapshot_uuid("review", policy),
+                    measured_at=NOW,
+                )
+                bindings = dict(
+                    issued_at=NOW,
+                    expires_at=NOW + timedelta(hours=2),
+                    commitment_root=access.task1_keys.receipt.root_key,
+                    key_id=access.task1_keys.receipt.key_id,
+                )
+                stt = bind_cloud_stt_activation_evidence(
+                    _cloud_stt_evidence(
+                        **common,
+                        provenance_receipt_id=openai_speech_activation_snapshot_uuid(
+                            "stt-provenance", policy
+                        ),
+                    ),
+                    receipt_id=uuid4(),
+                    **bindings,
+                )
+                tts = bind_cloud_tts_activation_evidence(
+                    _cloud_tts_evidence(
+                        **common,
+                        provenance_receipt_id=openai_speech_activation_snapshot_uuid(
+                            "tts-provenance", policy
+                        ),
+                    ),
+                    receipt_id=uuid4(),
+                    **bindings,
+                )
+                await access.evidence_store.upsert_openai_speech_pair(
+                    encode_cloud_stt_activation_evidence(stt),
+                    encode_cloud_tts_activation_evidence(tts),
+                )
+            finally:
+                await access.close()
+
+        asyncio.run(activate())
+        repository = commissioning.private_repository(tmp_path, clock=lambda: state.now)
+        previous = None
+        for generation, status in enumerate(
+            (
+                ReachyA05StateStatus.COMMISSIONED,
+                ReachyA05StateStatus.STAGED,
+                ReachyA05StateStatus.ACTIVE,
+            ),
+            1,
+        ):
+            deployment = commissioning.deployment_for_status(
+                generation=generation,
+                status=status,
+                issued_at=NOW,
+                ptt_input_mode=PttInputMode.CORE_TERMINAL_TOGGLE,
+            )
+            current = commissioning.state_for_repository(repository, deployment=deployment)
+            repository.replace_atomic(
+                current,
+                expected_generation=generation - 1,
+                expected_current=None
+                if previous is None
+                else commissioning.valid_expectation(previous),
+                matching_remote_state=commissioning.valid_remote_state(deployment=deployment),
+            )
+            previous = current
+        state.repository = repository
+        try:
+            yield state
+        finally:
+            for access in state.accesses:
+                access.engine.dispose()
+
+
+def test_installed_guest_ptt_completes_one_turn_with_real_sql_authorities(
+    installed_offline_ptt: Any,
+) -> None:
+    state = installed_offline_ptt
+    assert live_cloud_talk_gate_available() is True
+    dependencies = production_live_cloud_dependencies()
+
+    async def rehearse() -> list[PttSessionOutcome]:
+        primary: BaseException | None = None
+        preexisting_tasks = asyncio.all_tasks()
+        try:
+            outcomes = await run_live_cloud_reachy_managed(
+                dependencies,
+                runtime=ReachyA05TalkRuntime(state.repository),
+                turns=1,
+            )
+            # Observe actual managed shutdown while its event loop is still alive.
+            # asyncio.run's own cancellation must never make these assertions pass.
+            assert state.background_tasks and all(task.done() for task in state.background_tasks)
+            assert all(
+                task.cancelled() or task.exception() is None for task in state.background_tasks
+            )
+            assert all(task.done() for task in state.boundary.edge_tasks)
+            assert all(process.closed for process in state.boundary.processes)
+            assert all(source.closed for source in state.boundary.inputs)
+            assert all(access.uow_factory._closed for access in state.accesses)
+            assert all(transport.closed for transport in state.transports)
+            assert all(client.is_closed() for client in state.clients)
+            for container in state.containers:
+                with pytest.raises(RuntimeError, match="core_process_lease_not_held"):
+                    container.core_process_lease.require_held()
+            assert _registry_snapshot(state.database) is None
+            assert not (asyncio.all_tasks() - preexisting_tasks)
+            return outcomes
+        except BaseException as error:
+            primary = error
+            # Closed codes/counts only, captured before failure-only fallback
+            # cleanup mutates owners. No transcript, PCM, keys or exception args.
+            snapshots = []
+            for container in state.containers:
+                coordinator = container.turn_coordinator
+                tracker = container.core.operations
+                record = coordinator.safety_blocked_record
+                snapshots.append(
+                    {
+                        "state": coordinator.state.value,
+                        "restart_required": coordinator.requires_process_restart,
+                        "safety_failures": None if record is None else record.failure_codes,
+                        "operation_fault": None if tracker._fault is None else tracker._fault.value,
+                        "operation_count": len(tracker._entries),
+                    }
+                )
+            primary.add_note(
+                repr(
+                    {
+                        "offline_ptt_lifecycle": state.lifecycle_trace,
+                        "offline_ptt_controls": state.control_trace,
+                        "offline_ptt_edge_outcomes": [
+                            outcome.value for outcome in state.boundary.edge_outcomes
+                        ],
+                        "offline_ptt_owner_states": snapshots,
+                    }
+                )
+            )
+            raise
+        finally:
+            # Fallback cleanup is failure-only and follows the observations above.
+            # Preserve the first failure if an additional cleanup operation fails.
+            if primary is not None:
+
+                async def attempt_cleanup(operation: Any) -> None:
+                    try:
+                        await operation
+                    except BaseException as cleanup_error:
+                        primary.add_note(
+                            f"offline cleanup also failed: {type(cleanup_error).__name__}"
+                        )
+
+                async def cleanup_owned() -> None:
+                    for source in state.boundary.inputs:
+                        if not source.closed:
+                            await attempt_cleanup(source.close())
+                    for process in state.boundary.processes:
+                        if not process.closed:
+                            await attempt_cleanup(process.close())
+                    for client in state.clients:
+                        if not client.is_closed():
+                            await attempt_cleanup(client.close())
+                    for transport in state.transports:
+                        if not transport.closed:
+                            await attempt_cleanup(transport.aclose())
+                    for container in state.containers:
+                        await attempt_cleanup(container.stop())
+                    for access in state.accesses:
+                        if not access.uow_factory._closed:
+                            await attempt_cleanup(access.close())
+
+                try:
+                    await cleanup_owned()
+                except BaseException as cleanup_error:
+                    primary.add_note(f"offline cleanup also failed: {type(cleanup_error).__name__}")
+                finally:
+                    owned = {
+                        *state.background_tasks,
+                        *state.boundary.edge_tasks,
+                        *(asyncio.all_tasks() - preexisting_tasks),
+                    }
+                    for task in owned:
+                        if not task.done():
+                            task.cancel()
+                    await asyncio.gather(*owned, return_exceptions=True)
+
+    outcomes = asyncio.run(rehearse())
+    assert outcomes == [PttSessionOutcome.COMPLETED], {
+        "lifecycle_trace": state.lifecycle_trace,
+        "control_trace": state.control_trace,
+        "edge_outcomes": state.boundary.edge_outcomes,
+        "provider_requests": state.requests,
+    }
+    assert len(state.containers) == len(state.factories) == len(state.clients) == 1
+    tracker = state.containers[0].core.operations
+    assert tracker is not None
+    assert state.containers[0].turn_coordinator.operations is tracker
+    assert state.factories[0]._operations is tracker
+    assert state.presentations == state.decisions == PURPOSES
+    assert state.activations[-1].observed_at > state.activations[-2].observed_at
+    assert state.events[:3] == ["credential", "transport", "client"]
+    assert len(state.consent_snapshots) >= 6
+    assert len(set(state.consent_snapshots)) == 1
+    assert state.requests == [
+        ("POST", "/v1/audio/transcriptions", "gpt-transcribe", None),
+        ("POST", "/v1/responses", "gpt-5.6-sol", False),
+        ("POST", "/v1/audio/speech", "tts-1", None),
+    ]
+    boundary = state.boundary
+    assert boundary.edge_outcomes == [PttSessionOutcome.COMPLETED]
+    assert len(boundary.bridges) == len(boundary.processes) == len(boundary.inputs) == 1
+    assert boundary.media[0].playback
+    assert any(
+        isinstance(frame, PcmFrame) and frame.pcm for frame in boundary.processes[0].edge_frames
+    )
+    assert boundary.inputs[0].closed
+    assert boundary.processes[0].closed and boundary.processes[0].close_calls == 1
+    assert all(task.done() and not task.cancelled() for task in boundary.edge_tasks)
+    bridge = boundary.bridges[0]
+    assert bridge.final_outcome is PttSessionOutcome.COMPLETED
+    assert bridge.final_safety_receipt is not None and bridge.final_safety_receipt.is_complete()
+    assert (
+        sum(
+            frame.control.kind is ControlKind.SAFETY_ACK
+            for frame in boundary.processes[0].core_frames
+            if isinstance(frame, ControlFrame)
+        )
+        == 1
+    )
+    assert state.transports and all(transport.closed for transport in state.transports)
+    assert all(client.is_closed() for client in state.clients)
+    assert state.background_tasks and all(task.done() for task in state.background_tasks)
+    assert all(access.uow_factory._closed for access in state.accesses)
+    for container in state.containers:
+        with pytest.raises(RuntimeError, match="core_process_lease_not_held"):
+            container.core_process_lease.require_held()
+    assert _registry_snapshot(state.database) is None
+    engine = create_sqlcipher_engine(state.database, DATABASE_KEY)
+    try:
+        with engine.connect() as connection:
+            sessions = connection.exec_driver_sql("SELECT * FROM sessions").mappings().all()
+            calls = (
+                connection.exec_driver_sql("SELECT * FROM provider_calls ORDER BY rowid")
+                .mappings()
+                .all()
+            )
+            reservations = (
+                connection.exec_driver_sql("SELECT * FROM budget_reservations").mappings().all()
+            )
+            ledger = connection.exec_driver_sql("SELECT * FROM cost_ledger").mappings().all()
+            receipts = (
+                connection.exec_driver_sql("SELECT * FROM provider_response_receipts")
+                .mappings()
+                .all()
+            )
+            disclosure_keys = connection.exec_driver_sql(
+                "SELECT e.payload_hmac_key_id,d.signing_key_id "
+                "FROM event_receipts e JOIN devices d ON d.id=e.device_id "
+                "WHERE e.event_type LIKE 'local_guest_disclosure_presentation:%' "
+                "ORDER BY e.device_sequence"
+            ).all()
+        audit_payload_key_id = state.accesses[-1].task1_keys.audit_payload.key_id
+        assert disclosure_keys == [(audit_payload_key_id, audit_payload_key_id)] * 3
+        assert len(sessions) == 1
+        session = sessions[0]
+        assert session["state"] == "closed" and session["closed_at"] is not None
+        assert session["household_id"] == str(HOUSEHOLD_ID) and session["device_id"] == str(
+            DEVICE_ID
+        )
+        assert [row["purpose"] for row in calls] == PURPOSES
+        assert all(
+            row["outcome"] == "succeeded"
+            and row["transport_phase"] == "finished"
+            and row["finished_at"]
+            for row in calls
+        )
+        assert len(reservations) == len(ledger) == 3
+        assert (
+            {row["budget_reservation_id"] for row in calls}
+            == {row["id"] for row in reservations}
+            == {row["reservation_id"] for row in ledger}
+        )
+        assert all(
+            row["state"] == "settled" and row["transport_phase"] == "finished" and row["settled_at"]
+            for row in reservations
+        )
+        reservations_by_id = {row["id"]: row for row in reservations}
+        ledger_by_id = {row["reservation_id"]: row for row in ledger}
+        for call in calls:
+            reservation = reservations_by_id[call["budget_reservation_id"]]
+            charge = ledger_by_id[reservation["id"]]
+            for field in ("request_id", "attempt_id", "provider", "model", "category"):
+                assert call[field] == reservation[field]
+            assert charge["charged_micros_sgd"] == reservation["charged_micros_sgd"]
+            assert charge["settled_at"] == reservation["settled_at"]
+            assert charge["conservative_estimate_used"] == 0
+        assert len(receipts) == 1
+        receipt = receipts[0]
+        assert receipt["session_id"] == session["id"] == state.consent_snapshots[0][0][1]
+        assert receipt["turn_id"] == str(bridge.final_safety_receipt.turn_id)
+        assert receipt["subject_id"] is None and receipt["household_id"] == str(HOUSEHOLD_ID)
+        assert receipt["authorization_id"] == calls[1]["authorization_id"]
+        assert receipt["attempt_id"] == calls[1]["attempt_id"]
+        assert receipt["request_id"] == calls[1]["request_id"]
+        assert receipt["response_hmac_b64"] == calls[1]["response_hmac_b64"]
+    finally:
+        engine.dispose()
+    assert _registry_snapshot(state.database) is None

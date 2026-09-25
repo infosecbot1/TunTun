@@ -1,0 +1,26 @@
+[
+  {
+    "path": "apps/core/src/tuntun_core/adapters/sqlcipher/memory_projection.py",
+    "sha256": "1e4d5942828190e019a365b75e7c5c5a1506da51b16ca9382a01c3a1215218cc"
+  },
+  {
+    "path": "apps/core/src/tuntun_core/services/identity/consent.py",
+    "sha256": "81e9bcd22ab1bba0b0046f9de38190d1c2794aa9a7b99e418160c7b714d9fde7"
+  },
+  {
+    "path": "tests/unit/identity/test_consent.py",
+    "sha256": "04a60d5258eaed68b1ea3865240e10fa4f45e41222cb01cbd83799deabfd4628"
+  },
+  {
+    "path": "tests/unit/identity/test_consent_current_assessment.py",
+    "sha256": "facc00ae92a90f12dfdd34cc7915279cc4c3f241433fc25c957984be1c6c05ea"
+  },
+  {
+    "path": "tests/integration/memory/test_child_memory_projection.py",
+    "sha256": "52da54ed83ca8515325c6feaf5947eb4873c282aea6b9fa184d263d4eb0bd074"
+  },
+  {
+    "path": "tests/integration/memory/test_owner_memory_projection.py",
+    "sha256": "0d55d637614864debc8ad1dc2a30aa729dff2a70af76c649dbc6005b313ee7b6"
+  }
+]

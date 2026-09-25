@@ -1,0 +1,5 @@
+{
+  "exactReadBlock": true,
+  "exactMutationBlock": true,
+  "exactRemainingTail": true
+}

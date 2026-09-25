@@ -1,0 +1,10 @@
+[
+  {
+    "path": "apps/core/src/tuntun_core/services/identity/consent.py",
+    "sha256": "253910309db7b3caf22471219865b04dc5bf3efc671671d3d6eedab121dcfc17"
+  },
+  {
+    "path": "tests/unit/identity/test_consent_latest_assessment.py",
+    "sha256": "5b8ce7f6d92211ffa95c787759ad39e4d05bffebec6e3870014ba6160ded2453"
+  }
+]

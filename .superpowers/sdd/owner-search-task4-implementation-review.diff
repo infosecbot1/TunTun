@@ -1,0 +1,1136 @@
+# Owner Search Task4 review packet
+
+Uncommitted seven-file task diff. HEAD is f779ee813929fdcf142d4adc681d2704c83f3a09; no Git writes.
+Baseline is accepted Search before-copies for six existing files; accepted Task1 before-copy for HTTP.
+All author gates are terminal per owner-search-task4-implementation-report.md. Independent review/root verification pending.
+Task3 and Task2 sources are not part of this task diff; unchanged concrete contracts may be inspected for named risks.
+
+## apps/core/src/tuntun_core/bootstrap/owner_read_views.py
+
+--- .superpowers/sdd/owner-search-before/apps/core/src/tuntun_core/bootstrap/owner_read_views.py	2026-09-22 20:42:50
++++ apps/core/src/tuntun_core/bootstrap/owner_read_views.py	2026-09-22 21:30:33
+@@ -12,32 +12,34 @@
+ from tuntun_core.adapters.sqlcipher.owner_consent_views import SqlOwnerConsentReader
+ from tuntun_core.adapters.sqlcipher.owner_memory_views import SqlOwnerMemoryReader
+ from tuntun_core.adapters.sqlcipher.owner_metadata_views import SqlOwnerMetadataReader
+ from tuntun_core.adapters.sqlcipher.owner_offline_views import OwnerOfflineReader
+ from tuntun_core.adapters.sqlcipher.owner_overview_views import SqlOwnerOverviewReader
+ from tuntun_core.adapters.sqlcipher.owner_privacy_views import OwnerPrivacyReader
+ from tuntun_core.adapters.sqlcipher.owner_provider_budget_views import (
+     SqlOwnerProviderBudgetReader,
+ )
+ from tuntun_core.adapters.sqlcipher.owner_reachy_access_views import OwnerReachyAccessReader
++from tuntun_core.adapters.sqlcipher.owner_search_views import SqlOwnerSearchReader
+ from tuntun_core.api.auth_dtos import PasskeyListView
+ from tuntun_core.api.owner_auth import OwnerAuthPorts, OwnerRequestContext
+ from tuntun_core.api.owner_reads import OwnerReadPorts
+ from tuntun_core.services.actions.proposals import ActionProposalService
+ from tuntun_core.services.auth.owner_passkeys import ProductionOwnerPasskeyAuthService
+ from tuntun_core.services.identity.consent import ConsentService
+ from tuntun_core.services.identity.runtime import Task1IdentityKeyBundle
+ 
+ from .owner_offline_sources import OwnerOfflineReadSources
+ from .owner_privacy_sources import OwnerPrivacyReadSources
+ from .owner_provider_budget_sources import OwnerProviderBudgetReadSources
+ from .owner_reachy_access_sources import OwnerReachyAccessReadSources
++from .owner_search_catalog import build_owner_search_catalog
+ 
+ 
+ def build_owner_read_ports(
+     *,
+     household_id: UUID,
+     async_uow_factory: AsyncUnitOfWorkFactory,
+     clock: ClockPort,
+     keys: Task1IdentityKeyBundle,
+     auth: OwnerAuthPorts,
+     memory_queries: LocalMemoryQueryService,
+@@ -84,20 +86,29 @@
+         for slot in (auth.login, auth.loopback_proofs, auth.step_up, auth.credentials)
+     ):
+         raise TypeError("owner read composition authority is incomplete")
+     service.require_uow_factory(async_uow_factory)
+     privacy_read_sources.require_binding(
+         factory=async_uow_factory,
+         clock=clock,
+         boundary=reachy_access_read_sources.boundary,
+     )
+ 
++    search_catalog = build_owner_search_catalog(provider_budget_read_sources.provider_defaults)
++    search_reader = SqlOwnerSearchReader(
++        household_id=household_id,
++        async_uow_factory=async_uow_factory,
++        clock=clock,
++        keys=keys,
++        authority=service,
++        catalog=search_catalog,
++    )
+     metadata = SqlOwnerMetadataReader(
+         household_id=household_id,
+         async_uow_factory=async_uow_factory,
+         clock=clock,
+         keys=keys,
+         authority=service,
+     )
+     backups = SqlOwnerBackupReader(
+         household_id=household_id,
+         async_uow_factory=async_uow_factory,
+@@ -188,18 +199,18 @@
+         access_config_reader=reachy_access_reader.access,
+         passkey_list_reader=passkeys,
+         profile_reader=metadata.profile,
+         consent_list_reader=consent_reader.consents,
+         enrollment_reader=metadata.enrollment,
+         memory_reader=memories.memory,
+         backup_list_reader=backups.backups,
+         profile_list_reader=metadata.profiles,
+         memory_list_reader=memories.memories,
+         approval_list_reader=approval_reader.approvals,
+-        owner_search_reader=unavailable,
++        owner_search_reader=search_reader.search,
+         search_status_reader=unavailable,
+         audit_list_reader=unavailable,
+         bound_boundary=reachy_access_read_sources.boundary,
+     )
+ 
+ 
+ __all__ = ("build_owner_read_ports",)
+
+## tests/unit/api/test_owner_read_composition.py
+
+--- .superpowers/sdd/owner-search-before/tests/unit/api/test_owner_read_composition.py	2026-09-22 20:42:51
++++ tests/unit/api/test_owner_read_composition.py	2026-09-22 21:29:54
+@@ -3,39 +3,41 @@
+ import importlib
+ import importlib.util
+ import inspect
+ from dataclasses import MISSING, fields
+ from datetime import UTC, datetime, timedelta
+ from types import SimpleNamespace
+ from typing import Any, cast
+ from uuid import UUID, uuid4
+ 
+ import pytest
++from pydantic import ValidationError
+ from tuntun_contracts.policy import AdminSessionPrincipal
+ from tuntun_core.adapters.sqlcipher.async_unit_of_work import AsyncUnitOfWorkFactory
+ from tuntun_core.adapters.sqlcipher.cloud_activation_evidence import (
+     SqlCloudActivationEvidenceStore,
+ )
+ from tuntun_core.adapters.sqlcipher.local_memory import LocalMemoryQueryService
+ from tuntun_core.adapters.sqlcipher.owner_approval_history import (
+     ApprovalHistoryVerificationKeys,
+ )
+ from tuntun_core.api.lifecycle_dtos import BackupFilter
+-from tuntun_core.api.owner_admin_dtos import ApprovalFilter
++from tuntun_core.api.owner_admin_dtos import ApprovalFilter, OwnerSearchFilter
+ from tuntun_core.api.owner_auth import OwnerAuthPorts, OwnerRequestContext
+ from tuntun_core.api.owner_reads import OwnerReadPorts
+ from tuntun_core.bootstrap import owner_mutations
+ from tuntun_core.bootstrap.action_memory import ActionMemoryRuntime
+ from tuntun_core.bootstrap.owner_mutations import OwnerProfileMutationRuntime
+ from tuntun_core.bootstrap.owner_provider_budget_sources import (
+     OwnerProviderBudgetReadSources,
+ )
++from tuntun_core.bootstrap.owner_search_catalog import build_owner_search_catalog
+ from tuntun_core.services.actions.proposals import ActionProposalService
+ from tuntun_core.services.auth.local import LocalAuthenticationService
+ from tuntun_core.services.auth.owner_passkeys import ProductionOwnerPasskeyAuthService
+ from tuntun_core.services.auth.webauthn import WebAuthnRelyingParty
+ from tuntun_core.services.budget.catalog import PriceCatalog
+ from tuntun_core.services.identity.consent import ConsentService
+ from tuntun_core.services.identity.runtime import (
+     Task1IdentityKeyBundle,
+     Task1IdentityKeyMaterial,
+ )
+@@ -133,21 +135,47 @@
+         assert provider == "openai"
+         return RuntimeProviderIdentity(
+             project_id_commitment_sha256="0" * 64,
+             credential_kind="project_service_account",
+             admin_key_present=False,
+         )
+ 
+ 
+ def _provider_budget_sources() -> OwnerProviderBudgetReadSources:
+     return OwnerProviderBudgetReadSources(
+-        provider_defaults=ProviderDefaultsDocumentV1.model_construct(),
++        provider_defaults=ProviderDefaultsDocumentV1.model_validate(
++            {
++                "schema_version": "tuntun.provider-defaults.v1",
++                "budget": {
++                    "timezone": "Asia/Singapore",
++                    "soft_limit_micros_sgd": 100_000_000,
++                    "hard_limit_micros_sgd": 150_000_000,
++                    "reservation_expiry_seconds": 300,
++                },
++                "providers": {
++                    "openai": {
++                        "sdk_retries": 0,
++                        "telemetry_enabled": False,
++                        "dedicated_project_required": True,
++                        "provider_hard_limit": {
++                            "currency": "USD",
++                            "interval": "provider_month",
++                            "maximum_threshold_micros_usd": 100_000_000,
++                            "enforcement_status": "enforcing",
++                            "runtime_admin_key_forbidden": True,
++                        },
++                    },
++                    "qwen": None,
++                },
++            },
++            strict=True,
++        ),
+         price_catalog=PriceCatalog(prices=(), fx=None),
+         runtime_identities=_RuntimeIdentities(),
+         activation_evidence=object.__new__(SqlCloudActivationEvidenceStore),
+     )
+ 
+ 
+ def _matching_offline_sources(reachy_access_sources: Any) -> Any:
+     return _offline_sources(
+         boundary=reachy_access_sources.boundary,
+         privacy_authority=reachy_access_sources.privacy_authority,
+@@ -354,21 +382,25 @@
+     metadata_captured: dict[str, object] = {}
+     backup_captured: dict[str, object] = {}
+     memory_captured: dict[str, object] = {}
+     consent_captured: dict[str, object] = {}
+     overview_captured: dict[str, object] = {}
+     provider_budget_captured: dict[str, object] = {}
+     reachy_access_captured: dict[str, object] = {}
+     offline_captured: dict[str, object] = {}
+     privacy_captured: dict[str, object] = {}
+     approval_captured: dict[str, object] = {}
++    search_captured: dict[str, object] = {}
++    catalog_calls: list[tuple[ProviderDefaultsDocumentV1, object]] = []
++    search_instances: list[object] = []
+     backup_result = object()
++    search_result = object()
+ 
+     class _Metadata:
+         def __init__(self, **dependencies: object) -> None:
+             metadata_captured.update(dependencies)
+ 
+         async def profile(self, context: OwnerRequestContext, profile_id: UUID) -> object:
+             return (context, profile_id)
+ 
+         async def profiles(self, context: OwnerRequestContext, filters: object) -> object:
+             return (context, filters)
+@@ -450,30 +482,50 @@
+         def __init__(self, **dependencies: object) -> None:
+             approval_captured.update(dependencies)
+ 
+         async def approvals(
+             self,
+             context: OwnerRequestContext,
+             filters: ApprovalFilter,
+         ) -> object:
+             return ("approvals", context, filters)
+ 
++    class _Search:
++        def __init__(self, **dependencies: object) -> None:
++            search_captured.update(dependencies)
++            search_instances.append(self)
++
++        async def search(
++            self,
++            context: OwnerRequestContext,
++            filters: OwnerSearchFilter,
++        ) -> object:
++            return (context, filters, search_result)
++
++    def build_catalog(provider_defaults: ProviderDefaultsDocumentV1) -> object:
++        catalog = build_owner_search_catalog(provider_defaults)
++        catalog_calls.append((provider_defaults, catalog))
++        return catalog
++
+     monkeypatch.setattr(module, "OwnerReachyAccessReader", _ReachyAccess, raising=False)
+     monkeypatch.setattr(module, "OwnerOfflineReader", _Offline, raising=False)
+     monkeypatch.setattr(module, "OwnerPrivacyReader", _Privacy, raising=False)
+     monkeypatch.setattr(module, "SqlOwnerMetadataReader", _Metadata)
+     monkeypatch.setattr(module, "SqlOwnerBackupReader", _Backups, raising=False)
+     monkeypatch.setattr(module, "SqlOwnerMemoryReader", _Memories, raising=False)
+     monkeypatch.setattr(module, "SqlOwnerConsentReader", _Consents, raising=False)
+     monkeypatch.setattr(module, "SqlOwnerOverviewReader", _Overview)
+     monkeypatch.setattr(module, "SqlOwnerProviderBudgetReader", _ProviderBudget, raising=False)
+     monkeypatch.setattr(module, "SqlOwnerApprovalReader", _Approvals, raising=False)
++    # Keep the pre-binding RED behavioral even before these imports exist in composition.
++    monkeypatch.setattr(module, "build_owner_search_catalog", build_catalog, raising=False)
++    monkeypatch.setattr(module, "SqlOwnerSearchReader", _Search, raising=False)
+     approval_history_keys = ApprovalHistoryVerificationKeys(keys.action_parameters)
+     reads = module.build_owner_read_ports(
+         household_id=household_id,
+         async_uow_factory=factory,
+         clock=clock,
+         keys=keys,
+         auth=auth,
+         memory_queries=memory_queries,
+         action_proposals=action_proposals,
+         consents=consents,
+@@ -536,53 +588,72 @@
+         "async_uow_factory": factory,
+         "clock": clock,
+         "authority": service,
+         "sources": privacy_read_sources,
+     }
+     assert approval_captured == {
+         **expected_dependencies,
+         "consents": consents,
+         "history_keys": approval_history_keys,
+     }
++    assert len(catalog_calls) == 1
++    catalog_defaults, catalog = catalog_calls[0]
++    assert catalog_defaults is provider_budget_sources.provider_defaults
++    expected_search_dependencies = {
++        **expected_dependencies,
++        "catalog": catalog,
++    }
++    assert search_captured == expected_search_dependencies
++    for name, value in expected_search_dependencies.items():
++        assert search_captured[name] is value
++    assert len(search_instances) == 1
++    search_reader = getattr(reads.owner_search_reader, "__self__", None)
++    assert search_reader is search_instances[0]
++    assert reads.provider_list_reader.__self__ is not search_reader
+     assert reads.bound_boundary is reachy_access_sources.boundary
+     context = OwnerRequestContext(principal=_principal(household_id))
+     await reads.passkeys(context)
+     assert passkey_calls == [context]
+     filters = BackupFilter()
+     assert await reads.backups(context, filters) == (context, filters, backup_result)
+     profile_id = uuid4()
+     assert await reads.consents(context, profile_id) == (context, profile_id)
+     assert await reads.providers(context) == ("providers", context)
+     assert await reads.budget(context) == ("budget", context)
+     assert await reads.reachy(context) == ("reachy", context)
+     assert await reads.access(context) == ("access", context)
+     assert await reads.offline(context) == ("offline", context)
+     assert await reads.privacy(context) == ("privacy", context)
+     assert await reads.overview(context) == ("overview", context)
++    search_filter = OwnerSearchFilter(query="QZXVJ9371", limit=8)
++    assert await reads.owner_search_reader(context, search_filter) == (
++        context,
++        search_filter,
++        search_result,
++    )
+     approval_filter = ApprovalFilter()
+     assert await reads.approvals(context, approval_filter) == (
+         "approvals",
+         context,
+         approval_filter,
+     )
+ 
+     wrong_context = OwnerRequestContext(principal=_principal(uuid4()))
+     with pytest.raises(PermissionError, match="owner_read_household_mismatch"):
+         await reads.passkeys(wrong_context)
+     assert passkey_calls == [context]
+ 
+     unsupported_calls = (
+-        (reads.owner_search_reader, (context, object())),
+         (reads.search_status_reader, (context,)),
+         (reads.audit_list_reader, (context, object())),
+     )
+-    assert len(unsupported_calls) == 3
++    assert len(unsupported_calls) == 2
+     for reader, arguments in unsupported_calls:
+         with pytest.raises(PermissionError, match="^owner_read_source_unavailable$"):
+             await reader(*arguments)
+ 
+ 
+ def test_owner_read_builder_rejects_equal_byte_foreign_history_material_before_source(
+     monkeypatch: pytest.MonkeyPatch,
+ ) -> None:
+     module = _composition_module()
+     household_id = uuid4()
+@@ -675,26 +746,32 @@
+ 
+ def test_owner_read_builder_rejects_split_authority_before_source(
+     monkeypatch: pytest.MonkeyPatch,
+ ) -> None:
+     module = _composition_module()
+     factory = object.__new__(AsyncUnitOfWorkFactory)
+     clock = _Clock()
+     service = _service_with_passkey_spy([], factory)
+     other = _service_with_passkey_spy([], factory)
+     source_calls: list[object] = []
++    search_calls: list[dict[str, object]] = []
+ 
+     class _Metadata:
+         def __init__(self, **dependencies: object) -> None:
+             source_calls.append(dependencies)
+ 
++    class _Search:
++        def __init__(self, **dependencies: object) -> None:
++            search_calls.append(dependencies)
++
+     monkeypatch.setattr(module, "SqlOwnerMetadataReader", _Metadata)
++    monkeypatch.setattr(module, "SqlOwnerSearchReader", _Search, raising=False)
+     memory_queries = object.__new__(LocalMemoryQueryService)
+     action_proposals = object.__new__(ActionProposalService)
+     consents = _consents()
+     provider_budget_sources = _provider_budget_sources()
+     keys = _keys()
+     privacy_sources = _disabled_sources(factory, clock)
+     split = OwnerAuthPorts(
+         login=service,
+         loopback_proofs=service,
+         sessions=service,
+@@ -711,22 +788,65 @@
+             memory_queries=memory_queries,
+             action_proposals=action_proposals,
+             consents=consents,
+             provider_budget_read_sources=provider_budget_sources,
+             reachy_access_read_sources=privacy_sources.reachy_access,
+             offline_read_sources=privacy_sources.offline,
+             privacy_read_sources=privacy_sources.privacy,
+             approval_history_keys=ApprovalHistoryVerificationKeys(keys.action_parameters),
+         )
+     assert source_calls == []
++    assert search_calls == []
+ 
+ 
++def test_owner_read_builder_rejects_malformed_provider_defaults_before_search(
++    monkeypatch: pytest.MonkeyPatch,
++) -> None:
++    module = _composition_module()
++    factory = object.__new__(AsyncUnitOfWorkFactory)
++    clock = _Clock()
++    keys = _keys()
++    service = _service_with_passkey_spy([], factory)
++    privacy_sources = _disabled_sources(factory, clock)
++    valid_sources = _provider_budget_sources()
++    malformed_sources = OwnerProviderBudgetReadSources(
++        provider_defaults=ProviderDefaultsDocumentV1.model_construct(),
++        price_catalog=valid_sources.price_catalog,
++        runtime_identities=valid_sources.runtime_identities,
++        activation_evidence=valid_sources.activation_evidence,
++    )
++    search_calls: list[dict[str, object]] = []
++
++    class _Search:
++        def __init__(self, **dependencies: object) -> None:
++            search_calls.append(dependencies)
++
++    monkeypatch.setattr(module, "SqlOwnerSearchReader", _Search, raising=False)
++    with pytest.raises(ValidationError):
++        module.build_owner_read_ports(
++            household_id=uuid4(),
++            async_uow_factory=factory,
++            clock=clock,
++            keys=keys,
++            auth=_auth(service),
++            memory_queries=object.__new__(LocalMemoryQueryService),
++            action_proposals=object.__new__(ActionProposalService),
++            consents=_consents(),
++            provider_budget_read_sources=malformed_sources,
++            reachy_access_read_sources=privacy_sources.reachy_access,
++            offline_read_sources=privacy_sources.offline,
++            privacy_read_sources=privacy_sources.privacy,
++            approval_history_keys=ApprovalHistoryVerificationKeys(keys.action_parameters),
++        )
++    assert search_calls == []
++
++
+ def test_owner_read_builder_requires_exact_runtime_dependencies() -> None:
+     module = _composition_module()
+     parameters = inspect.signature(module.build_owner_read_ports).parameters
+     for name in (
+         "memory_queries",
+         "action_proposals",
+         "consents",
+         "provider_budget_read_sources",
+         "reachy_access_read_sources",
+         "offline_read_sources",
+
+## tests/integration/storage/test_owner_read_runtime.py
+
+--- .superpowers/sdd/owner-search-before/tests/integration/storage/test_owner_read_runtime.py	2026-09-22 20:42:52
++++ tests/integration/storage/test_owner_read_runtime.py	2026-09-22 21:29:55
+@@ -14,25 +14,31 @@
+ from tuntun_core.adapters.sqlcipher.async_unit_of_work import (
+     AsyncUnitOfWork,
+     AsyncUnitOfWorkFactory,
+ )
+ from tuntun_core.adapters.sqlcipher.cloud_activation_evidence import (
+     SqlCloudActivationEvidenceStore,
+ )
+ from tuntun_core.adapters.sqlcipher.data_lifecycle import SqlManagedBackupCatalog
+ from tuntun_core.adapters.sqlcipher.owner_auth_repositories import owner_auth_repository_facades
+ from tuntun_core.adapters.sqlcipher.owner_overview_views import SqlOwnerOverviewReader
++from tuntun_core.adapters.sqlcipher.owner_search_views import SqlOwnerSearchReader
+ from tuntun_core.adapters.sqlcipher.profile_crypto import ProfileCrypto
+ from tuntun_core.api.auth_dtos import PasskeyListView
+ from tuntun_core.api.identity_memory_dtos import EnrollmentView
+ from tuntun_core.api.lifecycle_dtos import BackupFilter, BackupListView
+-from tuntun_core.api.owner_admin_dtos import ApprovalFilter, ApprovalListView
++from tuntun_core.api.owner_admin_dtos import (
++    ApprovalFilter,
++    ApprovalListView,
++    OwnerSearchFilter,
++    OwnerSearchView,
++)
+ from tuntun_core.api.owner_auth import OwnerRequestContext
+ from tuntun_core.api.profile_consent_dtos import (
+     ConsentListView,
+     ProfileFilter,
+     ProfileListView,
+     ProfileView,
+ )
+ from tuntun_core.bootstrap.owner_provider_budget_sources import (
+     OwnerProviderBudgetReadSources,
+ )
+@@ -49,21 +55,47 @@
+ 
+ 
+ class _UnavailableRuntimeIdentities:
+     def require_current(self, provider: str) -> RuntimeProviderIdentity:
+         del provider
+         raise RuntimeError("synthetic runtime identity unavailable")
+ 
+ 
+ def _provider_budget_sources() -> OwnerProviderBudgetReadSources:
+     return OwnerProviderBudgetReadSources(
+-        provider_defaults=ProviderDefaultsDocumentV1.model_construct(),
++        provider_defaults=ProviderDefaultsDocumentV1.model_validate(
++            {
++                "schema_version": "tuntun.provider-defaults.v1",
++                "budget": {
++                    "timezone": "Asia/Singapore",
++                    "soft_limit_micros_sgd": 100_000_000,
++                    "hard_limit_micros_sgd": 150_000_000,
++                    "reservation_expiry_seconds": 300,
++                },
++                "providers": {
++                    "openai": {
++                        "sdk_retries": 0,
++                        "telemetry_enabled": False,
++                        "dedicated_project_required": True,
++                        "provider_hard_limit": {
++                            "currency": "USD",
++                            "interval": "provider_month",
++                            "maximum_threshold_micros_usd": 100_000_000,
++                            "enforcement_status": "enforcing",
++                            "runtime_admin_key_forbidden": True,
++                        },
++                    },
++                    "qwen": None,
++                },
++            },
++            strict=True,
++        ),
+         price_catalog=PriceCatalog(prices=(), fx=None),
+         runtime_identities=_UnavailableRuntimeIdentities(),
+         activation_evidence=object.__new__(SqlCloudActivationEvidenceStore),
+     )
+ 
+ 
+ async def test_direct_passkey_read_rejects_authority_before_credential_projection() -> None:
+     principal = passkey_support._principal(
+         passkey_support._uuid(9401),
+         passkey_support._uuid(9402),
+@@ -413,20 +445,23 @@
+         assert memories._clock is clock
+         assert memories._authority is service
+         assert memories._queries is actions.memory_queries
+         assert memories._actions is actions.action_proposals
+         provider_budget = runtime.reads.provider_list_reader.__self__
+         assert runtime.reads.budget_reader.__self__ is provider_budget
+         assert provider_budget._household_id == household_id
+         assert provider_budget._factory is factory
+         assert provider_budget._clock is clock
+         assert provider_budget._authority is service
++        search_reader = getattr(runtime.reads.owner_search_reader, "__self__", None)
++        assert type(search_reader) is SqlOwnerSearchReader
++        assert search_reader is not provider_budget
+         approvals = runtime.reads.approval_list_reader.__self__
+         assert runtime.reads.approvals.__self__ is runtime.reads
+         assert approvals._household_id == household_id
+         assert approvals._factory is factory
+         assert approvals._clock is clock
+         assert approvals._keys is keys
+         assert approvals._authority is service
+         assert approvals._consents is actions.child_memory_consents
+         assert approvals._history_keys.request_decision_material is keys.action_parameters
+         locator_tokens = runtime.memory_approvals._approval_tokens
+@@ -546,26 +581,35 @@
+             child_id,
+         }
+ 
+         before_rollbacks = len(rollback_events)
+         approval_result = await runtime.reads.approvals(context, ApprovalFilter())
+         assert type(approval_result) is ApprovalListView
+         assert approval_result.items == ()
+         assert approval_result.next_cursor is None
+         assert len(rollback_events) == before_rollbacks + 1
+ 
++        search_filter = OwnerSearchFilter(query="QZXVJ9371", limit=8)
++        before_rollbacks = len(rollback_events)
++        search_result = await runtime.reads.owner_search_reader(context, search_filter)
++        assert search_result == OwnerSearchView(
++            query=search_filter.query,
++            results=(),
++            truncated=False,
++        )
++        assert len(rollback_events) == before_rollbacks + 1
++
+         unsupported_calls = (
+-            (runtime.reads.owner_search_reader, (context, object())),
+             (runtime.reads.search_status_reader, (context,)),
+             (runtime.reads.audit_list_reader, (context, object())),
+         )
+-        assert len(unsupported_calls) == 3
++        assert len(unsupported_calls) == 2
+         for reader, arguments in unsupported_calls:
+             with pytest.raises(PermissionError, match="^owner_read_source_unavailable$"):
+                 await reader(*arguments)
+ 
+         privacy_reader = runtime.reads.privacy_reader.__self__
+         assert privacy_reader._sources is privacy_sources.privacy
+         assert privacy_reader._factory is factory
+         assert privacy_reader._authority is service
+         with pytest.raises(RuntimeError, match="^owner_privacy_observation_unavailable$"):
+             await runtime.reads.privacy(context)
+
+## tests/integration/storage/test_owner_profile_results.py
+
+--- .superpowers/sdd/owner-search-before/tests/integration/storage/test_owner_profile_results.py	2026-09-22 20:42:52
++++ tests/integration/storage/test_owner_profile_results.py	2026-09-22 21:29:55
+@@ -60,21 +60,47 @@
+ 
+ 
+ class _UnavailableRuntimeIdentities:
+     def require_current(self, provider: str) -> RuntimeProviderIdentity:
+         del provider
+         raise RuntimeError("synthetic runtime identity unavailable")
+ 
+ 
+ def _provider_budget_sources() -> OwnerProviderBudgetReadSources:
+     return OwnerProviderBudgetReadSources(
+-        provider_defaults=ProviderDefaultsDocumentV1.model_construct(),
++        provider_defaults=ProviderDefaultsDocumentV1.model_validate(
++            {
++                "schema_version": "tuntun.provider-defaults.v1",
++                "budget": {
++                    "timezone": "Asia/Singapore",
++                    "soft_limit_micros_sgd": 100_000_000,
++                    "hard_limit_micros_sgd": 150_000_000,
++                    "reservation_expiry_seconds": 300,
++                },
++                "providers": {
++                    "openai": {
++                        "sdk_retries": 0,
++                        "telemetry_enabled": False,
++                        "dedicated_project_required": True,
++                        "provider_hard_limit": {
++                            "currency": "USD",
++                            "interval": "provider_month",
++                            "maximum_threshold_micros_usd": 100_000_000,
++                            "enforcement_status": "enforcing",
++                            "runtime_admin_key_forbidden": True,
++                        },
++                    },
++                    "qwen": None,
++                },
++            },
++            strict=True,
++        ),
+         price_catalog=PriceCatalog(prices=(), fx=None),
+         runtime_identities=_UnavailableRuntimeIdentities(),
+         activation_evidence=object.__new__(SqlCloudActivationEvidenceStore),
+     )
+ 
+ 
+ @dataclass
+ class ExportHarness:
+     database: Any
+     factory: Any
+
+## tests/integration/storage/test_owner_profile_mutations.py
+
+--- .superpowers/sdd/owner-search-before/tests/integration/storage/test_owner_profile_mutations.py	2026-09-22 20:42:53
++++ tests/integration/storage/test_owner_profile_mutations.py	2026-09-22 21:29:55
+@@ -63,21 +63,47 @@
+ 
+ 
+ class _UnavailableRuntimeIdentities:
+     def require_current(self, provider: str) -> RuntimeProviderIdentity:
+         del provider
+         raise RuntimeError("synthetic runtime identity unavailable")
+ 
+ 
+ def _provider_budget_sources() -> OwnerProviderBudgetReadSources:
+     return OwnerProviderBudgetReadSources(
+-        provider_defaults=ProviderDefaultsDocumentV1.model_construct(),
++        provider_defaults=ProviderDefaultsDocumentV1.model_validate(
++            {
++                "schema_version": "tuntun.provider-defaults.v1",
++                "budget": {
++                    "timezone": "Asia/Singapore",
++                    "soft_limit_micros_sgd": 100_000_000,
++                    "hard_limit_micros_sgd": 150_000_000,
++                    "reservation_expiry_seconds": 300,
++                },
++                "providers": {
++                    "openai": {
++                        "sdk_retries": 0,
++                        "telemetry_enabled": False,
++                        "dedicated_project_required": True,
++                        "provider_hard_limit": {
++                            "currency": "USD",
++                            "interval": "provider_month",
++                            "maximum_threshold_micros_usd": 100_000_000,
++                            "enforcement_status": "enforcing",
++                            "runtime_admin_key_forbidden": True,
++                        },
++                    },
++                    "qwen": None,
++                },
++            },
++            strict=True,
++        ),
+         price_catalog=PriceCatalog(prices=(), fx=None),
+         runtime_identities=_UnavailableRuntimeIdentities(),
+         activation_evidence=object.__new__(SqlCloudActivationEvidenceStore),
+     )
+ 
+ 
+ class _PendingOnceBackups(_CompletingManagedBackupCatalog):
+     def __init__(self):
+         self.pending = True
+ 
+
+## tests/integration/storage/test_owner_memory_mutations.py
+
+--- .superpowers/sdd/owner-search-before/tests/integration/storage/test_owner_memory_mutations.py	2026-09-22 20:42:54
++++ tests/integration/storage/test_owner_memory_mutations.py	2026-09-22 21:29:55
+@@ -87,21 +87,47 @@
+ 
+ 
+ class _UnavailableRuntimeIdentities:
+     def require_current(self, provider: str) -> RuntimeProviderIdentity:
+         del provider
+         raise RuntimeError("synthetic runtime identity unavailable")
+ 
+ 
+ def _provider_budget_sources() -> OwnerProviderBudgetReadSources:
+     return OwnerProviderBudgetReadSources(
+-        provider_defaults=ProviderDefaultsDocumentV1.model_construct(),
++        provider_defaults=ProviderDefaultsDocumentV1.model_validate(
++            {
++                "schema_version": "tuntun.provider-defaults.v1",
++                "budget": {
++                    "timezone": "Asia/Singapore",
++                    "soft_limit_micros_sgd": 100_000_000,
++                    "hard_limit_micros_sgd": 150_000_000,
++                    "reservation_expiry_seconds": 300,
++                },
++                "providers": {
++                    "openai": {
++                        "sdk_retries": 0,
++                        "telemetry_enabled": False,
++                        "dedicated_project_required": True,
++                        "provider_hard_limit": {
++                            "currency": "USD",
++                            "interval": "provider_month",
++                            "maximum_threshold_micros_usd": 100_000_000,
++                            "enforcement_status": "enforcing",
++                            "runtime_admin_key_forbidden": True,
++                        },
++                    },
++                    "qwen": None,
++                },
++            },
++            strict=True,
++        ),
+         price_catalog=PriceCatalog(prices=(), fx=None),
+         runtime_identities=_UnavailableRuntimeIdentities(),
+         activation_evidence=object.__new__(SqlCloudActivationEvidenceStore),
+     )
+ 
+ 
+ @asynccontextmanager
+ async def _owner_memory_runtime(database, profile_class="k2"):
+     private_key = ec.generate_private_key(ec.SECP256R1())
+     household_id, owner_id = passkeys._seed_owner_and_passkey(database.engine, private_key)
+
+## tests/integration/test_owner_search_http.py
+
+--- .superpowers/sdd/owner-search-task4-before/test_owner_search_http.py	2026-09-22 21:27:51
++++ tests/integration/test_owner_search_http.py	2026-09-22 21:32:14
+@@ -1,75 +1,88 @@
+ from __future__ import annotations
+ 
+ import base64
+ import hashlib
+ import json
+ import sys
+ from collections.abc import AsyncIterator
+ from dataclasses import dataclass
++from datetime import timedelta
+ from typing import Any
+-from uuid import uuid4
++from uuid import UUID, uuid4
+ 
+ import httpx
+ import pytest
+ import pytest_asyncio
+ from cryptography.hazmat.primitives import hashes
+ from cryptography.hazmat.primitives.asymmetric import ec
+ from tuntun_core.adapters.sqlcipher.async_unit_of_work import AsyncUnitOfWorkFactory
+ from tuntun_core.adapters.sqlcipher.owner_approval_history import (
+     ApprovalHistoryVerificationKeys,
+ )
+ from tuntun_core.adapters.sqlcipher.profile_crypto import ProfileCrypto
+ from tuntun_core.api.middleware import OwnerApiBoundaryConfig
+ from tuntun_core.api.owner_app import OwnerAppDependencies, create_owner_app
++from tuntun_core.api.owner_reads import OwnerReadPorts
+ from tuntun_core.bootstrap.owner_read_views import build_owner_read_ports
+ from tuntun_core.services.auth.owner_passkeys import build_production_owner_auth_ports
+ from tuntun_core.services.auth.webauthn import WebAuthnRelyingParty
+ from tuntun_core.services.budget.evidence import BudgetEvidenceService
++from tuntun_core.services.storage_time import utc_storage
+ 
+ from tests.identity_support import task1_test_identity_keys
+ from tests.integration.privacy.test_runtime_observation_composition import _build_container
++from tests.integration.storage import test_owner_backup_views as backup_support
+ from tests.integration.storage import test_owner_metadata_views as metadata_support
+ from tests.integration.storage import test_owner_profile_mutations as support
+ from tests.integration.storage import test_production_owner_passkeys as passkeys
+ 
+ pytestmark = pytest.mark.asyncio
+ pytest_plugins = ("tests.integration.storage.conftest", "tests.fixtures.budget")
+ 
+ 
+ @dataclass
+ class Runtime:
+     client: httpx.AsyncClient
+     proof_key: ec.EllipticCurvePrivateKey
+     token: str
+     nonce: str
+     clock: Any
++    engine: Any
++    factory: AsyncUnitOfWorkFactory
++    auth: Any
++    reads: OwnerReadPorts
++    household: UUID
++    owner: UUID
++    crypto: ProfileCrypto
+ 
+-    async def signed_get(self, path: str) -> httpx.Response:
++    async def signed_get(self, path: str, *, body: bytes = b"") -> httpx.Response:
+         payload = json.dumps(
+             {
+                 "ath": passkeys._b64url(hashlib.sha256(self.token.encode("ascii")).digest()),
+-                "body_sha256": passkeys._b64url(hashlib.sha256(b"").digest()),
++                "body_sha256": passkeys._b64url(hashlib.sha256(body).digest()),
+                 "htm": "GET",
+                 "htu": support._HTTP_ORIGIN + path,
+                 "iat": int(self.clock.now().timestamp()),
+                 "jti": str(uuid4()),
+                 "nonce": self.nonce,
+                 "v": 1,
+             },
+             separators=(",", ":"),
+             sort_keys=True,
+         ).encode("utf-8")
+         signature = self.proof_key.sign(payload, ec.ECDSA(hashes.SHA256()))
+         proof = f"tuntun-dpop-v1.{passkeys._b64url(payload)}.{passkeys._b64url(signature)}"
+-        response = await self.client.get(
++        response = await self.client.request(
++            "GET",
+             path,
++            content=body,
+             headers={
+                 "Authorization": f"Tuntun {self.token}",
+                 "DPoP": proof,
+             },
+         )
+         self.nonce = response.headers.get("dpop-nonce", self.nonce)
+         return response
+ 
+ 
+ @pytest_asyncio.fixture
+@@ -161,20 +174,27 @@
+                     "proof_public_key_p256_jwk_b64": passkeys._proof_public_key_b64(proof_key),
+                 },
+             )
+             assert login.status_code == 200, login.text
+             yield Runtime(
+                 client=client,
+                 proof_key=proof_key,
+                 token=login.json()["loopback_token"],
+                 nonce=login.json()["proof_nonce"],
+                 clock=clock,
++                engine=engine,
++                factory=factory,
++                auth=auth,
++                reads=reads,
++                household=household,
++                owner=owner,
++                crypto=crypto,
+             )
+     finally:
+         primary = sys.exception()
+         errors: list[BaseException] = []
+         if production is not None:
+             try:
+                 production.core_process_lease.release_after_shutdown()
+             except BaseException as error:
+                 errors.append(error)
+         try:
+@@ -206,10 +226,254 @@
+             {
+                 "result_id": "route:home",
+                 "kind": "route",
+                 "label": "Home",
+                 "target_route": "home",
+                 "description": None,
+             }
+         ],
+         "truncated": False,
+     }
++
++
++async def test_authenticated_search_returns_all_eligible_source_classes(
++    search_runtime: Runtime, monkeypatch: pytest.MonkeyPatch
++) -> None:
++    rt = search_runtime
++    label = "AI Cafe\u0301 花"
++    profile_id = metadata_support._profile(rt, label=label)
++    backup_id = uuid4()
++    backup_label = "backup-AI_Cafe_2026.09.20"
++    backup_support._insert_complete(rt, backup_id, label=backup_label)
++    reader = rt.reads.owner_search_reader.__self__
++    original = reader._authorize
++    contexts = []
++
++    async def authorize(uow, context, now):
++        contexts.append(context)
++        return await original(uow, context, now)
++
++    monkeypatch.setattr(reader, "_authorize", authorize)
++    response = await rt.signed_get("/api/v1/search?query=AI&limit=8")
++    assert response.status_code == 200, response.text
++    assert response.headers["cache-control"] == "no-store"
++    payload = response.json()
++    rows = payload["results"]
++    assert payload["query"] == "AI" and payload["truncated"] is False
++    assert len(rows) == 4
++    handle = rows[3]["result_id"].removeprefix("owner_record:backup:")
++    assert handle.startswith("backh_v1_") and len(handle) == 81
++    assert len(contexts) == 2
++    assert reader._tokens.open_handle(contexts[-1], handle) == backup_id
++    assert str(backup_id) not in response.text
++    assert rows == [
++        {
++            "result_id": "route:ai-budget",
++            "kind": "route",
++            "label": "AI & budget",
++            "target_route": "ai-budget",
++            "description": None,
++        },
++        {
++            "result_id": f"owner_record:profile:{profile_id}",
++            "kind": "owner_record",
++            "label": label,
++            "target_route": "people-identity",
++            "description": None,
++        },
++        {
++            "result_id": "owner_record:provider:openai",
++            "kind": "owner_record",
++            "label": "OpenAI",
++            "target_route": "ai-budget",
++            "description": None,
++        },
++        {
++            "result_id": f"owner_record:backup:{handle}",
++            "kind": "owner_record",
++            "label": backup_label,
++            "target_route": "backups",
++            "description": None,
++        },
++    ]
++    assert [ord(char) for char in rows[1]["label"]] == [ord(char) for char in label]
++    assert rows[1]["label"].encode("utf-8") == label.encode("utf-8")
++    assert label.encode("utf-8") in response.content
++    assert all(row["kind"] != "device" and row["description"] is None for row in rows)
++
++
++async def test_normalized_empty_query_returns_exact_empty_200(search_runtime: Runtime) -> None:
++    response = await search_runtime.signed_get("/api/v1/search?query=%20%E3%80%80%20&limit=8")
++    assert response.status_code == 200, response.text
++    assert response.headers["cache-control"] == "no-store"
++    assert response.json() == {"query": " \u3000 ", "results": [], "truncated": False}
++
++
++async def test_registered_capability_remains_true_when_search_health_returns_503(
++    search_runtime: Runtime,
++) -> None:
++    rt = search_runtime
++    before_nonce = rt.nonce
++    capabilities = await rt.signed_get("/api/v1/capabilities")
++    assert capabilities.status_code == 200, capabilities.text
++    assert capabilities.json()["owner_search_available"] is True
++    assert "/api/v1/search" in capabilities.json()["read_paths"]
++    assert rt.nonce != before_nonce
++    with rt.engine.begin() as tx:
++        tx.exec_driver_sql(
++            "UPDATE subjects SET encrypted_display_label=? WHERE id=?",
++            (b"corrupt", str(rt.owner)),
++        )
++    response = await rt.signed_get("/api/v1/search?query=Home&limit=8")
++    assert response.status_code == 503
++    assert response.headers["cache-control"] == "no-store"
++    assert response.json() == {"detail": {"code": "owner_read_unavailable"}}
++    after = await rt.signed_get("/api/v1/capabilities")
++    assert after.status_code == 200
++    assert after.json()["owner_search_available"] is True
++
++
++@pytest.mark.parametrize(
++    ("query", "body"),
++    [
++        ("query=Home&limit=08", b""),
++        ("query=Home&limit=0", b""),
++        ("query=Home&limit=21", b""),
++        ("query=Home&query=Home", b""),
++        ("query=Home&limit=8&limit=8", b""),
++        ("query=Home&unknown=value", b""),
++        ("query=", b""),
++        ("query=%01", b""),
++        ("query=Home", b"{}"),
++    ],
++    ids=[
++        "leading-zero",
++        "zero",
++        "over-limit",
++        "duplicate-query",
++        "duplicate-limit",
++        "unknown",
++        "empty",
++        "control",
++        "body",
++    ],
++)
++async def test_noncanonical_duplicate_unknown_or_body_query_never_calls_reader(
++    search_runtime: Runtime, monkeypatch: pytest.MonkeyPatch, query: str, body: bytes
++) -> None:
++    calls = []
++
++    async def forbidden(self, context, filters):
++        calls.append((context, filters))
++        raise AssertionError("invalid query reached reader")
++
++    monkeypatch.setattr(OwnerReadPorts, "search", forbidden)
++    response = await search_runtime.signed_get(f"/api/v1/search?{query}", body=body)
++    assert response.status_code == 422, response.text
++    assert response.headers["cache-control"] == "no-store"
++    assert calls == []
++
++
++@pytest.mark.parametrize("source", ["profile", "backup"])
++async def test_corrupt_source_returns_no_store_503_without_partial_json(
++    search_runtime: Runtime, source: str
++) -> None:
++    rt = search_runtime
++    if source == "profile":
++        with rt.engine.begin() as tx:
++            tx.exec_driver_sql(
++                "UPDATE subjects SET encrypted_display_label=? WHERE id=?",
++                (b"broken-envelope", str(rt.owner)),
++            )
++    else:
++        backup_id = uuid4()
++        backup_support._insert_complete(rt, backup_id)
++        with rt.engine.begin() as tx:
++            tx.exec_driver_sql(
++                "UPDATE managed_backups SET confirmation_label=? WHERE backup_id=?",
++                ("invalid/control\n", str(backup_id)),
++            )
++    response = await rt.signed_get("/api/v1/search?query=Home&limit=8")
++    assert response.status_code == 503, response.text
++    assert response.headers["cache-control"] == "no-store"
++    assert response.json() == {"detail": {"code": "owner_read_unavailable"}}
++    assert "results" not in response.text and "route:home" not in response.text
++
++
++@pytest.mark.parametrize("change", ["revoked", "rotated", "expired"])
++async def test_revoked_rotated_or_expired_owner_cannot_publish_search(
++    search_runtime: Runtime, monkeypatch: pytest.MonkeyPatch, change: str
++) -> None:
++    rt = search_runtime
++    calls = []
++
++    async def forbidden(self, context, filters):
++        calls.append((context, filters))
++        raise AssertionError("invalid owner reached reader")
++
++    monkeypatch.setattr(OwnerReadPorts, "search", forbidden)
++    if change == "expired":
++        rt.clock.advance(timedelta(hours=9))
++    else:
++        with rt.engine.begin() as tx:
++            if change == "revoked":
++                tx.exec_driver_sql(
++                    "UPDATE admin_sessions SET revoked_at=? WHERE household_id=?",
++                    (utc_storage(rt.clock.now()), str(rt.household)),
++                )
++            else:
++                tx.exec_driver_sql(
++                    "UPDATE current_owner_authority SET owner_generation=2 WHERE household_id=?",
++                    (str(rt.household),),
++                )
++    response = await rt.signed_get("/api/v1/search?query=Home&limit=8")
++    assert response.status_code == 401, response.text
++    assert response.headers["cache-control"] == "no-store"
++    assert "results" not in response.text
++    assert calls == []
++
++
++async def test_route_layer_final_revalidation_rejects_late_context_change(
++    search_runtime: Runtime, monkeypatch: pytest.MonkeyPatch
++) -> None:
++    rt = search_runtime
++    reader = rt.reads.owner_search_reader.__self__
++    authorizations = []
++    rejections = []
++    original_authorize = reader._authorize
++    original_current = rt.auth.sessions.require_current_loopback_principal
++
++    async def authorize(uow, *args):
++        result = await original_authorize(uow, *args)
++        authorizations.append(uow)
++        return result
++
++    async def revoke(principal):
++        if authorizations:
++            assert len(authorizations) == 2 and authorizations[0] is authorizations[1]
++            assert rt.factory._active_owner is None
++            with rt.engine.begin() as tx:
++                tx.exec_driver_sql(
++                    "UPDATE admin_sessions SET revoked_at=? WHERE id=?",
++                    (utc_storage(rt.clock.now()), str(principal.admin_session_id)),
++                )
++            rejections.append(principal.admin_session_id)
++        return await original_current(principal)
++
++    monkeypatch.setattr(reader, "_authorize", authorize)
++    monkeypatch.setattr(rt.auth.sessions, "require_current_loopback_principal", revoke)
++    response = await rt.signed_get("/api/v1/search?query=Home&limit=8")
++    assert response.status_code == 401, response.text
++    assert response.headers["cache-control"] == "no-store"
++    assert len(rejections) == 1
++    assert "results" not in response.text and "route:home" not in response.text
++
++
++async def test_web_search_status_remains_a_separate_unavailable_port(
++    search_runtime: Runtime,
++) -> None:
++    search = await search_runtime.signed_get("/api/v1/search?query=Home&limit=8")
++    assert search.status_code == 200, search.text
++    status = await search_runtime.signed_get("/api/v1/search/status")
++    assert status.status_code == 503
++    assert status.headers["cache-control"] == "no-store"
++    assert status.json() == {"detail": {"code": "owner_read_unavailable"}}

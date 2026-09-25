@@ -1,0 +1,18 @@
+{
+  "modelSHA256": "37d4d8bfb0a946af1a70b0f59357b1c1790169877d5620284300ebbfd6abc24b",
+  "initial": {
+    "chunk_id": "fb7a13",
+    "wall_time_seconds": 1.001694875,
+    "session_id": 64819,
+    "original_token_count": 11,
+    "output": "PASS normal completion before publication\n"
+  },
+  "terminal": {
+    "chunk_id": "898f36",
+    "wall_time_seconds": 0.000007083,
+    "exit_code": 1,
+    "original_token_count": 524,
+    "output": "PASS entry failure before lock\nPASS entry failure after lock\nPASS missing allocation record\nPASS wrong allocation owner\nPASS contender body\nPASS contender exit\nPASS contender close\nPASS pre-retention close lookup\nPASS contender local release\nPASS body exit close and release precedence\nPASS controller before contender\nPASS controller at contender start\nPASS controller while queued\nPASS controller at actual exit\nPASS controller at acquisition\nPASS contender construction\nPASS premature acquisition\nPASS premature reader publication\nPASS empty reader success\nPASS reader operation\nPASS reader then contender operation precedence\nPASS reader settlement proof\nPASS reader settlement interrupt\nPASS reader settlement lookup\nPASS contender settlement proof\nPASS contender settlement interrupt\nPASS contender settlement lookup\nPASS both settlement proofs\nPASS blocked contender cancellation cleanup\nPASS late contender operation from settlement cancellation\nTraceback (most recent call last):\n  File \"/private/tmp/tuntun-views-concurrency.dzudZp/model-queued.py\", line 750, in <module>\n    asyncio.run(main())\n  File \"/Users/smishra9/.local/share/uv/python/cpython-3.12.14-macos-aarch64-none/lib/python3.12/asyncio/runners.py\", line 195, in run\n    return runner.run(main)\n           ^^^^^^^^^^^^^^^^\n  File \"/Users/smishra9/.local/share/uv/python/cpython-3.12.14-macos-aarch64-none/lib/python3.12/asyncio/runners.py\", line 118, in run\n    return self._loop.run_until_complete(task)\n           ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^\n  File \"/Users/smishra9/.local/share/uv/python/cpython-3.12.14-macos-aarch64-none/lib/python3.12/asyncio/base_events.py\", line 691, in run_until_complete\n    return future.result()\n           ^^^^^^^^^^^^^^^\n  File \"/private/tmp/tuntun-views-concurrency.dzudZp/model-queued.py\", line 743, in main\n    await model.run()\n  File \"/private/tmp/tuntun-views-concurrency.dzudZp/model-queued.py\", line 585, in run\n    assert any(error is self.RO for error in self.custody[\"diagnostics\"])\n           ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^\nAssertionError\n"
+  },
+  "cause": "model controller fault raised before reader reached intended postexit hang; ROOT added explicit fake-reader-hang event before fault injection; exact testproposal unchanged"
+}

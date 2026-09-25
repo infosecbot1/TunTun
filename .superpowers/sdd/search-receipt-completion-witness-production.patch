@@ -1,0 +1,396 @@
+*** Begin Patch
+*** Update File: /Users/smishra9/Applications/funProj/Projec_TunTun/Project_TunTun/.worktrees/live-cloud-production-composition/apps/core/src/tuntun_core/services/search/status_writes.py
+@@
+ import asyncio
++import hashlib
+ import weakref
+@@
+     decision_audit_receipt_id: UUID | None = None
+ 
+ 
++_RECEIPT_WITNESS_DOMAIN = b"tuntun.search.receipt.live-equality.v1\x00"
++
++
++def _receipt_fingerprint(canonical_receipt: bytes) -> bytes:
++    if type(canonical_receipt) is not bytes or not 1 <= len(canonical_receipt) <= 32_768:
++        raise ValueError("search_status_receipt_bytes")
++    return hashlib.sha256(_RECEIPT_WITNESS_DOMAIN + canonical_receipt).digest()
++
++
++@dataclass(frozen=True, slots=True)
++class _ReceiptWitness:
++    issuer_id: UUID
++    process_epoch: UUID
++    owner_nonce: UUID
++    key: SearchOperationKey
++    turn_id: UUID
++    context_session_id: UUID
++    binding_revision: int
++    sources: _SourceIds
++    phase: Literal["answered", "rejected"]
++    fingerprint: bytes
++
++
++@dataclass(frozen=True, slots=True)
++class _CompletedReceiptWitness:
++    receipt: _ReceiptWitness
++    cursor: _Cursor
++
++
+ @dataclass(frozen=True, slots=True)
+ class SearchStatusSourceFence:
+@@
+     _admitted_at: datetime
+     _subject: SearchSubjectSnapshot | None
++    _predecessor: _CompletedReceiptWitness | None
+ 
+     def __init__(self) -> None:
+@@
+ _Permit = SearchStatusStartPermit | SearchStatusMutationPermit
+ 
+ 
++class _CleanupCloseSuperseded(PermissionError):
++    """An authentic unclaimed close selection lost to a newer actual cause."""
++
++
+ def _reject() -> NoReturn:
+@@
+     route_removal: _RouteRemovalAttempt | None = None
+     route_removal_ack: tuple[_RouteRemovalToken, _RouteRemovalAck] | None = None
++    receipt_witness: _ReceiptWitness | None = None
++    completed_predecessor: _CompletedReceiptWitness | None = None
+ 
+ 
+ @dataclass(frozen=True, slots=True)
+@@
+     claimed: bool = False
+     revoked: bool = False
+     candidate: _Candidate | None = None
++    receipt_witness: _ReceiptWitness | None = None
+ 
+ 
+ _MAX_SQL_INT = (1 << 63) - 1
+@@
+         self.__bridge._worker(permit, transaction, claiming=False, candidate=candidate)
+ 
++    def _record_inserted_receipt(
++        self,
++        permit: SearchStatusMutationPermit,
++        transaction: UnitOfWorkProtocol,
++        *,
++        canonical_receipt: bytes,
++    ) -> None:
++        self.__bridge._record_inserted_receipt(
++            permit, transaction, canonical_receipt=canonical_receipt
++        )
++
++    def receipt_witness(
++        self, permit: SearchStatusMutationPermit, transaction: UnitOfWorkProtocol
++    ) -> _ReceiptWitness:
++        return self.__bridge._receipt_witness(permit, transaction)
++
++    def start_predecessor(
++        self, permit: SearchStatusStartPermit, transaction: UnitOfWorkProtocol
++    ) -> _CompletedReceiptWitness | None:
++        return self.__bridge._start_predecessor(permit, transaction)
++
+     def require_route_original(
+@@
+                 subject = prepared.subject
++            previous = None if self._slot is None else self._slot.completed_predecessor
++            predecessor = (
++                previous
++                if previous is not None and previous.cursor.key.household_id == household
++                else None
++            )
+             start = _mint(
+@@
+                 _admitted_at=now.astimezone(UTC),
+                 _subject=subject,
++                _predecessor=predecessor,
+             )
+             slot = _StatusSlot(start, owner)
+             slot.attempt = _attempt(start)
++            if self._slot is not None:
++                self._slot.completed_predecessor = None
+             self._slot = slot
+@@
+     def _worker(
+         self,
+         permit: _Permit,
+         transaction: UnitOfWorkProtocol,
+         *,
+         claiming: bool,
+         candidate: _Candidate | None = None,
+     ) -> None:
+         if type(permit) is SearchStatusMutationPermit and permit._owner_kind == "lifecycle":
+             _reject()
+-        # No worker handle is retained. Accessors are always read outside the slot lock.
++        # No worker handle is retained. Accessors are outside the slot lock.
+         if candidate is not None:
+             _candidate_values(candidate)
+         outcome = _outcome(transaction)
+         if outcome is None or outcome.state != "active" or outcome.exit_complete:
+             _reject()
+         with self._lock:
+             slot = self._slot
+             if slot is None or slot.retired or slot.route_removal is not None:
+                 _reject()
+             assert slot is not None
+             attempt = slot.attempt
+             if (
+                 attempt is None
+                 or attempt.permit is not permit
+                 or attempt.original is None
+                 or attempt.transaction_id != outcome.transaction_id
+-                or attempt.revoked
+             ):
+                 _reject()
+             assert attempt is not None
++            if attempt.revoked:
++                cursor = slot.cursor
++                if (
++                    claiming
++                    and candidate is None
++                    and not attempt.claimed
++                    and attempt.candidate is None
++                    and type(permit) is SearchStatusMutationPermit
++                    and permit._owner_kind == "cleanup"
++                    and permit._event == "close_requested"
++                    and type(permit._cause_generation) is int
++                    and permit._causes is not None
++                    and slot.closing
++                    and not slot.finish_attempted
++                    and slot.cause_generation > permit._cause_generation
++                    and permit._causes <= slot.causes
++                    and cursor is not None
++                    and cursor.key == permit._key
++                    and cursor.revision == permit._expected_revision
++                    and cursor.sources == permit._sources
++                    and not cursor.cleanup_complete
++                ):
++                    raise _CleanupCloseSuperseded("search_cleanup_close_superseded")
++                _reject()
+             if claiming:
+                 if attempt.claimed:
+                     _reject()
+                 if type(permit) is SearchStatusMutationPermit and permit._owner_kind == "cleanup":
+                     if (
+                         permit._cause_generation != slot.cause_generation
+                         or permit._causes != slot.causes
+                     ):
+                         _reject()
+                     _cleanup_event(slot, permit._event, permit._sources)
+                 attempt.claimed = True
+             elif not attempt.claimed:
+                 _reject()
+             if candidate is not None:
+                 if attempt.candidate is not None:
+                     _reject()
+                 _candidate(slot, permit, candidate)
+                 attempt.candidate = candidate
+ 
++    def _record_inserted_receipt(
++        self,
++        permit: SearchStatusMutationPermit,
++        transaction: UnitOfWorkProtocol,
++        *,
++        canonical_receipt: bytes,
++    ) -> None:
++        self._worker(permit, transaction, claiming=False)
++        fingerprint = _receipt_fingerprint(canonical_receipt)
++        with self._lock:
++            slot = self._slot
++            if slot is None:
++                _reject()
++            self._current(slot)
++            attempt, start = slot.attempt, slot.start
++            if (
++                type(permit) is not SearchStatusMutationPermit
++                or permit._event != "bind_receipt"
++                or permit._owner_kind != "body"
++                or permit._receipt_input is None
++                or attempt is None
++                or attempt.permit is not permit
++                or not attempt.claimed
++                or attempt.candidate is None
++                or attempt.receipt_witness is not None
++                or slot.receipt_witness is not None
++                or start is None
++            ):
++                _reject()
++            candidate = attempt.candidate
++            _candidate(slot, permit, candidate)
++            if (
++                candidate.key is None
++                or candidate.revision is None
++                or candidate.phase not in {"answered", "rejected"}
++                or candidate.terminal_source_kind != "receipt"
++                or candidate.terminal_source_id != permit._sources.receipt_id
++            ):
++                _reject()
++            attempt.receipt_witness = _ReceiptWitness(
++                self._issuer,
++                self.process_epoch,
++                start._owner_nonce,
++                candidate.key,
++                start._turn_id,
++                start._context_session_id,
++                candidate.revision,
++                candidate.sources,
++                cast(Literal["answered", "rejected"], candidate.phase),
++                fingerprint,
++            )
++
++    def _receipt_witness_locked(
++        self, slot: _StatusSlot, permit: SearchStatusMutationPermit
++    ) -> _ReceiptWitness:
++        witness, cursor, start = slot.receipt_witness, slot.cursor, slot.start
++        if (
++            witness is None
++            or cursor is None
++            or start is None
++            or witness.issuer_id != self._issuer
++            or witness.process_epoch != self.process_epoch
++            or witness.owner_nonce != start._owner_nonce
++            or witness.owner_nonce != permit._owner_nonce
++            or witness.key != cursor.key
++            or witness.key != permit._key
++            or witness.turn_id != start._turn_id
++            or witness.turn_id != permit._turn_id
++            or witness.context_session_id != start._context_session_id
++            or witness.context_session_id != permit._context_session_id
++            or witness.sources != cursor.sources
++            or witness.sources != permit._sources
++            or witness.phase != cursor.phase
++            or cursor.revision != permit._expected_revision
++            or witness.binding_revision > cursor.revision
++            or cursor.terminal_source_kind != "receipt"
++            or cursor.terminal_source_id != witness.sources.receipt_id
++            or not cursor.validation_entered
++            or cursor.cleanup_complete
++            or type(witness.fingerprint) is not bytes
++            or len(witness.fingerprint) != 32
++        ):
++            _reject()
++        return witness
++
++    def _receipt_witness(
++        self, permit: SearchStatusMutationPermit, transaction: UnitOfWorkProtocol
++    ) -> _ReceiptWitness:
++        self._worker(permit, transaction, claiming=False)
++        with self._lock:
++            slot = self._slot
++            if slot is None or type(permit) is not SearchStatusMutationPermit:
++                _reject()
++            self._current(slot)
++            if slot.attempt is None or slot.attempt.permit is not permit:
++                _reject()
++            return self._receipt_witness_locked(slot, permit)
++
++    def _start_predecessor(
++        self, permit: SearchStatusStartPermit, transaction: UnitOfWorkProtocol
++    ) -> _CompletedReceiptWitness | None:
++        self._worker(permit, transaction, claiming=False)
++        with self._lock:
++            slot = self._slot
++            if (
++                slot is None
++                or type(permit) is not SearchStatusStartPermit
++                or slot.start is not permit
++                or slot.attempt is None
++                or slot.attempt.permit is not permit
++            ):
++                _reject()
++            self._current(slot)
++            previous = permit._predecessor
++            if previous is None:
++                return None
++            receipt, cursor = previous.receipt, previous.cursor
++            if (
++                receipt.issuer_id != self._issuer
++                or receipt.process_epoch != self.process_epoch
++                or receipt.key != cursor.key
++                or receipt.key.household_id != permit._household_id
++                or receipt.sources != cursor.sources
++                or receipt.phase != cursor.phase
++                or receipt.binding_revision >= cursor.revision
++                or cursor.terminal_source_kind != "receipt"
++                or cursor.terminal_source_id != receipt.sources.receipt_id
++                or not cursor.validation_entered
++                or not cursor.cleanup_complete
++                or type(receipt.fingerprint) is not bytes
++                or len(receipt.fingerprint) != 32
++            ):
++                _reject()
++            return previous
++
+     def _ack(self, slot: _StatusSlot, permit: _Permit) -> _Ack:
+@@
+                     assert (
+                         candidate.validation_entered is not None
+                         and candidate.cleanup_complete is not None
+                     )
++                    witness = slot.receipt_witness
++                    if candidate.terminal_source_kind == "receipt":
++                        if type(permit) is not SearchStatusMutationPermit:
++                            _reject()
++                        if permit._event == "bind_receipt":
++                            witness = attempt.receipt_witness
++                            if (
++                                witness is None
++                                or witness.key != candidate.key
++                                or witness.binding_revision != candidate.revision
++                                or witness.sources != candidate.sources
++                                or witness.phase != candidate.phase
++                            ):
++                                _reject()
++                        else:
++                            witness = self._receipt_witness_locked(slot, permit)
++                    elif witness is not None or attempt.receipt_witness is not None:
++                        _reject()
+                     slot.cursor = _Cursor(
+@@
+                         candidate.terminal_source_kind,
+                         candidate.terminal_source_id,
+                     )
++                    slot.receipt_witness = witness
+                     result = "committed"
+@@
+                             slot.acknowledged_cause_generation = permit._cause_generation
+                         elif permit is slot.finish_permit:
++                            if witness is not None:
++                                slot.completed_predecessor = _CompletedReceiptWitness(
++                                    witness, slot.cursor
++                                )
+                             slot.finish_owner_ref = None
+@@
+                     attempt.original = None
+                     attempt.candidate = None
++                    attempt.receipt_witness = None
+                     if slot.retired:
+@@
+                         slot.start = None
+                         slot.cursor = None
++                        slot.receipt_witness = None
+                         slot.finish_permit = None
+@@
+                 and cursor.terminal_source_kind in {"receipt", "approved_audit"}
+                 and cursor.terminal_source_id is not None
++                and (
++                    cursor.terminal_source_kind != "receipt"
++                    or slot.receipt_witness is not None
++                )
+                 and slot.cause_generation == slot.acknowledged_cause_generation
+*** Update File: /Users/smishra9/Applications/funProj/Projec_TunTun/Project_TunTun/.worktrees/live-cloud-production-composition/apps/core/src/tuntun_core/services/search/receipts.py
+@@
+                 decision_code=prepared.draft.decision_code,
+                 occurred_at=receipt.occurred_at,
+             )
+-            return canonical_bytes(receipt)
++            payload = canonical_bytes(receipt)
++            status._record_inserted_receipt(ownership, db, canonical_receipt=payload)
++            return payload
+ 
+         original = self._uow_factory()
+*** End Patch

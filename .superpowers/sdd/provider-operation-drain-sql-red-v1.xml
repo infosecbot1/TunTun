@@ -1,0 +1,4 @@
+<?xml version="1.0" encoding="utf-8"?><testsuites name="pytest tests"><testsuite name="pytest" errors="0" failures="1" skipped="0" tests="1" time="0.837" timestamp="2026-09-21T08:22:47.719412+08:00" hostname="SGWL-OLM-057969"><testcase classname="tests.integration.budget.test_provider_operation_drain" name="test_unregistered_runner_drain_discovers_commit_after_cancelled_reserve" time="0.473"><failure message="TypeError: RecordingTurnAttempts.__init__() missing 1 required positional argument: 'budget'">tests/integration/budget/test_provider_operation_drain.py:77: in test_unregistered_runner_drain_discovers_commit_after_cancelled_reserve
+    attempts = RecordingTurnAttempts()
+               ^^^^^^^^^^^^^^^^^^^^^^^
+E   TypeError: RecordingTurnAttempts.__init__() missing 1 required positional argument: 'budget'</failure></testcase></testsuite></testsuites>

@@ -1,0 +1,21 @@
+{
+  "red": {
+    "chunk_id": "e909ac",
+    "wall_time_seconds": 0.257323917,
+    "exit_code": 1,
+    "original_token_count": 86,
+    "output": "Traceback (most recent call last):\n  File \"/private/tmp/tuntun-consumed-context.XHnlIF/verify.py\", line 8, in <module>\n    assert target.args.args[0].arg == \"lockout_case\", \"legacy unowned migrated_database fixture remains\"\n           ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^\nAssertionError: legacy unowned migrated_database fixture remains\n"
+  },
+  "green": {
+    "chunk_id": "6d2219",
+    "wall_time_seconds": 1.374281584,
+    "exit_code": 0,
+    "original_token_count": 82,
+    "output": "1 file reformatted\nPASS exact target, original public calls/matrix/three state-read sites, separate canonical phases, unchanged neighbor definitions\nAll checks passed!\n1 file already formatted\na58bd6b1098af8b7a27c8260a88e987d4360d9eff24133816d6bb1d184976547  tests/integration/actions/test_owner_approval_final_boundaries.py\n"
+  },
+  "beforeSha256": "ce339df4b941dc7610790cf1f96da4e9e67d9f65a5d21f2bb858fcc28527d1e9",
+  "afterSha256": "a58bd6b1098af8b7a27c8260a88e987d4360d9eff24133816d6bb1d184976547",
+  "scratch": "/private/tmp/tuntun-consumed-context.XHnlIF",
+  "exactProposalSha256": "1b833d48c306460c6c27a6307beda25390c2101a8ca56d7b20077797a5d876cf",
+  "scope": "One existing definition / two cases; three separate existing canonical phases. Not full module."
+}

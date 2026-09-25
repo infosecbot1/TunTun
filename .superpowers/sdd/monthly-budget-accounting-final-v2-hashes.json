@@ -1,0 +1,26 @@
+[
+  {
+    "path": "apps/core/src/tuntun_core/services/budget/accounting.py",
+    "sha256": "40167a9c19792e24db957356e693588e23fcf25fbe4446ed6d90125322e837db"
+  },
+  {
+    "path": "apps/core/src/tuntun_core/services/budget/guard.py",
+    "sha256": "6c99a82e57151f59dce1a28e149005b84112fffde7dd20501f1d5002f5797f42"
+  },
+  {
+    "path": "tests/unit/budget/test_accounting.py",
+    "sha256": "542fdfe2a7f55ce5d21d29366fb2927f9305dca3c21c6bd9f279fddaec56e823"
+  },
+  {
+    "path": "tests/integration/budget/test_accounting_snapshot.py",
+    "sha256": "d8df42e54149512aac9ae5c4e22d9cc31c81b17f4fa54f053c047b728a4ca724"
+  },
+  {
+    "path": "docs/superpowers/specs/2026-09-21-monthly-budget-accounting-design.md",
+    "sha256": "088649a5f8bc19a2bf0c976481cff17552500f575eba1a4bf8d7329a74e5fabc"
+  },
+  {
+    "path": "docs/superpowers/plans/2026-09-21-monthly-budget-accounting.md",
+    "sha256": "5b6dfce49f6ec7a3860c6206afffbb4c8f32f31d12a0ebb94afee66fd6d589aa"
+  }
+]

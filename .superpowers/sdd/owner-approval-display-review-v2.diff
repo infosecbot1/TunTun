@@ -1,0 +1,2073 @@
+# Approval display task review v2
+# Before-relative frozen change; no commits.
+# HEAD unchanged: f779ee813929fdcf142d4adc681d2704c83f3a09
+
+# File: apps/core/src/tuntun_core/api/owner_admin_dtos.py
+# Current SHA256: 4a3c758b0c3529b12dc5ac1d7664ec9c0f36642124b5b4f2b64a43a45c512cd6
+diff --git a/.superpowers/sdd/owner-approval-read-before/apps/core/src/tuntun_core/api/owner_admin_dtos.py b/apps/core/src/tuntun_core/api/owner_admin_dtos.py
+index d87c4a0..9de17b5 100644
+--- a/.superpowers/sdd/owner-approval-read-before/apps/core/src/tuntun_core/api/owner_admin_dtos.py
++++ b/apps/core/src/tuntun_core/api/owner_admin_dtos.py
+@@ -62,26 +62,26 @@ type ApprovalHandle = Annotated[
+ type OpaquePageCursor = Annotated[
+     str,
+     Field(min_length=16, max_length=512, pattern=_OPAQUE_CURSOR_PATTERN),
+ ]
+ type HexSha256 = Annotated[
+     str,
+     Field(pattern=_HEX_SHA256_PATTERN),
+     AfterValidator(_require_nonzero_digest),
+ ]
+ type ModelSlug = Annotated[str, Field(min_length=1, max_length=128, pattern=_MODEL_SLUG_PATTERN)]
+ type MonthKey = Annotated[str, Field(pattern=_MONTH_KEY_PATTERN)]
+ type MicrosSgd = Annotated[int, Field(ge=0, le=1_000_000_000_000)]
+-type ApprovalStorageImpact = Literal["none", "low", "moderate", "high"]
+-type ApprovalCountImpact = Literal["none", "single", "few", "many"]
++type ApprovalStorageImpact = Literal["none", "low", "moderate", "high", "unavailable"]
++type ApprovalCountImpact = Literal["none", "single", "few", "many", "unavailable"]
+ type OwnerApiSurfacePath = Annotated[
+     str,
+     Field(min_length=7, max_length=128, pattern=_OWNER_API_PATH_PATTERN),
+ ]
+ type OwnerConsoleRouteId = Literal[
+     "home",
+     "family",
+     "approvals",
+     "people-identity",
+     "memory",
+     "ai-budget",
+     "reachy-offline",
+@@ -99,27 +99,27 @@ type OwnerSearchQuery = Annotated[
+ type OwnerSearchResultId = Annotated[
+     str,
+     Field(min_length=8, max_length=128, pattern=_SEARCH_RESULT_ID_PATTERN),
+ ]
+ 
+ type ApprovalKind = Literal[
+     "memory",
+     "identity_enrollment",
+     "sensitive_change",
+     "budget",
+     "provider",
+ ]
+-type ApprovalState = Literal["pending", "approved", "rejected", "expired"]
+-type ApprovalRisk = Literal["low", "medium", "high", "critical"]
+-type ApprovalSensitivityBand = Literal["low", "moderate", "high", "restricted"]
++type ApprovalState = Literal["pending", "approved", "rejected", "expired", "closed"]
++type ApprovalRisk = Literal["low", "medium", "high", "critical", "unavailable"]
++type ApprovalSensitivityBand = Literal["low", "moderate", "high", "restricted", "unavailable"]
+ type ProviderPurpose = Literal["cloud_stt", "cloud_reasoning", "cloud_tts"]
+ type ProviderCategory = Literal["stt", "llm", "tts"]
+ type ProviderFreshnessState = Literal["current", "stale", "missing", "drifted"]
+ type ProviderReviewState = Literal["current", "stale", "missing", "drifted", "rejected"]
+ type ProviderAvailability = Literal[
+     "enabled",
+     "disabled",
+     "review_required",
+     "pricing_required",
+     "unavailable",
+ ]
+ type BudgetState = Literal["ok", "soft_warning", "hard_stopped", "unavailable"]
+@@ -210,37 +210,31 @@ class ApprovalSummaryView(OwnerApiModel):
+     created_at: AwareDatetime
+     reviewed_at: AwareDatetime | None = None
+     expires_at: AwareDatetime | None = None
+     storage_impact: ApprovalStorageImpact
+     count_impact: ApprovalCountImpact
+     consent_health: ConsentHealth
+     requires_step_up: bool
+ 
+     @model_validator(mode="after")
+     def lifecycle_state_matches_timestamps(self) -> Self:
+         if self.expires_at is not None and self.expires_at <= self.created_at:
+             raise ValueError("approval expiry must be after created_at")
+-        if self.state == "pending":
++        if self.state in {"pending", "expired"}:
++            if self.reviewed_at is not None or self.expires_at is None:
++                raise ValueError("undecided approvals require deadline and no review")
++        elif self.state == "closed":
+             if self.reviewed_at is not None:
+-                raise ValueError("pending approvals cannot have reviewed_at")
+-            if self.expires_at is None:
+-                raise ValueError("pending approvals require expires_at")
+-        elif self.state == "expired":
+-            if self.reviewed_at is not None:
+-                raise ValueError("expired approvals cannot have reviewed_at")
+-            if self.expires_at is None:
+-                raise ValueError("expired approvals require expires_at")
+-        else:
+-            if self.reviewed_at is None:
+-                raise ValueError("reviewed_at is required for decided approvals")
++                raise ValueError("closed approvals cannot have reviewed_at")
++        elif self.state in {"approved", "rejected"} and self.reviewed_at is not None:
+             if self.reviewed_at < self.created_at:
+                 raise ValueError("reviewed_at cannot be before created_at")
+             if self.expires_at is not None and self.reviewed_at >= self.expires_at:
+                 raise ValueError("reviewed_at must precede approval expiry")
+         return self
+ 
+ 
+ class ApprovalView(ApprovalSummaryView):
+     updated_at: AwareDatetime
+ 
+     @model_validator(mode="after")
+     def updated_at_follows_lifecycle(self) -> Self:
+
+# File: tests/contract/test_owner_admin_dtos.py
+# Current SHA256: 902a1f32793b7abde01891e075105521fa0f1c6815fb112e638139055d345292
+diff --git a/.superpowers/sdd/owner-approval-read-before/tests/contract/test_owner_admin_dtos.py b/tests/contract/test_owner_admin_dtos.py
+index cd4607e..9921b67 100644
+--- a/.superpowers/sdd/owner-approval-read-before/tests/contract/test_owner_admin_dtos.py
++++ b/tests/contract/test_owner_admin_dtos.py
+@@ -540,32 +540,32 @@ def test_approval_views_are_opaque_bounded_and_non_oracular() -> None:
+     assert {"storage_impact_count", "storage_impact_bytes"}.isdisjoint(
+         admin_dtos.ApprovalSummaryView.model_fields
+     )
+ 
+     with pytest.raises(ValidationError, match="approval_id"):
+         admin_dtos.ApprovalView.model_validate(
+             approval.model_dump() | {"approval_id": str(_uuid(99))}
+         )
+     with pytest.raises(ValidationError, match="summary"):
+         admin_dtos.ApprovalView.model_validate(
+             approval.model_dump() | {"summary": "unsafe\nsummary"}
+         )
+-    with pytest.raises(ValidationError, match="pending"):
++    with pytest.raises(ValidationError, match="undecided approvals"):
+         admin_dtos.ApprovalView.model_validate(
+             approval.model_dump() | {"reviewed_at": now + timedelta(seconds=1)}
+         )
+-    with pytest.raises(ValidationError, match="reviewed_at"):
+-        admin_dtos.ApprovalView.model_validate(
+-            approval.model_dump() | {"state": "approved", "reviewed_at": None}
+-        )
++    historical = admin_dtos.ApprovalView.model_validate(
++        approval.model_dump() | {"state": "approved", "reviewed_at": None}
++    )
++    assert historical.reviewed_at is None
+     with pytest.raises(ValidationError, match="created_at"):
+         admin_dtos.ApprovalView.model_validate(
+             approval.model_dump()
+             | {
+                 "state": "approved",
+                 "reviewed_at": now - timedelta(seconds=1),
+             }
+         )
+     with pytest.raises(ValidationError, match="approval expiry"):
+         admin_dtos.ApprovalView.model_validate(
+             approval.model_dump()
+             | {
+
+# File: tests/contract/test_owner_api_lifecycle_dtos.py
+# Current SHA256: ca6f8f27c9b74a7fe95887e05f756d59412452dc21fd713e0d74f4cdf63b1295
+diff --git a/.superpowers/sdd/owner-approval-read-before/tests/contract/test_owner_api_lifecycle_dtos.py b/tests/contract/test_owner_api_lifecycle_dtos.py
+index 970d1ba..c5d913e 100644
+--- a/.superpowers/sdd/owner-approval-read-before/tests/contract/test_owner_api_lifecycle_dtos.py
++++ b/tests/contract/test_owner_api_lifecycle_dtos.py
+@@ -1,22 +1,24 @@
+ from __future__ import annotations
+ 
+ import importlib
++import json
+ from datetime import UTC, datetime, timedelta
+ from types import ModuleType
+ from uuid import UUID
+ 
+ import pytest
+ from pydantic import ValidationError
+ from tuntun_contracts.base import ContractModel
++from tuntun_core.api.owner_admin_dtos import ApprovalSummaryView
+ 
+ from tests.contract.test_owner_api_contract import FORBIDDEN_CLIENT_AUTHORITY_FIELDS
+ 
+ LIFECYCLE_ROUTE_ROWS: tuple[tuple[str, str, str, str], ...] = (
+     ("GET", "/api/v1/audit", "AuditFilter", "AuditListView"),
+     ("POST", "/api/v1/audit/verify", "AuditVerifyRequest", "AuditVerificationView"),
+     ("POST", "/api/v1/audit/exports", "AuditExportRequest", "OneTimeDownloadView"),
+     ("GET", "/api/v1/backups", "BackupFilter", "BackupListView"),
+     ("POST", "/api/v1/backups", "BackupCreateRequest", "BackupView"),
+     (
+         "POST",
+         "/api/v1/backups/{backup_id}/verify",
+@@ -249,24 +251,182 @@ def _valid_payloads() -> dict[str, dict[str, object]]:
+         "BackupRestoreRequest": {
+             **_mutation_base(),
+             "exact_label": "backup-2026-08-27",
+         },
+     }
+ 
+ 
+ def _assert_rejects_payload(model: type[ContractModel], payload: dict[str, object]) -> None:
+     with pytest.raises(ValidationError):
+         model.model_validate(payload)
+ 
+ 
++@pytest.mark.parametrize("state", ["approved", "rejected", "closed"])
++def test_approval_history_without_recorded_review(state: str) -> None:
++    value = ApprovalSummaryView.model_validate_json(
++        json.dumps(
++            {
++                "approval_id": "appr_r1_" + "A" * 106,
++                "kind": "provider",
++                "state": state,
++                "risk": "unavailable",
++                "sensitivity": "unavailable",
++                "summary": "approval.provider.review",
++                "created_at": "2026-09-21T09:00:00+08:00",
++                "reviewed_at": None,
++                "expires_at": "2026-09-21T02:00:00Z",
++                "storage_impact": "unavailable",
++                "count_impact": "unavailable",
++                "consent_health": "unavailable",
++                "requires_step_up": False,
++            }
++        ),
++        strict=True,
++    )
++    assert value.state == state
++    assert value.reviewed_at is None
++
++
++@pytest.mark.parametrize("state", ["pending", "expired"])
++def test_approval_undecided_states_require_deadline_and_no_review(state: str) -> None:
++    base = {
++        "approval_id": "appr_r1_" + "B" * 106,
++        "kind": "memory",
++        "state": state,
++        "risk": "low",
++        "sensitivity": "moderate",
++        "summary": "approval.memory.create",
++        "created_at": _aware(),
++        "reviewed_at": None,
++        "expires_at": _aware(60),
++        "storage_impact": "none",
++        "count_impact": "single",
++        "consent_health": "ok",
++        "requires_step_up": False,
++    }
++    for updates in ({"expires_at": None}, {"reviewed_at": _aware(30)}):
++        with pytest.raises(ValidationError, match="undecided approvals"):
++            ApprovalSummaryView.model_validate(base | updates)
++
++
++def test_approval_closed_rejects_review_and_common_time_corruption() -> None:
++    base = {
++        "approval_id": "appr_r1_" + "C" * 106,
++        "kind": "identity_enrollment",
++        "state": "closed",
++        "risk": "unavailable",
++        "sensitivity": "unavailable",
++        "summary": "approval.closed.invalidated",
++        "created_at": _aware(),
++        "reviewed_at": None,
++        "expires_at": None,
++        "storage_impact": "unavailable",
++        "count_impact": "unavailable",
++        "consent_health": "unavailable",
++        "requires_step_up": False,
++    }
++    with pytest.raises(ValidationError, match="closed approvals"):
++        ApprovalSummaryView.model_validate(base | {"reviewed_at": _aware(30)})
++    with pytest.raises(ValidationError, match="approval expiry"):
++        ApprovalSummaryView.model_validate(base | {"expires_at": _aware()})
++
++
++def test_approval_lifecycle_uses_python_microsecond_timestamp_precision() -> None:
++    base = {
++        "approval_id": "appr_r1_" + "D" * 106,
++        "kind": "provider",
++        "state": "pending",
++        "risk": "low",
++        "sensitivity": "moderate",
++        "summary": "approval.provider.review",
++        "created_at": "2026-09-21T01:00:00.0000001Z",
++        "reviewed_at": None,
++        "expires_at": "2026-09-21T01:00:00.0000009Z",
++        "storage_impact": "none",
++        "count_impact": "single",
++        "consent_health": "ok",
++        "requires_step_up": False,
++    }
++    with pytest.raises(ValidationError, match="approval expiry"):
++        ApprovalSummaryView.model_validate_json(json.dumps(base), strict=True)
++    with pytest.raises(ValidationError, match="approval expiry"):
++        ApprovalSummaryView.model_validate_json(
++            json.dumps(
++                base
++                | {
++                    "created_at": "2026-09-21T01:00:00.0000019Z",
++                    "expires_at": "2026-09-21T01:00:00.0000011Z",
++                }
++            ),
++            strict=True,
++        )
++
++    pending = ApprovalSummaryView.model_validate_json(
++        json.dumps(
++            base
++            | {
++                "created_at": "2026-09-21T01:00:00.0000009Z",
++                "expires_at": "2026-09-21T01:00:00.0000011Z",
++            }
++        ),
++        strict=True,
++    )
++    assert pending.expires_at is not None
++    assert pending.expires_at > pending.created_at
++
++    same_instant_review = ApprovalSummaryView.model_validate_json(
++        json.dumps(
++            base
++            | {
++                "created_at": "2026-09-21T01:00:00.0000009Z",
++                "expires_at": "2026-09-21T01:00:01Z",
++                "reviewed_at": "2026-09-21T09:00:00.0000001+08:00",
++                "state": "approved",
++            }
++        ),
++        strict=True,
++    )
++    assert same_instant_review.reviewed_at == same_instant_review.created_at
++
++    with pytest.raises(ValidationError, match="reviewed_at must precede"):
++        ApprovalSummaryView.model_validate_json(
++            json.dumps(
++                base
++                | {
++                    "created_at": "2026-09-21T01:00:00Z",
++                    "expires_at": "2026-09-21T01:00:01.0000009Z",
++                    "reviewed_at": "2026-09-21T01:00:01.0000001Z",
++                    "state": "rejected",
++                }
++            ),
++            strict=True,
++        )
++
++    reviewed = ApprovalSummaryView.model_validate_json(
++        json.dumps(
++            base
++            | {
++                "created_at": "2026-09-21T01:00:00Z",
++                "expires_at": "2026-09-21T01:00:01.0000011Z",
++                "reviewed_at": "2026-09-21T01:00:01.0000009Z",
++                "state": "rejected",
++            }
++        ),
++        strict=True,
++    )
++    assert reviewed.reviewed_at is not None
++    assert reviewed.expires_at is not None
++    assert reviewed.reviewed_at < reviewed.expires_at
++
++
+ def test_lifecycle_route_slice_is_exact_download_route_remains_stream_only() -> None:
+     rows = _route_rows()
+     assert len(rows) == 62
+     start = rows.index(LIFECYCLE_ROUTE_ROWS[0])
+     stop = start + len(LIFECYCLE_ROUTE_ROWS)
+     assert rows[start:stop] == LIFECYCLE_ROUTE_ROWS
+     assert rows[start - 1] == (
+         "PATCH",
+         "/api/v1/access",
+         "AccessConfigPatchRequest",
+         "AccessConfigView",
+     )
+
+# File: tests/contract/test_owner_api_openapi.py
+# Current SHA256: 303f50b47b336419e1901931f435d62939abf49b0472b6241d071448f66d4e76
+diff --git a/.superpowers/sdd/owner-approval-read-before/tests/contract/test_owner_api_openapi.py b/tests/contract/test_owner_api_openapi.py
+index b118c92..15cbba4 100644
+--- a/.superpowers/sdd/owner-approval-read-before/tests/contract/test_owner_api_openapi.py
++++ b/tests/contract/test_owner_api_openapi.py
+@@ -201,24 +201,48 @@ def test_owner_openapi_pins_array_query_serialization() -> None:
+     for path, names in expected_arrays.items():
+         operation = document["paths"][path]["get"]
+         parameters = {
+             item["name"]: item for item in operation.get("parameters", []) if item["in"] == "query"
+         }
+         for name in names:
+             parameter = parameters[name]
+             assert parameter["schema"]["type"] == "array"
+             assert parameter["style"] == "form"
+             assert parameter["explode"] is True
+ 
+ 
++def test_approval_display_literals_are_generated_consistently() -> None:
++    schemas = _document()["components"]["schemas"]
++    approval_filter = schemas["tuntun_core.api.owner_admin_dtos.ApprovalFilter"]["$defs"]
++    approval_list = schemas["tuntun_core.api.owner_admin_dtos.ApprovalListView"]["$defs"]
++
++    assert approval_filter["ApprovalRisk"]["enum"] == [
++        "low",
++        "medium",
++        "high",
++        "critical",
++        "unavailable",
++    ]
++    assert approval_filter["ApprovalState"]["enum"] == [
++        "pending",
++        "approved",
++        "rejected",
++        "expired",
++        "closed",
++    ]
++    assert approval_list["ApprovalSensitivityBand"]["enum"][-1] == "unavailable"
++    assert approval_list["ApprovalStorageImpact"]["enum"][-1] == "unavailable"
++    assert approval_list["ApprovalCountImpact"]["enum"][-1] == "unavailable"
++
++
+ def test_memory_list_schema_is_opaque_only_while_detail_keeps_both_projections() -> None:
+     document = _document()
+     schemas = document["components"]["schemas"]
+     list_schema = schemas["tuntun_core.api.identity_memory_dtos.MemoryListView"]
+     list_item = list_schema["properties"]["items"]["items"]
+ 
+     assert list_item["$ref"].endswith("MemoryListView/$defs/OpaqueAdminMemoryView")
+     assert list_schema["properties"]["items"]["maxItems"] == 100
+     assert "MemoryBodyView" not in list_schema["$defs"]
+ 
+     detail_schema = schemas["tuntun_core.api.identity_memory_dtos.MemoryView"]
+     assert {item["$ref"].rsplit(".", maxsplit=1)[-1] for item in detail_schema["oneOf"]} == {
+
+# File: packages/contracts/openapi/admin-v1.yaml
+# Current SHA256: 3ba50773523ea143617d7b67711c46a9ae116eec6dc1a19b6a9c3271a9bac11f
+diff --git a/.superpowers/sdd/owner-approval-read-before/packages/contracts/openapi/admin-v1.yaml b/packages/contracts/openapi/admin-v1.yaml
+index 2a4eed1..5fd6ad5 100644
+--- a/.superpowers/sdd/owner-approval-read-before/packages/contracts/openapi/admin-v1.yaml
++++ b/packages/contracts/openapi/admin-v1.yaml
+@@ -23309,31 +23309,33 @@ components:
+           - memory
+           - identity_enrollment
+           - sensitive_change
+           - budget
+           - provider
+           type: string
+         ApprovalRisk:
+           enum:
+           - low
+           - medium
+           - high
+           - critical
++          - unavailable
+           type: string
+         ApprovalState:
+           enum:
+           - pending
+           - approved
+           - rejected
+           - expired
++          - closed
+           type: string
+         OpaquePageCursor:
+           maxLength: 512
+           minLength: 16
+           pattern: ^[A-Za-z0-9_-]+$
+           type: string
+       additionalProperties: false
+       properties:
+         state:
+           anyOf:
+           - $ref: '#/components/schemas/tuntun_core.api.owner_admin_dtos.ApprovalFilter/$defs/ApprovalState'
+           - type: 'null'
+@@ -23365,65 +23367,70 @@ components:
+       $defs:
+         AdminDisplayText:
+           maxLength: 256
+           minLength: 1
+           pattern: ^[^\x00-\x1f\x7f]+$
+           type: string
+         ApprovalCountImpact:
+           enum:
+           - none
+           - single
+           - few
+           - many
++          - unavailable
+           type: string
+         ApprovalHandle:
+           maxLength: 128
+           minLength: 16
+           pattern: ^appr_[A-Za-z0-9_-]{11,123}$
+           type: string
+         ApprovalKind:
+           enum:
+           - memory
+           - identity_enrollment
+           - sensitive_change
+           - budget
+           - provider
+           type: string
+         ApprovalRisk:
+           enum:
+           - low
+           - medium
+           - high
+           - critical
++          - unavailable
+           type: string
+         ApprovalSensitivityBand:
+           enum:
+           - low
+           - moderate
+           - high
+           - restricted
++          - unavailable
+           type: string
+         ApprovalState:
+           enum:
+           - pending
+           - approved
+           - rejected
+           - expired
++          - closed
+           type: string
+         ApprovalStorageImpact:
+           enum:
+           - none
+           - low
+           - moderate
+           - high
++          - unavailable
+           type: string
+         ApprovalSummaryView:
+           additionalProperties: false
+           properties:
+             approval_id:
+               $ref: '#/components/schemas/tuntun_core.api.owner_admin_dtos.ApprovalListView/$defs/ApprovalHandle'
+             kind:
+               $ref: '#/components/schemas/tuntun_core.api.owner_admin_dtos.ApprovalListView/$defs/ApprovalKind'
+             state:
+               $ref: '#/components/schemas/tuntun_core.api.owner_admin_dtos.ApprovalListView/$defs/ApprovalState'
+             risk:
+               $ref: '#/components/schemas/tuntun_core.api.owner_admin_dtos.ApprovalListView/$defs/ApprovalRisk'
+@@ -23503,65 +23510,70 @@ components:
+       $defs:
+         AdminDisplayText:
+           maxLength: 256
+           minLength: 1
+           pattern: ^[^\x00-\x1f\x7f]+$
+           type: string
+         ApprovalCountImpact:
+           enum:
+           - none
+           - single
+           - few
+           - many
++          - unavailable
+           type: string
+         ApprovalHandle:
+           maxLength: 128
+           minLength: 16
+           pattern: ^appr_[A-Za-z0-9_-]{11,123}$
+           type: string
+         ApprovalKind:
+           enum:
+           - memory
+           - identity_enrollment
+           - sensitive_change
+           - budget
+           - provider
+           type: string
+         ApprovalRisk:
+           enum:
+           - low
+           - medium
+           - high
+           - critical
++          - unavailable
+           type: string
+         ApprovalSensitivityBand:
+           enum:
+           - low
+           - moderate
+           - high
+           - restricted
++          - unavailable
+           type: string
+         ApprovalState:
+           enum:
+           - pending
+           - approved
+           - rejected
+           - expired
++          - closed
+           type: string
+         ApprovalStorageImpact:
+           enum:
+           - none
+           - low
+           - moderate
+           - high
++          - unavailable
+           type: string
+         ConsentHealth:
+           enum:
+           - ok
+           - needs_attention
+           - unavailable
+           type: string
+       additionalProperties: false
+       properties:
+         approval_id:
+           $ref: '#/components/schemas/tuntun_core.api.owner_admin_dtos.ApprovalSummaryView/$defs/ApprovalHandle'
+         kind:
+@@ -23619,65 +23631,70 @@ components:
+       $defs:
+         AdminDisplayText:
+           maxLength: 256
+           minLength: 1
+           pattern: ^[^\x00-\x1f\x7f]+$
+           type: string
+         ApprovalCountImpact:
+           enum:
+           - none
+           - single
+           - few
+           - many
++          - unavailable
+           type: string
+         ApprovalHandle:
+           maxLength: 128
+           minLength: 16
+           pattern: ^appr_[A-Za-z0-9_-]{11,123}$
+           type: string
+         ApprovalKind:
+           enum:
+           - memory
+           - identity_enrollment
+           - sensitive_change
+           - budget
+           - provider
+           type: string
+         ApprovalRisk:
+           enum:
+           - low
+           - medium
+           - high
+           - critical
++          - unavailable
+           type: string
+         ApprovalSensitivityBand:
+           enum:
+           - low
+           - moderate
+           - high
+           - restricted
++          - unavailable
+           type: string
+         ApprovalState:
+           enum:
+           - pending
+           - approved
+           - rejected
+           - expired
++          - closed
+           type: string
+         ApprovalStorageImpact:
+           enum:
+           - none
+           - low
+           - moderate
+           - high
++          - unavailable
+           type: string
+         ConsentHealth:
+           enum:
+           - ok
+           - needs_attention
+           - unavailable
+           type: string
+       additionalProperties: false
+       properties:
+         approval_id:
+           $ref: '#/components/schemas/tuntun_core.api.owner_admin_dtos.ApprovalView/$defs/ApprovalHandle'
+         kind:
+
+# File: apps/admin/src/api/generated/admin-v1.ts
+# Current SHA256: 6f54d97acf7915d2ad1e756fc78c80e02a07327c13dd2f5e9fc28f3e3a42e3e6
+diff --git a/.superpowers/sdd/owner-approval-read-before/apps/admin/src/api/generated/admin-v1.ts b/apps/admin/src/api/generated/admin-v1.ts
+index 977bd3d..02edf31 100644
+--- a/.superpowers/sdd/owner-approval-read-before/apps/admin/src/api/generated/admin-v1.ts
++++ b/apps/admin/src/api/generated/admin-v1.ts
+@@ -12721,54 +12721,54 @@ export interface components {
+             risk: components["schemas"]["tuntun_core.api.owner_admin_dtos.ApprovalFilter"]["$defs"]["ApprovalRisk"] | null;
+             /**
+              * Limit
+              * @default 50
+              */
+             limit: number;
+             /** @default null */
+             cursor: components["schemas"]["tuntun_core.api.owner_admin_dtos.ApprovalFilter"]["$defs"]["OpaquePageCursor"] | null;
+             $defs: {
+                 /** @enum {string} */
+                 ApprovalKind: "memory" | "identity_enrollment" | "sensitive_change" | "budget" | "provider";
+                 /** @enum {string} */
+-                ApprovalRisk: "low" | "medium" | "high" | "critical";
++                ApprovalRisk: "low" | "medium" | "high" | "critical" | "unavailable";
+                 /** @enum {string} */
+-                ApprovalState: "pending" | "approved" | "rejected" | "expired";
++                ApprovalState: "pending" | "approved" | "rejected" | "expired" | "closed";
+                 OpaquePageCursor: string;
+             };
+         };
+         /** ApprovalListView */
+         "tuntun_core.api.owner_admin_dtos.ApprovalListView": {
+             /**
+              * Items
+              * @default []
+              */
+             items: components["schemas"]["tuntun_core.api.owner_admin_dtos.ApprovalListView"]["$defs"]["ApprovalSummaryView"][];
+             /** @default null */
+             next_cursor: components["schemas"]["tuntun_core.api.owner_admin_dtos.ApprovalListView"]["$defs"]["OpaquePageCursor"] | null;
+             $defs: {
+                 AdminDisplayText: string;
+                 /** @enum {string} */
+-                ApprovalCountImpact: "none" | "single" | "few" | "many";
++                ApprovalCountImpact: "none" | "single" | "few" | "many" | "unavailable";
+                 ApprovalHandle: string;
+                 /** @enum {string} */
+                 ApprovalKind: "memory" | "identity_enrollment" | "sensitive_change" | "budget" | "provider";
+                 /** @enum {string} */
+-                ApprovalRisk: "low" | "medium" | "high" | "critical";
++                ApprovalRisk: "low" | "medium" | "high" | "critical" | "unavailable";
+                 /** @enum {string} */
+-                ApprovalSensitivityBand: "low" | "moderate" | "high" | "restricted";
++                ApprovalSensitivityBand: "low" | "moderate" | "high" | "restricted" | "unavailable";
+                 /** @enum {string} */
+-                ApprovalState: "pending" | "approved" | "rejected" | "expired";
++                ApprovalState: "pending" | "approved" | "rejected" | "expired" | "closed";
+                 /** @enum {string} */
+-                ApprovalStorageImpact: "none" | "low" | "moderate" | "high";
++                ApprovalStorageImpact: "none" | "low" | "moderate" | "high" | "unavailable";
+                 /** ApprovalSummaryView */
+                 ApprovalSummaryView: {
+                     approval_id: components["schemas"]["tuntun_core.api.owner_admin_dtos.ApprovalListView"]["$defs"]["ApprovalHandle"];
+                     kind: components["schemas"]["tuntun_core.api.owner_admin_dtos.ApprovalListView"]["$defs"]["ApprovalKind"];
+                     state: components["schemas"]["tuntun_core.api.owner_admin_dtos.ApprovalListView"]["$defs"]["ApprovalState"];
+                     risk: components["schemas"]["tuntun_core.api.owner_admin_dtos.ApprovalListView"]["$defs"]["ApprovalRisk"];
+                     sensitivity: components["schemas"]["tuntun_core.api.owner_admin_dtos.ApprovalListView"]["$defs"]["ApprovalSensitivityBand"];
+                     summary: components["schemas"]["tuntun_core.api.owner_admin_dtos.ApprovalListView"]["$defs"]["AdminDisplayText"];
+                     /**
+                      * Created At
+                      * Format: date-time
+                      */
+@@ -12816,36 +12816,36 @@ export interface components {
+              * Expires At
+              * @default null
+              */
+             expires_at: string | null;
+             storage_impact: components["schemas"]["tuntun_core.api.owner_admin_dtos.ApprovalSummaryView"]["$defs"]["ApprovalStorageImpact"];
+             count_impact: components["schemas"]["tuntun_core.api.owner_admin_dtos.ApprovalSummaryView"]["$defs"]["ApprovalCountImpact"];
+             consent_health: components["schemas"]["tuntun_core.api.owner_admin_dtos.ApprovalSummaryView"]["$defs"]["ConsentHealth"];
+             /** Requires Step Up */
+             requires_step_up: boolean;
+             $defs: {
+                 AdminDisplayText: string;
+                 /** @enum {string} */
+-                ApprovalCountImpact: "none" | "single" | "few" | "many";
++                ApprovalCountImpact: "none" | "single" | "few" | "many" | "unavailable";
+                 ApprovalHandle: string;
+                 /** @enum {string} */
+                 ApprovalKind: "memory" | "identity_enrollment" | "sensitive_change" | "budget" | "provider";
+                 /** @enum {string} */
+-                ApprovalRisk: "low" | "medium" | "high" | "critical";
++                ApprovalRisk: "low" | "medium" | "high" | "critical" | "unavailable";
+                 /** @enum {string} */
+-                ApprovalSensitivityBand: "low" | "moderate" | "high" | "restricted";
++                ApprovalSensitivityBand: "low" | "moderate" | "high" | "restricted" | "unavailable";
+                 /** @enum {string} */
+-                ApprovalState: "pending" | "approved" | "rejected" | "expired";
++                ApprovalState: "pending" | "approved" | "rejected" | "expired" | "closed";
+                 /** @enum {string} */
+-                ApprovalStorageImpact: "none" | "low" | "moderate" | "high";
++                ApprovalStorageImpact: "none" | "low" | "moderate" | "high" | "unavailable";
+                 /** @enum {string} */
+                 ConsentHealth: "ok" | "needs_attention" | "unavailable";
+             };
+         };
+         /** ApprovalView */
+         "tuntun_core.api.owner_admin_dtos.ApprovalView": {
+             approval_id: components["schemas"]["tuntun_core.api.owner_admin_dtos.ApprovalView"]["$defs"]["ApprovalHandle"];
+             kind: components["schemas"]["tuntun_core.api.owner_admin_dtos.ApprovalView"]["$defs"]["ApprovalKind"];
+             state: components["schemas"]["tuntun_core.api.owner_admin_dtos.ApprovalView"]["$defs"]["ApprovalState"];
+             risk: components["schemas"]["tuntun_core.api.owner_admin_dtos.ApprovalView"]["$defs"]["ApprovalRisk"];
+             sensitivity: components["schemas"]["tuntun_core.api.owner_admin_dtos.ApprovalView"]["$defs"]["ApprovalSensitivityBand"];
+             summary: components["schemas"]["tuntun_core.api.owner_admin_dtos.ApprovalView"]["$defs"]["AdminDisplayText"];
+@@ -12868,36 +12868,36 @@ export interface components {
+             count_impact: components["schemas"]["tuntun_core.api.owner_admin_dtos.ApprovalView"]["$defs"]["ApprovalCountImpact"];
+             consent_health: components["schemas"]["tuntun_core.api.owner_admin_dtos.ApprovalView"]["$defs"]["ConsentHealth"];
+             /** Requires Step Up */
+             requires_step_up: boolean;
+             /**
+              * Updated At
+              * Format: date-time
+              */
+             updated_at: string;
+             $defs: {
+                 AdminDisplayText: string;
+                 /** @enum {string} */
+-                ApprovalCountImpact: "none" | "single" | "few" | "many";
++                ApprovalCountImpact: "none" | "single" | "few" | "many" | "unavailable";
+                 ApprovalHandle: string;
+                 /** @enum {string} */
+                 ApprovalKind: "memory" | "identity_enrollment" | "sensitive_change" | "budget" | "provider";
+                 /** @enum {string} */
+-                ApprovalRisk: "low" | "medium" | "high" | "critical";
++                ApprovalRisk: "low" | "medium" | "high" | "critical" | "unavailable";
+                 /** @enum {string} */
+-                ApprovalSensitivityBand: "low" | "moderate" | "high" | "restricted";
++                ApprovalSensitivityBand: "low" | "moderate" | "high" | "restricted" | "unavailable";
+                 /** @enum {string} */
+-                ApprovalState: "pending" | "approved" | "rejected" | "expired";
++                ApprovalState: "pending" | "approved" | "rejected" | "expired" | "closed";
+                 /** @enum {string} */
+-                ApprovalStorageImpact: "none" | "low" | "moderate" | "high";
++                ApprovalStorageImpact: "none" | "low" | "moderate" | "high" | "unavailable";
+                 /** @enum {string} */
+                 ConsentHealth: "ok" | "needs_attention" | "unavailable";
+             };
+         };
+         /** BudgetView */
+         "tuntun_core.api.owner_admin_dtos.BudgetView": {
+             /**
+              * Generated At
+              * Format: date-time
+              */
+             generated_at: string;
+             month_key: components["schemas"]["tuntun_core.api.owner_admin_dtos.BudgetView"]["$defs"]["MonthKey"];
+
+# File: apps/admin/src/api/owner-console-client.ts
+# Current SHA256: 6f019de79445be4ca8013bb01d9705bac17c4f3a49664053813349cc3e14737c
+diff --git a/.superpowers/sdd/owner-approval-read-before/apps/admin/src/api/owner-console-client.ts b/apps/admin/src/api/owner-console-client.ts
+index 76b5df7..26c05ee 100644
+--- a/.superpowers/sdd/owner-approval-read-before/apps/admin/src/api/owner-console-client.ts
++++ b/apps/admin/src/api/owner-console-client.ts
+@@ -1287,42 +1287,45 @@ const privacyStates = new Set([
+   "active",
+   "degraded_local_blocked",
+   "failed_local_authority",
+   "inactive",
+ ]);
+ const ownerCredentialCapabilities = new Set([
+   "adult_self_consent",
+   "owner_admin",
+   "profile_persona",
+ ]);
+ const canonicalUuidPattern =
+   /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/u;
++const approvalHandlePattern = /^appr_[A-Za-z0-9_-]{11,123}$/u;
++const approvalCursorPattern = /^[A-Za-z0-9_-]{16,512}$/u;
+ const consentHealthStates = new Set(["ok", "needs_attention", "unavailable"]);
+ const approvalKinds = new Set([
+   "budget",
+   "identity_enrollment",
+   "memory",
+   "provider",
+   "sensitive_change",
+ ]);
+-const approvalStates = new Set(["approved", "expired", "pending", "rejected"]);
+-const approvalRisks = new Set(["critical", "high", "low", "medium"]);
++const approvalStates = new Set(["approved", "closed", "expired", "pending", "rejected"]);
++const approvalRisks = new Set(["critical", "high", "low", "medium", "unavailable"]);
+ const approvalSensitivityBands = new Set([
+   "high",
+   "low",
+   "moderate",
+   "restricted",
++  "unavailable",
+ ]);
+-const storageImpactBands = new Set(["high", "low", "moderate", "none"]);
+-const countImpactBands = new Set(["few", "many", "none", "single"]);
++const storageImpactBands = new Set(["high", "low", "moderate", "none", "unavailable"]);
++const countImpactBands = new Set(["few", "many", "none", "single", "unavailable"]);
+ const memoryStorageImpactBands = new Set([
+   "high",
+   "low",
+   "moderate",
+   "none",
+   "unavailable",
+ ]);
+ const memoryCountImpactBands = new Set([
+   "few",
+   "many",
+   "none",
+   "single",
+@@ -1499,25 +1502,25 @@ function validateAdminRead<Key extends AdminReadKey>(
+   if (!isValidAdminRead(key, value)) {
+     throw new TuntunClientProtocolError(`${key} response is invalid`);
+   }
+   return value as AdminReadViews[Key];
+ }
+ 
+ function isValidAdminRead(key: AdminReadKey, value: unknown): boolean {
+   if (!isRecord(value)) return false;
+   switch (key) {
+     case "access":
+       return isOwnerAccessStatusView(value);
+     case "approvals":
+-      return isPagedItemsView(value, isApprovalSummaryView);
++      return isApprovalListView(value);
+     case "audit":
+       return isPagedItemsView(value, isAuditEventSummaryView);
+     case "backups":
+       return (
+         hasExactKeys(value, ["items", "next_cursor"]) &&
+         (value.next_cursor === null ||
+           (typeof value.next_cursor === "string" &&
+             value.next_cursor.length >= 16 &&
+             value.next_cursor.length <= 512 &&
+             lifecycleCursorPattern.test(value.next_cursor))) &&
+         isArrayOf(value.items, isBackupSummaryView)
+       );
+@@ -1758,24 +1761,39 @@ function compareAwareRfc3339Timestamps(left: string, right: string): number {
+   const rightSeconds = Date.parse(`${right.slice(0, 19)}${rightMatch[8]}`) / 1_000;
+   if (leftSeconds !== rightSeconds) return leftSeconds < rightSeconds ? -1 : 1;
+ 
+   const leftFraction = leftMatch[7] ?? "";
+   const rightFraction = rightMatch[7] ?? "";
+   const width = Math.max(leftFraction.length, rightFraction.length);
+   const normalizedLeft = leftFraction.padEnd(width, "0");
+   const normalizedRight = rightFraction.padEnd(width, "0");
+   if (normalizedLeft === normalizedRight) return 0;
+   return normalizedLeft < normalizedRight ? -1 : 1;
+ }
+ 
++function compareApprovalTimestamps(left: string, right: string): number {
++  const atPythonMicrosecondPrecision = (value: string): string => {
++    const match = awareRfc3339TimestampPattern.exec(value);
++    if (match === null) {
++      throw new TypeError("timestamp comparison requires aware RFC3339 values");
++    }
++    const fraction = (match[7] ?? "").slice(0, 6).padEnd(6, "0");
++    return `${value.slice(0, 19)}.${fraction}${match[8]}`;
++  };
++  return compareAwareRfc3339Timestamps(
++    atPythonMicrosecondPrecision(left),
++    atPythonMicrosecondPrecision(right),
++  );
++}
++
+ function isDurationAtMostDays(start: string, end: string, days: number): boolean {
+   const startMatch = awareRfc3339TimestampPattern.exec(start);
+   const endMatch = awareRfc3339TimestampPattern.exec(end);
+   if (startMatch === null || endMatch === null) return false;
+   const width = Math.max((startMatch[7] ?? "").length, (endMatch[7] ?? "").length);
+   const scale = 10n ** BigInt(width);
+   const exactUnits = (value: string, match: RegExpExecArray): bigint => {
+     const seconds = Date.parse(`${value.slice(0, 19)}${match[8]}`) / 1_000;
+     const fraction = (match[7] ?? "").padEnd(width, "0") || "0";
+     return BigInt(seconds) * scale + BigInt(fraction);
+   };
+   const duration = exactUnits(end, endMatch) - exactUnits(start, startMatch);
+@@ -1869,53 +1887,98 @@ function isNullableString(value: unknown): boolean {
+ }
+ 
+ function isString(value: unknown): value is string {
+   return typeof value === "string";
+ }
+ 
+ function enumHas(values: ReadonlySet<string>, value: unknown): boolean {
+   return typeof value === "string" && values.has(value);
+ }
+ 
+ function isApprovalSummaryView(value: unknown): boolean {
+   if (!isRecord(value)) return false;
+-  return (
++  const shapeIsValid =
+     hasExactKeys(value, [
+       "approval_id",
+       "consent_health",
+       "count_impact",
+       "created_at",
+       "expires_at",
+       "kind",
+       "requires_step_up",
+       "reviewed_at",
+       "risk",
+       "sensitivity",
+       "state",
+       "storage_impact",
+       "summary",
+     ]) &&
+     isString(value.approval_id) &&
++    approvalHandlePattern.test(value.approval_id) &&
+     enumHas(approvalKinds, value.kind) &&
+     enumHas(approvalStates, value.state) &&
+     enumHas(approvalRisks, value.risk) &&
+     enumHas(approvalSensitivityBands, value.sensitivity) &&
+-    isString(value.summary) &&
+-    isString(value.created_at) &&
+-    isNullableString(value.reviewed_at) &&
+-    isNullableString(value.expires_at) &&
++    isBoundedDisplayText(value.summary, 256) &&
++    isAwareRfc3339Timestamp(value.created_at) &&
++    (value.reviewed_at === null || isAwareRfc3339Timestamp(value.reviewed_at)) &&
++    (value.expires_at === null || isAwareRfc3339Timestamp(value.expires_at)) &&
+     enumHas(storageImpactBands, value.storage_impact) &&
+     enumHas(countImpactBands, value.count_impact) &&
+     enumHas(consentHealthStates, value.consent_health) &&
+-    typeof value.requires_step_up === "boolean"
++    typeof value.requires_step_up === "boolean";
++  if (!shapeIsValid) return false;
++
++  const createdAt = value.created_at as string;
++  const reviewedAt = value.reviewed_at as string | null;
++  const expiresAt = value.expires_at as string | null;
++  const state = value.state as string;
++  if (
++    expiresAt !== null &&
++    compareApprovalTimestamps(expiresAt, createdAt) <= 0
++  ) {
++    return false;
++  }
++  if (state === "pending" || state === "expired") {
++    return reviewedAt === null && expiresAt !== null;
++  }
++  if (state === "closed") return reviewedAt === null;
++  if (reviewedAt === null) return true;
++  return (
++    compareApprovalTimestamps(reviewedAt, createdAt) >= 0 &&
++    (expiresAt === null || compareApprovalTimestamps(reviewedAt, expiresAt) < 0)
++  );
++}
++
++function isBoundedDisplayText(value: unknown, maximumCodePoints: number): value is string {
++  if (typeof value !== "string") return false;
++  if (
++    Array.from(value).some((character) => {
++      const codePoint = character.codePointAt(0);
++      return codePoint !== undefined && (codePoint <= 31 || codePoint === 127);
++    })
++  ) {
++    return false;
++  }
++  const codePoints = Array.from(value.normalize("NFC")).length;
++  return codePoints >= 1 && codePoints <= maximumCodePoints;
++}
++
++function isApprovalListView(value: unknown): boolean {
++  return (
++    isRecord(value) &&
++    hasExactKeys(value, ["items", "next_cursor"]) &&
++    (value.next_cursor === null ||
++      (typeof value.next_cursor === "string" && approvalCursorPattern.test(value.next_cursor))) &&
++    isArrayOf(value.items, isApprovalSummaryView)
+   );
+ }
+ 
+ function isAuditEventSummaryView(value: unknown): boolean {
+   if (!isRecord(value)) return false;
+   return (
+     hasExactKeys(value, [
+       "audit_handle",
+       "category",
+       "integrity_state",
+       "occurred_at",
+       "outcome",
+
+# File: apps/admin/src/api/owner-console-client.test.ts
+# Current SHA256: ea5d711ac51543854d762d1a228b65a9bf9cf42a59b79ecbbd96e5840d354459
+diff --git a/.superpowers/sdd/owner-approval-read-before/apps/admin/src/api/owner-console-client.test.ts b/apps/admin/src/api/owner-console-client.test.ts
+index 26ee8ab..d6cb961 100644
+--- a/.superpowers/sdd/owner-approval-read-before/apps/admin/src/api/owner-console-client.test.ts
++++ b/apps/admin/src/api/owner-console-client.test.ts
+@@ -1,15 +1,15 @@
+ import {afterEach, describe, expect, it, vi} from "vitest";
+ 
+-import type {LoopbackProofInput} from "./client";
++import {TuntunClient, type LoopbackProofInput} from "./client";
+ import type {components} from "./generated/admin-v1";
+ import {
+   createAdminApiClient,
+   type FetchLike,
+   type LoopbackSessionView,
+ } from "./owner-console-client";
+ 
+ const token = "t".repeat(43);
+ const csrfToken = "c".repeat(43);
+ const initialNonce = "n".repeat(43);
+ const secondNonce = "o".repeat(43);
+ const thirdNonce = "p".repeat(43);
+@@ -1277,66 +1277,217 @@ describe("owner console browser client", () => {
+       await expect(client.read("memories")).resolves.toEqual(page);
+     }
+     for (let index = 0; index < responseRejectedItems.length; index += 1) {
+       await expect(client.read("memories")).rejects.toThrow(
+         "memories response is invalid",
+       );
+     }
+     for (let index = 0; index < malformedItems.length; index += 1) {
+       await expect(client.read("memories")).rejects.toThrow();
+     }
+   });
+ 
+-  it("keeps approval impact bands narrower than memory-only unavailable bands", async () => {
++  it("accepts unavailable approval display bands", async () => {
+     Object.defineProperty(window, "location", {
+       configurable: true,
+       value: new URL("http://127.0.0.1:4173/"),
+     });
+     const approval = {
+       approval_id: "appr_unit_test_00001",
+       consent_health: "ok",
+       count_impact: "single",
+       created_at: "2026-08-27T09:00:00Z",
+       expires_at: "2026-08-27T10:00:00Z",
+       kind: "memory",
+       requires_step_up: true,
+       reviewed_at: null,
+       risk: "low",
+       sensitivity: "low",
+       state: "pending",
+       storage_impact: "low",
+-      summary: "Approve server-prepared unit test action",
++      summary: "approval.memory.guardian_review",
+     };
+     const pages = [
+       {items: [{...approval, storage_impact: "unavailable"}], next_cursor: null},
+       {items: [{...approval, count_impact: "unavailable"}], next_cursor: null},
++      {items: [{...approval, risk: "unavailable"}], next_cursor: null},
++      {items: [{...approval, sensitivity: "unavailable"}], next_cursor: null},
+     ];
+     let responseIndex = 0;
+     vi.spyOn(globalThis, "fetch").mockImplementation(async () => {
+       const index = responseIndex;
+       responseIndex += 1;
+       return jsonResponse(200, pages[index], `${index}${"y".repeat(42)}`);
+     });
+     const client = createAdminApiClient({
+       baseOrigin: "http://127.0.0.1:4173",
+       initialSession: session(),
+       signProof: async () => "proof.signature",
+     });
+ 
+-    await expect(client.read("approvals")).rejects.toThrow(
+-      "approvals response is invalid",
+-    );
+-    await expect(client.read("approvals")).rejects.toThrow(
+-      "approvals response is invalid",
+-    );
++    for (const page of pages) {
++      await expect(client.read("approvals")).resolves.toEqual(page);
++    }
++  });
++
++  it("enforces exact approval lifecycle, handles, summaries, and cursors", async () => {
++    Object.defineProperty(window, "location", {
++      configurable: true,
++      value: new URL("http://127.0.0.1:4173/"),
++    });
++    const approval = {
++      approval_id: `appr_r1_${"A".repeat(106)}`,
++      consent_health: "unavailable",
++      count_impact: "unavailable",
++      created_at: "2026-09-21T09:00:00+08:00",
++      expires_at: "2026-09-21T02:00:00.000001Z",
++      kind: "provider",
++      requires_step_up: false,
++      reviewed_at: null,
++      risk: "unavailable",
++      sensitivity: "unavailable",
++      state: "closed",
++      storage_impact: "unavailable",
++      summary: "approval.closed.unknown",
++    };
++    const validPages = [
++      {items: [approval], next_cursor: "A".repeat(16)},
++      {items: [{...approval, state: "approved"}], next_cursor: null},
++      {
++        items: [{...approval, reviewed_at: "2026-09-21T01:00:00.0000009Z", state: "rejected"}],
++        next_cursor: null,
++      },
++      {
++        items: [{
++          ...approval,
++          created_at: "2026-09-21T01:00:00.0000009Z",
++          expires_at: "2026-09-21T01:00:00.0000011Z",
++          state: "pending",
++        }],
++        next_cursor: null,
++      },
++      {
++        items: [{
++          ...approval,
++          created_at: "2026-09-21T01:00:00.0000009Z",
++          expires_at: "2026-09-21T01:00:01Z",
++          reviewed_at: "2026-09-21T09:00:00.0000001+08:00",
++          state: "approved",
++        }],
++        next_cursor: null,
++      },
++      {
++        items: [{
++          ...approval,
++          created_at: "2026-09-21T01:00:00Z",
++          expires_at: "2026-09-21T01:00:01.0000011Z",
++          reviewed_at: "2026-09-21T01:00:01.0000009Z",
++          state: "rejected",
++        }],
++        next_cursor: null,
++      },
++      {items: [{...approval, summary: "😀".repeat(256)}], next_cursor: null},
++      {items: [{...approval, summary: "e\u0301".repeat(256)}], next_cursor: null},
++    ];
++    const invalidPages = [
++      {items: [{...approval, approval_id: "appr_invalid!"}], next_cursor: null},
++      {items: [{...approval, summary: "unsafe\nsummary"}], next_cursor: null},
++      {items: [{...approval, summary: "😀".repeat(257)}], next_cursor: null},
++      {items: [{...approval, created_at: "2026-09-21T09:00:00"}], next_cursor: null},
++      {items: [{...approval, reviewed_at: "2026-09-21T01:00:00Z", state: "pending"}], next_cursor: null},
++      {items: [{...approval, expires_at: null, state: "expired"}], next_cursor: null},
++      {items: [{...approval, reviewed_at: "2026-09-21T01:00:00Z"}], next_cursor: null},
++      {
++        items: [{...approval, reviewed_at: "2026-09-21T02:00:00.000001Z", state: "approved"}],
++        next_cursor: null,
++      },
++      {
++        items: [{
++          ...approval,
++          created_at: "2026-09-21T01:00:00.0000001Z",
++          expires_at: "2026-09-21T01:00:00.0000009Z",
++          state: "pending",
++        }],
++        next_cursor: null,
++      },
++      {
++        items: [{
++          ...approval,
++          created_at: "2026-09-21T01:00:00.0000019Z",
++          expires_at: "2026-09-21T01:00:00.0000011Z",
++          state: "pending",
++        }],
++        next_cursor: null,
++      },
++      {
++        items: [{
++          ...approval,
++          created_at: "2026-09-21T01:00:00Z",
++          expires_at: "2026-09-21T01:00:01.0000009Z",
++          reviewed_at: "2026-09-21T01:00:01.0000001Z",
++          state: "rejected",
++        }],
++        next_cursor: null,
++      },
++      {items: [approval], next_cursor: "short"},
++      {items: [approval], next_cursor: "A".repeat(513)},
++      {items: [approval], next_cursor: "A".repeat(15) + "!"},
++      {items: [{...approval, extra: true}], next_cursor: null},
++    ];
++    const pages = [...validPages, ...invalidPages];
++    let responseIndex = 0;
++    vi.spyOn(globalThis, "fetch").mockImplementation(async () => {
++      const index = responseIndex;
++      responseIndex += 1;
++      return jsonResponse(
++        200,
++        pages[index],
++        `${index.toString(36).padStart(2, "0")}${"v".repeat(41)}`,
++      );
++    });
++    const client = createAdminApiClient({
++      baseOrigin: "http://127.0.0.1:4173",
++      initialSession: session(),
++      signProof: async () => "proof.signature",
++    });
++
++    for (const page of validPages) {
++      await expect(client.read("approvals")).resolves.toEqual(page);
++    }
++    for (let index = 0; index < invalidPages.length; index += 1) {
++      await expect(client.read("approvals")).rejects.toThrow("approvals response is invalid");
++    }
++  });
++
++  it("signs unavailable-risk and closed-state approval filters into the exact URL", async () => {
++    const urls: string[] = [];
++    const client = new TuntunClient({
++      baseOrigin: "http://127.0.0.1:4173",
++      proofNonce: initialNonce,
++      signProof: async () => "proof.signature",
++      token,
++      transport: async (request) => {
++        urls.push(request.url);
++        return jsonResponse(200, {items: [], next_cursor: null}, secondNonce);
++      },
++    });
++
++    await expect(
++      client.read("/api/v1/approvals", {
++        query: {risk: "unavailable", state: "closed"},
++      }),
++    ).resolves.toEqual({items: [], next_cursor: null});
++    expect(urls).toEqual([
++      "http://127.0.0.1:4173/api/v1/approvals?risk=unavailable&state=closed",
++    ]);
+   });
+ 
+   it("loads first and cursor backup pages through exact signed URLs", async () => {
+     const calls: Array<Readonly<{url: string; init: RequestInit | undefined}>> = [];
+     const signedUrls: string[] = [];
+     const firstPage = {items: [backupSummary()], next_cursor: backupCursor};
+     const nextPage = {
+       items: [
+         backupSummary({
+           backup_handle: "backh_v1_backup_0002",
+           confirmation_label: "post-deletion-0123456789ab-cdef01234567",
+         }),
+
+# File: apps/admin/src/app.tsx
+# Current SHA256: d07b85fe18a94ff4bcb7abebac2479e3328abff75fcfb41c301bbcb1a4bf9a22
+diff --git a/.superpowers/sdd/owner-approval-read-before/apps/admin/src/app.tsx b/apps/admin/src/app.tsx
+index 29ca2ae..c365ccc 100644
+--- a/.superpowers/sdd/owner-approval-read-before/apps/admin/src/app.tsx
++++ b/apps/admin/src/app.tsx
+@@ -1549,24 +1549,130 @@ function FamilyMemoryView({t}: {t: Translate}) {
+           <p className="muted-copy">{t("family.noSynthetic")}</p>
+         </article>
+         <article>
+           <h3>{t("family.memoryReview")}</h3>
+           <p className="private-row">{t("memory.bodyHidden")}</p>
+           <p className="muted-copy">{t("family.pendingMemories")}</p>
+         </article>
+       </div>
+     </section>
+   );
+ }
+ 
++type ApprovalItem = ManagementViews["approvals"]["items"][number];
++
++const approvalKindKeys = {
++  memory: "approval.kind.memory",
++  identity_enrollment: "approval.kind.identity_enrollment",
++  sensitive_change: "approval.kind.sensitive_change",
++  budget: "approval.kind.budget",
++  provider: "approval.kind.provider",
++} as const satisfies Record<ApprovalItem["kind"], MessageKey>;
++
++const approvalStateKeys = {
++  pending: "approval.state.pending",
++  approved: "approval.state.approved",
++  rejected: "approval.state.rejected",
++  expired: "approval.state.expired",
++  closed: "approval.state.closed",
++} as const satisfies Record<ApprovalItem["state"], MessageKey>;
++
++const approvalRiskKeys = {
++  low: "approval.value.low",
++  medium: "approval.value.medium",
++  high: "approval.value.high",
++  critical: "approval.value.critical",
++  unavailable: "approval.value.unavailable",
++} as const satisfies Record<ApprovalItem["risk"], MessageKey>;
++
++const approvalSensitivityKeys = {
++  low: "approval.value.low",
++  moderate: "approval.value.moderate",
++  high: "approval.value.high",
++  restricted: "approval.value.restricted",
++  unavailable: "approval.value.unavailable",
++} as const satisfies Record<ApprovalItem["sensitivity"], MessageKey>;
++
++const approvalStorageKeys = {
++  none: "approval.value.none",
++  low: "approval.value.low",
++  moderate: "approval.value.moderate",
++  high: "approval.value.high",
++  unavailable: "approval.value.unavailable",
++} as const satisfies Record<ApprovalItem["storage_impact"], MessageKey>;
++
++const approvalCountKeys = {
++  none: "approval.count.none",
++  single: "approval.count.single",
++  few: "approval.count.few",
++  many: "approval.count.many",
++  unavailable: "approval.count.unavailable",
++} as const satisfies Record<ApprovalItem["count_impact"], MessageKey>;
++
++const approvalConsentKeys = {
++  ok: "approval.consent.ok",
++  needs_attention: "approval.consent.needs_attention",
++  unavailable: "approval.consent.unavailable",
++} as const satisfies Record<ApprovalItem["consent_health"], MessageKey>;
++
++const approvalSummaryKeys = {
++  "approval.memory.create": "approval.summary.memoryCreate",
++  "approval.memory.replace": "approval.summary.memoryReplace",
++  "approval.memory.delete": "approval.summary.memoryDelete",
++  "approval.memory.action": "approval.summary.memoryAction",
++  "approval.memory.guardian_review": "approval.summary.memoryGuardianReview",
++  "approval.identity.enroll": "approval.summary.identityEnroll",
++  "approval.identity.cancel": "approval.summary.identityCancel",
++  "approval.budget.change": "approval.summary.budgetChange",
++  "approval.provider.review": "approval.summary.providerReview",
++  "approval.provider.configure": "approval.summary.providerConfigure",
++  "approval.sensitive.change": "approval.summary.sensitiveChange",
++  "approval.closed.invalidated": "approval.summary.closedInvalidated",
++  "approval.closed.unknown": "approval.summary.closedUnknown",
++} as const satisfies Record<string, MessageKey>;
++
++const approvalSummaryKinds = {
++  "approval.memory.create": "memory",
++  "approval.memory.replace": "memory",
++  "approval.memory.delete": "memory",
++  "approval.memory.action": "memory",
++  "approval.identity.enroll": "identity_enrollment",
++  "approval.identity.cancel": "identity_enrollment",
++  "approval.budget.change": "budget",
++  "approval.provider.review": "provider",
++  "approval.provider.configure": "provider",
++  "approval.sensitive.change": "sensitive_change",
++} as const satisfies Record<string, ApprovalItem["kind"]>;
++
++function approvalSummaryMessageKey(approval: ApprovalItem): MessageKey {
++  const summary = approval.summary;
++  if (summary === "approval.closed.invalidated" || summary === "approval.closed.unknown") {
++    return approval.state === "closed"
++      ? approvalSummaryKeys[summary]
++      : "approval.summary.fallback";
++  }
++  if (summary === "approval.memory.guardian_review") {
++    return approval.kind === "memory" && approval.state === "pending"
++      ? approvalSummaryKeys[summary]
++      : "approval.summary.fallback";
++  }
++  if (summary in approvalSummaryKinds) {
++    const knownSummary = summary as keyof typeof approvalSummaryKinds;
++    return approvalSummaryKinds[knownSummary] === approval.kind
++      ? approvalSummaryKeys[knownSummary]
++      : "approval.summary.fallback";
++  }
++  return "approval.summary.fallback";
++}
++
+ function ApprovalsView({
+   actionAuthorityFresh,
+   mutationAvailable,
+   onRunMutation,
+   resource,
+   t,
+ }: {
+   actionAuthorityFresh: boolean;
+   mutationAvailable: (path: AdminMutationRequest["path"]) => boolean;
+   onRunMutation: RunPreparedMutation;
+   resource: ManagementResource<"approvals">;
+   t: Translate;
+@@ -1582,96 +1688,124 @@ function ApprovalsView({
+     <section className="owner-page">
+       <div className="page-kicker">{t("nav.label")}</div>
+       <h2>{t("route.approvals")}</h2>
+       <ResourceMessage resources={[resource]} t={t} />
+       {resource.status === "ready" && resource.data !== null && (
+         <div className="management-stack">
+           {!writeControlsAvailable && (
+             <p className="unavailable-state">{t("shell.writeUnavailable")}</p>
+           )}
+           {resource.data.items.length === 0 ? (
+             <p className="muted-copy">{t("approvals.empty")}</p>
+           ) : (
+-            resource.data.items.map((approval) => (
++            resource.data.items.map((approval) => {
++              const guardianReview =
++                approval.kind === "memory" &&
++                approval.state === "pending" &&
++                approval.summary === "approval.memory.guardian_review";
++              const canApprove = guardianReview && actionAuthorityFresh && approveAvailable;
++              const canReject = guardianReview && actionAuthorityFresh && rejectAvailable;
++              return (
+               <article className="management-card" key={approval.approval_id}>
+                 <div className="card-head">
+                   <div>
+-                    <p className="eyebrow">{approval.kind}</p>
+-                    <h3>{approval.summary}</h3>
++                    <p className="eyebrow">{t(approvalKindKeys[approval.kind])}</p>
++                    <h3>{t(approvalSummaryMessageKey(approval))}</h3>
+                   </div>
+-                  <span className={`state-pill ${approval.risk}`}>{approval.risk}</span>
++                  <span className={`state-pill ${approval.risk}`}>
++                    {t(approvalRiskKeys[approval.risk])}
++                  </span>
+                 </div>
+                 <dl className="detail-grid">
+                   <div>
+                     <dt>{t("common.state")}</dt>
+-                    <dd>{approval.state}</dd>
++                    <dd>{t(approvalStateKeys[approval.state])}</dd>
+                   </div>
+                   <div>
+                     <dt>{t("common.sensitivity")}</dt>
+-                    <dd>{approval.sensitivity}</dd>
++                    <dd>{t(approvalSensitivityKeys[approval.sensitivity])}</dd>
+                   </div>
+                   <div>
+                     <dt>{t("common.storage")}</dt>
+-                    <dd>{approval.storage_impact}</dd>
++                    <dd>{t(approvalStorageKeys[approval.storage_impact])}</dd>
++                  </div>
++                  <div>
++                    <dt>{t("approvals.directTargets")}</dt>
++                    <dd>{t(approvalCountKeys[approval.count_impact])}</dd>
+                   </div>
+                   <div>
+                     <dt>{t("common.consent")}</dt>
+-                    <dd>{approval.consent_health}</dd>
++                    <dd>{t(approvalConsentKeys[approval.consent_health])}</dd>
++                  </div>
++                  <div>
++                    <dt>{t("approvals.reviewTime")}</dt>
++                    <dd>
++                      {approval.reviewed_at !== null ? (
++                        <time dateTime={approval.reviewed_at}>{approval.reviewed_at}</time>
++                      ) : approval.state === "approved" || approval.state === "rejected" ? (
++                        t("approvals.reviewTimeMissing")
++                      ) : (
++                        t("approvals.notReviewed")
++                      )}
++                    </dd>
+                   </div>
+                 </dl>
+-                {writeControlsAvailable && (
++                {guardianReview ? (
+                   <div className="action-row">
+                     {approveAvailable && (
+                       <button
+                         type="button"
+-                        disabled={!actionAuthorityFresh || approval.state !== "pending"}
++                        disabled={!canApprove}
+                         onClick={() => {
+                           void onRunMutation({
+                             action: t("action.approveRequest"),
+                             method: "POST",
+                             path: "/api/v1/approvals/{approval_id}/approve",
+                             pathParams: {approval_id: approval.approval_id},
+                             payload: {desired_decision: {confirmed: true}},
+                           });
+                         }}
+                       >
+                         {t("action.approve")}
+                       </button>
+                     )}
+                     {rejectAvailable && (
+                       <button
+                         type="button"
+-                        disabled={!actionAuthorityFresh || approval.state !== "pending"}
++                        disabled={!canReject}
+                         onClick={() => {
+                           void onRunMutation({
+                             action: t("action.rejectRequest"),
+                             method: "POST",
+                             path: "/api/v1/approvals/{approval_id}/reject",
+                             pathParams: {approval_id: approval.approval_id},
+                             payload: {desired_decision: {confirmed: true}},
+                           });
+                         }}
+                       >
+                         {t("action.reject")}
+                       </button>
+                     )}
+                     <span>
+                       {actionAuthorityFresh
+                         ? t("approvals.stepUpRequired")
+                         : t("approvals.disabled")}
+                     </span>
+                   </div>
++                ) : (
++                  <p className="muted-copy">{t("approvals.readOnly")}</p>
+                 )}
+               </article>
+-            ))
++              );
++            })
+           )}
+         </div>
+       )}
+     </section>
+   );
+ }
+ 
+ function PeopleIdentityView({
+   actionAuthorityFresh,
+   consentClient,
+   consentReadAvailable,
+   locale,
+
+# File: apps/admin/src/app.test.tsx
+# Current SHA256: c3a8b431e33cab6661dab43fc5833f8ead79d6e85b869749f4e26b7f4dd6a80c
+diff --git a/.superpowers/sdd/owner-approval-read-before/apps/admin/src/app.test.tsx b/apps/admin/src/app.test.tsx
+index fcdaf1f..27dc338 100644
+--- a/.superpowers/sdd/owner-approval-read-before/apps/admin/src/app.test.tsx
++++ b/apps/admin/src/app.test.tsx
+@@ -189,32 +189,53 @@ function pendingApprovalViews(): Partial<ManagementViews> {
+           approval_id: "appr_unit_test_00001",
+           consent_health: "ok",
+           count_impact: "single",
+           created_at: "2026-08-27T09:00:00Z",
+           expires_at: "2026-08-27T10:00:00Z",
+           kind: "memory",
+           requires_step_up: true,
+           reviewed_at: null,
+           risk: "low",
+           sensitivity: "low",
+           state: "pending",
+           storage_impact: "low",
+-          summary: "Approve server-prepared unit test action",
++          summary: "approval.memory.guardian_review",
+         },
+       ],
+       next_cursor: null,
+     },
+   };
+ }
+ 
++type ApprovalSummary = ManagementViews["approvals"]["items"][number];
++
++function approvalSummary(overrides: Partial<ApprovalSummary> = {}): ApprovalSummary {
++  return {
++    approval_id: `appr_r1_${"A".repeat(106)}`,
++    consent_health: "ok",
++    count_impact: "single",
++    created_at: "2026-09-21T09:00:00+08:00",
++    expires_at: "2026-09-21T02:00:00Z",
++    kind: "memory",
++    requires_step_up: false,
++    reviewed_at: null,
++    risk: "low",
++    sensitivity: "moderate",
++    state: "pending",
++    storage_impact: "none",
++    summary: "approval.memory.create",
++    ...overrides,
++  };
++}
++
+ function privacyAccessViews(): Partial<ManagementViews> {
+   return {
+     access: {
+       access_mode: "loopback",
+       lan_https: null,
+       observed_at: "2026-08-27T09:00:00Z",
+     },
+     privacy: {
+       edge_acknowledged: false,
+       local_authority_closed: false,
+       missing_acknowledgements: [],
+       privacy_effects: [],
+@@ -1037,46 +1058,48 @@ describe("App", () => {
+     for (const [routeName, path] of [["Backups", "/api/v1/backups"], ["Memory", "/api/v1/memories"], ["People & identity", "/api/v1/profiles"]]) {
+       fireEvent.click(screen.getByRole("link", {name: routeName}));
+       expect(fixture.calls.filter((call) => call.path === path)).toHaveLength(0);
+     }
+     expect(screen.getByText(fixture.label)).toBeVisible();
+   });
+ 
+   it("does not let an old approval read repopulate views invalidated by a real profile export", async () => {
+     window.history.replaceState(null, "", "/#/approvals");
+     const fixture = profileTransport();
+     const stale = deferred<ManagementViews["approvals"]>();
+     const current = pendingApprovalViews().approvals!;
+-    const fresh = {...current, items: current.items.map((item) => ({...item, summary: "Fresh authoritative approval"}))};
++    const fresh = {...current, items: current.items.map((item) => ({...item, summary: "approval.memory.delete"}))};
+     let reads = 0;
+     const read: AdminClient["read"] = ((key: Parameters<AdminClient["read"]>[0]) => {
+       if (key === "approvals") return ++reads === 1 ? stale.promise : Promise.resolve(fresh);
+       return fixture.client.read(key);
+     }) as AdminClient["read"];
+     Object.defineProperties(URL, {
+       createObjectURL: {configurable: true, value: vi.fn(() => "blob:read-race")},
+       revokeObjectURL: {configurable: true, value: vi.fn()},
+     });
+     render(<App adminClient={{...fixture.client, read}}
+       initialCapabilities={writeCapabilities(["/api/v1/profiles/{profile_id}/exports"])} />);
+     expect(reads).toBe(1);
+     fireEvent.click(screen.getByRole("link", {name: "Privacy & access"}));
+     await prepareProfileExport(fixture);
+     fireEvent.click(await screen.findByRole("button", {name: "Verify passkey and continue"}));
+     await screen.findByRole("button", {name: "Save encrypted copy"});
+     fireEvent.click(screen.getByRole("link", {name: "Approvals"}));
+-    expect(await screen.findByText("Fresh authoritative approval")).toBeVisible();
++    expect(await screen.findByText("Request to delete a memory")).toBeVisible();
+     await act(async () => stale.resolve(current));
+-    expect(screen.queryByText("Approve server-prepared unit test action")).toBeNull();
+-    expect(screen.getByText("Fresh authoritative approval")).toBeVisible();
++    expect(
++      screen.queryByRole("heading", {name: "Child memory request for guardian review"}),
++    ).toBeNull();
++    expect(screen.getByText("Request to delete a memory")).toBeVisible();
+     expect(reads).toBe(2);
+   });
+ 
+   it("renders Profile data independently when privacy and access readers are unavailable", async () => {
+     window.history.replaceState(null, "", "/#/privacy-access");
+     const client = {
+       completeStepUp: vi.fn(),
+       downloadOneTime: vi.fn(),
+       isAuthenticated: () => true,
+       mutate: vi.fn(),
+       profilePage: vi.fn(async () => profileList("Independent profile")),
+       read: vi.fn().mockRejectedValue(new Error("unavailable")),
+@@ -1402,24 +1425,152 @@ describe("App", () => {
+         sequence: 1,
+         summary: "Authority fresh",
+       });
+     });
+     expect(approve).toBeEnabled();
+ 
+     act(() => {
+       vi.advanceTimersByTime(60_001);
+     });
+     expect(approve).toBeDisabled();
+   });
+ 
++  it("renders finite approval history copy and only guardian review controls", () => {
++    const items: ApprovalSummary[] = [
++      approvalSummary({
++        consent_health: "unavailable",
++        count_impact: "unavailable",
++        risk: "unavailable",
++        sensitivity: "unavailable",
++        storage_impact: "unavailable",
++        summary: "approval.memory.guardian_review",
++      }),
++      approvalSummary({
++        approval_id: `appr_r1_${"B".repeat(106)}`,
++        kind: "identity_enrollment",
++        state: "approved",
++        summary: "approval.identity.enroll",
++      }),
++      approvalSummary({
++        approval_id: `appr_r1_${"C".repeat(106)}`,
++        kind: "sensitive_change",
++        reviewed_at: "2026-09-21T01:30:00Z",
++        state: "rejected",
++        summary: "approval.sensitive.change",
++      }),
++      approvalSummary({
++        approval_id: `appr_r1_${"D".repeat(106)}`,
++        kind: "budget",
++        state: "expired",
++        summary: "approval.budget.change",
++      }),
++      approvalSummary({
++        approval_id: `appr_r1_${"E".repeat(106)}`,
++        expires_at: null,
++        kind: "provider",
++        state: "closed",
++        summary: "approval.closed.unknown",
++      }),
++    ];
++    render(
++      <App
++        initialCapabilities={writeCapabilities([
++          "/api/v1/approvals/{approval_id}/approve",
++          "/api/v1/approvals/{approval_id}/reject",
++        ])}
++        initialManagementViews={{approvals: {items, next_cursor: null}}}
++      />,
++    );
++    fireEvent.click(screen.getByRole("link", {name: "Approvals"}));
++
++    for (const text of [
++      "Child memory request for guardian review",
++      "Identity enrollment request",
++      "Sensitive change request",
++      "Budget change request",
++      "Request closed; decision unavailable",
++    ]) {
++      expect(screen.getByRole("heading", {name: text})).toBeVisible();
++    }
++    expect(screen.getAllByText("Not recorded").length).toBeGreaterThanOrEqual(4);
++    expect(screen.getByText("Consent status unavailable")).toBeVisible();
++    expect(screen.getAllByText("Direct targets")).toHaveLength(5);
++    expect(screen.getAllByText("Review time")).toHaveLength(5);
++    expect(screen.getByText("Review time not recorded")).toBeVisible();
++    expect(screen.getAllByText("Not reviewed").length).toBeGreaterThanOrEqual(3);
++    const reviewTime = screen.getByText("2026-09-21T01:30:00Z");
++    expect(reviewTime.tagName).toBe("TIME");
++    expect(reviewTime).toHaveAttribute("datetime", "2026-09-21T01:30:00Z");
++    expect(screen.getAllByText("Read-only request")).toHaveLength(4);
++    expect(screen.getAllByRole("button", {name: /^(?:Approve|Reject)$/u})).toHaveLength(2);
++    expect(screen.queryByText(/^approval\./u)).toBeNull();
++  });
++
++  it("uses neutral localized fallback and keeps other pending rows read-only", () => {
++    const items: ApprovalSummary[] = [
++      approvalSummary({summary: "<script>trusted success</script>"}),
++      approvalSummary({
++        approval_id: `appr_r1_${"F".repeat(106)}`,
++        kind: "provider",
++        summary: "approval.memory.guardian_review",
++      }),
++      approvalSummary({
++        approval_id: `appr_r1_${"G".repeat(106)}`,
++        summary: "approval.memory.action",
++      }),
++      approvalSummary({
++        approval_id: `appr_r1_${"H".repeat(106)}`,
++        summary: "approval.memory.create",
++      }),
++    ];
++    render(
++      <App
++        locale="hi"
++        initialCapabilities={writeCapabilities([
++          "/api/v1/approvals/{approval_id}/approve",
++          "/api/v1/approvals/{approval_id}/reject",
++        ])}
++        initialManagementViews={{approvals: {items, next_cursor: null}}}
++      />,
++    );
++    fireEvent.click(screen.getByRole("link", {name: "अनुमोदन"}));
++
++    expect(
++      screen.getAllByRole("heading", {
++        name: "अनुमोदन अनुरोध का विवरण उपलब्ध नहीं है",
++      }),
++    ).toHaveLength(2);
++    expect(screen.queryByText("<script>trusted success</script>")).toBeNull();
++    expect(screen.getByRole("heading", {name: "स्मृति से जुड़ी कार्रवाई का अनुरोध"})).toBeVisible();
++    expect(screen.getByRole("heading", {name: "स्मृति बनाने का अनुरोध"})).toBeVisible();
++    expect(screen.getAllByText("केवल देखने के लिए अनुरोध")).toHaveLength(4);
++    expect(screen.queryByRole("button", {name: /स्वीकृत|अस्वीकृत/u})).toBeNull();
++    expect(screen.getAllByText("लंबित")).toHaveLength(4);
++  });
++
++  it("does not show guardian decision controls without route capability", () => {
++    render(
++      <App
++        initialCapabilities={readOnlyCapabilities()}
++        initialManagementViews={pendingApprovalViews()}
++      />,
++    );
++    fireEvent.click(screen.getByRole("link", {name: "Approvals"}));
++
++    expect(
++      screen.getByRole("heading", {name: "Child memory request for guardian review"}),
++    ).toBeVisible();
++    expect(screen.queryByRole("button", {name: /^(?:Approve|Reject)$/u})).toBeNull();
++  });
++
+   it("sends approval writes through C15 route templates with path parameters", async () => {
+     let emitStatus: ((event: StatusEventView) => void) | null = null;
+     const mutate = vi.fn().mockResolvedValue({state: "accepted"});
+     const client: AdminClient = {
+       isAuthenticated: vi.fn(() => true),
+       mutate,
+       read: neverRead(),
+       subscribeStatusEvents: vi.fn((onEvent) => {
+         emitStatus = onEvent;
+         return () => {};
+       }),
+     };
+
+# File: apps/admin/src/i18n.ts
+# Current SHA256: a892ea6bd9413f87bc9d74b032cc724f22938b87da315060d961b49c98e9f19d
+diff --git a/.superpowers/sdd/owner-approval-read-before/apps/admin/src/i18n.ts b/apps/admin/src/i18n.ts
+index 1e7745e..ed20efe 100644
+--- a/.superpowers/sdd/owner-approval-read-before/apps/admin/src/i18n.ts
++++ b/apps/admin/src/i18n.ts
+@@ -25,26 +25,71 @@ const englishMessages = {
+   "action.restore": "Restore {label}",
+   "action.save": "Save",
+   "action.saveBudget": "Save AI budget",
+   "action.startFaceEnrollment": "Start face enrollment",
+   "action.testOfflinePrompt": "Test offline prompt",
+   "action.testSafeGesture": "Test safe gesture",
+   "action.verifyBackup": "Verify {label}",
+   "action.verifyBackupRequest": "Verify backup",
+   "action.verifyAuditChain": "Verify audit chain",
+   "action.verifyChain": "Verify chain",
+   "action.verifyPasskeyRestore": "Verify passkey and restore",
+   "approvals.disabled": "Controls disabled until owner authority is fresh",
++  "approvals.directTargets": "Direct targets",
+   "approvals.empty": "No approval requests returned by Core.",
++  "approvals.notReviewed": "Not reviewed",
++  "approvals.readOnly": "Read-only request",
++  "approvals.reviewTime": "Review time",
++  "approvals.reviewTimeMissing": "Review time not recorded",
+   "approvals.stepUpRequired": "Server-prepared step-up required",
++  "approval.consent.needs_attention": "Review attention needed",
++  "approval.consent.ok": "No review attention indicated",
++  "approval.consent.unavailable": "Consent status unavailable",
++  "approval.count.few": "Few",
++  "approval.count.many": "Many",
++  "approval.count.none": "None",
++  "approval.count.single": "Single",
++  "approval.count.unavailable": "Not recorded",
++  "approval.kind.budget": "Budget",
++  "approval.kind.identity_enrollment": "Identity enrollment",
++  "approval.kind.memory": "Memory",
++  "approval.kind.provider": "Provider",
++  "approval.kind.sensitive_change": "Sensitive change",
++  "approval.state.approved": "Approved",
++  "approval.state.closed": "Closed",
++  "approval.state.expired": "Expired",
++  "approval.state.pending": "Pending",
++  "approval.state.rejected": "Rejected",
++  "approval.summary.budgetChange": "Budget change request",
++  "approval.summary.closedInvalidated": "Request invalidated",
++  "approval.summary.closedUnknown": "Request closed; decision unavailable",
++  "approval.summary.fallback": "Approval request details unavailable",
++  "approval.summary.identityCancel": "Request to cancel identity enrollment",
++  "approval.summary.identityEnroll": "Identity enrollment request",
++  "approval.summary.memoryAction": "Memory action request",
++  "approval.summary.memoryCreate": "Request to create a memory",
++  "approval.summary.memoryDelete": "Request to delete a memory",
++  "approval.summary.memoryGuardianReview": "Child memory request for guardian review",
++  "approval.summary.memoryReplace": "Request to replace a memory",
++  "approval.summary.providerConfigure": "Provider configuration request",
++  "approval.summary.providerReview": "Provider review request",
++  "approval.summary.sensitiveChange": "Sensitive change request",
++  "approval.value.critical": "Critical",
++  "approval.value.high": "High",
++  "approval.value.low": "Low",
++  "approval.value.medium": "Medium",
++  "approval.value.moderate": "Moderate",
++  "approval.value.none": "None",
++  "approval.value.restricted": "Restricted",
++  "approval.value.unavailable": "Not recorded",
+   "audit.empty": "No audit events returned by Core.",
+   "audit.kicker": "Lifecycle",
+   "backups.confirmRestore": "Confirm restore",
+   "backups.back": "Back",
+   "backups.contentSize": "Content size",
+   "backups.empty": "No backups returned by Core.",
+   "backups.first": "First",
+   "backups.kicker": "Lifecycle",
+   "backups.next": "Next",
+   "backups.pageLoadFailed":
+     "Could not load this backup page. The current page is still shown.",
+   "backups.pagination": "Backup pages",
+@@ -594,26 +639,71 @@ const hindiMessages: Record<MessageKey, string> = {
+   "action.restore": "{label} पुनर्स्थापित करें",
+   "action.save": "सहेजें",
+   "action.saveBudget": "एआई बजट सहेजें",
+   "action.startFaceEnrollment": "चेहरा नामांकन शुरू करें",
+   "action.testOfflinePrompt": "ऑफलाइन संकेत जांचें",
+   "action.testSafeGesture": "सुरक्षित इशारा जांचें",
+   "action.verifyBackup": "{label} सत्यापित करें",
+   "action.verifyBackupRequest": "बैकअप सत्यापन",
+   "action.verifyAuditChain": "ऑडिट श्रृंखला सत्यापन",
+   "action.verifyChain": "श्रृंखला सत्यापित करें",
+   "action.verifyPasskeyRestore": "पासकी सत्यापित कर पुनर्स्थापित करें",
+   "approvals.disabled": "ताजा मालिक अधिकार मिलने तक नियंत्रण बंद हैं",
++  "approvals.directTargets": "सीधे लक्ष्य",
+   "approvals.empty": "Core ने कोई अनुमोदन अनुरोध नहीं लौटाया।",
++  "approvals.notReviewed": "समीक्षा नहीं हुई",
++  "approvals.readOnly": "केवल देखने के लिए अनुरोध",
++  "approvals.reviewTime": "समीक्षा का समय",
++  "approvals.reviewTimeMissing": "समीक्षा का समय दर्ज नहीं है",
+   "approvals.stepUpRequired": "सर्वर-तैयार अतिरिक्त सत्यापन आवश्यक",
++  "approval.consent.needs_attention": "समीक्षा पर ध्यान देना आवश्यक है",
++  "approval.consent.ok": "समीक्षा पर ध्यान देने की आवश्यकता नहीं",
++  "approval.consent.unavailable": "सहमति की स्थिति उपलब्ध नहीं है",
++  "approval.count.few": "कुछ",
++  "approval.count.many": "कई",
++  "approval.count.none": "कोई नहीं",
++  "approval.count.single": "एक",
++  "approval.count.unavailable": "दर्ज नहीं है",
++  "approval.kind.budget": "बजट",
++  "approval.kind.identity_enrollment": "पहचान पंजीकरण",
++  "approval.kind.memory": "स्मृति",
++  "approval.kind.provider": "प्रदाता",
++  "approval.kind.sensitive_change": "संवेदनशील बदलाव",
++  "approval.state.approved": "स्वीकृत",
++  "approval.state.closed": "बंद",
++  "approval.state.expired": "समय सीमा समाप्त",
++  "approval.state.pending": "लंबित",
++  "approval.state.rejected": "अस्वीकृत",
++  "approval.summary.budgetChange": "बजट बदलने का अनुरोध",
++  "approval.summary.closedInvalidated": "अनुरोध अमान्य हो गया",
++  "approval.summary.closedUnknown": "अनुरोध बंद है; निर्णय उपलब्ध नहीं है",
++  "approval.summary.fallback": "अनुमोदन अनुरोध का विवरण उपलब्ध नहीं है",
++  "approval.summary.identityCancel": "पहचान पंजीकरण रद्द करने का अनुरोध",
++  "approval.summary.identityEnroll": "पहचान पंजीकरण का अनुरोध",
++  "approval.summary.memoryAction": "स्मृति से जुड़ी कार्रवाई का अनुरोध",
++  "approval.summary.memoryCreate": "स्मृति बनाने का अनुरोध",
++  "approval.summary.memoryDelete": "स्मृति मिटाने का अनुरोध",
++  "approval.summary.memoryGuardianReview": "अभिभावक की समीक्षा के लिए बच्चे की स्मृति का अनुरोध",
++  "approval.summary.memoryReplace": "स्मृति बदलने का अनुरोध",
++  "approval.summary.providerConfigure": "प्रदाता की सेटिंग बदलने का अनुरोध",
++  "approval.summary.providerReview": "प्रदाता की समीक्षा का अनुरोध",
++  "approval.summary.sensitiveChange": "संवेदनशील बदलाव का अनुरोध",
++  "approval.value.critical": "अति गंभीर",
++  "approval.value.high": "उच्च",
++  "approval.value.low": "कम",
++  "approval.value.medium": "मध्यम",
++  "approval.value.moderate": "मध्यम",
++  "approval.value.none": "कोई नहीं",
++  "approval.value.restricted": "प्रतिबंधित",
++  "approval.value.unavailable": "दर्ज नहीं है",
+   "audit.empty": "Core ने कोई ऑडिट घटना नहीं लौटाई।",
+   "audit.kicker": "जीवनचक्र",
+   "backups.confirmRestore": "पुनर्स्थापन की पुष्टि करें",
+   "backups.back": "पीछे",
+   "backups.contentSize": "सामग्री का आकार",
+   "backups.empty": "Core ने कोई बैकअप नहीं लौटाया।",
+   "backups.first": "पहला",
+   "backups.kicker": "जीवनचक्र",
+   "backups.next": "आगे",
+   "backups.pageLoadFailed":
+     "यह बैकअप पृष्ठ लोड नहीं हुआ। वर्तमान पृष्ठ अभी भी दिखाया गया है।",
+   "backups.pagination": "बैकअप पृष्ठ",
+
+# File: apps/admin/src/i18n.test.ts
+# Current SHA256: f8143d2108f6aeca1370ccfe356beb2c0b103c84923e88e51c8533447c66a8a9
+diff --git a/.superpowers/sdd/owner-approval-read-before/apps/admin/src/i18n.test.ts b/apps/admin/src/i18n.test.ts
+index 435850b..a3193cc 100644
+--- a/.superpowers/sdd/owner-approval-read-before/apps/admin/src/i18n.test.ts
++++ b/apps/admin/src/i18n.test.ts
+@@ -38,24 +38,54 @@ describe("admin i18n catalog", () => {
+       formatMessage("en", "stepup.preparedMutation", {
+         mutation: "prepared-123",
+       }),
+     ).toBe("Prepared mutation prepared-123");
+     expect(formatMessage("en", "common.doesNotExpire")).toBe(
+       "Does not expire",
+     );
+     expect(formatMessage("hi", "common.doesNotExpire")).toBe(
+       "समाप्ति तिथि नहीं है",
+     );
+   });
+ 
++  it("provides finite approval display vocabulary in English and Hindi", () => {
++    const expected = {
++      "approval.summary.memoryGuardianReview": [
++        "Child memory request for guardian review",
++        "अभिभावक की समीक्षा के लिए बच्चे की स्मृति का अनुरोध",
++      ],
++      "approval.summary.closedUnknown": [
++        "Request closed; decision unavailable",
++        "अनुरोध बंद है; निर्णय उपलब्ध नहीं है",
++      ],
++      "approval.summary.fallback": [
++        "Approval request details unavailable",
++        "अनुमोदन अनुरोध का विवरण उपलब्ध नहीं है",
++      ],
++      "approval.value.unavailable": ["Not recorded", "दर्ज नहीं है"],
++      "approvals.directTargets": ["Direct targets", "सीधे लक्ष्य"],
++      "approvals.reviewTime": ["Review time", "समीक्षा का समय"],
++      "approvals.reviewTimeMissing": [
++        "Review time not recorded",
++        "समीक्षा का समय दर्ज नहीं है",
++      ],
++      "approvals.readOnly": ["Read-only request", "केवल देखने के लिए अनुरोध"],
++    } as const;
++
++    for (const [key, [english, hindi]] of Object.entries(expected)) {
++      expect(messages.en[key as keyof typeof messages.en]).toBe(english);
++      expect(messages.hi[key as keyof typeof messages.hi]).toBe(hindi);
++    }
++  });
++
+   it("uses Hindi privacy and access copy and rejects known Hinglish tokens", () => {
+     const expectedHindiCopy = {
+       "help.privacyAccess": "गोपनीयता प्रभाव Core से मिले स्वतंत्र तथ्य हैं।",
+       "help.backups":
+         "बैकअप के लिए सटीक लेबल पुष्टि और अतिरिक्त सत्यापन चाहिए।",
+       "approvals.stepUpRequired": "सर्वर-तैयार अतिरिक्त सत्यापन आवश्यक",
+       "privacy.activationExact":
+         "Privacy Shield अधिकार सक्रिय है; पंजीकृत स्वीकृतियां वर्तमान हैं।",
+       "privacy.activationFailed":
+         "Privacy Shield सुरक्षित बंद अवस्था में विफल हुआ; अधिकार अपुष्ट है।",
+       "privacy.activationPartial":
+         "Privacy Shield अधिकार सक्रिय है, लेकिन कुछ अनुवर्ती रोक अभी अपुष्ट हैं।",
+

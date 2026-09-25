@@ -1,0 +1,18 @@
+[
+  {
+    "path": "apps/core/src/tuntun_core/services/providers/review.py",
+    "sha256": "037c54707148269ec4148072fdfab1f15f7447fce3a2e1da9fca27264b4d22b2"
+  },
+  {
+    "path": "apps/core/src/tuntun_core/services/budget/catalog_assessment.py",
+    "sha256": "9a509bbcbc30943bae040576b48029772d3e31d185ad4da619566ad4c231b637"
+  },
+  {
+    "path": "tests/unit/providers/test_owner_review_assessment.py",
+    "sha256": "a43f9eb13c312d601949b0d0e339e67b6006f12ec8adfb6025fef8a47fb2c7b6"
+  },
+  {
+    "path": "tests/unit/budget/test_catalog_assessment.py",
+    "sha256": "5905ecd5064435014a30445e6d808cfced347a43bb8267fd18f73fd15d951d42"
+  }
+]

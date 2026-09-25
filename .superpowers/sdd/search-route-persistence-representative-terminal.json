@@ -1,0 +1,26 @@
+{
+  "nodes": [
+    "tests/integration/search/test_search_route_persistence.py::test_route_persistence_capture_representative_unsent",
+    "tests/integration/search/test_search_route_persistence.py::test_route_attempt_survives_read_reopen_and_drives_real_consume",
+    "tests/integration/search/test_search_route_persistence.py::test_persist_rejects_route_budget_attempt_mismatch",
+    "tests/integration/search/test_search_route_persistence.py::test_consume_rejects_invalid_time_before_real_mutation"
+  ],
+  "source": "7250a54e677acbcb438a961169e86e8916f08e18c897fe4ccb8a51c1ae4a3e72",
+  "probe": "491276865c3a265e1459c2709a11a1bb1dc695163a309ceaf9890d0c0b0c3ef1",
+  "raw": [
+    {
+      "chunk_id": "54dc1e",
+      "wall_time_seconds": 1.001600083,
+      "session_id": 51675,
+      "original_token_count": 0,
+      "output": ""
+    },
+    {
+      "chunk_id": "447473",
+      "wall_time_seconds": 0.00000775,
+      "exit_code": 0,
+      "original_token_count": 205,
+      "output": ".....                                                                    [100%]\n=============================== warnings summary ===============================\n.venv/lib/python3.12/site-packages/langgraph/checkpoint/base/__init__.py:17\n  /Users/smishra9/Applications/funProj/Projec_TunTun/Project_TunTun/.worktrees/live-cloud-production-composition/.venv/lib/python3.12/site-packages/langgraph/checkpoint/base/__init__.py:17: LangChainPendingDeprecationWarning: The default value of `allowed_objects` will change in a future version. Pass an explicit value (e.g., allowed_objects='messages' or allowed_objects='core') to suppress this warning.\n    from langgraph.checkpoint.serde.jsonplus import JsonPlusSerializer\n\n-- Docs: https://docs.pytest.org/en/stable/how-to/capture-warnings.html\n5 passed, 1 warning in 6.19s\n"
+    }
+  ]
+}

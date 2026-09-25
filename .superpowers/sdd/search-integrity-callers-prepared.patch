@@ -1,0 +1,979 @@
+*** Begin Patch
+*** Update File: tests/integration/data_lifecycle/test_profile_search_integrity.py
+@@
+-from datetime import timedelta
+-from typing import Any
++from contextlib import asynccontextmanager
++from datetime import timedelta
++from types import SimpleNamespace
++from typing import Any, Literal
+@@
+-from tuntun_core.services.data_lifecycle.deletion import ManagedBackupReconciliationPending
++from tuntun_core.services.data_lifecycle.deletion import ManagedBackupReconciliationPending
++from tuntun_core.services.search.route_authorization import SqlSearchRouteAuthorizations
+@@
+-from tests.integration.search.test_search_receipts import _draft, _settled_route, _store
++from tests.fixtures.search_status_owned import _cursor
++from tests.integration.search.test_search_receipts import _draft, _store
++from tests.integration.search.test_search_status_receipt_signing import (
++    _assert_bound,
++    _outcome,
++    _prepare,
++    _record,
++)
++from tests.integration.search.test_search_status_validation_transitions import (
++    _accounting,
++    _advance_accounting,
++    _attempt,
++    _enter_first,
++    _lifetime,
++    _route,
++    _validation_sources,
++)
+@@
+-async def _settled_receipt(
+-    *,
+-    async_uow_factory: Any,
+-    route_clock: Any,
+-    catalog: Any,
+-    provider_reviews: Any,
+-    budget_evidence: Any,
+-) -> tuple[Any, Any, Any, Any]:
+-    route, ledger = await _settled_route(
+-        async_uow_factory=async_uow_factory,
+-        route_clock=route_clock,
+-        catalog=catalog,
+-        provider_reviews=provider_reviews,
+-        budget_evidence=budget_evidence,
+-    )
+-    assert ledger is not None
+-    store = _store(async_uow_factory, route_clock, budget_evidence)
+-    receipt = await store.record(_draft(route))
+-    return route, ledger, receipt, store
+-
+-
++@asynccontextmanager
++async def _source_chain(
++    *,
++    async_uow_factory: Any,
++    route_clock: Any,
++    catalog: Any,
++    budget_evidence: Any,
++    stage: Literal["unconsumed", "settled", "receipt"] = "receipt",
++):
++    """Bounded repository evidence, not policy/identity/provider permission proof."""
++    assert stage in {"unconsumed", "settled", "receipt"}
++    # This is the SAME native factory, not a facade or a second authority stack.
++    # Enter and retain the real body in the calling test task through every write.
++    database = SimpleNamespace(factory=async_uow_factory)
++    async with _lifetime(database, route_clock, catalog, budget_evidence) as owner:
++        route, claim = await _route(database, owner, consume=False)
++        assert claim is None
++        assert owner.record.phase == "ANSWERING" and owner.record.plan is None
++        owner.handoff.check(owner.record)
++        originals = []
++
++        def original_factory():
++            original = async_uow_factory()
++            originals.append(original)
++            owner.originals.append(original)
++            return original
++
++        store = _store(
++            original_factory, route_clock, budget_evidence,
++            status=owner.status, status_repository=owner.repository,
++        )
++        assert await store.load_for_turn(route.turn_id) is None
++        ledger = receipt = None
++        if stage == "unconsumed":
++            proof = await _accounting(database, owner, route)
++            assert proof.reservation_state == "reserved"
++            assert proof.transport_phase == "not_claimed"
++            assert proof.provider_call_id is None and proof.cost_ledger_id is None
++        else:
++            first = await _enter_first(database, owner)
++            fence = _cursor(owner)[:2]
++            assert fence == (first._key, first._expected_revision + 1)
++            original = async_uow_factory()
++            owner.originals.append(original)
++            async with original:
++                persisted, claim = await SqlSearchRouteAuthorizations().consume_for_adapter_in_uow(
++                    original, route.route_authorization_id, route_clock.now(),
++                )
++                assert persisted == route
++                await original.commit()
++            assert original.transaction_outcome.state == "committed"
++            assert original.transaction_outcome.exit_complete
++            await _advance_accounting(database, owner, route, claim)
++            sources = await _validation_sources(database, owner, route)
++            proof = await _accounting(database, owner, route)
++            assert proof.cost_ledger_id == sources.cost_ledger_id
++            assert proof.provider_call_id == sources.provider_call_id
++            assert proof.cost_ledger_id is not None
++            # This presentation-only tuple member derives from authentic finance.
++            ledger = SimpleNamespace(
++                id=proof.cost_ledger_id, charged_micros_sgd=proof.charged_micros_sgd,
++            )
++            assert _cursor(owner)[:2] == fence
++            if stage == "receipt":
++                validation = owner.handoff.status_mutation(
++                    owner.record, event="validation_entered", sources=sources,
++                )
++                assert (validation._key, validation._expected_revision) == fence
++                await _attempt(
++                    database, owner, validation, phase="validating", validation=True,
++                )
++                route_clock.advance(timedelta(seconds=1))
++                draft = _draft(route)
++                permit, prepared = await _prepare(owner, store, draft, sources, originals)
++                receipt = await _record(store, owner, draft, permit)
++                _outcome(owner, originals, permit, "committed")
++                await _assert_bound(database, owner, permit, prepared, receipt)
++                assert receipt.budget_settlement_ids == (ledger.id,)
++                assert receipt.actual_cost_micro_sgd == ledger.charged_micros_sgd
++            else:
++                assert await store.load_for_turn(route.turn_id) is None
++                assert _cursor(owner)[2:5] == ("first_pass", False, False)
++        # Callers may now deliberately corrupt immutable sources. No further
++        # positive status mutation is performed; exit only drains native/lifetime
++        # resources. That is not D completion, retirement or a replacement permit.
++        assert owner.record.cleanup is None and owner.record.status.attempt is None
++        assert all(original.transaction_outcome.exit_complete for original in owner.originals)
++        yield route, ledger, receipt, store
++
++
+@@
+-            "cost_ledger": "SELECT * FROM cost_ledger ORDER BY id",
++            "cost_ledger": "SELECT * FROM cost_ledger ORDER BY id",
++            "search_status_coverage": "SELECT * FROM search_status_coverage ORDER BY singleton",
++            "search_status_household": "SELECT * FROM search_status_household ORDER BY household_id",
++            "search_status_current": "SELECT * FROM search_status_current ORDER BY household_id",
++            "search_status_route_index": (
++                "SELECT * FROM search_status_route_index ORDER BY route_authorization_id"
++            ),
+@@
+-    assert all(rows == () for rows in before.values())
++    assert all(
++        before[name] == ()
++        for name in (
++            "runtime_settings", "consume_markers", "provider_calls",
++            "budget_reservations", "cost_ledger",
++            "search_status_household", "search_status_current", "search_status_route_index",
++        )
++    )
++    # Schema creation supplies this real incomplete singleton, not a source graph
++    # or successful installation. Preserve it exactly across the read-only check.
++    assert len(before["search_status_coverage"]) == 1
++    assert dict(before["search_status_coverage"][0]) == {
++        "singleton": 1,
++        "projection_version": 1,
++        "writer_protocol_version": 1,
++        "state": "incomplete",
++        "admission_baseline": 0,
++        "installed_route_count": None,
++        "installed_receipt_count": None,
++    }
+@@
+-@pytest.mark.asyncio
+-async def test_genuine_target_settled_graph_is_retained_evidence(
+-    async_uow_factory: Any,
+-    route_database: Any,
+-    route_clock: Any,
+-    catalog: Any,
+-    provider_reviews: Any,
+-    budget_evidence: Any,
+-) -> None:
+-    route, _ledger, _receipt, _store_instance = await _settled_receipt(
+-        async_uow_factory=async_uow_factory,
+-        route_clock=route_clock,
+-        catalog=catalog,
+-        provider_reviews=provider_reviews,
+-        budget_evidence=budget_evidence,
+-    )
+-
+-    await _assert_pending_without_mutation(
+-        async_uow_factory=async_uow_factory,
+-        route_database=route_database,
+-        profile_id=route.subject_id,
+-        reason="profile_search_evidence_retained",
+-    )
+-
+-
+-@pytest.mark.asyncio
+-@pytest.mark.parametrize("remove_marker", [False, True])
+-async def test_target_route_without_receipt_is_found_independently(
+-    remove_marker: bool,
+-    async_uow_factory: Any,
+-    route_database: Any,
+-    route_clock: Any,
+-    catalog: Any,
+-    provider_reviews: Any,
+-    budget_evidence: Any,
+-) -> None:
+-    route, ledger = await _settled_route(
+-        async_uow_factory=async_uow_factory,
+-        route_clock=route_clock,
+-        catalog=catalog,
+-        provider_reviews=provider_reviews,
+-        budget_evidence=budget_evidence,
+-    )
+-    assert ledger is not None
+-    if remove_marker:
+-        await _delete_marker(async_uow_factory, route)
+-
+-    await _assert_pending_without_mutation(
+-        async_uow_factory=async_uow_factory,
+-        route_database=route_database,
+-        profile_id=route.subject_id,
+-        reason=(
+-            "profile_search_receipt_integrity"
+-            if remove_marker
+-            else "profile_search_evidence_retained"
+-        ),
+-    )
+-
+-
+-@pytest.mark.asyncio
+-async def test_valid_receipt_without_route_or_marker_is_orphan_unassignable(
+-    async_uow_factory: Any,
+-    route_database: Any,
+-    route_clock: Any,
+-    catalog: Any,
+-    provider_reviews: Any,
+-    budget_evidence: Any,
+-) -> None:
+-    route, _ledger, _receipt, _store_instance = await _settled_receipt(
+-        async_uow_factory=async_uow_factory,
+-        route_clock=route_clock,
+-        catalog=catalog,
+-        provider_reviews=provider_reviews,
+-        budget_evidence=budget_evidence,
+-    )
+-    await _delete_route(async_uow_factory, route)
+-    await _delete_marker(async_uow_factory, route)
+-    assert route.subject_id != UNRELATED_PROFILE_ID
+-
+-    await _assert_pending_without_mutation(
+-        async_uow_factory=async_uow_factory,
+-        route_database=route_database,
+-        profile_id=UNRELATED_PROFILE_ID,
+-        reason="profile_search_receipt_orphan_unassignable",
+-    )
+-
+-
+-@pytest.mark.asyncio
+-@pytest.mark.parametrize("corruption", ["malformed", "wrong_key"])
+-async def test_malformed_or_wrong_key_receipt_is_integrity_failure(
+-    corruption: str,
+-    async_uow_factory: Any,
+-    route_database: Any,
+-    route_clock: Any,
+-    catalog: Any,
+-    provider_reviews: Any,
+-    budget_evidence: Any,
+-) -> None:
+-    route, _ledger, _receipt, store = await _settled_receipt(
+-        async_uow_factory=async_uow_factory,
+-        route_clock=route_clock,
+-        catalog=catalog,
+-        provider_reviews=provider_reviews,
+-        budget_evidence=budget_evidence,
+-    )
+-    receipt_key = store.key_for_turn(route.turn_id)
+-    if corruption == "malformed":
+-        await _mutate_one(
+-            async_uow_factory,
+-            "UPDATE runtime_settings SET value_json=? WHERE key=?",
+-            ("{}", receipt_key),
+-        )
+-    else:
+-        await _mutate_one(
+-            async_uow_factory,
+-            "UPDATE runtime_settings SET key=? WHERE key=?",
+-            (store.key_for_turn(uuid4()), receipt_key),
+-        )
+-    assert route.subject_id != UNRELATED_PROFILE_ID
+-
+-    await _assert_pending_without_mutation(
+-        async_uow_factory=async_uow_factory,
+-        route_database=route_database,
+-        profile_id=UNRELATED_PROFILE_ID,
+-        reason="profile_search_receipt_integrity",
+-    )
+-
+-
+-@pytest.mark.asyncio
+-async def test_valid_shaped_receipt_with_mixed_genuine_routes_is_integrity_failure(
+-    async_uow_factory: Any,
+-    route_database: Any,
+-    route_clock: Any,
+-    catalog: Any,
+-    provider_reviews: Any,
+-    budget_evidence: Any,
+-) -> None:
+-    first, first_ledger, first_receipt, first_store = await _settled_receipt(
+-        async_uow_factory=async_uow_factory,
+-        route_clock=route_clock,
+-        catalog=catalog,
+-        provider_reviews=provider_reviews,
+-        budget_evidence=budget_evidence,
+-    )
+-    second, second_ledger, _second_receipt, _second_store = await _settled_receipt(
+-        async_uow_factory=async_uow_factory,
+-        route_clock=route_clock,
+-        catalog=catalog,
+-        provider_reviews=provider_reviews,
+-        budget_evidence=budget_evidence,
+-    )
+-    assert first.subject_id != second.subject_id
+-    assert first.household_id != second.household_id
+-    assert first.turn_id != second.turn_id
+-    mixed_values = first_receipt.model_dump(mode="python")
+-    mixed_values.update(
+-        {
+-            "route_authorization_ids": (
+-                first.route_authorization_id,
+-                second.route_authorization_id,
+-            ),
+-            "budget_reservation_ids": (
+-                first.budget_reservation_id,
+-                second.budget_reservation_id,
+-            ),
+-            "budget_settlement_ids": (first_ledger.id, second_ledger.id),
+-            "mode": "experimental_multi_pass",
+-            "pass_count": 2,
+-        }
+-    )
+-    mixed_receipt = type(first_receipt).model_validate(mixed_values)
+-    await _mutate_one(
+-        async_uow_factory,
+-        "UPDATE runtime_settings SET value_json=? WHERE key=?",
+-        (
+-            canonical_bytes(mixed_receipt).decode("utf-8"),
+-            first_store.key_for_turn(first.turn_id),
+-        ),
+-    )
+-    assert UNRELATED_PROFILE_ID not in {first.subject_id, second.subject_id}
+-
+-    await _assert_pending_without_mutation(
+-        async_uow_factory=async_uow_factory,
+-        route_database=route_database,
+-        profile_id=UNRELATED_PROFILE_ID,
+-        reason="profile_search_receipt_integrity",
+-    )
+-
+-
+-@pytest.mark.asyncio
+-@pytest.mark.parametrize("marker_corruption", ["missing", "wrong_expiry"])
+-async def test_receipt_referenced_route_requires_exact_marker(
+-    marker_corruption: str,
+-    async_uow_factory: Any,
+-    route_database: Any,
+-    route_clock: Any,
+-    catalog: Any,
+-    provider_reviews: Any,
+-    budget_evidence: Any,
+-) -> None:
+-    route, _ledger, _receipt, _store_instance = await _settled_receipt(
+-        async_uow_factory=async_uow_factory,
+-        route_clock=route_clock,
+-        catalog=catalog,
+-        provider_reviews=provider_reviews,
+-        budget_evidence=budget_evidence,
+-    )
+-    if marker_corruption == "missing":
+-        await _delete_marker(async_uow_factory, route)
+-    else:
+-        await _mutate_one(
+-            async_uow_factory,
+-            "UPDATE idempotency_receipts SET expires_at=? "
+-            "WHERE operation='search.route.consume' AND scope=? AND idempotency_key=?",
+-            (
+-                utc_storage(route.expires_at + timedelta(seconds=1)),
+-                str(route.route_authorization_id),
+-                str(route.attempt_id),
+-            ),
+-        )
+-    assert route.subject_id != UNRELATED_PROFILE_ID
+-
+-    await _assert_pending_without_mutation(
+-        async_uow_factory=async_uow_factory,
+-        route_database=route_database,
+-        profile_id=UNRELATED_PROFILE_ID,
+-        reason="profile_search_receipt_integrity",
+-    )
+-
+-
+-@pytest.mark.asyncio
+-@pytest.mark.parametrize("expired", [False, True])
+-async def test_orphan_consume_marker_is_unassignable_regardless_of_expiry(
+-    expired: bool,
+-    async_uow_factory: Any,
+-    route_database: Any,
+-    route_clock: Any,
+-    catalog: Any,
+-    provider_reviews: Any,
+-    budget_evidence: Any,
+-) -> None:
+-    route, _ledger, _receipt, store = await _settled_receipt(
+-        async_uow_factory=async_uow_factory,
+-        route_clock=route_clock,
+-        catalog=catalog,
+-        provider_reviews=provider_reviews,
+-        budget_evidence=budget_evidence,
+-    )
+-    await _delete_route(async_uow_factory, route)
+-    await _delete_receipt(async_uow_factory, store, route)
+-    if expired:
+-        await _mutate_one(
+-            async_uow_factory,
+-            "UPDATE idempotency_receipts SET expires_at=? "
+-            "WHERE operation='search.route.consume' AND scope=? AND idempotency_key=?",
+-            (
+-                utc_storage(route_clock.now() - timedelta(seconds=1)),
+-                str(route.route_authorization_id),
+-                str(route.attempt_id),
+-            ),
+-        )
+-    assert route.subject_id != UNRELATED_PROFILE_ID
+-
+-    await _assert_pending_without_mutation(
+-        async_uow_factory=async_uow_factory,
+-        route_database=route_database,
+-        profile_id=UNRELATED_PROFILE_ID,
+-        reason="profile_search_consumption_orphan_unassignable",
+-    )
+-
+-
+-@pytest.mark.asyncio
+-async def test_complete_unrelated_graph_passes_and_preserves_exact_source_bytes(
+-    async_uow_factory: Any,
+-    route_database: Any,
+-    route_clock: Any,
+-    catalog: Any,
+-    provider_reviews: Any,
+-    budget_evidence: Any,
+-) -> None:
+-    route, _ledger, _receipt, _store_instance = await _settled_receipt(
+-        async_uow_factory=async_uow_factory,
+-        route_clock=route_clock,
+-        catalog=catalog,
+-        provider_reviews=provider_reviews,
+-        budget_evidence=budget_evidence,
+-    )
+-    assert route.subject_id != UNRELATED_PROFILE_ID
+-    before = await _source_snapshot(async_uow_factory)
+-    assert all(before[name] for name in before)
+-
+-    await _require_integrity_with_read_only_trace(
+-        async_uow_factory=async_uow_factory,
+-        route_database=route_database,
+-        profile_id=UNRELATED_PROFILE_ID,
+-    )
+-
+-    assert await _source_snapshot(async_uow_factory) == before
+-
+-
+-@pytest.mark.asyncio
+-@pytest.mark.parametrize("call_mismatch", (False, True))
+-async def test_bound_search_call_without_marker_or_receipt_still_requires_integrity(
+-    async_uow_factory: Any,
+-    route_database: Any,
+-    route_clock: Any,
+-    catalog: Any,
+-    provider_reviews: Any,
+-    budget_evidence: Any,
+-    call_mismatch: bool,
+-) -> None:
+-    route, _ledger, _receipt, store = await _settled_receipt(
+-        async_uow_factory=async_uow_factory,
+-        route_clock=route_clock,
+-        catalog=catalog,
+-        provider_reviews=provider_reviews,
+-        budget_evidence=budget_evidence,
+-    )
+-    await _delete_marker(async_uow_factory, route)
+-    await _delete_receipt(async_uow_factory, store, route)
+-    if call_mismatch:
+-        values = route.model_dump(mode="python")
+-        values["request_id"] = uuid4()
+-        mismatched_route = type(route).model_validate(values)
+-        await _mutate_one(
+-            async_uow_factory,
+-            "UPDATE runtime_settings SET value_json=? WHERE key=?",
+-            (canonical_bytes(mismatched_route).decode(), _route_key(route)),
+-        )
+-    await _assert_pending_without_mutation(
+-        async_uow_factory=async_uow_factory,
+-        route_database=route_database,
+-        profile_id=UNRELATED_PROFILE_ID,
+-        reason="profile_search_receipt_integrity",
+-    )
+-
+-
+-@pytest.mark.asyncio
+-@pytest.mark.parametrize("target_profile", (True, False))
+-async def test_genuine_unconsumed_route_is_retained_only_for_its_target(
+-    async_uow_factory: Any,
+-    route_database: Any,
+-    route_clock: Any,
+-    catalog: Any,
+-    provider_reviews: Any,
+-    budget_evidence: Any,
+-    target_profile: bool,
+-) -> None:
+-    from tuntun_contracts.budget import BudgetReservationRequest, WebSearchUsageUnits
+-    from tuntun_contracts.search import SearchRouteAuthorization
+-    from tuntun_core.services.budget.guard import BudgetGuard
+-    from tuntun_core.services.budget.month import singapore_month_key
+-    from tuntun_core.services.search.route_authorization import SqlSearchRouteAuthorizations
+-
+-    from tests.integration.search.test_search_route_persistence import route as route_fixture
+-
+-    now = route_clock.now()
+-    request_id, attempt_id, household_id, turn_id = (uuid4() for _ in range(4))
+-    guard = BudgetGuard(
+-        async_uow_factory,
+-        route_clock,
+-        catalog,
+-        provider_reviews,
+-        budget_evidence,
+-        hard_limit=150_000_000,
+-        soft_limit=100_000_000,
+-    )
+-    reservation = await guard.reserve(
+-        BudgetReservationRequest(
+-            household_id=household_id,
+-            turn_id=turn_id,
+-            request_id=request_id,
+-            attempt_id=attempt_id,
+-            provider="openai",
+-            model="gpt-5.6-sol",
+-            category="web_search",
+-            usage_ceiling=WebSearchUsageUnits(
+-                category="web_search",
+-                input_tokens=2_000,
+-                output_tokens=1_000,
+-                web_search_calls=1,
+-            ),
+-            month_key=singapore_month_key(now),
+-        )
+-    )
+-    assert reservation.outcome in {"allow", "allow_soft_warning"}
+-    values = route_fixture().model_dump(mode="python")
+-    values.update(
+-        {
+-            "route_authorization_id": uuid4(),
+-            "request_id": request_id,
+-            "attempt_id": attempt_id,
+-            "household_id": household_id,
+-            "subject_id": uuid4(),
+-            "session_id": uuid4(),
+-            "turn_id": turn_id,
+-            "consent_receipt_id": uuid4(),
+-            "budget_reservation_id": reservation.reservation_id,
+-            "idempotency_key": uuid4(),
+-            "pricing_version": reservation.pricing_version,
+-            "issued_at": now,
+-            "expires_at": now + timedelta(seconds=30),
+-        }
+-    )
+-    route = SearchRouteAuthorization.model_validate(values)
+-    async with async_uow_factory() as uow:
+-        await SqlSearchRouteAuthorizations().persist_issued_in_uow(uow, route)
+-        await uow.commit()
+-
+-    before = await _source_snapshot(async_uow_factory)
+-    assert len(before["runtime_settings"]) == 1
+-    assert len(before["budget_reservations"]) == 1
+-    assert dict(before["budget_reservations"][0])["state"] == "reserved"
+-    assert before["consume_markers"] == ()
+-    assert before["provider_calls"] == ()
+-    assert before["cost_ledger"] == ()
+-    assert route.subject_id != UNRELATED_PROFILE_ID
+-    if target_profile:
+-        await _assert_pending_without_mutation(
+-            async_uow_factory=async_uow_factory,
+-            route_database=route_database,
+-            profile_id=route.subject_id,
+-            reason="profile_search_evidence_retained",
+-        )
+-    else:
+-        await _require_integrity_with_read_only_trace(
+-            async_uow_factory=async_uow_factory,
+-            route_database=route_database,
+-            profile_id=UNRELATED_PROFILE_ID,
+-        )
+-    assert await _source_snapshot(async_uow_factory) == before
++@pytest.mark.asyncio
++async def test_genuine_target_settled_graph_is_retained_evidence(
++    async_uow_factory: Any,
++    route_database: Any,
++    route_clock: Any,
++    catalog: Any,
++    provider_reviews: Any,
++    budget_evidence: Any,
++) -> None:
++    async with _source_chain(
++        async_uow_factory=async_uow_factory,
++        route_clock=route_clock,
++        catalog=catalog,
++        budget_evidence=budget_evidence,
++    ) as (route, _ledger, _receipt, _store_instance):
++        await _assert_pending_without_mutation(
++            async_uow_factory=async_uow_factory,
++            route_database=route_database,
++            profile_id=route.subject_id,
++            reason="profile_search_evidence_retained",
++        )
++
++
++@pytest.mark.asyncio
++@pytest.mark.parametrize("remove_marker", [False, True])
++async def test_target_route_without_receipt_is_found_independently(
++    remove_marker: bool,
++    async_uow_factory: Any,
++    route_database: Any,
++    route_clock: Any,
++    catalog: Any,
++    provider_reviews: Any,
++    budget_evidence: Any,
++) -> None:
++    async with _source_chain(
++        async_uow_factory=async_uow_factory,
++        route_clock=route_clock,
++        catalog=catalog,
++        budget_evidence=budget_evidence,
++        stage="settled",
++    ) as (route, ledger, receipt, store):
++        assert ledger is not None
++        assert receipt is None
++        assert await store.load_for_turn(route.turn_id) is None
++        if remove_marker:
++            await _delete_marker(async_uow_factory, route)
++
++        await _assert_pending_without_mutation(
++            async_uow_factory=async_uow_factory,
++            route_database=route_database,
++            profile_id=route.subject_id,
++            reason=(
++                "profile_search_receipt_integrity"
++                if remove_marker
++                else "profile_search_evidence_retained"
++            ),
++        )
++
++
++@pytest.mark.asyncio
++async def test_valid_receipt_without_route_or_marker_is_orphan_unassignable(
++    async_uow_factory: Any,
++    route_database: Any,
++    route_clock: Any,
++    catalog: Any,
++    provider_reviews: Any,
++    budget_evidence: Any,
++) -> None:
++    async with _source_chain(
++        async_uow_factory=async_uow_factory,
++        route_clock=route_clock,
++        catalog=catalog,
++        budget_evidence=budget_evidence,
++    ) as (route, _ledger, _receipt, _store_instance):
++        await _delete_route(async_uow_factory, route)
++        await _delete_marker(async_uow_factory, route)
++        assert route.subject_id != UNRELATED_PROFILE_ID
++
++        await _assert_pending_without_mutation(
++            async_uow_factory=async_uow_factory,
++            route_database=route_database,
++            profile_id=UNRELATED_PROFILE_ID,
++            reason="profile_search_receipt_orphan_unassignable",
++        )
++
++
++@pytest.mark.asyncio
++@pytest.mark.parametrize("corruption", ["malformed", "wrong_key"])
++async def test_malformed_or_wrong_key_receipt_is_integrity_failure(
++    corruption: str,
++    async_uow_factory: Any,
++    route_database: Any,
++    route_clock: Any,
++    catalog: Any,
++    provider_reviews: Any,
++    budget_evidence: Any,
++) -> None:
++    async with _source_chain(
++        async_uow_factory=async_uow_factory,
++        route_clock=route_clock,
++        catalog=catalog,
++        budget_evidence=budget_evidence,
++    ) as (route, _ledger, _receipt, store):
++        receipt_key = store.key_for_turn(route.turn_id)
++        if corruption == "malformed":
++            await _mutate_one(
++                async_uow_factory,
++                "UPDATE runtime_settings SET value_json=? WHERE key=?",
++                ("{}", receipt_key),
++            )
++        else:
++            await _mutate_one(
++                async_uow_factory,
++                "UPDATE runtime_settings SET key=? WHERE key=?",
++                (store.key_for_turn(uuid4()), receipt_key),
++            )
++        assert route.subject_id != UNRELATED_PROFILE_ID
++
++        await _assert_pending_without_mutation(
++            async_uow_factory=async_uow_factory,
++            route_database=route_database,
++            profile_id=UNRELATED_PROFILE_ID,
++            reason="profile_search_receipt_integrity",
++        )
++
++
++@pytest.mark.asyncio
++async def test_valid_shaped_receipt_with_mixed_genuine_routes_is_integrity_failure(
++    async_uow_factory: Any,
++    route_database: Any,
++    route_clock: Any,
++    catalog: Any,
++    provider_reviews: Any,
++    budget_evidence: Any,
++) -> None:
++    async with _source_chain(
++        async_uow_factory=async_uow_factory,
++        route_clock=route_clock,
++        catalog=catalog,
++        budget_evidence=budget_evidence,
++    ) as (first, first_ledger, first_receipt, first_store):
++        async with _source_chain(
++            async_uow_factory=async_uow_factory,
++            route_clock=route_clock,
++            catalog=catalog,
++            budget_evidence=budget_evidence,
++        ) as (second, second_ledger, _second_receipt, _second_store):
++            assert first.subject_id != second.subject_id
++            assert first.household_id != second.household_id
++            assert first.turn_id != second.turn_id
++            mixed_values = first_receipt.model_dump(mode="python")
++            mixed_values.update(
++                {
++                    "route_authorization_ids": (
++                        first.route_authorization_id,
++                        second.route_authorization_id,
++                    ),
++                    "budget_reservation_ids": (
++                        first.budget_reservation_id,
++                        second.budget_reservation_id,
++                    ),
++                    "budget_settlement_ids": (first_ledger.id, second_ledger.id),
++                    "mode": "experimental_multi_pass",
++                    "pass_count": 2,
++                }
++            )
++            mixed_receipt = type(first_receipt).model_validate(mixed_values)
++            await _mutate_one(
++                async_uow_factory,
++                "UPDATE runtime_settings SET value_json=? WHERE key=?",
++                (
++                    canonical_bytes(mixed_receipt).decode("utf-8"),
++                    first_store.key_for_turn(first.turn_id),
++                ),
++            )
++            assert UNRELATED_PROFILE_ID not in {first.subject_id, second.subject_id}
++
++            await _assert_pending_without_mutation(
++                async_uow_factory=async_uow_factory,
++                route_database=route_database,
++                profile_id=UNRELATED_PROFILE_ID,
++                reason="profile_search_receipt_integrity",
++            )
++
++
++@pytest.mark.asyncio
++@pytest.mark.parametrize("marker_corruption", ["missing", "wrong_expiry"])
++async def test_receipt_referenced_route_requires_exact_marker(
++    marker_corruption: str,
++    async_uow_factory: Any,
++    route_database: Any,
++    route_clock: Any,
++    catalog: Any,
++    provider_reviews: Any,
++    budget_evidence: Any,
++) -> None:
++    async with _source_chain(
++        async_uow_factory=async_uow_factory,
++        route_clock=route_clock,
++        catalog=catalog,
++        budget_evidence=budget_evidence,
++    ) as (route, _ledger, _receipt, _store_instance):
++        if marker_corruption == "missing":
++            await _delete_marker(async_uow_factory, route)
++        else:
++            await _mutate_one(
++                async_uow_factory,
++                "UPDATE idempotency_receipts SET expires_at=? "
++                "WHERE operation='search.route.consume' AND scope=? AND idempotency_key=?",
++                (
++                    utc_storage(route.expires_at + timedelta(seconds=1)),
++                    str(route.route_authorization_id),
++                    str(route.attempt_id),
++                ),
++            )
++        assert route.subject_id != UNRELATED_PROFILE_ID
++
++        await _assert_pending_without_mutation(
++            async_uow_factory=async_uow_factory,
++            route_database=route_database,
++            profile_id=UNRELATED_PROFILE_ID,
++            reason="profile_search_receipt_integrity",
++        )
++
++
++@pytest.mark.asyncio
++@pytest.mark.parametrize("expired", [False, True])
++async def test_orphan_consume_marker_is_unassignable_regardless_of_expiry(
++    expired: bool,
++    async_uow_factory: Any,
++    route_database: Any,
++    route_clock: Any,
++    catalog: Any,
++    provider_reviews: Any,
++    budget_evidence: Any,
++) -> None:
++    async with _source_chain(
++        async_uow_factory=async_uow_factory,
++        route_clock=route_clock,
++        catalog=catalog,
++        budget_evidence=budget_evidence,
++    ) as (route, _ledger, _receipt, store):
++        await _delete_route(async_uow_factory, route)
++        await _delete_receipt(async_uow_factory, store, route)
++        if expired:
++            await _mutate_one(
++                async_uow_factory,
++                "UPDATE idempotency_receipts SET expires_at=? "
++                "WHERE operation='search.route.consume' AND scope=? AND idempotency_key=?",
++                (
++                    utc_storage(route_clock.now() - timedelta(seconds=1)),
++                    str(route.route_authorization_id),
++                    str(route.attempt_id),
++                ),
++            )
++        assert route.subject_id != UNRELATED_PROFILE_ID
++
++        await _assert_pending_without_mutation(
++            async_uow_factory=async_uow_factory,
++            route_database=route_database,
++            profile_id=UNRELATED_PROFILE_ID,
++            reason="profile_search_consumption_orphan_unassignable",
++        )
++
++
++@pytest.mark.asyncio
++async def test_complete_unrelated_graph_passes_and_preserves_exact_source_bytes(
++    async_uow_factory: Any,
++    route_database: Any,
++    route_clock: Any,
++    catalog: Any,
++    provider_reviews: Any,
++    budget_evidence: Any,
++) -> None:
++    async with _source_chain(
++        async_uow_factory=async_uow_factory,
++        route_clock=route_clock,
++        catalog=catalog,
++        budget_evidence=budget_evidence,
++    ) as (route, _ledger, _receipt, _store_instance):
++        assert route.subject_id != UNRELATED_PROFILE_ID
++        before = await _source_snapshot(async_uow_factory)
++        assert all(before[name] for name in before)
++
++        await _require_integrity_with_read_only_trace(
++            async_uow_factory=async_uow_factory,
++            route_database=route_database,
++            profile_id=UNRELATED_PROFILE_ID,
++        )
++
++        assert await _source_snapshot(async_uow_factory) == before
++
++
++@pytest.mark.asyncio
++@pytest.mark.parametrize("call_mismatch", (False, True))
++async def test_bound_search_call_without_marker_or_receipt_still_requires_integrity(
++    async_uow_factory: Any,
++    route_database: Any,
++    route_clock: Any,
++    catalog: Any,
++    provider_reviews: Any,
++    budget_evidence: Any,
++    call_mismatch: bool,
++) -> None:
++    async with _source_chain(
++        async_uow_factory=async_uow_factory,
++        route_clock=route_clock,
++        catalog=catalog,
++        budget_evidence=budget_evidence,
++    ) as (route, _ledger, _receipt, store):
++        await _delete_marker(async_uow_factory, route)
++        await _delete_receipt(async_uow_factory, store, route)
++        if call_mismatch:
++            values = route.model_dump(mode="python")
++            values["request_id"] = uuid4()
++            mismatched_route = type(route).model_validate(values)
++            await _mutate_one(
++                async_uow_factory,
++                "UPDATE runtime_settings SET value_json=? WHERE key=?",
++                (canonical_bytes(mismatched_route).decode(), _route_key(route)),
++            )
++        await _assert_pending_without_mutation(
++            async_uow_factory=async_uow_factory,
++            route_database=route_database,
++            profile_id=UNRELATED_PROFILE_ID,
++            reason="profile_search_receipt_integrity",
++        )
++
++
++@pytest.mark.asyncio
++@pytest.mark.parametrize("target_profile", (True, False))
++async def test_genuine_unconsumed_route_is_retained_only_for_its_target(
++    async_uow_factory: Any,
++    route_database: Any,
++    route_clock: Any,
++    catalog: Any,
++    provider_reviews: Any,
++    budget_evidence: Any,
++    target_profile: bool,
++) -> None:
++    async with _source_chain(
++        async_uow_factory=async_uow_factory,
++        route_clock=route_clock,
++        catalog=catalog,
++        budget_evidence=budget_evidence,
++        stage="unconsumed",
++    ) as (route, ledger, receipt, store):
++        assert ledger is None and receipt is None
++        assert await store.load_for_turn(route.turn_id) is None
++        before = await _source_snapshot(async_uow_factory)
++        assert len(before["runtime_settings"]) == 1
++        assert len(before["budget_reservations"]) == 1
++        assert dict(before["budget_reservations"][0])["state"] == "reserved"
++        assert before["consume_markers"] == ()
++        assert before["provider_calls"] == ()
++        assert before["cost_ledger"] == ()
++        assert route.subject_id != UNRELATED_PROFILE_ID
++        if target_profile:
++            await _assert_pending_without_mutation(
++                async_uow_factory=async_uow_factory,
++                route_database=route_database,
++                profile_id=route.subject_id,
++                reason="profile_search_evidence_retained",
++            )
++        else:
++            await _require_integrity_with_read_only_trace(
++                async_uow_factory=async_uow_factory,
++                route_database=route_database,
++                profile_id=UNRELATED_PROFILE_ID,
++            )
++        assert await _source_snapshot(async_uow_factory) == before
+*** End Patch

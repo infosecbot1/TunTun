@@ -1,0 +1,65 @@
+--- .superpowers/sdd/route-orphan-two-final-before/test_search_owned_route_empty_released.py	2026-09-24 13:33:26
++++ tests/integration/search/test_search_owned_route_empty_released.py	2026-09-24 13:34:18
+@@ -333,11 +333,13 @@
+ 
+ 
+ @pytest.mark.parametrize("stage", ("never_started", "rolled_back_start"))
+-async def test_owned_no_cursor_orphan_receipt_rejects_empty_capture(
+-    database, route_clock, catalog, budget_evidence, monkeypatch, stage
+-):
+-    await _run_owned_no_cursor_orphan_receipt_rejects_empty_capture(
+-        database, route_clock, catalog, budget_evidence, monkeypatch, stage
++async def test_owned_no_cursor_orphan_receipt_rejects_empty_capture(tmp_path, stage):
++    run_orphan_capture_child(
++        tmp_path,
++        {
++            "never_started": "orphan_never_started",
++            "rolled_back_start": "orphan_rolled_back_start",
++        }[stage],
+     )
+ 
+ 
+@@ -625,7 +627,3 @@
+                 primary_notes=tuple(getattr(primary, "__notes__", ())),
+             )
+             capture_evidence["body_complete"] = True
+-
+-
+-async def test_owned_orphan_route_capture_representative_never_started(tmp_path):
+-    run_orphan_capture_child(tmp_path, "orphan_never_started")
+--- .superpowers/sdd/route-orphan-two-final-before/search_route_orphan_capture_probe.py	2026-09-24 13:33:27
++++ tests/fixtures/search_route_orphan_capture_probe.py	2026-09-24 13:34:58
+@@ -11,7 +11,10 @@
+ from uuid import UUID
+ 
+ _ROOT = Path(__file__).resolve().parents[2]
+-_SCENARIOS = {"orphan_never_started": "never_started"}
++_SCENARIOS = {
++    "orphan_never_started": "never_started",
++    "orphan_rolled_back_start": "rolled_back_start",
++}
+ _PROBE_ROOTS: list[object] = []
+ 
+ 
+@@ -182,10 +185,17 @@
+         assert start._subject is owner.subject and initial.permit is start
+         assert initial.settlement is initial_settlement
+         assert initial.original is initial.candidate is None
+-        assert stage == "never_started"
+-        assert initial.revoked and not initial.claimed and initial.transaction_id is None
+-        assert not initial_settlement.done() and not initial_settlement.cancelled()
+-        assert slot.acknowledged is None and slot.acknowledgment == "unclaimed"
++        if stage == "never_started":
++            assert initial.revoked and not initial.claimed and initial.transaction_id is None
++            assert not initial_settlement.done() and not initial_settlement.cancelled()
++            assert slot.acknowledged is None and slot.acknowledgment == "unclaimed"
++        else:
++            assert stage == "rolled_back_start"
++            assert initial_settlement.done() and not initial_settlement.cancelled()
++            assert initial_settlement.result() is None
++            assert type(initial.transaction_id) is UUID and initial.transaction_id.int != 0
++            assert initial.claimed
++            assert slot.acknowledged is start and slot.acknowledgment == "rolled_back"
+ 
+         original, outcome, attempt = body["original"], body["outcome"], body["attempt"]
+         _same_items(setup["originals"], [original])

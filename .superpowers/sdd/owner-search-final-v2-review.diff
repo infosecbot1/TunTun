@@ -1,0 +1,4113 @@
+# Whole Owner Search final v2 source review packet
+
+Uncommitted twenty-path increment against preserved post-approval Search baseline. HEADf779ee813929fdcf142d4adc681d2704c83f3a09 unchanged, noGitwrites. Seven new paths compare /dev/null; thirteen modified paths compare owner-search-before/ copies.
+This v2 differs from original reviewed packet095c22dc only in test_owner_search_views.py:12 direct returned-row scope/order regression cases. See one-file follow-up diff4d553d2a and pending separate review. Production/frontend/other40 inputs unchanged; exact41 inputs in owner-search-final-v2-inputs.sha256.
+Full final aggregate40969 is pending under fixer sole ownership at packet preparation; report will record terminal supplement. Required browser gate remains held, not waived.
+
+## apps/core/src/tuntun_core/services/owner_search.py
+
+--- /dev/null	2026-09-22 21:56:50
++++ apps/core/src/tuntun_core/services/owner_search.py	2026-09-22 20:56:51
+@@ -0,0 +1,300 @@
++from __future__ import annotations
++
++import re
++import unicodedata
++from dataclasses import dataclass
++from typing import Final, Literal
++from uuid import UUID
++
++from pydantic import TypeAdapter
++from tuntun_core.api.lifecycle_dtos import BackupConfirmationLabel
++from tuntun_core.api.owner_admin_dtos import (
++    OwnerConsoleRouteId,
++    OwnerSearchFilter,
++    OwnerSearchResultView,
++    OwnerSearchView,
++)
++from tuntun_core.api.profile_consent_dtos import DisplayLabel
++
++CANONICAL_OWNER_SEARCH_ROUTE_LABELS: Final[tuple[tuple[OwnerConsoleRouteId, str, str], ...]] = (
++    ("home", "Home", "होम"),
++    ("family", "Family + memory", "परिवार और स्मृति"),
++    ("approvals", "Approvals", "अनुमोदन"),
++    ("people-identity", "People & identity", "लोग और पहचान"),
++    ("memory", "Memory", "स्मृति"),
++    ("ai-budget", "AI & budget", "एआई और बजट"),
++    ("reachy-offline", "Reachy & offline", "रीची और ऑफलाइन"),
++    ("privacy", "Privacy", "गोपनीयता"),
++    ("privacy-access", "Privacy & access", "गोपनीयता और पहुंच"),
++    ("backups", "Backups", "बैकअप"),
++    ("audit", "Audit", "ऑडिट"),
++    ("system", "System", "सिस्टम"),
++)
++
++_ROUTE_IDS: Final = frozenset(route_id for route_id, _, _ in CANONICAL_OWNER_SEARCH_ROUTE_LABELS)
++_DISPLAY_LABEL: Final[TypeAdapter[str]] = TypeAdapter(DisplayLabel)
++_BACKUP_LABEL: Final[TypeAdapter[str]] = TypeAdapter(BackupConfirmationLabel)
++_BACKUP_HANDLE = re.compile(r"^backh_v1_[A-Z2-7]{72}$", re.ASCII)
++
++
++def _exact_text(value: object, field_name: str, *, maximum: int = 256) -> str:
++    if type(value) is not str:
++        raise TypeError(f"{field_name} must be an exact string")
++    text = value
++    if not 1 <= len(text) <= maximum or any(
++        ord(character) < 32 or ord(character) == 127 for character in text
++    ):
++        raise ValueError(f"{field_name} is invalid")
++    return text
++
++
++@dataclass(frozen=True, slots=True)
++class OwnerSearchRouteLabel:
++    route_id: OwnerConsoleRouteId
++    english_label: str
++    hindi_label: str
++
++    def __post_init__(self) -> None:
++        if type(self.route_id) is not str:
++            raise TypeError("owner search route id must be an exact string")
++        if self.route_id not in _ROUTE_IDS:
++            raise ValueError("owner search route id is invalid")
++        _exact_text(self.english_label, "owner search English route label")
++        _exact_text(self.hindi_label, "owner search Hindi route label")
++
++
++@dataclass(frozen=True, slots=True)
++class OwnerSearchProviderLabel:
++    provider: Literal["openai", "qwen"]
++    label: str
++
++    def __post_init__(self) -> None:
++        if type(self.provider) is not str:
++            raise TypeError("owner search provider must be an exact string")
++        if self.provider not in {"openai", "qwen"}:
++            raise ValueError("owner search provider is invalid")
++        _exact_text(self.label, "owner search provider label")
++
++
++@dataclass(frozen=True, slots=True)
++class OwnerSearchCatalog:
++    routes: tuple[OwnerSearchRouteLabel, ...]
++    providers: tuple[OwnerSearchProviderLabel, ...]
++
++    def __post_init__(self) -> None:
++        if type(self.routes) is not tuple or any(
++            type(route) is not OwnerSearchRouteLabel for route in self.routes
++        ):
++            raise TypeError("owner search routes must be an exact route-label tuple")
++        if type(self.providers) is not tuple or any(
++            type(provider) is not OwnerSearchProviderLabel for provider in self.providers
++        ):
++            raise TypeError("owner search providers must be an exact provider-label tuple")
++        expected_routes = tuple(
++            OwnerSearchRouteLabel(route_id, english, hindi)
++            for route_id, english, hindi in CANONICAL_OWNER_SEARCH_ROUTE_LABELS
++        )
++        if self.routes != expected_routes:
++            raise ValueError("owner search routes must match the canonical catalog")
++        expected_provider_sets = (
++            (OwnerSearchProviderLabel("openai", "OpenAI"),),
++            (
++                OwnerSearchProviderLabel("openai", "OpenAI"),
++                OwnerSearchProviderLabel("qwen", "Qwen"),
++            ),
++        )
++        if self.providers not in expected_provider_sets:
++            raise ValueError("owner search providers must match the canonical catalog")
++
++
++@dataclass(frozen=True, slots=True)
++class OwnerSearchProfileLabel:
++    profile_id: UUID
++    label: str
++
++    def __post_init__(self) -> None:
++        if type(self.profile_id) is not UUID:
++            raise TypeError("owner search profile id must be an exact UUID")
++        if type(self.label) is not str:
++            raise TypeError("owner search profile label must be an exact string")
++        _DISPLAY_LABEL.validate_python(self.label, strict=True)
++
++
++@dataclass(frozen=True, slots=True)
++class OwnerSearchBackupLabel:
++    backup_id: UUID
++    backup_handle: str
++    label: str
++
++    def __post_init__(self) -> None:
++        if type(self.backup_id) is not UUID:
++            raise TypeError("owner search backup id must be an exact UUID")
++        if type(self.backup_handle) is not str:
++            raise TypeError("owner search backup handle must be an exact string")
++        if _BACKUP_HANDLE.fullmatch(self.backup_handle) is None:
++            raise ValueError("owner search backup handle is invalid")
++        if type(self.label) is not str:
++            raise TypeError("owner search backup label must be an exact string")
++        _BACKUP_LABEL.validate_python(self.label, strict=True)
++
++
++def project_owner_search(
++    filters: OwnerSearchFilter,
++    catalog: OwnerSearchCatalog,
++    profiles: tuple[OwnerSearchProfileLabel, ...],
++    backups: tuple[OwnerSearchBackupLabel, ...],
++) -> OwnerSearchView:
++    if type(filters) is not OwnerSearchFilter:
++        raise TypeError("owner search filters must have the exact public type")
++    validated_filters = OwnerSearchFilter.model_validate(
++        filters.model_dump(mode="python"),
++        strict=True,
++    )
++    if type(catalog) is not OwnerSearchCatalog:
++        raise TypeError("owner search catalog must have the exact type")
++    if type(profiles) is not tuple or any(
++        type(profile) is not OwnerSearchProfileLabel for profile in profiles
++    ):
++        raise TypeError("owner search profiles must be an exact profile-label tuple")
++    if type(backups) is not tuple or any(
++        type(backup) is not OwnerSearchBackupLabel for backup in backups
++    ):
++        raise TypeError("owner search backups must be an exact backup-label tuple")
++    if len(profiles) > 16 or len({profile.profile_id for profile in profiles}) != len(profiles):
++        raise ValueError("owner search profile corpus is invalid")
++    if len(backups) > 256 or len({backup.backup_id for backup in backups}) != len(backups):
++        raise ValueError("owner search backup corpus is invalid")
++
++    normalized_query = _normalized(validated_filters.query)
++    if not normalized_query:
++        return OwnerSearchView(query=validated_filters.query, results=(), truncated=False)
++
++    candidates: list[_OwnerSearchCandidate] = []
++    for route in catalog.routes:
++        route_id = str(route.route_id)
++        terms = (
++            route.english_label,
++            route.hindi_label,
++            route_id,
++            route_id.replace("-", " "),
++        )
++        tier = min(_match_tier(normalized_query, _normalized(term)) for term in terms)
++        if tier < 3:
++            candidates.append(
++                _OwnerSearchCandidate(
++                    tier=tier,
++                    source_priority=0,
++                    normalized_label=_normalized(route.english_label),
++                    logical_identity=route_id,
++                    result_id=f"route:{route_id}",
++                    kind="route",
++                    label=route.english_label,
++                    target_route=route.route_id,
++                )
++            )
++    for profile in profiles:
++        tier = _match_tier(normalized_query, _normalized(profile.label))
++        if tier < 3:
++            candidates.append(
++                _OwnerSearchCandidate(
++                    tier=tier,
++                    source_priority=1,
++                    normalized_label=_normalized(profile.label),
++                    logical_identity=str(profile.profile_id),
++                    result_id=f"owner_record:profile:{profile.profile_id}",
++                    kind="owner_record",
++                    label=profile.label,
++                    target_route="people-identity",
++                )
++            )
++    for provider in catalog.providers:
++        tier = _match_tier(normalized_query, _normalized(provider.label))
++        if tier < 3:
++            candidates.append(
++                _OwnerSearchCandidate(
++                    tier=tier,
++                    source_priority=2,
++                    normalized_label=_normalized(provider.label),
++                    logical_identity=provider.provider,
++                    result_id=f"owner_record:provider:{provider.provider}",
++                    kind="owner_record",
++                    label=provider.label,
++                    target_route="ai-budget",
++                )
++            )
++    for backup in backups:
++        tier = _match_tier(normalized_query, _normalized(backup.label))
++        if tier < 3:
++            candidates.append(
++                _OwnerSearchCandidate(
++                    tier=tier,
++                    source_priority=3,
++                    normalized_label=_normalized(backup.label),
++                    logical_identity=str(backup.backup_id),
++                    result_id=f"owner_record:backup:{backup.backup_handle}",
++                    kind="owner_record",
++                    label=backup.label,
++                    target_route="backups",
++                )
++            )
++
++    unique_candidates: dict[tuple[int, str], _OwnerSearchCandidate] = {}
++    for candidate in candidates:
++        unique_candidates.setdefault(
++            (candidate.source_priority, candidate.logical_identity),
++            candidate,
++        )
++    eligible = sorted(
++        unique_candidates.values(),
++        key=lambda candidate: (
++            candidate.tier,
++            candidate.source_priority,
++            candidate.normalized_label,
++            candidate.logical_identity,
++        ),
++    )[: validated_filters.limit + 1]
++    results = tuple(candidate.to_result() for candidate in eligible[: validated_filters.limit])
++    return OwnerSearchView(
++        query=validated_filters.query,
++        results=results,
++        truncated=len(eligible) > validated_filters.limit,
++    )
++
++
++def _normalized(value: str) -> str:
++    return " ".join(unicodedata.normalize("NFC", value).split()).casefold()
++
++
++def _match_tier(query: str, term: str) -> int:
++    if term == query:
++        return 0
++    if term.startswith(query) or any(token.startswith(query) for token in term.split()):
++        return 1
++    if query in term:
++        return 2
++    return 3
++
++
++@dataclass(frozen=True, slots=True)
++class _OwnerSearchCandidate:
++    tier: int
++    source_priority: int
++    normalized_label: str
++    logical_identity: str
++    result_id: str
++    kind: Literal["owner_record", "route"]
++    label: str
++    target_route: OwnerConsoleRouteId
++
++    def to_result(self) -> OwnerSearchResultView:
++        validated = OwnerSearchResultView.model_validate(
++            {
++                "result_id": self.result_id,
++                "kind": self.kind,
++                "label": self.label,
++                "target_route": self.target_route,
++                "description": None,
++            },
++            strict=True,
++        )
++        return validated.model_copy(update={"label": self.label})
+
+## apps/core/src/tuntun_core/bootstrap/owner_search_catalog.py
+
+--- /dev/null	2026-09-22 21:56:51
++++ apps/core/src/tuntun_core/bootstrap/owner_search_catalog.py	2026-09-22 20:56:27
+@@ -0,0 +1,34 @@
++from __future__ import annotations
++
++from typing import Final
++
++from tuntun_core.services.owner_search import (
++    CANONICAL_OWNER_SEARCH_ROUTE_LABELS,
++    OwnerSearchCatalog,
++    OwnerSearchProviderLabel,
++    OwnerSearchRouteLabel,
++)
++from tuntun_core.services.providers.defaults import ProviderDefaultsDocumentV1
++
++_PHASE1_ROUTES: Final = tuple(
++    OwnerSearchRouteLabel(route_id, english_label, hindi_label)
++    for route_id, english_label, hindi_label in CANONICAL_OWNER_SEARCH_ROUTE_LABELS
++)
++
++
++def build_owner_search_catalog(
++    provider_defaults: ProviderDefaultsDocumentV1,
++) -> OwnerSearchCatalog:
++    if type(provider_defaults) is not ProviderDefaultsDocumentV1:
++        raise TypeError("owner search provider defaults must have the exact type")
++    validated = ProviderDefaultsDocumentV1.model_validate(
++        provider_defaults.model_dump(mode="python"),
++        strict=True,
++    )
++    providers = [OwnerSearchProviderLabel("openai", "OpenAI")]
++    if validated.providers.qwen is not None:
++        providers.append(OwnerSearchProviderLabel("qwen", "Qwen"))
++    return OwnerSearchCatalog(
++        routes=_PHASE1_ROUTES,
++        providers=tuple(providers),
++    )
+
+## apps/core/src/tuntun_core/adapters/sqlcipher/owner_search_views.py
+
+--- /dev/null	2026-09-22 21:56:51
++++ apps/core/src/tuntun_core/adapters/sqlcipher/owner_search_views.py	2026-09-22 21:20:02
+@@ -0,0 +1,234 @@
++"""Complete owner search corpus in one authorized rollback-only snapshot."""
++
++from __future__ import annotations
++
++from datetime import UTC, datetime, timedelta
++from uuid import UUID
++
++from sqlalchemy.exc import SQLAlchemyError
++from tuntun_contracts.policy import AdminSessionPrincipal
++from tuntun_contracts.ports import ClockPort
++from tuntun_core.api.owner_admin_dtos import OwnerSearchFilter, OwnerSearchView
++from tuntun_core.api.owner_auth import OwnerRequestContext
++from tuntun_core.api.profile_consent_dtos import ProfileSummaryView
++from tuntun_core.domain.profile import ProfileClass
++from tuntun_core.services.auth.owner_passkeys import ProductionOwnerPasskeyAuthService
++from tuntun_core.services.identity.runtime import Task1IdentityKeyBundle
++from tuntun_core.services.owner_search import (
++    OwnerSearchBackupLabel,
++    OwnerSearchCatalog,
++    OwnerSearchProfileLabel,
++    OwnerSearchProviderLabel,
++    OwnerSearchRouteLabel,
++    project_owner_search,
++)
++
++from .async_unit_of_work import AsyncUnitOfWork, AsyncUnitOfWorkFactory
++from .owner_backup_snapshots import list_owner_search_backups
++from .owner_backup_tokens import BackupTokenCipher
++from .owner_metadata_snapshots import ProfileSnapshot, select_owner_search_profiles
++from .profile_crypto import ProfileCrypto
++
++_UNAVAILABLE = "owner_search_unavailable"
++
++
++def _utc(value: datetime) -> datetime:
++    if type(value) is not datetime or value.tzinfo is None or value.utcoffset() != timedelta(0):
++        raise ValueError("search time must be aware UTC")
++    return value.astimezone(UTC)
++
++
++def _fingerprints(context: OwnerRequestContext, filters: OwnerSearchFilter) -> tuple[object, ...]:
++    if (
++        type(context) is not OwnerRequestContext
++        or type(context.principal) is not AdminSessionPrincipal
++        or type(filters) is not OwnerSearchFilter
++    ):
++        raise TypeError("search requires exact context and filter")
++    principal = context.principal
++    # Equal instants can have unequal UTC offsets; validate representation at every fence.
++    for timestamp in (
++        principal.authenticated_at,
++        principal.idle_expires_at,
++        principal.absolute_expires_at,
++    ):
++        _utc(timestamp)
++    values = (
++        principal.admin_session_id,
++        principal.household_id,
++        principal.subject_id,
++        principal.owner_generation,
++        principal.profile_version,
++        principal.session_version,
++        principal.access_mode,
++        principal.authenticated_at,
++        principal.idle_expires_at,
++        principal.absolute_expires_at,
++        context.lan_origin_generation,
++        filters.query,
++        filters.limit,
++    )
++    # Equality alone treats True and 1 as equal; fences must retain scalar types.
++    return tuple((type(value), value) for value in values)
++
++
++class SqlOwnerSearchReader:
++    def __init__(
++        self,
++        *,
++        household_id: UUID,
++        async_uow_factory: AsyncUnitOfWorkFactory,
++        clock: ClockPort,
++        keys: Task1IdentityKeyBundle,
++        authority: ProductionOwnerPasskeyAuthService,
++        catalog: OwnerSearchCatalog,
++    ) -> None:
++        if (
++            type(household_id) is not UUID
++            or type(async_uow_factory) is not AsyncUnitOfWorkFactory
++            or type(keys) is not Task1IdentityKeyBundle
++            or type(authority) is not ProductionOwnerPasskeyAuthService
++            or type(catalog) is not OwnerSearchCatalog
++            or not isinstance(clock, ClockPort)
++        ):
++            raise TypeError("search composition is incomplete")
++        authority.require_uow_factory(async_uow_factory)
++        catalog.__post_init__()
++        self._catalog = OwnerSearchCatalog(
++            tuple(
++                OwnerSearchRouteLabel(row.route_id, row.english_label, row.hindi_label)
++                for row in catalog.routes
++            ),
++            tuple(OwnerSearchProviderLabel(row.provider, row.label) for row in catalog.providers),
++        )
++        self._household_id = household_id
++        self._factory = async_uow_factory
++        self._clock = clock
++        self._authority = authority
++        self._crypto = ProfileCrypto(keys.profile.root_key, key_id=keys.profile.key_id)
++        self._tokens = BackupTokenCipher(
++            keys.profile.root_key, source_key_id=keys.profile.key_id, household_id=household_id
++        )
++
++    def _context(self, context: OwnerRequestContext) -> OwnerRequestContext:
++        if (
++            type(context) is not OwnerRequestContext
++            or type(context.principal) is not AdminSessionPrincipal
++        ):
++            raise TypeError("search requires exact owner context")
++        principal = AdminSessionPrincipal.model_validate(
++            dict(context.principal.__dict__), strict=True
++        )
++        for value in (principal.admin_session_id, principal.household_id, principal.subject_id):
++            if type(value) is not UUID:
++                raise TypeError("search requires exact principal UUIDs")
++        for epoch in (
++            principal.owner_generation,
++            principal.profile_version,
++            principal.session_version,
++        ):
++            if type(epoch) is not int or epoch < 1:
++                raise TypeError("search requires exact principal epochs")
++        for timestamp in (
++            principal.authenticated_at,
++            principal.idle_expires_at,
++            principal.absolute_expires_at,
++        ):
++            _utc(timestamp)
++        if principal.household_id != self._household_id:
++            raise ValueError("search household mismatch")
++        return OwnerRequestContext(
++            principal=principal, lan_origin_generation=context.lan_origin_generation
++        )
++
++    def _now_after(self, previous: datetime, context: OwnerRequestContext) -> datetime:
++        now = _utc(self._clock.now())
++        principal = context.principal
++        if not previous <= now < min(principal.idle_expires_at, principal.absolute_expires_at):
++            raise ValueError("search clock outside current session or decreasing")
++        return now
++
++    async def _authorize(
++        self, uow: AsyncUnitOfWork, original: OwnerRequestContext, now: datetime
++    ) -> None:
++        current = await self._authority.require_sole_current_owner_in_uow(uow, original, now)
++        checked = self._context(current)
++        marker = OwnerSearchFilter(query="authority")
++        if _fingerprints(current, marker) != _fingerprints(original, marker) or checked != original:
++            raise ValueError("search authority mismatch")
++
++    async def search(
++        self, context: OwnerRequestContext, filters: OwnerSearchFilter
++    ) -> OwnerSearchView:
++        try:
++            fingerprint = _fingerprints(context, filters)
++            original = self._context(context)
++            copied_filters = OwnerSearchFilter.model_validate(dict(filters.__dict__), strict=True)
++            if _fingerprints(original, copied_filters) != fingerprint:
++                raise ValueError("search caller reconstruction changed")
++            self._catalog.__post_init__()
++            async with self._factory() as uow:
++                observed_at = self._now_after(original.principal.authenticated_at, original)
++                await self._authorize(uow, original, observed_at)
++                snapshot_data = await uow.run_sync(
++                    lambda tx: (
++                        select_owner_search_profiles(tx, self._household_id),
++                        list_owner_search_backups(tx, self._household_id),
++                    )
++                )
++                profiles: list[OwnerSearchProfileLabel] = []
++                for values in snapshot_data[0]:
++                    row = ProfileSnapshot(*values)
++                    if (
++                        row.household_id != self._household_id
++                        or row.active is not True
++                        or row.revoked_at is not None
++                    ):
++                        raise ValueError("search profile scope mismatch")
++                    label = self._crypto.open_display_label(
++                        row.household_id, row.subject_id, row.version, row.encrypted_display_label
++                    )
++                    profile = OwnerSearchProfileLabel(row.subject_id, label)
++                    ProfileSummaryView(
++                        profile_id=row.subject_id,
++                        profile_class=ProfileClass(row.profile_class),
++                        display_label=label,
++                        active=row.active,
++                        consent_health="unavailable",
++                        updated_at=row.updated_at,
++                    )
++                    profiles.append(profile)
++                backup_labels = tuple(
++                    (row[0], row[1]) for row in snapshot_data[1] if row[1] is not None
++                )
++                if _fingerprints(context, filters) != fingerprint:
++                    raise ValueError("search caller changed")
++                reauthenticated_at = self._now_after(observed_at, original)
++                await self._authorize(uow, original, reauthenticated_at)
++                await uow.rollback()
++            issue_at = self._now_after(reauthenticated_at, original)
++            if _fingerprints(context, filters) != fingerprint:
++                raise ValueError("search caller changed")
++            backups = tuple(
++                OwnerSearchBackupLabel(
++                    backup_id, self._tokens.seal_handle(original, backup_id), label
++                )
++                for backup_id, label in backup_labels
++            )
++            result = project_owner_search(copied_filters, self._catalog, tuple(profiles), backups)
++            self._now_after(issue_at, original)
++            if _fingerprints(context, filters) != fingerprint:
++                raise ValueError("search caller changed")
++            fresh = OwnerSearchView.model_validate(result.model_dump(mode="python"), strict=True)
++            # ContractModel normalizes mapping strings. Exact labels were independently
++            # validated above and in the projector; restore after strict reconstruction.
++            return fresh.model_copy(
++                update={
++                    "results": tuple(
++                        checked.model_copy(update={"label": exact.label})
++                        for checked, exact in zip(fresh.results, result.results, strict=True)
++                    )
++                }
++            )
++        except (PermissionError, SQLAlchemyError, TypeError, ValueError, OverflowError) as error:
++            raise PermissionError(_UNAVAILABLE) from error
+
+## tests/unit/api/test_owner_search_projection.py
+
+--- /dev/null	2026-09-22 21:56:52
++++ tests/unit/api/test_owner_search_projection.py	2026-09-22 21:24:58
+@@ -0,0 +1,511 @@
++from __future__ import annotations
++
++import inspect
++from dataclasses import FrozenInstanceError, fields, replace
++from typing import cast
++from uuid import UUID
++
++import pytest
++from tuntun_core.api.owner_admin_dtos import (
++    OwnerSearchFilter,
++    OwnerSearchResultView,
++    OwnerSearchView,
++)
++from tuntun_core.services.owner_search import (
++    OwnerSearchBackupLabel,
++    OwnerSearchCatalog,
++    OwnerSearchProfileLabel,
++    OwnerSearchProviderLabel,
++    OwnerSearchRouteLabel,
++    project_owner_search,
++)
++
++BACKUP_HANDLE = "backh_v1_J4X2Q7M5N3K6R2VTW7C5P2H6Y4D3S7LAF2N6U4R7K3M5Q2ZEV5B3X7J2T6P4D5NWQ3L7C2RY"
++
++
++def _routes() -> tuple[OwnerSearchRouteLabel, ...]:
++    return (
++        OwnerSearchRouteLabel("home", "Home", "होम"),
++        OwnerSearchRouteLabel("family", "Family + memory", "परिवार और स्मृति"),
++        OwnerSearchRouteLabel("approvals", "Approvals", "अनुमोदन"),
++        OwnerSearchRouteLabel("people-identity", "People & identity", "लोग और पहचान"),
++        OwnerSearchRouteLabel("memory", "Memory", "स्मृति"),
++        OwnerSearchRouteLabel("ai-budget", "AI & budget", "एआई और बजट"),
++        OwnerSearchRouteLabel("reachy-offline", "Reachy & offline", "रीची और ऑफलाइन"),
++        OwnerSearchRouteLabel("privacy", "Privacy", "गोपनीयता"),
++        OwnerSearchRouteLabel("privacy-access", "Privacy & access", "गोपनीयता और पहुंच"),
++        OwnerSearchRouteLabel("backups", "Backups", "बैकअप"),
++        OwnerSearchRouteLabel("audit", "Audit", "ऑडिट"),
++        OwnerSearchRouteLabel("system", "System", "सिस्टम"),
++    )
++
++
++def _catalog(*, include_qwen: bool = True) -> OwnerSearchCatalog:
++    providers = (OwnerSearchProviderLabel("openai", "OpenAI"),)
++    if include_qwen:
++        providers = (*providers, OwnerSearchProviderLabel("qwen", "Qwen"))
++    return OwnerSearchCatalog(routes=_routes(), providers=providers)
++
++
++def _profile(identifier: int, label: str) -> OwnerSearchProfileLabel:
++    return OwnerSearchProfileLabel(UUID(int=identifier), label)
++
++
++def _backup(
++    identifier: int,
++    label: str,
++    *,
++    handle: str = BACKUP_HANDLE,
++) -> OwnerSearchBackupLabel:
++    return OwnerSearchBackupLabel(UUID(int=identifier), handle, label)
++
++
++def _result(
++    result_id: str,
++    kind: str,
++    label: str,
++    target_route: str,
++) -> OwnerSearchResultView:
++    validated = OwnerSearchResultView.model_validate(
++        {
++            "result_id": result_id,
++            "kind": kind,
++            "label": label,
++            "target_route": target_route,
++            "description": None,
++        },
++        strict=True,
++    )
++    return validated.model_copy(update={"label": label})
++
++
++def _view(
++    query: str,
++    *results: OwnerSearchResultView,
++    truncated: bool = False,
++) -> OwnerSearchView:
++    return OwnerSearchView(query=query, results=results, truncated=truncated)
++
++
++def _project(
++    query: str,
++    *,
++    limit: int = 8,
++    catalog: OwnerSearchCatalog | None = None,
++    profiles: tuple[OwnerSearchProfileLabel, ...] = (),
++    backups: tuple[OwnerSearchBackupLabel, ...] = (),
++) -> OwnerSearchView:
++    return project_owner_search(
++        OwnerSearchFilter(query=query, limit=limit),
++        catalog or _catalog(),
++        profiles,
++        backups,
++    )
++
++
++@pytest.mark.parametrize(
++    "query",
++    (
++        "Privacy & access",
++        "गोपनीयता और पहुंच",
++        "privacy-access",
++        "privacy access",
++    ),
++)
++def test_english_hindi_and_route_id_terms_map_to_one_route_result(query: str) -> None:
++    assert _project(query) == _view(
++        query,
++        _result("route:privacy-access", "route", "Privacy & access", "privacy-access"),
++    )
++
++
++def test_nfc_casefold_and_unicode_whitespace_match_without_rewriting_label() -> None:
++    original_label = "Shalini e\u0301 🌻"
++    query = "\u2003SHALINI\u00a0É\u2009"
++    profile = _profile(11, original_label)
++
++    observed = _project(query, profiles=(profile,))
++
++    assert observed == _view(
++        query,
++        _result(
++            f"owner_record:profile:{profile.profile_id}",
++            "owner_record",
++            original_label,
++            "people-identity",
++        ),
++    )
++    assert observed.results[0].label == "Shalini e\u0301 🌻"
++    assert observed.results[0].label != "Shalini é 🌻"
++
++
++def test_exact_prefix_token_prefix_and_substring_match_tiers_are_ordered() -> None:
++    exact = _profile(21, "mem")
++    token_prefix = _profile(22, "Family memory")
++    substring = _backup(31, "backup-commemorative-copy")
++
++    assert _project(
++        "mem",
++        profiles=(token_prefix, exact),
++        backups=(substring,),
++    ) == _view(
++        "mem",
++        _result(
++            f"owner_record:profile:{exact.profile_id}",
++            "owner_record",
++            "mem",
++            "people-identity",
++        ),
++        _result("route:family", "route", "Family + memory", "family"),
++        _result("route:memory", "route", "Memory", "memory"),
++        _result(
++            f"owner_record:profile:{token_prefix.profile_id}",
++            "owner_record",
++            "Family memory",
++            "people-identity",
++        ),
++        _result(
++            f"owner_record:backup:{BACKUP_HANDLE}",
++            "owner_record",
++            "backup-commemorative-copy",
++            "backups",
++        ),
++    )
++
++
++def test_unknown_term_and_normalized_empty_query_return_empty_without_truncation() -> None:
++    profile = _profile(41, "Household adult")
++    backup = _backup(42, "backup-nightly-confirmation")
++    populated_four_source_corpus = {
++        "catalog": _catalog(),
++        "profiles": (profile,),
++        "backups": (backup,),
++    }
++
++    assert _project("zzzz-no-owner-result", **populated_four_source_corpus) == _view(
++        "zzzz-no-owner-result"
++    )
++
++    whitespace_only = "\u2003\u00a0\u202f"
++    assert _project(whitespace_only, **populated_four_source_corpus) == _view(whitespace_only)
++
++
++def test_nonmatching_candidates_do_not_contribute_to_limit_or_truncated() -> None:
++    match = _profile(51, "Needle")
++    nonmatches = tuple(
++        _backup(
++            60 + index,
++            f"backup-unrelated-confirmation-{index}",
++            handle=BACKUP_HANDLE[:-1] + chr(65 + index),
++        )
++        for index in range(4)
++    )
++
++    assert _project(
++        "Needle",
++        limit=1,
++        profiles=(match,),
++        backups=nonmatches,
++    ) == _view(
++        "Needle",
++        _result(
++            f"owner_record:profile:{match.profile_id}",
++            "owner_record",
++            "Needle",
++            "people-identity",
++        ),
++        truncated=False,
++    )
++
++
++def test_source_label_identity_order_and_duplicate_label_preservation_are_exact() -> None:
++    first = _profile(71, "Home")
++    second = _profile(72, "Home")
++    home_backup = _backup(73, "backup-Home")
++
++    assert _project(
++        "Home",
++        profiles=(second, first),
++        backups=(home_backup,),
++    ) == _view(
++        "Home",
++        _result("route:home", "route", "Home", "home"),
++        _result(
++            f"owner_record:profile:{first.profile_id}",
++            "owner_record",
++            "Home",
++            "people-identity",
++        ),
++        _result(
++            f"owner_record:profile:{second.profile_id}",
++            "owner_record",
++            "Home",
++            "people-identity",
++        ),
++        _result(
++            f"owner_record:backup:{BACKUP_HANDLE}",
++            "owner_record",
++            "backup-Home",
++            "backups",
++        ),
++    )
++
++    openai_profile = _profile(74, "OpenAI")
++    openai_backup = _backup(75, "backup-OpenAI")
++    assert _project(
++        "OpenAI",
++        profiles=(openai_profile,),
++        backups=(openai_backup,),
++    ) == _view(
++        "OpenAI",
++        _result(
++            f"owner_record:profile:{openai_profile.profile_id}",
++            "owner_record",
++            "OpenAI",
++            "people-identity",
++        ),
++        _result("owner_record:provider:openai", "owner_record", "OpenAI", "ai-budget"),
++        _result(
++            f"owner_record:backup:{BACKUP_HANDLE}",
++            "owner_record",
++            "backup-OpenAI",
++            "backups",
++        ),
++    )
++
++
++@pytest.mark.parametrize("limit", (1, 8, 20))
++def test_limits_one_eight_twenty_and_truncated_use_complete_authorized_corpus(
++    limit: int,
++) -> None:
++    profiles = tuple(_profile(100 + index, f"Needle profile {index:02d}") for index in range(16))
++    backups = tuple(
++        _backup(
++            200 + index,
++            f"backup-needle-{index:02d}",
++            handle=BACKUP_HANDLE[:-1] + chr(65 + index),
++        )
++        for index in range(8)
++    )
++    full_results = tuple(
++        _result(
++            f"owner_record:profile:{profile.profile_id}",
++            "owner_record",
++            profile.label,
++            "people-identity",
++        )
++        for profile in profiles
++    ) + tuple(
++        _result(
++            f"owner_record:backup:{backup.backup_handle}",
++            "owner_record",
++            backup.label,
++            "backups",
++        )
++        for backup in backups
++    )
++
++    observed = _project(
++        "Needle",
++        limit=limit,
++        profiles=tuple(reversed(profiles)),
++        backups=tuple(reversed(backups)),
++    )
++
++    assert observed == _view("Needle", *full_results[:limit], truncated=True)
++
++
++@pytest.mark.parametrize("query", ("no-match", " \u3000 "))
++def test_profile_corpus_overflow_fails_before_query_filtering(query: str) -> None:
++    profiles = tuple(_profile(1_000 + index, f"Profile {index:02d}") for index in range(17))
++
++    with pytest.raises(ValueError, match="owner search profile corpus is invalid"):
++        _project(query, profiles=profiles)
++
++
++@pytest.mark.parametrize("query", ("no-match", " \u3000 "))
++def test_backup_corpus_overflow_fails_before_query_filtering(query: str) -> None:
++    alphabet = "ABCDEFGHIJKLMNOPQRSTUVWXYZ234567"
++    backups = tuple(
++        _backup(
++            2_000 + index,
++            f"backup-boundary-{index:03d}",
++            handle=BACKUP_HANDLE[:-2] + alphabet[index // 32] + alphabet[index % 32],
++        )
++        for index in range(257)
++    )
++
++    with pytest.raises(ValueError, match="owner search backup corpus is invalid"):
++        _project(query, backups=backups)
++
++
++def test_provider_membership_is_openai_plus_optional_qwen_only() -> None:
++    assert _project("OpenAI", catalog=_catalog(include_qwen=False)) == _view(
++        "OpenAI",
++        _result("owner_record:provider:openai", "owner_record", "OpenAI", "ai-budget"),
++    )
++    assert _project("Qwen", catalog=_catalog(include_qwen=False)) == _view("Qwen")
++    assert _project("Qwen", catalog=_catalog(include_qwen=True)) == _view(
++        "Qwen",
++        _result("owner_record:provider:qwen", "owner_record", "Qwen", "ai-budget"),
++    )
++
++
++def test_result_ids_targets_and_null_descriptions_are_exact() -> None:
++    profile = _profile(301, "AI")
++    backup = _backup(302, "backup-AI")
++
++    observed = _project("AI", profiles=(profile,), backups=(backup,))
++
++    assert observed == _view(
++        "AI",
++        _result(
++            f"owner_record:profile:{profile.profile_id}",
++            "owner_record",
++            "AI",
++            "people-identity",
++        ),
++        _result("route:ai-budget", "route", "AI & budget", "ai-budget"),
++        _result("owner_record:provider:openai", "owner_record", "OpenAI", "ai-budget"),
++        _result(
++            f"owner_record:backup:{BACKUP_HANDLE}",
++            "owner_record",
++            "backup-AI",
++            "backups",
++        ),
++    )
++    assert tuple(result.description for result in observed.results) == (None, None, None, None)
++    assert str(backup.backup_id) not in observed.results[3].result_id
++    assert observed.results[3].result_id == f"owner_record:backup:{BACKUP_HANDLE}"
++    assert len(observed.results[3].result_id) == 101
++
++
++def test_duplicate_logical_identity_or_invalid_catalog_fails_closed() -> None:
++    profile = _profile(401, "Owner alpha")
++    duplicate_profile = _profile(401, "Owner beta")
++    backup = _backup(
++        402,
++        "backup-Owner-alpha",
++        handle=BACKUP_HANDLE[:-1] + "A",
++    )
++    duplicate_backup = _backup(
++        402,
++        "backup-Owner-beta",
++        handle=BACKUP_HANDLE[:-1] + "B",
++    )
++
++    with pytest.raises(ValueError):
++        _project("Owner", profiles=(profile, duplicate_profile))
++    with pytest.raises(ValueError):
++        _project("Owner", backups=(backup, duplicate_backup))
++    with pytest.raises(ValueError):
++        OwnerSearchCatalog(
++            routes=tuple(reversed(_routes())),
++            providers=(OwnerSearchProviderLabel("openai", "OpenAI"),),
++        )
++    with pytest.raises(ValueError):
++        OwnerSearchCatalog(
++            routes=_routes(),
++            providers=(
++                OwnerSearchProviderLabel("openai", "OpenAI"),
++                OwnerSearchProviderLabel("openai", "OpenAI"),
++            ),
++        )
++
++    routes = _routes()
++    with pytest.raises(ValueError):
++        OwnerSearchCatalog(
++            routes=(replace(routes[0], english_label="Start"), *routes[1:]),
++            providers=(OwnerSearchProviderLabel("openai", "OpenAI"),),
++        )
++    with pytest.raises(ValueError):
++        OwnerSearchCatalog(
++            routes=(replace(routes[0], hindi_label="आरंभ"), *routes[1:]),
++            providers=(OwnerSearchProviderLabel("openai", "OpenAI"),),
++        )
++    with pytest.raises(ValueError):
++        OwnerSearchCatalog(
++            routes=routes,
++            providers=(OwnerSearchProviderLabel("openai", "Open AI"),),
++        )
++    with pytest.raises(ValueError):
++        OwnerSearchCatalog(
++            routes=routes,
++            providers=(
++                OwnerSearchProviderLabel("openai", "OpenAI"),
++                OwnerSearchProviderLabel("qwen", "QWEN"),
++            ),
++        )
++
++
++def test_projection_interface_has_no_body_summary_provenance_or_device_input() -> None:
++    assert tuple(inspect.signature(project_owner_search).parameters) == (
++        "filters",
++        "catalog",
++        "profiles",
++        "backups",
++    )
++    assert tuple(field.name for field in fields(OwnerSearchRouteLabel)) == (
++        "route_id",
++        "english_label",
++        "hindi_label",
++    )
++    assert tuple(field.name for field in fields(OwnerSearchProviderLabel)) == (
++        "provider",
++        "label",
++    )
++    assert tuple(field.name for field in fields(OwnerSearchCatalog)) == ("routes", "providers")
++    assert tuple(field.name for field in fields(OwnerSearchProfileLabel)) == (
++        "profile_id",
++        "label",
++    )
++    assert tuple(field.name for field in fields(OwnerSearchBackupLabel)) == (
++        "backup_id",
++        "backup_handle",
++        "label",
++    )
++    forbidden = {"body", "summary", "provenance", "device", "devices"}
++    all_record_fields = {
++        field.name
++        for record in (
++            OwnerSearchRouteLabel,
++            OwnerSearchProviderLabel,
++            OwnerSearchCatalog,
++            OwnerSearchProfileLabel,
++            OwnerSearchBackupLabel,
++        )
++        for field in fields(record)
++    }
++    assert forbidden.isdisjoint(all_record_fields)
++
++    route = _routes()[0]
++    assert not hasattr(route, "__dict__")
++    with pytest.raises(FrozenInstanceError):
++        route.english_label = "Changed"
++
++    filters = OwnerSearchFilter(query="Owner", limit=8)
++    with pytest.raises(TypeError):
++        project_owner_search(filters, _catalog(), cast(tuple[OwnerSearchProfileLabel, ...], []), ())
++    with pytest.raises(TypeError):
++        OwnerSearchProfileLabel(cast(UUID, "not-a-uuid"), "Owner")
++    with pytest.raises(TypeError):
++        OwnerSearchProfileLabel(UUID(int=501), cast(str, b"Owner"))
++    with pytest.raises(TypeError):
++        OwnerSearchRouteLabel(cast(str, b"home"), "Home", "होम")
++    with pytest.raises(TypeError):
++        OwnerSearchBackupLabel(UUID(int=502), cast(str, b"backh_v1_invalid"), "backup-Owner")
++    with pytest.raises(TypeError):
++        OwnerSearchCatalog(
++            routes=cast(tuple[OwnerSearchRouteLabel, ...], list(_routes())),
++            providers=(OwnerSearchProviderLabel("openai", "OpenAI"),),
++        )
++    with pytest.raises(TypeError):
++        project_owner_search(cast(OwnerSearchFilter, object()), _catalog(), (), ())
++    with pytest.raises(TypeError):
++        project_owner_search(
++            filters,
++            _catalog(),
++            (),
++            (),
++            devices=(),
++        )
+
+## tests/contract/test_owner_search_catalog.py
+
+--- /dev/null	2026-09-22 21:56:52
++++ tests/contract/test_owner_search_catalog.py	2026-09-22 20:55:15
+@@ -0,0 +1,161 @@
++from __future__ import annotations
++
++from pathlib import Path
++from typing import cast
++
++import pytest
++from tuntun_core.bootstrap.owner_search_catalog import build_owner_search_catalog
++from tuntun_core.services.owner_search import (
++    OwnerSearchCatalog,
++    OwnerSearchProviderLabel,
++    OwnerSearchRouteLabel,
++)
++from tuntun_core.services.providers.defaults import ProviderDefaultsDocumentV1
++
++PROJECT_ROOT = Path(__file__).resolve().parents[2]
++ROUTES = (
++    ("home", "route.home", "Home", "होम"),
++    ("family", "route.family", "Family + memory", "परिवार और स्मृति"),
++    ("approvals", "route.approvals", "Approvals", "अनुमोदन"),
++    ("people-identity", "route.peopleIdentity", "People & identity", "लोग और पहचान"),
++    ("memory", "route.memory", "Memory", "स्मृति"),
++    ("ai-budget", "route.aiBudget", "AI & budget", "एआई और बजट"),
++    ("reachy-offline", "route.reachyOffline", "Reachy & offline", "रीची और ऑफलाइन"),
++    ("privacy", "route.privacy", "Privacy", "गोपनीयता"),
++    ("privacy-access", "route.privacyAccess", "Privacy & access", "गोपनीयता और पहुंच"),
++    ("backups", "route.backups", "Backups", "बैकअप"),
++    ("audit", "route.audit", "Audit", "ऑडिट"),
++    ("system", "route.system", "System", "सिस्टम"),
++)
++
++
++def _provider_defaults_payload(*, qwen_enabled: bool | None) -> dict[str, object]:
++    providers: dict[str, object] = {
++        "openai": {
++            "sdk_retries": 0,
++            "telemetry_enabled": False,
++            "dedicated_project_required": True,
++            "provider_hard_limit": {
++                "currency": "USD",
++                "interval": "provider_month",
++                "maximum_threshold_micros_usd": 100_000_000,
++                "enforcement_status": "enforcing",
++                "runtime_admin_key_forbidden": True,
++            },
++        },
++        "qwen": None,
++    }
++    if qwen_enabled is not None:
++        providers["qwen"] = {
++            "enabled": qwen_enabled,
++            "live_shadow": False,
++            "region": "ap-southeast-1",
++            "endpoint_authority_receipt_id": None,
++            "sdk_retries": 0,
++            "runtime_models": ("qwen3.7-plus",),
++            "benchmark_only_models": ("qwen3.7-max",),
++            "maximum_sensitivity": "household",
++        }
++    return {
++        "schema_version": "tuntun.provider-defaults.v1",
++        "budget": {
++            "timezone": "Asia/Singapore",
++            "soft_limit_micros_sgd": 100_000_000,
++            "hard_limit_micros_sgd": 150_000_000,
++            "reservation_expiry_seconds": 900,
++        },
++        "providers": providers,
++    }
++
++
++def _provider_defaults(*, qwen_enabled: bool | None) -> ProviderDefaultsDocumentV1:
++    return ProviderDefaultsDocumentV1.model_validate(
++        _provider_defaults_payload(qwen_enabled=qwen_enabled),
++        strict=True,
++    )
++
++
++def test_catalog_has_all_twelve_routes_in_exact_server_order_with_exact_labels() -> None:
++    catalog = build_owner_search_catalog(_provider_defaults(qwen_enabled=None))
++
++    assert type(catalog) is OwnerSearchCatalog
++    assert catalog.routes == tuple(
++        OwnerSearchRouteLabel(route_id, english, hindi)
++        for route_id, _label_key, english, hindi in ROUTES
++    )
++    assert tuple(route.route_id for route in catalog.routes) == tuple(row[0] for row in ROUTES)
++    assert len(catalog.routes) == len(set(route.route_id for route in catalog.routes)) == 12
++
++
++def test_i18n_has_each_exact_english_and_hindi_route_entry_once_per_locale() -> None:
++    source = (PROJECT_ROOT / "apps/admin/src/i18n.ts").read_text(encoding="utf-8")
++    english_source = source.split("const englishMessages = {", 1)[1].split(
++        "} as const;\n\nexport type MessageKey",
++        1,
++    )[0]
++    hindi_source = source.split(
++        "const hindiMessages: Record<MessageKey, string> = {",
++        1,
++    )[1].split("\n};\n\nexport const messages", 1)[0]
++
++    for _route_id, label_key, english, hindi in ROUTES:
++        assert english_source.count(f'  "{label_key}": "{english}",') == 1
++        assert hindi_source.count(f'  "{label_key}": "{hindi}",') == 1
++
++
++def test_app_registers_each_exact_route_id_and_label_key_pair_once() -> None:
++    source = (PROJECT_ROOT / "apps/admin/src/app.tsx").read_text(encoding="utf-8")
++    route_source = source.split(
++        "const routes: Array<{id: RouteId; labelKey: MessageKey}> = [",
++        1,
++    )[1].split("\n];", 1)[0]
++
++    assert route_source.count("{id:") == 12
++    for route_id, label_key, _english, _hindi in ROUTES:
++        assert route_source.count(f'  {{id: "{route_id}", labelKey: "{label_key}"}},') == 1
++
++
++def test_catalog_construction_rejects_non_exact_provider_defaults_object() -> None:
++    faithful_but_non_model_payload = _provider_defaults_payload(qwen_enabled=False)
++
++    class ProviderDefaultsDocumentV1Subclass(ProviderDefaultsDocumentV1):
++        pass
++
++    faithful_but_non_exact_model = ProviderDefaultsDocumentV1Subclass.model_validate(
++        faithful_but_non_model_payload,
++        strict=True,
++    )
++
++    with pytest.raises(TypeError):
++        build_owner_search_catalog(cast(ProviderDefaultsDocumentV1, faithful_but_non_model_payload))
++    with pytest.raises(TypeError):
++        build_owner_search_catalog(faithful_but_non_exact_model)
++
++
++@pytest.mark.parametrize(
++    ("qwen_enabled", "expected"),
++    (
++        (None, (OwnerSearchProviderLabel("openai", "OpenAI"),)),
++        (
++            False,
++            (
++                OwnerSearchProviderLabel("openai", "OpenAI"),
++                OwnerSearchProviderLabel("qwen", "Qwen"),
++            ),
++        ),
++        (
++            True,
++            (
++                OwnerSearchProviderLabel("openai", "OpenAI"),
++                OwnerSearchProviderLabel("qwen", "Qwen"),
++            ),
++        ),
++    ),
++)
++def test_catalog_provider_order_depends_only_on_optional_qwen_presence(
++    qwen_enabled: bool | None,
++    expected: tuple[OwnerSearchProviderLabel, ...],
++) -> None:
++    catalog = build_owner_search_catalog(_provider_defaults(qwen_enabled=qwen_enabled))
++
++    assert catalog.providers == expected
+
+## tests/integration/storage/test_owner_search_views.py
+
+--- /dev/null	2026-09-22 21:56:52
++++ tests/integration/storage/test_owner_search_views.py	2026-09-22 21:53:11
+@@ -0,0 +1,920 @@
++from __future__ import annotations
++
++import asyncio
++import threading
++from collections.abc import AsyncIterator, Callable
++from contextlib import asynccontextmanager
++from dataclasses import dataclass
++from datetime import timedelta, timezone
++from typing import Any
++from uuid import UUID, uuid4
++
++import pytest
++import sqlalchemy as sa
++from cryptography.hazmat.primitives.asymmetric import ec
++from tuntun_core.adapters.sqlcipher.async_unit_of_work import AsyncUnitOfWork
++from tuntun_core.adapters.sqlcipher.owner_backup_tokens import BackupTokenCipher
++from tuntun_core.adapters.sqlcipher.owner_search_views import SqlOwnerSearchReader
++from tuntun_core.adapters.sqlcipher.profile_crypto import ProfileCrypto
++from tuntun_core.adapters.sqlcipher.unit_of_work import UnitOfWork
++from tuntun_core.api.owner_admin_dtos import (
++    OwnerSearchFilter,
++    OwnerSearchResultView,
++    OwnerSearchView,
++)
++from tuntun_core.api.owner_auth import OwnerRequestContext
++from tuntun_core.bootstrap.container import build_task1_sqlcipher_uow_factory
++from tuntun_core.bootstrap.owner_search_catalog import build_owner_search_catalog
++from tuntun_core.services.providers.defaults import ProviderDefaultsDocumentV1
++
++from tests.identity_support import task1_test_identity_keys
++from tests.integration.storage import test_owner_backup_views as backup_support
++from tests.integration.storage import test_owner_metadata_views as metadata_support
++from tests.integration.storage import test_production_owner_passkeys as auth
++from tests.integration.storage.test_owner_approval_views import (
++    _exit_after_gate,
++    _finish_pending_tasks,
++)
++
++pytestmark = pytest.mark.asyncio
++
++_BACKUP_RESULT_PREFIX = "owner_record:backup:"
++_UNICODE_OWNER_LABEL = "AI Shalini 花 e\u0301 🌻"
++_FOUR_SOURCE_BACKUP_LABEL = "backup-AI_2026.09.20"
++_AFTER_PAGE_QUERY = "Needle101"
++_AFTER_PAGE_LABEL = "backup-Needle101"
++_PUBLIC_BACKUP_PAGE_SIZE = 100
++
++
++class Clock(auth._MutableClock):
++    def monotonic(self) -> float:
++        return self.now().timestamp()
++
++
++@dataclass(frozen=True, slots=True)
++class Runtime:
++    engine: Any
++    factory: Any
++    clock: Clock
++    keys: Any
++    context: OwnerRequestContext
++    authority: Any
++    reader: SqlOwnerSearchReader
++    crypto: ProfileCrypto
++    tokens: BackupTokenCipher
++    catalog: Any
++
++    @property
++    def household(self) -> UUID:
++        return self.context.principal.household_id
++
++    @property
++    def owner(self) -> UUID:
++        return self.context.principal.subject_id
++
++
++class _InjectedSearchCursor:
++    def __init__(
++        self,
++        underlying: Any,
++        mutate: Callable[[list[Any]], list[Any]],
++    ) -> None:
++        self.underlying = underlying
++        self._mutate = mutate
++        self.closed = False
++
++    def mappings(self) -> _InjectedSearchCursor:
++        return self
++
++    def all(self) -> list[Any]:
++        return self._mutate(list(self.underlying.mappings().all()))
++
++    def close(self) -> None:
++        try:
++            self.underlying.close()
++        finally:
++            self.closed = True
++
++
++def _provider_defaults_with_qwen() -> ProviderDefaultsDocumentV1:
++    return ProviderDefaultsDocumentV1.model_validate(
++        {
++            "schema_version": "tuntun.provider-defaults.v1",
++            "budget": {
++                "timezone": "Asia/Singapore",
++                "soft_limit_micros_sgd": 100_000_000,
++                "hard_limit_micros_sgd": 150_000_000,
++                "reservation_expiry_seconds": 900,
++            },
++            "providers": {
++                "openai": {
++                    "sdk_retries": 0,
++                    "telemetry_enabled": False,
++                    "dedicated_project_required": True,
++                    "provider_hard_limit": {
++                        "currency": "USD",
++                        "interval": "provider_month",
++                        "maximum_threshold_micros_usd": 100_000_000,
++                        "enforcement_status": "enforcing",
++                        "runtime_admin_key_forbidden": True,
++                    },
++                },
++                "qwen": {
++                    "enabled": False,
++                    "live_shadow": False,
++                    "region": "ap-southeast-1",
++                    "endpoint_authority_receipt_id": None,
++                    "sdk_retries": 0,
++                    "runtime_models": ("qwen3.7-plus",),
++                    "benchmark_only_models": ("qwen3.7-max",),
++                    "maximum_sensitivity": "household",
++                },
++            },
++        },
++        strict=True,
++    )
++
++
++@asynccontextmanager
++async def _runtime(migrated_database: Any) -> AsyncIterator[Runtime]:
++    engine = migrated_database.engine
++    household, owner = auth._seed_owner_and_passkey(
++        engine,
++        ec.generate_private_key(ec.SECP256R1()),
++    )
++    context = OwnerRequestContext(principal=auth._principal(household, owner))
++    auth._seed_admin_session(engine, context.principal)
++    auth._seed_webauthn_session_authority(engine, context.principal)
++
++    keys = task1_test_identity_keys()
++    clock = Clock()
++    crypto = ProfileCrypto(keys.profile.root_key, key_id=keys.profile.key_id)
++    with engine.begin() as tx:
++        tx.exec_driver_sql(
++            "UPDATE subjects SET encrypted_display_label=? WHERE id=?",
++            (
++                crypto.seal_display_label(
++                    household,
++                    owner,
++                    context.principal.profile_version,
++                    _UNICODE_OWNER_LABEL,
++                ),
++                str(owner),
++            ),
++        )
++
++    factory = build_task1_sqlcipher_uow_factory(engine, clock, keys)
++    try:
++        authority = auth._owner_service(factory, None, clock)
++        catalog = build_owner_search_catalog(_provider_defaults_with_qwen())
++        reader = SqlOwnerSearchReader(
++            household_id=household,
++            async_uow_factory=factory,
++            clock=clock,
++            keys=keys,
++            authority=authority,
++            catalog=catalog,
++        )
++        tokens = BackupTokenCipher(
++            keys.profile.root_key,
++            source_key_id=keys.profile.key_id,
++            household_id=household,
++        )
++        yield Runtime(
++            engine=engine,
++            factory=factory,
++            clock=clock,
++            keys=keys,
++            context=context,
++            authority=authority,
++            reader=reader,
++            crypto=crypto,
++            tokens=tokens,
++            catalog=catalog,
++        )
++    except BaseException as primary:
++        try:
++            await factory.aclose()
++        except BaseException as cleanup:
++            primary.add_note(
++                f"owner search fixture cleanup raised {type(cleanup).__name__}: {cleanup}"
++            )
++        raise
++    else:
++        await factory.aclose()
++
++
++def _result(
++    result_id: str,
++    kind: str,
++    label: str,
++    target_route: str,
++) -> OwnerSearchResultView:
++    validated = OwnerSearchResultView.model_validate(
++        {
++            "result_id": result_id,
++            "kind": kind,
++            "label": label,
++            "target_route": target_route,
++            "description": None,
++        },
++        strict=True,
++    )
++    return validated.model_copy(update={"label": label})
++
++
++def _backup_handle(result: OwnerSearchResultView) -> str:
++    assert result.result_id.startswith(_BACKUP_RESULT_PREFIX)
++    handle = result.result_id.removeprefix(_BACKUP_RESULT_PREFIX)
++    assert handle.startswith("backh_v1_")
++    assert len(handle) == 81
++    return handle
++
++
++async def test_four_source_projection_preserves_unicode_and_decodes_real_backup_handle(
++    migrated_database: Any,
++) -> None:
++    async with _runtime(migrated_database) as rt:
++        backup_id = UUID("00000000-0000-4000-8000-000000000501")
++        backup_support._insert_complete(
++            rt,
++            backup_id,
++            label=_FOUR_SOURCE_BACKUP_LABEL,
++        )
++
++        assert tuple(provider.provider for provider in rt.catalog.providers) == (
++            "openai",
++            "qwen",
++        )
++        observed = await rt.reader.search(rt.context, OwnerSearchFilter(query="AI", limit=8))
++
++        assert len(observed.results) == 4
++        backup_result = observed.results[3]
++        handle = _backup_handle(backup_result)
++        assert rt.tokens.open_handle(rt.context, handle) == backup_id
++        assert str(backup_id) not in observed.model_dump_json()
++        assert observed == OwnerSearchView(
++            query="AI",
++            results=(
++                _result("route:ai-budget", "route", "AI & budget", "ai-budget"),
++                _result(
++                    f"owner_record:profile:{rt.owner}",
++                    "owner_record",
++                    _UNICODE_OWNER_LABEL,
++                    "people-identity",
++                ),
++                _result(
++                    "owner_record:provider:openai",
++                    "owner_record",
++                    "OpenAI",
++                    "ai-budget",
++                ),
++                _result(
++                    f"{_BACKUP_RESULT_PREFIX}{handle}",
++                    "owner_record",
++                    _FOUR_SOURCE_BACKUP_LABEL,
++                    "backups",
++                ),
++            ),
++            truncated=False,
++        )
++        assert observed.results[1].label.encode("utf-8") == _UNICODE_OWNER_LABEL.encode("utf-8")
++
++
++async def test_match_after_public_backup_page_one_is_found_in_full_corpus(
++    migrated_database: Any,
++) -> None:
++    async with _runtime(migrated_database) as rt:
++        match_id = UUID(int=50_000 + _PUBLIC_BACKUP_PAGE_SIZE)
++        for index in range(_PUBLIC_BACKUP_PAGE_SIZE + 1):
++            backup_id = UUID(int=50_000 + index)
++            backup_support._insert_complete(
++                rt,
++                backup_id,
++                created_at=auth._NOW - timedelta(days=1, seconds=index),
++                label=(
++                    _AFTER_PAGE_LABEL
++                    if index == _PUBLIC_BACKUP_PAGE_SIZE
++                    else f"backup-page-{index:03d}"
++                ),
++            )
++
++        observed = await rt.reader.search(
++            rt.context,
++            OwnerSearchFilter(query=_AFTER_PAGE_QUERY, limit=8),
++        )
++
++        assert len(observed.results) == 1
++        only_result = observed.results[0]
++        handle = _backup_handle(only_result)
++        assert rt.tokens.open_handle(rt.context, handle) == match_id
++        assert str(match_id) not in observed.model_dump_json()
++        assert observed == OwnerSearchView(
++            query=_AFTER_PAGE_QUERY,
++            results=(
++                _result(
++                    f"{_BACKUP_RESULT_PREFIX}{handle}",
++                    "owner_record",
++                    _AFTER_PAGE_LABEL,
++                    "backups",
++                ),
++            ),
++            truncated=False,
++        )
++
++
++@pytest.mark.parametrize("source", ("profiles", "backups"))
++async def test_active_profile_and_backup_overflow_fail_whole_read(
++    migrated_database: Any, source: str
++) -> None:
++    async with _runtime(migrated_database) as rt:
++        if source == "profiles":
++            for index in range(15):
++                metadata_support._profile(rt, label=f"AI person {index}")
++        else:
++            for index in range(256):
++                backup_support._insert_complete(
++                    rt, UUID(int=100_000 + index), label=f"backup-AI-{index}"
++                )
++        healthy = await rt.reader.search(rt.context, OwnerSearchFilter(query="AI", limit=8))
++        assert healthy.truncated is True
++        if source == "profiles":
++            metadata_support._profile(rt, label="AI sentinel")
++        else:
++            backup_support._insert_complete(rt, UUID(int=100_256), label="backup-AI-sentinel")
++        for query in ("AI", "   ", "unmatched"):
++            with pytest.raises(PermissionError, match="^owner_search_unavailable$"):
++                await rt.reader.search(rt.context, OwnerSearchFilter(query=query))
++
++
++async def test_inactive_revoked_and_cross_household_profiles_are_not_decrypted(
++    migrated_database: Any, monkeypatch: pytest.MonkeyPatch
++) -> None:
++    async with _runtime(migrated_database) as rt:
++        other_household = uuid4()
++        with rt.engine.begin() as tx:
++            tx.exec_driver_sql(
++                "INSERT INTO households (id,display_label_ciphertext,timezone,created_at) "
++                "VALUES (?,?,?,?)",
++                (str(other_household), b"synthetic", "Asia/Singapore", auth.utc_storage(auth._NOW)),
++            )
++        hidden = (
++            metadata_support._profile(rt, active=0),
++            metadata_support._profile(rt, active=0, revoked=auth._NOW),
++            metadata_support._profile(rt, household=other_household),
++        )
++        with rt.engine.begin() as tx:
++            for subject in hidden:
++                tx.exec_driver_sql(
++                    "UPDATE subjects SET encrypted_display_label=? WHERE id=?",
++                    (b"corrupt", str(subject)),
++                )
++        decrypted: list[UUID] = []
++        original = ProfileCrypto.open_display_label
++
++        def observed(self: Any, household: UUID, subject: UUID, *args: Any) -> str:
++            decrypted.append(subject)
++            return original(self, household, subject, *args)
++
++        monkeypatch.setattr(ProfileCrypto, "open_display_label", observed)
++        value = await rt.reader.search(rt.context, OwnerSearchFilter(query="Shalini"))
++        assert [item.label for item in value.results] == [_UNICODE_OWNER_LABEL]
++        assert decrypted == [rt.owner]
++
++
++async def test_null_label_backups_are_validated_but_not_returned(migrated_database: Any) -> None:
++    async with _runtime(migrated_database) as rt:
++        for index, state in enumerate(("creating", "failed")):
++            backup_id = UUID(int=200_000 + index)
++            backup_support._insert_complete(rt, backup_id)
++            with rt.engine.begin() as tx:
++                tx.exec_driver_sql(
++                    "UPDATE managed_backups SET confirmation_label=NULL,manifest_json=NULL,"
++                    "manifest_sha256=NULL,archive_id=NULL,state=?,integrity_state=?,"
++                    "completed_at=? WHERE backup_id=?",
++                    (
++                        state,
++                        "unavailable" if state == "creating" else "failed",
++                        None if state == "creating" else auth.utc_storage(auth._NOW),
++                        str(backup_id),
++                    ),
++                )
++        value = await rt.reader.search(rt.context, OwnerSearchFilter(query="backup"))
++        assert [item.result_id for item in value.results] == ["route:backups"]
++        with rt.engine.begin() as tx:
++            tx.exec_driver_sql(
++                "UPDATE managed_backups SET integrity_state='verified' WHERE backup_id=?",
++                (str(UUID(int=200_000)),),
++            )
++        with pytest.raises(PermissionError, match="^owner_search_unavailable$"):
++            await rt.reader.search(rt.context, OwnerSearchFilter(query="   "))
++
++
++@pytest.mark.parametrize("corruption", ("label", "aad", "revoked", "manifest", "backup_label"))
++@pytest.mark.parametrize("query", ("AI", "   ", "unmatched"))
++async def test_corrupt_profile_or_any_backup_row_fails_without_partial_results(
++    migrated_database: Any, corruption: str, query: str
++) -> None:
++    async with _runtime(migrated_database) as rt:
++        subject = metadata_support._profile(rt, label="nonmatching person")
++        backup_id = uuid4()
++        backup_support._insert_complete(rt, backup_id, label="backup-nonmatching")
++        with rt.engine.begin() as tx:
++            if corruption == "label":
++                tx.exec_driver_sql(
++                    "UPDATE subjects SET encrypted_display_label=? WHERE id=?",
++                    (b"x" * 128, str(subject)),
++                )
++            elif corruption == "aad":
++                tx.exec_driver_sql("UPDATE subjects SET version=2 WHERE id=?", (str(subject),))
++            elif corruption == "revoked":
++                tx.exec_driver_sql("PRAGMA ignore_check_constraints=ON")
++                tx.exec_driver_sql(
++                    "UPDATE subjects SET revoked_at=? WHERE id=?",
++                    (auth.utc_storage(auth._NOW), str(subject)),
++                )
++                tx.exec_driver_sql("PRAGMA ignore_check_constraints=OFF")
++            elif corruption == "manifest":
++                tx.exec_driver_sql(
++                    "UPDATE managed_backups SET manifest_sha256=? WHERE backup_id=?",
++                    ("f" * 64, str(backup_id)),
++                )
++            else:
++                tx.exec_driver_sql(
++                    "UPDATE managed_backups SET confirmation_label='invalid' WHERE backup_id=?",
++                    (str(backup_id),),
++                )
++        with pytest.raises(PermissionError, match="^owner_search_unavailable$"):
++            await rt.reader.search(rt.context, OwnerSearchFilter(query=query))
++
++
++@pytest.mark.parametrize("query", ("unknown-no-match", "   "), ids=("no-match", "empty"))
++@pytest.mark.parametrize("fault", ("scope", "duplicate", "reversed"))
++@pytest.mark.parametrize("source", ("profiles", "backups"))
++async def test_returned_search_rows_reject_scope_and_order_before_filtering(
++    migrated_database: Any,
++    monkeypatch: pytest.MonkeyPatch,
++    source: str,
++    fault: str,
++    query: str,
++) -> None:
++    async with _runtime(migrated_database) as rt:
++        profile_id = UUID(int=1 if rt.owner.int != 1 else 2)
++        metadata_support._profile(rt, subject=profile_id, label="nonmatching profile")
++        backup_support._insert_complete(
++            rt,
++            UUID(int=1),
++            label="backup-nonmatching-one",
++        )
++        backup_support._insert_complete(
++            rt,
++            UUID(int=2),
++            label="backup-nonmatching-two",
++        )
++        wrong_household = UUID("ffffffff-ffff-4fff-bfff-ffffffffffff")
++        assert wrong_household != rt.household
++        row_id = "id" if source == "profiles" else "backup_id"
++        sql_marker = (
++            "FROM subjects WHERE household_id=? AND active=1 "
++            if source == "profiles"
++            else "FROM managed_backups WHERE household_id=? "
++        )
++        sql_limit = "LIMIT 17" if source == "profiles" else "LIMIT 257"
++        expected = {
++            ("profiles", "scope"): "invalid profile metadata scope or time",
++            ("profiles", "duplicate"): "search profile order mismatch",
++            ("profiles", "reversed"): "search profile order mismatch",
++            ("backups", "scope"): "search backup household mismatch",
++            ("backups", "duplicate"): "search backup order mismatch",
++            ("backups", "reversed"): "search backup order mismatch",
++        }[(source, fault)]
++        cursors: list[_InjectedSearchCursor] = []
++        injections = 0
++        rollback_events: list[bool] = []
++        real_exec = UnitOfWork.exec_driver_sql
++
++        def mutate(rows: list[Any]) -> list[Any]:
++            assert len(rows) >= 2
++            first, second = rows[:2]
++            assert first[row_id] != second[row_id]
++            if fault == "scope":
++                changed = dict(first)
++                changed["household_id"] = str(wrong_household)
++                assert {key: value for key, value in changed.items() if key != "household_id"} == {
++                    key: value for key, value in first.items() if key != "household_id"
++                }
++                return [changed, *rows[1:]]
++            if fault == "duplicate":
++                return [first, second, second, *rows[2:]]
++            return [second, first, *rows[2:]]
++
++        def execute(
++            self: UnitOfWork,
++            statement: str,
++            parameters: tuple[object, ...] | dict[str, object] = (),
++        ) -> Any:
++            nonlocal injections
++            cursor = real_exec(self, statement, parameters)
++            if sql_marker not in statement or sql_limit not in statement:
++                return cursor
++            assert parameters == (str(rt.household),)
++            injections += 1
++            wrapped = _InjectedSearchCursor(cursor, mutate)
++            cursors.append(wrapped)
++            return wrapped
++
++        def observed_rollback(connection: Any) -> None:
++            del connection
++            rollback_events.append(True)
++
++        result: OwnerSearchView | None = None
++        before_rollbacks = len(rollback_events)
++        sa.event.listen(rt.engine, "rollback", observed_rollback)
++        try:
++            with monkeypatch.context() as scoped:
++                scoped.setattr(UnitOfWork, "exec_driver_sql", execute)
++                with pytest.raises(PermissionError, match="^owner_search_unavailable$") as caught:
++                    result = await rt.reader.search(
++                        rt.context,
++                        OwnerSearchFilter(query=query),
++                    )
++            assert result is None
++            assert injections == 1
++            assert len(cursors) == 1
++            assert cursors[0].closed is True
++            assert cursors[0].underlying.closed is True
++            assert type(caught.value.__cause__) is ValueError
++            assert str(caught.value.__cause__) == expected
++            assert len(rollback_events) == before_rollbacks + 1
++            assert rt.factory._active_owner is None
++
++            recovered = await rt.reader.search(
++                rt.context,
++                OwnerSearchFilter(query="AI"),
++            )
++            assert recovered.results
++            assert rt.factory._active_owner is None
++        finally:
++            sa.event.remove(rt.engine, "rollback", observed_rollback)
++
++
++async def test_source_enumeration_uses_one_uow_and_never_queries_forbidden_tables(
++    migrated_database: Any, monkeypatch: pytest.MonkeyPatch
++) -> None:
++    async with _runtime(migrated_database) as rt:
++        backup_support._insert_complete(rt, uuid4(), label="backup-AI")
++        events: list[str] = []
++        batches: list[list[str]] = []
++        owners: list[Any] = []
++        active: list[str] | None = None
++        real_run = AsyncUnitOfWork.run_sync
++
++        async def run(self: Any, operation: Any) -> Any:
++            nonlocal active
++            owners.append(self)
++            active = []
++            try:
++                return await real_run(self, operation)
++            finally:
++                batches.append(active)
++                active = None
++
++        def sql(*args: Any) -> None:
++            if active is not None:
++                active.append(args[2])
++
++        real_auth = type(rt.authority).require_sole_current_owner_in_uow
++
++        async def authorize(self: Any, *args: Any) -> Any:
++            events.append("auth")
++            owners.append(args[0])
++            return await real_auth(self, *args)
++
++        real_rollback = AsyncUnitOfWork.rollback
++
++        async def rollback(self: Any) -> Any:
++            events.append("rollback")
++            return await real_rollback(self)
++
++        real_exit = AsyncUnitOfWork.__aexit__
++
++        async def exit_uow(self: Any, *args: Any) -> Any:
++            result = await real_exit(self, *args)
++            events.append("exit")
++            return result
++
++        real_seal = BackupTokenCipher.seal_handle
++
++        def seal(self: Any, *args: Any) -> str:
++            events.append("seal")
++            return real_seal(self, *args)
++
++        monkeypatch.setattr(AsyncUnitOfWork, "run_sync", run)
++        monkeypatch.setattr(type(rt.authority), "require_sole_current_owner_in_uow", authorize)
++        monkeypatch.setattr(AsyncUnitOfWork, "rollback", rollback)
++        monkeypatch.setattr(AsyncUnitOfWork, "__aexit__", exit_uow)
++        monkeypatch.setattr(BackupTokenCipher, "seal_handle", seal)
++        sa.event.listen(rt.engine, "before_cursor_execute", sql)
++        try:
++            result = await rt.reader.search(rt.context, OwnerSearchFilter(query="AI"))
++        finally:
++            sa.event.remove(rt.engine, "before_cursor_execute", sql)
++        assert len(result.results) == 4
++        assert len({id(owner) for owner in owners}) == 1
++        source_batches = [
++            batch for batch in batches if any("LIMIT 257" in statement for statement in batch)
++        ]
++        assert len(source_batches) == 1
++        sources = source_batches[0]
++        assert len(sources) == 2
++        assert "FROM subjects" in sources[0] and "LIMIT 17" in sources[0]
++        assert "FROM managed_backups" in sources[1] and "LIMIT 257" in sources[1]
++        assert "ORDER BY id ASC" in sources[0]
++        assert "ORDER BY created_at DESC,backup_id DESC" in sources[1]
++        for forbidden in (
++            "memory",
++            "approval",
++            "consent",
++            "audit",
++            "passkey",
++            "enrollment",
++            "biometric",
++            "camera",
++            "document",
++            "secret",
++            "provenance",
++        ):
++            assert forbidden not in " ".join(sources).lower()
++        assert events == ["auth", "auth", "rollback", "exit", "seal"]
++
++
++async def test_token_is_randomized_current_context_bound_and_uuid_opaque(
++    migrated_database: Any,
++) -> None:
++    async with _runtime(migrated_database) as rt:
++        backup_id = uuid4()
++        backup_support._insert_complete(rt, backup_id, label="backup-unique")
++        values = [
++            await rt.reader.search(rt.context, OwnerSearchFilter(query="unique")) for _ in range(2)
++        ]
++        handles = [_backup_handle(value.results[0]) for value in values]
++        assert handles[0] != handles[1]
++        for value, handle in zip(values, handles, strict=True):
++            assert rt.tokens.open_handle(rt.context, handle) == backup_id
++            assert str(backup_id) not in value.model_dump_json()
++        for field, replacement in (
++            ("admin_session_id", uuid4()),
++            ("subject_id", uuid4()),
++            ("household_id", uuid4()),
++            ("session_version", 2),
++            ("owner_generation", 2),
++            ("profile_version", 2),
++        ):
++            context = OwnerRequestContext(
++                principal=rt.context.principal.model_copy(update={field: replacement})
++            )
++            with pytest.raises(PermissionError):
++                rt.tokens.open_handle(context, handles[0])
++        tampered = handles[0][:-1] + ("A" if handles[0][-1] != "A" else "B")
++        with pytest.raises(PermissionError):
++            rt.tokens.open_handle(rt.context, tampered)
++
++
++async def test_wrong_returned_authority_identity_fails_after_snapshot(
++    migrated_database: Any, monkeypatch: pytest.MonkeyPatch
++) -> None:
++    async with _runtime(migrated_database) as rt:
++        calls = 0
++        real_auth = type(rt.authority).require_sole_current_owner_in_uow
++
++        async def authorize(self: Any, *args: Any) -> Any:
++            nonlocal calls
++            result = await real_auth(self, *args)
++            calls += 1
++            if calls == 2:
++                return OwnerRequestContext(
++                    principal=result.principal.model_copy(update={"subject_id": uuid4()})
++                )
++            return result
++
++        monkeypatch.setattr(type(rt.authority), "require_sole_current_owner_in_uow", authorize)
++        with pytest.raises(PermissionError, match="^owner_search_unavailable$"):
++            await rt.reader.search(rt.context, OwnerSearchFilter(query="AI"))
++        assert calls == 2
++
++
++@pytest.mark.parametrize("fence", range(4))
++@pytest.mark.parametrize("movement", ("backward", "expired", "naive"))
++async def test_backward_or_expired_clock_at_each_fence_never_publishes(
++    migrated_database: Any, monkeypatch: pytest.MonkeyPatch, fence: int, movement: str
++) -> None:
++    async with _runtime(migrated_database) as rt:
++        calls = 0
++
++        def now() -> Any:
++            nonlocal calls
++            index = calls
++            calls += 1
++            if index == fence:
++                if movement == "backward":
++                    return auth._NOW - timedelta(microseconds=1)
++                if movement == "expired":
++                    return rt.context.principal.idle_expires_at
++                return auth._NOW.replace(tzinfo=None)
++            return auth._NOW
++
++        monkeypatch.setattr(rt.clock, "now", now)
++        with pytest.raises(PermissionError, match="^owner_search_unavailable$"):
++            await rt.reader.search(rt.context, OwnerSearchFilter(query="AI"))
++
++
++@pytest.mark.parametrize("phase", ("sql", "terminal_auth", "rollback", "exit", "pre_exit"))
++async def test_cancellation_during_sql_terminal_auth_rollback_and_exit_is_owned(
++    migrated_database: Any, monkeypatch: pytest.MonkeyPatch, phase: str
++) -> None:
++    async with _runtime(migrated_database) as rt:
++        entered = asyncio.Event()
++        released = threading.Event()
++        completed = threading.Event()
++        exited = asyncio.Event()
++        loop = asyncio.get_running_loop()
++        calls = 0
++        terminal_auth = False
++        task: asyncio.Task[Any] | None = None
++
++        def block() -> None:
++            loop.call_soon_threadsafe(entered.set)
++            if not released.wait(10):
++                raise AssertionError("test worker gate timed out")
++            completed.set()
++
++        real_auth = type(rt.authority).require_sole_current_owner_in_uow
++
++        async def authorize(self: Any, *args: Any) -> Any:
++            nonlocal calls, terminal_auth
++            calls += 1
++            terminal_auth = calls == 2
++            return await real_auth(self, *args)
++
++        def sql(*args: Any) -> None:
++            if (phase == "sql" and "LIMIT 17" in args[2]) or (
++                phase == "terminal_auth" and terminal_auth and not completed.is_set()
++            ):
++                block()
++
++        real_rollback = UnitOfWork.rollback
++
++        def rollback(self: Any) -> Any:
++            if phase == "rollback" and not completed.is_set():
++                block()
++            return real_rollback(self)
++
++        real_sync_exit = UnitOfWork.__exit__
++
++        def sync_exit(self: Any, *args: Any) -> Any:
++            if phase == "exit":
++                block()
++            return real_sync_exit(self, *args)
++
++        real_exit = AsyncUnitOfWork.__aexit__
++
++        async def exit_uow(self: Any, *args: Any) -> Any:
++            if phase == "pre_exit":
++                return await _exit_after_gate(
++                    real_exit, self, args, asyncio.Event(), entered=entered, exit_done=exited
++                )
++            try:
++                return await real_exit(self, *args)
++            finally:
++                exited.set()
++
++        monkeypatch.setattr(type(rt.authority), "require_sole_current_owner_in_uow", authorize)
++        monkeypatch.setattr(UnitOfWork, "rollback", rollback)
++        monkeypatch.setattr(UnitOfWork, "__exit__", sync_exit)
++        monkeypatch.setattr(AsyncUnitOfWork, "__aexit__", exit_uow)
++        sa.event.listen(rt.engine, "before_cursor_execute", sql)
++        try:
++            task = asyncio.create_task(rt.reader.search(rt.context, OwnerSearchFilter(query="AI")))
++            await asyncio.wait_for(entered.wait(), 3)
++            task.cancel("search cancellation")
++            if phase != "pre_exit":
++                await asyncio.sleep(0)
++                assert not task.done()
++            released.set()
++            with pytest.raises(asyncio.CancelledError, match="search cancellation"):
++                await task
++            assert exited.is_set()
++            if phase != "pre_exit":
++                assert completed.is_set()
++            assert rt.factory._active_owner is None
++        finally:
++            released.set()
++            sa.event.remove(rt.engine, "before_cursor_execute", sql)
++            await _finish_pending_tasks(task)
++
++
++@pytest.mark.parametrize("phase", ("auth", "exit", "projection"))
++@pytest.mark.parametrize("field", ("query", "limit_type", "session_type"))
++async def test_caller_fingerprints_reject_value_and_type_mutation(
++    migrated_database: Any, monkeypatch: pytest.MonkeyPatch, phase: str, field: str
++) -> None:
++    from tuntun_core.adapters.sqlcipher import owner_search_views as views
++
++    async with _runtime(migrated_database) as rt:
++        filters = OwnerSearchFilter(query="AI", limit=1)
++
++        def mutate() -> None:
++            if field == "query":
++                object.__setattr__(filters, "query", "changed")
++            elif field == "limit_type":
++                object.__setattr__(filters, "limit", True)
++            else:
++                object.__setattr__(rt.context.principal, "session_version", True)
++
++        if phase == "auth":
++            real_auth = type(rt.authority).require_sole_current_owner_in_uow
++
++            async def authorize(self: Any, *args: Any) -> Any:
++                result = await real_auth(self, *args)
++                mutate()
++                return result
++
++            monkeypatch.setattr(type(rt.authority), "require_sole_current_owner_in_uow", authorize)
++        elif phase == "exit":
++            real_exit = AsyncUnitOfWork.__aexit__
++
++            async def exit_uow(self: Any, *args: Any) -> Any:
++                result = await real_exit(self, *args)
++                mutate()
++                return result
++
++            monkeypatch.setattr(AsyncUnitOfWork, "__aexit__", exit_uow)
++        else:
++            real_project = views.project_owner_search
++
++            def project(*args: Any) -> Any:
++                result = real_project(*args)
++                mutate()
++                return result
++
++            monkeypatch.setattr(views, "project_owner_search", project)
++        with pytest.raises(PermissionError, match="^owner_search_unavailable$"):
++            await rt.reader.search(rt.context, filters)
++
++
++@pytest.mark.parametrize("field", ("authenticated_at", "idle_expires_at", "absolute_expires_at"))
++async def test_post_exit_caller_timestamp_must_retain_exact_utc(
++    migrated_database: Any, monkeypatch: pytest.MonkeyPatch, field: str
++) -> None:
++    async with _runtime(migrated_database) as rt:
++        real_exit = AsyncUnitOfWork.__aexit__
++
++        async def exit_uow(self: Any, *args: Any) -> Any:
++            result = await real_exit(self, *args)
++            original = getattr(rt.context.principal, field)
++            moved = original.astimezone(timezone(timedelta(hours=1)))
++            assert moved == original and moved.utcoffset() != timedelta(0)
++            object.__setattr__(rt.context.principal, field, moved)
++            return result
++
++        monkeypatch.setattr(AsyncUnitOfWork, "__aexit__", exit_uow)
++        with pytest.raises(PermissionError, match="^owner_search_unavailable$"):
++            await rt.reader.search(rt.context, OwnerSearchFilter(query="AI"))
++
++
++async def test_cleanup_failure_preserves_primary_and_secondary_errors(
++    migrated_database: Any, monkeypatch: pytest.MonkeyPatch
++) -> None:
++    async with _runtime(migrated_database) as rt:
++        entered = asyncio.Event()
++        release = threading.Event()
++        loop = asyncio.get_running_loop()
++        task: asyncio.Task[Any] | None = None
++        secondary = RuntimeError("synthetic close secondary")
++        real_exit = UnitOfWork.__exit__
++
++        def exit_with_secondary(self: Any, *args: Any) -> None:
++            real_exit(self, *args)
++            raise secondary
++
++        def sql(*args: Any) -> None:
++            if "LIMIT 17" in args[2]:
++                loop.call_soon_threadsafe(entered.set)
++                if not release.wait(10):
++                    raise AssertionError("test SQL gate timed out")
++
++        monkeypatch.setattr(UnitOfWork, "__exit__", exit_with_secondary)
++        sa.event.listen(rt.engine, "before_cursor_execute", sql)
++        try:
++            task = asyncio.create_task(rt.reader.search(rt.context, OwnerSearchFilter(query="AI")))
++            await asyncio.wait_for(entered.wait(), 3)
++            task.cancel("primary cancellation")
++            release.set()
++            with pytest.raises(asyncio.CancelledError, match="primary cancellation") as caught:
++                await task
++            assert any("synthetic close secondary" in note for note in caught.value.__notes__)
++            assert rt.factory._active_owner is None
++        finally:
++            release.set()
++            sa.event.remove(rt.engine, "before_cursor_execute", sql)
++            await _finish_pending_tasks(task)
+
+## tests/integration/test_owner_search_http.py
+
+--- /dev/null	2026-09-22 21:56:53
++++ tests/integration/test_owner_search_http.py	2026-09-22 21:32:14
+@@ -0,0 +1,479 @@
++from __future__ import annotations
++
++import base64
++import hashlib
++import json
++import sys
++from collections.abc import AsyncIterator
++from dataclasses import dataclass
++from datetime import timedelta
++from typing import Any
++from uuid import UUID, uuid4
++
++import httpx
++import pytest
++import pytest_asyncio
++from cryptography.hazmat.primitives import hashes
++from cryptography.hazmat.primitives.asymmetric import ec
++from tuntun_core.adapters.sqlcipher.async_unit_of_work import AsyncUnitOfWorkFactory
++from tuntun_core.adapters.sqlcipher.owner_approval_history import (
++    ApprovalHistoryVerificationKeys,
++)
++from tuntun_core.adapters.sqlcipher.profile_crypto import ProfileCrypto
++from tuntun_core.api.middleware import OwnerApiBoundaryConfig
++from tuntun_core.api.owner_app import OwnerAppDependencies, create_owner_app
++from tuntun_core.api.owner_reads import OwnerReadPorts
++from tuntun_core.bootstrap.owner_read_views import build_owner_read_ports
++from tuntun_core.services.auth.owner_passkeys import build_production_owner_auth_ports
++from tuntun_core.services.auth.webauthn import WebAuthnRelyingParty
++from tuntun_core.services.budget.evidence import BudgetEvidenceService
++from tuntun_core.services.storage_time import utc_storage
++
++from tests.identity_support import task1_test_identity_keys
++from tests.integration.privacy.test_runtime_observation_composition import _build_container
++from tests.integration.storage import test_owner_backup_views as backup_support
++from tests.integration.storage import test_owner_metadata_views as metadata_support
++from tests.integration.storage import test_owner_profile_mutations as support
++from tests.integration.storage import test_production_owner_passkeys as passkeys
++
++pytestmark = pytest.mark.asyncio
++pytest_plugins = ("tests.integration.storage.conftest", "tests.fixtures.budget")
++
++
++@dataclass
++class Runtime:
++    client: httpx.AsyncClient
++    proof_key: ec.EllipticCurvePrivateKey
++    token: str
++    nonce: str
++    clock: Any
++    engine: Any
++    factory: AsyncUnitOfWorkFactory
++    auth: Any
++    reads: OwnerReadPorts
++    household: UUID
++    owner: UUID
++    crypto: ProfileCrypto
++
++    async def signed_get(self, path: str, *, body: bytes = b"") -> httpx.Response:
++        payload = json.dumps(
++            {
++                "ath": passkeys._b64url(hashlib.sha256(self.token.encode("ascii")).digest()),
++                "body_sha256": passkeys._b64url(hashlib.sha256(body).digest()),
++                "htm": "GET",
++                "htu": support._HTTP_ORIGIN + path,
++                "iat": int(self.clock.now().timestamp()),
++                "jti": str(uuid4()),
++                "nonce": self.nonce,
++                "v": 1,
++            },
++            separators=(",", ":"),
++            sort_keys=True,
++        ).encode("utf-8")
++        signature = self.proof_key.sign(payload, ec.ECDSA(hashes.SHA256()))
++        proof = f"tuntun-dpop-v1.{passkeys._b64url(payload)}.{passkeys._b64url(signature)}"
++        response = await self.client.request(
++            "GET",
++            path,
++            content=body,
++            headers={
++                "Authorization": f"Tuntun {self.token}",
++                "DPoP": proof,
++            },
++        )
++        self.nonce = response.headers.get("dpop-nonce", self.nonce)
++        return response
++
++
++@pytest_asyncio.fixture
++async def search_runtime(
++    migrated_database: Any,
++    tmp_path: Any,
++    catalog: Any,
++) -> AsyncIterator[Runtime]:
++    engine = migrated_database.engine
++    passkey = ec.generate_private_key(ec.SECP256R1())
++    household, owner = passkeys._seed_owner_and_passkey(engine, passkey)
++    with engine.begin() as tx:
++        tx.exec_driver_sql(
++            "UPDATE webauthn_credentials SET rp_id=?,origin=?",
++            (support._HTTP_RP_ID, support._HTTP_ORIGIN),
++        )
++    keys, clock = task1_test_identity_keys(), metadata_support.Clock()
++    crypto = ProfileCrypto(keys.profile.root_key, key_id=keys.profile.key_id)
++    with engine.begin() as tx:
++        tx.exec_driver_sql(
++            "UPDATE subjects SET encrypted_display_label=? WHERE id=?",
++            (crypto.seal_display_label(household, owner, 1, "Synthetic owner"), str(owner)),
++        )
++    factory = AsyncUnitOfWorkFactory(engine)
++    production = None
++    try:
++        production, _ = _build_container(
++            tmp_path,
++            factory,
++            clock,
++            catalog,
++            BudgetEvidenceService(bytes(range(32)), "overview-http-budget-v1", clock),
++            enabled=True,
++        )
++        boundary = OwnerApiBoundaryConfig(
++            access_mode="loopback",
++            allowed_host="127.0.0.1:8787",
++            allowed_origin=support._HTTP_ORIGIN,
++        )
++        identity, actions = production.task1_identity, production.action_memory
++        assert identity is not None and actions is not None
++        auth = build_production_owner_auth_ports(
++            uow_factory=factory,
++            clock=clock,
++            relying_party=WebAuthnRelyingParty(
++                rp_id=support._HTTP_RP_ID,
++                origin=support._HTTP_ORIGIN,
++                rp_name="Tuntun",
++            ),
++            local_authentication=identity.identity_services.authentication,
++            binding_root=keys.action_parameters.root_key,
++            binding_key_id=keys.action_parameters.key_id,
++        )
++        reads = build_owner_read_ports(
++            household_id=household,
++            async_uow_factory=factory,
++            clock=clock,
++            keys=keys,
++            auth=auth,
++            memory_queries=actions.memory_queries,
++            action_proposals=actions.action_proposals,
++            consents=identity.identity_services.consents,
++            provider_budget_read_sources=production.require_owner_provider_budget_read_sources(),
++            reachy_access_read_sources=production.owner_reachy_access_read_sources(boundary),
++            offline_read_sources=production.owner_offline_read_sources(boundary),
++            privacy_read_sources=production.owner_privacy_read_sources(boundary),
++            approval_history_keys=ApprovalHistoryVerificationKeys(keys.action_parameters),
++        )
++        app = create_owner_app(OwnerAppDependencies(boundary=boundary, auth=auth, reads=reads))
++        proof_key = ec.generate_private_key(ec.SECP256R1())
++        async with httpx.AsyncClient(
++            transport=httpx.ASGITransport(app=app, client=("127.0.0.1", 47000)),
++            base_url=support._HTTP_ORIGIN,
++            headers={"Origin": support._HTTP_ORIGIN},
++        ) as client:
++            options = await client.post("/api/v1/auth/login/passkey/options", json={})
++            assert options.status_code == 200, options.text
++            challenge = json.loads(base64.b64decode(options.json()["public_key_options_json_b64"]))
++            login = await client.post(
++                "/api/v1/auth/login/passkey/verify",
++                json={
++                    "assertion": passkeys._assertion(
++                        private_key=passkey,
++                        challenge=passkeys._unb64url(challenge["challenge"]),
++                        user_handle=passkeys._user_handle(household, owner),
++                        origin=support._HTTP_ORIGIN,
++                        rp_id=support._HTTP_RP_ID,
++                    ).model_dump(mode="json"),
++                    "proof_public_key_p256_jwk_b64": passkeys._proof_public_key_b64(proof_key),
++                },
++            )
++            assert login.status_code == 200, login.text
++            yield Runtime(
++                client=client,
++                proof_key=proof_key,
++                token=login.json()["loopback_token"],
++                nonce=login.json()["proof_nonce"],
++                clock=clock,
++                engine=engine,
++                factory=factory,
++                auth=auth,
++                reads=reads,
++                household=household,
++                owner=owner,
++                crypto=crypto,
++            )
++    finally:
++        primary = sys.exception()
++        errors: list[BaseException] = []
++        if production is not None:
++            try:
++                production.core_process_lease.release_after_shutdown()
++            except BaseException as error:
++                errors.append(error)
++        try:
++            await factory.aclose()
++        except BaseException as error:
++            errors.append(error)
++        if errors:
++            if primary is not None:
++                for error in errors:
++                    primary.add_note(
++                        f"Owner search fixture cleanup: {type(error).__name__}: {error}"
++                    )
++            else:
++                first, *rest = errors
++                for error in rest:
++                    first.add_note(f"Additional cleanup: {type(error).__name__}: {error}")
++                raise first
++
++
++async def test_authenticated_production_owner_search_is_available(
++    search_runtime: Runtime,
++) -> None:
++    response = await search_runtime.signed_get("/api/v1/search?query=Home&limit=8")
++    assert response.status_code == 200, response.text
++    assert response.headers["cache-control"] == "no-store"
++    assert response.json() == {
++        "query": "Home",
++        "results": [
++            {
++                "result_id": "route:home",
++                "kind": "route",
++                "label": "Home",
++                "target_route": "home",
++                "description": None,
++            }
++        ],
++        "truncated": False,
++    }
++
++
++async def test_authenticated_search_returns_all_eligible_source_classes(
++    search_runtime: Runtime, monkeypatch: pytest.MonkeyPatch
++) -> None:
++    rt = search_runtime
++    label = "AI Cafe\u0301 花"
++    profile_id = metadata_support._profile(rt, label=label)
++    backup_id = uuid4()
++    backup_label = "backup-AI_Cafe_2026.09.20"
++    backup_support._insert_complete(rt, backup_id, label=backup_label)
++    reader = rt.reads.owner_search_reader.__self__
++    original = reader._authorize
++    contexts = []
++
++    async def authorize(uow, context, now):
++        contexts.append(context)
++        return await original(uow, context, now)
++
++    monkeypatch.setattr(reader, "_authorize", authorize)
++    response = await rt.signed_get("/api/v1/search?query=AI&limit=8")
++    assert response.status_code == 200, response.text
++    assert response.headers["cache-control"] == "no-store"
++    payload = response.json()
++    rows = payload["results"]
++    assert payload["query"] == "AI" and payload["truncated"] is False
++    assert len(rows) == 4
++    handle = rows[3]["result_id"].removeprefix("owner_record:backup:")
++    assert handle.startswith("backh_v1_") and len(handle) == 81
++    assert len(contexts) == 2
++    assert reader._tokens.open_handle(contexts[-1], handle) == backup_id
++    assert str(backup_id) not in response.text
++    assert rows == [
++        {
++            "result_id": "route:ai-budget",
++            "kind": "route",
++            "label": "AI & budget",
++            "target_route": "ai-budget",
++            "description": None,
++        },
++        {
++            "result_id": f"owner_record:profile:{profile_id}",
++            "kind": "owner_record",
++            "label": label,
++            "target_route": "people-identity",
++            "description": None,
++        },
++        {
++            "result_id": "owner_record:provider:openai",
++            "kind": "owner_record",
++            "label": "OpenAI",
++            "target_route": "ai-budget",
++            "description": None,
++        },
++        {
++            "result_id": f"owner_record:backup:{handle}",
++            "kind": "owner_record",
++            "label": backup_label,
++            "target_route": "backups",
++            "description": None,
++        },
++    ]
++    assert [ord(char) for char in rows[1]["label"]] == [ord(char) for char in label]
++    assert rows[1]["label"].encode("utf-8") == label.encode("utf-8")
++    assert label.encode("utf-8") in response.content
++    assert all(row["kind"] != "device" and row["description"] is None for row in rows)
++
++
++async def test_normalized_empty_query_returns_exact_empty_200(search_runtime: Runtime) -> None:
++    response = await search_runtime.signed_get("/api/v1/search?query=%20%E3%80%80%20&limit=8")
++    assert response.status_code == 200, response.text
++    assert response.headers["cache-control"] == "no-store"
++    assert response.json() == {"query": " \u3000 ", "results": [], "truncated": False}
++
++
++async def test_registered_capability_remains_true_when_search_health_returns_503(
++    search_runtime: Runtime,
++) -> None:
++    rt = search_runtime
++    before_nonce = rt.nonce
++    capabilities = await rt.signed_get("/api/v1/capabilities")
++    assert capabilities.status_code == 200, capabilities.text
++    assert capabilities.json()["owner_search_available"] is True
++    assert "/api/v1/search" in capabilities.json()["read_paths"]
++    assert rt.nonce != before_nonce
++    with rt.engine.begin() as tx:
++        tx.exec_driver_sql(
++            "UPDATE subjects SET encrypted_display_label=? WHERE id=?",
++            (b"corrupt", str(rt.owner)),
++        )
++    response = await rt.signed_get("/api/v1/search?query=Home&limit=8")
++    assert response.status_code == 503
++    assert response.headers["cache-control"] == "no-store"
++    assert response.json() == {"detail": {"code": "owner_read_unavailable"}}
++    after = await rt.signed_get("/api/v1/capabilities")
++    assert after.status_code == 200
++    assert after.json()["owner_search_available"] is True
++
++
++@pytest.mark.parametrize(
++    ("query", "body"),
++    [
++        ("query=Home&limit=08", b""),
++        ("query=Home&limit=0", b""),
++        ("query=Home&limit=21", b""),
++        ("query=Home&query=Home", b""),
++        ("query=Home&limit=8&limit=8", b""),
++        ("query=Home&unknown=value", b""),
++        ("query=", b""),
++        ("query=%01", b""),
++        ("query=Home", b"{}"),
++    ],
++    ids=[
++        "leading-zero",
++        "zero",
++        "over-limit",
++        "duplicate-query",
++        "duplicate-limit",
++        "unknown",
++        "empty",
++        "control",
++        "body",
++    ],
++)
++async def test_noncanonical_duplicate_unknown_or_body_query_never_calls_reader(
++    search_runtime: Runtime, monkeypatch: pytest.MonkeyPatch, query: str, body: bytes
++) -> None:
++    calls = []
++
++    async def forbidden(self, context, filters):
++        calls.append((context, filters))
++        raise AssertionError("invalid query reached reader")
++
++    monkeypatch.setattr(OwnerReadPorts, "search", forbidden)
++    response = await search_runtime.signed_get(f"/api/v1/search?{query}", body=body)
++    assert response.status_code == 422, response.text
++    assert response.headers["cache-control"] == "no-store"
++    assert calls == []
++
++
++@pytest.mark.parametrize("source", ["profile", "backup"])
++async def test_corrupt_source_returns_no_store_503_without_partial_json(
++    search_runtime: Runtime, source: str
++) -> None:
++    rt = search_runtime
++    if source == "profile":
++        with rt.engine.begin() as tx:
++            tx.exec_driver_sql(
++                "UPDATE subjects SET encrypted_display_label=? WHERE id=?",
++                (b"broken-envelope", str(rt.owner)),
++            )
++    else:
++        backup_id = uuid4()
++        backup_support._insert_complete(rt, backup_id)
++        with rt.engine.begin() as tx:
++            tx.exec_driver_sql(
++                "UPDATE managed_backups SET confirmation_label=? WHERE backup_id=?",
++                ("invalid/control\n", str(backup_id)),
++            )
++    response = await rt.signed_get("/api/v1/search?query=Home&limit=8")
++    assert response.status_code == 503, response.text
++    assert response.headers["cache-control"] == "no-store"
++    assert response.json() == {"detail": {"code": "owner_read_unavailable"}}
++    assert "results" not in response.text and "route:home" not in response.text
++
++
++@pytest.mark.parametrize("change", ["revoked", "rotated", "expired"])
++async def test_revoked_rotated_or_expired_owner_cannot_publish_search(
++    search_runtime: Runtime, monkeypatch: pytest.MonkeyPatch, change: str
++) -> None:
++    rt = search_runtime
++    calls = []
++
++    async def forbidden(self, context, filters):
++        calls.append((context, filters))
++        raise AssertionError("invalid owner reached reader")
++
++    monkeypatch.setattr(OwnerReadPorts, "search", forbidden)
++    if change == "expired":
++        rt.clock.advance(timedelta(hours=9))
++    else:
++        with rt.engine.begin() as tx:
++            if change == "revoked":
++                tx.exec_driver_sql(
++                    "UPDATE admin_sessions SET revoked_at=? WHERE household_id=?",
++                    (utc_storage(rt.clock.now()), str(rt.household)),
++                )
++            else:
++                tx.exec_driver_sql(
++                    "UPDATE current_owner_authority SET owner_generation=2 WHERE household_id=?",
++                    (str(rt.household),),
++                )
++    response = await rt.signed_get("/api/v1/search?query=Home&limit=8")
++    assert response.status_code == 401, response.text
++    assert response.headers["cache-control"] == "no-store"
++    assert "results" not in response.text
++    assert calls == []
++
++
++async def test_route_layer_final_revalidation_rejects_late_context_change(
++    search_runtime: Runtime, monkeypatch: pytest.MonkeyPatch
++) -> None:
++    rt = search_runtime
++    reader = rt.reads.owner_search_reader.__self__
++    authorizations = []
++    rejections = []
++    original_authorize = reader._authorize
++    original_current = rt.auth.sessions.require_current_loopback_principal
++
++    async def authorize(uow, *args):
++        result = await original_authorize(uow, *args)
++        authorizations.append(uow)
++        return result
++
++    async def revoke(principal):
++        if authorizations:
++            assert len(authorizations) == 2 and authorizations[0] is authorizations[1]
++            assert rt.factory._active_owner is None
++            with rt.engine.begin() as tx:
++                tx.exec_driver_sql(
++                    "UPDATE admin_sessions SET revoked_at=? WHERE id=?",
++                    (utc_storage(rt.clock.now()), str(principal.admin_session_id)),
++                )
++            rejections.append(principal.admin_session_id)
++        return await original_current(principal)
++
++    monkeypatch.setattr(reader, "_authorize", authorize)
++    monkeypatch.setattr(rt.auth.sessions, "require_current_loopback_principal", revoke)
++    response = await rt.signed_get("/api/v1/search?query=Home&limit=8")
++    assert response.status_code == 401, response.text
++    assert response.headers["cache-control"] == "no-store"
++    assert len(rejections) == 1
++    assert "results" not in response.text and "route:home" not in response.text
++
++
++async def test_web_search_status_remains_a_separate_unavailable_port(
++    search_runtime: Runtime,
++) -> None:
++    search = await search_runtime.signed_get("/api/v1/search?query=Home&limit=8")
++    assert search.status_code == 200, search.text
++    status = await search_runtime.signed_get("/api/v1/search/status")
++    assert status.status_code == 503
++    assert status.headers["cache-control"] == "no-store"
++    assert status.json() == {"detail": {"code": "owner_read_unavailable"}}
+
+## apps/core/src/tuntun_core/adapters/sqlcipher/owner_metadata_snapshots.py
+
+--- .superpowers/sdd/owner-search-before/apps/core/src/tuntun_core/adapters/sqlcipher/owner_metadata_snapshots.py	2026-09-22 20:42:48
++++ apps/core/src/tuntun_core/adapters/sqlcipher/owner_metadata_snapshots.py	2026-09-22 21:16:34
+@@ -188,21 +188,65 @@
+     if len(snapshots) > filters.limit + 1:
+         raise ValueError("profile page overflow")
+     for row in snapshots:
+         position = (row.created_at, str(row.subject_id))
+         if previous is not None and position <= previous:
+             raise ValueError("profile page order mismatch")
+         if filters.profile_class is not None and row.profile_class != filters.profile_class.value:
+             raise ValueError("profile class filter mismatch")
+         if filters.active is not None and row.active is not filters.active:
+             raise ValueError("profile active filter mismatch")
++        previous = position
++    return tuple(
++        (
++            row.subject_id,
++            row.household_id,
++            row.profile_class,
++            row.active,
++            row.version,
++            row.encrypted_display_label,
++            row.created_at,
++            row.updated_at,
++            row.revoked_at,
++        )
++        for row in snapshots
++    )
++
++
++def select_owner_search_profiles(
++    tx: UnitOfWorkProtocol, household_id: UUID
++) -> tuple[ProfileSnapshotData, ...]:
++    """Read the bounded active corpus without public page truncation."""
++    if type(household_id) is not UUID:
++        raise TypeError("search household must be exact UUID")
++    cursor = tx.exec_driver_sql(
++        f"SELECT {_PROFILE_COLUMNS} FROM subjects WHERE household_id=? AND active=1 "
++        "ORDER BY id ASC LIMIT 17",
++        (str(household_id),),
++    )
++    try:
++        snapshots = tuple(
++            _profile_snapshot(cast(Mapping[str, object], row), household_id)
++            for row in cursor.mappings().all()
++        )
++    finally:
++        cursor.close()
++    previous: str | None = None
++    for row in snapshots:
++        position = str(row.subject_id)
++        if not row.active or row.revoked_at is not None:
++            raise ValueError("invalid active search profile")
++        if previous is not None and position <= previous:
++            raise ValueError("search profile order mismatch")
+         previous = position
++    if len(snapshots) > 16:
++        raise ValueError("search profile corpus overflow")
+     return tuple(
+         (
+             row.subject_id,
+             row.household_id,
+             row.profile_class,
+             row.active,
+             row.version,
+             row.encrypted_display_label,
+             row.created_at,
+             row.updated_at,
+
+## apps/core/src/tuntun_core/adapters/sqlcipher/owner_backup_snapshots.py
+
+--- .superpowers/sdd/owner-search-before/apps/core/src/tuntun_core/adapters/sqlcipher/owner_backup_snapshots.py	2026-09-22 20:42:49
++++ apps/core/src/tuntun_core/adapters/sqlcipher/owner_backup_snapshots.py	2026-09-22 21:16:34
+@@ -258,10 +258,40 @@
+     rows = uow.exec_driver_sql(query, parameters).mappings().all()
+     snapshots = tuple(_snapshot(cast(Mapping[str, object], row)) for row in rows)
+     if len(snapshots) > _FETCH_SIZE:
+         raise ValueError("backup page overflow")
+     for snapshot in snapshots:
+         position = (snapshot[4], str(snapshot[0]))
+         if previous is not None and position >= previous:
+             raise ValueError("backup page order mismatch")
+         previous = position
+     return snapshots
++
++
++def list_owner_search_backups(
++    tx: UnitOfWorkProtocol, household_id: UUID
++) -> tuple[BackupSnapshot, ...]:
++    """Validate the entire bounded household backup corpus in one snapshot."""
++    if type(household_id) is not UUID:
++        raise TypeError("search household must be exact UUID")
++    cursor = tx.exec_driver_sql(
++        f"SELECT household_id,{_COLUMNS} FROM managed_backups WHERE household_id=? "
++        "ORDER BY created_at DESC,backup_id DESC LIMIT 257",
++        (str(household_id),),
++    )
++    snapshots: list[BackupSnapshot] = []
++    previous: tuple[datetime, str] | None = None
++    try:
++        for row in cursor.mappings().all():
++            if _uuid(row["household_id"]) != household_id:
++                raise ValueError("search backup household mismatch")
++            snapshot = _snapshot(cast(Mapping[str, object], row))
++            position = (snapshot[4], str(snapshot[0]))
++            if previous is not None and position >= previous:
++                raise ValueError("search backup order mismatch")
++            previous = position
++            snapshots.append(snapshot)
++    finally:
++        cursor.close()
++    if len(snapshots) > 256:
++        raise ValueError("search backup corpus overflow")
++    return tuple(snapshots)
+
+## apps/core/src/tuntun_core/bootstrap/owner_read_views.py
+
+--- .superpowers/sdd/owner-search-before/apps/core/src/tuntun_core/bootstrap/owner_read_views.py	2026-09-22 20:42:50
++++ apps/core/src/tuntun_core/bootstrap/owner_read_views.py	2026-09-22 21:30:33
+@@ -12,32 +12,34 @@
+ from tuntun_core.adapters.sqlcipher.owner_consent_views import SqlOwnerConsentReader
+ from tuntun_core.adapters.sqlcipher.owner_memory_views import SqlOwnerMemoryReader
+ from tuntun_core.adapters.sqlcipher.owner_metadata_views import SqlOwnerMetadataReader
+ from tuntun_core.adapters.sqlcipher.owner_offline_views import OwnerOfflineReader
+ from tuntun_core.adapters.sqlcipher.owner_overview_views import SqlOwnerOverviewReader
+ from tuntun_core.adapters.sqlcipher.owner_privacy_views import OwnerPrivacyReader
+ from tuntun_core.adapters.sqlcipher.owner_provider_budget_views import (
+     SqlOwnerProviderBudgetReader,
+ )
+ from tuntun_core.adapters.sqlcipher.owner_reachy_access_views import OwnerReachyAccessReader
++from tuntun_core.adapters.sqlcipher.owner_search_views import SqlOwnerSearchReader
+ from tuntun_core.api.auth_dtos import PasskeyListView
+ from tuntun_core.api.owner_auth import OwnerAuthPorts, OwnerRequestContext
+ from tuntun_core.api.owner_reads import OwnerReadPorts
+ from tuntun_core.services.actions.proposals import ActionProposalService
+ from tuntun_core.services.auth.owner_passkeys import ProductionOwnerPasskeyAuthService
+ from tuntun_core.services.identity.consent import ConsentService
+ from tuntun_core.services.identity.runtime import Task1IdentityKeyBundle
+ 
+ from .owner_offline_sources import OwnerOfflineReadSources
+ from .owner_privacy_sources import OwnerPrivacyReadSources
+ from .owner_provider_budget_sources import OwnerProviderBudgetReadSources
+ from .owner_reachy_access_sources import OwnerReachyAccessReadSources
++from .owner_search_catalog import build_owner_search_catalog
+ 
+ 
+ def build_owner_read_ports(
+     *,
+     household_id: UUID,
+     async_uow_factory: AsyncUnitOfWorkFactory,
+     clock: ClockPort,
+     keys: Task1IdentityKeyBundle,
+     auth: OwnerAuthPorts,
+     memory_queries: LocalMemoryQueryService,
+@@ -84,20 +86,29 @@
+         for slot in (auth.login, auth.loopback_proofs, auth.step_up, auth.credentials)
+     ):
+         raise TypeError("owner read composition authority is incomplete")
+     service.require_uow_factory(async_uow_factory)
+     privacy_read_sources.require_binding(
+         factory=async_uow_factory,
+         clock=clock,
+         boundary=reachy_access_read_sources.boundary,
+     )
+ 
++    search_catalog = build_owner_search_catalog(provider_budget_read_sources.provider_defaults)
++    search_reader = SqlOwnerSearchReader(
++        household_id=household_id,
++        async_uow_factory=async_uow_factory,
++        clock=clock,
++        keys=keys,
++        authority=service,
++        catalog=search_catalog,
++    )
+     metadata = SqlOwnerMetadataReader(
+         household_id=household_id,
+         async_uow_factory=async_uow_factory,
+         clock=clock,
+         keys=keys,
+         authority=service,
+     )
+     backups = SqlOwnerBackupReader(
+         household_id=household_id,
+         async_uow_factory=async_uow_factory,
+@@ -188,18 +199,18 @@
+         access_config_reader=reachy_access_reader.access,
+         passkey_list_reader=passkeys,
+         profile_reader=metadata.profile,
+         consent_list_reader=consent_reader.consents,
+         enrollment_reader=metadata.enrollment,
+         memory_reader=memories.memory,
+         backup_list_reader=backups.backups,
+         profile_list_reader=metadata.profiles,
+         memory_list_reader=memories.memories,
+         approval_list_reader=approval_reader.approvals,
+-        owner_search_reader=unavailable,
++        owner_search_reader=search_reader.search,
+         search_status_reader=unavailable,
+         audit_list_reader=unavailable,
+         bound_boundary=reachy_access_read_sources.boundary,
+     )
+ 
+ 
+ __all__ = ("build_owner_read_ports",)
+
+## tests/unit/api/test_owner_read_composition.py
+
+--- .superpowers/sdd/owner-search-before/tests/unit/api/test_owner_read_composition.py	2026-09-22 20:42:51
++++ tests/unit/api/test_owner_read_composition.py	2026-09-22 21:29:54
+@@ -3,39 +3,41 @@
+ import importlib
+ import importlib.util
+ import inspect
+ from dataclasses import MISSING, fields
+ from datetime import UTC, datetime, timedelta
+ from types import SimpleNamespace
+ from typing import Any, cast
+ from uuid import UUID, uuid4
+ 
+ import pytest
++from pydantic import ValidationError
+ from tuntun_contracts.policy import AdminSessionPrincipal
+ from tuntun_core.adapters.sqlcipher.async_unit_of_work import AsyncUnitOfWorkFactory
+ from tuntun_core.adapters.sqlcipher.cloud_activation_evidence import (
+     SqlCloudActivationEvidenceStore,
+ )
+ from tuntun_core.adapters.sqlcipher.local_memory import LocalMemoryQueryService
+ from tuntun_core.adapters.sqlcipher.owner_approval_history import (
+     ApprovalHistoryVerificationKeys,
+ )
+ from tuntun_core.api.lifecycle_dtos import BackupFilter
+-from tuntun_core.api.owner_admin_dtos import ApprovalFilter
++from tuntun_core.api.owner_admin_dtos import ApprovalFilter, OwnerSearchFilter
+ from tuntun_core.api.owner_auth import OwnerAuthPorts, OwnerRequestContext
+ from tuntun_core.api.owner_reads import OwnerReadPorts
+ from tuntun_core.bootstrap import owner_mutations
+ from tuntun_core.bootstrap.action_memory import ActionMemoryRuntime
+ from tuntun_core.bootstrap.owner_mutations import OwnerProfileMutationRuntime
+ from tuntun_core.bootstrap.owner_provider_budget_sources import (
+     OwnerProviderBudgetReadSources,
+ )
++from tuntun_core.bootstrap.owner_search_catalog import build_owner_search_catalog
+ from tuntun_core.services.actions.proposals import ActionProposalService
+ from tuntun_core.services.auth.local import LocalAuthenticationService
+ from tuntun_core.services.auth.owner_passkeys import ProductionOwnerPasskeyAuthService
+ from tuntun_core.services.auth.webauthn import WebAuthnRelyingParty
+ from tuntun_core.services.budget.catalog import PriceCatalog
+ from tuntun_core.services.identity.consent import ConsentService
+ from tuntun_core.services.identity.runtime import (
+     Task1IdentityKeyBundle,
+     Task1IdentityKeyMaterial,
+ )
+@@ -133,21 +135,47 @@
+         assert provider == "openai"
+         return RuntimeProviderIdentity(
+             project_id_commitment_sha256="0" * 64,
+             credential_kind="project_service_account",
+             admin_key_present=False,
+         )
+ 
+ 
+ def _provider_budget_sources() -> OwnerProviderBudgetReadSources:
+     return OwnerProviderBudgetReadSources(
+-        provider_defaults=ProviderDefaultsDocumentV1.model_construct(),
++        provider_defaults=ProviderDefaultsDocumentV1.model_validate(
++            {
++                "schema_version": "tuntun.provider-defaults.v1",
++                "budget": {
++                    "timezone": "Asia/Singapore",
++                    "soft_limit_micros_sgd": 100_000_000,
++                    "hard_limit_micros_sgd": 150_000_000,
++                    "reservation_expiry_seconds": 300,
++                },
++                "providers": {
++                    "openai": {
++                        "sdk_retries": 0,
++                        "telemetry_enabled": False,
++                        "dedicated_project_required": True,
++                        "provider_hard_limit": {
++                            "currency": "USD",
++                            "interval": "provider_month",
++                            "maximum_threshold_micros_usd": 100_000_000,
++                            "enforcement_status": "enforcing",
++                            "runtime_admin_key_forbidden": True,
++                        },
++                    },
++                    "qwen": None,
++                },
++            },
++            strict=True,
++        ),
+         price_catalog=PriceCatalog(prices=(), fx=None),
+         runtime_identities=_RuntimeIdentities(),
+         activation_evidence=object.__new__(SqlCloudActivationEvidenceStore),
+     )
+ 
+ 
+ def _matching_offline_sources(reachy_access_sources: Any) -> Any:
+     return _offline_sources(
+         boundary=reachy_access_sources.boundary,
+         privacy_authority=reachy_access_sources.privacy_authority,
+@@ -354,21 +382,25 @@
+     metadata_captured: dict[str, object] = {}
+     backup_captured: dict[str, object] = {}
+     memory_captured: dict[str, object] = {}
+     consent_captured: dict[str, object] = {}
+     overview_captured: dict[str, object] = {}
+     provider_budget_captured: dict[str, object] = {}
+     reachy_access_captured: dict[str, object] = {}
+     offline_captured: dict[str, object] = {}
+     privacy_captured: dict[str, object] = {}
+     approval_captured: dict[str, object] = {}
++    search_captured: dict[str, object] = {}
++    catalog_calls: list[tuple[ProviderDefaultsDocumentV1, object]] = []
++    search_instances: list[object] = []
+     backup_result = object()
++    search_result = object()
+ 
+     class _Metadata:
+         def __init__(self, **dependencies: object) -> None:
+             metadata_captured.update(dependencies)
+ 
+         async def profile(self, context: OwnerRequestContext, profile_id: UUID) -> object:
+             return (context, profile_id)
+ 
+         async def profiles(self, context: OwnerRequestContext, filters: object) -> object:
+             return (context, filters)
+@@ -450,30 +482,50 @@
+         def __init__(self, **dependencies: object) -> None:
+             approval_captured.update(dependencies)
+ 
+         async def approvals(
+             self,
+             context: OwnerRequestContext,
+             filters: ApprovalFilter,
+         ) -> object:
+             return ("approvals", context, filters)
+ 
++    class _Search:
++        def __init__(self, **dependencies: object) -> None:
++            search_captured.update(dependencies)
++            search_instances.append(self)
++
++        async def search(
++            self,
++            context: OwnerRequestContext,
++            filters: OwnerSearchFilter,
++        ) -> object:
++            return (context, filters, search_result)
++
++    def build_catalog(provider_defaults: ProviderDefaultsDocumentV1) -> object:
++        catalog = build_owner_search_catalog(provider_defaults)
++        catalog_calls.append((provider_defaults, catalog))
++        return catalog
++
+     monkeypatch.setattr(module, "OwnerReachyAccessReader", _ReachyAccess, raising=False)
+     monkeypatch.setattr(module, "OwnerOfflineReader", _Offline, raising=False)
+     monkeypatch.setattr(module, "OwnerPrivacyReader", _Privacy, raising=False)
+     monkeypatch.setattr(module, "SqlOwnerMetadataReader", _Metadata)
+     monkeypatch.setattr(module, "SqlOwnerBackupReader", _Backups, raising=False)
+     monkeypatch.setattr(module, "SqlOwnerMemoryReader", _Memories, raising=False)
+     monkeypatch.setattr(module, "SqlOwnerConsentReader", _Consents, raising=False)
+     monkeypatch.setattr(module, "SqlOwnerOverviewReader", _Overview)
+     monkeypatch.setattr(module, "SqlOwnerProviderBudgetReader", _ProviderBudget, raising=False)
+     monkeypatch.setattr(module, "SqlOwnerApprovalReader", _Approvals, raising=False)
++    # Keep the pre-binding RED behavioral even before these imports exist in composition.
++    monkeypatch.setattr(module, "build_owner_search_catalog", build_catalog, raising=False)
++    monkeypatch.setattr(module, "SqlOwnerSearchReader", _Search, raising=False)
+     approval_history_keys = ApprovalHistoryVerificationKeys(keys.action_parameters)
+     reads = module.build_owner_read_ports(
+         household_id=household_id,
+         async_uow_factory=factory,
+         clock=clock,
+         keys=keys,
+         auth=auth,
+         memory_queries=memory_queries,
+         action_proposals=action_proposals,
+         consents=consents,
+@@ -536,53 +588,72 @@
+         "async_uow_factory": factory,
+         "clock": clock,
+         "authority": service,
+         "sources": privacy_read_sources,
+     }
+     assert approval_captured == {
+         **expected_dependencies,
+         "consents": consents,
+         "history_keys": approval_history_keys,
+     }
++    assert len(catalog_calls) == 1
++    catalog_defaults, catalog = catalog_calls[0]
++    assert catalog_defaults is provider_budget_sources.provider_defaults
++    expected_search_dependencies = {
++        **expected_dependencies,
++        "catalog": catalog,
++    }
++    assert search_captured == expected_search_dependencies
++    for name, value in expected_search_dependencies.items():
++        assert search_captured[name] is value
++    assert len(search_instances) == 1
++    search_reader = getattr(reads.owner_search_reader, "__self__", None)
++    assert search_reader is search_instances[0]
++    assert reads.provider_list_reader.__self__ is not search_reader
+     assert reads.bound_boundary is reachy_access_sources.boundary
+     context = OwnerRequestContext(principal=_principal(household_id))
+     await reads.passkeys(context)
+     assert passkey_calls == [context]
+     filters = BackupFilter()
+     assert await reads.backups(context, filters) == (context, filters, backup_result)
+     profile_id = uuid4()
+     assert await reads.consents(context, profile_id) == (context, profile_id)
+     assert await reads.providers(context) == ("providers", context)
+     assert await reads.budget(context) == ("budget", context)
+     assert await reads.reachy(context) == ("reachy", context)
+     assert await reads.access(context) == ("access", context)
+     assert await reads.offline(context) == ("offline", context)
+     assert await reads.privacy(context) == ("privacy", context)
+     assert await reads.overview(context) == ("overview", context)
++    search_filter = OwnerSearchFilter(query="QZXVJ9371", limit=8)
++    assert await reads.owner_search_reader(context, search_filter) == (
++        context,
++        search_filter,
++        search_result,
++    )
+     approval_filter = ApprovalFilter()
+     assert await reads.approvals(context, approval_filter) == (
+         "approvals",
+         context,
+         approval_filter,
+     )
+ 
+     wrong_context = OwnerRequestContext(principal=_principal(uuid4()))
+     with pytest.raises(PermissionError, match="owner_read_household_mismatch"):
+         await reads.passkeys(wrong_context)
+     assert passkey_calls == [context]
+ 
+     unsupported_calls = (
+-        (reads.owner_search_reader, (context, object())),
+         (reads.search_status_reader, (context,)),
+         (reads.audit_list_reader, (context, object())),
+     )
+-    assert len(unsupported_calls) == 3
++    assert len(unsupported_calls) == 2
+     for reader, arguments in unsupported_calls:
+         with pytest.raises(PermissionError, match="^owner_read_source_unavailable$"):
+             await reader(*arguments)
+ 
+ 
+ def test_owner_read_builder_rejects_equal_byte_foreign_history_material_before_source(
+     monkeypatch: pytest.MonkeyPatch,
+ ) -> None:
+     module = _composition_module()
+     household_id = uuid4()
+@@ -675,26 +746,32 @@
+ 
+ def test_owner_read_builder_rejects_split_authority_before_source(
+     monkeypatch: pytest.MonkeyPatch,
+ ) -> None:
+     module = _composition_module()
+     factory = object.__new__(AsyncUnitOfWorkFactory)
+     clock = _Clock()
+     service = _service_with_passkey_spy([], factory)
+     other = _service_with_passkey_spy([], factory)
+     source_calls: list[object] = []
++    search_calls: list[dict[str, object]] = []
+ 
+     class _Metadata:
+         def __init__(self, **dependencies: object) -> None:
+             source_calls.append(dependencies)
+ 
++    class _Search:
++        def __init__(self, **dependencies: object) -> None:
++            search_calls.append(dependencies)
++
+     monkeypatch.setattr(module, "SqlOwnerMetadataReader", _Metadata)
++    monkeypatch.setattr(module, "SqlOwnerSearchReader", _Search, raising=False)
+     memory_queries = object.__new__(LocalMemoryQueryService)
+     action_proposals = object.__new__(ActionProposalService)
+     consents = _consents()
+     provider_budget_sources = _provider_budget_sources()
+     keys = _keys()
+     privacy_sources = _disabled_sources(factory, clock)
+     split = OwnerAuthPorts(
+         login=service,
+         loopback_proofs=service,
+         sessions=service,
+@@ -711,22 +788,65 @@
+             memory_queries=memory_queries,
+             action_proposals=action_proposals,
+             consents=consents,
+             provider_budget_read_sources=provider_budget_sources,
+             reachy_access_read_sources=privacy_sources.reachy_access,
+             offline_read_sources=privacy_sources.offline,
+             privacy_read_sources=privacy_sources.privacy,
+             approval_history_keys=ApprovalHistoryVerificationKeys(keys.action_parameters),
+         )
+     assert source_calls == []
++    assert search_calls == []
+ 
+ 
++def test_owner_read_builder_rejects_malformed_provider_defaults_before_search(
++    monkeypatch: pytest.MonkeyPatch,
++) -> None:
++    module = _composition_module()
++    factory = object.__new__(AsyncUnitOfWorkFactory)
++    clock = _Clock()
++    keys = _keys()
++    service = _service_with_passkey_spy([], factory)
++    privacy_sources = _disabled_sources(factory, clock)
++    valid_sources = _provider_budget_sources()
++    malformed_sources = OwnerProviderBudgetReadSources(
++        provider_defaults=ProviderDefaultsDocumentV1.model_construct(),
++        price_catalog=valid_sources.price_catalog,
++        runtime_identities=valid_sources.runtime_identities,
++        activation_evidence=valid_sources.activation_evidence,
++    )
++    search_calls: list[dict[str, object]] = []
++
++    class _Search:
++        def __init__(self, **dependencies: object) -> None:
++            search_calls.append(dependencies)
++
++    monkeypatch.setattr(module, "SqlOwnerSearchReader", _Search, raising=False)
++    with pytest.raises(ValidationError):
++        module.build_owner_read_ports(
++            household_id=uuid4(),
++            async_uow_factory=factory,
++            clock=clock,
++            keys=keys,
++            auth=_auth(service),
++            memory_queries=object.__new__(LocalMemoryQueryService),
++            action_proposals=object.__new__(ActionProposalService),
++            consents=_consents(),
++            provider_budget_read_sources=malformed_sources,
++            reachy_access_read_sources=privacy_sources.reachy_access,
++            offline_read_sources=privacy_sources.offline,
++            privacy_read_sources=privacy_sources.privacy,
++            approval_history_keys=ApprovalHistoryVerificationKeys(keys.action_parameters),
++        )
++    assert search_calls == []
++
++
+ def test_owner_read_builder_requires_exact_runtime_dependencies() -> None:
+     module = _composition_module()
+     parameters = inspect.signature(module.build_owner_read_ports).parameters
+     for name in (
+         "memory_queries",
+         "action_proposals",
+         "consents",
+         "provider_budget_read_sources",
+         "reachy_access_read_sources",
+         "offline_read_sources",
+
+## tests/integration/storage/test_owner_read_runtime.py
+
+--- .superpowers/sdd/owner-search-before/tests/integration/storage/test_owner_read_runtime.py	2026-09-22 20:42:52
++++ tests/integration/storage/test_owner_read_runtime.py	2026-09-22 21:29:55
+@@ -14,25 +14,31 @@
+ from tuntun_core.adapters.sqlcipher.async_unit_of_work import (
+     AsyncUnitOfWork,
+     AsyncUnitOfWorkFactory,
+ )
+ from tuntun_core.adapters.sqlcipher.cloud_activation_evidence import (
+     SqlCloudActivationEvidenceStore,
+ )
+ from tuntun_core.adapters.sqlcipher.data_lifecycle import SqlManagedBackupCatalog
+ from tuntun_core.adapters.sqlcipher.owner_auth_repositories import owner_auth_repository_facades
+ from tuntun_core.adapters.sqlcipher.owner_overview_views import SqlOwnerOverviewReader
++from tuntun_core.adapters.sqlcipher.owner_search_views import SqlOwnerSearchReader
+ from tuntun_core.adapters.sqlcipher.profile_crypto import ProfileCrypto
+ from tuntun_core.api.auth_dtos import PasskeyListView
+ from tuntun_core.api.identity_memory_dtos import EnrollmentView
+ from tuntun_core.api.lifecycle_dtos import BackupFilter, BackupListView
+-from tuntun_core.api.owner_admin_dtos import ApprovalFilter, ApprovalListView
++from tuntun_core.api.owner_admin_dtos import (
++    ApprovalFilter,
++    ApprovalListView,
++    OwnerSearchFilter,
++    OwnerSearchView,
++)
+ from tuntun_core.api.owner_auth import OwnerRequestContext
+ from tuntun_core.api.profile_consent_dtos import (
+     ConsentListView,
+     ProfileFilter,
+     ProfileListView,
+     ProfileView,
+ )
+ from tuntun_core.bootstrap.owner_provider_budget_sources import (
+     OwnerProviderBudgetReadSources,
+ )
+@@ -49,21 +55,47 @@
+ 
+ 
+ class _UnavailableRuntimeIdentities:
+     def require_current(self, provider: str) -> RuntimeProviderIdentity:
+         del provider
+         raise RuntimeError("synthetic runtime identity unavailable")
+ 
+ 
+ def _provider_budget_sources() -> OwnerProviderBudgetReadSources:
+     return OwnerProviderBudgetReadSources(
+-        provider_defaults=ProviderDefaultsDocumentV1.model_construct(),
++        provider_defaults=ProviderDefaultsDocumentV1.model_validate(
++            {
++                "schema_version": "tuntun.provider-defaults.v1",
++                "budget": {
++                    "timezone": "Asia/Singapore",
++                    "soft_limit_micros_sgd": 100_000_000,
++                    "hard_limit_micros_sgd": 150_000_000,
++                    "reservation_expiry_seconds": 300,
++                },
++                "providers": {
++                    "openai": {
++                        "sdk_retries": 0,
++                        "telemetry_enabled": False,
++                        "dedicated_project_required": True,
++                        "provider_hard_limit": {
++                            "currency": "USD",
++                            "interval": "provider_month",
++                            "maximum_threshold_micros_usd": 100_000_000,
++                            "enforcement_status": "enforcing",
++                            "runtime_admin_key_forbidden": True,
++                        },
++                    },
++                    "qwen": None,
++                },
++            },
++            strict=True,
++        ),
+         price_catalog=PriceCatalog(prices=(), fx=None),
+         runtime_identities=_UnavailableRuntimeIdentities(),
+         activation_evidence=object.__new__(SqlCloudActivationEvidenceStore),
+     )
+ 
+ 
+ async def test_direct_passkey_read_rejects_authority_before_credential_projection() -> None:
+     principal = passkey_support._principal(
+         passkey_support._uuid(9401),
+         passkey_support._uuid(9402),
+@@ -413,20 +445,23 @@
+         assert memories._clock is clock
+         assert memories._authority is service
+         assert memories._queries is actions.memory_queries
+         assert memories._actions is actions.action_proposals
+         provider_budget = runtime.reads.provider_list_reader.__self__
+         assert runtime.reads.budget_reader.__self__ is provider_budget
+         assert provider_budget._household_id == household_id
+         assert provider_budget._factory is factory
+         assert provider_budget._clock is clock
+         assert provider_budget._authority is service
++        search_reader = getattr(runtime.reads.owner_search_reader, "__self__", None)
++        assert type(search_reader) is SqlOwnerSearchReader
++        assert search_reader is not provider_budget
+         approvals = runtime.reads.approval_list_reader.__self__
+         assert runtime.reads.approvals.__self__ is runtime.reads
+         assert approvals._household_id == household_id
+         assert approvals._factory is factory
+         assert approvals._clock is clock
+         assert approvals._keys is keys
+         assert approvals._authority is service
+         assert approvals._consents is actions.child_memory_consents
+         assert approvals._history_keys.request_decision_material is keys.action_parameters
+         locator_tokens = runtime.memory_approvals._approval_tokens
+@@ -546,26 +581,35 @@
+             child_id,
+         }
+ 
+         before_rollbacks = len(rollback_events)
+         approval_result = await runtime.reads.approvals(context, ApprovalFilter())
+         assert type(approval_result) is ApprovalListView
+         assert approval_result.items == ()
+         assert approval_result.next_cursor is None
+         assert len(rollback_events) == before_rollbacks + 1
+ 
++        search_filter = OwnerSearchFilter(query="QZXVJ9371", limit=8)
++        before_rollbacks = len(rollback_events)
++        search_result = await runtime.reads.owner_search_reader(context, search_filter)
++        assert search_result == OwnerSearchView(
++            query=search_filter.query,
++            results=(),
++            truncated=False,
++        )
++        assert len(rollback_events) == before_rollbacks + 1
++
+         unsupported_calls = (
+-            (runtime.reads.owner_search_reader, (context, object())),
+             (runtime.reads.search_status_reader, (context,)),
+             (runtime.reads.audit_list_reader, (context, object())),
+         )
+-        assert len(unsupported_calls) == 3
++        assert len(unsupported_calls) == 2
+         for reader, arguments in unsupported_calls:
+             with pytest.raises(PermissionError, match="^owner_read_source_unavailable$"):
+                 await reader(*arguments)
+ 
+         privacy_reader = runtime.reads.privacy_reader.__self__
+         assert privacy_reader._sources is privacy_sources.privacy
+         assert privacy_reader._factory is factory
+         assert privacy_reader._authority is service
+         with pytest.raises(RuntimeError, match="^owner_privacy_observation_unavailable$"):
+             await runtime.reads.privacy(context)
+
+## tests/integration/storage/test_owner_profile_results.py
+
+--- .superpowers/sdd/owner-search-before/tests/integration/storage/test_owner_profile_results.py	2026-09-22 20:42:52
++++ tests/integration/storage/test_owner_profile_results.py	2026-09-22 21:29:55
+@@ -60,21 +60,47 @@
+ 
+ 
+ class _UnavailableRuntimeIdentities:
+     def require_current(self, provider: str) -> RuntimeProviderIdentity:
+         del provider
+         raise RuntimeError("synthetic runtime identity unavailable")
+ 
+ 
+ def _provider_budget_sources() -> OwnerProviderBudgetReadSources:
+     return OwnerProviderBudgetReadSources(
+-        provider_defaults=ProviderDefaultsDocumentV1.model_construct(),
++        provider_defaults=ProviderDefaultsDocumentV1.model_validate(
++            {
++                "schema_version": "tuntun.provider-defaults.v1",
++                "budget": {
++                    "timezone": "Asia/Singapore",
++                    "soft_limit_micros_sgd": 100_000_000,
++                    "hard_limit_micros_sgd": 150_000_000,
++                    "reservation_expiry_seconds": 300,
++                },
++                "providers": {
++                    "openai": {
++                        "sdk_retries": 0,
++                        "telemetry_enabled": False,
++                        "dedicated_project_required": True,
++                        "provider_hard_limit": {
++                            "currency": "USD",
++                            "interval": "provider_month",
++                            "maximum_threshold_micros_usd": 100_000_000,
++                            "enforcement_status": "enforcing",
++                            "runtime_admin_key_forbidden": True,
++                        },
++                    },
++                    "qwen": None,
++                },
++            },
++            strict=True,
++        ),
+         price_catalog=PriceCatalog(prices=(), fx=None),
+         runtime_identities=_UnavailableRuntimeIdentities(),
+         activation_evidence=object.__new__(SqlCloudActivationEvidenceStore),
+     )
+ 
+ 
+ @dataclass
+ class ExportHarness:
+     database: Any
+     factory: Any
+
+## tests/integration/storage/test_owner_profile_mutations.py
+
+--- .superpowers/sdd/owner-search-before/tests/integration/storage/test_owner_profile_mutations.py	2026-09-22 20:42:53
++++ tests/integration/storage/test_owner_profile_mutations.py	2026-09-22 21:29:55
+@@ -63,21 +63,47 @@
+ 
+ 
+ class _UnavailableRuntimeIdentities:
+     def require_current(self, provider: str) -> RuntimeProviderIdentity:
+         del provider
+         raise RuntimeError("synthetic runtime identity unavailable")
+ 
+ 
+ def _provider_budget_sources() -> OwnerProviderBudgetReadSources:
+     return OwnerProviderBudgetReadSources(
+-        provider_defaults=ProviderDefaultsDocumentV1.model_construct(),
++        provider_defaults=ProviderDefaultsDocumentV1.model_validate(
++            {
++                "schema_version": "tuntun.provider-defaults.v1",
++                "budget": {
++                    "timezone": "Asia/Singapore",
++                    "soft_limit_micros_sgd": 100_000_000,
++                    "hard_limit_micros_sgd": 150_000_000,
++                    "reservation_expiry_seconds": 300,
++                },
++                "providers": {
++                    "openai": {
++                        "sdk_retries": 0,
++                        "telemetry_enabled": False,
++                        "dedicated_project_required": True,
++                        "provider_hard_limit": {
++                            "currency": "USD",
++                            "interval": "provider_month",
++                            "maximum_threshold_micros_usd": 100_000_000,
++                            "enforcement_status": "enforcing",
++                            "runtime_admin_key_forbidden": True,
++                        },
++                    },
++                    "qwen": None,
++                },
++            },
++            strict=True,
++        ),
+         price_catalog=PriceCatalog(prices=(), fx=None),
+         runtime_identities=_UnavailableRuntimeIdentities(),
+         activation_evidence=object.__new__(SqlCloudActivationEvidenceStore),
+     )
+ 
+ 
+ class _PendingOnceBackups(_CompletingManagedBackupCatalog):
+     def __init__(self):
+         self.pending = True
+ 
+
+## tests/integration/storage/test_owner_memory_mutations.py
+
+--- .superpowers/sdd/owner-search-before/tests/integration/storage/test_owner_memory_mutations.py	2026-09-22 20:42:54
++++ tests/integration/storage/test_owner_memory_mutations.py	2026-09-22 21:29:55
+@@ -87,21 +87,47 @@
+ 
+ 
+ class _UnavailableRuntimeIdentities:
+     def require_current(self, provider: str) -> RuntimeProviderIdentity:
+         del provider
+         raise RuntimeError("synthetic runtime identity unavailable")
+ 
+ 
+ def _provider_budget_sources() -> OwnerProviderBudgetReadSources:
+     return OwnerProviderBudgetReadSources(
+-        provider_defaults=ProviderDefaultsDocumentV1.model_construct(),
++        provider_defaults=ProviderDefaultsDocumentV1.model_validate(
++            {
++                "schema_version": "tuntun.provider-defaults.v1",
++                "budget": {
++                    "timezone": "Asia/Singapore",
++                    "soft_limit_micros_sgd": 100_000_000,
++                    "hard_limit_micros_sgd": 150_000_000,
++                    "reservation_expiry_seconds": 300,
++                },
++                "providers": {
++                    "openai": {
++                        "sdk_retries": 0,
++                        "telemetry_enabled": False,
++                        "dedicated_project_required": True,
++                        "provider_hard_limit": {
++                            "currency": "USD",
++                            "interval": "provider_month",
++                            "maximum_threshold_micros_usd": 100_000_000,
++                            "enforcement_status": "enforcing",
++                            "runtime_admin_key_forbidden": True,
++                        },
++                    },
++                    "qwen": None,
++                },
++            },
++            strict=True,
++        ),
+         price_catalog=PriceCatalog(prices=(), fx=None),
+         runtime_identities=_UnavailableRuntimeIdentities(),
+         activation_evidence=object.__new__(SqlCloudActivationEvidenceStore),
+     )
+ 
+ 
+ @asynccontextmanager
+ async def _owner_memory_runtime(database, profile_class="k2"):
+     private_key = ec.generate_private_key(ec.SECP256R1())
+     household_id, owner_id = passkeys._seed_owner_and_passkey(database.engine, private_key)
+
+## apps/admin/src/app.tsx
+
+--- .superpowers/sdd/owner-search-before/apps/admin/src/app.tsx	2026-09-22 20:42:55
++++ apps/admin/src/app.tsx	2026-09-22 21:20:29
+@@ -172,20 +172,28 @@
+   {id: "people-identity", labelKey: "route.peopleIdentity"},
+   {id: "memory", labelKey: "route.memory"},
+   {id: "ai-budget", labelKey: "route.aiBudget"},
+   {id: "reachy-offline", labelKey: "route.reachyOffline"},
+   {id: "privacy", labelKey: "route.privacy"},
+   {id: "privacy-access", labelKey: "route.privacyAccess"},
+   {id: "backups", labelKey: "route.backups"},
+   {id: "audit", labelKey: "route.audit"},
+   {id: "system", labelKey: "route.system"},
+ ];
++
++function routeForSearchTarget(targetRoute: RouteId) {
++  const route = routes.find(({id}) => id === targetRoute);
++  if (route === undefined) {
++    throw new Error(`Missing closed route: ${targetRoute}`);
++  }
++  return route;
++}
+ 
+ const ownerConsoleSnapshotKeys = [
+   "observedAt",
+   "validUntil",
+   "microphone",
+   "reachy",
+   "cloud",
+   "privacy",
+   "timer",
+   "system",
+@@ -1179,31 +1187,36 @@
+     );
+   }
+ 
+   return (
+     <ul
+       aria-label={t("shell.searchResults")}
+       className="search-results"
+       id="owner-console-search-results"
+       role="listbox"
+     >
+-      {searchResource.data.results.map((result) => (
+-        <li key={`${result.kind}-${result.target_route}-${result.label}`} role="option">
+-          <button
+-            type="button"
+-            onClick={() => onSelect(result.target_route)}
+-          >
+-            <span>{result.label}</span>
+-            {result.description !== null && <span>{result.description}</span>}
+-          </button>
+-        </li>
+-      ))}
++      {searchResource.data.results.map((result) => {
++        const displayLabel = result.kind === "route"
++          ? t(routeForSearchTarget(result.target_route).labelKey)
++          : result.label;
++        return (
++          <li key={result.result_id} role="option">
++            <button
++              type="button"
++              onClick={() => onSelect(result.target_route)}
++            >
++              <span>{displayLabel}</span>
++              {result.description !== null && <span>{result.description}</span>}
++            </button>
++          </li>
++        );
++      })}
+     </ul>
+   );
+ }
+ 
+ function routeHelpKey(route: RouteId): MessageKey {
+   switch (route) {
+     case "home":
+       return "help.home";
+     case "family":
+       return "help.family";
+
+## apps/admin/src/app.test.tsx
+
+--- .superpowers/sdd/owner-search-before/apps/admin/src/app.test.tsx	2026-09-22 20:42:56
++++ apps/admin/src/app.test.tsx	2026-09-22 21:18:56
+@@ -1726,61 +1726,255 @@
+     expect(screen.queryByRole("button", {name: "Approve"})).not.toBeInTheDocument();
+     expect(screen.getByText("Owner API write controls are not available.")).toBeVisible();
+ 
+     fireEvent.click(screen.getByRole("link", {name: "Privacy & access"}));
+     expect(
+       screen.queryByRole("button", {name: "Enable LAN HTTPS"}),
+     ).not.toBeInTheDocument();
+     expect(screen.getByText("Owner API write controls are not available.")).toBeVisible();
+   });
+ 
+-  it("renders bounded server search results and navigates to returned targets", async () => {
++  const ownerSearchRouteLabelMatrix = [
++    {target: "home", locale: "en", expectedLabel: "Home", poisonedLabel: "SERVER home label"},
++    {target: "home", locale: "hi", expectedLabel: "होम", poisonedLabel: "सर्वर home लेबल"},
++    {target: "family", locale: "en", expectedLabel: "Family + memory", poisonedLabel: "SERVER family label"},
++    {target: "family", locale: "hi", expectedLabel: "परिवार और स्मृति", poisonedLabel: "सर्वर family लेबल"},
++    {target: "approvals", locale: "en", expectedLabel: "Approvals", poisonedLabel: "SERVER approvals label"},
++    {target: "approvals", locale: "hi", expectedLabel: "अनुमोदन", poisonedLabel: "सर्वर approvals लेबल"},
++    {target: "people-identity", locale: "en", expectedLabel: "People & identity", poisonedLabel: "SERVER people label"},
++    {target: "people-identity", locale: "hi", expectedLabel: "लोग और पहचान", poisonedLabel: "सर्वर people लेबल"},
++    {target: "memory", locale: "en", expectedLabel: "Memory", poisonedLabel: "SERVER memory label"},
++    {target: "memory", locale: "hi", expectedLabel: "स्मृति", poisonedLabel: "सर्वर memory लेबल"},
++    {target: "ai-budget", locale: "en", expectedLabel: "AI & budget", poisonedLabel: "SERVER budget label"},
++    {target: "ai-budget", locale: "hi", expectedLabel: "एआई और बजट", poisonedLabel: "सर्वर budget लेबल"},
++    {target: "reachy-offline", locale: "en", expectedLabel: "Reachy & offline", poisonedLabel: "SERVER reachy label"},
++    {target: "reachy-offline", locale: "hi", expectedLabel: "रीची और ऑफलाइन", poisonedLabel: "सर्वर reachy लेबल"},
++    {target: "privacy", locale: "en", expectedLabel: "Privacy", poisonedLabel: "SERVER privacy label"},
++    {target: "privacy", locale: "hi", expectedLabel: "गोपनीयता", poisonedLabel: "सर्वर privacy लेबल"},
++    {target: "privacy-access", locale: "en", expectedLabel: "Privacy & access", poisonedLabel: "SERVER access label"},
++    {target: "privacy-access", locale: "hi", expectedLabel: "गोपनीयता और पहुंच", poisonedLabel: "सर्वर access लेबल"},
++    {target: "backups", locale: "en", expectedLabel: "Backups", poisonedLabel: "SERVER backups label"},
++    {target: "backups", locale: "hi", expectedLabel: "बैकअप", poisonedLabel: "सर्वर backups लेबल"},
++    {target: "audit", locale: "en", expectedLabel: "Audit", poisonedLabel: "SERVER audit label"},
++    {target: "audit", locale: "hi", expectedLabel: "ऑडिट", poisonedLabel: "सर्वर audit लेबल"},
++    {target: "system", locale: "en", expectedLabel: "System", poisonedLabel: "SERVER system label"},
++    {target: "system", locale: "hi", expectedLabel: "सिस्टम", poisonedLabel: "सर्वर system लेबल"},
++  ] as const;
++
++  it.each(ownerSearchRouteLabelMatrix)(
++    "localizes the $target route result in $locale and follows its closed target",
++    async ({target, locale, expectedLabel, poisonedLabel}) => {
++      const query = `route-${target}-${locale}`;
++      const search: OwnerSearchView = {
++        query,
++        results: [{
++          description: null,
++          kind: "route",
++          label: poisonedLabel,
++          result_id: `route:${target}:${locale}`,
++          target_route: target,
++        }],
++        truncated: false,
++      };
++      const searchOwnerConsole = vi.fn().mockResolvedValue(search);
++
++      render(
++        <App
++          adminClient={{
++            isAuthenticated: vi.fn(() => true),
++            read: neverRead(),
++            searchOwnerConsole,
++          }}
++          initialCapabilities={readOnlyCapabilities()}
++          locale={locale}
++        />,
++      );
++
++      fireEvent.change(screen.getByRole("searchbox"), {target: {value: query}});
++
++      await waitFor(() => {
++        expect(searchOwnerConsole).toHaveBeenCalledWith(query, 8);
++      });
++      const result = await screen.findByRole("button", {name: expectedLabel});
++      expect(screen.queryByText(poisonedLabel)).toBeNull();
++
++      fireEvent.click(result);
++
++      expect(window.location.hash).toBe(`#/${target}`);
++      expect(screen.getByRole("heading", {name: expectedLabel})).toBeVisible();
++    },
++  );
++
++  it.each([
++    ["en", "People & identity"],
++    ["hi", "लोग और पहचान"],
++  ] as const)(
++    "preserves an exact decomposed profile label in %s and follows its record target",
++    async (locale, targetHeading) => {
++      const profileLabel = "शालिनी e\u0301 🌻";
++      const search: OwnerSearchView = {
++        query: "profile",
++        results: [{
++          description: null,
++          kind: "owner_record",
++          label: profileLabel,
++          result_id: "owner_record:profile:00000000-0000-4000-8000-000000000001",
++          target_route: "people-identity",
++        }],
++        truncated: false,
++      };
++      const searchOwnerConsole = vi.fn().mockResolvedValue(search);
++
++      render(
++        <App
++          adminClient={{
++            isAuthenticated: vi.fn(() => true),
++            read: neverRead(),
++            searchOwnerConsole,
++          }}
++          initialCapabilities={readOnlyCapabilities()}
++          locale={locale}
++        />,
++      );
++      fireEvent.change(screen.getByRole("searchbox"), {target: {value: "profile"}});
++
++      const result = await screen.findByRole("button", {name: profileLabel});
++      expect(result.textContent).toBe(profileLabel);
++      expect(new TextEncoder().encode(result.textContent ?? "")).toEqual(
++        new TextEncoder().encode(profileLabel),
++      );
++      expect(result.textContent).not.toBe(profileLabel.normalize("NFC"));
++
++      fireEvent.click(result);
++
++      expect(window.location.hash).toBe("#/people-identity");
++      expect(screen.getByRole("heading", {name: targetHeading})).toBeVisible();
++    },
++  );
++
++  it("emits no React duplicate or missing-key diagnostics for repeated labels", async () => {
++    const repeatedLabel = "Exact repeated profile";
+     const search: OwnerSearchView = {
+-      query: "Front",
++      query: "repeated",
+       results: [
+         {
+-          description: "Recorder status",
+-          kind: "device",
+-          label: "Front camera",
+-          result_id: "device:camera:front",
+-          target_route: "privacy-access",
++          description: "Alpha result",
++          kind: "owner_record",
++          label: repeatedLabel,
++          result_id: "owner_record:profile:alpha",
++          target_route: "people-identity",
+         },
++        {
++          description: "Beta result",
++          kind: "owner_record",
++          label: repeatedLabel,
++          result_id: "owner_record:profile:beta",
++          target_route: "people-identity",
++        },
+       ],
+       truncated: false,
+     };
+     const searchOwnerConsole = vi.fn().mockResolvedValue(search);
+-    const client: AdminClient = {
+-      isAuthenticated: vi.fn(() => true),
+-      read: neverRead(),
+-      searchOwnerConsole,
+-    };
+ 
+     render(
+       <App
+-        adminClient={client}
++        adminClient={{
++          isAuthenticated: vi.fn(() => true),
++          read: neverRead(),
++          searchOwnerConsole,
++        }}
+         initialCapabilities={readOnlyCapabilities()}
+-        initialManagementViews={privacyAccessViews()}
+       />,
+     );
++    const originalConsoleError = console.error;
++    const consoleError = vi.spyOn(console, "error").mockImplementation(
++      (...arguments_: Parameters<typeof console.error>) => {
++        originalConsoleError(...arguments_);
++      },
++    );
++    const reactKeyDiagnostic =
++      /(?:encountered two children with the same key|each child in a list should have a unique ["']?key["']? prop|keys? should be unique so that components maintain their identity|duplicate(?:d)? (?:react )?keys?|missing (?:react )?keys?)/iu;
++    const reactKeyDiagnostics: string[] = [];
++    try {
++      fireEvent.change(screen.getByRole("searchbox"), {target: {value: "repeated"}});
+ 
+-    fireEvent.change(screen.getByRole("searchbox", {name: "Search owner console"}), {
+-      target: {value: "Front"},
+-    });
++      expect(await screen.findByRole("button", {
++        name: `${repeatedLabel} Alpha result`,
++      })).toBeVisible();
++      expect(screen.getByRole("button", {
++        name: `${repeatedLabel} Beta result`,
++      })).toBeVisible();
++      expect(screen.getAllByText(repeatedLabel)).toHaveLength(2);
+ 
+-    await waitFor(() => {
+-      expect(searchOwnerConsole).toHaveBeenCalledWith("Front", 8);
+-    });
+-    expect(await screen.findByText("Front camera")).toBeVisible();
+-    fireEvent.click(screen.getByRole("button", {name: "Front camera Recorder status"}));
+-    expect(screen.getByRole("heading", {name: "Privacy & access"})).toBeVisible();
++      for (const arguments_ of consoleError.mock.calls) {
++        const message = arguments_.map(String).join(" ");
++        if (reactKeyDiagnostic.test(message)) {
++          reactKeyDiagnostics.push(message);
++        }
++      }
++    } finally {
++      consoleError.mockRestore();
++    }
++    expect(reactKeyDiagnostics).toHaveLength(0);
+   });
+ 
++  it.each([
++    ["en", "Searching the owner console…", "No matches found."],
++    ["hi", "मालिक कंसोल में खोज की जा रही है…", "कोई मिलान नहीं मिला।"],
++  ] as const)(
++    "renders truthful pending and empty owner-search copy in %s",
++    async (locale, pendingCopy, emptyCopy) => {
++      const request = deferred<OwnerSearchView>();
++      const searchOwnerConsole = vi.fn(() => request.promise);
++
++      render(
++        <App
++          adminClient={{
++            isAuthenticated: vi.fn(() => true),
++            read: neverRead(),
++            searchOwnerConsole,
++          }}
++          initialCapabilities={readOnlyCapabilities()}
++          locale={locale}
++        />,
++      );
++      const searchbox = screen.getByRole("searchbox");
++      const searchResultsId = searchbox.getAttribute("aria-controls");
++      if (searchResultsId === null) {
++        throw new Error("owner searchbox must identify its result container");
++      }
++      const getSearchStatus = () => {
++        const status = document.getElementById(searchResultsId);
++        if (status === null) {
++          throw new Error("owner search result container is missing");
++        }
++        expect(status).toHaveAttribute("role", "status");
++        return status;
++      };
++      fireEvent.change(searchbox, {target: {value: "none"}});
++
++      await waitFor(() => {
++        expect(getSearchStatus().textContent).toBe(pendingCopy);
++      });
++      expect(getSearchStatus().textContent).not.toMatch(/devices?|डिवाइस/iu);
++
++      await act(async () => {
++        request.resolve({query: "none", results: [], truncated: false});
++      });
++
++      await waitFor(() => {
++        expect(getSearchStatus().textContent).toBe(emptyCopy);
++      });
++      expect(getSearchStatus().textContent).not.toMatch(/devices?|डिवाइस/iu);
++    },
++  );
++
+   it("keeps a valid monthly budget visible when the provider read fails", async () => {
+     render(<App adminClient={unavailableAdminClient()}
+       initialManagementViews={{budget: ownerBudgetView()}} />);
+     fireEvent.click(screen.getByRole("link", {name: "AI & budget"}));
+     const budget = await screen.findByRole("region", {name: "Monthly budget"});
+     expect(within(budget).getByText("2026-08")).toBeVisible();
+     expect(within(budget).getByText(/SGD\s+35\.00/u)).toBeVisible();
+     const providers = screen.getByRole("region", {name: "Provider status"});
+     await waitFor(() => expect(within(providers).getByText("Owner API unavailable")).toBeVisible());
+   });
+
+## apps/admin/src/i18n.ts
+
+--- .superpowers/sdd/owner-search-before/apps/admin/src/i18n.ts	2026-09-22 20:42:56
++++ apps/admin/src/i18n.ts	2026-09-22 21:20:29
+@@ -497,22 +497,22 @@
+   "search.toolVersion": "Search tool",
+   "search.webMode": "Web mode",
+   "shell.attention": "Attention",
+   "shell.contextLabel": "Global owner console context",
+   "shell.environment": "Environment",
+   "shell.featureManifest": "Feature manifest and freshness",
+   "shell.help": "Help: {text}",
+   "shell.route": "Route",
+   "shell.routeOrigin": "Route origin",
+   "shell.search": "Search owner console",
+-  "shell.searchEmpty": "No owner records or devices matched.",
+-  "shell.searchPending": "Searching owner records and devices...",
++  "shell.searchEmpty": "No matches found.",
++  "shell.searchPending": "Searching the owner console…",
+   "shell.searchResults": "Owner search results",
+   "shell.searchUnavailable": "Owner search is unavailable.",
+   "shell.session": "Session",
+   "shell.sessionActive": "active",
+   "shell.sessionInactive": "inactive",
+   "shell.shield": "Shield",
+   "shell.writeUnavailable": "Owner API write controls are not available.",
+   "skip.ownerWorkspace": "Skip to owner workspace",
+   "status.authorityUnavailable": "Owner authority unavailable; action is disabled.",
+   "status.coreEvidenceLoaded": "Core evidence loaded",
+@@ -1051,22 +1051,22 @@
+   "search.toolVersion": "खोज उपकरण",
+   "search.webMode": "वेब मोड",
+   "shell.attention": "ध्यान",
+   "shell.contextLabel": "वैश्विक मालिक कंसोल संदर्भ",
+   "shell.environment": "पर्यावरण",
+   "shell.featureManifest": "फीचर manifest और freshness",
+   "shell.help": "सहायता: {text}",
+   "shell.route": "रूट",
+   "shell.routeOrigin": "रूट origin",
+   "shell.search": "मालिक कंसोल खोजें",
+-  "shell.searchEmpty": "कोई मालिक रिकॉर्ड या डिवाइस मेल नहीं हुआ।",
+-  "shell.searchPending": "मालिक रिकॉर्ड और डिवाइस खोजे जा रहे हैं...",
++  "shell.searchEmpty": "कोई मिलान नहीं मिला।",
++  "shell.searchPending": "मालिक कंसोल में खोज की जा रही है…",
+   "shell.searchResults": "मालिक खोज परिणाम",
+   "shell.searchUnavailable": "मालिक खोज अनुपलब्ध है।",
+   "shell.session": "सत्र",
+   "shell.sessionActive": "सक्रिय",
+   "shell.sessionInactive": "निष्क्रिय",
+   "shell.shield": "शील्ड",
+   "shell.writeUnavailable": "मालिक API के लिखने वाले नियंत्रण उपलब्ध नहीं हैं।",
+   "skip.ownerWorkspace": "मालिक कार्यक्षेत्र पर जाएं",
+   "status.authorityUnavailable": "मालिक अधिकार अनुपलब्ध है; कार्रवाई बंद है।",
+   "status.coreEvidenceLoaded": "Core प्रमाण लोड हुआ",
+
+## apps/admin/src/i18n.test.ts
+
+--- .superpowers/sdd/owner-search-before/apps/admin/src/i18n.test.ts	2026-09-22 20:42:57
++++ apps/admin/src/i18n.test.ts	2026-09-22 21:18:56
+@@ -202,20 +202,55 @@
+       "डाउनलोड का अनुरोध किया गया — अपना ब्राउज़र देखें।",
+     );
+     expect(messages.en["profiles.outcomeUnconfirmed"]).toContain(
+       "outcome is unconfirmed",
+     );
+     expect(messages.hi["profiles.cancelledBeforeExecution"]).toContain(
+       "निष्पादन से पहले",
+     );
+   });
+ 
++  it("provides exact corpus-neutral owner-search state copy with locale parity", () => {
++    const searchStateKeys = [
++      "shell.searchEmpty",
++      "shell.searchPending",
++    ] as const;
++    const expected = {
++      en: {
++        "shell.searchEmpty": "No matches found.",
++        "shell.searchPending": "Searching the owner console…",
++      },
++      hi: {
++        "shell.searchEmpty": "कोई मिलान नहीं मिला।",
++        "shell.searchPending": "मालिक कंसोल में खोज की जा रही है…",
++      },
++    } as const satisfies Record<
++      Locale,
++      Record<(typeof searchStateKeys)[number], string>
++    >;
++
++    expect(Object.keys(expected.hi).sort()).toEqual([...searchStateKeys].sort());
++    for (const locale of locales) {
++      expect(
++        searchStateKeys.filter((key) => Object.hasOwn(messages[locale], key)),
++        `${locale} owner-search state key parity`,
++      ).toEqual(searchStateKeys);
++      for (const key of searchStateKeys) {
++        const value = messages[locale][key];
++        expect(value, `${locale}.${key}`).toBe(
++          expected[locale][key],
++        );
++        expect(value, `${locale}.${key}`).not.toMatch(/devices?|डिवाइस/iu);
++      }
++    }
++  });
++
+   it("provides truthful English and Hindi consent disclosure language", () => {
+     const expected = {
+       en: {
+         "consents.heading": "Consent status",
+         "consents.state.missing": "No decision recorded",
+         "consents.state.notYetValid": "Consent is not yet valid",
+         "consents.state.authorityChanged": "Guardian authority has changed",
+         "consents.latestDecision": "Latest decision",
+         "consents.grantedAt": "Granted at",
+         "consents.expiresAt": "Expires at",
+
+## tests/e2e/admin-a11y-localization.spec.ts
+
+--- .superpowers/sdd/owner-search-before/tests/e2e/admin-a11y-localization.spec.ts	2026-09-22 20:42:58
++++ tests/e2e/admin-a11y-localization.spec.ts	2026-09-22 21:21:36
+@@ -184,48 +184,63 @@
+     reducedMotion: "reduce",
+     textZoomPercent: 200,
+     width: 320,
+   });
+   await installMockPasskeyLogin(page, {
+     searchResults: (query) =>
+       ({
+         query,
+         results: [
+           {
+-            description: "Shared display projection",
+-            kind: "device",
+-            label: "Reachy कैमरा",
+-            result_id: "device:shared-display",
++            description: null,
++            kind: "route",
++            label: "Privacy & access",
++            result_id: "route:privacy-access",
+             target_route: "privacy-access",
+           },
++          {
++            description: null,
++            kind: "owner_record",
++            label: "शालिनी e\u0301 🌻",
++            result_id: "owner_record:profile:00000000-0000-4000-8000-000000000001",
++            target_route: "people-identity",
++          },
+         ],
+         truncated: false,
+       }) satisfies OwnerSearchView,
+   });
+   await page.goto("/");
+   await applyTextZoom(page, 200);
+   await page.getByRole("button", {name: labels.hi.loginButton}).click();
+ 
+   const searchBox = page.getByRole("searchbox", {
+     name: /Search owner console|मालिक कंसोल खोजें/u,
+   });
+-  await searchBox.fill("Reachy कैमरा");
++  await searchBox.fill("गोपनीयता");
+   const resultButton = page.getByRole("button", {
+-    name: /Reachy कैमरा\s*Shared display projection/u,
++    exact: true,
++    name: labels.hi.routeHeadings["privacy-access"],
+   });
++  const profileLabel = "शालिनी e\u0301 🌻";
++  const profileResultButton = page.getByRole("button", {
++    exact: true,
++    name: profileLabel,
++  });
+ 
+   await expect(resultButton).toBeVisible();
++  await expect(profileResultButton).toBeVisible();
++  await expect(profileResultButton).toHaveText(profileLabel);
++  expect(await profileResultButton.textContent()).toBe(profileLabel);
++  expect(await profileResultButton.textContent()).not.toBe(profileLabel.normalize("NFC"));
++  await expect(page.getByText("Privacy & access", {exact: true})).toHaveCount(0);
+   await expectNoHorizontalPageOverflow(page);
+-  await expect(page.locator(".owner-workspace")).toContainText("Reachy कैमरा");
+-  await expect(page.locator(".owner-workspace")).toContainText(
+-    "Shared display projection",
+-  );
++  await expectNoAxeViolations(page);
+   await page.keyboard.press("Tab");
+   await expect(resultButton).toBeFocused();
+   await page.keyboard.press("Enter");
+   await expect(page).toHaveURL(/#\/privacy-access$/u);
+   await expect(
+     page.getByRole("heading", {exact: true, name: labels.hi.routeHeadings["privacy-access"]}),
+   ).toBeVisible();
+ });
+ 
+ test("captures reference route states without private data", async ({page}) => {

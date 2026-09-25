@@ -1,0 +1,65 @@
+[
+  {
+    "label": "final ten no-cache lint",
+    "cmd": "PYTHONDONTWRITEBYTECODE=1 .venv/bin/python -c '\nimport os, signal, subprocess, sys\ndisk = os.statvfs(\".\")\nif disk.f_bavail * disk.f_frsize < 512 * 1024 * 1024:\n    raise SystemExit(\"insufficient scratch space: test not launched\")\ndef interrupted(signum, frame):\n    raise KeyboardInterrupt\nsignal.signal(signal.SIGTERM, interrupted)\nchild_env = dict(os.environ, TMPDIR=\"/private/tmp\", PYTHONDONTWRITEBYTECODE=\"1\")\nchild = subprocess.Popen(sys.argv[1:], start_new_session=True, env=child_env)\ntry:\n    result = child.wait(timeout=180)\nexcept BaseException:\n    try:\n        os.killpg(child.pid, signal.SIGKILL)\n    except ProcessLookupError:\n        pass\n    child.wait(timeout=10)\n    raise\nraise SystemExit(result)\n' .venv/bin/ruff check --no-cache tests/fixtures/search_answer_path.py tests/integration/search/test_search_answer_capture_fixture.py tests/fixtures/search_answer_capture_fault_probe.py tests/integration/search/test_search_answer_capture_fixture_faults.py tests/integration/search/test_search_subject_binding.py tests/integration/search/test_search_subject_binding_baseline.py tests/integration/search/test_production_search_subject_read.py tests/integration/search/test_search_status_workflow_shell.py tests/fixtures/search_workflow_shell_capture_probe.py tests/integration/search/test_search_workflow_shell_capture_faults.py",
+    "result": {
+      "chunk_id": "c9046c",
+      "wall_time_seconds": 0.440591292,
+      "exit_code": 0,
+      "original_token_count": 5,
+      "output": "All checks passed!\n"
+    }
+  },
+  {
+    "label": "final ten no-cache formatcheck",
+    "cmd": "PYTHONDONTWRITEBYTECODE=1 .venv/bin/python -c '\nimport os, signal, subprocess, sys\ndisk = os.statvfs(\".\")\nif disk.f_bavail * disk.f_frsize < 512 * 1024 * 1024:\n    raise SystemExit(\"insufficient scratch space: test not launched\")\ndef interrupted(signum, frame):\n    raise KeyboardInterrupt\nsignal.signal(signal.SIGTERM, interrupted)\nchild_env = dict(os.environ, TMPDIR=\"/private/tmp\", PYTHONDONTWRITEBYTECODE=\"1\")\nchild = subprocess.Popen(sys.argv[1:], start_new_session=True, env=child_env)\ntry:\n    result = child.wait(timeout=180)\nexcept BaseException:\n    try:\n        os.killpg(child.pid, signal.SIGKILL)\n    except ProcessLookupError:\n        pass\n    child.wait(timeout=10)\n    raise\nraise SystemExit(result)\n' .venv/bin/ruff format --check --no-cache tests/fixtures/search_answer_path.py tests/integration/search/test_search_answer_capture_fixture.py tests/fixtures/search_answer_capture_fault_probe.py tests/integration/search/test_search_answer_capture_fixture_faults.py tests/integration/search/test_search_subject_binding.py tests/integration/search/test_search_subject_binding_baseline.py tests/integration/search/test_production_search_subject_read.py tests/integration/search/test_search_status_workflow_shell.py tests/fixtures/search_workflow_shell_capture_probe.py tests/integration/search/test_search_workflow_shell_capture_faults.py",
+    "result": {
+      "chunk_id": "bf5f3a",
+      "wall_time_seconds": 0.293928292,
+      "exit_code": 0,
+      "original_token_count": 7,
+      "output": "10 files already formatted\n"
+    }
+  },
+  {
+    "label": "frozen combined final regression",
+    "cmd": "PYTHONDONTWRITEBYTECODE=1 .venv/bin/python -c '\nimport os, signal, subprocess, sys\ndisk = os.statvfs(\".\")\nif disk.f_bavail * disk.f_frsize < 512 * 1024 * 1024:\n    raise SystemExit(\"insufficient scratch space: test not launched\")\ndef interrupted(signum, frame):\n    raise KeyboardInterrupt\nsignal.signal(signal.SIGTERM, interrupted)\nchild_env = dict(os.environ, TMPDIR=\"/private/tmp\", PYTHONDONTWRITEBYTECODE=\"1\")\nchild = subprocess.Popen(sys.argv[1:], start_new_session=True, env=child_env)\ntry:\n    result = child.wait(timeout=180)\nexcept BaseException:\n    try:\n        os.killpg(child.pid, signal.SIGKILL)\n    except ProcessLookupError:\n        pass\n    child.wait(timeout=10)\n    raise\nraise SystemExit(result)\n' .venv/bin/pytest -p no:cacheprovider -q -x --basetemp=/private/tmp/tuntun-answer-public-final-vA0bFn tests/integration/search/test_search_answer_capture_fixture.py tests/integration/search/test_search_answer_capture_fixture_faults.py tests/integration/search/test_search_subject_binding_baseline.py tests/integration/search/test_search_subject_binding.py tests/integration/search/test_production_search_subject_read.py tests/integration/search/test_search_existing_subject_capture_fixture.py tests/integration/search/test_search_existing_capture_fixture_faults.py tests/integration/search/test_search_status_workflow_shell.py tests/integration/search/test_search_workflow_shell_capture_faults.py tests/integration/search/test_search_subject_capture_fixture.py tests/integration/search/test_search_subject_capture_fixture_faults.py",
+    "result": {
+      "chunk_id": "320987",
+      "wall_time_seconds": 1.001641791,
+      "session_id": 75730,
+      "original_token_count": 0,
+      "output": ""
+    }
+  },
+  {
+    "label": "combined frozen poll",
+    "result": {
+      "chunk_id": "d701e5",
+      "wall_time_seconds": 5.001492375,
+      "session_id": 75730,
+      "original_token_count": 11,
+      "output": ".........................................."
+    }
+  },
+  {
+    "label": "combined frozen poll2",
+    "result": {
+      "chunk_id": "d86418",
+      "wall_time_seconds": 5.001840917,
+      "session_id": 75730,
+      "original_token_count": 17,
+      "output": ".............................. [ 69%]\n..........................."
+    }
+  },
+  {
+    "label": "combined frozen terminal poll",
+    "result": {
+      "chunk_id": "6259fe",
+      "wall_time_seconds": 0.9741275,
+      "exit_code": 0,
+      "original_token_count": 201,
+      "output": "....                                          [100%]\n=============================== warnings summary ===============================\n.venv/lib/python3.12/site-packages/langgraph/checkpoint/base/__init__.py:17\n  /Users/smishra9/Applications/funProj/Projec_TunTun/Project_TunTun/.worktrees/live-cloud-production-composition/.venv/lib/python3.12/site-packages/langgraph/checkpoint/base/__init__.py:17: LangChainPendingDeprecationWarning: The default value of `allowed_objects` will change in a future version. Pass an explicit value (e.g., allowed_objects='messages' or allowed_objects='core') to suppress this warning.\n    from langgraph.checkpoint.serde.jsonplus import JsonPlusSerializer\n\n-- Docs: https://docs.pytest.org/en/stable/how-to/capture-warnings.html\n103 passed, 1 warning in 99.78s (0:01:39)\n"
+    }
+  }
+]

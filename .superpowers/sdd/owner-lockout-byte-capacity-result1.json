@@ -1,0 +1,1 @@
+{"chunk_id":"5ffde5","exit_code":1,"output":"Isolated receipt-byte-capacity snapshot_probe: 1 failed, 10 deselected, 2 warnings in 21.43s. RuntimeError owner_lockout_canonical_wait_timeout at tests/owner_lockout_support.py:960 from test_owner_lockout_record_boundaries.py:162. Full tool output available in task."}

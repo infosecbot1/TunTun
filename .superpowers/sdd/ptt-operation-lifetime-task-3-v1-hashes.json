@@ -1,0 +1,18 @@
+[
+  {
+    "path": "apps/core/src/tuntun_core/services/poc/ptt_execution.py",
+    "sha256": "ede6d2f4e0a12b3360929fd4f7c5d7757c05c3b52ca97618fd37075913b16a3e"
+  },
+  {
+    "path": "apps/core/src/tuntun_core/services/sessions/manager.py",
+    "sha256": "5c5ed04d2e6334e4db4b3fe78b65d18c7d4f4b48334ca73c17f43734bf6d83a7"
+  },
+  {
+    "path": "apps/core/src/tuntun_core/services/sessions/turn_coordinator.py",
+    "sha256": "5f9d658e796d78d77d858b4072afb91cccaedbbc4548f703a6221e8e030bfb6b"
+  },
+  {
+    "path": "tests/integration/test_ptt_execution_lifetime.py",
+    "sha256": "2dca8c0301f7238242e72d89cbe5e6fa21d7026e086038c4df047425f14fdaef"
+  }
+]

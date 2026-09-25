@@ -1,0 +1,21 @@
+{
+  "node": "tests/integration/search/test_search_borrowed_subject_capture_fixture.py tests/integration/search/test_search_borrowed_capture_fixture_faults.py",
+  "raw": [
+    {
+      "chunk_id": "8f21df",
+      "wall_time_seconds": 1.002251958,
+      "session_id": 76022,
+      "original_token_count": 0,
+      "output": ""
+    },
+    {
+      "chunk_id": "f9049b",
+      "wall_time_seconds": 0.000006375,
+      "exit_code": 0,
+      "original_token_count": 205,
+      "output": "....................                                                     [100%]\n=============================== warnings summary ===============================\n.venv/lib/python3.12/site-packages/langgraph/checkpoint/base/__init__.py:17\n  /Users/smishra9/Applications/funProj/Projec_TunTun/Project_TunTun/.worktrees/live-cloud-production-composition/.venv/lib/python3.12/site-packages/langgraph/checkpoint/base/__init__.py:17: LangChainPendingDeprecationWarning: The default value of `allowed_objects` will change in a future version. Pass an explicit value (e.g., allowed_objects='messages' or allowed_objects='core') to suppress this warning.\n    from langgraph.checkpoint.serde.jsonplus import JsonPlusSerializer\n\n-- Docs: https://docs.pytest.org/en/stable/how-to/capture-warnings.html\n20 passed, 1 warning in 23.42s\n"
+    }
+  ],
+  "scope": "All20 borrowed qualification cases after both independent-review fixes.",
+  "manifest": "search-capture-repair-final-source.sha256"
+}

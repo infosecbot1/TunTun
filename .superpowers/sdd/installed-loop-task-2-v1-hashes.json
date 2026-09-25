@@ -1,0 +1,10 @@
+[
+  {
+    "path": "apps/core/src/tuntun_core/deploy/runtime_control.py",
+    "sha256": "e71510e14909a53df88fd393042403fb483a828d31ff73b57bb05a1433727456"
+  },
+  {
+    "path": "tests/integration/deploy/test_installed_service_loop.py",
+    "sha256": "8089a6b24ea1e0a6e2fd3b5ff51133ac228fffdc30f48785ffd85662b6583dea"
+  }
+]

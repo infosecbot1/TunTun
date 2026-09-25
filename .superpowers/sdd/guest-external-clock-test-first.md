@@ -1,0 +1,4 @@
+# Clock API adapter test-first supplement
+
+ROOT-read full clock2 proposal86302d. Before adapter implementation, apply its exact two accepted-lifetime replacements but replace the four-line responder_clock SimpleNamespace assignment with `responder_clock = case.clock`. Run just these two originals under accepted supervisor: expected TypeError from original responder keyword `advance(seconds=...)` against accepted FakeClock.advance(delay). This is a test-double interface regression, not expiry success. Restore exact proposed same-clock adapter and rerun both unchanged timing oracles. Keep RED and GREEN evidence separately. No production or fixture change, second clock, new native owner or widened test matrix. Exact complete GREEN source is guest-external-clock-delta.md; RED differs only in this assignment.
+

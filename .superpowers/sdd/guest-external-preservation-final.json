@@ -1,0 +1,23 @@
+{
+  "originalExternalHash": "1506ba8b5314d018f0b71d242192d31bfa1674b4121498fcad3dcdea64e04b67",
+  "originalExternalChars": 59714,
+  "originalSharedHash": "f2102aa9cd05beff74afafc342720506f5976da03b93c54c1316b2c86f839e00",
+  "originalSharedChars": 99029,
+  "final": {
+    "tests/integration/identity/test_guest_cloud_signed_event_ingress.py": {
+      "same": true,
+      "chars": 65633
+    },
+    "tests/integration/identity/test_profile_consent_migration.py": {
+      "same": true,
+      "chars": 98449
+    }
+  },
+  "changedPins": {
+    "tests/integration/identity/test_guest_cloud_signed_event_ingress.py": "527fda79a5811745a6b0ec1733b4ff5a4773889d394d16122ea84b2d8a499d47",
+    "tests/integration/identity/test_profile_consent_migration.py": "1f11b2f028feba6387f5ea4b70d30d86bccdc4074aea409dbb599f6d8e528046"
+  },
+  "unchangedPriorPins": 16,
+  "method": "External entire captured original + exactly15 reviewed decorated-function replacements + SimpleNamespace/canonicalimports/plugin scaffolding - deadhelperimport + single formatter-collapse of supplemental countassert; complete equality to final65633chars. Shared entire original + exact retiredhelper deletion + its two unusedimport bindings removed/collapsed; complete equality to final98449chars. Runtime/prodfixture/helpers otherwiseunchanged.",
+  "baselineArtifact": "guest-external-original-source.md"
+}

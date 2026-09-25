@@ -1,0 +1,10 @@
+{
+  "initial_lint_note": "Review proposal's 102-character signature triggered Ruff E501; mechanical formatter wrapped it before final checks.",
+  "final": {
+    "chunk_id": "7c8141",
+    "wall_time_seconds": 0.425126125,
+    "exit_code": 0,
+    "original_token_count": 90,
+    "output": "1 file reformatted\nPASS:2 exact normalized original bodies/matrices;7asserts;1raises;2explicit originals;24other tests and 39 existing helpers/tests unchanged; imports/helpers unchanged\nAll checks passed!\n1 file already formatted\nc0ea347af6d6693df4555dae4ecd88ff6cf21950b02a4f25ee1fe4b12792829f  tests/integration/storage/test_owner_approval_event_storage.py\n"
+  }
+}

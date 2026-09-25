@@ -1,0 +1,122 @@
+diff --git a/.superpowers/sdd/local-capture-v1-source.py b/tests/integration/search/test_search_status_mutations.py
+index ff5e789..5e4caad 100644
+--- a/.superpowers/sdd/local-capture-v1-source.py
++++ b/tests/integration/search/test_search_status_mutations.py
+@@ -1162,13 +1162,13 @@ async def test_zero_affected_rows_rolls_back_original_attempt(
+             if transition
+             else (lambda tx: _start_write(tx, owner)),
+         )
+ 
+ 
+ @pytest.mark.parametrize("watermark", [None, 9, 10], ids=["absent", "behind", "active_unowned"])
+-async def test_start_rejects_retained_new_index_without_valid_owner(
++async def test_start_rejects_unbound_retained_new_index_before_owner_check(
+     database,
+     budget_evidence,
+     watermark,
+ ):
+     async with _owner(database, budget_evidence) as owner:
+         await _install(database, owner)
+@@ -1199,18 +1199,98 @@ async def test_start_rejects_retained_new_index_without_valid_owner(
+             await original.run_sync(corrupt_retained_index)
+             await original.commit()
+ 
+         def rejected_start(tx):
+             try:
+                 return _start_write(tx, owner)
+-            except SearchStatusSourceUnavailable as error:
+-                # Metadata ownership must reject before missing-source proof.
+-                assert error.reason == "coverage_mismatch"
++            except PermissionError as error:
++                assert type(error) is PermissionError
++                assert str(error) == "search_operation_subject_unavailable"
+                 raise
+ 
+-        await _reject(database, owner, owner.start, rejected_start, SearchStatusSourceUnavailable)
++        await _reject(database, owner, owner.start, rejected_start)
++
++
++@pytest.mark.parametrize("watermark", [0, 1], ids=["behind", "active_unowned"])
++async def test_start_rejects_authenticated_retained_index_without_current_owner(
++    database,
++    budget_evidence,
++    watermark,
++):
++    async with _owner(database, budget_evidence) as first:
++        await _install(database, first)
++        key = await _start(database, first)
++        assert key.admission_sequence == 1
++        await _assert_binding(database, first, key)
++        binding_before = dict(await _snapshot(database))["search_operation_subject_bindings"]
++
++        def corrupt_retained_index(tx):
++            # Negative-only metadata corruption: retain the authenticated
++            # operation identity but fabricate no route, MAC, or terminal proof.
++            tx.exec_driver_sql(
++                "INSERT INTO search_status_route_index VALUES(?,?,?,?,?,NULL,"
++                "'admission_sequence',?,1,0,'reserved',0)",
++                (
++                    uuid4().bytes,
++                    key.household_id.bytes,
++                    first.start._turn_id.bytes,
++                    uuid4().bytes,
++                    utc_storage(first.start._admitted_at),
++                    key.operation_id.bytes,
++                ),
++            )
++            assert (
++                tx.exec_driver_sql(
++                    "DELETE FROM search_status_current WHERE household_id=? "
++                    "AND operation_id=? AND admission_sequence=?",
++                    (key.household_id.bytes, key.operation_id.bytes, key.admission_sequence),
++                ).rowcount
++                == 1
++            )
++            assert (
++                tx.exec_driver_sql(
++                    "UPDATE search_status_household SET last_sequence=?,"
++                    "current_operation_id=NULL,current_sequence=NULL "
++                    "WHERE household_id=? AND current_operation_id=? AND current_sequence=?",
++                    (
++                        watermark,
++                        key.household_id.bytes,
++                        key.operation_id.bytes,
++                        key.admission_sequence,
++                    ),
++                ).rowcount
++                == 1
++            )
++
++        async with database.factory() as original:
++            await original.run_sync(corrupt_retained_index)
++            await original.commit()
++
++        assert (
++            dict(await _snapshot(database))["search_operation_subject_bindings"] == binding_before
++        )
++        await _assert_binding(database, first, key)
++
++        async with _owner(database, budget_evidence, household_id=key.household_id) as second:
++            assert second.start._operation_id != key.operation_id
++
++            def rejected_start(tx):
++                try:
++                    return _start_write(tx, second)
++                except SearchStatusSourceUnavailable as error:
++                    assert type(error) is SearchStatusSourceUnavailable
++                    assert error.reason == "coverage_mismatch"
++                    raise
++
++            await _reject(
++                database,
++                second,
++                second.start,
++                rejected_start,
++                SearchStatusSourceUnavailable,
++            )
+ 
+ 
+ async def test_actual_start_requires_configured_process_guard_before_sql_mutation(
+     database,
+     budget_evidence,
+ ):

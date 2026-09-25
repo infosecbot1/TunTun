@@ -1,0 +1,1044 @@
+# Higher-level profile client review
+
+Uncommitted delta against pre-turn snapshots; HEAD remains f779ee8. Prior changes excluded.
+
+diff --git a/private/tmp/tuntun-browser-download-before.gPZp3z/owner-console-client.ts b/apps/admin/src/api/owner-console-client.ts
+index 252d577..a1f3ccd 100644
+--- a/private/tmp/tuntun-browser-download-before.gPZp3z/owner-console-client.ts
++++ b/apps/admin/src/api/owner-console-client.ts
+@@ -1,276 +1,295 @@
+ import {abortableDelay, parseBoundedEventStream} from "./bounded-event-stream";
+ import {parseCanonicalJson, readBoundedJson} from "./bounded-json";
+ import {
+   browserLanHttpsTransport,
+   browserLoopbackTransport,
+   classifyOwnerBaseOrigin,
+   TuntunClient,
+   TuntunClientProtocolError,
+   type LoopbackProofInput,
+   type LoopbackTransportRequest,
++  type OwnerDownloadArtifact,
+   type StepUpRequired,
+ } from "./client";
+ import type {components, paths} from "./generated/admin-v1";
+ import {
+   createStatusEventAccumulator,
+   isStatusEventView,
+   type StatusEventView,
+ } from "./status-events";
+ 
+ const LOGIN_OPTIONS_PATH = "/api/v1/auth/login/passkey/options" as const;
+ const LOGIN_VERIFY_PATH = "/api/v1/auth/login/passkey/verify" as const;
+ const REQUEST_TIMEOUT_MS = 10_000;
+ const AUTHORITY_FRESH_MS = 60_000;
+ 
+ type ApiPayload<Schema> = Schema extends object ? Omit<Schema, "$defs"> : Schema;
+ type Schema<Name extends keyof components["schemas"]> = ApiPayload<
+   components["schemas"][Name]
+ >;
+ type JsonGetResponse<Path extends keyof paths> =
+   paths[Path] extends {
+     get: {
+       responses: {
+         200: {content: {"application/json": infer Payload}};
+       };
+     };
+   }
+     ? Payload
+     : never;
+ type MutationMethodKey = "delete" | "patch" | "post" | "put";
+ type OperationFor<
+   Path extends keyof paths,
+   Method extends MutationMethodKey,
+ > = Method extends keyof paths[Path] ? paths[Path][Method] : never;
+ type JsonMutationBody<
+   Path extends keyof paths,
+   Method extends MutationMethodKey,
+ > = OperationFor<Path, Method> extends {
+   requestBody: {content: {"application/json": infer Payload}};
+ }
+   ? Payload
+   : never;
+ type PreparedMutationBody<
+   Path extends keyof paths,
+   Method extends MutationMethodKey,
+ > = ApiPayload<JsonMutationBody<Path, Method>> extends infer Body
+   ? Body extends object
+     ? Omit<Body, "idempotency_key" | "step_up_grant_id">
+     : never
+   : never;
+ type PathParameters<
+   Path extends keyof paths,
+   Method extends MutationMethodKey,
+ > = OperationFor<Path, Method> extends {parameters: infer Parameters}
+   ? Parameters extends {path: infer Params}
+     ? Params
+     : never
+   : never;
+ 
+ export type LoopbackSessionView =
+   Schema<"tuntun_core.api.auth_dtos.LoopbackOrLanSessionView">;
+ export type PasskeyOptionsView =
+   Schema<"tuntun_core.api.auth_dtos.PasskeyOptionsView">;
+ export type StepUpGrantView = Schema<"tuntun_core.api.dtos.StepUpGrantView">;
+-export type {StepUpRequired};
++export type {OwnerDownloadArtifact, StepUpRequired};
+ export type PrivacyView =
+   Schema<"tuntun_core.api.operational_dtos.PrivacyView">;
+ export type PasskeyListView =
+   Schema<"tuntun_core.api.auth_dtos.PasskeyListView">;
+ export type OwnerConsoleCapabilitiesView =
+   Schema<"tuntun_core.api.owner_admin_dtos.OwnerConsoleCapabilitiesView">;
+ export type OwnerSearchView =
+   Schema<"tuntun_core.api.owner_admin_dtos.OwnerSearchView">;
+ export type SearchStatusView =
+   Schema<"tuntun_core.api.search_dtos.SearchStatusV1">;
+ 
+ export const adminReadPaths = {
+   access: "/api/v1/access",
+   approvals: "/api/v1/approvals",
+   audit: "/api/v1/audit",
+   backups: "/api/v1/backups",
+   budget: "/api/v1/budget",
+   memories: "/api/v1/memories",
+   offline: "/api/v1/offline",
+   overview: "/api/v1/overview",
+   passkeys: "/api/v1/credentials/passkeys",
+   privacy: "/api/v1/privacy",
+   profiles: "/api/v1/profiles",
+   providers: "/api/v1/providers",
+   reachy: "/api/v1/reachy",
+   searchStatus: "/api/v1/search/status",
+ } as const satisfies Record<string, keyof paths>;
+ 
+ export type AdminReadKey = keyof typeof adminReadPaths;
+ export type AdminReadViews = {
+   [Key in AdminReadKey]: ApiPayload<
+     JsonGetResponse<(typeof adminReadPaths)[Key]>
+   >;
+ };
+ export type ManagementKey = Exclude<AdminReadKey, "overview">;
+ export type ManagementViews = {
+   [Key in ManagementKey]: AdminReadViews[Key];
+ };
+ 
+ export type FetchLike = (
+   input: RequestInfo | URL,
+   init?: RequestInit,
+ ) => Promise<Response>;
+ 
+ export type StatusStreamStaleReason = "stale_sequence" | "stream_unavailable";
+ 
+ export type AdminMutationRequest =
++  | {
++      method: "DELETE";
++      path: "/api/v1/profiles/{profile_id}";
++      pathParams: PathParameters<"/api/v1/profiles/{profile_id}", "delete">;
++      payload: PreparedMutationBody<"/api/v1/profiles/{profile_id}", "delete">;
++    }
+   | {
+       method: "DELETE";
+       path: "/api/v1/memories/{memory_id}";
+       pathParams: PathParameters<"/api/v1/memories/{memory_id}", "delete">;
+       payload: PreparedMutationBody<"/api/v1/memories/{memory_id}", "delete">;
+     }
+   | {
+       method: "PATCH";
+       path: "/api/v1/access";
+       payload: PreparedMutationBody<"/api/v1/access", "patch">;
+       pathParams?: never;
+     }
+   | {
+       method: "PATCH";
+       path: "/api/v1/budget";
+       payload: PreparedMutationBody<"/api/v1/budget", "patch">;
+       pathParams?: never;
+     }
+   | {
+       method: "PATCH";
+       path: "/api/v1/providers/{provider}";
+       pathParams: PathParameters<"/api/v1/providers/{provider}", "patch">;
+       payload: PreparedMutationBody<"/api/v1/providers/{provider}", "patch">;
+     }
+   | {
+       method: "POST";
+       path:
+         | "/api/v1/approvals/{approval_id}/approve"
+         | "/api/v1/approvals/{approval_id}/reject";
+       pathParams: PathParameters<
+         "/api/v1/approvals/{approval_id}/approve",
+         "post"
+       >;
+       payload: PreparedMutationBody<
+         "/api/v1/approvals/{approval_id}/approve",
+         "post"
+       >;
+     }
++  | {
++      method: "POST";
++      path: "/api/v1/profiles/{profile_id}/exports";
++      pathParams: PathParameters<
++        "/api/v1/profiles/{profile_id}/exports",
++        "post"
++      >;
++      payload: PreparedMutationBody<
++        "/api/v1/profiles/{profile_id}/exports",
++        "post"
++      >;
++    }
+   | {
+       method: "POST";
+       path: "/api/v1/identity/enrollments";
+       payload: PreparedMutationBody<"/api/v1/identity/enrollments", "post">;
+       pathParams?: never;
+     }
+   | {
+       method: "POST";
+       path: "/api/v1/memories/{memory_id}/expire";
+       pathParams: PathParameters<"/api/v1/memories/{memory_id}/expire", "post">;
+       payload: PreparedMutationBody<"/api/v1/memories/{memory_id}/expire", "post">;
+     }
+   | {
+       method: "POST";
+       path: "/api/v1/providers/{provider}/review";
+       pathParams: PathParameters<"/api/v1/providers/{provider}/review", "post">;
+       payload: PreparedMutationBody<"/api/v1/providers/{provider}/review", "post">;
+     }
+   | {
+       method: "POST";
+       path: "/api/v1/reachy/gestures/{gesture}/test";
+       pathParams: PathParameters<
+         "/api/v1/reachy/gestures/{gesture}/test",
+         "post"
+       >;
+       payload: PreparedMutationBody<
+         "/api/v1/reachy/gestures/{gesture}/test",
+         "post"
+       >;
+     }
+   | {
+       method: "POST";
+       path: "/api/v1/offline/prompts/test";
+       payload: PreparedMutationBody<"/api/v1/offline/prompts/test", "post">;
+       pathParams?: never;
+     }
+   | {
+       method: "POST";
+       path: "/api/v1/privacy/deactivate";
+       payload: PreparedMutationBody<"/api/v1/privacy/deactivate", "post">;
+       pathParams?: never;
+     }
+   | {
+       method: "POST";
+       path: "/api/v1/audit/verify";
+       payload: PreparedMutationBody<"/api/v1/audit/verify", "post">;
+       pathParams?: never;
+     }
+   | {
+       method: "POST";
+       path: "/api/v1/backups";
+       payload: PreparedMutationBody<"/api/v1/backups", "post">;
+       pathParams?: never;
+     }
+   | {
+       method: "POST";
+       path: "/api/v1/backups/{backup_id}/verify";
+       pathParams: PathParameters<"/api/v1/backups/{backup_id}/verify", "post">;
+       payload: PreparedMutationBody<"/api/v1/backups/{backup_id}/verify", "post">;
+     }
+   | {
+       method: "POST";
+       path: "/api/v1/backups/{backup_id}/restore";
+       pathParams: PathParameters<"/api/v1/backups/{backup_id}/restore", "post">;
+       payload: PreparedMutationBody<"/api/v1/backups/{backup_id}/restore", "post">;
+     };
+ 
+ export type AdminApiClient = {
+   activatePrivacyShield: () => Promise<PrivacyView>;
+   authorityFreshMs: () => number;
+   capabilities: () => Promise<OwnerConsoleCapabilitiesView>;
+   clearSession: () => void;
+   completeStepUp: (
+     required: StepUpRequired,
+     response?: {pin?: string},
+   ) => Promise<string>;
+-  downloadOneTime: (oneTimeToken: string) => Promise<Uint8Array>;
++  downloadOneTime: (oneTimeToken: string) => Promise<OwnerDownloadArtifact>;
+   isAuthenticated: () => boolean;
+   loginWithPasskey: () => Promise<void>;
+   logout: () => Promise<void>;
+   mutate: <Result>(
+     request: AdminMutationRequest,
+     stepUp: (required: StepUpRequired) => Promise<string>,
+   ) => Promise<Result>;
+   read: <Key extends AdminReadKey>(key: Key) => Promise<AdminReadViews[Key]>;
+   searchOwnerConsole: (query: string, limit?: number) => Promise<OwnerSearchView>;
+   subscribeStatusEvents: (
+     onEvent: (event: StatusEventView) => void,
+     options?: {
+       maxReconnects?: number;
+       onStale?: (reason: StatusStreamStaleReason) => void;
+       signal?: AbortSignal;
+     },
+   ) => () => void;
+ };
+ 
+ export type CreateAdminApiClientOptions = {
+   baseOrigin?: string;
+   fetch?: FetchLike;
+   idempotencyKey?: () => string;
+   initialSession?: LoopbackSessionView;
+   signProof?: (input: LoopbackProofInput) => Promise<string>;
+   stepUpPin?: () => Promise<string>;
+ };
+ 
+ type ProofKeyState = {
+   privateKey: CryptoKey;
+   publicKey: CryptoKey;
+ };
+ 
+ export function createAdminApiClient(
+   options: CreateAdminApiClientOptions = {},
+ ): AdminApiClient {
+   const fetchImpl = options.fetch ?? globalThis.fetch?.bind(globalThis);
+   const baseOrigin = options.baseOrigin ?? currentLoopbackOrigin();
+   const baseOriginAccessMode = classifyOwnerBaseOrigin(baseOrigin);
+   const authorityFreshMs = AUTHORITY_FRESH_MS;
+@@ -425,86 +444,86 @@ export function createAdminApiClient(
+       if (required.required_assurance === "passkey_verified") {
+         const optionsView = await authenticated.request(
+           "POST",
+           "/api/v1/auth/step-up/passkey/options",
+           {
+             body: {
+               idempotency_key: required.idempotency_key,
+               prepared_mutation_id: required.prepared_mutation_id,
+             },
+           },
+         );
+         if (!isPasskeyOptionsView(optionsView)) {
+           throw new TuntunClientProtocolError("passkey options are invalid");
+         }
+         const credential = await globalThis.navigator.credentials.get({
+           publicKey: decodePasskeyRequestOptions(
+             optionsView.public_key_options_json_b64,
+           ),
+         });
+         const grant = await authenticated.request(
+           "POST",
+           "/api/v1/auth/step-up/passkey/verify",
+           {
+             body: {
+               assertion: encodeAssertion(credential),
+               idempotency_key: required.idempotency_key,
+               prepared_mutation_id: required.prepared_mutation_id,
+             },
+           },
+         );
+         return requireStepUpGrant(grant).step_up_grant_id;
+       }
+       if (required.required_assurance === "recovery_verified") {
+         throw new TuntunClientProtocolError(
+           "recovery step-up requires local presence ceremony",
+         );
+       }
+       throw new TuntunClientProtocolError("step-up factor is unavailable");
+     },
+     downloadOneTime(oneTimeToken) {
+-      return requireClient().download("/api/v1/downloads/{one_time_token}", {
++      return requireClient().downloadArtifact("/api/v1/downloads/{one_time_token}", {
+         path: {one_time_token: oneTimeToken},
+       });
+     },
+     isAuthenticated() {
+-      return client !== null;
++      return client?.isAuthenticated() ?? false;
+     },
+     async loginWithPasskey() {
+       const nextProofKey = await createProofKey();
+       const optionsView = await publicJson(LOGIN_OPTIONS_PATH, {});
+       if (!isPasskeyOptionsView(optionsView)) {
+         throw new TuntunClientProtocolError("passkey options are invalid");
+       }
+       const credential = await globalThis.navigator.credentials.get({
+         publicKey: decodePasskeyRequestOptions(
+           optionsView.public_key_options_json_b64,
+         ),
+       });
+       const verified = await publicJson(LOGIN_VERIFY_PATH, {
+         assertion: encodeAssertion(credential),
+         proof_public_key_p256_jwk_b64: await exportProofPublicKey(
+           nextProofKey.publicKey,
+         ),
+       });
+       if (!isOwnerSessionView(verified)) {
+         throw new TuntunClientProtocolError("owner session is invalid");
+       }
+       proofKey = nextProofKey;
+       client = clientFromSession(verified);
+     },
+     async logout() {
+       try {
+         await client?.logout();
+       } finally {
+         client?.clear();
+         client = null;
+         proofKey = null;
+       }
+     },
+     async mutate(request, stepUp) {
+       return runC15Mutation(requireClient(), request, stepUp);
+     },
+     read(key) {
+       return readAdminView(requireClient(), key);
+     },
+     async searchOwnerConsole(query, limit = 8) {
+@@ -618,136 +637,152 @@ async function readAdminView<Key extends AdminReadKey>(
+     case "budget":
+       value = await client.read("/api/v1/budget");
+       break;
+     case "memories":
+       value = await client.read("/api/v1/memories");
+       break;
+     case "offline":
+       value = await client.read("/api/v1/offline");
+       break;
+     case "overview":
+       value = await client.read("/api/v1/overview");
+       break;
+     case "passkeys":
+       value = await client.read("/api/v1/credentials/passkeys");
+       break;
+     case "privacy":
+       value = await client.read("/api/v1/privacy");
+       break;
+     case "profiles":
+       value = await client.read("/api/v1/profiles");
+       break;
+     case "providers":
+       value = await client.read("/api/v1/providers");
+       break;
+     case "reachy":
+       value = await client.read("/api/v1/reachy");
+       break;
+     case "searchStatus":
+       value = await client.read("/api/v1/search/status");
+       break;
+   }
+   return validateAdminRead(key, value);
+ }
+ 
+ function runC15Mutation<Result>(
+   client: TuntunClient,
+   request: AdminMutationRequest,
+   stepUp: (required: StepUpRequired) => Promise<string>,
+ ): Promise<Result> {
+   switch (request.path) {
++    case "/api/v1/profiles/{profile_id}":
++      requireMethod(request.method, "DELETE");
++      return client.mutate(
++        "DELETE",
++        "/api/v1/profiles/{profile_id}",
++        {body: request.payload, path: request.pathParams},
++        stepUp,
++      ) as Promise<Result>;
+     case "/api/v1/memories/{memory_id}":
+       requireMethod(request.method, "DELETE");
+       return client.mutate(
+         "DELETE",
+         "/api/v1/memories/{memory_id}",
+         {body: request.payload, path: request.pathParams},
+         stepUp,
+       ) as Promise<Result>;
+     case "/api/v1/access":
+       requireMethod(request.method, "PATCH");
+       return client.mutate(
+         "PATCH",
+         "/api/v1/access",
+         {body: request.payload},
+         stepUp,
+       ) as Promise<Result>;
+     case "/api/v1/budget":
+       requireMethod(request.method, "PATCH");
+       return client.mutate(
+         "PATCH",
+         "/api/v1/budget",
+         {body: request.payload},
+         stepUp,
+       ) as Promise<Result>;
+     case "/api/v1/providers/{provider}":
+       requireMethod(request.method, "PATCH");
+       return client.mutate(
+         "PATCH",
+         "/api/v1/providers/{provider}",
+         {body: request.payload, path: request.pathParams},
+         stepUp,
+       ) as Promise<Result>;
+     case "/api/v1/approvals/{approval_id}/approve":
+       requireMethod(request.method, "POST");
+       return client.mutate(
+         "POST",
+         "/api/v1/approvals/{approval_id}/approve",
+         {body: request.payload, path: request.pathParams},
+         stepUp,
+       ) as Promise<Result>;
+     case "/api/v1/approvals/{approval_id}/reject":
+       requireMethod(request.method, "POST");
+       return client.mutate(
+         "POST",
+         "/api/v1/approvals/{approval_id}/reject",
+         {body: request.payload, path: request.pathParams},
+         stepUp,
+       ) as Promise<Result>;
+     case "/api/v1/identity/enrollments":
+       requireMethod(request.method, "POST");
+       return client.mutate(
+         "POST",
+         "/api/v1/identity/enrollments",
+         {body: request.payload},
+         stepUp,
+       ) as Promise<Result>;
++    case "/api/v1/profiles/{profile_id}/exports":
++      requireMethod(request.method, "POST");
++      return client.mutate(
++        "POST",
++        "/api/v1/profiles/{profile_id}/exports",
++        {body: request.payload, path: request.pathParams},
++        stepUp,
++      ) as Promise<Result>;
+     case "/api/v1/memories/{memory_id}/expire":
+       requireMethod(request.method, "POST");
+       return client.mutate(
+         "POST",
+         "/api/v1/memories/{memory_id}/expire",
+         {body: request.payload, path: request.pathParams},
+         stepUp,
+       ) as Promise<Result>;
+     case "/api/v1/providers/{provider}/review":
+       requireMethod(request.method, "POST");
+       return client.mutate(
+         "POST",
+         "/api/v1/providers/{provider}/review",
+         {body: request.payload, path: request.pathParams},
+         stepUp,
+       ) as Promise<Result>;
+     case "/api/v1/reachy/gestures/{gesture}/test":
+       requireMethod(request.method, "POST");
+       return client.mutate(
+         "POST",
+         "/api/v1/reachy/gestures/{gesture}/test",
+         {body: request.payload, path: request.pathParams},
+         stepUp,
+       ) as Promise<Result>;
+     case "/api/v1/offline/prompts/test":
+       requireMethod(request.method, "POST");
+       return client.mutate(
+         "POST",
+         "/api/v1/offline/prompts/test",
+         {body: request.payload},
+         stepUp,
+       ) as Promise<Result>;
+     case "/api/v1/privacy/deactivate":
+       requireMethod(request.method, "POST");
+       return client.mutate(
+         "POST",
+         "/api/v1/privacy/deactivate",
+         {body: request.payload},
+         stepUp,
+       ) as Promise<Result>;
+
+diff --git a/private/tmp/tuntun-browser-download-before.gPZp3z/owner-console-client.test.ts b/apps/admin/src/api/owner-console-client.test.ts
+index fa8aaa1..d0d36bc 100644
+--- a/private/tmp/tuntun-browser-download-before.gPZp3z/owner-console-client.test.ts
++++ b/apps/admin/src/api/owner-console-client.test.ts
+@@ -1,53 +1,56 @@
+ import {afterEach, describe, expect, it, vi} from "vitest";
+ 
++import type {LoopbackProofInput} from "./client";
+ import {
+   createAdminApiClient,
+   type FetchLike,
+   type LoopbackSessionView,
+ } from "./owner-console-client";
+ 
+ const token = "t".repeat(43);
+ const csrfToken = "c".repeat(43);
+ const initialNonce = "n".repeat(43);
+ const secondNonce = "o".repeat(43);
+ const thirdNonce = "p".repeat(43);
++const fourthNonce = "q".repeat(43);
++const fifthNonce = "r".repeat(43);
+ 
+ function jsonResponse(status: number, value: unknown, nonce?: string): Response {
+   return new Response(canonicalJson(value), {
+     status,
+     headers: {
+       "Cache-Control": "no-store",
+       "Content-Type": "application/json",
+       ...(nonce === undefined ? {} : {"DPoP-Nonce": nonce}),
+     },
+   });
+ }
+ 
+ function canonicalJson(value: unknown): string {
+   if (value === null || typeof value === "boolean" || typeof value === "number" || typeof value === "string") {
+     return JSON.stringify(value);
+   }
+   if (Array.isArray(value)) {
+     return `[${value.map((item) => canonicalJson(item)).join(",")}]`;
+   }
+   if (typeof value === "object" && value !== null) {
+     const record = value as Record<string, unknown>;
+     return `{${Object.keys(record)
+       .sort()
+       .map((key) => `${JSON.stringify(key)}:${canonicalJson(record[key])}`)
+       .join(",")}}`;
+   }
+   throw new TypeError("test fixture must be JSON");
+ }
+ 
+ function session(): LoopbackSessionView {
+   return {
+     absolute_expires_at: "2026-08-27T10:00:00Z",
+     access_mode: "loopback",
+     csrf_token: null,
+     idle_expires_at: "2026-08-27T09:30:00Z",
+     loopback_token: token,
+     proof_nonce: initialNonce,
+   };
+ }
+ 
+@@ -826,41 +829,352 @@ describe("owner console browser client", () => {
+       throw new Error(`unexpected URL ${url}`);
+     });
+     vi.spyOn(globalThis, "fetch").mockImplementation(fetchImpl);
+     const client = createAdminApiClient({
+       baseOrigin: "http://127.0.0.1:4173",
+       fetch: fetchImpl,
+       idempotencyKey: () => "018f6d41-7b0d-7bb7-8c2a-64e7cbf2588b",
+       initialSession: session(),
+       signProof: async () => "proof.signature",
+     });
+ 
+     await expect(
+       client.mutate(
+         {
+           method: "POST",
+           path: "/api/v1/approvals/{approval_id}/approve",
+           pathParams: {approval_id: "appr_unit_test_00001"},
+           payload: {desired_decision: {confirmed: true}},
+         },
+         async () => "018f6d41-7b0d-7bb7-8c2a-64e7cbf2588d",
+       ),
+     ).resolves.toEqual({state: "accepted"});
+     expect(new Headers(calls[0].init?.headers).get("Idempotency-Key")).toBe(
+       "018f6d41-7b0d-7bb7-8c2a-64e7cbf2588b",
+     );
+     await expect(new Response(calls[0].init?.body).text()).resolves.toBe(
+       '{"desired_decision":{"confirmed":true},"idempotency_key":"018f6d41-7b0d-7bb7-8c2a-64e7cbf2588b","step_up_grant_id":null}',
+     );
+     await expect(
+       client.mutate(
+         {
+           method: "POST",
+           path: "/api/v1/approvals/appr_unit_test_00001/approve" as never,
+           pathParams: {approval_id: "appr_unit_test_00001"},
+           payload: {desired_decision: {confirmed: true}},
+         },
+         async () => "018f6d41-7b0d-7bb7-8c2a-64e7cbf2588d",
+       ),
+     ).rejects.toThrow();
+   });
++
++  it("exports a profile with exact label bytes through the bound step-up retry", async () => {
++    Object.defineProperty(window, "location", {
++      configurable: true,
++      value: new URL("http://127.0.0.1:4173/"),
++    });
++    Object.defineProperty(window.navigator, "credentials", {
++      configurable: true,
++      value: {get: vi.fn().mockResolvedValue(credential())},
++    });
++    const calls: Array<Readonly<{url: string; init: RequestInit | undefined}>> = [];
++    const idempotencyKey = "018f6d41-7b0d-7bb7-8c2a-64e7cbf2588b";
++    const preparedMutationId = "018f6d41-7b0d-7bb7-8c2a-64e7cbf2588c";
++    const stepUpGrantId = "018f6d41-7b0d-7bb7-8c2a-64e7cbf2588d";
++    const profileId = "018f6d41-7b0d-7bb7-8c2a-64e7cbf2588f";
++    const exactLabel = "Cafe\u0301";
++    const prepared = {
++      code: "step_up_required",
++      display_text: `Export ${exactLabel} exactly.`,
++      idempotency_key: idempotencyKey,
++      prepared_mutation_id: preparedMutationId,
++      required_assurance: "passkey_verified",
++    } as const;
++    let exportAttempts = 0;
++    const fetchImpl: FetchLike = vi.fn(async (input, init) => {
++      const url = String(input);
++      calls.push({url, init});
++      if (url.endsWith(`/api/v1/profiles/${profileId}/exports`)) {
++        exportAttempts += 1;
++        return exportAttempts === 1
++          ? jsonResponse(428, prepared, secondNonce)
++          : jsonResponse(200, {state: "accepted"}, fifthNonce);
++      }
++      if (url.endsWith("/api/v1/auth/step-up/passkey/options")) {
++        return jsonResponse(200, passkeyOptions(), thirdNonce);
++      }
++      if (url.endsWith("/api/v1/auth/step-up/passkey/verify")) {
++        return jsonResponse(
++          200,
++          {step_up_grant_id: stepUpGrantId},
++          fourthNonce,
++        );
++      }
++      throw new Error(`unexpected URL ${url}`);
++    });
++    const proofNonces: string[] = [];
++    const signProof = vi.fn(async (input: LoopbackProofInput) => {
++      proofNonces.push(input.proofNonce);
++      return "proof.signature";
++    });
++    const client = createAdminApiClient({
++      baseOrigin: "http://127.0.0.1:4173",
++      fetch: fetchImpl,
++      idempotencyKey: () => idempotencyKey,
++      initialSession: session(),
++      signProof,
++    });
++    const stepUp = vi.fn(async (required) => {
++      expect(required).toEqual(prepared);
++      return client.completeStepUp(required);
++    });
++
++    await expect(
++      client.mutate(
++        {
++          method: "POST",
++          path: "/api/v1/profiles/{profile_id}/exports",
++          pathParams: {profile_id: profileId},
++          payload: {
++            desired_export: {format: "ttbk", scope: "whole_profile"},
++            exact_label: exactLabel,
++          },
++        },
++        stepUp,
++      ),
++    ).resolves.toEqual({state: "accepted"});
++
++    expect(stepUp).toHaveBeenCalledOnce();
++    expect(calls.map(({url}) => new URL(url).pathname)).toEqual([
++      `/api/v1/profiles/${profileId}/exports`,
++      "/api/v1/auth/step-up/passkey/options",
++      "/api/v1/auth/step-up/passkey/verify",
++      `/api/v1/profiles/${profileId}/exports`,
++    ]);
++    expect(calls.map(({init}) => init?.method)).toEqual([
++      "POST",
++      "POST",
++      "POST",
++      "POST",
++    ]);
++    expect(
++      [calls[0], calls[3]].map(({init}) =>
++        new Headers(init?.headers).get("Idempotency-Key"),
++      ),
++    ).toEqual([idempotencyKey, idempotencyKey]);
++    const bodies = await Promise.all(
++      [calls[0], calls[3]].map(({init}) => new Response(init?.body).text()),
++    );
++    expect(bodies).toEqual([
++      `{"desired_export":{"format":"ttbk","scope":"whole_profile"},"exact_label":"${exactLabel}","idempotency_key":"${idempotencyKey}","step_up_grant_id":null}`,
++      `{"desired_export":{"format":"ttbk","scope":"whole_profile"},"exact_label":"${exactLabel}","idempotency_key":"${idempotencyKey}","step_up_grant_id":"${stepUpGrantId}"}`,
++    ]);
++    expect(new TextEncoder().encode(bodies[0])).toEqual(
++      new TextEncoder().encode(
++        `{"desired_export":{"format":"ttbk","scope":"whole_profile"},"exact_label":"Cafe\u0301","idempotency_key":"${idempotencyKey}","step_up_grant_id":null}`,
++      ),
++    );
++    expect(bodies.join(" ")).not.toMatch(
++      /action_binding|caller|parameter_commitment|policy_version/,
++    );
++    expect(proofNonces).toEqual([
++      initialNonce,
++      secondNonce,
++      thirdNonce,
++      fourthNonce,
++    ]);
++  });
++
++  it("deletes a profile with exact label bytes through the bound step-up retry", async () => {
++    const calls: Array<Readonly<{url: string; init: RequestInit | undefined}>> = [];
++    const idempotencyKey = "018f6d41-7b0d-7bb7-8c2a-64e7cbf2588b";
++    const preparedMutationId = "018f6d41-7b0d-7bb7-8c2a-64e7cbf2588c";
++    const stepUpGrantId = "018f6d41-7b0d-7bb7-8c2a-64e7cbf2588d";
++    const profileId = "018f6d41-7b0d-7bb7-8c2a-64e7cbf2588f";
++    const exactLabel = "Cafe\u0301";
++    const prepared = {
++      code: "step_up_required",
++      display_text: `Delete ${exactLabel} exactly.`,
++      idempotency_key: idempotencyKey,
++      prepared_mutation_id: preparedMutationId,
++      required_assurance: "confirmed",
++    } as const;
++    const fetchImpl: FetchLike = vi.fn(async (input, init) => {
++      calls.push({url: String(input), init});
++      return calls.length === 1
++        ? jsonResponse(428, prepared, secondNonce)
++        : jsonResponse(200, {state: "accepted"}, thirdNonce);
++    });
++    const client = createAdminApiClient({
++      baseOrigin: "http://127.0.0.1:4173",
++      fetch: fetchImpl,
++      idempotencyKey: () => idempotencyKey,
++      initialSession: session(),
++      signProof: async () => "proof.signature",
++    });
++    const stepUp = vi.fn(async (required) => {
++      expect(required).toEqual(prepared);
++      return stepUpGrantId;
++    });
++
++    await expect(
++      client.mutate(
++        {
++          method: "DELETE",
++          path: "/api/v1/profiles/{profile_id}",
++          pathParams: {profile_id: profileId},
++          payload: {exact_label: exactLabel},
++        },
++        stepUp,
++      ),
++    ).resolves.toEqual({state: "accepted"});
++
++    expect(stepUp).toHaveBeenCalledOnce();
++    expect(calls.map(({url}) => new URL(url).pathname)).toEqual([
++      `/api/v1/profiles/${profileId}`,
++      `/api/v1/profiles/${profileId}`,
++    ]);
++    expect(calls.map(({init}) => init?.method)).toEqual(["DELETE", "DELETE"]);
++    const bodies = await Promise.all(
++      calls.map(({init}) => new Response(init?.body).text()),
++    );
++    expect(bodies).toEqual([
++      `{"exact_label":"${exactLabel}","idempotency_key":"${idempotencyKey}","step_up_grant_id":null}`,
++      `{"exact_label":"${exactLabel}","idempotency_key":"${idempotencyKey}","step_up_grant_id":"${stepUpGrantId}"}`,
++    ]);
++    expect(new TextEncoder().encode(bodies[0])).toEqual(
++      new TextEncoder().encode(
++        `{"exact_label":"Cafe\u0301","idempotency_key":"${idempotencyKey}","step_up_grant_id":null}`,
++      ),
++    );
++    expect(bodies.join(" ")).not.toMatch(
++      /action_binding|caller|parameter_commitment|policy_version/,
++    );
++  });
++
++  it("rejects wrong profile lifecycle methods and invalid inputs before fetch", async () => {
++    const fetchImpl: FetchLike = vi.fn();
++    const client = createAdminApiClient({
++      baseOrigin: "http://127.0.0.1:4173",
++      fetch: fetchImpl,
++      idempotencyKey: () => "018f6d41-7b0d-7bb7-8c2a-64e7cbf2588b",
++      initialSession: session(),
++      signProof: async () => "proof.signature",
++    });
++    const stepUp = async () => "018f6d41-7b0d-7bb7-8c2a-64e7cbf2588d";
++
++    await expect(
++      client.mutate(
++        {
++          method: "DELETE" as never,
++          path: "/api/v1/profiles/{profile_id}/exports",
++          pathParams: {profile_id: "018f6d41-7b0d-7bb7-8c2a-64e7cbf2588f"},
++          payload: {
++            desired_export: {format: "ttbk", scope: "whole_profile"},
++            exact_label: "Adult profile",
++          },
++        },
++        stepUp,
++      ),
++    ).rejects.toThrow("owner UI mutation method mismatch");
++    await expect(
++      client.mutate(
++        {
++          method: "DELETE",
++          path: "/api/v1/profiles/{profile_id}",
++          pathParams: {profile_id: "not-a-uuid"},
++          payload: {exact_label: "Adult profile"},
++        },
++        stepUp,
++      ),
++    ).rejects.toThrow("path parameter is invalid: profile_id");
++    await expect(
++      client.mutate(
++        {
++          method: "POST",
++          path: "/api/v1/profiles/{profile_id}/exports",
++          pathParams: {profile_id: "018f6d41-7b0d-7bb7-8c2a-64e7cbf2588f"},
++          payload: {
++            desired_export: {format: "ttbk", scope: "whole_profile"},
++            exact_label: "line\nfeed",
++          },
++        },
++        stepUp,
++      ),
++    ).rejects.toThrow("request body field is invalid: exact_label");
++    await expect(
++      client.mutate(
++        {
++          method: "POST",
++          path: "/api/v1/profiles/{profile_id}/exports",
++          pathParams: {profile_id: "018f6d41-7b0d-7bb7-8c2a-64e7cbf2588f"},
++          payload: {
++            desired_export: {format: "json" as never, scope: "whole_profile"},
++            exact_label: "Adult profile",
++          },
++        },
++        stepUp,
++      ),
++    ).rejects.toThrow("request body field is invalid: desired_export");
++
++    expect(fetchImpl).not.toHaveBeenCalled();
++  });
++
++  it("returns validated one-time download metadata from one authenticated fetch", async () => {
++    const calls: Array<Readonly<{url: string; init: RequestInit | undefined}>> = [];
++    const bytes = new TextEncoder().encode("profile archive");
++    const fetchImpl: FetchLike = vi.fn(async (input, init) => {
++      calls.push({url: String(input), init});
++      return new Response(bytes, {
++        status: 200,
++        headers: {
++          "Content-Disposition": 'attachment; filename="profile-export.ttbk"',
++          "Content-Type": "application/octet-stream",
++          "DPoP-Nonce": secondNonce,
++        },
++      });
++    });
++    const client = createAdminApiClient({
++      baseOrigin: "http://127.0.0.1:4173",
++      fetch: fetchImpl,
++      initialSession: session(),
++      signProof: async () => "proof.signature",
++    });
++
++    const artifact = await client.downloadOneTime(
++      "download-token-0000000000000000001",
++    );
++
++    expect(Array.from(artifact.bytes)).toEqual(Array.from(bytes));
++    expect(artifact.filename).toBe("profile-export.ttbk");
++    expect(artifact.mediaType).toBe("application/octet-stream");
++
++    expect(calls).toHaveLength(1);
++    expect(new URL(calls[0].url).pathname).toBe(
++      "/api/v1/downloads/download-token-0000000000000000001",
++    );
++    expect(calls[0].init?.method).toBe("GET");
++    const headers = new Headers(calls[0].init?.headers);
++    expect(headers.get("Authorization")).toBe(`Tuntun ${token}`);
++    expect(headers.get("DPoP")).toBe("proof.signature");
++    expect(headers.get("Accept")).toBe(
++      "application/json, application/octet-stream",
++    );
++    expect(localStorage.length).toBe(0);
++    expect(sessionStorage.length).toBe(0);
++  });
++
++  it("reports unauthenticated after the low-level session is cleared", async () => {
++    const client = createAdminApiClient({
++      baseOrigin: "http://127.0.0.1:4173",
++      fetch: vi.fn().mockRejectedValue(new Error("transport failed")),
++      initialSession: session(),
++      signProof: async () => "proof.signature",
++    });
++
++    expect(client.isAuthenticated()).toBe(true);
++    await expect(client.read("overview")).rejects.toThrow(
++      "request outcome is ambiguous; session is cleared",
++    );
++    expect(client.isAuthenticated()).toBe(false);
++  });
+ });
+
+diff --git a/tests/unit/admin/owner-console-client-types.ts b/tests/unit/admin/owner-console-client-types.ts
+new file mode 100644
+index 0000000..dbb8d7f
+--- /dev/null
++++ b/tests/unit/admin/owner-console-client-types.ts
+@@ -0,0 +1,72 @@
++import {
++  type AdminMutationRequest,
++  createAdminApiClient,
++  type OwnerDownloadArtifact,
++} from "../../../apps/admin/src/api/owner-console-client";
++
++declare const client: ReturnType<typeof createAdminApiClient>;
++declare const stepUp: Parameters<typeof client.mutate>[1];
++
++const profileId = "018f6d41-7b0d-7bb7-8c2a-64e7cbf2588f";
++
++const exportRequest: AdminMutationRequest = {
++  method: "POST",
++  path: "/api/v1/profiles/{profile_id}/exports",
++  pathParams: {profile_id: profileId},
++  payload: {
++    desired_export: {format: "ttbk", scope: "whole_profile"},
++    exact_label: "Cafe\u0301",
++  },
++};
++const deleteRequest: AdminMutationRequest = {
++  method: "DELETE",
++  path: "/api/v1/profiles/{profile_id}",
++  pathParams: {profile_id: profileId},
++  payload: {exact_label: "Cafe\u0301"},
++};
++
++void client.mutate(exportRequest, stepUp);
++void client.mutate(deleteRequest, stepUp);
++const downloadArtifact: Promise<OwnerDownloadArtifact> = client.downloadOneTime(
++  "download-token-0000000000000000001",
++);
++void downloadArtifact;
++
++// @ts-expect-error Profile export is a generated POST operation.
++const wrongExportMethod: AdminMutationRequest = {
++  method: "DELETE",
++  path: "/api/v1/profiles/{profile_id}/exports",
++  pathParams: {profile_id: profileId},
++  payload: {
++    desired_export: {format: "ttbk", scope: "whole_profile"},
++    exact_label: "Adult profile",
++  },
++};
++void wrongExportMethod;
++
++// @ts-expect-error Generated profile exports only support the ttbk format.
++const invalidExportIntent: AdminMutationRequest = {
++  method: "POST",
++  path: "/api/v1/profiles/{profile_id}/exports",
++  pathParams: {profile_id: profileId},
++  payload: {
++    desired_export: {
++      format: "json",
++      scope: "whole_profile",
++    },
++    exact_label: "Adult profile",
++  },
++};
++void invalidExportIntent;
++
++const callerEnvelope: AdminMutationRequest = {
++  method: "DELETE",
++  path: "/api/v1/profiles/{profile_id}",
++  pathParams: {profile_id: profileId},
++  payload: {
++    exact_label: "Adult profile",
++    // @ts-expect-error Mutation envelope fields are owned by the low-level client.
++    idempotency_key: "018f6d41-7b0d-7bb7-8c2a-64e7cbf2588b",
++  },
++};
++void callerEnvelope;
+
+

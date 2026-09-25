@@ -1,0 +1,352 @@
+# Review package: b7a89b4..c36ad26
+
+## Commits
+c36ad26 Bind wake handoff generation to active deployment
+
+## Files changed
+ apps/edge/src/tuntun_edge/bootstrap/wake.py      | 27 +++++++-
+ tests/integration/test_wake_handoff_contract.py  |  9 +--
+ tests/unit/edge/test_wake_runtime_composition.py | 80 ++++++++++++++++++++++++
+ 3 files changed, 110 insertions(+), 6 deletions(-)
+
+## Diff
+diff --git a/apps/edge/src/tuntun_edge/bootstrap/wake.py b/apps/edge/src/tuntun_edge/bootstrap/wake.py
+index 4ea7852..c86e5fe 100644
+--- a/apps/edge/src/tuntun_edge/bootstrap/wake.py
++++ b/apps/edge/src/tuntun_edge/bootstrap/wake.py
+@@ -228,20 +228,21 @@ class WakeRuntime:
+         handoff: WakeTurnHandoffPort,
+         wake_ack: WakeAckPort,
+         safety: WakeSafetyPort,
+         stop_detector: WakeDecisionPort | None = None,
+         ring: AudioRing | None = None,
+         max_post_wake_frames: int = DEFAULT_MAX_POST_WAKE_FRAMES,
+         turn_id_factory: Callable[[], UUID] = uuid4,
+         handoff_timeout_seconds: float = _DEFAULT_HANDOFF_SECONDS,
+         wake_ack_timeout_seconds: float = _DEFAULT_WAKE_ACK_SECONDS,
+         cleanup_timeout_seconds: float = _DEFAULT_CLEANUP_SECONDS,
++        bound_handoff_generation: int | None = None,
+     ) -> None:
+         if not isinstance(media, ReachyLocalMediaPort):
+             raise TypeError("wake-runtime-media-port")
+         if not callable(getattr(handoff, "handle_turn", None)):
+             raise TypeError("wake-runtime-handoff-port")
+         if not callable(getattr(wake_ack, "acknowledge_wake", None)):
+             raise TypeError("wake-runtime-wake-ack-port")
+         if not callable(getattr(safety, "stop_all", None)):
+             raise TypeError("wake-runtime-safety-port")
+         if (
+@@ -255,20 +256,28 @@ class WakeRuntime:
+             or not math.isfinite(float(wake_ack_timeout_seconds))
+             or not 0 < float(wake_ack_timeout_seconds) <= _MAX_WAKE_ACK_SECONDS
+         ):
+             raise ValueError("wake-runtime-wake-ack-timeout")
+         if (
+             type(cleanup_timeout_seconds) not in {int, float}
+             or not math.isfinite(float(cleanup_timeout_seconds))
+             or not 0 < float(cleanup_timeout_seconds) <= _MAX_CLEANUP_SECONDS
+         ):
+             raise ValueError("wake-runtime-cleanup-timeout")
++        if (
++            bound_handoff_generation is not None
++            and (
++                type(bound_handoff_generation) is not int
++                or not 1 <= bound_handoff_generation <= MAX_WAKE_HANDOFF_GENERATION
++            )
++        ):
++            raise ValueError("wake-runtime-bound-handoff-generation")
+         runtime_ring = (
+             AudioRing(
+                 bytes_per_second=_BYTES_PER_SECOND,
+                 pre_roll_seconds=_PRE_ROLL_SECONDS,
+                 turn_limit_bytes=MAX_TURN_BYTES,
+             )
+             if ring is None
+             else ring
+         )
+         self._media = media
+@@ -289,21 +298,23 @@ class WakeRuntime:
+         )
+         self._post_wake = bytearray()
+         self._capture_remainder = bytearray()
+         self._capture_open = False
+         self._capture_open_task: asyncio.Task[None] | None = None
+         self._capture_late_close_required = False
+         self._capture_late_close_deadline: float | None = None
+         self._active_turn_id: UUID | None = None
+         self._run_claimed = False
+         self._handoff_started = False
+-        self._handoff_generation = 0
++        self._handoff_generation = (
++            0 if bound_handoff_generation is None else bound_handoff_generation - 1
++        )
+         self._handoff_admission: WakeHandoffAdmission | None = None
+         self._handoff_task: asyncio.Task[None] | None = None
+         self._stop_requested = False
+         self._cleanup_failed = False
+         self._cleanup_started = False
+         self._background_tasks: set[asyncio.Task[Any]] = set()
+         self._cleanup_lock = asyncio.Lock()
+ 
+     async def run_until_idle(self) -> None:
+         if self._run_claimed:
+@@ -543,21 +554,21 @@ class WakeRuntime:
+         finally:
+             admission.revoke()
+             if self._handoff_admission is admission:
+                 self._handoff_admission = None
+             if self._handoff_task is task:
+                 if not task.done():
+                     self._retain_background_task(task)
+                 self._handoff_task = None
+ 
+     def _new_handoff_admission(self, turn_id: UUID) -> WakeHandoffAdmission:
+-        if self._handoff_generation >= 2**31 - 1:
++        if self._handoff_generation >= MAX_WAKE_HANDOFF_GENERATION:
+             raise WakeRuntimeError
+         self._handoff_generation += 1
+         admission = WakeHandoffAdmission(turn_id=turn_id, generation=self._handoff_generation)
+         self._handoff_admission = admission
+         return admission
+ 
+     def _revoke_handoff_admission(self) -> None:
+         admission = self._handoff_admission
+         if admission is not None:
+             admission.revoke()
+@@ -945,20 +956,21 @@ def build_production_wake_runtime(
+     *args: object,
+     invocation: object | None = None,
+     **kwargs: object,
+ ) -> WakeRuntime:
+     if args or kwargs or invocation is None:
+         raise WakeRuntimeError
+     try:
+         capabilities = load_verified_local_inference_capabilities()
+         deployment = ActiveReachyPttStateReader().read()
+         _require_bound_wake_deployment(deployment, invocation)
++        handoff_generation = _require_active_deployment_generation(deployment)
+         expected_runtime = getattr(deployment, "runtime", None)
+         if expected_runtime is None:
+             raise WakeRuntimeError
+         sdk = build_production_reachy_local_sdk_adapter(expected_runtime=expected_runtime)
+         _qualify_sdk_for_wake_unsupervised(sdk)
+         media = getattr(sdk, "media", None)
+         if not isinstance(media, ReachyLocalMediaPort):
+             raise WakeRuntimeError
+         wake_inference = LocalWakeInferenceAdapter(capabilities.wake)
+         stop_inference = LocalStopInferenceAdapter(capabilities.stop)
+@@ -976,40 +988,51 @@ def build_production_wake_runtime(
+                 cast(GovernedVadInference, vad_inference),
+                 threshold=_DEFAULT_VAD_THRESHOLD,
+             ),
+             handoff=_ProductionStdioWakeTurnHandoff(),
+             wake_ack=_ProductionWakeAck(media),
+             safety=_ProductionWakeSafety(sdk),
+             stop_detector=StopDetector(
+                 cast(GovernedWakeInference, stop_inference),
+                 threshold=_DEFAULT_STOP_THRESHOLD,
+             ),
++            bound_handoff_generation=handoff_generation,
+         )
+     except WakeRuntimeError:
+         raise
+     except _CONTROL_FLOW_ERRORS:
+         raise
+     except BaseException:
+         raise WakeRuntimeError from None
+ 
+ 
+ def _require_bound_wake_deployment(deployment: object, invocation: object) -> None:
+     try:
+         from tuntun_edge.bootstrap.ptt import require_bound_wake_deployment
+ 
+         require_bound_wake_deployment(deployment, invocation)  # type: ignore[arg-type]
+     except _CONTROL_FLOW_ERRORS:
+         raise
+     except BaseException:
+         raise WakeRuntimeError from None
+ 
+ 
++def _require_active_deployment_generation(deployment: object) -> int:
++    generation = getattr(deployment, "state_generation", None)
++    if (
++        type(generation) is not int
++        or not 1 <= generation <= MAX_WAKE_HANDOFF_GENERATION
++    ):
++        raise WakeRuntimeError
++    return generation
++
++
+ async def _qualify_sdk_for_wake_unsupervised_async(sdk: object) -> None:
+     qualifier = getattr(sdk, "qualify_for_wake_unsupervised", None)
+     if not callable(qualifier):
+         raise WakeRuntimeError
+     try:
+         await cast(Callable[[], Coroutine[Any, Any, None]], qualifier)()
+     except WakeRuntimeError:
+         raise
+     except _CONTROL_FLOW_ERRORS:
+         raise
+diff --git a/tests/integration/test_wake_handoff_contract.py b/tests/integration/test_wake_handoff_contract.py
+index 1ec47df..7e9b328 100644
+--- a/tests/integration/test_wake_handoff_contract.py
++++ b/tests/integration/test_wake_handoff_contract.py
+@@ -4,27 +4,28 @@ from uuid import UUID
+ 
+ from tuntun_core.services.poc.wake_handoff import captured_turn_from_wake_handoff_frame
+ from tuntun_edge.bootstrap import wake as edge_wake
+ from tuntun_edge.bootstrap.wake import PostWakeTurn, WakeHandoffAdmission
+ 
+ TURN_ID = UUID("12345678-1234-5678-1234-567812345678")
+ PCM = b"\x01\x00\x02\x00"
+ 
+ 
+ def test_edge_stdio_handoff_payload_decodes_to_core_captured_turn() -> None:
+-    admission = WakeHandoffAdmission(turn_id=TURN_ID, generation=9)
++    active_deployment_generation = 17
++    admission = WakeHandoffAdmission(turn_id=TURN_ID, generation=active_deployment_generation)
+     turn = PostWakeTurn(
+         turn_id=TURN_ID,
+         wav_bytes=edge_wake._pcm16_mono_wav(PCM),
+-        handoff_generation=9,
++        handoff_generation=active_deployment_generation,
+         admission=admission,
+     )
+ 
+     frame = edge_wake._encode_wake_handoff_payload(turn)
+     captured = captured_turn_from_wake_handoff_frame(
+         frame,
+-        expected_handoff_generation=9,
++        expected_handoff_generation=active_deployment_generation,
+     )
+ 
+     assert captured.turn_id == TURN_ID
+-    assert captured.handoff_generation == 9
++    assert captured.handoff_generation == active_deployment_generation
+     assert captured.claim_pcm() == bytearray(PCM)
+diff --git a/tests/unit/edge/test_wake_runtime_composition.py b/tests/unit/edge/test_wake_runtime_composition.py
+index 3d5b34f..3734ed6 100644
+--- a/tests/unit/edge/test_wake_runtime_composition.py
++++ b/tests/unit/edge/test_wake_runtime_composition.py
+@@ -8,20 +8,24 @@ import wave
+ from collections import deque
+ from collections.abc import Callable
+ from contextlib import suppress
+ from datetime import UTC, datetime
+ from types import SimpleNamespace
+ from typing import Any, cast
+ from uuid import UUID
+ 
+ import pytest
+ from tuntun_contracts.poc.framing import TRANSPORT_AUDIO_FORMAT, PttInputMode
++from tuntun_contracts.poc.wake_handoff import (
++    decode_post_wake_pcm16_mono_wav,
++    decode_wake_handoff_frame,
++)
+ from tuntun_contracts.reachy import SafetyReceipt
+ from tuntun_edge.audio.buffer import AudioRing
+ from tuntun_edge.audio.model_adapters import (
+     LocalInferenceCapabilities,
+     VerifiedLocalInferenceCapability,
+     _new_verified_capability,
+ )
+ from tuntun_edge.audio.session import WakeDecisionPort
+ from tuntun_edge.audio.vad import VAD_FRAME_BYTES, VadResult
+ from tuntun_edge.audio.wakeword import (
+@@ -1350,20 +1354,96 @@ def test_production_factory_builds_runtime_from_trusted_installed_state(
+ 
+     runtime = build_production_wake_runtime(invocation=_wake_invocation())
+ 
+     assert isinstance(runtime, WakeRuntime)
+     assert state_reader.calls == 1
+     assert sdk_calls == [_Deployment.runtime]
+     assert sdk.qualified_for_wake == 1
+     assert media.capture_opened == []
+ 
+ 
++def test_production_wake_handoff_binds_active_deployment_generation_for_core_receiver(
++    monkeypatch: pytest.MonkeyPatch,
++) -> None:
++    read_fd, write_fd = os.pipe()
++    media = _Media((PRE_WAKE_FRAME, WAKE_FRAME, SPEECH_FRAME, TRAILING_FRAME, None))
++    sdk = _ProductionSdkAdapter(media)
++    state_reader = _StateReader()
++    original_handoff = wake_bootstrap._ProductionStdioWakeTurnHandoff
++
++    monkeypatch.setattr(
++        wake_bootstrap,
++        "load_verified_local_inference_capabilities",
++        _trusted_capabilities,
++    )
++    monkeypatch.setattr(wake_bootstrap, "ActiveReachyPttStateReader", lambda: state_reader)
++    monkeypatch.setattr(
++        wake_bootstrap,
++        "build_production_reachy_local_sdk_adapter",
++        lambda *, expected_runtime: sdk,
++    )
++    monkeypatch.setattr(
++        wake_bootstrap,
++        "WakeDetector",
++        lambda *_args, **_kwargs: _WakeDetector(
++            (
++                WakeFrameDecision(detected=False, score_micros=100_000),
++                WakeFrameDecision(detected=True, score_micros=900_000),
++            )
++        ),
++    )
++    monkeypatch.setattr(
++        wake_bootstrap,
++        "VoiceActivityDetector",
++        lambda *_args, **_kwargs: _Vad(
++            (
++                *(
++                    VadResult(is_voice=True, started=True, ended=False)
++                    for _ in range(_vad_windows_after_wake_frames(2))
++                ),
++                VadResult(is_voice=False, started=False, ended=True),
++            )
++        ),
++    )
++    monkeypatch.setattr(
++        wake_bootstrap,
++        "StopDetector",
++        lambda *_args, **_kwargs: _WakeDetector(
++            tuple(WakeFrameDecision(detected=False, score_micros=100_000) for _ in range(3))
++        ),
++    )
++    monkeypatch.setattr(
++        wake_bootstrap,
++        "_ProductionStdioWakeTurnHandoff",
++        lambda: original_handoff(stdout_fd=write_fd),
++    )
++
++    try:
++        runtime = build_production_wake_runtime(invocation=_wake_invocation())
++        asyncio.run(runtime.run_until_idle())
++        os.close(write_fd)
++        write_fd = -1
++        frame = os.read(read_fd, 1024 * 1024)
++    finally:
++        if write_fd >= 0:
++            os.close(write_fd)
++        os.close(read_fd)
++
++    payload = decode_wake_handoff_frame(frame)
++    pcm = decode_post_wake_pcm16_mono_wav(payload.wav_bytes())
++
++    assert payload.handoff_generation == _Deployment.state_generation
++    assert type(payload.turn_id) is UUID
++    assert pcm == WAKE_FRAME + SPEECH_FRAME
++    assert PRE_WAKE_FRAME not in pcm
++
++
+ def test_production_factory_rejects_private_binding_generation_drift_before_sdk(
+     monkeypatch: pytest.MonkeyPatch,
+ ) -> None:
+     sdk_calls: list[str] = []
+ 
+     def forbidden_sdk_factory(*, expected_runtime: object) -> object:
+         del expected_runtime
+         sdk_calls.append("sdk")
+         raise AssertionError("wake must bind dispatcher generation before SDK construction")
+ 

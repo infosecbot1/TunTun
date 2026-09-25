@@ -1,0 +1,1441 @@
+--- .superpowers/sdd/accounting-caller-slice-a-before/tests/integration/actions/test_action_repository.py	2026-09-23 00:46:27
++++ tests/integration/actions/test_action_repository.py	2026-09-23 00:52:07
+@@ -45,7 +45,6 @@
+ )
+ from tuntun_core.bootstrap.container import (
+     build_task1_identity_container,
+-    build_task1_sqlcipher_uow_factory,
+ )
+ from tuntun_core.services.actions.approval_evidence import ApprovalEvidenceCommitments
+ from tuntun_core.services.actions.claims import (
+@@ -69,7 +68,10 @@
+ from tuntun_core.services.storage_time import utc_storage
+ from tuntun_core.services.transactions.identity_uow import IdentityUnitOfWorkFactory
+ 
+-from tests.identity_support import task1_test_identity_keys
++from tests.identity_support import (
++    build_test_task1_accounting_factory,
++    task1_test_identity_keys,
++)
+ 
+ _NOW = datetime(2026, 9, 4, 20, 0, tzinfo=UTC)
+ 
+@@ -615,11 +617,12 @@
+ def _claim_factory_with_authority(engine, authority_factory):
+     clock = _Clock()
+     keys = task1_test_identity_keys()
+-    factory = build_task1_sqlcipher_uow_factory(engine, clock, keys)
++    factory, factory_budget_guard = build_test_task1_accounting_factory(engine, clock, keys)
+     authentication = build_task1_identity_container(
+         factory,
+         clock,
+         keys,
++        budget_guard=factory_budget_guard,
+     ).identity_services.authentication
+     factory.register_repository_facades(action_repository_facades())
+     factory.register_repository_facades(action_receipt_repository_facades(_receipt_authenticator()))
+@@ -1029,11 +1032,12 @@
+     candidate = _persisted(household_id, subject_id, session_id)
+     clock = _Clock()
+     keys = task1_test_identity_keys()
+-    factory = build_task1_sqlcipher_uow_factory(engine, clock, keys)
++    factory, factory_budget_guard = build_test_task1_accounting_factory(engine, clock, keys)
+     real_authentication = build_task1_identity_container(
+         factory,
+         clock,
+         keys,
++        budget_guard=factory_budget_guard,
+     ).identity_services.authentication
+     authority_authentication = _DelegatingConsumedAuthentication(real_authentication)
+     factory.register_repository_facades(action_repository_facades())
+--- .superpowers/sdd/accounting-caller-slice-a-before/tests/integration/actions/test_external_execution.py	2026-09-23 00:46:28
++++ tests/integration/actions/test_external_execution.py	2026-09-23 00:52:08
+@@ -45,7 +45,6 @@
+ from tuntun_core.adapters.sqlcipher.engine import create_sqlcipher_engine
+ from tuntun_core.bootstrap.container import (
+     build_task1_identity_container,
+-    build_task1_sqlcipher_uow_factory,
+ )
+ from tuntun_core.services.actions.approval_evidence import ApprovalEvidenceCommitments
+ from tuntun_core.services.actions.approval_history import AcceptedActionApprovalHistory
+@@ -91,7 +90,10 @@
+ from tuntun_core.services.policy.action_registry import ActionRegistry
+ from tuntun_core.services.storage_time import parse_utc_storage, utc_storage
+ 
+-from tests.identity_support import task1_test_identity_keys
++from tests.identity_support import (
++    build_test_task1_accounting_factory,
++    task1_test_identity_keys,
++)
+ 
+ _NOW = datetime(2026, 9, 4, 21, 30, tzinfo=UTC)
+ _OWNER_GENERATION = 7
+@@ -529,11 +531,12 @@
+ ) -> _ActionExecutionEnvironment:
+     clock = _Clock()
+     keys = task1_test_identity_keys()
+-    factory = build_task1_sqlcipher_uow_factory(engine, clock, keys)
++    factory, factory_budget_guard = build_test_task1_accounting_factory(engine, clock, keys)
+     identity = build_task1_identity_container(
+         factory,
+         clock,
+         keys,
++        budget_guard=factory_budget_guard,
+         action_authorities_installed=action_authorities_installed,
+     )
+     source_receipts = AuditActionSourceReceiptService(
+--- .superpowers/sdd/accounting-caller-slice-a-before/tests/integration/data_lifecycle/test_export_delete.py	2026-09-23 00:46:29
++++ tests/integration/data_lifecycle/test_export_delete.py	2026-09-23 00:52:08
+@@ -81,7 +81,6 @@
+ )
+ from tuntun_core.bootstrap.container import (
+     build_task1_identity_container,
+-    build_task1_sqlcipher_uow_factory,
+ )
+ from tuntun_core.domain.profile import ConsentPurpose
+ from tuntun_core.services.actions.approval_closures import ApprovalClosureHistory
+@@ -157,6 +156,8 @@
+ from tuntun_core.services.providers.route_authorization import RouteAuthorizationEnvelopeV1
+ from tuntun_core.services.storage_time import utc_storage
+ from tuntun_core.services.transactions.identity_uow import IdentityUnitOfWork
++
++from tests.identity_support import build_test_task1_accounting_factory
+ 
+ NOW = datetime(2026, 9, 5, 9, 15, tzinfo=UTC)
+ PARAMETER_ROOT = b"P" * 32
+@@ -1825,8 +1826,8 @@
+     backups: object | None,
+ ) -> tuple[AsyncUnitOfWorkFactory, ProfileDeletionService]:
+     keys = _task1_test_keys()
+-    factory = build_task1_sqlcipher_uow_factory(database.engine, clock, keys)
+-    identity = build_task1_identity_container(factory, clock, keys)
++    factory, factory_budget_guard = build_test_task1_accounting_factory(database.engine, clock, keys)
++    identity = build_task1_identity_container(factory, clock, keys, budget_guard=factory_budget_guard)
+     backup_catalog = (
+         SqlManagedBackupCatalog(factory, clock=clock.now) if backups is None else backups
+     )
+@@ -2224,12 +2225,13 @@
+     )
+     keys = _task1_test_keys()
+     clock = _MutableClock(NOW)
+-    factory = build_task1_sqlcipher_uow_factory(database.engine, clock, keys)
++    factory, factory_budget_guard = build_test_task1_accounting_factory(database.engine, clock, keys)
+     try:
+         identity = build_task1_identity_container(
+             factory,
+             clock,
+             keys,
++            budget_guard=factory_budget_guard,
+             action_authorities_installed=True,
+         )
+         runtime = build_sqlcipher_action_memory_runtime(
+@@ -3063,12 +3065,13 @@
+             (str(household_id), str(profile_id), utc_storage(NOW)),
+         )
+ 
+-    factory = build_task1_sqlcipher_uow_factory(lifecycle_database.engine, clock, keys)
++    factory, factory_budget_guard = build_test_task1_accounting_factory(lifecycle_database.engine, clock, keys)
+     try:
+         identity = build_task1_identity_container(
+             factory,
+             clock,
+             keys,
++            budget_guard=factory_budget_guard,
+             action_authorities_installed=True,
+         )
+         runtime = build_sqlcipher_action_memory_runtime(
+@@ -3136,7 +3139,7 @@
+     assert first_result.receipt == receipt
+     assert first_result.profile_id == profile_id
+ 
+-    restarted_factory = build_task1_sqlcipher_uow_factory(
++    restarted_factory, restarted_factory_budget_guard = build_test_task1_accounting_factory(
+         lifecycle_database.engine,
+         clock,
+         keys,
+@@ -3146,6 +3149,7 @@
+             restarted_factory,
+             clock,
+             keys,
++            budget_guard=restarted_factory_budget_guard,
+             action_authorities_installed=True,
+         )
+         restarted_runtime = build_sqlcipher_action_memory_runtime(
+@@ -5731,12 +5735,13 @@
+     )
+     keys = _task1_test_keys()
+     clock = _MutableClock(NOW)
+-    factory = build_task1_sqlcipher_uow_factory(lifecycle_database.engine, clock, keys)
++    factory, factory_budget_guard = build_test_task1_accounting_factory(lifecycle_database.engine, clock, keys)
+     try:
+         identity = build_task1_identity_container(
+             factory,
+             clock,
+             keys,
++            budget_guard=factory_budget_guard,
+             action_authorities_installed=True,
+         )
+         runtime = build_sqlcipher_action_memory_runtime(
+@@ -6229,7 +6234,7 @@
+ 
+     keys = _task1_test_keys()
+     clock = _MutableClock(NOW)
+-    factory = build_task1_sqlcipher_uow_factory(
++    factory, factory_budget_guard = build_test_task1_accounting_factory(
+         lifecycle_database.engine,
+         clock,
+         keys,
+@@ -6239,6 +6244,7 @@
+             factory,
+             clock,
+             keys,
++            budget_guard=factory_budget_guard,
+             action_authorities_installed=True,
+         )
+         runtime = build_sqlcipher_action_memory_runtime(
+@@ -6409,7 +6415,7 @@
+ 
+     keys = _task1_test_keys()
+     clock = _MutableClock(NOW)
+-    factory = build_task1_sqlcipher_uow_factory(
++    factory, factory_budget_guard = build_test_task1_accounting_factory(
+         lifecycle_database.engine,
+         clock,
+         keys,
+@@ -6419,6 +6425,7 @@
+             factory,
+             clock,
+             keys,
++            budget_guard=factory_budget_guard,
+             action_authorities_installed=True,
+         )
+         runtime = build_sqlcipher_action_memory_runtime(
+@@ -6541,7 +6548,7 @@
+     clock.current = staged.expires_at + timedelta(seconds=1)
+     assert clock.now() > staged.expires_at
+ 
+-    restarted_factory = build_task1_sqlcipher_uow_factory(
++    restarted_factory, restarted_factory_budget_guard = build_test_task1_accounting_factory(
+         lifecycle_database.engine,
+         clock,
+         keys,
+@@ -6551,6 +6558,7 @@
+             restarted_factory,
+             clock,
+             keys,
++            budget_guard=restarted_factory_budget_guard,
+             action_authorities_installed=True,
+         )
+         restarted_runtime = build_sqlcipher_action_memory_runtime(
+@@ -6638,7 +6646,7 @@
+ 
+     keys = _task1_test_keys()
+     clock = _MutableClock(NOW)
+-    factory = build_task1_sqlcipher_uow_factory(
++    factory, factory_budget_guard = build_test_task1_accounting_factory(
+         lifecycle_database.engine,
+         clock,
+         keys,
+@@ -6648,6 +6656,7 @@
+             factory,
+             clock,
+             keys,
++            budget_guard=factory_budget_guard,
+             action_authorities_installed=True,
+         )
+         runtime = build_sqlcipher_action_memory_runtime(
+@@ -6751,7 +6760,7 @@
+     clock.current = staged.expires_at + timedelta(seconds=1)
+     assert clock.now() > staged.expires_at
+ 
+-    restarted_factory = build_task1_sqlcipher_uow_factory(
++    restarted_factory, restarted_factory_budget_guard = build_test_task1_accounting_factory(
+         lifecycle_database.engine,
+         clock,
+         keys,
+@@ -6761,6 +6770,7 @@
+             restarted_factory,
+             clock,
+             keys,
++            budget_guard=restarted_factory_budget_guard,
+             action_authorities_installed=True,
+         )
+         restarted_runtime = build_sqlcipher_action_memory_runtime(
+--- .superpowers/sdd/accounting-caller-slice-a-before/tests/integration/faults/state_boundary_support.py	2026-09-23 00:46:31
++++ tests/integration/faults/state_boundary_support.py	2026-09-23 00:52:09
+@@ -806,17 +806,18 @@
+         from tuntun_core.bootstrap.action_memory import build_sqlcipher_action_memory_runtime
+         from tuntun_core.bootstrap.container import (
+             build_task1_identity_container,
+-            build_task1_sqlcipher_uow_factory,
+         )
+         from tuntun_core.services.budget.evidence import BudgetEvidenceService
++        from tests.identity_support import build_test_task1_accounting_factory
+ 
+         keys = _task1_identity_keys()
+-        factory = build_task1_sqlcipher_uow_factory(self.engine, _Clock(), keys)
++        factory, factory_budget_guard = build_test_task1_accounting_factory(self.engine, _Clock(), keys)
+         try:
+             identity = build_task1_identity_container(
+                 factory,
+                 _Clock(),
+                 keys,
++                budget_guard=factory_budget_guard,
+                 action_authorities_installed=True,
+             )
+             runtime = build_sqlcipher_action_memory_runtime(
+--- .superpowers/sdd/accounting-caller-slice-a-before/tests/integration/identity/test_enrollment_sql.py	2026-09-23 00:46:33
++++ tests/integration/identity/test_enrollment_sql.py	2026-09-23 00:52:09
+@@ -25,7 +25,10 @@
+ from tuntun_core.services.storage_time import utc_storage
+ from tuntun_core.services.transactions.identity_uow import IdentityUnitOfWork
+ 
+-from tests.identity_support import task1_test_identity_keys
++from tests.identity_support import (
++    build_test_task1_accounting_factory,
++    task1_test_identity_keys,
++)
+ 
+ _POLICY_VERSION = "phase1-identity-test-v1"
+ _DISCLOSURE_VERSION = "phase1-biometric-disclosure-v1"
+@@ -277,12 +280,12 @@
+     clock,
+ ) -> None:
+     keys = task1_test_identity_keys()
+-    uow_factory = build_task1_sqlcipher_uow_factory(
++    uow_factory, uow_factory_budget_guard = build_test_task1_accounting_factory(
+         migrated_sqlcipher_engine.engine,
+         clock,
+         keys,
+     )
+-    container = build_task1_identity_container(uow_factory, clock, keys)
++    container = build_task1_identity_container(uow_factory, clock, keys, budget_guard=uow_factory_budget_guard)
+     try:
+         household_id, owner_id, child_id, consent = _seed_child_face_consent(
+             migrated_sqlcipher_engine.engine,
+@@ -351,12 +354,12 @@
+     state: str,
+ ) -> None:
+     keys = task1_test_identity_keys()
+-    uow_factory = build_task1_sqlcipher_uow_factory(
++    uow_factory, uow_factory_budget_guard = build_test_task1_accounting_factory(
+         migrated_sqlcipher_engine.engine,
+         clock,
+         keys,
+     )
+-    container = build_task1_identity_container(uow_factory, clock, keys)
++    container = build_task1_identity_container(uow_factory, clock, keys, budget_guard=uow_factory_budget_guard)
+     try:
+         household_id, owner_id, child_id, consent = _seed_child_face_consent(
+             migrated_sqlcipher_engine.engine,
+@@ -405,12 +408,12 @@
+     clock,
+ ) -> None:
+     keys = task1_test_identity_keys()
+-    uow_factory = build_task1_sqlcipher_uow_factory(
++    uow_factory, uow_factory_budget_guard = build_test_task1_accounting_factory(
+         migrated_sqlcipher_engine.engine,
+         clock,
+         keys,
+     )
+-    container = build_task1_identity_container(uow_factory, clock, keys)
++    container = build_task1_identity_container(uow_factory, clock, keys, budget_guard=uow_factory_budget_guard)
+     try:
+         household_id, owner_id, child_id, consent = _seed_child_face_consent(
+             migrated_sqlcipher_engine.engine,
+@@ -456,12 +459,12 @@
+     clock,
+ ) -> None:
+     keys = task1_test_identity_keys()
+-    first_factory = build_task1_sqlcipher_uow_factory(
++    first_factory, first_factory_budget_guard = build_test_task1_accounting_factory(
+         migrated_sqlcipher_engine.engine,
+         clock,
+         keys,
+     )
+-    first_container = build_task1_identity_container(first_factory, clock, keys)
++    first_container = build_task1_identity_container(first_factory, clock, keys, budget_guard=first_factory_budget_guard)
+     try:
+         household_id, owner_id, child_id, consent = _seed_child_face_consent(
+             migrated_sqlcipher_engine.engine,
+@@ -503,12 +506,12 @@
+     clock,
+ ) -> None:
+     keys = task1_test_identity_keys()
+-    uow_factory = build_task1_sqlcipher_uow_factory(
++    uow_factory, uow_factory_budget_guard = build_test_task1_accounting_factory(
+         migrated_sqlcipher_engine.engine,
+         clock,
+         keys,
+     )
+-    container = build_task1_identity_container(uow_factory, clock, keys)
++    container = build_task1_identity_container(uow_factory, clock, keys, budget_guard=uow_factory_budget_guard)
+     try:
+         household_id, owner_id, child_id, consent = _seed_child_face_consent(
+             migrated_sqlcipher_engine.engine,
+@@ -551,12 +554,12 @@
+     clock,
+ ) -> None:
+     keys = task1_test_identity_keys()
+-    uow_factory = build_task1_sqlcipher_uow_factory(
++    uow_factory, uow_factory_budget_guard = build_test_task1_accounting_factory(
+         migrated_sqlcipher_engine.engine,
+         clock,
+         keys,
+     )
+-    container = build_task1_identity_container(uow_factory, clock, keys)
++    container = build_task1_identity_container(uow_factory, clock, keys, budget_guard=uow_factory_budget_guard)
+     try:
+         household_id, owner_id, child_id, consent = _seed_child_face_consent(
+             migrated_sqlcipher_engine.engine,
+@@ -600,12 +603,12 @@
+     clock,
+ ) -> None:
+     keys = task1_test_identity_keys()
+-    uow_factory = build_task1_sqlcipher_uow_factory(
++    uow_factory, uow_factory_budget_guard = build_test_task1_accounting_factory(
+         migrated_sqlcipher_engine.engine,
+         clock,
+         keys,
+     )
+-    container = build_task1_identity_container(uow_factory, clock, keys)
++    container = build_task1_identity_container(uow_factory, clock, keys, budget_guard=uow_factory_budget_guard)
+     try:
+         household_id, owner_id, child_id, consent = _seed_child_face_consent(
+             migrated_sqlcipher_engine.engine,
+@@ -664,12 +667,12 @@
+     clock,
+ ) -> None:
+     keys = task1_test_identity_keys()
+-    uow_factory = build_task1_sqlcipher_uow_factory(
++    uow_factory, uow_factory_budget_guard = build_test_task1_accounting_factory(
+         migrated_sqlcipher_engine.engine,
+         clock,
+         keys,
+     )
+-    container = build_task1_identity_container(uow_factory, clock, keys)
++    container = build_task1_identity_container(uow_factory, clock, keys, budget_guard=uow_factory_budget_guard)
+     try:
+         household_id, owner_id, child_id, consent = _seed_child_face_consent(
+             migrated_sqlcipher_engine.engine,
+@@ -728,12 +731,12 @@
+     clock,
+ ) -> None:
+     keys = task1_test_identity_keys()
+-    uow_factory = build_task1_sqlcipher_uow_factory(
++    uow_factory, uow_factory_budget_guard = build_test_task1_accounting_factory(
+         migrated_sqlcipher_engine.engine,
+         clock,
+         keys,
+     )
+-    container = build_task1_identity_container(uow_factory, clock, keys)
++    container = build_task1_identity_container(uow_factory, clock, keys, budget_guard=uow_factory_budget_guard)
+     try:
+         household_id, owner_id, child_id, consent = _seed_child_face_consent(
+             migrated_sqlcipher_engine.engine,
+@@ -777,12 +780,12 @@
+     clock,
+ ) -> None:
+     keys = task1_test_identity_keys()
+-    uow_factory = build_task1_sqlcipher_uow_factory(
++    uow_factory, uow_factory_budget_guard = build_test_task1_accounting_factory(
+         migrated_sqlcipher_engine.engine,
+         clock,
+         keys,
+     )
+-    container = build_task1_identity_container(uow_factory, clock, keys)
++    container = build_task1_identity_container(uow_factory, clock, keys, budget_guard=uow_factory_budget_guard)
+     try:
+         household_id, owner_id, child_id, consent = _seed_child_face_consent(
+             migrated_sqlcipher_engine.engine,
+@@ -830,12 +833,12 @@
+     clock,
+ ) -> None:
+     keys = task1_test_identity_keys()
+-    uow_factory = build_task1_sqlcipher_uow_factory(
++    uow_factory, uow_factory_budget_guard = build_test_task1_accounting_factory(
+         migrated_sqlcipher_engine.engine,
+         clock,
+         keys,
+     )
+-    container = build_task1_identity_container(uow_factory, clock, keys)
++    container = build_task1_identity_container(uow_factory, clock, keys, budget_guard=uow_factory_budget_guard)
+     try:
+         household_id, owner_id, child_id, consent = _seed_child_face_consent(
+             migrated_sqlcipher_engine.engine,
+--- .superpowers/sdd/accounting-caller-slice-a-before/tests/integration/identity/test_local_authentication.py	2026-09-23 00:46:34
++++ tests/integration/identity/test_local_authentication.py	2026-09-23 00:52:10
+@@ -22,7 +22,6 @@
+ from tuntun_core.adapters.sqlcipher.async_unit_of_work import AsyncUnitOfWorkFactory
+ from tuntun_core.bootstrap.container import (
+     build_task1_identity_container,
+-    build_task1_sqlcipher_uow_factory,
+ )
+ from tuntun_core.services.auth import local as local_auth_module
+ from tuntun_core.services.auth.local import (
+@@ -38,7 +37,10 @@
+ from tuntun_core.services.data_lifecycle.export import profile_delete_parameters
+ from tuntun_core.services.storage_time import utc_storage
+ 
+-from tests.identity_support import task1_test_identity_keys
++from tests.identity_support import (
++    build_test_task1_accounting_factory,
++    task1_test_identity_keys,
++)
+ 
+ _OWNER_PASSKEY_SECRET = "owner-passkey-fixture-0123456789abcdef0123456789abcdef"
+ _GUARDIAN_PASSKEY_SECRET = "guardian-passkey-fixture-0123456789abcdef0123456789ab"
+@@ -114,7 +116,7 @@
+         profile_class="owner",
+         now=now,
+     )
+-    uow_factory = build_task1_sqlcipher_uow_factory(
++    uow_factory, uow_factory_budget_guard = build_test_task1_accounting_factory(
+         migrated_sqlcipher_engine.engine,
+         clock,
+         keys,
+@@ -124,6 +126,7 @@
+             uow_factory,
+             clock,
+             keys,
++            budget_guard=uow_factory_budget_guard,
+         ).identity_services.authentication
+         assert auth.__class__.__name__ == "LocalAuthenticationService"
+         await _bootstrap(auth).provision_credential(
+@@ -260,7 +263,7 @@
+         profile_class="owner",
+         now=now,
+     )
+-    uow_factory = build_task1_sqlcipher_uow_factory(
++    uow_factory, uow_factory_budget_guard = build_test_task1_accounting_factory(
+         migrated_sqlcipher_engine.engine,
+         clock,
+         keys,
+@@ -270,6 +273,7 @@
+             uow_factory,
+             clock,
+             keys,
++            budget_guard=uow_factory_budget_guard,
+         ).identity_services.authentication
+         binding = _binding(
+             keys,
+@@ -561,7 +565,7 @@
+         profile_class="owner",
+         now=now,
+     )
+-    uow_factory = build_task1_sqlcipher_uow_factory(
++    uow_factory, uow_factory_budget_guard = build_test_task1_accounting_factory(
+         migrated_sqlcipher_engine.engine,
+         clock,
+         keys,
+@@ -571,6 +575,7 @@
+             uow_factory,
+             clock,
+             keys,
++            budget_guard=uow_factory_budget_guard,
+         ).identity_services.authentication
+         if not isinstance(auth, LocalAuthenticationService):
+             raise TypeError("local authentication service required")
+@@ -646,7 +651,7 @@
+         profile_class="owner",
+         now=now,
+     )
+-    uow_factory = build_task1_sqlcipher_uow_factory(
++    uow_factory, uow_factory_budget_guard = build_test_task1_accounting_factory(
+         migrated_sqlcipher_engine.engine,
+         clock,
+         keys,
+@@ -656,6 +661,7 @@
+             uow_factory,
+             clock,
+             keys,
++            budget_guard=uow_factory_budget_guard,
+         ).identity_services.authentication
+         if not isinstance(auth, LocalAuthenticationService):
+             raise TypeError("local authentication service required")
+@@ -727,7 +733,7 @@
+         profile_class="owner",
+         now=now,
+     )
+-    uow_factory = build_task1_sqlcipher_uow_factory(
++    uow_factory, uow_factory_budget_guard = build_test_task1_accounting_factory(
+         migrated_sqlcipher_engine.engine,
+         clock,
+         keys,
+@@ -737,6 +743,7 @@
+             uow_factory,
+             clock,
+             keys,
++            budget_guard=uow_factory_budget_guard,
+         ).identity_services.authentication
+         await _bootstrap(auth).provision_credential(
+             household_id=household_id,
+@@ -817,7 +824,7 @@
+         profile_class="owner",
+         now=now,
+     )
+-    uow_factory = build_task1_sqlcipher_uow_factory(
++    uow_factory, uow_factory_budget_guard = build_test_task1_accounting_factory(
+         migrated_sqlcipher_engine.engine,
+         clock,
+         keys,
+@@ -827,6 +834,7 @@
+             uow_factory,
+             clock,
+             keys,
++            budget_guard=uow_factory_budget_guard,
+         ).identity_services.authentication
+         await _bootstrap(auth).provision_credential(
+             household_id=household_id,
+@@ -890,7 +898,7 @@
+         profile_class="owner",
+         now=now,
+     )
+-    uow_factory = build_task1_sqlcipher_uow_factory(
++    uow_factory, uow_factory_budget_guard = build_test_task1_accounting_factory(
+         migrated_sqlcipher_engine.engine,
+         clock,
+         keys,
+@@ -900,6 +908,7 @@
+             uow_factory,
+             clock,
+             keys,
++            budget_guard=uow_factory_budget_guard,
+         ).identity_services.authentication
+         await _bootstrap(auth).provision_credential(
+             household_id=household_id,
+@@ -967,7 +976,7 @@
+         guardian_generation=1,
+         now=now,
+     )
+-    uow_factory = build_task1_sqlcipher_uow_factory(
++    uow_factory, uow_factory_budget_guard = build_test_task1_accounting_factory(
+         migrated_sqlcipher_engine.engine,
+         clock,
+         keys,
+@@ -977,6 +986,7 @@
+             uow_factory,
+             clock,
+             keys,
++            budget_guard=uow_factory_budget_guard,
+         ).identity_services.authentication
+         await _bootstrap(auth).provision_credential(
+             household_id=household_id,
+@@ -1040,7 +1050,7 @@
+         profile_class="adult",
+         now=now,
+     )
+-    uow_factory = build_task1_sqlcipher_uow_factory(
++    uow_factory, uow_factory_budget_guard = build_test_task1_accounting_factory(
+         migrated_sqlcipher_engine.engine,
+         clock,
+         keys,
+@@ -1050,6 +1060,7 @@
+             uow_factory,
+             clock,
+             keys,
++            budget_guard=uow_factory_budget_guard,
+         ).identity_services.authentication
+         binding = _binding(
+             keys,
+@@ -1102,7 +1113,7 @@
+         profile_class="owner",
+         now=now,
+     )
+-    uow_factory = build_task1_sqlcipher_uow_factory(
++    uow_factory, uow_factory_budget_guard = build_test_task1_accounting_factory(
+         migrated_sqlcipher_engine.engine,
+         clock,
+         keys,
+@@ -1112,6 +1123,7 @@
+             uow_factory,
+             clock,
+             keys,
++            budget_guard=uow_factory_budget_guard,
+         ).identity_services.authentication
+         await _bootstrap(auth).provision_credential(
+             household_id=household_id,
+@@ -1182,7 +1194,7 @@
+         profile_class="owner",
+         now=now,
+     )
+-    uow_factory = build_task1_sqlcipher_uow_factory(
++    uow_factory, uow_factory_budget_guard = build_test_task1_accounting_factory(
+         migrated_sqlcipher_engine.engine,
+         clock,
+         keys,
+@@ -1192,6 +1204,7 @@
+             uow_factory,
+             clock,
+             keys,
++            budget_guard=uow_factory_budget_guard,
+         ).identity_services.authentication
+         await _bootstrap(auth).provision_credential(
+             household_id=household_id,
+@@ -1259,7 +1272,7 @@
+         profile_class="owner",
+         now=now,
+     )
+-    uow_factory = build_task1_sqlcipher_uow_factory(
++    uow_factory, uow_factory_budget_guard = build_test_task1_accounting_factory(
+         migrated_sqlcipher_engine.engine,
+         clock,
+         keys,
+@@ -1269,6 +1282,7 @@
+             uow_factory,
+             clock,
+             keys,
++            budget_guard=uow_factory_budget_guard,
+         ).identity_services.authentication
+         await _bootstrap(auth).provision_credential(
+             household_id=household_id,
+@@ -1327,7 +1341,7 @@
+         profile_class="owner",
+         now=now,
+     )
+-    uow_factory = build_task1_sqlcipher_uow_factory(
++    uow_factory, uow_factory_budget_guard = build_test_task1_accounting_factory(
+         migrated_sqlcipher_engine.engine,
+         clock,
+         keys,
+@@ -1337,6 +1351,7 @@
+             uow_factory,
+             clock,
+             keys,
++            budget_guard=uow_factory_budget_guard,
+         ).identity_services.authentication
+         await _bootstrap(auth).provision_credential(
+             household_id=household_id,
+@@ -1407,7 +1422,7 @@
+         profile_class="owner",
+         now=now,
+     )
+-    uow_factory = build_task1_sqlcipher_uow_factory(
++    uow_factory, uow_factory_budget_guard = build_test_task1_accounting_factory(
+         migrated_sqlcipher_engine.engine,
+         clock,
+         keys,
+@@ -1417,6 +1432,7 @@
+             uow_factory,
+             clock,
+             keys,
++            budget_guard=uow_factory_budget_guard,
+         ).identity_services.authentication
+         await _bootstrap(auth).provision_credential(
+             household_id=household_id,
+@@ -1478,7 +1494,7 @@
+         profile_class="owner",
+         now=now,
+     )
+-    uow_factory = build_task1_sqlcipher_uow_factory(
++    uow_factory, uow_factory_budget_guard = build_test_task1_accounting_factory(
+         migrated_sqlcipher_engine.engine,
+         clock,
+         keys,
+@@ -1488,6 +1504,7 @@
+             uow_factory,
+             clock,
+             keys,
++            budget_guard=uow_factory_budget_guard,
+         ).identity_services.authentication
+ 
+         with pytest.raises(ValueError, match="passkey secret must be high entropy material"):
+@@ -1526,7 +1543,7 @@
+         profile_class="owner",
+         now=now,
+     )
+-    uow_factory = build_task1_sqlcipher_uow_factory(
++    uow_factory, uow_factory_budget_guard = build_test_task1_accounting_factory(
+         migrated_sqlcipher_engine.engine,
+         clock,
+         keys,
+@@ -1536,6 +1553,7 @@
+             uow_factory,
+             clock,
+             keys,
++            budget_guard=uow_factory_budget_guard,
+         ).identity_services.authentication
+         await _bootstrap(auth).provision_credential(
+             household_id=household_id,
+@@ -1611,7 +1629,7 @@
+         profile_class="owner",
+         now=now,
+     )
+-    uow_factory = build_task1_sqlcipher_uow_factory(
++    uow_factory, uow_factory_budget_guard = build_test_task1_accounting_factory(
+         migrated_sqlcipher_engine.engine,
+         clock,
+         keys,
+@@ -1621,6 +1639,7 @@
+             uow_factory,
+             clock,
+             keys,
++            budget_guard=uow_factory_budget_guard,
+         ).identity_services.authentication
+         if not isinstance(auth, LocalAuthenticationService):
+             raise TypeError("local authentication service required")
+@@ -1698,7 +1717,7 @@
+         profile_class="owner",
+         now=now,
+     )
+-    uow_factory = build_task1_sqlcipher_uow_factory(
++    uow_factory, uow_factory_budget_guard = build_test_task1_accounting_factory(
+         migrated_sqlcipher_engine.engine,
+         clock,
+         keys,
+@@ -1708,6 +1727,7 @@
+             uow_factory,
+             clock,
+             keys,
++            budget_guard=uow_factory_budget_guard,
+         ).identity_services.authentication
+         if not isinstance(auth, LocalAuthenticationService):
+             raise TypeError("local authentication service required")
+@@ -1789,7 +1809,7 @@
+         profile_class="owner",
+         now=now,
+     )
+-    uow_factory = build_task1_sqlcipher_uow_factory(
++    uow_factory, uow_factory_budget_guard = build_test_task1_accounting_factory(
+         migrated_sqlcipher_engine.engine,
+         clock,
+         keys,
+@@ -1799,6 +1819,7 @@
+             uow_factory,
+             clock,
+             keys,
++            budget_guard=uow_factory_budget_guard,
+         ).identity_services.authentication
+         if not isinstance(auth, LocalAuthenticationService):
+             raise TypeError("local authentication service required")
+@@ -1878,7 +1899,7 @@
+         profile_class="owner",
+         now=now,
+     )
+-    uow_factory = build_task1_sqlcipher_uow_factory(
++    uow_factory, uow_factory_budget_guard = build_test_task1_accounting_factory(
+         migrated_sqlcipher_engine.engine,
+         clock,
+         keys,
+@@ -1888,6 +1909,7 @@
+             uow_factory,
+             clock,
+             keys,
++            budget_guard=uow_factory_budget_guard,
+         ).identity_services.authentication
+         if not isinstance(auth, LocalAuthenticationService):
+             raise TypeError("local authentication service required")
+@@ -1969,7 +1991,7 @@
+         profile_class="owner",
+         now=now,
+     )
+-    uow_factory = build_task1_sqlcipher_uow_factory(
++    uow_factory, uow_factory_budget_guard = build_test_task1_accounting_factory(
+         migrated_sqlcipher_engine.engine,
+         clock,
+         keys,
+@@ -1979,6 +2001,7 @@
+             uow_factory,
+             clock,
+             keys,
++            budget_guard=uow_factory_budget_guard,
+         ).identity_services.authentication
+         credential_id = await _bootstrap(auth).provision_credential(
+             household_id=household_id,
+@@ -2036,7 +2059,7 @@
+         profile_class="owner",
+         now=now,
+     )
+-    uow_factory = build_task1_sqlcipher_uow_factory(
++    uow_factory, uow_factory_budget_guard = build_test_task1_accounting_factory(
+         migrated_sqlcipher_engine.engine,
+         clock,
+         keys,
+@@ -2046,6 +2069,7 @@
+             uow_factory,
+             clock,
+             keys,
++            budget_guard=uow_factory_budget_guard,
+         ).identity_services.authentication
+         if not isinstance(auth, LocalAuthenticationService):
+             raise TypeError("local authentication service required")
+@@ -2117,7 +2141,7 @@
+         profile_class="owner",
+         now=now,
+     )
+-    uow_factory = build_task1_sqlcipher_uow_factory(
++    uow_factory, uow_factory_budget_guard = build_test_task1_accounting_factory(
+         migrated_sqlcipher_engine.engine,
+         clock,
+         keys,
+@@ -2127,6 +2151,7 @@
+             uow_factory,
+             clock,
+             keys,
++            budget_guard=uow_factory_budget_guard,
+         ).identity_services.authentication
+         if not isinstance(auth, LocalAuthenticationService):
+             raise TypeError("local authentication service required")
+@@ -2201,7 +2226,7 @@
+         profile_class="owner",
+         now=now,
+     )
+-    uow_factory = build_task1_sqlcipher_uow_factory(
++    uow_factory, uow_factory_budget_guard = build_test_task1_accounting_factory(
+         migrated_sqlcipher_engine.engine,
+         clock,
+         keys,
+@@ -2211,6 +2236,7 @@
+             uow_factory,
+             clock,
+             keys,
++            budget_guard=uow_factory_budget_guard,
+         ).identity_services.authentication
+         if not isinstance(auth, LocalAuthenticationService):
+             raise TypeError("local authentication service required")
+@@ -2289,7 +2315,7 @@
+         profile_class="owner",
+         now=now,
+     )
+-    uow_factory = build_task1_sqlcipher_uow_factory(
++    uow_factory, uow_factory_budget_guard = build_test_task1_accounting_factory(
+         migrated_sqlcipher_engine.engine,
+         clock,
+         keys,
+@@ -2299,6 +2325,7 @@
+             uow_factory,
+             clock,
+             keys,
++            budget_guard=uow_factory_budget_guard,
+         ).identity_services.authentication
+         if not isinstance(auth, LocalAuthenticationService):
+             raise TypeError("local authentication service required")
+@@ -2412,7 +2439,7 @@
+         profile_class="owner",
+         now=now,
+     )
+-    uow_factory = build_task1_sqlcipher_uow_factory(
++    uow_factory, uow_factory_budget_guard = build_test_task1_accounting_factory(
+         migrated_sqlcipher_engine.engine,
+         clock,
+         keys,
+@@ -2424,6 +2451,7 @@
+             uow_factory,
+             clock,
+             keys,
++            budget_guard=uow_factory_budget_guard,
+         ).identity_services.authentication
+         if not isinstance(auth, LocalAuthenticationService):
+             raise TypeError("local authentication service required")
+@@ -2529,7 +2557,7 @@
+         profile_class="owner",
+         now=now,
+     )
+-    uow_factory = build_task1_sqlcipher_uow_factory(
++    uow_factory, uow_factory_budget_guard = build_test_task1_accounting_factory(
+         migrated_sqlcipher_engine.engine,
+         clock,
+         keys,
+@@ -2541,6 +2569,7 @@
+             uow_factory,
+             clock,
+             keys,
++            budget_guard=uow_factory_budget_guard,
+         ).identity_services.authentication
+         if not isinstance(auth, LocalAuthenticationService):
+             raise TypeError("local authentication service required")
+@@ -2677,7 +2706,7 @@
+         profile_class="owner",
+         now=now,
+     )
+-    uow_factory = build_task1_sqlcipher_uow_factory(
++    uow_factory, uow_factory_budget_guard = build_test_task1_accounting_factory(
+         migrated_sqlcipher_engine.engine,
+         clock,
+         keys,
+@@ -2689,6 +2718,7 @@
+             uow_factory,
+             clock,
+             keys,
++            budget_guard=uow_factory_budget_guard,
+         ).identity_services.authentication
+         if not isinstance(auth, LocalAuthenticationService):
+             raise TypeError("local authentication service required")
+@@ -2827,7 +2857,7 @@
+     monkeypatch: pytest.MonkeyPatch,
+ ) -> None:
+     keys = task1_test_identity_keys()
+-    uow_factory = build_task1_sqlcipher_uow_factory(
++    uow_factory, uow_factory_budget_guard = build_test_task1_accounting_factory(
+         migrated_sqlcipher_engine.engine,
+         clock,
+         keys,
+@@ -2837,6 +2867,7 @@
+             uow_factory,
+             clock,
+             keys,
++            budget_guard=uow_factory_budget_guard,
+         ).identity_services.authentication
+         if not isinstance(auth, LocalAuthenticationService):
+             raise TypeError("local authentication service required")
+@@ -2873,12 +2904,12 @@
+         profile_class="owner",
+         now=now,
+     )
+-    uow_factory = build_task1_sqlcipher_uow_factory(
++    uow_factory, uow_factory_budget_guard = build_test_task1_accounting_factory(
+         migrated_sqlcipher_engine.engine,
+         clock,
+         keys,
+     )
+-    uow_factory_peer = build_task1_sqlcipher_uow_factory(
++    uow_factory_peer, uow_factory_peer_budget_guard = build_test_task1_accounting_factory(
+         migrated_sqlcipher_engine.engine,
+         clock,
+         keys,
+@@ -2888,6 +2919,7 @@
+             uow_factory,
+             clock,
+             keys,
++            budget_guard=uow_factory_budget_guard,
+         ).identity_services.authentication
+         if not isinstance(auth, LocalAuthenticationService):
+             raise TypeError("local authentication service required")
+@@ -2895,6 +2927,7 @@
+             uow_factory_peer,
+             clock,
+             keys,
++            budget_guard=uow_factory_peer_budget_guard,
+         ).identity_services.authentication
+         if not isinstance(auth_peer, LocalAuthenticationService):
+             raise TypeError("local authentication service required")
+@@ -3014,7 +3047,7 @@
+         profile_class="owner",
+         now=now,
+     )
+-    uow_factory = build_task1_sqlcipher_uow_factory(
++    uow_factory, uow_factory_budget_guard = build_test_task1_accounting_factory(
+         migrated_sqlcipher_engine.engine,
+         clock,
+         keys,
+@@ -3024,6 +3057,7 @@
+             uow_factory,
+             clock,
+             keys,
++            budget_guard=uow_factory_budget_guard,
+         ).identity_services.authentication
+         if not isinstance(auth, LocalAuthenticationService):
+             raise TypeError("local authentication service required")
+@@ -3159,7 +3193,7 @@
+         profile_class="owner",
+         now=now,
+     )
+-    uow_factory = build_task1_sqlcipher_uow_factory(
++    uow_factory, uow_factory_budget_guard = build_test_task1_accounting_factory(
+         migrated_sqlcipher_engine.engine,
+         clock,
+         keys,
+@@ -3169,6 +3203,7 @@
+             uow_factory,
+             clock,
+             keys,
++            budget_guard=uow_factory_budget_guard,
+         ).identity_services.authentication
+         if not isinstance(auth, LocalAuthenticationService):
+             raise TypeError("local authentication service required")
+@@ -3301,7 +3336,7 @@
+     clock,
+ ) -> None:
+     keys = task1_test_identity_keys()
+-    uow_factory = build_task1_sqlcipher_uow_factory(
++    uow_factory, uow_factory_budget_guard = build_test_task1_accounting_factory(
+         migrated_sqlcipher_engine.engine,
+         clock,
+         keys,
+@@ -3346,6 +3381,7 @@
+             uow_factory,
+             clock,
+             keys,
++            budget_guard=uow_factory_budget_guard,
+         ).identity_services.authentication
+         if not isinstance(auth, LocalAuthenticationService):
+             raise TypeError("local authentication service required")
+@@ -3409,7 +3445,7 @@
+         profile_class="owner",
+         now=now,
+     )
+-    uow_factory = build_task1_sqlcipher_uow_factory(
++    uow_factory, uow_factory_budget_guard = build_test_task1_accounting_factory(
+         migrated_sqlcipher_engine.engine,
+         clock,
+         keys,
+@@ -3419,6 +3455,7 @@
+             uow_factory,
+             clock,
+             keys,
++            budget_guard=uow_factory_budget_guard,
+         ).identity_services.authentication
+         if not isinstance(auth, LocalAuthenticationService):
+             raise TypeError("local authentication service required")
+@@ -3485,7 +3522,7 @@
+         profile_class="owner",
+         now=now,
+     )
+-    uow_factory = build_task1_sqlcipher_uow_factory(
++    uow_factory, uow_factory_budget_guard = build_test_task1_accounting_factory(
+         migrated_sqlcipher_engine.engine,
+         clock,
+         keys,
+@@ -3495,6 +3532,7 @@
+             uow_factory,
+             clock,
+             keys,
++            budget_guard=uow_factory_budget_guard,
+         ).identity_services.authentication
+         if not isinstance(auth, LocalAuthenticationService):
+             raise TypeError("local authentication service required")
+@@ -3555,7 +3593,7 @@
+         profile_class="owner",
+         now=now,
+     )
+-    uow_factory = build_task1_sqlcipher_uow_factory(
++    uow_factory, uow_factory_budget_guard = build_test_task1_accounting_factory(
+         migrated_sqlcipher_engine.engine,
+         clock,
+         keys,
+@@ -3565,6 +3603,7 @@
+             uow_factory,
+             clock,
+             keys,
++            budget_guard=uow_factory_budget_guard,
+         ).identity_services.authentication
+         await _bootstrap(auth).provision_credential(
+             household_id=household_id,
+@@ -3653,7 +3692,7 @@
+         profile_class="owner",
+         now=now,
+     )
+-    uow_factory = build_task1_sqlcipher_uow_factory(
++    uow_factory, uow_factory_budget_guard = build_test_task1_accounting_factory(
+         migrated_sqlcipher_engine.engine,
+         clock,
+         keys,
+@@ -3663,6 +3702,7 @@
+             uow_factory,
+             clock,
+             keys,
++            budget_guard=uow_factory_budget_guard,
+         ).identity_services.authentication
+         await _bootstrap(auth).provision_credential(
+             household_id=household_id,
+@@ -3744,7 +3784,7 @@
+         profile_class="owner",
+         now=now,
+     )
+-    uow_factory = build_task1_sqlcipher_uow_factory(
++    uow_factory, uow_factory_budget_guard = build_test_task1_accounting_factory(
+         migrated_sqlcipher_engine.engine,
+         clock,
+         keys,
+@@ -3754,6 +3794,7 @@
+             uow_factory,
+             clock,
+             keys,
++            budget_guard=uow_factory_budget_guard,
+         )
+         auth = container.identity_services.authentication
+         await _bootstrap(auth).provision_credential(
+@@ -3969,7 +4010,7 @@
+         profile_class="owner",
+         now=now,
+     )
+-    uow_factory = build_task1_sqlcipher_uow_factory(
++    uow_factory, uow_factory_budget_guard = build_test_task1_accounting_factory(
+         migrated_sqlcipher_engine.engine,
+         clock,
+         keys,
+@@ -3978,6 +4019,7 @@
+         uow_factory,
+         clock,
+         keys,
++        budget_guard=uow_factory_budget_guard,
+     ).identity_services.authentication
+     if not isinstance(auth, LocalAuthenticationService):
+         raise TypeError("local authentication service required")
+--- .superpowers/sdd/accounting-caller-slice-a-before/tests/integration/identity/test_profile_consent_migration.py	2026-09-23 00:46:35
++++ tests/integration/identity/test_profile_consent_migration.py	2026-09-23 00:52:45
+@@ -38,7 +38,10 @@
+ from tuntun_core.services.storage_time import utc_storage
+ from tuntun_core.services.transactions.identity_uow import IdentityUnitOfWork
+ 
+-from tests.identity_support import task1_test_identity_keys
++from tests.identity_support import (
++    build_test_task1_accounting_factory,
++    task1_test_identity_keys,
++)
+ 
+ _REACHY_SIGNING_KEY_ID = "ed25519:reachy-edge:v1"
+ _REACHY_HMAC_KEY_ID = "guest-disclosure-hmac-v1"
+@@ -235,8 +238,17 @@
+ 
+ def _build_sql_identity_container(migrated_sqlcipher_engine, clock):
+     keys = task1_test_identity_keys()
+-    uow_factory = _build_sql_uow_factory(migrated_sqlcipher_engine, clock, keys)
+-    return keys, uow_factory, build_task1_identity_container(uow_factory, clock, keys)
++    uow_factory, uow_factory_budget_guard = build_test_task1_accounting_factory(
++        migrated_sqlcipher_engine.engine,
++        clock,
++        keys,
++    )
++    return keys, uow_factory, build_task1_identity_container(
++        uow_factory,
++        clock,
++        keys,
++        budget_guard=uow_factory_budget_guard,
++    )
+ 
+ 
+ class _PresentationSource:
+--- .superpowers/sdd/accounting-caller-slice-a-before/tests/integration/memory/test_child_memory_proposal_authority.py	2026-09-23 00:46:36
++++ tests/integration/memory/test_child_memory_proposal_authority.py	2026-09-23 00:52:11
+@@ -37,7 +37,6 @@
+ )
+ from tuntun_core.bootstrap.container import (
+     build_task1_identity_container,
+-    build_task1_sqlcipher_uow_factory,
+ )
+ from tuntun_core.domain.profile import ConsentPurpose, ConsentReceipt, GrantConsent
+ from tuntun_core.services.budget.evidence import BudgetEvidenceService
+@@ -50,7 +49,10 @@
+ from tuntun_core.services.storage_time import utc_storage
+ from tuntun_core.services.transactions.protocols import UnitOfWorkProtocol
+ 
+-from tests.identity_support import task1_test_identity_keys
++from tests.identity_support import (
++    build_test_task1_accounting_factory,
++    task1_test_identity_keys,
++)
+ 
+ _DATABASE_KEY = bytes(range(32))
+ _NOW = datetime(2026, 9, 20, 5, 0, tzinfo=UTC)
+@@ -182,11 +184,12 @@
+             "UPDATE subjects SET current_consent_receipt_ids=? WHERE id=?",
+             (f'["{current_consent_id}"]'.encode("ascii"), str(child_id)),
+         )
+-    factory = build_task1_sqlcipher_uow_factory(engine, clock, keys)
++    factory, factory_budget_guard = build_test_task1_accounting_factory(engine, clock, keys)
+     identity = build_task1_identity_container(
+         factory,
+         clock,
+         keys,
++        budget_guard=factory_budget_guard,
+         action_authorities_installed=True,
+     )
+     runtime = build_sqlcipher_action_memory_runtime(
+--- .superpowers/sdd/accounting-caller-slice-a-before/tests/integration/storage/test_child_trial_consent.py	2026-09-23 00:46:37
++++ tests/integration/storage/test_child_trial_consent.py	2026-09-23 00:52:11
+@@ -34,7 +34,10 @@
+ from tuntun_core.services.identity.runtime import Task1IdentityKeyBundle
+ from tuntun_core.services.storage_time import utc_storage
+ 
+-from tests.identity_support import task1_test_identity_keys
++from tests.identity_support import (
++    build_test_task1_accounting_factory,
++    task1_test_identity_keys,
++)
+ from tests.integration.storage.conftest import MigratedDatabase
+ from tests.integration.storage.test_migrations import KEY, _config, _private_path
+ 
+@@ -412,8 +415,8 @@
+         migrated_database,
+         clock.now(),
+     )
+-    factory = build_task1_sqlcipher_uow_factory(migrated_database.engine, clock, keys)
+-    container = build_task1_identity_container(factory, clock, keys)
++    factory, factory_budget_guard = build_test_task1_accounting_factory(migrated_database.engine, clock, keys)
++    container = build_task1_identity_container(factory, clock, keys, budget_guard=factory_budget_guard)
+     service = container.identity_services.consents
+     try:
+         first_command = _runtime_grant_command(
+@@ -518,8 +521,8 @@
+         migrated_database,
+         clock.now(),
+     )
+-    factory = build_task1_sqlcipher_uow_factory(migrated_database.engine, clock, keys)
+-    service = build_task1_identity_container(factory, clock, keys).identity_services.consents
++    factory, factory_budget_guard = build_test_task1_accounting_factory(migrated_database.engine, clock, keys)
++    service = build_task1_identity_container(factory, clock, keys, budget_guard=factory_budget_guard).identity_services.consents
+     try:
+         command = _runtime_grant_command(
+             keys,
+@@ -574,8 +577,8 @@
+         migrated_database,
+         clock.now(),
+     )
+-    factory = build_task1_sqlcipher_uow_factory(migrated_database.engine, clock, keys)
+-    service = build_task1_identity_container(factory, clock, keys).identity_services.consents
++    factory, factory_budget_guard = build_test_task1_accounting_factory(migrated_database.engine, clock, keys)
++    service = build_task1_identity_container(factory, clock, keys, budget_guard=factory_budget_guard).identity_services.consents
+     purposes = (
+         ConsentPurpose.FACE,
+         ConsentPurpose.VOICE,
+--- .superpowers/sdd/accounting-caller-slice-a-before/tests/integration/storage/test_enrolled_face_templates.py	2026-09-23 00:46:38
++++ tests/integration/storage/test_enrolled_face_templates.py	2026-09-23 00:52:12
+@@ -15,7 +15,6 @@
+ from tuntun_core.bootstrap.container import (
+     Task1IdentityContainer,
+     build_task1_identity_container,
+-    build_task1_sqlcipher_uow_factory,
+ )
+ from tuntun_core.bootstrap.enrolled_face_templates import build_enrolled_face_template_reader
+ from tuntun_core.domain.profile import ConsentPurpose, ConsentReceipt
+@@ -33,7 +32,10 @@
+ from tuntun_core.services.storage_time import utc_storage
+ from tuntun_core.services.transactions.identity_uow import IdentityUnitOfWork
+ 
+-from tests.identity_support import task1_test_identity_keys
++from tests.identity_support import (
++    build_test_task1_accounting_factory,
++    task1_test_identity_keys,
++)
+ from tests.integration.identity.test_enrollment_sql import (
+     _enrollment_request,
+     _owner_passkey_auth,
+@@ -76,8 +78,8 @@
+         keys,
+         now,
+     )
+-    factory = build_task1_sqlcipher_uow_factory(database.engine, clock, keys)  # type: ignore[arg-type]
+-    container = build_task1_identity_container(factory, clock, keys)  # type: ignore[arg-type]
++    factory, factory_budget_guard = build_test_task1_accounting_factory(database.engine, clock, keys)  # type: ignore[arg-type]
++    container = build_task1_identity_container(factory, clock, keys, budget_guard=factory_budget_guard)  # type: ignore[arg-type]
+     reader = build_enrolled_face_template_reader(
+         async_uow_factory=factory,
+         consents=container.identity_services.consents,
+@@ -771,8 +773,8 @@
+     clock,
+ ) -> None:
+     keys = task1_test_identity_keys()
+-    factory = build_task1_sqlcipher_uow_factory(migrated_database.engine, clock, keys)
+-    container = build_task1_identity_container(factory, clock, keys)
++    factory, factory_budget_guard = build_test_task1_accounting_factory(migrated_database.engine, clock, keys)
++    container = build_task1_identity_container(factory, clock, keys, budget_guard=factory_budget_guard)
+ 
+     class NoIoClock:
+         def now(self):
+@@ -829,8 +831,8 @@
+         count=64,
+         create_household=True,
+     )
+-    factory = build_task1_sqlcipher_uow_factory(migrated_database.engine, clock, keys)
+-    container = build_task1_identity_container(factory, clock, keys)
++    factory, factory_budget_guard = build_test_task1_accounting_factory(migrated_database.engine, clock, keys)
++    container = build_task1_identity_container(factory, clock, keys, budget_guard=factory_budget_guard)
+     reader = build_enrolled_face_template_reader(
+         async_uow_factory=factory,
+         consents=container.identity_services.consents,
+@@ -882,8 +884,8 @@
+             "UPDATE enrollment_sessions SET expires_at=?",
+             (utc_storage(clock.now() - timedelta(seconds=1)),),
+         )
+-    factory = build_task1_sqlcipher_uow_factory(migrated_database.engine, clock, keys)
+-    container = build_task1_identity_container(factory, clock, keys)
++    factory, factory_budget_guard = build_test_task1_accounting_factory(migrated_database.engine, clock, keys)
++    container = build_task1_identity_container(factory, clock, keys, budget_guard=factory_budget_guard)
+     reader = build_enrolled_face_template_reader(
+         async_uow_factory=factory,
+         consents=container.identity_services.consents,
+--- .superpowers/sdd/accounting-caller-slice-a-before/tests/integration/storage/test_family_consent_release_runtime.py	2026-09-23 00:46:39
++++ tests/integration/storage/test_family_consent_release_runtime.py	2026-09-23 00:52:12
+@@ -13,7 +13,6 @@
+ import pytest
+ from tuntun_core.bootstrap.container import (
+     build_task1_identity_container,
+-    build_task1_sqlcipher_uow_factory,
+ )
+ from tuntun_core.domain.profile import ConsentPurpose, ConsentReceipt
+ from tuntun_core.services.identity.consent import (
+@@ -33,7 +32,10 @@
+     _production_composition_config_for_keys,
+     _registry_for_keys,
+ )
+-from tests.identity_support import task1_test_identity_keys
++from tests.identity_support import (
++    build_test_task1_accounting_factory,
++    task1_test_identity_keys,
++)
+ from tests.integration.storage.conftest import MigratedDatabase
+ from tests.integration.storage.test_child_trial_consent import (
+     _runtime_auth,
+@@ -123,8 +125,8 @@
+         database,
+         clock.now(),
+     )
+-    factory = build_task1_sqlcipher_uow_factory(database.engine, clock, keys)
+-    service = build_task1_identity_container(factory, clock, keys).identity_services.consents
++    factory, factory_budget_guard = build_test_task1_accounting_factory(database.engine, clock, keys)
++    service = build_task1_identity_container(factory, clock, keys, budget_guard=factory_budget_guard).identity_services.consents
+     receipts: list[ConsentReceipt] = []
+     try:
+         for household_id, guardian_id, child_id in (
+@@ -157,8 +159,8 @@
+     mutation: str,
+ ) -> None:
+     keys = task1_test_identity_keys()
+-    factory = build_task1_sqlcipher_uow_factory(database.engine, clock, keys)
+-    service = build_task1_identity_container(factory, clock, keys).identity_services.consents
++    factory, factory_budget_guard = build_test_task1_accounting_factory(database.engine, clock, keys)
++    service = build_task1_identity_container(factory, clock, keys, budget_guard=factory_budget_guard).identity_services.consents
+     try:
+         if mutation == "replacement":
+             command = _runtime_grant_command(
+@@ -190,8 +192,8 @@
+     verification_time: datetime,
+ ) -> None:
+     keys = task1_test_identity_keys()
+-    factory = build_task1_sqlcipher_uow_factory(database.engine, clock, keys)
+-    service = build_task1_identity_container(factory, clock, keys).identity_services.consents
++    factory, factory_budget_guard = build_test_task1_accounting_factory(database.engine, clock, keys)
++    service = build_task1_identity_container(factory, clock, keys, budget_guard=factory_budget_guard).identity_services.consents
+     try:
+         current_at_stage_start = await service.require_current(
+             receipt.subject_id,
+--- .superpowers/sdd/accounting-caller-slice-a-before/tests/integration/storage/test_owner_approval_evidence_producers.py	2026-09-23 00:46:40
++++ tests/integration/storage/test_owner_approval_evidence_producers.py	2026-09-23 00:52:13
+@@ -24,7 +24,6 @@
+ from tuntun_core.bootstrap.action_memory import build_sqlcipher_action_memory_runtime
+ from tuntun_core.bootstrap.container import (
+     build_task1_identity_container,
+-    build_task1_sqlcipher_uow_factory,
+ )
+ from tuntun_core.services.actions.approval_evidence import (
+     ApprovalEvidenceCommitments,
+@@ -37,7 +36,10 @@
+ from tuntun_core.services.identity.runtime import PrivateCommitmentService
+ from tuntun_core.services.policy.action_registry import ActionRegistry
+ 
+-from tests.identity_support import task1_test_identity_keys
++from tests.identity_support import (
++    build_test_task1_accounting_factory,
++    task1_test_identity_keys,
++)
+ from tests.integration.actions.test_external_execution import (
+     _NOW,
+     _build_environment,
+@@ -76,10 +78,14 @@
+     household, actor, session = _seed_owner_authority(engine)
+     keys = task1_test_identity_keys()
+     clock = _ActionClock()
+-    factory = build_task1_sqlcipher_uow_factory(engine, clock, keys)
++    factory, factory_budget_guard = build_test_task1_accounting_factory(engine, clock, keys)
+     try:
+         identity = build_task1_identity_container(
+-            factory, clock, keys, action_authorities_installed=True
++            factory,
++            clock,
++            keys,
++            budget_guard=factory_budget_guard,
++            action_authorities_installed=True,
+         )
+         runtime = build_sqlcipher_action_memory_runtime(
+             factory,

@@ -1,0 +1,29 @@
+{
+  "group": "Components6",
+  "command": "tuntun_entry_partial_sql_components6=$(mktemp -d /private/tmp/tuntun-entry-partial-sql-components6.XXXXXX) && PYTHONDONTWRITEBYTECODE=1 .venv/bin/python -c '\nimport os, signal, subprocess, sys\ndisk = os.statvfs(\".\")\nif disk.f_bavail * disk.f_frsize < 512 * 1024 * 1024:\n    raise SystemExit(\"insufficient scratch space: test not launched\")\ndef interrupted(signum, frame):\n    raise KeyboardInterrupt\nsignal.signal(signal.SIGTERM, interrupted)\nchild_env = dict(os.environ, TMPDIR=\"/private/tmp\", PYTHONDONTWRITEBYTECODE=\"1\")\nchild = subprocess.Popen(sys.argv[1:], start_new_session=True, env=child_env)\ntry:\n    result = child.wait(timeout=180)\nexcept BaseException:\n    try:\n        os.killpg(child.pid, signal.SIGKILL)\n    except ProcessLookupError:\n        pass\n    child.wait(timeout=10)\n    raise\nraise SystemExit(result)\n'  .venv/bin/python -B -m pytest -q --tb=short -p no:cacheprovider --basetemp=\"$tuntun_entry_partial_sql_components6\" 'tests/integration/search/test_search_status_answer_components.py'",
+  "nodes": [
+    "tests/integration/search/test_search_status_answer_components.py::test_actual_factory_preserves_shared_status_receipt_and_attempt_graph",
+    "tests/integration/search/test_search_status_answer_components.py::test_unregistered_real_registry_stops_actual_factory_before_reasoning",
+    "tests/integration/search/test_search_status_answer_components.py::test_canonical_no_tool_body_produces_real_bound_redaction_row",
+    "tests/integration/search/test_search_status_answer_components.py::test_redaction_commitment_mismatch_writes_no_receipt",
+    "tests/integration/search/test_search_status_answer_components.py::test_native_privacy_id_does_not_supply_redaction_authority",
+    "tests/integration/search/test_search_status_answer_components.py::test_real_attempt_rejects_missing_privacy_receipt_and_releases_unsent_reservation"
+  ],
+  "manifest": "dd7d6c7fb3e8b0aa3473df76e54dd8a538baaec9ce9ded35f4248aa1297c64e0",
+  "raw": [
+    {
+      "chunk_id": "407289",
+      "wall_time_seconds": 1.001453625,
+      "session_id": 20659,
+      "original_token_count": 0,
+      "output": ""
+    },
+    {
+      "chunk_id": "197c85",
+      "wall_time_seconds": 0.000013875,
+      "exit_code": 0,
+      "original_token_count": 205,
+      "output": "......                                                                   [100%]\n=============================== warnings summary ===============================\n.venv/lib/python3.12/site-packages/langgraph/checkpoint/base/__init__.py:17\n  /Users/smishra9/Applications/funProj/Projec_TunTun/Project_TunTun/.worktrees/live-cloud-production-composition/.venv/lib/python3.12/site-packages/langgraph/checkpoint/base/__init__.py:17: LangChainPendingDeprecationWarning: The default value of `allowed_objects` will change in a future version. Pass an explicit value (e.g., allowed_objects='messages' or allowed_objects='core') to suppress this warning.\n    from langgraph.checkpoint.serde.jsonplus import JsonPlusSerializer\n\n-- Docs: https://docs.pytest.org/en/stable/how-to/capture-warnings.html\n6 passed, 1 warning in 16.41s\n"
+    }
+  ]
+}

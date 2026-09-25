@@ -1,0 +1,33 @@
+<?xml version="1.0" encoding="utf-8"?><testsuites name="pytest tests"><testsuite name="pytest" errors="0" failures="2" skipped="0" tests="3" time="11.673" timestamp="2026-09-21T08:32:44.313006+08:00" hostname="SGWL-OLM-057969"><testcase classname="tests.integration.identity.test_production_container_wiring" name="test_production_provider_operation_tracker_is_shared_before_reservation[False]" time="4.087"><failure message="tuntun_core.services.sessions.turn_coordinator.SafetyBlockedError: turn_safety_blocked:owner_recovery_required">tests/integration/identity/test_production_container_wiring.py:521: in test_production_provider_operation_tracker_is_shared_before_reservation
+    assert await sessions.finish(turn)
+           ^^^^^^^^^^^^^^^^^^^^^^^^^^^
+apps/core/src/tuntun_core/services/sessions/manager.py:241: in finish
+    result = await asyncio.shield(operation)
+             ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+apps/core/src/tuntun_core/services/sessions/manager.py:623: in _observe_operation
+    operation.result()
+apps/core/src/tuntun_core/services/sessions/manager.py:250: in _finish_and_finalize
+    finished = await self._coordinator.finish(turn_id)
+               ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+apps/core/src/tuntun_core/services/sessions/turn_coordinator.py:424: in finish
+    await asyncio.shield(barrier)
+apps/core/src/tuntun_core/services/sessions/turn_coordinator.py:537: in _observe_barrier_done
+    task.result()
+apps/core/src/tuntun_core/services/sessions/turn_coordinator.py:667: in _run_cancellation_barrier
+    raise SafetyBlockedError("turn_safety_blocked:owner_recovery_required")
+E   tuntun_core.services.sessions.turn_coordinator.SafetyBlockedError: turn_safety_blocked:owner_recovery_required</failure></testcase><testcase classname="tests.integration.identity.test_production_container_wiring" name="test_production_provider_operation_tracker_is_shared_before_reservation[True]" time="2.216"><failure message="tuntun_core.services.sessions.manager.SessionRejected: session_rejected:privacy_blocked">apps/core/src/tuntun_core/services/sessions/manager.py:468: in _capture_privacy_permit
+    return capture_privacy_permit(self._coordinator.privacy_authority)
+           ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+apps/core/src/tuntun_core/services/providers/privacy_admission.py:69: in capture_privacy_permit
+    raise PermissionError("route_invalidated:privacy")
+E   PermissionError: route_invalidated:privacy
+
+The above exception was the direct cause of the following exception:
+tests/integration/identity/test_production_container_wiring.py:517: in test_production_provider_operation_tracker_is_shared_before_reservation
+    await sessions.open(household, turn)
+apps/core/src/tuntun_core/services/sessions/manager.py:164: in open
+    permit = self._capture_privacy_permit()
+             ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+apps/core/src/tuntun_core/services/sessions/manager.py:470: in _capture_privacy_permit
+    raise self._privacy_rejection() from error
+E   tuntun_core.services.sessions.manager.SessionRejected: session_rejected:privacy_blocked</failure></testcase><testcase classname="tests.unit.poc.test_openai_poc_voice" name="test_live_factory_composes_exact_production_pipeline_after_session_admission" time="0.005" /></testsuite></testsuites>

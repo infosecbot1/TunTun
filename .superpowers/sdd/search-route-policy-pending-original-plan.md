@@ -1,0 +1,63 @@
+# Four route-policy pending-original cases: proposal only
+
+No implementation release or runtime proof. This source-only proposal leaves both closed-owner source paths unchanged. Historical module failure totals are not fresh evidence for these IDs. ROOT must baseline the exact four current cases before accepting the fixed contracts below. The separately qualifying `closed_owner` contract is not broadened or reused as an error alternative.
+
+## Exact scope and selectors
+
+Base selector: `tests/integration/search/test_search_status_route_policy.py::test_policy_nonaffirmative_rollback_never_releases_on_escaped_error`.
+
+The only proposed child IDs are `[unknown]`, `[unknown_incomplete]`, `[committed_incomplete]`, `[rollback_incomplete]`. Keep `[committed]`, `[entry]`, `[bind]` as native in-process controls with their complete original assertions. Preserve every other policy function, including the closed-owner parent/private helper.
+
+Future edits need only the existing policy module and `tests/fixtures/search_route_policy_capture_probe.py`. Add four literal scenarios `route_unknown`, `route_unknown_incomplete`, `route_committed_incomplete`, `route_rollback_incomplete` and a separate pending-original execution function. Preserve closed-owner `_probe` and assertions byte-for-byte; change only the launcher's exact scenario allowlist and explicit main dispatch outside that function. No new file, helper rewrite, native production change or answer-observer copy.
+
+Read snapshots (ROOT must replace with accepted post-closed-owner freeze hashes before release): policy `98caef299155edb12fd61bf95f9ed7b7ccf45ca2e6aef6d35bd0f8e2159d86a7`; probe `be39849832e24ec3a043885091996460db2721867efb0d98fb47356d5434da93`. Frozen dependencies: capture `ec8a488ebf0e058d3433c3bee4d7d2595cadd67b68063a42c203f3173fa33759`; owner `74b69ddbc6b3b80ee4f47f31934aed37d1852e9ef56283c91d671eee640d17d0`; direct-task utility probe `2aaa86d5e3a08863e4c74950093eab89c511d9708c4b94af6935186a01e65934`. Save beforeimages and guard these dependencies; never overwrite ROOT changes to match an earlier snapshot.
+
+## Fixed native contracts
+
+All four preserve exact caught P, `_PrimaryFailure("route native failure")`, zero releases, one route/local original, actual accounting verification, and original fault restoration before the body's existing same-original `aclose()`. The table is source-predicted, not newly measured.
+
+| ID | At original pre-`aclose` assertions | After existing `aclose` and body assertions | Real signed SQL required by original accounting |
+| --- | --- | --- | --- |
+| unknown | `unknown`, exit complete, writer unlocked | Same original stays `unknown`, terminal/full exit | Reserved finance, real route source/index present, current revision 3 |
+| unknown_incomplete | `unknown`, exit incomplete, writer locked | Same original stays `unknown`, terminal/full exit | Same persisted route/revision 3 |
+| committed_incomplete | `committed`, exit incomplete, writer locked | Same original stays `committed`, terminal/full exit | Same persisted route/revision 3 |
+| rollback_incomplete | `rolled_back`, exit incomplete, writer locked | Same original stays `rolled_back`, terminal/full exit | Reserved finance, no route source/index, current revision 2 |
+
+For every row, the in-memory cursor remains the genuine revision-2 reservation cursor, distinct from any revision-3 SQL. Preserve the original UNKNOWN-only rejected `_resume_issued` call; do not add that call to the other rows or turn committed SQL into status authority.
+
+All four retain the same status `_Attempt`, route permit, claimed candidate, transaction ID and bound original. The adapter's real `status_acknowledge` has already run while the fault is installed: UNKNOWN cannot resolve ownership; incomplete affirmative outcomes cannot resolve it before full exit. Nevertheless **attempt.settlement is DONE, noncancelled, result None** because `_ack` settles any non-active native outcome even when its result is unresolved. The later plain `original.aclose()` does not call `_ack`. Slot acknowledgment remains the prior committed reservation acknowledgment, not the route permit. No re-acknowledgment is allowed: for committed/rolled-back incomplete rows that could newly resolve the attempt and change the test.
+
+After original body return, `_case` closes its local originals and owner originals, but because `case.cleanup is None`, it does not invoke the cleanup-drain helper or add acknowledgment. All physical native originals are then terminal, factory unlocked/unquarantined; logical `slot.attempt.original` remains bound. The genuine capture close must therefore raise exact E of type `RuntimeError`, args `("search_capture_fixture_status_original_pending",)`, before provider/body release and before any finish task. It must NOT raise `search_capture_fixture_original_pending`, C (`_NoResources`), M (manager safety block), or a timeout.
+
+Fixed retained state for each row: capture `body_released=False`, `session_finished=False`, `finish_task=None`; database tasks `[]`; capture errors and database errors each `[E]` with the same exact object; no cleanup owner or cleanup settlement exists. Record remains `DECIDING`, not closing, plan/cleanup absent, exact lease and pending producer signal retained. Slot is not closing/retired/finish-attempted, no route-removal/finish permit; attempt, candidate, cursor and prior acknowledgment remain unchanged. Native manager retains exact admission, coordinator remains `ACTIVE` for the turn with the same TurnBinding and no operation drain, tracker fault remains None. This is a pre-finish ownership refusal, not a new cleanup coverage fault.
+
+Invoke actual database finalization outside the catch of E: it must raise that identical first E, not dispose the engine, close the factory, delete scratch files or release the process lease. No shutdown task is created. Keep exact roots, original inventories and E alive through normal exact-child exit/reap. No second capture close or new original close is required beyond existing body/finally calls.
+
+## Minimal body/evidence and fixture interface
+
+Factor the entire seven-variant body without changing assertions into `_run_policy_nonaffirmative_rollback_never_releases_on_escaped_error(database, route_clock, catalog, budget_evidence, monkeypatch, stage, *, capture_evidence=None)`. Default None preserves native sibling behavior. Passive additions only:
+
+1. At `_case` yield, before first body await, retain `case`.
+2. Immediately before the existing `await original.aclose()`, record `pre_reclose`: exact P/original/attempt/permit/candidate/settlement/prior acknowledgment/cursor plus native outcome value, writer-lock state and existing P notes. This observes the original incomplete/full-exit checkpoint without influencing it.
+3. After the final existing `assert case.releases == []`, retain `primary`, `owner`, `record`, `slot`, `route`, `permit`, `original`, `adapter_originals`, `owner_originals`, `attempt`, `candidate`, `settlement`, final native outcome, body cursor/phase and acknowledgment; set `body_complete=True` last. Preserve P's existing notes rather than replace/render private payloads.
+
+The shared seven-ID public test cannot retain unconditional database fixture parameters for only four child IDs. Proposed narrow solution: retain its existing `stage` parametrization/IDs, and use `async def test_...(tmp_path, stage, _policy_nonaffirmative_inputs)`. A new **synchronous local pytest fixture** `_policy_nonaffirmative_inputs(request, stage)` returns None for the four exact child stages; only for the three normal stages it resolves the five existing fixtures, in their original order, via `request.getfixturevalue`, returning the exact objects. This occurs during fixture setup, not inside a running async test. The public function invokes the exact child mapping for those four; otherwise awaits the private helper with the returned originals and default evidence. No fixture-root monkeypatch, replacement factory or copied binding. The fixture itself must not declare `database` as an unconditional dependency. ROOT must qualify this collection/setup topology on all seven IDs; do not silently expand all seven into child processes if dynamic async-fixture setup proves incompatible.
+
+## Passive close seam and inventory custody
+
+Each child uses the existing real database/FakeClock/catalog/budget-evidence/process-binding setup and exact-child launcher. It installs a scoped observer of `tests.fixtures.search_subject_capture.close_search_subject_capture`, saving the original callable. The observer accepts the same `(capture, *, record, primary=None)`, verifies exactly one selected call, `primary is None`, `body_complete`, and genuine capture/database/record/originals/subject correlation. Capture must already be in native global custody; never prepare another capture.
+
+Before calling the saved close once with identical arguments in the same body task, snapshot actual capture roots, lease/producer, status attempt/candidate/settlement/acknowledgment, native manager/coordinator/tracker/process binding, and the three separate adapter/owner/setup original lists. Assert list identity/multiplicity and disjoint custody, one adapter original, and genuine terminal outcomes (row-specific adapter state; no hard-coded invented owner/setup allocations). Record list tuples/outcome values and require unchanged objects/counts/native outcomes after refusal/finalizer. The snapshot introduces no new UoW or SQL read. Original `_accounting` already performs the required raw signed verification.
+
+Reuse unchanged `_observe_native_tasks` with a separate initially empty `native_evidence`; at this close seam set its `fixture` to the exact capture. Require empty manager/barrier/background/reconciliation/spawned observations after actual refusal, plus `capture.finish_task is None` and database tasks `[]`. Do not use `_check_background`, which expects an actual barrier. No wrapper around factories/providers/status outcomes or the route acknowledgment. No error is pre-appended: the genuine capture function appends E itself, then the observer lets it escape unchanged. Outer child assertion scope checks exact type/args/identity. Unexpected body/observer/native error fails the child; no broad error-class fallback.
+
+Unlike closed-owner's drain audit, this seam must not add C, create cleanup, acknowledge an original, signal quiescence, suspend body, call manager finish, seal a tracker drain or reset faults. Preserve closed-owner instrumentation and its pending cleanup future / `[C, M]` contract unchanged.
+
+## Source basis and finite gates
+
+Source basis: policy `_route_fault`, unchanged seven-ID body and `_case` finally; `_SqlSearchRoutePersistence.persist_issued` in `bootstrap/container.py:1767–1840` (real exit/close before native acknowledgment); `status_writes.py:1658–1743` (unresolved acknowledgment vs settled future), `:1394` (route authority rejection), `:1824` (bound-original pending predicate); native `AsyncUnitOfWork.aclose` (no handoff acknowledgment); capture `:304–376`; database finalizer's first-error refusal. The qualified start-UNKNOWN probe illustrates retained status custody, but its extra acknowledgment/read probes must NOT be copied into these affirmative-incomplete cases.
+
+1. ROOT obtains fresh unchanged four-ID baselines and saves raw terminal output plus hashes. Require completed original body/normal context exit and expected E. Earlier/different failure stops release for source review; historical counts do not satisfy this gate.
+2. After closed-owner source/runtime freeze, independently review this proposal, exact conditional fixture topology and beforeimages; only then explicitly release the two paths. No scope to route persistence, empty-route or entry-fault modules.
+3. Implement/freeze/review a representative pair `[unknown]` and `[committed_incomplete]` with strict evidence contracts before remaining pair activation, preserving unactivated cases' original behavior. The conditional fixture delegates all unactivated IDs to the unchanged private body. ROOT alone performs format/lint/import/runtime. Unexpected settlement/state never becomes an accepted alternate.
+4. After representative proof and review, activate `[unknown_incomplete]` and `[rollback_incomplete]`, freeze/review, then ROOT runs all seven sibling IDs plus closed-owner and the full policy module. Confirm stable final IDs and unchanged normal-control assertions. Only observed gates warrant passing claims; none supplies authenticated terminal-source/Gate B/D authority or cleanup success.

@@ -1,0 +1,38 @@
+[
+  {
+    "path": "apps/admin/src/app.tsx",
+    "sha256": "2e82ff754f249add4f620574113bdee00e281e26c93a7fc34e8c168ec45997f2"
+  },
+  {
+    "path": "apps/admin/src/app.test.tsx",
+    "sha256": "f126970f7d4e582e843fc17756bb1606b7691cdb89e48e9fa65df318f2458fee"
+  },
+  {
+    "path": "apps/admin/src/i18n.ts",
+    "sha256": "b3ce1a2222ceb011776ddd445cc06b168bab5424c8e11cbf6eaf167e21549d5e"
+  },
+  {
+    "path": "apps/admin/src/operational-status-cards.tsx",
+    "sha256": "0d5f26dba055d6f69daa698ff7f5f8da4e1e23d89dd09d727adcd78660fade68"
+  },
+  {
+    "path": "apps/admin/src/operational-status-cards.test.tsx",
+    "sha256": "37a2e51cc9b1cc1ede39a7254ce07304e5c3bdf3a24d59730afc9cd5d6494226"
+  },
+  {
+    "path": "tests/e2e/phase1-management.spec.ts",
+    "sha256": "23ceefb0704f01f85e5f8c69f008216c9cae9e80c5e3ba72018e6f5409f0ae45"
+  },
+  {
+    "path": "tests/e2e/privacy-access.spec.ts",
+    "sha256": "a31a5be237a9c3d24887e480cd0c9eac731ab2b92b2641ac2fbae8de22a79ea9"
+  },
+  {
+    "path": "tests/e2e/admin-a11y-localization.spec.ts",
+    "sha256": "d6284c5ef96e0b77c71b97af66e9f815eb5d601bbb1c2a6e25cd4e7e0c7398f4"
+  },
+  {
+    "path": "tests/e2e/admin-a11y-localization.spec.ts-snapshots/reference-owner-route-states-chromium-darwin.txt",
+    "sha256": "f8e0a93df96741a189db99519838d16b9357b508ec96983d4a3b4a751fe27405"
+  }
+]

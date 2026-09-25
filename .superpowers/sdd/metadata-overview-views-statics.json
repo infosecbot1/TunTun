@@ -1,0 +1,23 @@
+{
+  "ruff": {
+    "chunk_id": "31a2da",
+    "wall_time_seconds": 0.26144125,
+    "exit_code": 0,
+    "original_token_count": 5,
+    "output": "All checks passed!\n"
+  },
+  "format": {
+    "chunk_id": "0c425c",
+    "wall_time_seconds": 0.2877115,
+    "exit_code": 0,
+    "original_token_count": 7,
+    "output": "1 file already formatted\n"
+  },
+  "ast": {
+    "chunk_id": "ed228e",
+    "wall_time_seconds": 0.343705792,
+    "exit_code": 0,
+    "original_token_count": 286,
+    "output": "All18definitions/75literalcases; original30assertions retained (+2real commit/release asserts); every original import, decorator, SQL/raises/wait/cancel/gather oracle and _reader body retained; 12local patch scopes\n{'test_earliest_real_preparation_or_consent_boundary': 6, 'test_review_health_does_not_require_optional_grants': 1, 'test_signed_consent_states': 6, 'test_complete_applicability_and_inactive_total_without_decryption': 2, 'test_corruption_after_attention_is_not_hidden': 1, 'test_actual_authority_denies_before_overview': 6, 'test_exact_constructor_dependencies': 5, 'test_real_factory_identity_is_required': 1, 'test_original_context_is_not_replaced_by_mutated_request': 3, 'test_terminal_authorization_exact_result_and_factory': 3, 'test_real_terminal_authority_checks_current_sql': 3, 'test_source_inconsistency_fails_without_success': 4, 'test_rollback_cleanup_fault_never_returns_model': 2, 'test_invalid_context_precedes_sql': 5, 'test_assessment_scope_and_shape': 5, 'test_checks_after_awaited_boundaries': 15, 'test_clock_is_sampled_after_actual_lock_wait': 1, 'test_actual_worker_exit_finishes_before_publication': 6}\n"
+  }
+}

@@ -1,0 +1,62 @@
+[
+  {
+    "path": "apps/core/src/tuntun_core/bootstrap/owner_offline_sources.py",
+    "sha256": "93e89982d0f00b594c6ef9b5a152663ed08b5acce88729f3f8e1e50676453f43"
+  },
+  {
+    "path": "apps/core/src/tuntun_core/bootstrap/container.py",
+    "sha256": "27429ab69ef39cbbce0eafeb5134b6993e7d68cb8ac5d7047392c0f7edce6723"
+  },
+  {
+    "path": "apps/core/src/tuntun_core/bootstrap/owner_read_views.py",
+    "sha256": "6c71ad5284557ea63950d79bae8e7aad4873f8c10b576c5f93ba08977515e29e"
+  },
+  {
+    "path": "apps/core/src/tuntun_core/bootstrap/owner_mutations.py",
+    "sha256": "bb4e3d85d3497ddeb68918a709afd561f87d8ae9020c4e24349dbc5e1e4ea5fe"
+  },
+  {
+    "path": "tests/unit/api/test_owner_offline_sources.py",
+    "sha256": "00fdb32c5d96c5b0edfeeaa6ee4cc1ec921cceba8326dd6d2737751064543222"
+  },
+  {
+    "path": "tests/unit/api/test_owner_read_composition.py",
+    "sha256": "d07f72d428b02036f9efb3750600c5da4c80ea1b6e70fcbd5decb2a2f50691e8"
+  },
+  {
+    "path": "tests/unit/api/test_owner_profile_composition.py",
+    "sha256": "91923690e769b3add696d59e410eeba0805dce7e77c0c86d2c1afe5bae16e511"
+  },
+  {
+    "path": "tests/integration/api/test_guest_bootstrap.py",
+    "sha256": "83518827b71f00e4f749425c68440e4a5eac027878835c416a53169254d12586"
+  },
+  {
+    "path": "tests/integration/identity/test_production_container_wiring.py",
+    "sha256": "9e3c834b71a8c0be1aac69f8ee25077d882492bd97314b5c4de111b4c9967a76"
+  },
+  {
+    "path": "tests/integration/storage/test_owner_memory_mutations.py",
+    "sha256": "6035147e6214f64b8dd6433150f937cdcd40ffe5564c7920cca9bd18a87f8fc0"
+  },
+  {
+    "path": "tests/integration/storage/test_owner_profile_mutations.py",
+    "sha256": "c8e00b1f76d48464e0bb6177c4dece0ca8eaf78acc34884065f152aa3b7a3b62"
+  },
+  {
+    "path": "tests/integration/storage/test_owner_profile_results.py",
+    "sha256": "ec0afa76f99af053879a2423eb1143b43c4484252c36ebb5dbb0542d26389ef4"
+  },
+  {
+    "path": "tests/integration/storage/test_owner_read_runtime.py",
+    "sha256": "cf03bc1c5e92f6fa16164534eeab992f0284abed5668d5ae4bd3710ff9b909b3"
+  },
+  {
+    "path": "tests/integration/test_owner_provider_budget_http.py",
+    "sha256": "06e19b475a6dee04f90c3641b63fd8aee08b457a7295e5e3a08a7b3e304b663e"
+  },
+  {
+    "path": "tests/integration/test_owner_reachy_access_http.py",
+    "sha256": "ba81207f3d7cf31cfbd51bb37425e57090916328bfdbfb6b71c99f5bfc69406e"
+  }
+]

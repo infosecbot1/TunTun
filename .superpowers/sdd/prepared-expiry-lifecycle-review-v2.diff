@@ -1,0 +1,1407 @@
+# Task2 lifecycle fixed review package
+
+Working tree only at f779ee8; no commits. Includes approved lease-gate scope expansion.
+
+diff --git a/apps/core/src/tuntun_core/bootstrap/container.py b/apps/core/src/tuntun_core/bootstrap/container.py
+index 1c643f5..0696420 100644
+--- a/apps/core/src/tuntun_core/bootstrap/container.py
++++ b/apps/core/src/tuntun_core/bootstrap/container.py
+@@ -145,24 +145,28 @@ from tuntun_core.offline.local_asr import (
+     ModelRegistryPort,
+     VoskZipLocalAsrDecoder,
+ )
+ from tuntun_core.services.actions.parameter_binding import (
+     ActionBindingVerifier,
+     ActionParameterBindingVerifier,
+ )
+ from tuntun_core.services.audit.ledger import AsyncAuditLedger, AuditLedger
+ from tuntun_core.services.auth.local import (
+     ActionAuthoritySubjectRevocationHandler,
+     LocalAuthenticationService,
+ )
++from tuntun_core.services.auth.prepared_expiry import (
++    ExpiredPreparedMutationReconciler,
++    PreparedExpiryUnitOfWorkFactoryPort,
++)
+ from tuntun_core.services.budget.catalog import PriceCatalog
+ from tuntun_core.services.budget.evidence import BudgetEvidenceService
+ from tuntun_core.services.budget.guard import BudgetGuard
+ from tuntun_core.services.budget.reconciler import ExpiredBudgetReconciler
+ from tuntun_core.services.context_builder import ContextBuilder
+ from tuntun_core.services.data_lifecycle.recovery import (
+     DataLifecycleStartupReconciler,
+     KeychainRecoveryStager,
+     KeychainRestoreSwitcher,
+ )
+ from tuntun_core.services.identity.capability_state import (
+     CAPABILITY_FACADE_NAMES as _CAPABILITY_FACADE_NAMES,
+@@ -1319,88 +1323,181 @@ class PrivacyPostResponseProductionRuntime:
+     lifecycle: PrivacyPostResponseLifecycle
+ 
+ 
+ class _IdentityRuntimeTaskRegistry:
+     def __init__(self, observe_done: Callable[[asyncio.Task[None]], None]) -> None:
+         self._observe_done = observe_done
+         self._tasks: set[asyncio.Task[None]] = set()
+ 
+     def create_task(
+         self,
+         coroutine: Coroutine[object, object, None],
+     ) -> asyncio.Task[None]:
+-        task = asyncio.create_task(coroutine, name="subject-revocation-worker")
++        try:
++            task = asyncio.create_task(coroutine, name="identity-maintenance-worker")
++        except BaseException:
++            coroutine.close()
++            raise
+         self._tasks.add(task)
+         task.add_done_callback(self._discard_task)
+         task.add_done_callback(self._observe_done)
+         return task
+ 
+     def _discard_task(self, task: asyncio.Task[None]) -> None:
+         self._tasks.discard(task)
+ 
+     @property
+     def tasks(self) -> tuple[asyncio.Task[None], ...]:
+         return tuple(self._tasks)
+ 
+ 
++class _PreparedMutationReconcilerPort(Protocol):
++    async def drain_before_ready(self) -> None: ...
++
++    async def run_periodically(self, stop: asyncio.Event) -> None: ...
++
++
+ class Task1IdentityRuntimeSupervisor:
+-    """Production readiness boundary for Task 1 subject-authority revocation."""
++    """Own identity revocation and unexecuted owner-preparation expiry."""
+ 
+-    __slots__ = ("identity", "_readiness", "_stop", "_tasks", "_started", "_failure_code")
++    __slots__ = (
++        "identity",
++        "prepared_mutations",
++        "_readiness",
++        "_stop",
++        "_tasks",
++        "_started",
++        "_failure_code",
++        "_start_task",
++        "_cleanup_tasks",
++        "_prepared_task",
++    )
+ 
+-    def __init__(self, identity: Task1IdentityContainer) -> None:
++    def __init__(
++        self,
++        identity: Task1IdentityContainer,
++        *,
++        prepared_mutations: _PreparedMutationReconcilerPort,
++    ) -> None:
+         self.identity = identity
++        self.prepared_mutations = prepared_mutations
+         self._readiness = asyncio.Event()
+         self._stop = asyncio.Event()
+         self._tasks = _IdentityRuntimeTaskRegistry(self._observe_worker_done)
+         self._started = False
+         self._failure_code: str | None = "not_started"
++        self._start_task: asyncio.Task[Any] | None = None
++        self._cleanup_tasks: set[asyncio.Task[Any]] = set()
++        self._prepared_task: asyncio.Task[None] | None = None
+ 
+     async def start(self) -> None:
+-        if self._started or self._tasks.tasks:
++        if self._started or self._tasks.tasks or self._start_task or self._cleanup_tasks:
+             raise RuntimeError("identity_revocation_runtime_already_started")
++        self._start_task = asyncio.current_task()
++        try:
++            await self._start_owned()
++        finally:
++            self._start_task = None
++
++    async def _start_owned(self) -> None:
+         self._stop = asyncio.Event()
+         self._tasks = _IdentityRuntimeTaskRegistry(self._observe_worker_done)
+         self._failure_code = "starting"
+         try:
++            await self.prepared_mutations.drain_before_ready()
+             await start_identity_runtime(
+                 self.identity.post_commit_revocation_handlers,
+                 self.identity.revocation_worker,
+                 self._readiness,
+                 self._tasks,
+                 self._stop,
+                 search_route_revocation_worker=self.identity.search_route_revocation_worker,
+             )
++            self._prepared_task = self._tasks.create_task(
++                self.prepared_mutations.run_periodically(self._stop)
++            )
++            await asyncio.sleep(0)
++            if (
++                not self._readiness.is_set()
++                or not self._tasks.tasks
++                or self._failure_code != "starting"
++                or any(task.done() for task in self._tasks.tasks)
++            ):
++                raise RuntimeError("identity_revocation_runtime_unhealthy")
++        except asyncio.CancelledError as error:
++            await self._await_cleanup(self._cleanup_failed_start, cancellation=error)
++            raise
+         except RuntimeError:
+-            await self._cleanup_failed_start()
++            await self._await_cleanup(self._cleanup_failed_start)
+             raise
+         except BaseException as error:
+-            await self._cleanup_failed_start()
++            await self._await_cleanup(self._cleanup_failed_start)
++            if not isinstance(error, Exception):
++                raise
+             raise RuntimeError("identity_revocation_runtime_unhealthy") from error
+-        if not self._readiness.is_set() or not self._tasks.tasks:
+-            await self._cleanup_failed_start()
+-            raise RuntimeError("identity_revocation_runtime_unhealthy")
+         self._started = True
+         self._failure_code = None
+ 
+     async def _cleanup_failed_start(self) -> None:
+         self._readiness.clear()
+         self._stop.set()
+         self.identity.revocation_worker.offer_nowait()
+         self.identity.search_route_revocation_worker.offer_nowait()
+         try:
+             await self._cancel_workers()
+         finally:
+             await self.identity.uow_factory.aclose()
+ 
++    async def _await_cleanup(
++        self,
++        operation: Callable[[], Coroutine[Any, Any, None]],
++        *,
++        cancellation: asyncio.CancelledError | None = None,
++    ) -> None:
++        cleanup = StartupTurnRecovery._spawn_owned(operation, "identity-maintenance-cleanup")
++        self._cleanup_tasks.add(cleanup)
++        failure: BaseException | None = None
++        try:
++            while not cleanup.done():
++                try:
++                    await asyncio.shield(cleanup)
++                except asyncio.CancelledError as error:
++                    if cancellation is None:
++                        cancellation = error
++                except BaseException:
++                    break
++            try:
++                cleanup.result()
++            except BaseException as error:
++                failure = error
++        finally:
++            self._cleanup_tasks.discard(cleanup)
++        if cancellation is not None:
++            if failure is not None:
++                cancellation.add_note("identity_cleanup_failed")
++            raise cancellation from None
++        if failure is not None:
++            raise failure
++
++    async def stop_prepared_mutations(self) -> None:
++        """Quiesce expiry before lease release, retaining identity and shared storage."""
++        self._readiness.clear()
++        await self._await_cleanup(self._stop_prepared_mutations_owned)
++
++    async def _stop_prepared_mutations_owned(self) -> None:
++        task = self._prepared_task
++        if task is not None:
++            task.cancel()
++            await asyncio.gather(task, return_exceptions=True)
++
+     def _observe_worker_done(self, task: asyncio.Task[None]) -> None:
+         self._readiness.clear()
+         if self._stop.is_set():
+             return
+         try:
+             task.result()
+         except asyncio.CancelledError:
+             self._failure_code = "worker:unexpected_cancel"
+         except BaseException as error:
+             self._failure_code = f"worker:{type(error).__name__}"
+         else:
+             self._failure_code = "worker:unexpected_exit"
+@@ -1419,31 +1516,44 @@ class Task1IdentityRuntimeSupervisor:
+                 raise RuntimeError("identity_revocation_runtime_unhealthy")
+ 
+     async def _cancel_workers(self) -> None:
+         tasks = self._tasks.tasks
+         for task in tasks:
+             task.cancel()
+         if tasks:
+             await asyncio.gather(*tasks, return_exceptions=True)
+ 
+     async def stop(self, *, close_factory: bool = True) -> None:
+         self._readiness.clear()
+         self._stop.set()
++        caller = asyncio.current_task()
++        if caller is self._start_task:
++            raise RuntimeError("identity_revocation_runtime_stop_from_start")
++        await self._await_cleanup(lambda: self._stop_owned(close_factory, caller))
++
++    async def _stop_owned(self, close_factory: bool, caller: asyncio.Task[Any] | None) -> None:
+         self.identity.revocation_worker.offer_nowait()
+         self.identity.search_route_revocation_worker.offer_nowait()
+         primary: BaseException | None = None
++        starting = self._start_task
++        if starting is not None and starting is not caller:
++            starting.cancel()
++            result = (await asyncio.gather(starting, return_exceptions=True))[0]
++            if isinstance(result, BaseException) and not isinstance(result, asyncio.CancelledError):
++                primary = result
+         try:
+             await self._cancel_workers()
+         except BaseException as error:
+-            primary = error
++            if primary is None:
++                primary = error
+         if close_factory:
+             try:
+                 await self.identity.uow_factory.aclose()
+             except BaseException as error:
+                 if primary is None:
+                     primary = error
+         self._started = False
+         self._failure_code = "not_started"
+         if primary is not None:
+             raise primary
+ 
+ 
+@@ -1903,24 +2013,25 @@ class ProductionContainer:
+         "identity_lifecycle",
+         "privacy_post_response",
+         "controlled_search",
+         "action_memory",
+         "timer_runtime",
+         "timer_lifecycle",
+         "operational_views",
+         "resilience",
+         "readiness_dependencies",
+         "simulated_guest_app",
+         "_provider_secret_provider",
+         "_runtime_provider_identities",
++        "_start_claimed",
+     )
+ 
+     def __init__(
+         self,
+         *,
+         core: CoreContainer,
+         core_process_lease: CoreProcessLease,
+         budget_reconciler: ExpiredBudgetReconciler,
+         startup_turn_recovery: StartupTurnRecovery,
+         budget_lifecycle: BudgetReconciliationSupervisor,
+         turn_coordinator: TurnCoordinator | None = None,
+         session_manager: SessionManager | None = None,
+@@ -1966,24 +2077,25 @@ class ProductionContainer:
+         self.reachy_wss_server = reachy_wss_server
+         self.reachy_transport_lifecycle = reachy_transport_lifecycle
+         self.task1_identity = task1_identity
+         self.identity_lifecycle = identity_lifecycle
+         self.privacy_post_response = privacy_post_response
+         self.controlled_search = controlled_search
+         self.action_memory = action_memory
+         self.timer_runtime = timer_runtime
+         self.timer_lifecycle = timer_lifecycle
+         self.operational_views = operational_views
+         self._provider_secret_provider: SecretProvider | None = None
+         self._runtime_provider_identities: RuntimeProviderIdentityReader | None = None
++        self._start_claimed = False
+         core_resilience = getattr(core, "resilience", None)
+         if (
+             resilience is not None
+             and core_resilience is not None
+             and core_resilience is not resilience
+         ):
+             raise TypeError("production resilience composition mismatch")
+         self.resilience = resilience if resilience is not None else core_resilience
+         if (task1_identity is None) != (identity_lifecycle is None):
+             raise TypeError("production identity composition incomplete")
+         if identity_lifecycle is not None and identity_lifecycle.identity is not task1_identity:
+             raise TypeError("production identity lifecycle mismatch")
+@@ -2123,25 +2235,30 @@ class ProductionContainer:
+                 search_feature_state=task1_search_feature_state,
+                 action_authorities_installed=True,
+                 privacy_authority=privacy_authority,
+             )
+             action_memory = build_sqlcipher_action_memory_runtime(
+                 sqlcipher_uow_factory,
+                 clock,
+                 task1_keys,
+                 identity_services=task1_identity.identity_services,
+                 budget_evidence=budget_evidence,
+                 privacy_authority=privacy_authority,
+             )
+-            identity_lifecycle = Task1IdentityRuntimeSupervisor(task1_identity)
++            identity_lifecycle = Task1IdentityRuntimeSupervisor(
++                task1_identity,
++                prepared_mutations=ExpiredPreparedMutationReconciler(
++                    cast(PreparedExpiryUnitOfWorkFactoryPort, sqlcipher_uow_factory), clock
++                ),
++            )
+             timer_runtime = build_sqlcipher_timer_runtime(
+                 sqlcipher_uow_factory,
+                 clock,
+                 task1_keys,
+             )
+             timer_lifecycle = TimerRuntimeSupervisor(
+                 timer_runtime,
+                 clock,
+                 timer_prompt_player,
+                 tick_seconds=timer_tick_seconds,
+             )
+             runtime_provider_identities = _production_runtime_provider_identities()
+@@ -2254,24 +2371,25 @@ class ProductionContainer:
+                 clock,
+                 lease,
+                 data_lifecycle_reconciler=data_lifecycle_reconciler,
+             )
+             resilience = replace(
+                 resilience,
+                 restart_recovery=startup_recovery.restart_recovery,
+             )
+             core.resilience = resilience
+             lifecycle = BudgetReconciliationSupervisor(
+                 reconciler,
+                 startup_recovery,
++                before_lease_release=identity_lifecycle.stop_prepared_mutations,
+             )
+             privacy_post_response = cls._build_privacy_post_response_runtime(
+                 enabled=privacy_post_response_enabled,
+                 authority=privacy_authority,
+                 sqlcipher_uow_factory=sqlcipher_uow_factory,
+                 clock=clock,
+                 component_ports=privacy_component_ports,
+                 transport_reconciler=privacy_transport_reconciler,
+                 budget_reconciler=privacy_budget_reconciler,
+                 audit_appender=privacy_audit_appender,
+             )
+             turn_coordinator = TurnCoordinator(
+@@ -2773,30 +2891,41 @@ class ProductionContainer:
+         lifecycle = PrivacyPostResponseLifecycle(worker=worker)
+         return PrivacyPostResponseProductionRuntime(
+             authority=authority,
+             finish_registry=finish_registry,
+             job_repository=job_repository,
+             component_reconciler=component_reconciler,
+             worker=worker,
+             supervisor=supervisor,
+             lifecycle=lifecycle,
+         )
+ 
+     async def start(self) -> None:
++        # The process lease and shared storage belong to one lifetime startup.
++        # Reject duplicate/concurrent calls before they can enter owned cleanup.
++        if self._start_claimed:
++            raise RuntimeError("production_container_already_started")
++        self._start_claimed = True
+         identity_started = False
+         privacy_started = False
+         timer_started = False
+         foundation_started = False
+         if self.identity_lifecycle is not None:
+-            await self.identity_lifecycle.start()
++            try:
++                await self.identity_lifecycle.start()
++            except BaseException:
++                # The identity supervisor awaits its workers/storage cleanup before
++                # returning failure; no later runtime has started or accepted traffic.
++                self.core_process_lease.release_after_shutdown()
++                raise
+             identity_started = True
+         try:
+             if self.reachy_transport_lifecycle is not None:
+                 await self.reachy_transport_lifecycle.start()
+                 foundation_started = True
+             else:
+                 await self.budget_lifecycle.start()
+                 foundation_started = True
+             if self.privacy_post_response is not None:
+                 await self.privacy_post_response.lifecycle.start()
+                 privacy_started = True
+             if self.timer_lifecycle is not None:
+diff --git a/apps/core/src/tuntun_core/bootstrap/lifecycle.py b/apps/core/src/tuntun_core/bootstrap/lifecycle.py
+index f563344..6906d8d 100644
+--- a/apps/core/src/tuntun_core/bootstrap/lifecycle.py
++++ b/apps/core/src/tuntun_core/bootstrap/lifecycle.py
+@@ -296,27 +296,30 @@ class StartupTurnRecovery:
+     def require_ready(self) -> None:
+         if not self._ready or self._error_safe_latched:
+             raise RuntimeError("startup_turn_recovery_unhealthy")
+ 
+ 
+ class BudgetReconciliationSupervisor:
+     """One required worker; failure withdraws readiness until process restart."""
+ 
+     def __init__(
+         self,
+         reconciler: ExpiredBudgetReconciler,
+         startup_recovery: StartupTurnRecovery,
++        *,
++        before_lease_release: Callable[[], Coroutine[Any, Any, None]] | None = None,
+     ) -> None:
+         self.reconciler = reconciler
+         self.startup_recovery = startup_recovery
++        self._before_lease_release = before_lease_release
+         self._stop = asyncio.Event()
+         self._start_task: asyncio.Task[None] | None = None
+         self._worker: asyncio.Task[None] | None = None
+         self._ready = False
+         self._failure_code: str | None = "not_started"
+         self.worker_stopped = asyncio.Event()
+ 
+     async def _cancel_and_observe_start(
+         self,
+         skip_task: asyncio.Task[Any] | None = None,
+     ) -> BaseException | None:
+         start_task = self._start_task
+@@ -348,25 +351,30 @@ class BudgetReconciliationSupervisor:
+ 
+     def _prepare_shutdown_cleanup(self) -> None:
+         self._ready = False
+         self.startup_recovery.withdraw_readiness()
+         self._stop.set()
+ 
+     async def _cleanup_failed_start(self) -> None:
+         self._prepare_shutdown_cleanup()
+         try:
+             await self._cancel_and_observe_worker()
+             await self.startup_recovery.cancel_owned_startup_activity()
+         finally:
+-            self.startup_recovery.process_lease.release_after_shutdown()
++            await self._release_lease_after_shutdown()
++
++    async def _release_lease_after_shutdown(self) -> None:
++        if self._before_lease_release is not None:
++            await self._before_lease_release()
++        self.startup_recovery.process_lease.release_after_shutdown()
+ 
+     async def _cleanup_failed_start_uninterrupted(self) -> None:
+         self._prepare_shutdown_cleanup()
+         cleanup = cast(
+             asyncio.Task[None],
+             self.startup_recovery._spawn_owned(
+                 self._cleanup_failed_start,
+                 "budget-reconciliation-start-cleanup",
+             ),
+         )
+         while not cleanup.done():
+             try:
+@@ -495,25 +503,25 @@ class BudgetReconciliationSupervisor:
+                 primary = start_error
+             worker_error = await self._observe_worker_stop()
+             if worker_error is not None and primary is None:
+                 primary = worker_error
+         except BaseException as error:
+             primary = error
+         try:
+             await self.startup_recovery.cancel_owned_startup_activity()
+         except BaseException as error:
+             if primary is None:
+                 primary = error
+         finally:
+-            self.startup_recovery.process_lease.release_after_shutdown()
++            await self._release_lease_after_shutdown()
+         return primary
+ 
+     async def _stop_cleanup_uninterrupted(
+         self,
+         caller_task: asyncio.Task[Any] | None,
+     ) -> BaseException | None:
+         cleanup = cast(
+             asyncio.Task[BaseException | None],
+             self.startup_recovery._spawn_owned(
+                 lambda: self._stop_cleanup(caller_task),
+                 "budget-reconciliation-stop-cleanup",
+             ),
+@@ -746,57 +754,55 @@ class ProductionReachyLifecycle:
+ 
+     async def stop(self) -> None:
+         await self._stop(surface_stop_loop_failure=True)
+ 
+     async def _stop(self, *, surface_stop_loop_failure: bool) -> None:
+         async with self._state_lock:
+             if self._stopping:
+                 raise RuntimeError("reachy_production_lifecycle_stop_in_progress")
+             if (
+                 surface_stop_loop_failure
+                 and self._stop_loop_failure is not None
+                 and not self._started
+-                and (
+-                    not self._cleanup_pending
+-                    or self._stop_loop_failure_cleanup_complete
+-                )
++                and (not self._cleanup_pending or self._stop_loop_failure_cleanup_complete)
+             ):
+                 failure = self._stop_loop_failure
+                 self._stop_loop_failure = None
+                 self._stop_loop_failure_cleanup_complete = False
+                 self._cleanup_pending = False
+                 raise failure
+             self._stopping = True
+         async with self._stop_lock:
+             try:
+                 caller_task = asyncio.current_task()
+                 if self._start_task is caller_task:
+                     raise RuntimeError("reachy_production_lifecycle_stop_from_start_task")
+-                primary, cleanup_cancelled, cleanup_completed = (
+-                    await self._stop_cleanup_uninterrupted(
+-                        caller_task,
+-                        surface_stop_loop_failure=surface_stop_loop_failure,
+-                    )
++                (
++                    primary,
++                    cleanup_cancelled,
++                    cleanup_completed,
++                ) = await self._stop_cleanup_uninterrupted(
++                    caller_task,
++                    surface_stop_loop_failure=surface_stop_loop_failure,
+                 )
+                 stop_loop_failure_reported = (
+                     surface_stop_loop_failure
+                     and primary is not None
+                     and primary is self._stop_loop_failure
+                 )
+                 if cleanup_completed:
+                     async with self._state_lock:
+                         self._started = False
+                         self._cleanup_pending = (
+-                            not surface_stop_loop_failure
+-                            and self._stop_loop_failure is not None
++                            not surface_stop_loop_failure and self._stop_loop_failure is not None
+                         )
+                         self._stop_loop_failure_cleanup_complete = self._cleanup_pending
+                         if stop_loop_failure_reported:
+                             self._stop_loop_failure = None
+                             self._stop_loop_failure_cleanup_complete = False
+                 else:
+                     async with self._state_lock:
+                         self._cleanup_pending = True
+                 if cleanup_cancelled:
+                     _raise_stop_cancelled_after_cleanup(primary)
+                 if primary is not None:
+                     raise primary
+@@ -997,45 +1003,41 @@ class ProductionReachyLifecycle:
+         try:
+             primary = cleanup.result()
+         except BaseException as error:
+             primary = error
+         return primary, cancelled
+ 
+     async def _stop_cleanup(
+         self,
+         caller_task: asyncio.Task[Any] | None,
+         *,
+         surface_stop_loop_failure: bool,
+     ) -> tuple[BaseException | None, bool]:
+-        stop_loop_failure = (
+-            self._stop_loop_failure if surface_stop_loop_failure else None
+-        )
++        stop_loop_failure = self._stop_loop_failure if surface_stop_loop_failure else None
+         primary = await self._cancel_and_observe_start(caller_task)
+         if primary is None and stop_loop_failure is not None:
+             primary = stop_loop_failure
+         pre_authority_failed = False
+         for operation in (
+             self._begin_shutdown_drain,
+             self._disconnect_safety.close_media_stop_playback_motion_and_forget_turn,
+             self._wss_server.close,
+             self._cancel_stop_loop,
+         ):
+             cleanup_error = await _capture_async_cleanup_error(operation)
+             if cleanup_error is not None:
+                 if primary is None:
+                     primary = cleanup_error
+                 pre_authority_failed = True
+-        if pre_authority_failed or (
+-            primary is not None and primary is not stop_loop_failure
+-        ):
++        if pre_authority_failed or (primary is not None and primary is not stop_loop_failure):
+             return primary, False
+         cleanup_completed = True
+         for operation in (
+             self._current_session.withdraw_authority,
+             self._budget_lifecycle.stop,
+         ):
+             cleanup_error = await _capture_async_cleanup_error(operation)
+             if cleanup_error is not None:
+                 if primary is None:
+                     primary = cleanup_error
+                 cleanup_completed = False
+         return primary, cleanup_completed
+diff --git a/tests/integration/identity/test_production_container_wiring.py b/tests/integration/identity/test_production_container_wiring.py
+index 62f556b..271295b 100644
+--- a/tests/integration/identity/test_production_container_wiring.py
++++ b/tests/integration/identity/test_production_container_wiring.py
+@@ -1,15 +1,16 @@
+ # mypy: disable-error-code="no-untyped-def"
+ from __future__ import annotations
+ 
++import asyncio
+ import importlib
+ import inspect
+ import shutil
+ from datetime import UTC, datetime, timedelta
+ from pathlib import Path
+ from types import SimpleNamespace
+ from typing import cast
+ from uuid import UUID, uuid4
+ 
+ import pytest
+ import sqlalchemy as sa
+ import tuntun_core.bootstrap.container as container_module
+@@ -98,24 +99,30 @@ from tuntun_core.services.search.route_authorization import (
+     SearchActiveTaskRegistry,
+     SearchRouteRevocationOutbox,
+     SearchRouteRevocationWorker,
+ )
+ from tuntun_core.services.storage_time import utc_storage
+ from tuntun_core.services.timers.service import TimerService
+ from tuntun_core.workflows.conversation import ProviderEgressAuthorizer
+ from tuntun_testing.openai_runtime_identity import (
+     installed_test_production_openai_runtime_identity,
+ )
+ 
+ from tests.identity_support import StaticTask1IdentityKeyProvider, task1_test_identity_keys
++from tests.integration.storage.test_migrations import (
++    PROVIDER_CALL_SQL,
++    RESERVATION_SQL,
++    _valid_call,
++    _valid_reservation,
++)
+ 
+ PROJECT_ROOT = Path(__file__).parents[3]
+ PRODUCTION_ACTION_PROVIDER_NAMES = frozenset(
+     {
+         "backup.create",
+         "backup.recovery_key.create",
+         "backup.restore",
+         "backup.verify",
+         "memory.export",
+         "profile.delete",
+         "profile.export",
+         "timer.cancel",
+@@ -338,24 +345,42 @@ def _provider_defaults_path(tmp_path: Path) -> Path:
+ 
+ def _state_root(tmp_path: Path) -> Path:
+     path = tmp_path / f"production-state-{uuid4()}"
+     path.mkdir(mode=0o700)
+     path.chmod(0o700)
+     return path
+ 
+ 
+ def _application_paths(tmp_path: Path) -> ApplicationPaths:
+     return ApplicationPaths.create(tmp_path / f"production-app-{uuid4()}")
+ 
+ 
++@pytest.fixture
++def migrated_sqlcipher_engine(tmp_path: Path):
++    database_root = tmp_path / "production-wiring-database"
++    database_root.mkdir(mode=0o700)
++    database_root.chmod(0o700)
++    database_path = database_root / "core.db"
++    synthetic_key = bytes(range(32))
++    config = Config("apps/core/alembic.ini")
++    config.attributes["sqlcipher_path"] = database_path
++    config.attributes["sqlcipher_key"] = synthetic_key
++    command.upgrade(config, "head")
++    engine = create_sqlcipher_engine(database_path, synthetic_key)
++    try:
++        yield SimpleNamespace(engine=engine)
++    finally:
++        engine.dispose()
++
++
+ def _ensure_timer_schema(async_uow_factory: AsyncUnitOfWorkFactory) -> None:
+     engine = async_uow_factory._engine
+     with engine.begin() as connection:
+         if sa.inspect(connection).has_table("timers"):
+             return
+         migration = importlib.import_module("apps.core.migrations.versions.0006_timers")
+         context = MigrationContext.configure(connection)
+         migration.op = Operations(context)  # type: ignore[attr-defined]
+         migration.upgrade()
+ 
+ 
+ def _ensure_lifecycle_action_result_schema(
+@@ -631,24 +656,199 @@ async def test_production_container_builds_against_head_migrated_sqlcipher_datab
+             tmp_path=tmp_path,
+             async_uow_factory=async_uow_factory,
+             clock=clock,
+         )
+         assert production.task1_identity is not None
+     finally:
+         if production is not None:
+             production.core_process_lease.release_after_shutdown()
+         await async_uow_factory.aclose()
+         engine.dispose()
+ 
+ 
++@pytest.mark.asyncio
++async def test_production_expiry_start_failure_releases_lease_and_remains_unready(
++    migrated_sqlcipher_engine,
++    clock,
++    tmp_path: Path,
++) -> None:
++    factory = AsyncUnitOfWorkFactory(migrated_sqlcipher_engine.engine)
++    production = _build_production_container(
++        tmp_path=tmp_path, async_uow_factory=factory, clock=clock
++    )
++
++    class FailedExpiry:
++        async def drain_before_ready(self) -> None:
++            raise RuntimeError("prepared_mutation_expiry_conflict")
++
++        async def run_periodically(self, stop) -> None:
++            pytest.fail("failed startup must not run expiry worker")
++
++    try:
++        assert production.identity_lifecycle is not None
++        production.identity_lifecycle.prepared_mutations = FailedExpiry()
++        with pytest.raises(RuntimeError, match="prepared_mutation_expiry_conflict"):
++            await production.start()
++        with pytest.raises(RuntimeError, match="core_process_lease_not_held"):
++            production.core_process_lease.require_held()
++        with pytest.raises(RuntimeError, match="identity_revocation_runtime_unhealthy"):
++            production.identity_lifecycle.require_ready()
++    finally:
++        production.core_process_lease.release_after_shutdown()
++        await factory.aclose()
++
++
++@pytest.mark.asyncio
++@pytest.mark.parametrize("during_start", [False, True])
++async def test_rejected_production_start_preserves_existing_lease(
++    migrated_sqlcipher_engine, clock, tmp_path: Path, during_start: bool
++) -> None:
++    factory = AsyncUnitOfWorkFactory(migrated_sqlcipher_engine.engine)
++    production = _build_production_container(
++        tmp_path=tmp_path, async_uow_factory=factory, clock=clock
++    )
++    assert production.identity_lifecycle is not None
++    expiry = production.identity_lifecycle.prepared_mutations
++    entered = asyncio.Event()
++    release = asyncio.Event()
++
++    class PausedExpiry:
++        async def drain_before_ready(self) -> None:
++            entered.set()
++            await release.wait()
++            await expiry.drain_before_ready()
++
++        async def run_periodically(self, stop) -> None:
++            await expiry.run_periodically(stop)
++
++    production.identity_lifecycle.prepared_mutations = PausedExpiry()
++    if not during_start:
++        release.set()
++    starting = asyncio.create_task(production.start())
++    try:
++        await entered.wait()
++        if not during_start:
++            await starting
++        with pytest.raises(RuntimeError, match="already_started|start_in_progress"):
++            await production.start()
++        production.core_process_lease.require_held()
++        release.set()
++        await starting
++        for dependency in production.readiness_dependencies:
++            dependency.require_ready()
++    finally:
++        release.set()
++        await asyncio.gather(starting, return_exceptions=True)
++        await production.stop()
++        await factory.aclose()
++
++
++@pytest.mark.asyncio
++@pytest.mark.parametrize("fail_foundation_start", [False, True])
++async def test_production_expiry_worker_stops_before_foundation_releases_lease(
++    migrated_sqlcipher_engine, clock, tmp_path: Path, monkeypatch, fail_foundation_start: bool
++) -> None:
++    factory = AsyncUnitOfWorkFactory(migrated_sqlcipher_engine.engine)
++    production = _build_production_container(
++        tmp_path=tmp_path, async_uow_factory=factory, clock=clock
++    )
++    assert production.identity_lifecycle is not None
++    expiry = production.identity_lifecycle.prepared_mutations
++    events: list[str] = []
++    finished = asyncio.Event()
++
++    class ObservedExpiry:
++        async def drain_before_ready(self) -> None:
++            await expiry.drain_before_ready()
++
++        async def run_periodically(self, stop) -> None:
++            try:
++                await expiry.run_periodically(stop)
++            finally:
++                events.append("expiry:stop")
++                finished.set()
++
++    lease_type = type(production.core_process_lease)
++    original_release = lease_type.release_after_shutdown
++
++    def release_lease(lease) -> None:
++        if lease is production.core_process_lease:
++            assert finished.is_set(), "expiry still active at lease release"
++            assert not factory._closed, "foundation must retain shared storage"
++            events.append("lease:release")
++        original_release(lease)
++
++    production.identity_lifecycle.prepared_mutations = ObservedExpiry()
++    monkeypatch.setattr(lease_type, "release_after_shutdown", release_lease)
++    if fail_foundation_start:
++
++        async def fail_recovery() -> None:
++            raise RuntimeError("synthetic foundation startup failure")
++
++        monkeypatch.setattr(production.startup_turn_recovery, "recover_before_ready", fail_recovery)
++    try:
++        if fail_foundation_start:
++            with pytest.raises(RuntimeError, match="synthetic foundation startup failure"):
++                await production.start()
++        else:
++            await production.start()
++            await production.stop()
++        assert events == ["expiry:stop", "lease:release"]
++        if not fail_foundation_start:
++            assert factory._closed
++    finally:
++        original_release(production.core_process_lease)
++        await factory.aclose()
++
++
++@pytest.mark.asyncio
++@pytest.mark.parametrize("fail_foundation_start", [False, True])
++async def test_production_retains_lease_when_expiry_shutdown_gate_fails(
++    migrated_sqlcipher_engine, clock, tmp_path: Path, monkeypatch, fail_foundation_start: bool
++) -> None:
++    factory = AsyncUnitOfWorkFactory(migrated_sqlcipher_engine.engine)
++    production = _build_production_container(
++        tmp_path=tmp_path, async_uow_factory=factory, clock=clock
++    )
++    assert production.identity_lifecycle is not None
++
++    async def fail_expiry_stop(supervisor) -> None:
++        assert not factory._closed
++        raise RuntimeError("synthetic expiry shutdown failure")
++
++    async def fail_recovery() -> None:
++        raise RuntimeError("synthetic foundation startup failure")
++
++    monkeypatch.setattr(
++        type(production.identity_lifecycle), "_stop_prepared_mutations_owned", fail_expiry_stop
++    )
++    if fail_foundation_start:
++        monkeypatch.setattr(production.startup_turn_recovery, "recover_before_ready", fail_recovery)
++    try:
++        if not fail_foundation_start:
++            await production.start()
++        with pytest.raises(RuntimeError, match="synthetic expiry shutdown failure"):
++            if fail_foundation_start:
++                await production.start()
++            else:
++                await production.stop()
++        production.core_process_lease.require_held()
++        with pytest.raises(RuntimeError, match="runtime_unhealthy"):
++            production.identity_lifecycle.require_ready()
++    finally:
++        await production.identity_lifecycle.stop()
++        production.core_process_lease.release_after_shutdown()
++        await factory.aclose()
++
++
+ @pytest.mark.asyncio
+ async def test_production_container_starts_task1_runtime_and_drains_revocation_before_readiness(
+     migrated_sqlcipher_engine,
+     clock,
+     tmp_path: Path,
+ ) -> None:
+     async_uow_factory = AsyncUnitOfWorkFactory(migrated_sqlcipher_engine.engine)
+     event_id = uuid4()
+     subject_id = uuid4()
+     household_id = uuid4()
+     reachy = _ReachyStartupSafety()
+     with migrated_sqlcipher_engine.engine.begin() as connection:
+@@ -1279,24 +1479,39 @@ async def test_production_model_timer_proposal_executes_with_shared_parameter_ke
+                 "uncertainty_micros": 100_000,
+             }
+         )
+         keys = task1_test_identity_keys()
+         response_commitment = commit_private(
+             keys.receipt.root_key,
+             keys.receipt.key_id,
+             "provider.response.assistant-turn.v1",
+             canonical_bytes(turn),
+         )
+         receipt_service = production.action_memory.provider_response_receipts
+         receipt = receipt_service._build_receipt(route, response_commitment, now)
++        reservation = _valid_reservation(str(route.budget_reservation_id), str(route.attempt_id))
++        reservation["request_id"] = str(route.request_id)
++        provider_call = _valid_call(
++            reservation, identifier=str(uuid4()), authorization_id=str(route.authorization_id)
++        )
++        provider_call.update(
++            response_key=response_commitment.key_id,
++            response_hmac=response_commitment.value_b64,
++            outcome="succeeded",
++            phase="finished",
++            finished_at=utc_storage(now),
++        )
++        with migrated_sqlcipher_engine.engine.begin() as connection:
++            connection.exec_driver_sql(RESERVATION_SQL, reservation)
++            connection.exec_driver_sql(PROVIDER_CALL_SQL, provider_call)
+         async with async_uow_factory() as uow:
+             inserted = await uow.run_sync(
+                 lambda transaction: receipt_service._repository.insert_in_transaction(
+                     transaction,
+                     receipt,
+                 )
+             )
+             await uow.commit()
+         assert inserted is True
+ 
+         output = ValidatedAssistantOutput(
+             turn=turn,
+@@ -1348,56 +1563,62 @@ async def test_production_model_timer_proposal_executes_with_shared_parameter_ke
+ 
+ 
+ @pytest.mark.asyncio
+ async def test_production_build_fails_closed_before_timer_provider_without_prompt_player(
+     migrated_sqlcipher_engine,
+     clock,
+     tmp_path: Path,
+ ) -> None:
+     async_uow_factory = AsyncUnitOfWorkFactory(migrated_sqlcipher_engine.engine)
+     _ensure_timer_schema(async_uow_factory)
+     try:
+         application_paths = _application_paths(tmp_path)
+-        with installed_test_production_openai_runtime_identity(
+-            container_module,
+-            application_paths,
+-        ), pytest.raises(TypeError, match="timer_prompt_player_required"):
++        with (
++            installed_test_production_openai_runtime_identity(
++                container_module,
++                application_paths,
++            ),
++            pytest.raises(TypeError, match="timer_prompt_player_required"),
++        ):
+             ProductionContainer.build(
+                 reachy=_ReachyStartupSafety(),
+                 sqlcipher_uow_factory=async_uow_factory,
+                 timer_prompt_player=object(),
+                 task1_identity_key_provider=StaticTask1IdentityKeyProvider(),
+                 clock=clock,
+                 price_catalog=_price_catalog(),
+                 budget_evidence=_budget_evidence(clock),
+                 provider_defaults_path=_provider_defaults_path(tmp_path),
+             )
+     finally:
+         await async_uow_factory.aclose()
+ 
+ 
+ @pytest.mark.asyncio
+ async def test_production_build_fails_closed_before_registration_when_timer_prompt_missing(
+     migrated_sqlcipher_engine,
+     clock,
+     tmp_path: Path,
+ ) -> None:
+     async_uow_factory = AsyncUnitOfWorkFactory(migrated_sqlcipher_engine.engine)
+     _ensure_timer_schema(async_uow_factory)
+     try:
+         application_paths = _application_paths(tmp_path)
+-        with installed_test_production_openai_runtime_identity(
+-            container_module,
+-            application_paths,
+-        ), pytest.raises(ValueError, match="offline prompt asset unknown"):
++        with (
++            installed_test_production_openai_runtime_identity(
++                container_module,
++                application_paths,
++            ),
++            pytest.raises(ValueError, match="offline prompt asset unknown"),
++        ):
+             ProductionContainer.build(
+                 reachy=_ReachyStartupSafety(),
+                 sqlcipher_uow_factory=async_uow_factory,
+                 timer_prompt_player=_MissingTimerPromptPlayer(),
+                 task1_identity_key_provider=StaticTask1IdentityKeyProvider(),
+                 clock=clock,
+                 price_catalog=_price_catalog(),
+                 budget_evidence=_budget_evidence(clock),
+                 provider_defaults_path=_provider_defaults_path(tmp_path),
+             )
+     finally:
+         await async_uow_factory.aclose()
+
+diff --git a/tests/unit/auth/test_prepared_expiry_lifecycle.py b/tests/unit/auth/test_prepared_expiry_lifecycle.py
+new file mode 100644
+index 0000000..54db533
+--- /dev/null
++++ b/tests/unit/auth/test_prepared_expiry_lifecycle.py
+@@ -0,0 +1,300 @@
++from __future__ import annotations
++
++import asyncio
++import inspect
++from types import SimpleNamespace
++from typing import Any
++
++import pytest
++from tuntun_core.bootstrap.container import Task1IdentityRuntimeSupervisor
++from tuntun_core.services.identity.subject_revocation_processor import POST_COMMIT_FAMILIES
++
++
++class Worker:
++    available = True
++
++    def __init__(self, events: list[str], name: str) -> None:
++        self.events, self.name = events, name
++        self.running = asyncio.Event()
++        self.finished = asyncio.Event()
++
++    async def recover_and_drain_before_ready(self) -> None:
++        self.events.append(f"{self.name}:drain")
++
++    async def run_periodically(self, stop: asyncio.Event, on_error: Any) -> None:
++        self.running.set()
++        try:
++            await stop.wait()
++        finally:
++            self.events.append(f"{self.name}:stop")
++            self.finished.set()
++
++    async def wait_running(self) -> None:
++        await self.running.wait()
++
++    def offer_nowait(self) -> None:
++        pass
++
++
++class Expiry:
++    def __init__(self, events: list[str]) -> None:
++        self.events = events
++        self.drain_entered = asyncio.Event()
++        self.drain_release = asyncio.Event()
++        self.drain_release.set()
++        self.running = asyncio.Event()
++        self.finished = asyncio.Event()
++        self.fail = asyncio.Event()
++        self.drain_error: BaseException | None = None
++        self.exit_immediately = False
++
++    async def drain_before_ready(self) -> None:
++        self.events.append("expiry:drain")
++        self.drain_entered.set()
++        await self.drain_release.wait()
++        if self.drain_error is not None:
++            raise self.drain_error
++
++    async def run_periodically(self, stop: asyncio.Event) -> None:
++        self.running.set()
++        try:
++            if not self.exit_immediately:
++                await self.fail.wait()
++                raise RuntimeError("cleanup unavailable")
++        finally:
++            self.events.append("expiry:stop")
++            self.finished.set()
++
++
++class Factory:
++    def __init__(self, events: list[str]) -> None:
++        self.events = events
++        self.closed = False
++        self.close_entered = asyncio.Event()
++        self.close_release = asyncio.Event()
++        self.close_release.set()
++        self.close_error: BaseException | None = None
++
++    async def aclose(self) -> None:
++        self.close_entered.set()
++        await self.close_release.wait()
++        if not self.closed:
++            self.events.append("storage:close")
++            self.closed = True
++        if self.close_error is not None:
++            raise self.close_error
++
++
++def runtime() -> tuple[Task1IdentityRuntimeSupervisor, Expiry, Any, list[str]]:
++    events: list[str] = []
++    identity = SimpleNamespace(
++        uow_factory=Factory(events),
++        revocation_worker=Worker(events, "subject"),
++        search_route_revocation_worker=Worker(events, "search"),
++        post_commit_revocation_handlers=dict.fromkeys(POST_COMMIT_FAMILIES, object()),
++    )
++    expiry = Expiry(events)
++    supervisor = Task1IdentityRuntimeSupervisor(identity, prepared_mutations=expiry)
++    return supervisor, expiry, identity, events
++
++
++@pytest.mark.asyncio
++async def test_expiry_drains_before_readiness_and_stops_before_storage_closes() -> None:
++    supervisor, expiry, identity, events = runtime()
++    expiry.drain_release.clear()
++    starting = asyncio.create_task(supervisor.start())
++    await expiry.drain_entered.wait()
++    with pytest.raises(RuntimeError, match="runtime_unhealthy"):
++        supervisor.require_ready()
++    assert not identity.revocation_worker.running.is_set()
++    expiry.drain_release.set()
++    await starting
++    supervisor.require_ready()
++    assert expiry.running.is_set()
++    assert events[:3] == ["expiry:drain", "subject:drain", "search:drain"]
++    await supervisor.stop()
++    assert expiry.finished.is_set()
++    assert identity.revocation_worker.finished.is_set()
++    assert identity.search_route_revocation_worker.finished.is_set()
++    assert events[-1] == "storage:close"
++    with pytest.raises(RuntimeError, match="runtime_unhealthy"):
++        supervisor.require_ready()
++
++
++@pytest.mark.asyncio
++async def test_expiry_failure_withdraws_runtime_readiness() -> None:
++    supervisor, expiry, _identity, _events = runtime()
++    await supervisor.start()
++    expiry.fail.set()
++    await expiry.finished.wait()
++    with pytest.raises(RuntimeError, match="runtime_unhealthy"):
++        supervisor.require_ready()
++    await supervisor.stop()
++
++
++@pytest.mark.asyncio
++async def test_expiry_drain_failure_never_starts_workers() -> None:
++    supervisor, expiry, identity, events = runtime()
++    expiry.drain_error = RuntimeError("prepared_mutation_expiry_conflict")
++    with pytest.raises(RuntimeError, match="prepared_mutation_expiry_conflict"):
++        await supervisor.start()
++    assert not identity.revocation_worker.running.is_set()
++    assert not expiry.running.is_set()
++    assert events == ["expiry:drain", "storage:close"]
++
++
++@pytest.mark.asyncio
++async def test_expiry_immediate_exit_fails_start_and_awaits_all_workers() -> None:
++    supervisor, expiry, identity, events = runtime()
++    expiry.exit_immediately = True
++    with pytest.raises(RuntimeError, match="runtime_unhealthy"):
++        await supervisor.start()
++    assert expiry.finished.is_set()
++    assert identity.revocation_worker.finished.is_set()
++    assert identity.search_route_revocation_worker.finished.is_set()
++    assert events[-1] == "storage:close"
++
++
++@pytest.mark.asyncio
++async def test_cancel_during_expiry_drain_preserves_cancellation_and_closes_storage() -> None:
++    supervisor, expiry, identity, _events = runtime()
++    expiry.drain_release.clear()
++    starting = asyncio.create_task(supervisor.start())
++    await expiry.drain_entered.wait()
++    starting.cancel()
++    with pytest.raises(asyncio.CancelledError):
++        await starting
++    assert identity.uow_factory.closed
++
++
++@pytest.mark.asyncio
++async def test_second_start_cannot_replace_registry_during_expiry_drain() -> None:
++    supervisor, expiry, _identity, _events = runtime()
++    expiry.drain_release.clear()
++    starting = asyncio.create_task(supervisor.start())
++    await expiry.drain_entered.wait()
++    try:
++        with pytest.raises(RuntimeError, match="already_started"):
++            await asyncio.wait_for(supervisor.start(), timeout=0.1)
++    finally:
++        starting.cancel()
++        await asyncio.gather(starting, return_exceptions=True)
++
++
++@pytest.mark.asyncio
++async def test_stop_cancels_inflight_expiry_drain_before_storage_close() -> None:
++    supervisor, expiry, identity, _events = runtime()
++    expiry.drain_release.clear()
++    starting = asyncio.create_task(supervisor.start())
++    await expiry.drain_entered.wait()
++    try:
++        await supervisor.stop()
++        assert starting.done()
++        with pytest.raises(asyncio.CancelledError):
++            await starting
++        assert identity.uow_factory.closed
++        assert not expiry.running.is_set()
++    finally:
++        starting.cancel()
++        await asyncio.gather(starting, return_exceptions=True)
++
++
++@pytest.mark.asyncio
++async def test_repeated_start_cancellation_cannot_abandon_storage_cleanup() -> None:
++    supervisor, expiry, identity, _events = runtime()
++    expiry.drain_release.clear()
++    identity.uow_factory.close_release.clear()
++    starting = asyncio.create_task(supervisor.start())
++    await expiry.drain_entered.wait()
++    starting.cancel()
++    await identity.uow_factory.close_entered.wait()
++    starting.cancel()
++    await asyncio.sleep(0)
++    identity.uow_factory.close_release.set()
++    with pytest.raises(asyncio.CancelledError):
++        await starting
++    assert identity.uow_factory.closed
++    assert not expiry.running.is_set()
++
++
++@pytest.mark.asyncio
++async def test_task_creation_failure_closes_unowned_expiry_coroutine(monkeypatch) -> None:
++    supervisor, expiry, identity, _events = runtime()
++    original = asyncio.create_task
++    rejected: list[Any] = []
++
++    def create(coroutine, *args, **kwargs):
++        if getattr(coroutine, "cr_code", None) is Expiry.run_periodically.__code__:
++            rejected.append(coroutine)
++            raise RuntimeError("cannot start expiry worker")
++        return original(coroutine, *args, **kwargs)
++
++    monkeypatch.setattr(asyncio, "create_task", create)
++    with pytest.raises(RuntimeError, match="cannot start expiry worker"):
++        await supervisor.start()
++    assert len(rejected) == 1
++    assert inspect.getcoroutinestate(rejected[0]) == inspect.CORO_CLOSED
++    assert not expiry.running.is_set()
++    assert identity.revocation_worker.finished.is_set()
++    assert identity.uow_factory.closed
++
++
++@pytest.mark.asyncio
++@pytest.mark.parametrize("repeat_cancel", [False, True])
++async def test_start_cancellation_remains_primary_when_storage_cleanup_fails(
++    repeat_cancel: bool,
++) -> None:
++    supervisor, expiry, identity, _events = runtime()
++    expiry.drain_release.clear()
++    identity.uow_factory.close_release.clear()
++    identity.uow_factory.close_error = RuntimeError("private cleanup detail")
++    starting = asyncio.create_task(supervisor.start())
++    await expiry.drain_entered.wait()
++    starting.cancel()
++    await identity.uow_factory.close_entered.wait()
++    if repeat_cancel:
++        starting.cancel()
++        await asyncio.sleep(0)
++    identity.uow_factory.close_release.set()
++    with pytest.raises(asyncio.CancelledError) as caught:
++        await starting
++    assert identity.uow_factory.closed
++    assert caught.value.__notes__ == ["identity_cleanup_failed"]
++    assert "private cleanup detail" not in str(caught.value.__notes__)
++
++
++@pytest.mark.asyncio
++async def test_stop_cancellation_remains_primary_when_storage_cleanup_fails() -> None:
++    supervisor, expiry, identity, _events = runtime()
++    await supervisor.start()
++    identity.uow_factory.close_release.clear()
++    identity.uow_factory.close_error = RuntimeError("private cleanup detail")
++    stopping = asyncio.create_task(supervisor.stop())
++    await identity.uow_factory.close_entered.wait()
++    stopping.cancel()
++    await asyncio.sleep(0)
++    stopping.cancel()
++    await asyncio.sleep(0)
++    identity.uow_factory.close_release.set()
++    with pytest.raises(asyncio.CancelledError) as caught:
++        await stopping
++    assert expiry.finished.is_set()
++    assert identity.uow_factory.closed
++    assert caught.value.__notes__ == ["identity_cleanup_failed"]
++
++
++@pytest.mark.asyncio
++async def test_staged_expiry_stop_awaits_worker_and_preserves_identity_and_storage() -> None:
++    supervisor, expiry, identity, events = runtime()
++    await supervisor.start()
++    try:
++        await supervisor.stop_prepared_mutations()
++        assert expiry.finished.is_set()
++        assert not identity.revocation_worker.finished.is_set()
++        assert not identity.search_route_revocation_worker.finished.is_set()
++        assert not identity.uow_factory.closed
++        with pytest.raises(RuntimeError, match="runtime_unhealthy"):
++            supervisor.require_ready()
++    finally:
++        await supervisor.stop()
++    assert events[-1] == "storage:close"
+
+diff --git a/tests/integration/storage/test_prepared_expiry_runtime.py b/tests/integration/storage/test_prepared_expiry_runtime.py
+new file mode 100644
+index 0000000..e4b971f
+--- /dev/null
++++ b/tests/integration/storage/test_prepared_expiry_runtime.py
+@@ -0,0 +1,49 @@
++from __future__ import annotations
++
++from datetime import timedelta
++from pathlib import Path
++
++import pytest
++from tuntun_core.adapters.sqlcipher.async_unit_of_work import AsyncUnitOfWorkFactory
++from tuntun_testing.fake_clock import FakeClock
++
++from tests.integration.identity.test_production_container_wiring import (
++    _build_production_container,
++)
++from tests.integration.storage.conftest import MigratedDatabase
++from tests.integration.storage.test_owner_action_sessions import _seed
++from tests.integration.storage.test_prepared_expiry import NOW, _insert_pair, _rows
++
++
++@pytest.mark.asyncio
++async def test_production_start_drains_real_expired_keys_before_readiness(
++    migrated_database: MigratedDatabase, tmp_path: Path
++) -> None:
++    _seed(migrated_database)
++    factory = AsyncUnitOfWorkFactory(migrated_database.engine)
++    production = _build_production_container(
++        tmp_path=tmp_path, async_uow_factory=factory, clock=FakeClock(NOW)
++    )
++    started = False
++    try:
++        _, expired = await _insert_pair(factory, sequence=101, expires_at=NOW)
++        _, active = await _insert_pair(
++            factory, sequence=102, expires_at=NOW + timedelta(seconds=1)
++        )
++        active_before = _rows(migrated_database, active.id)
++        assert _rows(migrated_database, expired.id)[0][1] != bytes(48)
++        await production.start()
++        started = True
++        for dependency in production.readiness_dependencies:
++            dependency.require_ready()
++        prepared, proposal = _rows(migrated_database, expired.id)
++        assert prepared[:2] == ("expired", bytes(48))
++        assert proposal[:2] == ("expired", bytes(48))
++        assert _rows(migrated_database, active.id) == active_before
++        production.core_process_lease.require_held()
++    finally:
++        if started:
++            await production.stop()
++        else:
++            production.core_process_lease.release_after_shutdown()
++        await factory.aclose()
+

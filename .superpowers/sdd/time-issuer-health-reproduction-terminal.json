@@ -1,0 +1,17 @@
+{
+  "launch": {
+    "cmd": ".venv/bin/python -m pytest -q .superpowers/sdd/test_time_issuer_health_reproduction.py --tb=short",
+    "chunk_id": "fe2709",
+    "wall_time_seconds": 1.001117542,
+    "session_id": 96882,
+    "original_token_count": 0,
+    "output": ""
+  },
+  "terminal": {
+    "chunk_id": "3a3bff",
+    "wall_time_seconds": 0.000007166,
+    "exit_code": 1,
+    "original_token_count": 314,
+    "output": "FF..                                                                     [100%]\n=================================== FAILURES ===================================\n_ test_no_proof_after_time_authority_changes_during_sequence_await[unhealthy] __\n.superpowers/sdd/test_time_issuer_health_reproduction.py:79: in test_no_proof_after_time_authority_changes_during_sequence_await\n    with pytest.raises(PermissionError):\n         ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^\nE   Failed: DID NOT RAISE <class 'PermissionError'>\n_ test_no_proof_after_time_authority_changes_during_sequence_await[generation_changed] _\n.superpowers/sdd/test_time_issuer_health_reproduction.py:79: in test_no_proof_after_time_authority_changes_during_sequence_await\n    with pytest.raises(PermissionError):\n         ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^\nE   Failed: DID NOT RAISE <class 'PermissionError'>\n=========================== short test summary info ============================\nFAILED .superpowers/sdd/test_time_issuer_health_reproduction.py::test_no_proof_after_time_authority_changes_during_sequence_await[unhealthy]\nFAILED .superpowers/sdd/test_time_issuer_health_reproduction.py::test_no_proof_after_time_authority_changes_during_sequence_await[generation_changed]\n2 failed, 2 passed in 0.74s\n"
+  }
+}

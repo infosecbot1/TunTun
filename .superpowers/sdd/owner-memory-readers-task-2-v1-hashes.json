@@ -1,0 +1,10 @@
+[
+  {
+    "path": "apps/core/src/tuntun_core/adapters/sqlcipher/owner_memory_tokens.py",
+    "sha256": "55fcff0a306daa789cafb2a8aa962623a635299241ef9807f4e2986dc608365d"
+  },
+  {
+    "path": "tests/unit/api/test_owner_memory_tokens.py",
+    "sha256": "b094dc6d925ddf7b41b8fd20b717468434b3de4f33377b65eaf611c9f476edff"
+  }
+]

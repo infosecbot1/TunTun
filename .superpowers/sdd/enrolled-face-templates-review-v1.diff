@@ -1,0 +1,2680 @@
+# Enrolled-face templates review v1
+
+Base and HEAD: f779ee813929fdcf142d4adc681d2704c83f3a09. No commits; scoped uncommitted changes only.
+Tracked codec/test/governance compare against pre-task snapshots at /private/tmp/tuntun-enrolled-before.eCAugp (preserves prior accepted liveness work). Identity repository was clean before its narrow amendment and compares against HEAD. New files compare against /dev/null. Includes the separately authored reader protocol tests.
+
+Final root verification:875 passed,1 pre-existing LangChain warning in60.77s; all9 scoped source/test/governance hashes unchanged across run. Ruff/format/compile8 Python files, strict mypy5 modules, tracked diff check pass. See implementer and protocol reports. This is prerequisite-only, not Task4/activation completion.
+
+Stat summary:
+apps/core/src/tuntun_core/adapters/identity/face_template_crypto.py: +56 -2
+tests/security/test_face_template_crypto.py: +128 -0
+docs/privacy/biometric-model-governance.md: +15 -2
+apps/core/src/tuntun_core/services/identity/enrolled_face_templates.py: +519 -0
+apps/core/src/tuntun_core/adapters/sqlcipher/enrolled_face_templates.py: +272 -0
+apps/core/src/tuntun_core/bootstrap/enrolled_face_templates.py: +39 -0
+tests/integration/storage/test_enrolled_face_templates.py: +768 -0
+tests/unit/identity/test_enrolled_face_template_reader.py: +425 -0
+apps/core/src/tuntun_core/adapters/sqlcipher/identity_repositories.py: +13 -7
+
+diff --git a/private/tmp/tuntun-enrolled-before.eCAugp/face_template_crypto.py b/apps/core/src/tuntun_core/adapters/identity/face_template_crypto.py
+index 90588cf..5910088 100644
+--- a/private/tmp/tuntun-enrolled-before.eCAugp/face_template_crypto.py
++++ b/apps/core/src/tuntun_core/adapters/identity/face_template_crypto.py
+@@ -1,37 +1,91 @@
+ from __future__ import annotations
+ 
++from collections.abc import Iterator
++from contextlib import AbstractContextManager, contextmanager
+ from uuid import UUID
+ 
+-from tuntun_core.adapters.sqlcipher.crypto import RecordCipher, RecordContext
+-from tuntun_core.services.identity.face_enrollment import FaceTemplateCiphertext
++from tuntun_core.adapters.sqlcipher.crypto import EncryptedRecord, RecordCipher, RecordContext
++from tuntun_core.services.identity.face_enrollment import MAX_TEMPLATE_BYTES, FaceTemplateCiphertext
+ 
+ 
+ class SqlCipherFaceTemplateCodec:
+     def __init__(self, cipher: RecordCipher) -> None:
+         self._cipher = cipher
+ 
+     def encrypt_face_template(
+         self,
+         plaintext: bytearray,
+         *,
+         household_id: UUID,
+         template_id: UUID,
+     ) -> FaceTemplateCiphertext:
+         if type(plaintext) is not bytearray:
+             raise TypeError("face_template_bytearray_required")
+         record = self._cipher.encrypt(
+             bytes(plaintext),
+             RecordContext(
+                 household_id=household_id,
+                 table="biometric_templates",
+                 row_id=template_id,
+                 purpose="face-template",
+                 schema_version="1.0",
+             ),
+         )
+         return FaceTemplateCiphertext(
+             ciphertext=record.ciphertext,
+             nonce_envelope=record.nonce + record.wrap_nonce,
+             wrapped_dek=record.wrapped_dek,
+             root_key_id=record.root_key_id,
+         )
++
++    def decrypted_face_template(
++        self,
++        encrypted: FaceTemplateCiphertext,
++        *,
++        household_id: UUID,
++        template_id: UUID,
++    ) -> AbstractContextManager[bytearray]:
++        if type(encrypted) is not FaceTemplateCiphertext:
++            raise TypeError("encrypted face template must be exact FaceTemplateCiphertext")
++        if type(household_id) is not UUID or type(template_id) is not UUID:
++            raise TypeError("face template context identifiers must be exact UUID values")
++        validated = FaceTemplateCiphertext(
++            ciphertext=encrypted.ciphertext,
++            nonce_envelope=encrypted.nonce_envelope,
++            wrapped_dek=encrypted.wrapped_dek,
++            root_key_id=encrypted.root_key_id,
++        )
++        return self._managed_decryption(validated, household_id, template_id)
++
++    @contextmanager
++    def _managed_decryption(
++        self,
++        encrypted: FaceTemplateCiphertext,
++        household_id: UUID,
++        template_id: UUID,
++    ) -> Iterator[bytearray]:
++        plaintext_bytes = self._cipher.decrypt(
++            EncryptedRecord(
++                ciphertext=encrypted.ciphertext,
++                nonce=encrypted.nonce_envelope[:12],
++                wrap_nonce=encrypted.nonce_envelope[12:],
++                wrapped_dek=encrypted.wrapped_dek,
++                root_key_id=encrypted.root_key_id,
++            ),
++            RecordContext(
++                household_id=household_id,
++                table="biometric_templates",
++                row_id=template_id,
++                purpose="face-template",
++                schema_version="1.0",
++            ),
++        )
++        if type(plaintext_bytes) is not bytes or not 0 < len(plaintext_bytes) <= MAX_TEMPLATE_BYTES:
++            plaintext_bytes = b""
++            raise ValueError("face_template_plaintext_invalid")
++        managed = bytearray(plaintext_bytes)
++        plaintext_bytes = b""
++        try:
++            yield managed
++        finally:
++            managed[:] = b"\x00" * len(managed)
+
+diff --git a/private/tmp/tuntun-enrolled-before.eCAugp/test_face_template_crypto.py b/tests/security/test_face_template_crypto.py
+index 962dcbc..619744e 100644
+--- a/private/tmp/tuntun-enrolled-before.eCAugp/test_face_template_crypto.py
++++ b/tests/security/test_face_template_crypto.py
+@@ -1,133 +1,261 @@
+ from __future__ import annotations
+ 
+ from datetime import UTC, datetime
+ from typing import Any, cast
+ from uuid import UUID, uuid4
+ 
+ import pytest
+ from cryptography.exceptions import InvalidTag
+ from tuntun_core.adapters.identity.face_template_crypto import SqlCipherFaceTemplateCodec
+ from tuntun_core.adapters.sqlcipher.crypto import EncryptedRecord, RecordCipher, RecordContext
+ from tuntun_core.adapters.sqlcipher.identity_repositories import SqlBiometricTemplateRepository
+ from tuntun_core.services.identity.face_enrollment import MAX_TEMPLATE_BYTES, FaceTemplateCiphertext
+ 
+ ROOT_KEY = b"r" * 32
+ HOUSEHOLD_ID = UUID("11111111-1111-4111-8111-111111111111")
+ SUBJECT_ID = UUID("22222222-2222-4222-8222-222222222222")
+ NOW = datetime(2026, 8, 27, 10, 0, tzinfo=UTC)
+ 
+ 
+ class ScriptedNonces:
+     def __init__(self) -> None:
+         self._values = [b"a" * 12, b"b" * 12]
+ 
+     def __call__(self) -> bytes:
+         return self._values.pop(0)
+ 
+ 
+ def test_face_template_codec_binds_biometric_record_context_to_template_id() -> None:
+     template_id = uuid4()
+     cipher = RecordCipher(ROOT_KEY, nonce_source=ScriptedNonces())
+     codec = SqlCipherFaceTemplateCodec(cipher)
+ 
+     encrypted = codec.encrypt_face_template(
+         bytearray(b"face-template-secret"),
+         household_id=HOUSEHOLD_ID,
+         template_id=template_id,
+     )
+     record = EncryptedRecord(
+         ciphertext=encrypted.ciphertext,
+         nonce=encrypted.nonce_envelope[:12],
+         wrap_nonce=encrypted.nonce_envelope[12:],
+         wrapped_dek=encrypted.wrapped_dek,
+         root_key_id=encrypted.root_key_id,
+     )
+ 
+     assert (
+         cipher.decrypt(
+             record,
+             RecordContext(
+                 household_id=HOUSEHOLD_ID,
+                 table="biometric_templates",
+                 row_id=template_id,
+                 purpose="face-template",
+                 schema_version="1.0",
+             ),
+         )
+         == b"face-template-secret"
+     )
+     with pytest.raises(InvalidTag):
+         cipher.decrypt(
+             record,
+             RecordContext(
+                 household_id=HOUSEHOLD_ID,
+                 table="biometric_templates",
+                 row_id=uuid4(),
+                 purpose="face-template",
+                 schema_version="1.0",
+             ),
+         )
+ 
+ 
++def test_face_template_codec_manages_plaintext_buffer_lifetime() -> None:
++    template_id = uuid4()
++    codec = SqlCipherFaceTemplateCodec(RecordCipher(ROOT_KEY))
++    plaintext = bytearray(b"face-template-secret")
++    encrypted = codec.encrypt_face_template(
++        plaintext,
++        household_id=HOUSEHOLD_ID,
++        template_id=template_id,
++    )
++
++    with codec.decrypted_face_template(
++        encrypted,
++        household_id=HOUSEHOLD_ID,
++        template_id=template_id,
++    ) as managed:
++        assert managed == plaintext
++        retained_after_success = managed
++    assert retained_after_success == bytearray(len(plaintext))
++
++    with (
++        pytest.raises(
++            RuntimeError,
++            match="synthetic matcher failure",
++        ),
++        codec.decrypted_face_template(
++            encrypted,
++            household_id=HOUSEHOLD_ID,
++            template_id=template_id,
++        ) as managed,
++    ):
++        retained_after_error = managed
++        raise RuntimeError("synthetic matcher failure")
++    assert retained_after_error == bytearray(len(plaintext))
++
++
++def test_face_template_codec_decryption_rejects_wrong_context_and_key() -> None:
++    template_id = uuid4()
++    codec = SqlCipherFaceTemplateCodec(RecordCipher(ROOT_KEY))
++    encrypted = codec.encrypt_face_template(
++        bytearray(b"face-template-secret"),
++        household_id=HOUSEHOLD_ID,
++        template_id=template_id,
++    )
++
++    with (
++        pytest.raises(InvalidTag),
++        codec.decrypted_face_template(
++            encrypted,
++            household_id=HOUSEHOLD_ID,
++            template_id=uuid4(),
++        ),
++    ):
++        raise AssertionError("wrong context must not yield plaintext")
++    with (
++        pytest.raises(
++            ValueError,
++            match="record root key id mismatch",
++        ),
++        SqlCipherFaceTemplateCodec(
++            RecordCipher(ROOT_KEY, root_key_id="replacement-root-v1")
++        ).decrypted_face_template(
++            encrypted,
++            household_id=HOUSEHOLD_ID,
++            template_id=template_id,
++        ),
++    ):
++        raise AssertionError("unknown root must not yield plaintext")
++    with pytest.raises(TypeError, match="exact UUID"):
++        codec.decrypted_face_template(
++            encrypted,
++            household_id=cast(Any, str(HOUSEHOLD_ID)),
++            template_id=template_id,
++        )
++
++
++def test_face_template_codec_revalidates_bypassed_envelope_before_decrypt() -> None:
++    class DecryptProbe:
++        def __init__(self) -> None:
++            self.called = False
++
++        def decrypt(self, record: object, context: object) -> bytes:
++            del record, context
++            self.called = True
++            raise AssertionError("invalid envelope reached record cipher")
++
++    probe = DecryptProbe()
++    codec = SqlCipherFaceTemplateCodec(cast(Any, probe))
++    bypassed = object.__new__(FaceTemplateCiphertext)
++    object.__setattr__(bypassed, "ciphertext", b"c" * (MAX_TEMPLATE_BYTES + 17))
++    object.__setattr__(bypassed, "nonce_envelope", (b"n" * 12) + (b"w" * 12))
++    object.__setattr__(bypassed, "wrapped_dek", b"d" * 48)
++    object.__setattr__(bypassed, "root_key_id", "records-v1")
++
++    with pytest.raises(ValueError, match="face_template_ciphertext_invalid"):
++        codec.decrypted_face_template(
++            bypassed,
++            household_id=HOUSEHOLD_ID,
++            template_id=uuid4(),
++        )
++    assert probe.called is False
++
++
++@pytest.mark.parametrize("plaintext", (b"", b"x" * (MAX_TEMPLATE_BYTES + 1)))
++def test_face_template_codec_rejects_plaintext_outside_matcher_bound(plaintext: bytes) -> None:
++    class PlaintextCipher:
++        def decrypt(self, record: object, context: object) -> bytes:
++            del record, context
++            return plaintext
++
++    codec = SqlCipherFaceTemplateCodec(cast(Any, PlaintextCipher()))
++    encrypted = FaceTemplateCiphertext(
++        ciphertext=b"c" * 17,
++        nonce_envelope=(b"n" * 12) + (b"w" * 12),
++        wrapped_dek=b"d" * 48,
++        root_key_id="records-v1",
++    )
++
++    with (
++        pytest.raises(ValueError, match="face_template_plaintext_invalid"),
++        codec.decrypted_face_template(
++            encrypted,
++            household_id=HOUSEHOLD_ID,
++            template_id=uuid4(),
++        ),
++    ):
++        raise AssertionError("out-of-bound plaintext must not be yielded")
++
++
+ @pytest.mark.parametrize(
+     "kwargs",
+     (
+         {"ciphertext": b""},
+         {"ciphertext": b"c" * 15},
+         {"ciphertext": b"c" * 16},
+         {"ciphertext": b"c" * (MAX_TEMPLATE_BYTES + 17)},
+         {"nonce_envelope": b"n" * 23},
+         {"nonce_envelope": (b"n" * 12) + (b"n" * 12)},
+         {"wrapped_dek": b"d" * 47},
+         {"root_key_id": ""},
+         {"root_key_id": "bad key id"},
+         {"root_key_id": "r" * 129},
+     ),
+ )
+ def test_face_template_ciphertext_rejects_malformed_envelopes(
+     kwargs: dict[str, object],
+ ) -> None:
+     fields: dict[str, object] = {
+         "ciphertext": b"c" * 17,
+         "nonce_envelope": (b"n" * 12) + (b"w" * 12),
+         "wrapped_dek": b"d" * 48,
+         "root_key_id": "records-v1",
+     }
+     fields.update(kwargs)
+ 
+     with pytest.raises(ValueError, match="face_template_ciphertext_invalid"):
+         FaceTemplateCiphertext(**fields)  # type: ignore[arg-type]
+ 
+ 
+ @pytest.mark.asyncio
+ async def test_sql_template_repository_revalidates_factory_bypassed_unbounded_dto() -> None:
+     class NoPersistenceUow:
+         def __init__(self) -> None:
+             self.run_sync_called = False
+ 
+         async def run_sync(self, callback: object) -> object:
+             del callback
+             self.run_sync_called = True
+             raise AssertionError("unbounded face template must fail before persistence")
+ 
+     uow = NoPersistenceUow()
+     repository = SqlBiometricTemplateRepository(cast(Any, uow), cast(Any, object()))
+     bypassed = object.__new__(FaceTemplateCiphertext)
+     object.__setattr__(bypassed, "ciphertext", b"c" * (MAX_TEMPLATE_BYTES + 17))
+     object.__setattr__(bypassed, "nonce_envelope", (b"n" * 12) + (b"w" * 12))
+     object.__setattr__(bypassed, "wrapped_dek", b"d" * 48)
+     object.__setattr__(bypassed, "root_key_id", "records-v1")
+ 
+     with pytest.raises(ValueError, match="face_template_ciphertext_invalid"):
+         await repository.write_preallocated_face_template(
+             template_id=uuid4(),
+             enrollment_session_id=uuid4(),
+             household_id=HOUSEHOLD_ID,
+             subject_id=SUBJECT_ID,
+             model_version="face-yunet-sface:synthetic-v1",
+             encrypted_template=bypassed,
+             consent_receipt_id=uuid4(),
+             now=NOW,
+         )
+ 
+     assert uow.run_sync_called is False
+
+diff --git a/private/tmp/tuntun-enrolled-before.eCAugp/biometric-model-governance.md b/docs/privacy/biometric-model-governance.md
+index 14cc2c6..b84fd0a 100644
+--- a/private/tmp/tuntun-enrolled-before.eCAugp/biometric-model-governance.md
++++ b/docs/privacy/biometric-model-governance.md
+@@ -1,26 +1,39 @@
+ # Biometric Model Governance
+ 
+ Phase 1 face personalization is offline-only and blocked for production until the owner
+ accepts complete model, calibration, and presentation-attack evidence.
+ 
+ The `face-yunet-sface` manifest entry records YuNet detector and SFace embedder
+ metadata without committing weights. It is not production-ready: redistribution is not
+ accepted, the runtime remains blocked, and activation requires an owner acceptance
+ record plus calibration evidence showing at least 500 held-out comparisons, zero false
+ personalizations, at least a 90 percent genuine completion rate for accepted-quality
+ samples, zero accepted printed/screen/injected-frame attacks, and no raw media in
+ durable evidence.
+ 
+ Face and voice evidence personalize only. They never authorize actions.
+ 
+ This slice does not activate production face liveness. An internal durable prerequisite
+ now stores restart-safe, single-use challenge state in the existing
+ `idempotency_receipts` boundary, derives purpose-separated HMAC-authenticated binding
+ scope, ordered steps, snapshots, and row envelopes, and appends controlled start and
+ consume audit receipts in the same SQLCipher transaction. It stores no raw binding,
+ observations, steps, frames, media, candidate templates, or unknown-person evidence.
+ 
+ Production activation remains `blocked_owner_acceptance`. This prerequisite does not
+ complete the governed model/calibration/presentation-attack evidence, physical
+-acceptance, enrolled-template reads, current-turn handoff, or active context-admission
+-work, and it grants no authorization authority to face evidence.
++acceptance, active enrolled-template matching, current-turn handoff, or active
++context-admission work, and it grants no authorization authority to face evidence.
++
++The enrolled-template read prerequisite now projects only encrypted, currently
++authorized face templates from the existing SQLCipher transaction boundary. Its
++snapshots last at most 10 seconds, are shortened by template or consent expiry, and
++must be revalidated without deadline renewal against the complete selected set,
++current HMAC-valid face consent, profile generation, and child guardian authority.
++Scoped decryption exposes plaintext only as an owned managed `bytearray`; that buffer
++is overwritten when its synchronous context exits, including exceptional exit. This
++is a bounded application-buffer lifetime guarantee, not universal memory
++zeroization—cryptographic libraries can create immutable or native temporaries. A
++future matcher must keep the context wholly inside its bounded worker execution; this
++prerequisite adds no plaintext persistence, export, logging, cache, or observer write
++path.
+
+diff --git a/apps/core/src/tuntun_core/services/identity/enrolled_face_templates.py b/apps/core/src/tuntun_core/services/identity/enrolled_face_templates.py
+new file mode 100644
+index 0000000..99315f0
+--- /dev/null
++++ b/apps/core/src/tuntun_core/services/identity/enrolled_face_templates.py
+@@ -0,0 +1,519 @@
++from __future__ import annotations
++
++from contextlib import AbstractAsyncContextManager
++from dataclasses import dataclass
++from datetime import UTC, datetime, timedelta
++from typing import Protocol
++from uuid import UUID
++
++from tuntun_core.domain.profile import (
++    ConsentPurpose,
++    ConsentReceipt,
++    Modality,
++    Profile,
++    ProfileClass,
++)
++from tuntun_core.services.identity.consent import ConsentDenied
++from tuntun_core.services.identity.face_enrollment import FaceTemplateCiphertext
++
++MAX_ENROLLED_FACE_TEMPLATES = 64
++SNAPSHOT_SECONDS = 10
++
++
++class EnrolledFaceTemplatesDenied(PermissionError):
++    pass
++
++
++class EnrolledFaceTemplateDataInvalid(ValueError):
++    pass
++
++
++@dataclass(frozen=True, slots=True)
++class EnrolledFaceTemplateProjection:
++    household_id: UUID
++    template_id: UUID
++    enrollment_session_id: UUID
++    subject_id: UUID
++    encrypted: FaceTemplateCiphertext
++    profile_version: int
++    profile_authority_generation: int
++    profile_class: ProfileClass
++    guardian_id: UUID | None
++    guardian_generation: int
++    template_consent_receipt_id: UUID
++    template_created_at: datetime
++    template_expires_at: datetime | None
++    enrollment_created_at: datetime
++    enrollment_closed_at: datetime
++    enrollment_state: str
++    enrollment_modality: Modality
++    enrollment_consent_receipt_id: UUID
++    enrollment_synthetic_template_id: UUID
++
++
++@dataclass(frozen=True, slots=True)
++class EnrolledFaceTemplate:
++    template_id: UUID
++    enrollment_session_id: UUID
++    subject_id: UUID
++    encrypted: FaceTemplateCiphertext
++    profile_version: int
++    profile_authority_generation: int
++    profile_class: ProfileClass
++    guardian_id: UUID | None
++    guardian_generation: int
++    consent: ConsentReceipt
++    template_created_at: datetime
++    template_expires_at: datetime | None
++    enrollment_created_at: datetime
++    enrollment_closed_at: datetime
++    enrollment_state: str
++    enrollment_modality: Modality
++    enrollment_consent_receipt_id: UUID
++    enrollment_synthetic_template_id: UUID
++
++
++@dataclass(frozen=True, slots=True)
++class EnrolledFaceTemplateSnapshot:
++    household_id: UUID
++    model_version: str
++    subject_id: UUID | None
++    observed_at: datetime
++    expires_at: datetime
++    templates: tuple[EnrolledFaceTemplate, ...]
++
++
++class EnrolledFaceTemplateRepositoryPort(Protocol):
++    async def list_for_scope(
++        self,
++        household_id: UUID,
++        model_version: str,
++        subject_id: UUID | None,
++        now: datetime,
++    ) -> tuple[EnrolledFaceTemplateProjection, ...]: ...
++
++
++class ProfileRepositoryPort(Protocol):
++    async def get_scoped(self, household_id: UUID, subject_id: UUID) -> Profile: ...
++
++    async def require_current_owner_guardian_generation(
++        self,
++        household_id: UUID,
++        guardian_id: UUID,
++        now: datetime,
++    ) -> int: ...
++
++
++class EnrolledFaceTemplateUnitOfWorkPort(Protocol):
++    enrolled_face_templates: EnrolledFaceTemplateRepositoryPort
++    profiles: ProfileRepositoryPort
++
++    async def rollback(self) -> None: ...
++
++
++class AsyncUnitOfWorkFactory(Protocol):
++    def __call__(self) -> AbstractAsyncContextManager[EnrolledFaceTemplateUnitOfWorkPort]: ...
++
++
++class ConsentReadPort(Protocol):
++    async def require_current_in_uow(
++        self,
++        uow: object,
++        subject_id: UUID,
++        purpose: ConsentPurpose,
++        now: datetime,
++    ) -> ConsentReceipt: ...
++
++
++class ClockPort(Protocol):
++    def now(self) -> datetime: ...
++
++
++class EnrolledFaceTemplateReader:
++    def __init__(
++        self,
++        async_uow_factory: AsyncUnitOfWorkFactory,
++        consents: ConsentReadPort,
++        clock: ClockPort,
++    ) -> None:
++        self._uow_factory = async_uow_factory
++        self._consents = consents
++        self._clock = clock
++
++    async def snapshot(
++        self,
++        *,
++        household_id: UUID,
++        model_version: str,
++        subject_id: UUID | None = None,
++    ) -> EnrolledFaceTemplateSnapshot:
++        _require_scope(household_id, model_version, subject_id)
++        async with self._uow_factory() as uow:
++            now = _trusted_now(self._clock)
++            templates = await self._authorized_templates(
++                uow,
++                household_id=household_id,
++                model_version=model_version,
++                subject_id=subject_id,
++                now=now,
++            )
++            await uow.rollback()
++        expiry_candidates = [now + timedelta(seconds=SNAPSHOT_SECONDS)]
++        for template in templates:
++            if template.template_expires_at is not None:
++                expiry_candidates.append(template.template_expires_at)
++            if template.consent.expires_at is not None:
++                expiry_candidates.append(template.consent.expires_at)
++        return EnrolledFaceTemplateSnapshot(
++            household_id=household_id,
++            model_version=model_version,
++            subject_id=subject_id,
++            observed_at=now,
++            expires_at=min(expiry_candidates),
++            templates=templates,
++        )
++
++    async def revalidate(
++        self,
++        snapshot: EnrolledFaceTemplateSnapshot,
++    ) -> EnrolledFaceTemplateSnapshot:
++        original = _validated_snapshot(snapshot)
++        async with self._uow_factory() as uow:
++            now = _trusted_now(self._clock)
++            if now < original.observed_at or now >= original.expires_at:
++                raise EnrolledFaceTemplatesDenied("enrolled_face_templates_snapshot_expired")
++            templates = await self._authorized_templates(
++                uow,
++                household_id=original.household_id,
++                model_version=original.model_version,
++                subject_id=original.subject_id,
++                now=now,
++            )
++            if templates != original.templates:
++                raise EnrolledFaceTemplatesDenied("enrolled_face_templates_changed")
++            await uow.rollback()
++        return original
++
++    async def _authorized_templates(
++        self,
++        uow: EnrolledFaceTemplateUnitOfWorkPort,
++        *,
++        household_id: UUID,
++        model_version: str,
++        subject_id: UUID | None,
++        now: datetime,
++    ) -> tuple[EnrolledFaceTemplate, ...]:
++        try:
++            projections = await uow.enrolled_face_templates.list_for_scope(
++                household_id,
++                model_version,
++                subject_id,
++                now,
++            )
++            if len(projections) > MAX_ENROLLED_FACE_TEMPLATES:
++                raise EnrolledFaceTemplatesDenied("enrolled_face_templates_limit_exceeded")
++            authorized: list[EnrolledFaceTemplate] = []
++            profiles: dict[UUID, Profile] = {}
++            receipts: dict[UUID, ConsentReceipt] = {}
++            for projection in projections:
++                if type(projection) is not EnrolledFaceTemplateProjection:
++                    raise EnrolledFaceTemplatesDenied("enrolled_face_templates_projection_invalid")
++                profile = profiles.get(projection.subject_id)
++                if profile is None:
++                    try:
++                        profile = await uow.profiles.get_scoped(
++                            household_id,
++                            projection.subject_id,
++                        )
++                    except KeyError as exc:
++                        raise EnrolledFaceTemplatesDenied(
++                            "enrolled_face_templates_profile_invalid"
++                        ) from exc
++                    if type(profile) is not Profile:
++                        raise EnrolledFaceTemplatesDenied("enrolled_face_templates_profile_invalid")
++                    profiles[projection.subject_id] = profile
++                receipt = receipts.get(projection.subject_id)
++                if receipt is None:
++                    try:
++                        receipt = await self._consents.require_current_in_uow(
++                            uow,
++                            projection.subject_id,
++                            ConsentPurpose.FACE,
++                            now,
++                        )
++                    except ConsentDenied as exc:
++                        raise EnrolledFaceTemplatesDenied(
++                            "enrolled_face_templates_consent_invalid"
++                        ) from exc
++                    if type(receipt) is not ConsentReceipt:
++                        raise EnrolledFaceTemplatesDenied("enrolled_face_templates_consent_invalid")
++                    receipts[projection.subject_id] = receipt
++                _require_authorization(projection, profile, receipt, now)
++                if projection.profile_class in {ProfileClass.K2, ProfileClass.N1}:
++                    guardian_id = projection.guardian_id
++                    if guardian_id is None:
++                        raise EnrolledFaceTemplatesDenied(
++                            "enrolled_face_templates_guardian_changed"
++                        )
++                    try:
++                        generation = await uow.profiles.require_current_owner_guardian_generation(
++                            household_id,
++                            guardian_id,
++                            now,
++                        )
++                    except PermissionError as exc:
++                        raise EnrolledFaceTemplatesDenied(
++                            "enrolled_face_templates_guardian_changed"
++                        ) from exc
++                    if generation != projection.guardian_generation:
++                        raise EnrolledFaceTemplatesDenied(
++                            "enrolled_face_templates_guardian_changed"
++                        )
++                authorized.append(_authorized_template(projection, receipt))
++        except EnrolledFaceTemplateDataInvalid as exc:
++            raise EnrolledFaceTemplatesDenied("enrolled_face_templates_data_invalid") from exc
++        result = tuple(authorized)
++        if len({item.template_id for item in result}) != len(result):
++            raise EnrolledFaceTemplatesDenied("enrolled_face_templates_duplicate")
++        if result != tuple(sorted(result, key=lambda item: item.template_id.int)):
++            raise EnrolledFaceTemplatesDenied("enrolled_face_templates_order_invalid")
++        return result
++
++
++def _require_scope(
++    household_id: object,
++    model_version: object,
++    subject_id: object,
++) -> None:
++    if type(household_id) is not UUID:
++        raise EnrolledFaceTemplatesDenied("enrolled_face_templates_scope_invalid")
++    if type(subject_id) is not UUID and subject_id is not None:
++        raise EnrolledFaceTemplatesDenied("enrolled_face_templates_scope_invalid")
++    if type(model_version) is not str or not 1 <= len(model_version) <= 128:
++        raise EnrolledFaceTemplatesDenied("enrolled_face_templates_model_invalid")
++
++
++def _trusted_now(clock: ClockPort) -> datetime:
++    now = clock.now()
++    if type(now) is not datetime or now.tzinfo is None or now.utcoffset() is None:
++        raise EnrolledFaceTemplatesDenied("enrolled_face_templates_time_invalid")
++    return now.astimezone(UTC)
++
++
++def _validated_snapshot(value: object) -> EnrolledFaceTemplateSnapshot:
++    if type(value) is not EnrolledFaceTemplateSnapshot:
++        raise EnrolledFaceTemplatesDenied("enrolled_face_templates_snapshot_invalid")
++    snapshot = value
++    try:
++        household_id = snapshot.household_id
++        model_version = snapshot.model_version
++        subject_id = snapshot.subject_id
++        observed_value = snapshot.observed_at
++        expires_value = snapshot.expires_at
++        template_values = snapshot.templates
++    except (AttributeError, TypeError) as exc:
++        raise EnrolledFaceTemplatesDenied("enrolled_face_templates_snapshot_invalid") from exc
++    _require_scope(household_id, model_version, subject_id)
++    observed_at = _exact_time(observed_value)
++    expires_at = _exact_time(expires_value)
++    if (
++        expires_at <= observed_at
++        or type(template_values) is not tuple
++        or any(type(item) is not EnrolledFaceTemplate for item in template_values)
++        or len(template_values) > MAX_ENROLLED_FACE_TEMPLATES
++    ):
++        raise EnrolledFaceTemplatesDenied("enrolled_face_templates_snapshot_invalid")
++    templates = tuple(_validated_template(item) for item in template_values)
++    if (
++        len({item.template_id for item in templates}) != len(templates)
++        or templates != tuple(sorted(templates, key=lambda item: item.template_id.int))
++        or any(item.consent.household_id != household_id for item in templates)
++        or (subject_id is not None and any(item.subject_id != subject_id for item in templates))
++        or any(
++            item.template_created_at > observed_at
++            or item.enrollment_closed_at > observed_at
++            or (item.template_expires_at is not None and item.template_expires_at <= observed_at)
++            or item.consent.created_at > observed_at
++            or (item.consent.expires_at is not None and item.consent.expires_at <= observed_at)
++            for item in templates
++        )
++    ):
++        raise EnrolledFaceTemplatesDenied("enrolled_face_templates_snapshot_invalid")
++    deadline_candidates = [observed_at + timedelta(seconds=SNAPSHOT_SECONDS)]
++    for item in templates:
++        if item.template_expires_at is not None:
++            deadline_candidates.append(item.template_expires_at)
++        if item.consent.expires_at is not None:
++            deadline_candidates.append(item.consent.expires_at)
++    if expires_at != min(deadline_candidates):
++        raise EnrolledFaceTemplatesDenied("enrolled_face_templates_snapshot_invalid")
++    return EnrolledFaceTemplateSnapshot(
++        household_id=household_id,
++        model_version=model_version,
++        subject_id=subject_id,
++        observed_at=observed_at,
++        expires_at=expires_at,
++        templates=templates,
++    )
++
++
++def _validated_template(value: EnrolledFaceTemplate) -> EnrolledFaceTemplate:
++    try:
++        if (
++            type(value.template_id) is not UUID
++            or type(value.enrollment_session_id) is not UUID
++            or type(value.subject_id) is not UUID
++            or type(value.encrypted) is not FaceTemplateCiphertext
++            or type(value.profile_version) is not int
++            or value.profile_version < 1
++            or type(value.profile_authority_generation) is not int
++            or value.profile_authority_generation < 1
++            or type(value.profile_class) is not ProfileClass
++            or type(value.guardian_id) is not UUID
++            and value.guardian_id is not None
++            or type(value.guardian_generation) is not int
++            or value.guardian_generation < 0
++            or type(value.enrollment_state) is not str
++            or value.enrollment_state != "approved"
++            or type(value.enrollment_modality) is not Modality
++            or value.enrollment_modality is not Modality.FACE
++            or type(value.enrollment_consent_receipt_id) is not UUID
++            or type(value.enrollment_synthetic_template_id) is not UUID
++            or type(value.consent) is not ConsentReceipt
++        ):
++            raise ValueError("enrolled face template fields invalid")
++        if value.profile_class in {ProfileClass.K2, ProfileClass.N1}:
++            if (
++                value.guardian_id is None
++                or value.guardian_generation < 1
++                or value.template_expires_at is None
++            ):
++                raise ValueError("enrolled child face template authority invalid")
++        elif (
++            value.profile_class not in {ProfileClass.OWNER, ProfileClass.ADULT}
++            or value.guardian_id is not None
++            or value.guardian_generation != 0
++        ):
++            raise ValueError("enrolled adult face template authority invalid")
++        encrypted = FaceTemplateCiphertext(
++            ciphertext=value.encrypted.ciphertext,
++            nonce_envelope=value.encrypted.nonce_envelope,
++            wrapped_dek=value.encrypted.wrapped_dek,
++            root_key_id=value.encrypted.root_key_id,
++        )
++        consent = ConsentReceipt(
++            id=value.consent.id,
++            household_id=value.consent.household_id,
++            subject_id=value.consent.subject_id,
++            actor_id=value.consent.actor_id,
++            guardian_id=value.consent.guardian_id,
++            guardian_generation=value.consent.guardian_generation,
++            purpose=value.consent.purpose,
++            granted=value.consent.granted,
++            policy_version=value.consent.policy_version,
++            disclosure_version=value.consent.disclosure_version,
++            commitment_key_id=value.consent.commitment_key_id,
++            receipt_hmac=value.consent.receipt_hmac,
++            created_at=value.consent.created_at,
++            expires_at=value.consent.expires_at,
++        )
++        template_created_at = _exact_time(value.template_created_at)
++        template_expires_at = (
++            None if value.template_expires_at is None else _exact_time(value.template_expires_at)
++        )
++        enrollment_created_at = _exact_time(value.enrollment_created_at)
++        enrollment_closed_at = _exact_time(value.enrollment_closed_at)
++        if (
++            value.template_id != value.enrollment_synthetic_template_id
++            or consent.id != value.enrollment_consent_receipt_id
++            or consent.subject_id != value.subject_id
++            or consent.purpose is not ConsentPurpose.FACE
++            or consent.granted is not True
++            or template_created_at > enrollment_closed_at
++            or enrollment_created_at > enrollment_closed_at
++        ):
++            raise ValueError("enrolled face template linkage invalid")
++        return EnrolledFaceTemplate(
++            template_id=value.template_id,
++            enrollment_session_id=value.enrollment_session_id,
++            subject_id=value.subject_id,
++            encrypted=encrypted,
++            profile_version=value.profile_version,
++            profile_authority_generation=value.profile_authority_generation,
++            profile_class=value.profile_class,
++            guardian_id=value.guardian_id,
++            guardian_generation=value.guardian_generation,
++            consent=consent,
++            template_created_at=template_created_at,
++            template_expires_at=template_expires_at,
++            enrollment_created_at=enrollment_created_at,
++            enrollment_closed_at=enrollment_closed_at,
++            enrollment_state=value.enrollment_state,
++            enrollment_modality=value.enrollment_modality,
++            enrollment_consent_receipt_id=value.enrollment_consent_receipt_id,
++            enrollment_synthetic_template_id=value.enrollment_synthetic_template_id,
++        )
++    except (AttributeError, TypeError, ValueError) as exc:
++        raise EnrolledFaceTemplatesDenied("enrolled_face_templates_snapshot_invalid") from exc
++
++
++def _require_authorization(
++    projection: EnrolledFaceTemplateProjection,
++    profile: Profile,
++    receipt: ConsentReceipt,
++    now: datetime,
++) -> None:
++    required = (
++        profile.id == projection.subject_id
++        and profile.household_id == projection.household_id
++        and profile.version == projection.profile_version
++        and profile.authority_generation == projection.profile_authority_generation
++        and profile.profile_class is projection.profile_class
++        and profile.guardian_id == projection.guardian_id
++        and profile.guardian_generation == projection.guardian_generation
++        and profile.active is True
++        and profile.revoked_at is None
++        and receipt.id == projection.template_consent_receipt_id
++        and receipt.id == projection.enrollment_consent_receipt_id
++        and receipt.household_id == projection.household_id
++        and receipt.subject_id == projection.subject_id
++        and receipt.purpose is ConsentPurpose.FACE
++        and receipt.granted is True
++        and receipt.created_at <= now
++        and (receipt.expires_at is None or receipt.expires_at > now)
++        and receipt.id in profile.current_consent_receipt_ids
++    )
++    if not required:
++        raise EnrolledFaceTemplatesDenied("enrolled_face_templates_authority_changed")
++
++
++def _authorized_template(
++    projection: EnrolledFaceTemplateProjection,
++    receipt: ConsentReceipt,
++) -> EnrolledFaceTemplate:
++    return EnrolledFaceTemplate(
++        template_id=projection.template_id,
++        enrollment_session_id=projection.enrollment_session_id,
++        subject_id=projection.subject_id,
++        encrypted=projection.encrypted,
++        profile_version=projection.profile_version,
++        profile_authority_generation=projection.profile_authority_generation,
++        profile_class=projection.profile_class,
++        guardian_id=projection.guardian_id,
++        guardian_generation=projection.guardian_generation,
++        consent=receipt,
++        template_created_at=projection.template_created_at,
++        template_expires_at=projection.template_expires_at,
++        enrollment_created_at=projection.enrollment_created_at,
++        enrollment_closed_at=projection.enrollment_closed_at,
++        enrollment_state=projection.enrollment_state,
++        enrollment_modality=projection.enrollment_modality,
++        enrollment_consent_receipt_id=projection.enrollment_consent_receipt_id,
++        enrollment_synthetic_template_id=projection.enrollment_synthetic_template_id,
++    )
++
++
++def _exact_time(value: object) -> datetime:
++    if type(value) is not datetime or value.tzinfo is None or value.utcoffset() is None:
++        raise EnrolledFaceTemplatesDenied("enrolled_face_templates_snapshot_invalid")
++    return value.astimezone(UTC)
+
+diff --git a/apps/core/src/tuntun_core/adapters/sqlcipher/enrolled_face_templates.py b/apps/core/src/tuntun_core/adapters/sqlcipher/enrolled_face_templates.py
+new file mode 100644
+index 0000000..e0e5605
+--- /dev/null
++++ b/apps/core/src/tuntun_core/adapters/sqlcipher/enrolled_face_templates.py
+@@ -0,0 +1,272 @@
++from __future__ import annotations
++
++from collections.abc import Mapping
++from datetime import datetime
++from typing import cast
++from uuid import UUID
++
++from tuntun_core.domain.profile import Modality, ProfileClass
++from tuntun_core.services.identity.enrolled_face_templates import (
++    MAX_ENROLLED_FACE_TEMPLATES,
++    EnrolledFaceTemplateDataInvalid,
++    EnrolledFaceTemplateProjection,
++    EnrolledFaceTemplatesDenied,
++)
++from tuntun_core.services.identity.face_enrollment import FaceTemplateCiphertext
++from tuntun_core.services.storage_time import parse_utc_storage, utc_storage
++from tuntun_core.services.transactions.protocols import (
++    AsyncUnitOfWorkProtocol,
++    UnitOfWorkProtocol,
++)
++
++_SELECT = """
++SELECT
++  subject.household_id,
++  template.id,
++  template.enrollment_session_id,
++  template.subject_id,
++  CASE WHEN typeof(template.ciphertext)='blob'
++             AND length(template.ciphertext) BETWEEN 17 AND 65552
++       THEN template.ciphertext ELSE NULL END,
++  typeof(template.ciphertext), length(template.ciphertext),
++  CASE WHEN typeof(template.nonce)='blob' AND length(template.nonce)=24
++       THEN template.nonce ELSE NULL END,
++  typeof(template.nonce), length(template.nonce),
++  CASE WHEN typeof(template.wrapped_dek)='blob' AND length(template.wrapped_dek)=48
++       THEN template.wrapped_dek ELSE NULL END,
++  typeof(template.wrapped_dek), length(template.wrapped_dek),
++  CASE WHEN typeof(template.root_key_id)='text'
++             AND length(CAST(template.root_key_id AS BLOB)) BETWEEN 1 AND 128
++       THEN template.root_key_id ELSE NULL END,
++  typeof(template.root_key_id), length(CAST(template.root_key_id AS BLOB)),
++  subject.version, subject.authority_generation, subject.profile_class,
++  subject.guardian_id, subject.guardian_generation,
++  template.consent_receipt_id, template.created_at, template.expires_at,
++  enrollment.created_at, enrollment.closed_at, enrollment.state,
++  enrollment.modality, enrollment.consent_receipt_id,
++  enrollment.synthetic_template_id
++FROM biometric_templates AS template
++JOIN subjects AS subject ON subject.id=template.subject_id
++JOIN enrollment_sessions AS enrollment ON enrollment.id=template.enrollment_session_id
++WHERE subject.household_id=?
++  AND template.model_version=?
++  AND (? IS NULL OR template.subject_id=?)
++  AND template.modality='face'
++  AND template.revoked_at IS NULL
++  AND template.created_at<=?
++  AND (template.expires_at IS NULL OR template.expires_at>?)
++  AND enrollment.state='approved'
++  AND enrollment.modality='face'
++  AND enrollment.subject_id=template.subject_id
++  AND enrollment.consent_receipt_id=template.consent_receipt_id
++  AND enrollment.synthetic_template_id=template.id
++  AND enrollment.closed_at IS NOT NULL
++  AND enrollment.created_at<=enrollment.closed_at
++  AND enrollment.closed_at<=?
++  AND (
++    subject.profile_class NOT IN ('k2','n1')
++    OR (template.expires_at IS NOT NULL AND template.expires_at>?)
++  )
++ORDER BY template.id
++LIMIT 65
++"""
++ScalarRow = tuple[object, ...]
++
++
++class EnrolledFaceTemplateRepositoryFacadeFactory:
++    def bind(self, uow: object) -> SqlEnrolledFaceTemplateRepository:
++        if not callable(getattr(uow, "run_sync", None)):
++            raise TypeError("enrolled face templates require async unit of work")
++        return SqlEnrolledFaceTemplateRepository(cast(AsyncUnitOfWorkProtocol, uow))
++
++
++def enrolled_face_template_repository_facades() -> Mapping[
++    str, EnrolledFaceTemplateRepositoryFacadeFactory
++]:
++    return {"enrolled_face_templates": EnrolledFaceTemplateRepositoryFacadeFactory()}
++
++
++class SqlEnrolledFaceTemplateRepository:
++    def __init__(self, uow: AsyncUnitOfWorkProtocol) -> None:
++        self._uow = uow
++
++    async def list_for_scope(
++        self,
++        household_id: UUID,
++        model_version: str,
++        subject_id: UUID | None,
++        now: datetime,
++    ) -> tuple[EnrolledFaceTemplateProjection, ...]:
++        timestamp = utc_storage(now)
++        subject = None if subject_id is None else str(subject_id)
++        rows = await self._uow.run_sync(
++            lambda tx: _select_rows(
++                tx,
++                str(household_id),
++                model_version,
++                subject,
++                timestamp,
++            )
++        )
++        if len(rows) > MAX_ENROLLED_FACE_TEMPLATES:
++            raise EnrolledFaceTemplatesDenied("enrolled_face_templates_limit_exceeded")
++        try:
++            return tuple(_projection(row) for row in rows)
++        except (TypeError, ValueError) as exc:
++            raise EnrolledFaceTemplateDataInvalid(
++                "enrolled_face_template_selected_metadata_invalid"
++            ) from exc
++
++
++def _select_rows(
++    transaction: UnitOfWorkProtocol,
++    household_id: str,
++    model_version: str,
++    subject_id: str | None,
++    now: str,
++) -> tuple[ScalarRow, ...]:
++    rows = transaction.exec_driver_sql(
++        _SELECT,
++        (
++            household_id,
++            model_version,
++            subject_id,
++            subject_id,
++            now,
++            now,
++            now,
++            now,
++        ),
++    ).fetchall()
++    return tuple(tuple(row) for row in rows)
++
++
++def _projection(row: ScalarRow) -> EnrolledFaceTemplateProjection:
++    if len(row) != 30:
++        raise ValueError("enrolled_face_template_row_invalid")
++    _require_blob_metadata(row[4], row[5], row[6], minimum=17, maximum=65_552)
++    _require_blob_metadata(row[7], row[8], row[9], minimum=24, maximum=24)
++    _require_blob_metadata(row[10], row[11], row[12], minimum=48, maximum=48)
++    root_key_id = _exact_str(row[13], "root key id")
++    if row[14] != "text" or type(row[15]) is not int or not 1 <= row[15] <= 128:
++        raise ValueError("enrolled_face_template_root_key_invalid")
++    encrypted = FaceTemplateCiphertext(
++        ciphertext=cast(bytes, row[4]),
++        nonce_envelope=cast(bytes, row[7]),
++        wrapped_dek=cast(bytes, row[10]),
++        root_key_id=root_key_id,
++    )
++    profile_version = _positive_int(row[16], "profile version")
++    authority_generation = _positive_int(row[17], "profile authority generation")
++    try:
++        profile_class = ProfileClass(_exact_str(row[18], "profile class"))
++        modality = Modality(_exact_str(row[27], "enrollment modality"))
++    except ValueError as exc:
++        raise ValueError("enrolled_face_template_row_invalid") from exc
++    guardian_id = _optional_uuid(row[19], "guardian id")
++    guardian_generation = _nonnegative_int(row[20], "guardian generation")
++    if profile_class in {ProfileClass.K2, ProfileClass.N1}:
++        if guardian_id is None or guardian_generation < 1 or row[23] is None:
++            raise ValueError("enrolled_face_template_child_authority_invalid")
++    elif guardian_id is not None or guardian_generation != 0:
++        raise ValueError("enrolled_face_template_adult_authority_invalid")
++    template_id = _uuid(row[1], "template id")
++    enrollment_id = _uuid(row[2], "enrollment id")
++    subject_id = _uuid(row[3], "subject id")
++    template_consent_id = _uuid(row[21], "template consent id")
++    enrollment_consent_id = _uuid(row[28], "enrollment consent id")
++    synthetic_template_id = _uuid(row[29], "synthetic template id")
++    template_created_at = _time(row[22], "template created at")
++    template_expires_at = _optional_time(row[23], "template expires at")
++    enrollment_created_at = _time(row[24], "enrollment created at")
++    enrollment_closed_at = _time(row[25], "enrollment closed at")
++    enrollment_state = _exact_str(row[26], "enrollment state")
++    if (
++        enrollment_state != "approved"
++        or modality is not Modality.FACE
++        or template_consent_id != enrollment_consent_id
++        or template_id != synthetic_template_id
++        or template_created_at > enrollment_closed_at
++        or enrollment_created_at > enrollment_closed_at
++    ):
++        raise ValueError("enrolled_face_template_linkage_invalid")
++    return EnrolledFaceTemplateProjection(
++        household_id=_uuid(row[0], "household id"),
++        template_id=template_id,
++        enrollment_session_id=enrollment_id,
++        subject_id=subject_id,
++        encrypted=encrypted,
++        profile_version=profile_version,
++        profile_authority_generation=authority_generation,
++        profile_class=profile_class,
++        guardian_id=guardian_id,
++        guardian_generation=guardian_generation,
++        template_consent_receipt_id=template_consent_id,
++        template_created_at=template_created_at,
++        template_expires_at=template_expires_at,
++        enrollment_created_at=enrollment_created_at,
++        enrollment_closed_at=enrollment_closed_at,
++        enrollment_state=enrollment_state,
++        enrollment_modality=modality,
++        enrollment_consent_receipt_id=enrollment_consent_id,
++        enrollment_synthetic_template_id=synthetic_template_id,
++    )
++
++
++def _require_blob_metadata(
++    value: object,
++    storage_type: object,
++    length: object,
++    *,
++    minimum: int,
++    maximum: int,
++) -> None:
++    if (
++        type(value) is not bytes
++        or storage_type != "blob"
++        or type(length) is not int
++        or not minimum <= length <= maximum
++        or len(value) != length
++    ):
++        raise ValueError("enrolled_face_template_envelope_invalid")
++
++
++def _exact_str(value: object, label: str) -> str:
++    if type(value) is not str:
++        raise TypeError(f"enrolled face template {label} must be exact string")
++    return value
++
++
++def _uuid(value: object, label: str) -> UUID:
++    text = _exact_str(value, label)
++    try:
++        parsed = UUID(text)
++    except ValueError as exc:
++        raise ValueError(f"enrolled face template {label} invalid") from exc
++    if str(parsed) != text:
++        raise ValueError(f"enrolled face template {label} noncanonical")
++    return parsed
++
++
++def _optional_uuid(value: object, label: str) -> UUID | None:
++    return None if value is None else _uuid(value, label)
++
++
++def _time(value: object, label: str) -> datetime:
++    return parse_utc_storage(_exact_str(value, label))
++
++
++def _optional_time(value: object, label: str) -> datetime | None:
++    return None if value is None else _time(value, label)
++
++
++def _positive_int(value: object, label: str) -> int:
++    if type(value) is not int or value < 1:
++        raise ValueError(f"enrolled face template {label} invalid")
++    return value
++
++
++def _nonnegative_int(value: object, label: str) -> int:
++    if type(value) is not int or value < 0:
++        raise ValueError(f"enrolled face template {label} invalid")
++    return value
+
+diff --git a/apps/core/src/tuntun_core/bootstrap/enrolled_face_templates.py b/apps/core/src/tuntun_core/bootstrap/enrolled_face_templates.py
+new file mode 100644
+index 0000000..31b28aa
+--- /dev/null
++++ b/apps/core/src/tuntun_core/bootstrap/enrolled_face_templates.py
+@@ -0,0 +1,39 @@
++from __future__ import annotations
++
++from typing import cast
++
++from tuntun_core.adapters.sqlcipher.async_unit_of_work import AsyncUnitOfWorkFactory
++from tuntun_core.adapters.sqlcipher.enrolled_face_templates import (
++    enrolled_face_template_repository_facades,
++)
++from tuntun_core.services.identity.enrolled_face_templates import (
++    AsyncUnitOfWorkFactory as EnrolledFaceTemplateUnitOfWorkFactory,
++)
++from tuntun_core.services.identity.enrolled_face_templates import (
++    ClockPort,
++    ConsentReadPort,
++    EnrolledFaceTemplateReader,
++)
++
++
++def build_enrolled_face_template_reader(
++    *,
++    async_uow_factory: AsyncUnitOfWorkFactory,
++    consents: ConsentReadPort,
++    clock: ClockPort,
++) -> EnrolledFaceTemplateReader:
++    if type(async_uow_factory) is not AsyncUnitOfWorkFactory:
++        raise TypeError("enrolled face templates require application async unit-of-work factory")
++    facades = getattr(async_uow_factory, "_repository_facades", None)
++    if type(facades) is not dict or not {"profiles", "consent_receipts"} <= set(facades):
++        raise RuntimeError("enrolled face templates require identity repository facades")
++    if not callable(getattr(consents, "require_current_in_uow", None)):
++        raise TypeError("enrolled face templates require current consent service")
++    if not callable(getattr(clock, "now", None)):
++        raise TypeError("enrolled face templates require clock")
++    async_uow_factory.register_repository_facades(enrolled_face_template_repository_facades())
++    return EnrolledFaceTemplateReader(
++        cast(EnrolledFaceTemplateUnitOfWorkFactory, async_uow_factory),
++        consents,
++        clock,
++    )
+
+diff --git a/tests/integration/storage/test_enrolled_face_templates.py b/tests/integration/storage/test_enrolled_face_templates.py
+new file mode 100644
+index 0000000..d90fbf9
+--- /dev/null
++++ b/tests/integration/storage/test_enrolled_face_templates.py
+@@ -0,0 +1,768 @@
++from __future__ import annotations
++
++from collections.abc import AsyncIterator
++from contextlib import asynccontextmanager
++from dataclasses import dataclass, replace
++from datetime import timedelta
++from typing import cast
++from uuid import UUID, uuid4
++
++import pytest
++from tuntun_core.adapters.identity.face_template_crypto import SqlCipherFaceTemplateCodec
++from tuntun_core.adapters.sqlcipher.async_unit_of_work import AsyncUnitOfWorkFactory
++from tuntun_core.adapters.sqlcipher.crypto import RecordCipher
++from tuntun_core.adapters.sqlcipher.identity_repositories import _receipt_ids_blob
++from tuntun_core.bootstrap.container import (
++    Task1IdentityContainer,
++    build_task1_identity_container,
++    build_task1_sqlcipher_uow_factory,
++)
++from tuntun_core.bootstrap.enrolled_face_templates import build_enrolled_face_template_reader
++from tuntun_core.domain.profile import ConsentPurpose, ConsentReceipt
++from tuntun_core.services.identity.consent import _subject_consent_receipt_fields
++from tuntun_core.services.identity.enrolled_face_templates import (
++    EnrolledFaceTemplateReader,
++    EnrolledFaceTemplatesDenied,
++    EnrolledFaceTemplateSnapshot,
++)
++from tuntun_core.services.identity.face_enrollment import FaceTemplateCiphertext
++from tuntun_core.services.identity.runtime import HmacReceiptSigner, Task1IdentityKeyBundle
++from tuntun_core.services.storage_time import utc_storage
++from tuntun_core.services.transactions.identity_uow import IdentityUnitOfWork
++
++from tests.identity_support import task1_test_identity_keys
++from tests.integration.identity.test_enrollment_sql import (
++    _enrollment_request,
++    _owner_passkey_auth,
++    _seed_child_face_consent,
++)
++from tests.integration.storage.conftest import MigratedDatabase
++
++_MODEL_VERSION = "face-yunet-sface:synthetic-v1"
++
++
++@dataclass(slots=True)
++class EnrolledChild:
++    database: MigratedDatabase
++    clock: object
++    keys: Task1IdentityKeyBundle
++    household_id: UUID
++    owner_id: UUID
++    child_id: UUID
++    consent: ConsentReceipt
++    factory: AsyncUnitOfWorkFactory
++    container: Task1IdentityContainer
++    reader: EnrolledFaceTemplateReader
++    codec: SqlCipherFaceTemplateCodec
++    plaintext: bytearray
++    enrollment_id: UUID
++    template_id: UUID
++    encrypted: FaceTemplateCiphertext
++    snapshot: EnrolledFaceTemplateSnapshot
++
++
++@asynccontextmanager
++async def _enrolled_child(
++    database: MigratedDatabase,
++    clock: object,
++) -> AsyncIterator[EnrolledChild]:
++    keys = task1_test_identity_keys()
++    now = clock.now()  # type: ignore[attr-defined]
++    household_id, owner_id, child_id, consent = _seed_child_face_consent(
++        database.engine,
++        keys,
++        now,
++    )
++    factory = build_task1_sqlcipher_uow_factory(database.engine, clock, keys)  # type: ignore[arg-type]
++    container = build_task1_identity_container(factory, clock, keys)  # type: ignore[arg-type]
++    reader = build_enrolled_face_template_reader(
++        async_uow_factory=factory,
++        consents=container.identity_services.consents,
++        clock=clock,  # type: ignore[arg-type]
++    )
++    codec = SqlCipherFaceTemplateCodec(RecordCipher(b"f" * 32, root_key_id="face-template-test-v1"))
++    plaintext = bytearray(b"synthetic-face-template")
++    try:
++        command = _enrollment_request(keys, household_id, owner_id, child_id, consent.id)
++        session = await container.identity_services.enrollments.request(
++            command,
++            _owner_passkey_auth(owner_id, command.action_binding, now),
++        )
++        template_id = session.synthetic_template_id
++        assert template_id is not None
++        encrypted = codec.encrypt_face_template(
++            plaintext,
++            household_id=household_id,
++            template_id=template_id,
++        )
++        async with container.identity_services.enrollment_mutations.mutation_scope.open() as uow:
++            await container.identity_services.enrollments.begin_capture_in_uow(uow, session.id)
++            await container.identity_services.enrollments.mark_calibrating_in_uow(uow, session.id)
++            await uow.biometric_templates.write_preallocated_face_template(
++                template_id=template_id,
++                enrollment_session_id=session.id,
++                household_id=household_id,
++                subject_id=child_id,
++                model_version=_MODEL_VERSION,
++                encrypted_template=encrypted,
++                consent_receipt_id=consent.id,
++                now=now,
++            )
++            await container.identity_services.enrollments.complete_in_uow(
++                cast(IdentityUnitOfWork, uow),
++                session.id,
++                (template_id,),
++                consent,
++                now,
++            )
++            await uow.commit()
++        snapshot = await reader.snapshot(
++            household_id=household_id,
++            model_version=_MODEL_VERSION,
++        )
++        yield EnrolledChild(
++            database=database,
++            clock=clock,
++            keys=keys,
++            household_id=household_id,
++            owner_id=owner_id,
++            child_id=child_id,
++            consent=consent,
++            factory=factory,
++            container=container,
++            reader=reader,
++            codec=codec,
++            plaintext=plaintext,
++            enrollment_id=session.id,
++            template_id=template_id,
++            encrypted=encrypted,
++            snapshot=snapshot,
++        )
++    finally:
++        plaintext[:] = b"\x00" * len(plaintext)
++        await factory.aclose()
++
++
++def _counts(database: MigratedDatabase) -> tuple[int, ...]:
++    with database.engine.connect() as connection:
++        return tuple(
++            connection.exec_driver_sql(f"SELECT count(*) FROM {table}").scalar_one()
++            for table in (
++                "subjects",
++                "consent_receipts",
++                "enrollment_sessions",
++                "biometric_templates",
++                "audit_receipts",
++            )
++        )
++
++
++def _seed_adult_enrolled_templates(
++    database: MigratedDatabase,
++    keys: Task1IdentityKeyBundle,
++    codec: SqlCipherFaceTemplateCodec,
++    *,
++    household_id: UUID,
++    now,
++    count: int,
++    create_household: bool,
++) -> None:
++    signer = HmacReceiptSigner(keys.receipt.root_key, key_id=keys.receipt.key_id)
++    consent_expires_at = now + timedelta(days=1)
++    with database.engine.begin() as connection:
++        if create_household:
++            connection.exec_driver_sql(
++                "INSERT INTO households(id,display_label_ciphertext,timezone,created_at) "
++                "VALUES(?,?,?,?)",
++                (str(household_id), b"household-label", "Asia/Singapore", utc_storage(now)),
++            )
++        for _index in range(count):
++            subject_id, consent_id, enrollment_id, template_id = (
++                uuid4(),
++                uuid4(),
++                uuid4(),
++                uuid4(),
++            )
++            key_id, receipt_hmac = signer.sign_fields(
++                "subject_consent_receipt",
++                _subject_consent_receipt_fields(
++                    household_id=household_id,
++                    subject_id=subject_id,
++                    purpose=ConsentPurpose.FACE,
++                    actor_id=subject_id,
++                    guardian_id=None,
++                    guardian_generation=None,
++                    granted=True,
++                    policy_version="phase1-identity-test-v1",
++                    disclosure_version="phase1-biometric-disclosure-v1",
++                    created_at=now,
++                    expires_at=consent_expires_at,
++                ),
++            )
++            encrypted = codec.encrypt_face_template(
++                bytearray(b"small-synthetic-template"),
++                household_id=household_id,
++                template_id=template_id,
++            )
++            connection.exec_driver_sql(
++                "INSERT INTO subjects "
++                "(id,household_id,guardian_id,guardian_generation,profile_class,"
++                "encrypted_display_label,encrypted_persona_traits,current_consent_receipt_ids,"
++                "active,authority_generation,version,next_reenrollment_reminder_at,"
++                "created_at,updated_at,revoked_at) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,NULL)",
++                (
++                    str(subject_id),
++                    str(household_id),
++                    None,
++                    0,
++                    "adult",
++                    b"adult-label".ljust(28, b"."),
++                    None,
++                    _receipt_ids_blob((consent_id,)),
++                    1,
++                    1,
++                    1,
++                    None,
++                    utc_storage(now),
++                    utc_storage(now),
++                ),
++            )
++            connection.exec_driver_sql(
++                "INSERT INTO consent_receipts "
++                "(id,household_id,subject_id,actor_id,guardian_id,guardian_generation,"
++                "purpose,granted,policy_version,disclosure_version,commitment_key_id,"
++                "receipt_hmac,created_at,expires_at) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
++                (
++                    str(consent_id),
++                    str(household_id),
++                    str(subject_id),
++                    str(subject_id),
++                    None,
++                    None,
++                    "face",
++                    1,
++                    "phase1-identity-test-v1",
++                    "phase1-biometric-disclosure-v1",
++                    key_id,
++                    receipt_hmac,
++                    utc_storage(now),
++                    utc_storage(consent_expires_at),
++                ),
++            )
++            connection.exec_driver_sql(
++                "INSERT INTO enrollment_sessions "
++                "(id,subject_id,modality,state,auth_receipt_id,consent_receipt_id,"
++                "reenrollment_days,created_at,expires_at,closed_at,synthetic_template_id) "
++                "VALUES (?,?,?,?,?,?,?,?,?,?,?)",
++                (
++                    str(enrollment_id),
++                    str(subject_id),
++                    "face",
++                    "approved",
++                    str(uuid4()),
++                    str(consent_id),
++                    180,
++                    utc_storage(now),
++                    utc_storage(now + timedelta(minutes=5)),
++                    utc_storage(now),
++                    str(template_id),
++                ),
++            )
++            connection.exec_driver_sql(
++                "INSERT INTO biometric_templates "
++                "(id,enrollment_session_id,subject_id,modality,model_version,ciphertext,nonce,"
++                "wrapped_dek,root_key_id,consent_receipt_id,created_at,expires_at,revoked_at) "
++                "VALUES (?,?,?,?,?,?,?,?,?,?,?,?,NULL)",
++                (
++                    str(template_id),
++                    str(enrollment_id),
++                    str(subject_id),
++                    "face",
++                    _MODEL_VERSION,
++                    encrypted.ciphertext,
++                    encrypted.nonce_envelope,
++                    encrypted.wrapped_dek,
++                    encrypted.root_key_id,
++                    str(consent_id),
++                    utc_storage(now),
++                    None,
++                ),
++            )
++
++
++@pytest.mark.asyncio
++async def test_authorized_child_face_template_round_trips_on_real_sqlcipher(
++    migrated_database: MigratedDatabase,
++    clock,
++) -> None:
++    async with _enrolled_child(migrated_database, clock) as enrolled:
++        assert len(enrolled.snapshot.templates) == 1
++        selected = enrolled.snapshot.templates[0]
++        assert selected.template_id == enrolled.template_id
++        assert selected.encrypted == enrolled.encrypted
++        assert not hasattr(selected, "plaintext")
++        with enrolled.codec.decrypted_face_template(
++            selected.encrypted,
++            household_id=enrolled.household_id,
++            template_id=enrolled.template_id,
++        ) as managed:
++            assert managed == enrolled.plaintext
++            retained = managed
++        assert retained == bytearray(len(enrolled.plaintext))
++        assert await enrolled.reader.revalidate(enrolled.snapshot) == enrolled.snapshot
++
++
++@pytest.mark.asyncio
++async def test_reader_scope_filters_and_operations_do_not_write(
++    migrated_database: MigratedDatabase,
++    clock,
++) -> None:
++    async with _enrolled_child(migrated_database, clock) as enrolled:
++        before = _counts(migrated_database)
++        for household_id, subject_id, model_version in (
++            (uuid4(), None, _MODEL_VERSION),
++            (enrolled.household_id, uuid4(), _MODEL_VERSION),
++            (enrolled.household_id, None, "face-yunet-sface:other-v1"),
++        ):
++            result = await enrolled.reader.snapshot(
++                household_id=household_id,
++                subject_id=subject_id,
++                model_version=model_version,
++            )
++            assert result.templates == ()
++        assert await enrolled.reader.revalidate(enrolled.snapshot) == enrolled.snapshot
++        assert _counts(migrated_database) == before
++        assert not any(
++            hasattr(enrolled.reader, name) for name in ("insert", "update", "delete", "decrypt")
++        )
++        with migrated_database.engine.connect() as connection:
++            assert (
++                connection.exec_driver_sql("SELECT version_num FROM alembic_version").scalar_one()
++                == "0015_owner_action_sessions"
++            )
++
++
++@pytest.mark.asyncio
++@pytest.mark.parametrize("state", ("calibrating", "revoked", "expired"))
++async def test_unapproved_revoked_or_expired_template_is_not_eligible(
++    migrated_database: MigratedDatabase,
++    clock,
++    state: str,
++) -> None:
++    async with _enrolled_child(migrated_database, clock) as enrolled:
++        with migrated_database.engine.begin() as connection:
++            if state == "calibrating":
++                connection.exec_driver_sql(
++                    "UPDATE enrollment_sessions SET state='calibrating' WHERE id=?",
++                    (str(enrolled.enrollment_id),),
++                )
++            elif state == "revoked":
++                connection.exec_driver_sql(
++                    "UPDATE biometric_templates SET revoked_at=? WHERE id=?",
++                    (utc_storage(clock.now()), str(enrolled.template_id)),
++                )
++            else:
++                connection.exec_driver_sql(
++                    "UPDATE biometric_templates SET expires_at=? WHERE id=?",
++                    (utc_storage(clock.now()), str(enrolled.template_id)),
++                )
++        result = await enrolled.reader.snapshot(
++            household_id=enrolled.household_id,
++            model_version=_MODEL_VERSION,
++        )
++        assert result.templates == ()
++
++
++@pytest.mark.asyncio
++@pytest.mark.parametrize(
++    "authority_change",
++    ("bad_hmac", "revoked_consent", "missing_membership", "inactive", "revoked", "guardian"),
++)
++async def test_current_consent_profile_and_guardian_changes_deny(
++    migrated_database: MigratedDatabase,
++    clock,
++    authority_change: str,
++) -> None:
++    async with _enrolled_child(migrated_database, clock) as enrolled:
++        with migrated_database.engine.begin() as connection:
++            if authority_change == "bad_hmac":
++                connection.exec_driver_sql(
++                    "UPDATE consent_receipts SET receipt_hmac=? WHERE id=?",
++                    (b"x" * 32, str(enrolled.consent.id)),
++                )
++            elif authority_change == "revoked_consent":
++                connection.exec_driver_sql(
++                    "UPDATE consent_receipts SET granted=0 WHERE id=?",
++                    (str(enrolled.consent.id),),
++                )
++            elif authority_change == "missing_membership":
++                connection.exec_driver_sql(
++                    "UPDATE subjects SET current_consent_receipt_ids=? WHERE id=?",
++                    (_receipt_ids_blob(()), str(enrolled.child_id)),
++                )
++            elif authority_change == "inactive":
++                connection.exec_driver_sql(
++                    "UPDATE subjects SET active=0 WHERE id=?",
++                    (str(enrolled.child_id),),
++                )
++            elif authority_change == "revoked":
++                connection.exec_driver_sql(
++                    "UPDATE subjects SET active=0,revoked_at=? WHERE id=?",
++                    (utc_storage(clock.now()), str(enrolled.child_id)),
++                )
++            else:
++                connection.exec_driver_sql(
++                    "UPDATE subjects SET guardian_generation=2 WHERE id=?",
++                    (str(enrolled.child_id),),
++                )
++        with pytest.raises(EnrolledFaceTemplatesDenied):
++            await enrolled.reader.snapshot(
++                household_id=enrolled.household_id,
++                model_version=_MODEL_VERSION,
++            )
++
++
++@pytest.mark.asyncio
++@pytest.mark.parametrize("owner_change", ("inactive", "revoked", "authority_generation"))
++async def test_current_owner_guardian_authority_changes_deny(
++    migrated_database: MigratedDatabase,
++    clock,
++    owner_change: str,
++) -> None:
++    async with _enrolled_child(migrated_database, clock) as enrolled:
++        with migrated_database.engine.begin() as connection:
++            if owner_change == "inactive":
++                connection.exec_driver_sql(
++                    "UPDATE subjects SET active=0 WHERE id=?",
++                    (str(enrolled.owner_id),),
++                )
++            elif owner_change == "revoked":
++                connection.exec_driver_sql(
++                    "UPDATE subjects SET active=0,revoked_at=? WHERE id=?",
++                    (utc_storage(clock.now()), str(enrolled.owner_id)),
++                )
++            else:
++                connection.exec_driver_sql(
++                    "UPDATE subjects SET authority_generation=2 WHERE id=?",
++                    (str(enrolled.owner_id),),
++                )
++        with pytest.raises(
++            EnrolledFaceTemplatesDenied,
++            match="enrolled_face_templates_guardian_changed",
++        ):
++            await enrolled.reader.snapshot(
++                household_id=enrolled.household_id,
++                model_version=_MODEL_VERSION,
++            )
++
++
++@pytest.mark.asyncio
++@pytest.mark.parametrize(
++    "change",
++    (
++        "ciphertext",
++        "profile_version",
++        "authority_generation",
++        "removed",
++        "guardian",
++        "expiry",
++        "added",
++    ),
++)
++async def test_revalidation_denies_changed_entire_authorized_set(
++    migrated_database: MigratedDatabase,
++    clock,
++    change: str,
++) -> None:
++    async with _enrolled_child(migrated_database, clock) as enrolled:
++        if change == "added":
++            _seed_adult_enrolled_templates(
++                migrated_database,
++                enrolled.keys,
++                enrolled.codec,
++                household_id=enrolled.household_id,
++                now=clock.now(),
++                count=1,
++                create_household=False,
++            )
++        else:
++            with migrated_database.engine.begin() as connection:
++                if change == "ciphertext":
++                    raw = connection.exec_driver_sql(
++                        "SELECT ciphertext FROM biometric_templates WHERE id=?",
++                        (str(enrolled.template_id),),
++                    ).scalar_one()
++                    connection.exec_driver_sql(
++                        "UPDATE biometric_templates SET ciphertext=? WHERE id=?",
++                        (b"x" + raw[1:], str(enrolled.template_id)),
++                    )
++                elif change == "profile_version":
++                    connection.exec_driver_sql(
++                        "UPDATE subjects SET version=2 WHERE id=?",
++                        (str(enrolled.child_id),),
++                    )
++                elif change == "authority_generation":
++                    connection.exec_driver_sql(
++                        "UPDATE subjects SET authority_generation=2 WHERE id=?",
++                        (str(enrolled.child_id),),
++                    )
++                elif change == "removed":
++                    connection.exec_driver_sql(
++                        "UPDATE biometric_templates SET revoked_at=? WHERE id=?",
++                        (utc_storage(clock.now()), str(enrolled.template_id)),
++                    )
++                elif change == "guardian":
++                    connection.exec_driver_sql(
++                        "UPDATE subjects SET guardian_generation=2 WHERE id=?",
++                        (str(enrolled.child_id),),
++                    )
++                else:
++                    connection.exec_driver_sql(
++                        "UPDATE biometric_templates SET expires_at=? WHERE id=?",
++                        (
++                            utc_storage(clock.now() + timedelta(minutes=1)),
++                            str(enrolled.template_id),
++                        ),
++                    )
++        with pytest.raises(EnrolledFaceTemplatesDenied):
++            await enrolled.reader.revalidate(enrolled.snapshot)
++
++
++@pytest.mark.asyncio
++async def test_snapshot_deadline_clamps_to_template_and_valid_consent_expiry(
++    migrated_database: MigratedDatabase,
++    clock,
++) -> None:
++    async with _enrolled_child(migrated_database, clock) as enrolled:
++        assert enrolled.snapshot.expires_at == enrolled.snapshot.observed_at + timedelta(seconds=10)
++        consent_expiry = clock.now() + timedelta(seconds=3)
++        signer = HmacReceiptSigner(
++            enrolled.keys.receipt.root_key,
++            key_id=enrolled.keys.receipt.key_id,
++        )
++        key_id, receipt_hmac = signer.sign_fields(
++            "subject_consent_receipt",
++            _subject_consent_receipt_fields(
++                household_id=enrolled.household_id,
++                subject_id=enrolled.child_id,
++                purpose=ConsentPurpose.FACE,
++                actor_id=enrolled.owner_id,
++                guardian_id=enrolled.owner_id,
++                guardian_generation=1,
++                granted=True,
++                policy_version=enrolled.consent.policy_version,
++                disclosure_version=enrolled.consent.disclosure_version,
++                created_at=enrolled.consent.created_at,
++                expires_at=consent_expiry,
++            ),
++        )
++        with migrated_database.engine.begin() as connection:
++            connection.exec_driver_sql(
++                "UPDATE consent_receipts SET commitment_key_id=?,receipt_hmac=?,expires_at=? "
++                "WHERE id=?",
++                (key_id, receipt_hmac, utc_storage(consent_expiry), str(enrolled.consent.id)),
++            )
++        consent_snapshot = await enrolled.reader.snapshot(
++            household_id=enrolled.household_id,
++            model_version=_MODEL_VERSION,
++        )
++        assert consent_snapshot.expires_at == consent_expiry
++
++        template_expiry = clock.now() + timedelta(seconds=2)
++        with migrated_database.engine.begin() as connection:
++            connection.exec_driver_sql(
++                "UPDATE biometric_templates SET expires_at=? WHERE id=?",
++                (utc_storage(template_expiry), str(enrolled.template_id)),
++            )
++        template_snapshot = await enrolled.reader.snapshot(
++            household_id=enrolled.household_id,
++            model_version=_MODEL_VERSION,
++        )
++        assert template_snapshot.expires_at == template_expiry
++
++
++@pytest.mark.asyncio
++async def test_oversize_ciphertext_is_denied_without_plaintext_or_writes(
++    migrated_database: MigratedDatabase,
++    clock,
++) -> None:
++    async with _enrolled_child(migrated_database, clock) as enrolled:
++        before = _counts(migrated_database)
++        with migrated_database.engine.begin() as connection:
++            connection.exec_driver_sql(
++                "UPDATE biometric_templates SET ciphertext=? WHERE id=?",
++                (b"x" * 65_553, str(enrolled.template_id)),
++            )
++        after_seed = _counts(migrated_database)
++        assert after_seed == before
++        with pytest.raises(EnrolledFaceTemplatesDenied, match="data_invalid"):
++            await enrolled.reader.snapshot(
++                household_id=enrolled.household_id,
++                model_version=_MODEL_VERSION,
++            )
++        assert _counts(migrated_database) == after_seed
++
++
++@pytest.mark.asyncio
++async def test_builder_is_no_io_same_factory_and_denies_missing_duplicate_or_late_registration(
++    migrated_database: MigratedDatabase,
++    clock,
++) -> None:
++    keys = task1_test_identity_keys()
++    factory = build_task1_sqlcipher_uow_factory(migrated_database.engine, clock, keys)
++    container = build_task1_identity_container(factory, clock, keys)
++
++    class NoIoClock:
++        def now(self):
++            raise AssertionError("builder invoked clock")
++
++    reader = build_enrolled_face_template_reader(
++        async_uow_factory=factory,
++        consents=container.identity_services.consents,
++        clock=NoIoClock(),
++    )
++    assert vars(reader)["_uow_factory"] is factory
++    with pytest.raises(ValueError, match="invalid repository facade registration"):
++        build_enrolled_face_template_reader(
++            async_uow_factory=factory,
++            consents=container.identity_services.consents,
++            clock=NoIoClock(),
++        )
++    async with factory() as uow:
++        await uow.rollback()
++    with pytest.raises(RuntimeError, match="repository facade registration closed"):
++        build_enrolled_face_template_reader(
++            async_uow_factory=factory,
++            consents=container.identity_services.consents,
++            clock=NoIoClock(),
++        )
++    await factory.aclose()
++
++    missing = AsyncUnitOfWorkFactory(migrated_database.engine)
++    try:
++        with pytest.raises(RuntimeError, match="identity repository facades"):
++            build_enrolled_face_template_reader(
++                async_uow_factory=missing,
++                consents=container.identity_services.consents,
++                clock=NoIoClock(),
++            )
++    finally:
++        await missing.aclose()
++
++
++@pytest.mark.asyncio
++async def test_reader_allows_64_and_denies_instead_of_truncating_at_65(
++    migrated_database: MigratedDatabase,
++    clock,
++) -> None:
++    keys = task1_test_identity_keys()
++    household_id = uuid4()
++    codec = SqlCipherFaceTemplateCodec(RecordCipher(b"m" * 32, root_key_id="many-test-v1"))
++    _seed_adult_enrolled_templates(
++        migrated_database,
++        keys,
++        codec,
++        household_id=household_id,
++        now=clock.now(),
++        count=64,
++        create_household=True,
++    )
++    factory = build_task1_sqlcipher_uow_factory(migrated_database.engine, clock, keys)
++    container = build_task1_identity_container(factory, clock, keys)
++    reader = build_enrolled_face_template_reader(
++        async_uow_factory=factory,
++        consents=container.identity_services.consents,
++        clock=clock,
++    )
++    try:
++        snapshot = await reader.snapshot(
++            household_id=household_id,
++            model_version=_MODEL_VERSION,
++        )
++        assert len(snapshot.templates) == 64
++        _seed_adult_enrolled_templates(
++            migrated_database,
++            keys,
++            codec,
++            household_id=household_id,
++            now=clock.now(),
++            count=1,
++            create_household=False,
++        )
++        with pytest.raises(
++            EnrolledFaceTemplatesDenied,
++            match="enrolled_face_templates_limit_exceeded",
++        ):
++            await reader.snapshot(household_id=household_id, model_version=_MODEL_VERSION)
++    finally:
++        await factory.aclose()
++
++
++@pytest.mark.asyncio
++async def test_approved_adult_template_survives_enrollment_ceremony_expiry(
++    migrated_database: MigratedDatabase,
++    clock,
++) -> None:
++    keys = task1_test_identity_keys()
++    household_id = uuid4()
++    codec = SqlCipherFaceTemplateCodec(RecordCipher(b"a" * 32, root_key_id="adult-test-v1"))
++    _seed_adult_enrolled_templates(
++        migrated_database,
++        keys,
++        codec,
++        household_id=household_id,
++        now=clock.now(),
++        count=1,
++        create_household=True,
++    )
++    with migrated_database.engine.begin() as connection:
++        connection.exec_driver_sql(
++            "UPDATE enrollment_sessions SET expires_at=?",
++            (utc_storage(clock.now() - timedelta(seconds=1)),),
++        )
++    factory = build_task1_sqlcipher_uow_factory(migrated_database.engine, clock, keys)
++    container = build_task1_identity_container(factory, clock, keys)
++    reader = build_enrolled_face_template_reader(
++        async_uow_factory=factory,
++        consents=container.identity_services.consents,
++        clock=clock,
++    )
++    try:
++        snapshot = await reader.snapshot(
++            household_id=household_id,
++            model_version=_MODEL_VERSION,
++        )
++        assert len(snapshot.templates) == 1
++        assert snapshot.templates[0].template_expires_at is None
++    finally:
++        await factory.aclose()
++
++
++@pytest.mark.asyncio
++async def test_revalidate_rejects_forged_snapshot_shape_before_refresh(
++    migrated_database: MigratedDatabase,
++    clock,
++) -> None:
++    async with _enrolled_child(migrated_database, clock) as enrolled:
++        selected = enrolled.snapshot.templates[0]
++        for forged in (
++            replace(
++                enrolled.snapshot,
++                expires_at=enrolled.snapshot.expires_at + timedelta(seconds=1),
++            ),
++            replace(
++                enrolled.snapshot,
++                templates=(replace(selected, profile_version=True),),
++            ),
++        ):
++            with pytest.raises(
++                EnrolledFaceTemplatesDenied,
++                match="enrolled_face_templates_snapshot_invalid",
++            ):
++                await enrolled.reader.revalidate(forged)
++        missing_fields = object.__new__(EnrolledFaceTemplateSnapshot)
++        with pytest.raises(
++            EnrolledFaceTemplatesDenied,
++            match="enrolled_face_templates_snapshot_invalid",
++        ):
++            await enrolled.reader.revalidate(missing_fields)
+
+diff --git a/tests/unit/identity/test_enrolled_face_template_reader.py b/tests/unit/identity/test_enrolled_face_template_reader.py
+new file mode 100644
+index 0000000..29c533c
+--- /dev/null
++++ b/tests/unit/identity/test_enrolled_face_template_reader.py
+@@ -0,0 +1,425 @@
++# mypy: disable-error-code="arg-type"
++from __future__ import annotations
++
++import asyncio
++from datetime import UTC, datetime, timedelta
++from typing import Literal
++from uuid import UUID
++
++import pytest
++from tuntun_core.domain.profile import (
++    ConsentPurpose,
++    ConsentReceipt,
++    Modality,
++    Profile,
++    ProfileClass,
++)
++from tuntun_core.services.identity.consent import ConsentDenied
++from tuntun_core.services.identity.enrolled_face_templates import (
++    EnrolledFaceTemplateProjection,
++    EnrolledFaceTemplateReader,
++    EnrolledFaceTemplatesDenied,
++)
++from tuntun_core.services.identity.face_enrollment import FaceTemplateCiphertext
++
++NOW = datetime(2026, 9, 20, 8, 0, tzinfo=UTC)
++HOUSEHOLD_ID = UUID("11111111-1111-4111-8111-111111111111")
++SUBJECT_ID = UUID("22222222-2222-4222-8222-222222222222")
++TEMPLATE_ID = UUID("33333333-3333-4333-8333-333333333333")
++ENROLLMENT_ID = UUID("44444444-4444-4444-8444-444444444444")
++CONSENT_ID = UUID("55555555-5555-4555-8555-555555555555")
++MODEL_VERSION = "face-model-v1"
++
++
++class MutableClock:
++    def __init__(self, value: datetime) -> None:
++        self.value = value
++        self.calls: list[datetime] = []
++        self.factory: UnitOfWorkFactory | None = None
++
++    def now(self) -> datetime:
++        if self.factory is not None:
++            assert self.factory.active_count == 1, "clock sampled outside the UoW lease"
++        self.calls.append(self.value)
++        return self.value
++
++
++class TemplateRepository:
++    def __init__(
++        self,
++        projections: tuple[EnrolledFaceTemplateProjection, ...],
++        failure: BaseException | None = None,
++    ) -> None:
++        self.projections = projections
++        self.failure = failure
++        self.read_times: list[datetime] = []
++
++    async def list_for_scope(
++        self,
++        household_id: UUID,
++        model_version: str,
++        subject_id: UUID | None,
++        now: datetime,
++    ) -> tuple[EnrolledFaceTemplateProjection, ...]:
++        assert household_id == HOUSEHOLD_ID
++        assert model_version == MODEL_VERSION
++        assert subject_id is None
++        self.read_times.append(now)
++        if self.failure is not None:
++            raise self.failure
++        return self.projections
++
++
++class ProfileRepository:
++    def __init__(self, profile: Profile, failure: BaseException | None = None) -> None:
++        self.profile = profile
++        self.failure = failure
++
++    async def get_scoped(self, household_id: UUID, subject_id: UUID) -> Profile:
++        assert household_id == HOUSEHOLD_ID
++        assert subject_id == SUBJECT_ID
++        if self.failure is not None:
++            raise self.failure
++        return self.profile
++
++    async def require_current_owner_guardian_generation(
++        self,
++        household_id: UUID,
++        guardian_id: UUID,
++        now: datetime,
++    ) -> int:
++        del household_id, guardian_id, now
++        raise AssertionError("adult contract fixture must not ask for guardian authority")
++
++
++class ConsentPortBoundary:
++    def __init__(
++        self,
++        receipt: ConsentReceipt,
++        failure: BaseException | None = None,
++    ) -> None:
++        self.receipt = receipt
++        self.failure = failure
++
++    async def require_current_in_uow(
++        self,
++        uow: object,
++        subject_id: UUID,
++        purpose: ConsentPurpose,
++        now: datetime,
++    ) -> ConsentReceipt:
++        assert isinstance(uow, ReaderUnitOfWork)
++        assert subject_id == SUBJECT_ID
++        assert purpose is ConsentPurpose.FACE
++        assert now >= NOW
++        if self.failure is not None:
++            raise self.failure
++        return self.receipt
++
++
++class ReaderUnitOfWork:
++    def __init__(
++        self,
++        factory: UnitOfWorkFactory,
++        templates: TemplateRepository,
++        profiles: ProfileRepository,
++    ) -> None:
++        self._factory = factory
++        self.enrolled_face_templates = templates
++        self.profiles = profiles
++        self.enter_started = asyncio.Event()
++        self.entered = False
++        self.exited = False
++        self.rollbacks = 0
++
++    async def __aenter__(self) -> ReaderUnitOfWork:
++        self.enter_started.set()
++        await self._factory.entry_lock.acquire()
++        assert self._factory.active_count == 0, "reader attempted a nested UoW"
++        self._factory.active_count += 1
++        self._factory.max_active_count = max(
++            self._factory.max_active_count,
++            self._factory.active_count,
++        )
++        self.entered = True
++        return self
++
++    async def __aexit__(
++        self,
++        exc_type: type[BaseException] | None,
++        exc: BaseException | None,
++        traceback: object,
++    ) -> None:
++        del exc_type, exc, traceback
++        self.exited = True
++        self._factory.active_count -= 1
++        self._factory.entry_lock.release()
++
++    async def rollback(self) -> None:
++        self.rollbacks += 1
++
++
++class UnitOfWorkFactory:
++    def __init__(
++        self,
++        templates: TemplateRepository,
++        profiles: ProfileRepository,
++    ) -> None:
++        self.templates = templates
++        self.profiles = profiles
++        self.entry_lock = asyncio.Lock()
++        self.uows: list[ReaderUnitOfWork] = []
++        self.created_uows: asyncio.Queue[ReaderUnitOfWork] = asyncio.Queue()
++        self.active_count = 0
++        self.max_active_count = 0
++
++    def __call__(self) -> ReaderUnitOfWork:
++        uow = ReaderUnitOfWork(self, self.templates, self.profiles)
++        self.uows.append(uow)
++        self.created_uows.put_nowait(uow)
++        return uow
++
++
++def consent_receipt() -> ConsentReceipt:
++    return ConsentReceipt(
++        id=CONSENT_ID,
++        household_id=HOUSEHOLD_ID,
++        subject_id=SUBJECT_ID,
++        actor_id=SUBJECT_ID,
++        guardian_id=None,
++        guardian_generation=None,
++        purpose=ConsentPurpose.FACE,
++        granted=True,
++        policy_version="phase1-v1",
++        disclosure_version="phase1-disclosure-v1",
++        commitment_key_id="test-consent-key-v1",
++        receipt_hmac=b"h" * 32,
++        created_at=NOW - timedelta(minutes=2),
++        expires_at=None,
++    )
++
++
++def profile() -> Profile:
++    return Profile(
++        id=SUBJECT_ID,
++        household_id=HOUSEHOLD_ID,
++        guardian_id=None,
++        guardian_generation=0,
++        profile_class=ProfileClass.ADULT,
++        encrypted_display_label=b"d" * 28,
++        encrypted_persona_traits=None,
++        current_consent_receipt_ids=(CONSENT_ID,),
++        active=True,
++        authority_generation=3,
++        version=4,
++        next_reenrollment_reminder_at=None,
++        created_at=NOW - timedelta(days=2),
++        updated_at=NOW - timedelta(minutes=3),
++        revoked_at=None,
++    )
++
++
++def projection() -> EnrolledFaceTemplateProjection:
++    return EnrolledFaceTemplateProjection(
++        household_id=HOUSEHOLD_ID,
++        template_id=TEMPLATE_ID,
++        enrollment_session_id=ENROLLMENT_ID,
++        subject_id=SUBJECT_ID,
++        encrypted=FaceTemplateCiphertext(
++            ciphertext=b"c" * 17,
++            nonce_envelope=b"n" * 12 + b"w" * 12,
++            wrapped_dek=b"k" * 48,
++            root_key_id="test-face-root-v1",
++        ),
++        profile_version=4,
++        profile_authority_generation=3,
++        profile_class=ProfileClass.ADULT,
++        guardian_id=None,
++        guardian_generation=0,
++        template_consent_receipt_id=CONSENT_ID,
++        template_created_at=NOW - timedelta(seconds=30),
++        template_expires_at=None,
++        enrollment_created_at=NOW - timedelta(minutes=1),
++        enrollment_closed_at=NOW - timedelta(seconds=20),
++        enrollment_state="approved",
++        enrollment_modality=Modality.FACE,
++        enrollment_consent_receipt_id=CONSENT_ID,
++        enrollment_synthetic_template_id=TEMPLATE_ID,
++    )
++
++
++def reader_fixture(
++    *,
++    repository_failure: BaseException | None = None,
++    profile_failure: BaseException | None = None,
++    consent_failure: BaseException | None = None,
++    include_projection: bool = True,
++    now: datetime = NOW,
++) -> tuple[
++    EnrolledFaceTemplateReader,
++    UnitOfWorkFactory,
++    MutableClock,
++    TemplateRepository,
++]:
++    templates = TemplateRepository(
++        (projection(),) if include_projection else (),
++        repository_failure,
++    )
++    profiles = ProfileRepository(profile(), profile_failure)
++    factory = UnitOfWorkFactory(templates, profiles)
++    clock = MutableClock(now)
++    clock.factory = factory
++    reader = EnrolledFaceTemplateReader(
++        factory,
++        ConsentPortBoundary(consent_receipt(), consent_failure),
++        clock,
++    )
++    return reader, factory, clock, templates
++
++
++@pytest.mark.asyncio
++async def test_snapshot_samples_trusted_clock_only_after_uow_lock_entry() -> None:
++    reader, factory, clock, _templates = reader_fixture(include_projection=False)
++    await factory.entry_lock.acquire()
++
++    task = asyncio.create_task(
++        reader.snapshot(household_id=HOUSEHOLD_ID, model_version=MODEL_VERSION)
++    )
++    try:
++        uow = await factory.created_uows.get()
++        await uow.enter_started.wait()
++        assert clock.calls == []
++
++        clock.value = NOW + timedelta(seconds=3)
++        factory.entry_lock.release()
++        snapshot = await task
++    finally:
++        if factory.entry_lock.locked():
++            factory.entry_lock.release()
++        if not task.done():
++            task.cancel()
++        await asyncio.gather(task, return_exceptions=True)
++
++    assert snapshot.observed_at == NOW + timedelta(seconds=3)
++    assert uow.entered is True
++    assert uow.exited is True
++    assert uow.rollbacks == 1
++
++
++@pytest.mark.asyncio
++async def test_revalidate_uses_post_lock_time_and_denies_deadline_before_read() -> None:
++    reader, factory, clock, templates = reader_fixture(include_projection=False)
++    snapshot = await reader.snapshot(
++        household_id=HOUSEHOLD_ID,
++        model_version=MODEL_VERSION,
++    )
++    assert templates.read_times == [NOW]
++    first_uow = factory.created_uows.get_nowait()
++    assert first_uow is factory.uows[0]
++    await factory.entry_lock.acquire()
++
++    task = asyncio.create_task(reader.revalidate(snapshot))
++    try:
++        revalidation_uow = await factory.created_uows.get()
++        await revalidation_uow.enter_started.wait()
++        assert clock.calls == [NOW]
++
++        clock.value = snapshot.expires_at
++        factory.entry_lock.release()
++        with pytest.raises(
++            EnrolledFaceTemplatesDenied,
++            match="^enrolled_face_templates_snapshot_expired$",
++        ):
++            await task
++    finally:
++        if factory.entry_lock.locked():
++            factory.entry_lock.release()
++        if not task.done():
++            task.cancel()
++        await asyncio.gather(task, return_exceptions=True)
++
++    assert templates.read_times == [NOW]
++    assert clock.calls == [NOW, snapshot.expires_at]
++    assert revalidation_uow.exited is True
++
++
++@pytest.mark.asyncio
++async def test_successful_revalidation_uses_separate_uow_and_never_renews_snapshot() -> None:
++    reader, factory, clock, templates = reader_fixture(include_projection=False)
++    snapshot = await reader.snapshot(
++        household_id=HOUSEHOLD_ID,
++        model_version=MODEL_VERSION,
++    )
++
++    clock.value = NOW + timedelta(seconds=4)
++    revalidated = await reader.revalidate(snapshot)
++
++    assert revalidated == snapshot
++    assert revalidated.observed_at == NOW
++    assert revalidated.expires_at == NOW + timedelta(seconds=10)
++    assert len(factory.uows) == 2
++    assert factory.uows[0] is not factory.uows[1]
++    assert factory.max_active_count == 1
++    assert [uow.rollbacks for uow in factory.uows] == [1, 1]
++    assert [uow.exited for uow in factory.uows] == [True, True]
++    assert templates.read_times == [NOW, NOW + timedelta(seconds=4)]
++
++
++FailureBoundary = Literal["repository", "profile", "consent"]
++
++
++@pytest.mark.asyncio
++@pytest.mark.parametrize("boundary", ["repository", "profile", "consent"])
++@pytest.mark.parametrize("error_type", [TypeError, ValueError, RuntimeError, MemoryError])
++async def test_unrelated_collaborator_failures_propagate_with_original_identity(
++    boundary: FailureBoundary,
++    error_type: type[Exception],
++) -> None:
++    error = error_type(f"{boundary}-failure")
++    reader, _factory, _clock, _templates = reader_fixture(
++        repository_failure=error if boundary == "repository" else None,
++        profile_failure=error if boundary == "profile" else None,
++        consent_failure=error if boundary == "consent" else None,
++    )
++
++    with pytest.raises(error_type) as caught:
++        await reader.snapshot(household_id=HOUSEHOLD_ID, model_version=MODEL_VERSION)
++
++    assert caught.value is error
++
++
++@pytest.mark.asyncio
++@pytest.mark.parametrize("boundary", ["repository", "profile", "consent"])
++@pytest.mark.parametrize(
++    "error_type",
++    [asyncio.CancelledError, GeneratorExit, KeyboardInterrupt, SystemExit],
++)
++async def test_cancellation_and_control_flow_propagate_with_original_identity(
++    boundary: FailureBoundary,
++    error_type: type[BaseException],
++) -> None:
++    error = error_type(f"{boundary}-control-flow")
++    reader, _factory, _clock, _templates = reader_fixture(
++        repository_failure=error if boundary == "repository" else None,
++        profile_failure=error if boundary == "profile" else None,
++        consent_failure=error if boundary == "consent" else None,
++    )
++
++    with pytest.raises(error_type) as caught:
++        await reader.snapshot(household_id=HOUSEHOLD_ID, model_version=MODEL_VERSION)
++
++    assert caught.value is error
++
++
++@pytest.mark.asyncio
++async def test_expected_consent_denial_becomes_controlled_reader_denial() -> None:
++    denial = ConsentDenied("current_consent_required")
++    reader, _factory, _clock, _templates = reader_fixture(consent_failure=denial)
++
++    with pytest.raises(
++        EnrolledFaceTemplatesDenied,
++        match="^enrolled_face_templates_consent_invalid$",
++    ) as caught:
++        await reader.snapshot(household_id=HOUSEHOLD_ID, model_version=MODEL_VERSION)
++
++    assert caught.value.__cause__ is denial
+
+diff --git a/apps/core/src/tuntun_core/adapters/sqlcipher/identity_repositories.py b/apps/core/src/tuntun_core/adapters/sqlcipher/identity_repositories.py
+index c928b00..21cc239 100644
+--- a/apps/core/src/tuntun_core/adapters/sqlcipher/identity_repositories.py
++++ b/apps/core/src/tuntun_core/adapters/sqlcipher/identity_repositories.py
+@@ -97,50 +97,56 @@ def task1_identity_repository_facades(
+         "guest_disclosure_challenges": _FacadeFactory(SqlGuestDisclosureChallengeRepository),
+         "guest_session_consents": _FacadeFactory(
+             lambda uow: SqlGuestSessionConsentRepository(uow, audit_commitments)
+         ),
+         "sessions": _FacadeFactory(SqlSessionIdentityRepository),
+         "event_receipts": _FacadeFactory(
+             lambda uow: SqlEventReceiptRepository(uow, audit_commitments)
+         ),
+         "subject_revocation_outbox": _FacadeFactory(SubjectRevocationOutboxUnitOfWorkFacade),
+         "subject_revocation_effects": _FacadeFactory(SubjectRevocationEffectUnitOfWorkFacade),
+         "provider_calls": _FacadeFactory(
+             lambda uow: SqlProviderCallsRevocationRepository(uow, clock)
+         ),
+         "budget_reservations": _FacadeFactory(
+             lambda uow: SqlBudgetReservationsRevocationRepository(uow, clock)
+         ),
+     }
+ 
+ 
+ def _row_to_dict(row: object | None) -> dict[str, object] | None:
+     if row is None:
+         return None
+     return dict(cast(_RowMappingSource, row)._mapping)
+ 
+ 
++def _row_to_items(row: object | None) -> tuple[tuple[str, object], ...] | None:
++    if row is None:
++        return None
++    return tuple(cast(_RowMappingSource, row)._mapping.items())
++
++
+ def _bool_int(value: object) -> bool:
+     return int(str(value)) == 1
+ 
+ 
+ def _receipt_ids_blob(values: tuple[UUID, ...]) -> bytes:
+     return json.dumps([str(value) for value in values], separators=(",", ":")).encode("ascii")
+ 
+ 
+ def _blob(value: object, reason: str) -> bytes:
+     if isinstance(value, bytes):
+         return value
+     if isinstance(value, bytearray):
+         return bytes(value)
+     if isinstance(value, memoryview):
+         return value.tobytes()
+     raise ValueError(reason)
+ 
+ 
+ def _bounded_blob(value: object, reason: str, *, min_bytes: int, max_bytes: int) -> bytes:
+     raw = _blob(value, reason)
+     if not min_bytes <= len(raw) <= max_bytes:
+         raise ValueError(reason)
+     return raw
+ 
+ 
+@@ -609,60 +615,60 @@ class SqlProfileRepository:
+                         str(profile.id),
+                         str(profile.household_id),
+                         None if profile.guardian_id is None else str(profile.guardian_id),
+                         profile.guardian_generation,
+                         profile.profile_class.value,
+                         profile.encrypted_display_label,
+                         profile.encrypted_persona_traits,
+                         _receipt_ids_blob(profile.current_consent_receipt_ids),
+                         int(profile.active),
+                         profile.authority_generation,
+                         profile.version,
+                         None
+                         if profile.next_reenrollment_reminder_at is None
+                         else utc_storage(profile.next_reenrollment_reminder_at),
+                         utc_storage(profile.created_at),
+                         utc_storage(profile.updated_at),
+                         None if profile.revoked_at is None else utc_storage(profile.revoked_at),
+                     ),
+                 ).rowcount
+             )
+         )
+         if changed != 1:
+             raise RuntimeError("profile_insert_lost_ownership")
+ 
+     async def get(self, subject_id: UUID) -> Profile:
+-        row = await self._uow.run_sync(
+-            lambda tx: _row_to_dict(
++        items = await self._uow.run_sync(
++            lambda tx: _row_to_items(
+                 tx.exec_driver_sql(
+                     "SELECT * FROM subjects WHERE id=?", (str(subject_id),)
+                 ).fetchone()
+             )
+         )
+-        if row is None:
++        if items is None:
+             raise KeyError(subject_id)
+-        return _profile_from_row(row)
++        return _profile_from_row(dict(items))
+ 
+     async def get_scoped(self, household_id: UUID, subject_id: UUID) -> Profile:
+         profile = await self.get(subject_id)
+         if profile.household_id != household_id:
+             raise KeyError(subject_id)
+         return profile
+ 
+     async def get_optional_scoped(self, household_id: UUID, subject_id: UUID) -> Profile | None:
+         row = await self._uow.run_sync(
+             lambda tx: _row_to_dict(
+                 tx.exec_driver_sql(
+                     "SELECT * FROM subjects WHERE household_id=? AND id=?",
+                     (str(household_id), str(subject_id)),
+                 ).fetchone()
+             )
+         )
+         return None if row is None else _profile_from_row(row)
+ 
+     async def list_children_due_for_reenrollment_reminder(
+         self,
+         household_id: UUID,
+         now: datetime,
+     ) -> tuple[Profile, ...]:
+         timestamp = utc_storage(now)
+         rows = await self._uow.run_sync(
+@@ -843,60 +849,60 @@ class SqlConsentReceiptRepository:
+                         None if receipt.expires_at is None else utc_storage(receipt.expires_at),
+                     ),
+                 ).rowcount
+             )
+         )
+         if changed != 1:
+             raise RuntimeError("consent_receipt_insert_lost_ownership")
+ 
+     async def append_replacing_current(
+         self,
+         receipt: ConsentReceipt,
+         *,
+         expected_latest_receipt_id: UUID | None,
+         auth: AuthContext,
+     ) -> None:
+         del auth
+         await self._uow.run_sync(
+             lambda tx: _append_consent_receipt_replacing_current(
+                 tx,
+                 receipt,
+                 expected_latest_receipt_id,
+             )
+         )
+ 
+     async def latest(self, subject_id: UUID, purpose: ConsentPurpose) -> ConsentReceipt | None:
+-        row = await self._uow.run_sync(
+-            lambda tx: _row_to_dict(
++        items = await self._uow.run_sync(
++            lambda tx: _row_to_items(
+                 tx.exec_driver_sql(
+                     "SELECT * FROM consent_receipts WHERE subject_id=? AND purpose=? "
+                     "ORDER BY created_at DESC LIMIT 1",
+                     (str(subject_id), purpose.value),
+                 ).fetchone()
+             )
+         )
+-        return None if row is None else _consent_from_row(row)
++        return None if items is None else _consent_from_row(dict(items))
+ 
+     async def latest_for_update(
+         self,
+         subject_id: UUID,
+         purpose: ConsentPurpose,
+     ) -> ConsentReceipt | None:
+         return await self.latest(subject_id, purpose)
+ 
+     async def require_current_for_update(
+         self,
+         subject_id: UUID,
+         purpose: ConsentPurpose,
+         now: object,
+     ) -> ConsentReceipt:
+         receipt = await self.latest(subject_id, purpose)
+         timestamp = cast(datetime, now)
+         if (
+             receipt is None
+             or not receipt.granted
+             or receipt.created_at > timestamp
+             or (receipt.expires_at is not None and receipt.expires_at <= timestamp)
+         ):
+             raise ConsentDenied("current_consent_required")
+         return receipt
+ 
+

@@ -1,0 +1,760 @@
+# Task 2 exact baseline review package
+
+Uncommitted work; HEAD unchanged f779ee813929fdcf142d4adc681d2704c83f3a09. Prior dirty changes excluded using captured beforecopy; new files diff /dev/null. Only this repair is under review.
+
+diff --git a/apps/core/src/tuntun_core/services/data_lifecycle/backup.py b/apps/core/src/tuntun_core/services/data_lifecycle/backup.py
+index a834455..adf12ef 100644
+--- a/apps/core/src/tuntun_core/services/data_lifecycle/backup.py
++++ b/apps/core/src/tuntun_core/services/data_lifecycle/backup.py
+@@ -143,50 +143,66 @@ class BackupRestoreCommand:
+ 
+     def __post_init__(self) -> None:
+         _require_uuid(self.household_id, "backup household id")
+         _require_uuid(self.proposal_id, "backup proposal id")
+         _require_uuid(self.idempotency_key, "backup idempotency key")
+         _require_uuid(self.backup_id, "backup id")
+         _require_sha256(self.manifest_sha256, "backup manifest sha256")
+ 
+ 
+ @dataclass(frozen=True, slots=True)
+ class ManagedBackup:
+     backup_id: UUID
+     path: Path
+     confirmation_label: str
+     manifest: BackupManifest
+     manifest_sha256: str
+     state: BackupLifecycleState
+     integrity_state: BackupIntegrityState
+     created_at: datetime
+     completed_at: datetime | None = None
+     verified_at: datetime | None = None
+     restore_run_id: UUID | None = None
+     restored_at: datetime | None = None
+ 
+ 
++@dataclass(frozen=True, slots=True)
++class FailedBackupCreation:
++    backup_id: UUID
++    path: Path
++    created_at: datetime
++    completed_at: datetime
++    state: Literal["failed"] = "failed"
++    integrity_state: Literal["failed"] = "failed"
++    confirmation_label: None = None
++    manifest: None = None
++    manifest_sha256: None = None
++    verified_at: None = None
++    restore_run_id: None = None
++    restored_at: None = None
++
++
+ @dataclass(frozen=True, slots=True)
+ class BackupVerificationResult:
+     backup_id: UUID
+     manifest_sha256: str
+     integrity_state: BackupIntegrityState
+     verified: VerifiedBackup
+ 
+ 
+ @dataclass(frozen=True, slots=True)
+ class BackupRestoreReceipt:
+     backup_id: UUID
+     manifest_sha256: str
+     verified: VerifiedBackup
+     provider_credentials_restored: bool = False
+     tls_credentials_restored: bool = False
+ 
+ 
+ class BackupDatabasePort(Protocol):
+     async def verified_online_backup_after_checkpoint(self) -> Path: ...
+ 
+ 
+ class BackupKeyProviderPort(Protocol):
+     async def required_recovery_bundle_without_provider_tls_passkey_private(
+         self,
+     ) -> BackupKeyBundle: ...
+@@ -260,51 +276,51 @@ class BackupLocalPresenceVerifier:
+             await self._local_presence.consume_verified_in_uow(uow, verified)
+             await uow.commit()
+ 
+ 
+ class BackupCatalogPort(Protocol):
+     async def begin_create(self, command: BackupCreateCommand) -> ManagedBackup | None: ...
+ 
+     async def complete_create(
+         self,
+         command: BackupCreateCommand,
+         *,
+         manifest: BackupManifest,
+         path: Path,
+         confirmation_label: str,
+         content_profile_ids: Sequence[UUID] | None = None,
+     ) -> ManagedBackup: ...
+ 
+     async def mark_failed(
+         self,
+         backup_id: UUID,
+         reason: str,
+         *,
+         restore_id: UUID | None = None,
+     ) -> None: ...
+ 
+-    async def list_backups(self) -> tuple[ManagedBackup, ...]: ...
++    async def list_backups(self) -> tuple[ManagedBackup | FailedBackupCreation, ...]: ...
+ 
+     async def require_backup(self, backup_id: UUID) -> ManagedBackup: ...
+ 
+     async def mark_verified(
+         self,
+         backup_id: UUID,
+         *,
+         manifest_sha256: str,
+     ) -> ManagedBackup: ...
+ 
+     async def mark_restore_running(self, backup_id: UUID, *, restore_id: UUID) -> ManagedBackup: ...
+ 
+     async def mark_restored(self, backup_id: UUID, *, restore_id: UUID) -> ManagedBackup: ...
+ 
+ 
+ class BackupSwitcherPort(Protocol):
+     async def atomic_restore(
+         self, backup_id: UUID, verified: VerifiedBackup
+     ) -> BackupRestoreReceipt: ...
+ 
+ 
+ class BackupContentIndexerPort(Protocol):
+     async def active_profile_ids(
+         self, snapshot: Path, sqlcipher_key: bytes
+     ) -> tuple[UUID, ...]: ...
+@@ -330,117 +346,144 @@ class InMemoryBackupRecipientRepository:
+         self._public_by_key_id: dict[str, bytes] = {}
+ 
+     async def store_public_recovery_recipient(
+         self,
+         *,
+         recipient_key_id: str,
+         public_key: bytes,
+     ) -> str:
+         _require_token(recipient_key_id, "recovery recipient key id")
+         if type(public_key) is not bytes or len(public_key) != 32:
+             raise ValueError("recovery recipient public key must be raw X25519 bytes")
+         self._public_by_key_id[recipient_key_id] = public_key
+         return recipient_key_id
+ 
+     async def active_recipients(self) -> tuple[BackupRecipient, ...]:
+         return tuple(
+             BackupRecipient.x25519(key_id, key_id, public_key)
+             for key_id, public_key in sorted(self._public_by_key_id.items())
+         )
+ 
+ 
+ class InMemoryManagedBackupCatalog:
+     def __init__(self, *, clock: Callable[[], datetime] | None = None) -> None:
+         self._clock = clock or _utc_now
+         self._backups: dict[UUID, ManagedBackup] = {}
++        self._pending_creates: dict[UUID, tuple[BackupCreateCommand, datetime]] = {}
++        self._failed_creates: dict[UUID, FailedBackupCreation] = {}
+         self._create_idempotency: dict[UUID, UUID] = {}
+ 
+     async def begin_create(self, command: BackupCreateCommand) -> ManagedBackup | None:
+         if type(command) is not BackupCreateCommand:
+             raise TypeError("managed backup create command must be exact")
+         if command.backup_id in self._backups:
+             existing = self._backups[command.backup_id]
+             if self._create_idempotency.get(command.backup_id) != command.idempotency_key:
+                 raise PermissionError("managed_backup_idempotency_conflict")
+             if existing.state == "failed":
+                 raise PermissionError("managed_backup_create_failed")
+             return existing
++        if command.backup_id in self._failed_creates:
++            if self._create_idempotency.get(command.backup_id) != command.idempotency_key:
++                raise PermissionError("managed_backup_idempotency_conflict")
++            raise PermissionError("managed_backup_create_failed")
++        if command.backup_id in self._pending_creates:
++            if self._create_idempotency.get(command.backup_id) != command.idempotency_key:
++                raise PermissionError("managed_backup_idempotency_conflict")
++            return None
+         self._create_idempotency[command.backup_id] = command.idempotency_key
++        self._pending_creates[command.backup_id] = (command, self._clock())
+         return None
+ 
+     async def complete_create(
+         self,
+         command: BackupCreateCommand,
+         *,
+         manifest: BackupManifest,
+         path: Path,
+         confirmation_label: str,
+         content_profile_ids: Sequence[UUID] | None = None,
+     ) -> ManagedBackup:
+         del content_profile_ids
++        if command.backup_id in self._failed_creates:
++            raise PermissionError("managed_backup_create_failed")
+         now = self._clock()
+         record = ManagedBackup(
+             backup_id=command.backup_id,
+             path=path,
+             confirmation_label=confirmation_label,
+             manifest=manifest,
+             manifest_sha256=manifest.manifest_sha256,
+             state="available",
+             integrity_state="not_verified",
+             created_at=now,
+             completed_at=now,
+         )
+         self._backups[record.backup_id] = record
++        self._pending_creates.pop(record.backup_id, None)
+         self._create_idempotency[record.backup_id] = command.idempotency_key
+         return record
+ 
+     async def mark_failed(
+         self,
+         backup_id: UUID,
+         reason: str,
+         *,
+         restore_id: UUID | None = None,
+     ) -> None:
+         del reason
+         if type(backup_id) is not UUID:
+             raise TypeError("managed backup id must be exact")
+         if restore_id is not None and type(restore_id) is not UUID:
+             raise TypeError("managed backup restore id must be exact")
+         existing = self._backups.get(backup_id)
+         if existing is not None:
+             if restore_id is not None and existing.restore_run_id != restore_id:
+                 return
+             self._backups[backup_id] = replace(
+                 existing,
+                 state="failed",
+                 integrity_state="failed",
+             )
++            return
++        if restore_id is not None or backup_id in self._failed_creates:
++            return
++        pending = self._pending_creates.pop(backup_id, None)
++        if pending is None:
++            return
++        command, created_at = pending
++        self._failed_creates[backup_id] = FailedBackupCreation(
++            backup_id=backup_id,
++            path=command.destination,
++            created_at=created_at,
++            completed_at=self._clock(),
++        )
+ 
+-    async def list_backups(self) -> tuple[ManagedBackup, ...]:
++    async def list_backups(self) -> tuple[ManagedBackup | FailedBackupCreation, ...]:
+         return tuple(
+             sorted(
+-                self._backups.values(),
++                (*self._backups.values(), *self._failed_creates.values()),
+                 key=lambda backup: (backup.created_at, backup.backup_id.int),
+                 reverse=True,
+             )
+         )
+ 
+     async def require_backup(self, backup_id: UUID) -> ManagedBackup:
+         if type(backup_id) is not UUID:
+             raise TypeError("managed backup id must be exact")
+         backup = self._backups.get(backup_id)
+         if backup is None:
+             raise PermissionError("managed_backup_not_found")
+         return backup
+ 
+     async def mark_verified(
+         self,
+         backup_id: UUID,
+         *,
+         manifest_sha256: str,
+     ) -> ManagedBackup:
+         backup = await self.require_backup(backup_id)
+         _require_sha256(manifest_sha256, "backup manifest sha256")
+         verified = replace(
+             backup,
+             state="verified",
+             integrity_state="verified",
+@@ -721,54 +764,57 @@ class BackupService:
+         )
+         ensure_private_directory(command.destination.parent)
+         existing = await self._catalog.begin_create(command)
+         if existing is not None:
+             return existing
+         try:
+             snapshot = await self._database.verified_online_backup_after_checkpoint()
+             key_bundle = (
+                 await self._keys.required_recovery_bundle_without_provider_tls_passkey_private()
+             )
+             content_profile_ids = await self._content_profile_ids(snapshot, key_bundle)
+             recipients = await self._active_recipients(command.recipient_key_id)
+             manifest = self._writer_factory(command.destination).write(
+                 snapshot,
+                 recipients,
+                 key_bundle,
+             )
+             return await self._catalog.complete_create(
+                 command,
+                 manifest=manifest,
+                 path=command.destination,
+                 confirmation_label=_confirmation_label(command.backup_id, manifest),
+                 content_profile_ids=content_profile_ids,
+             )
+         except BaseException as error:
+-            await self._catalog.mark_failed(command.backup_id, type(error).__name__)
++            try:
++                await self._catalog.mark_failed(command.backup_id, type(error).__name__)
++            except Exception:
++                error.add_note("backup failure state persistence failed")
+             raise
+ 
+-    async def list(self) -> tuple[ManagedBackup, ...]:
++    async def list(self) -> tuple[ManagedBackup | FailedBackupCreation, ...]:
+         return await self._catalog.list_backups()
+ 
+     async def verify(
+         self,
+         command: BackupVerifyCommand,
+         auth: AuthContext,
+     ) -> BackupVerificationResult:
+         self._require_passkey_bound(
+             command,
+             auth,
+             action_name="backup.verify",
+             resource_id=command.backup_id,
+             parameters=backup_verify_parameters(
+                 backup_id=command.backup_id,
+                 manifest_sha256=command.manifest_sha256,
+             ),
+         )
+         backup = await self._catalog.require_backup(command.backup_id)
+         if backup.manifest_sha256 != command.manifest_sha256:
+             raise PermissionError("backup_manifest_mismatch")
+         verified = await self._verify_archive(
+             backup,
+             command.idempotency_key,
+         )
+         if verified.manifest.manifest_sha256 != command.manifest_sha256:
+@@ -808,55 +854,58 @@ class BackupService:
+         )
+         try:
+             verified = await self._verify_archive(
+                 backup,
+                 command.idempotency_key,
+             )
+             if verified.manifest.manifest_sha256 != command.manifest_sha256:
+                 raise PermissionError("backup_manifest_mismatch")
+             receipt = await self._switcher.atomic_restore(command.backup_id, verified)
+             if type(receipt) is not BackupRestoreReceipt:
+                 raise TypeError("backup restore switch receipt must be exact")
+             if (
+                 receipt.backup_id != command.backup_id
+                 or receipt.manifest_sha256 != command.manifest_sha256
+                 or receipt.verified != verified
+             ):
+                 raise PermissionError("backup_restore_receipt_mismatch")
+             if receipt.provider_credentials_restored or receipt.tls_credentials_restored:
+                 raise PermissionError("restore_imported_prohibited_credentials")
+             await self._catalog.mark_restored(
+                 command.backup_id,
+                 restore_id=command.idempotency_key,
+             )
+             return receipt
+         except BaseException as error:
+-            await self._catalog.mark_failed(
+-                command.backup_id,
+-                type(error).__name__,
+-                restore_id=command.idempotency_key,
+-            )
++            try:
++                await self._catalog.mark_failed(
++                    command.backup_id,
++                    type(error).__name__,
++                    restore_id=command.idempotency_key,
++                )
++            except Exception:
++                error.add_note("backup failure state persistence failed")
+             raise
+ 
+     async def read_private_key_again(self, recipient_id: str) -> None:
+         _require_token(recipient_id, "recovery recipient id")
+         return None
+ 
+     def keychain_dump(self) -> bytes:
+         debug = getattr(self._keys, "debug_secret_storage", None)
+         if not callable(debug):
+             return b""
+         value = debug()
+         if type(value) is not bytes:
+             raise TypeError("backup debug secret storage must be bytes")
+         return value
+ 
+     async def _content_profile_ids(
+         self,
+         snapshot: Path,
+         key_bundle: BackupKeyBundle,
+     ) -> tuple[UUID, ...] | None:
+         if self._content_indexer is None:
+             return None
+         recovery_bundle = key_bundle.recovery_bundle
+         if recovery_bundle is None:
+             return ()
+@@ -1521,44 +1570,45 @@ def _require_sha256(value: object, label: str) -> str:
+ 
+ 
+ def _utc_now() -> datetime:
+     return datetime.now(UTC)
+ 
+ 
+ __all__ = [
+     "BackupCatalogPort",
+     "BackupContentIndexerPort",
+     "BackupCreateCommand",
+     "BackupDatabasePort",
+     "BackupExternalActionProvider",
+     "BackupIntegrityState",
+     "BackupKeyProviderPort",
+     "BackupLifecycleState",
+     "BackupLifecycleActionCommandMapper",
+     "BackupOperationsPort",
+     "BackupRecipientRepositoryPort",
+     "BackupRecoveryRecipientCommand",
+     "BackupRestoreCommand",
+     "BackupRestoreReceipt",
+     "BackupService",
+     "BackupSwitcherPort",
+     "BackupVerificationResult",
+     "BackupVerifyCommand",
++    "FailedBackupCreation",
+     "FailClosedBackupOperations",
+     "InMemoryBackupRecipientRepository",
+     "InMemoryManagedBackupCatalog",
+     "LocalPresenceVerifierPort",
+     "ManagedBackup",
+     "OneTimePrivateRecoveryKeyView",
+     "PostDeletionBackupArchiveCreator",
+     "SecretProviderBackupKeyProvider",
+     "SecretProviderProfileExportIdentityProvider",
+     "SecretProviderProfileExportKeyProvider",
+     "age_public_key_to_recipient",
+     "age_secret_key_from_private_bytes",
+     "backup_create_parameters",
+     "backup_recovery_key_create_parameters",
+     "backup_restore_parameters",
+     "backup_verify_parameters",
+     "recipient_to_age_public_key",
+     "recovery_private_key_to_identity",
+ ]
+
+diff --git a/tests/unit/data_lifecycle/test_failed_backup_creation.py b/tests/unit/data_lifecycle/test_failed_backup_creation.py
+new file mode 100644
+index 0000000..a497888
+--- /dev/null
++++ b/tests/unit/data_lifecycle/test_failed_backup_creation.py
+@@ -0,0 +1,308 @@
++from __future__ import annotations
++
++from datetime import UTC, datetime, timedelta
++from pathlib import Path
++from uuid import UUID, uuid4
++
++import pytest
++from tuntun_contracts.actions import ActionBinding
++from tuntun_contracts.base import canonical_mapping_bytes
++from tuntun_contracts.commitments import commit_private
++from tuntun_contracts.policy import AssuranceLevel, AuthContext
++from tuntun_core.cli.commands.backup import _json_ready
++from tuntun_core.services.actions.parameter_binding import ActionBindingVerifier
++from tuntun_core.services.data_lifecycle.backup import (
++    BackupCreateCommand,
++    BackupRestoreCommand,
++    BackupService,
++    FailedBackupCreation,
++    InMemoryManagedBackupCatalog,
++    ManagedBackup,
++    backup_create_parameters,
++    backup_restore_parameters,
++)
++from tuntun_core.services.data_lifecycle.backup_format import BackupManifest
++
++NOW = datetime(2026, 9, 20, 9, 30, tzinfo=UTC)
++LATER = NOW + timedelta(seconds=7)
++PARAMETER_ROOT = b"P" * 32
++PARAMETER_KEY_ID = "failed-backup-test-v1"
++MANIFEST_SHA256 = "a" * 64
++
++
++def _binding(
++    *,
++    action_name: str,
++    resource_id: UUID,
++    actor_id: UUID,
++    parameters: dict[str, object],
++) -> ActionBinding:
++    return ActionBinding(
++        household_id=uuid4(),
++        proposal_id=uuid4(),
++        turn_id=uuid4(),
++        idempotency_key=uuid4(),
++        action_name=action_name,
++        resource_type="backup",
++        resource_id=resource_id,
++        parameter_commitment=commit_private(
++            PARAMETER_ROOT,
++            PARAMETER_KEY_ID,
++            "action.parameters",
++            canonical_mapping_bytes(parameters),
++        ),
++        policy_version="phase1-v1",
++        session_id=uuid4(),
++        subject_id=actor_id,
++    )
++
++
++def _auth(binding: ActionBinding) -> AuthContext:
++    assert binding.subject_id is not None
++    return AuthContext(
++        grant_id=uuid4(),
++        subject_id=binding.subject_id,
++        binding=binding,
++        assurance=AssuranceLevel.PASSKEY_VERIFIED,
++        assurance_source="passkey",
++        consumed_at=NOW,
++    )
++
++
++def _create_command(tmp_path: Path, backup_id: UUID) -> BackupCreateCommand:
++    recipient_key_id = "owner-recovery-v1"
++    actor_id = uuid4()
++    parameters = backup_create_parameters(
++        backup_id=backup_id,
++        recipient_key_id=recipient_key_id,
++    )
++    binding = _binding(
++        action_name="backup.create",
++        resource_id=backup_id,
++        actor_id=actor_id,
++        parameters=parameters,
++    )
++    return BackupCreateCommand(
++        household_id=binding.household_id,
++        proposal_id=binding.proposal_id,
++        idempotency_key=binding.idempotency_key,
++        backup_id=backup_id,
++        recipient_key_id=recipient_key_id,
++        destination=tmp_path / f"{backup_id}.ttbk",
++        binding=binding,
++    )
++
++
++def _restore_command(backup_id: UUID) -> BackupRestoreCommand:
++    actor_id = uuid4()
++    parameters = backup_restore_parameters(
++        backup_id=backup_id,
++        manifest_sha256=MANIFEST_SHA256,
++    )
++    binding = _binding(
++        action_name="backup.restore",
++        resource_id=backup_id,
++        actor_id=actor_id,
++        parameters=parameters,
++    )
++    return BackupRestoreCommand(
++        household_id=binding.household_id,
++        proposal_id=binding.proposal_id,
++        idempotency_key=binding.idempotency_key,
++        backup_id=backup_id,
++        manifest_sha256=MANIFEST_SHA256,
++        binding=binding,
++    )
++
++
++def _manifest() -> BackupManifest:
++    return BackupManifest(
++        archive_id="archive-1",
++        manifest_sha256=MANIFEST_SHA256,
++        plaintext_sha256="b" * 64,
++        total_plaintext_bytes=1,
++        chunk_count=1,
++    )
++
++
++@pytest.mark.asyncio
++async def test_creation_failure_is_listed_without_fabricated_archive_metadata(
++    tmp_path: Path,
++) -> None:
++    times = iter((NOW, LATER, LATER))
++    catalog = InMemoryManagedBackupCatalog(clock=lambda: next(times))
++    failed_command = _create_command(tmp_path, uuid4())
++
++    assert await catalog.begin_create(failed_command) is None
++    await catalog.mark_failed(failed_command.backup_id, "RuntimeError")
++
++    assert await catalog.list_backups() == (
++        FailedBackupCreation(
++            backup_id=failed_command.backup_id,
++            path=failed_command.destination,
++            created_at=NOW,
++            completed_at=LATER,
++        ),
++    )
++    failed = (await catalog.list_backups())[0]
++    assert failed.confirmation_label is None
++    assert failed.manifest is None
++    assert failed.manifest_sha256 is None
++    assert failed.verified_at is None
++    assert failed.restore_run_id is None
++    assert failed.restored_at is None
++    assert _json_ready(failed) == {
++        "backup_id": str(failed_command.backup_id),
++        "path": str(failed_command.destination),
++        "created_at": "2026-09-20T09:30:00Z",
++        "completed_at": "2026-09-20T09:30:07Z",
++        "state": "failed",
++        "integrity_state": "failed",
++        "confirmation_label": None,
++        "manifest": None,
++        "manifest_sha256": None,
++        "verified_at": None,
++        "restore_run_id": None,
++        "restored_at": None,
++    }
++
++    with pytest.raises(PermissionError, match="managed_backup_not_found"):
++        await catalog.require_backup(failed_command.backup_id)
++    with pytest.raises(PermissionError, match="managed_backup_create_failed"):
++        await catalog.begin_create(failed_command)
++    with pytest.raises(PermissionError, match="managed_backup_create_failed"):
++        await catalog.complete_create(
++            failed_command,
++            manifest=_manifest(),
++            path=failed_command.destination,
++            confirmation_label="must-not-complete",
++        )
++
++
++@pytest.mark.asyncio
++async def test_complete_records_retain_success_and_failure_semantics(tmp_path: Path) -> None:
++    catalog = InMemoryManagedBackupCatalog(clock=lambda: NOW)
++    command = _create_command(tmp_path, uuid4())
++    assert await catalog.begin_create(command) is None
++    completed = await catalog.complete_create(
++        command,
++        manifest=_manifest(),
++        path=command.destination,
++        confirmation_label="backup-complete",
++    )
++
++    assert type(completed) is ManagedBackup
++    assert await catalog.begin_create(command) is completed
++    await catalog.mark_failed(command.backup_id, "RuntimeError")
++    listed = await catalog.list_backups()
++    assert len(listed) == 1
++    assert type(listed[0]) is ManagedBackup
++    assert listed[0].state == "failed"
++    assert listed[0].integrity_state == "failed"
++    assert listed[0].manifest is completed.manifest
++    with pytest.raises(PermissionError, match="managed_backup_create_failed"):
++        await catalog.begin_create(command)
++
++
++class _FailingDatabase:
++    def __init__(self, error: Exception) -> None:
++        self.error = error
++
++    async def verified_online_backup_after_checkpoint(self) -> Path:
++        raise self.error
++
++
++class _FailingIdentityKeys:
++    def __init__(self, error: Exception) -> None:
++        self.error = error
++
++    async def local_identity(self) -> object:
++        raise self.error
++
++
++class _FailurePersistenceCatalog(InMemoryManagedBackupCatalog):
++    def __init__(self, persistence_error: Exception) -> None:
++        super().__init__(clock=lambda: NOW)
++        self.persistence_error = persistence_error
++        self.restore_ids: list[UUID | None] = []
++
++    async def mark_failed(
++        self,
++        backup_id: UUID,
++        reason: str,
++        *,
++        restore_id: UUID | None = None,
++    ) -> None:
++        del backup_id, reason
++        self.restore_ids.append(restore_id)
++        raise self.persistence_error
++
++
++class _Unused:
++    pass
++
++
++def _service(*, database: object, keys: object, catalog: object, tmp_path: Path) -> BackupService:
++    return BackupService(
++        database=database,  # type: ignore[arg-type]
++        keys=keys,  # type: ignore[arg-type]
++        recipients=_Unused(),  # type: ignore[arg-type]
++        catalog=catalog,  # type: ignore[arg-type]
++        presence=_Unused(),  # type: ignore[arg-type]
++        binding_verifier=ActionBindingVerifier(),
++        switcher=_Unused(),  # type: ignore[arg-type]
++        quarantine_dir=tmp_path / "quarantine",
++    )
++
++
++@pytest.mark.asyncio
++async def test_create_preserves_original_error_when_failure_persistence_fails(
++    tmp_path: Path,
++) -> None:
++    original = RuntimeError("original create failure")
++    persistence = ValueError("secondary persistence failure")
++    catalog = _FailurePersistenceCatalog(persistence)
++    command = _create_command(tmp_path, uuid4())
++    service = _service(
++        database=_FailingDatabase(original),
++        keys=_Unused(),
++        catalog=catalog,
++        tmp_path=tmp_path,
++    )
++
++    with pytest.raises(RuntimeError) as caught:
++        await service.create(command, _auth(command.binding))
++
++    assert caught.value is original
++    assert caught.value.__notes__ == ["backup failure state persistence failed"]
++    assert catalog.restore_ids == [None]
++
++
++@pytest.mark.asyncio
++async def test_restore_preserves_original_error_and_restore_run_ownership(
++    tmp_path: Path,
++) -> None:
++    original = RuntimeError("original restore failure")
++    persistence = ValueError("secondary persistence failure")
++    catalog = _FailurePersistenceCatalog(persistence)
++    create = _create_command(tmp_path, uuid4())
++    await catalog.complete_create(
++        create,
++        manifest=_manifest(),
++        path=create.destination,
++        confirmation_label="backup-complete",
++    )
++    restore = _restore_command(create.backup_id)
++    service = _service(
++        database=_Unused(),
++        keys=_FailingIdentityKeys(original),
++        catalog=catalog,
++        tmp_path=tmp_path,
++    )
++
++    with pytest.raises(RuntimeError) as caught:
++        await service.restore(restore, _auth(restore.binding))
++
++    assert caught.value is original
++    assert caught.value.__notes__ == ["backup failure state persistence failed"]
++    assert catalog.restore_ids == [restore.idempotency_key]

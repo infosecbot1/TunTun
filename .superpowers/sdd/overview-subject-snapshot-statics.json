@@ -1,0 +1,30 @@
+{
+  "formatter": {
+    "chunk_id": "384ca3",
+    "wall_time_seconds": 0.550132333,
+    "exit_code": 0,
+    "original_token_count": 5,
+    "output": "1 file reformatted\n"
+  },
+  "ruff": {
+    "chunk_id": "5d1ad3",
+    "wall_time_seconds": 0.437155541,
+    "exit_code": 0,
+    "original_token_count": 5,
+    "output": "All checks passed!\n"
+  },
+  "format": {
+    "chunk_id": "730d46",
+    "wall_time_seconds": 0.268111542,
+    "exit_code": 0,
+    "original_token_count": 7,
+    "output": "1 file already formatted\n"
+  },
+  "ast": {
+    "chunk_id": "1a2c3e",
+    "wall_time_seconds": 0.398674458,
+    "exit_code": 0,
+    "original_token_count": 34,
+    "output": "All 61 untouched top-level nodes identical; original assertions/decorators/SQL/rollback/raises preserved for five selected definitions\n"
+  }
+}

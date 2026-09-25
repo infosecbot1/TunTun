@@ -1,0 +1,63 @@
+# Search Status canonical compatibility: independent design review
+
+2026-09-22. Static, bounded design review; no Python/import/test/SQL/Node/Git/install/network/browser/listener/live/credential action. Only this review artifact was written. No serializer behavior was tested.
+
+Reviewed proposal SHA-256: `4e5f9855c30a1f77949f8a88ae8bd4b67faad9eeed6436e713c74fc59f45b793` (`search-status-canonical-compat-design.md`, all 148 lines). Reviewed preflight SHA-256: `2e72ece4f87fc0bb5cc296b4538946553ef7b10d789f8e18c123969c36b46d17`, including its compatibility trace. Read governing plan Global Constraints, Gates A–E, complete Task 1 and Task 6. Paths below are repository-relative; proposal/preflight/plan names are under `.superpowers/sdd/`.
+
+## Separate verdicts
+
+- **Spec: conditional pass for A as a design choice. C=0, I=0, M=0 substantive specification conflicts.** The explicit correction to the canonical profile representation is consistent with the accepted semantic profile default and exact session target. Root must record it in the governing documents before release; it is not already adopted by this review.
+- **Design quality: changes required before source release. C=0, I=1, M=2.** I1 is an executable evidence/ownership omission, not a finding that A's representation is unsound. M1–M2 make implementation and proof expectations precise. No new major product or authority decision was identified.
+
+C/I/M mean critical/important/minor review findings. The existing ownership release and Gates B–E remain intact (`search-status-plan-draft.md:21–47`). This is neither implementation approval nor complete-feature acceptance.
+
+## I1 — Own the old-oracle capture and actual prepared replay test, not only their desired outcomes
+
+`search-status-canonical-compat-design.md:122` names two security suites and `tests/integration/actions/test_action_repository.py`; `:133–135` additionally requires pre-change evidence capture and actual prepared redisplay/executed replay. The artifact does not name an oracle output, capture helper or cohesive coordinator/reopen suite. This must be resolved before the first contract edit, because a later new-model seal/open is not a historical oracle.
+
+Concrete source evidence:
+
+- Existing crypto and provenance helpers construct timer drafts at `tests/security/test_action_proposal_crypto.py:19` and `tests/security/test_action_provenance.py:25`; neither already supplies frozen search envelopes.
+- Repository fixtures also construct timer proposals (`tests/integration/actions/test_action_repository.py:214–264`). Its real proposal service is embedded in a claim-authority helper (`:582–612`), not a prepared-coordinator harness.
+- Existing coordinator tests use a canned intent commitment (`tests/unit/api/test_owner_mutation_coordinator.py:214–221`) and a fake reload that simply returns a supplied staged object (`:234–255`). Reusing those fakes would bypass precisely the compatibility fence under review.
+- Actual prepared redisplay reopens through `api/mutations.py:641–664`; executed replay reopens and requires durable acceptance at `:391–417` (both under `apps/core/src/tuntun_core/`). Public restage uses real provenance, validation and a newly sealed candidate before `_same_retry` (`services/actions/proposals.py:394–445`).
+
+Recommended exact bounded ownership additions to Task 1:
+
+1. **Create `tests/fixtures/search_canonical_compatibility.py`.** Own a fixed synthetic mapper/preimage, fixed clock/context/IDs and clearly labelled synthetic key material, lossless oracle encoding/loading, and a capture helper. This is a test producer, not evidence that any historical installed search mapper existed.
+2. **Create `tests/fixtures/synthetic/search-action-v1-legacy-evidence.json`.** Freeze canonical draft and complete proposal bytes as base64, original envelope components/commitments, original provenance and row projections, exact synthetic keys/key IDs/context, and prepared/grant/claim/receipt evidence with the corresponding exact intent/parameter preimages. Include no-web, controlled-with-consent and experimental contract evidence; add an unaffected action control. The prepared replay cases can be profile actions; experimental stays evidence-only.
+3. **Create `tests/integration/actions/test_search_canonical_compatibility.py`.** Own real `MutationCoordinator` + `ActionProposalService` + crypto/provenance/reopen/retry and durable-acceptance checks, with bounded storage/authority fakes only at the declared interfaces. Do not replace proposal reload, canonical checking, persisted provenance verification, or durable acceptance with canned success. The test helper may compose existing authenticators/services; no generic production edit is required merely to enable assertions. Security suites can consume the same frozen oracle for individual fence failures.
+
+Make the capture phase executable before source edits: the new suite should expose `test_capture_pre_extension_oracle`, opt-in only with `TUNTUN_CAPTURE_LEGACY_SEARCH=1`, calling the helper and refusing to overwrite an existing oracle. The separately released command is:
+
+```text
+TUNTUN_CAPTURE_LEGACY_SEARCH=1 .venv/bin/python -m pytest tests/integration/actions/test_search_canonical_compatibility.py::test_capture_pre_extension_oracle -q -m "not live_cloud and not reachy_hardware"
+```
+
+This is a prescribed future interface, not an existing or executed test. Before producing output, verify the pre-extension `actions.py` SHA `192ef0e8cb1a60eda69aab00903c8ba38eee62bf16ad25b706a54f88f39f1e1f` and manifest hashes of every production source used by capture. Capture through real old `seal`/provenance and actual generic preparation/execution services using the synthetic mapper, then independently reopen/check the capture under the unchanged model and record the resulting oracle SHA. Root reviews and freezes the output before allowing the contract edit. Normal test runs load that frozen file and cannot regenerate it; the capture test skips unless explicitly opted in and fails after source drift. No installed store is read.
+
+After the contract edit, run the named security suites, new integration suite, relevant repository regressions, and Task 1 contract suites. Assert the originally loaded encrypted rows and evidence are unchanged after restage/redisplay/replay. A capture/setup/import failure is a tooling/setup failure, not behavioral RED. If this harness needs further files or real-service support, name the exact additional ownership before editing; do not silently replace authenticators with stubs to fit this filemap.
+
+## M1 — Make the parameter builder usable before a committed draft exists
+
+`search-status-canonical-compat-design.md:102–108` correctly identifies the circularity but illustrates only `search_preference_parameters(draft)`. Before Task 6 release, specify a value-first builder taking a closed validated set of subject/profile/mode/consent/scope/target/revision fields, plus a thin draft adapter that extracts that same set. Both mapper and provider must call the one value-to-mapping implementation. The new `services/actions/parameter_binding.py` ownership must enter Task 6's exact list (`search-status-plan-draft.md:211`). Do not create a placeholder commitment or a post-provenance mutated draft to call a draft-only builder. This is an interface clarification, not a separate commitment algorithm or authority source.
+
+## M2 — Preserve denial expectations without assuming exception normalization or zero candidate sealing
+
+The invalid-object obligation at `search-status-canonical-compat-design.md:137` is correct, but the release brief should define rejection as producing no accepted evidence/side effect, then record the actual exception boundary. The validator catches `AttributeError`, `TypeError`, and `ValidationError` (`services/actions/validator.py:54–60`); crypto seal catches only `ValidationError` during revalidation (`adapters/sqlcipher/action_proposal_crypto.py:64–67`). Installed `pydantic_core/_pydantic_core.pyi:896` declares `PydanticSerializationError(ValueError)`. A wrap-serializer error may therefore fail closed without becoming the existing normalized `PermissionError`. Static inspection cannot prove the actual nested exception path. Do not promise that error type or casually widen generic catches; route unexpected exception handling needs a separately scoped finding if runtime evidence shows it matters.
+
+Similarly, public restage deliberately calls `seal` for a candidate before looking up the old row (`services/actions/proposals.py:416–428`). The required “no replacement ciphertext/no new provenance/evidence write” means persisted originals and write counts remain unchanged, not that candidate sealing/attestation computation is forbidden. Tests must allow this existing path while proving no replacement is persisted.
+
+## Soundness assessment and unverified proof gates
+
+**Canonical uniqueness.** A valid semantic profile/experimental draft always omits exactly three new keys; session always includes all three. Explicit/default profile inputs are equivalent ordinary inputs, but a signed plaintext retaining those extra keys must fail strict canonical parsing (`base.py:265–270`). Old null/default fields and timestamp treatment remain the default handler's responsibility. This gives a coherent unique encoding contract; the actual byte equalities remain unverified.
+
+**Invalid objects and nesting.** Sharing the exact scope-shape guard before the handler/deletion is the correct safeguard against dropping forged target data (`proposal:81`). Direct serialization alone is insufficient: test unchecked construction, unchecked copy and deliberate mutation directly and inside an unchecked `ValidatedActionProposal`, through canonical bytes, provenance, validator and seal, in Python/JSON modes. Explicitly test unknown action/scope values, wrong UUID type, bool/string/float/nonpositive revisions, and profile/experimental with either target populated. No lossy fallback or accepted evidence is allowed. Also retain existing mode/consent/resource validation regressions; the new guard does not claim to revalidate every old field during direct serialization.
+
+**Schema.** The proposal appropriately requires both validation and serialization schema closure. Installed Pydantic infers a model serializer's return schema from its annotation (`.venv/lib/python3.12/site-packages/pydantic/_internal/_generate_schema.py:2505–2528`), and JSON schema generation uses that return schema (`pydantic/json_schema.py:2130–2134`). Thus annotating the wrapper `dict[str, Any]` is a concrete broadening risk even without explicit `return_type`. Future assertions must inspect the draft and containing discriminated union in both modes, preserve closed properties and exact scalar constraints, and represent the session target/revision dependency accurately. Do not defer discovering loss of schema closure until Task 11; Task 1 can inspect in-memory schemas while generated artifacts remain deferred.
+
+**Legacy evidence and replay.** The common model serializer can preserve both envelope canonical ingress and standalone provenance; `_open_persisted` checks both plus binding/projections (`services/actions/proposals.py:608–633`). Frozen pre-extension envelopes, attestations, rows and real retry are necessary. For prepared replay use the exact synthetic historical mapper/preimages frozen at capture, not a constant commitment or a new scope-aware algorithm asserted equivalent to unknown history. Preserve expiry/revocation denial for unconsumed work; already executed receipt replay is a distinct supported state. The proposal explicitly avoids an installed-empty-store inference and keeps experimental unregistered.
+
+**Fresh identity and authority.** Canonical distinction does not bind the separate `action.parameters` or prepared-intent preimage automatically. Task 6 must vary scope/S-versus-T/R-versus-R+1 through real mapper/provider verifiers and prepared retry, and reject reused idempotency with different meaning. Current adult/household/profile/consent/session/revision checks and profile veto remain independent consume-time obligations (`proposal:110–114,138–139`). The compatibility serializer supplies none of that authority.
+
+Root may select A now as the bounded refinement after recording I1 and the clarifications. Source release still requires ownership transfer, an owned pre-edit capture phase, the revised canonical rule and exact test map. Any inability to preserve nested rejection/closed schema within this model boundary, or a proposed relaxation of cryptographic/replay checks, returns to root; it is not covered by this conditional design verdict.

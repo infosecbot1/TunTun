@@ -1,0 +1,1325 @@
+diff --git a/apps/core/src/tuntun_core/api/profile_mutations.py b/apps/core/src/tuntun_core/api/profile_mutations.py
+new file mode 100644
+index 0000000..e38f01e
+--- /dev/null
++++ b/apps/core/src/tuntun_core/api/profile_mutations.py
+@@ -0,0 +1,38 @@
++from __future__ import annotations
++
++from collections.abc import Awaitable, Callable
++from dataclasses import dataclass
++from typing import Protocol
++from uuid import UUID
++
++from tuntun_contracts.actions import ActionReceipt
++from tuntun_core.api.dtos import OneTimeDownloadView
++from tuntun_core.api.mutations import PreparedMutation
++from tuntun_core.api.owner_auth import OwnerRequestContext
++
++
++class ProfileMutationCoordinatorPort(Protocol):
++    async def prepare(
++        self, context: OwnerRequestContext, intent: object, idempotency_key: UUID
++    ) -> PreparedMutation: ...
++
++    async def execute(
++        self, context: OwnerRequestContext, intent: object, idempotency_key: UUID, grant_id: UUID
++    ) -> ActionReceipt: ...
++
++
++@dataclass(frozen=True, slots=True)
++class OwnerProfileMutationPorts:
++    mutations: ProfileMutationCoordinatorPort | None = None
++    export_view: (
++        Callable[[OwnerRequestContext, ActionReceipt], Awaitable[OneTimeDownloadView]] | None
++    ) = None
++
++    def __post_init__(self) -> None:
++        if self.mutations is not None and (
++            not callable(getattr(self.mutations, "prepare", None))
++            or not callable(getattr(self.mutations, "execute", None))
++        ):
++            raise TypeError("owner profile mutation coordinator is invalid")
++        if self.export_view is not None and not callable(self.export_view):
++            raise TypeError("owner profile result callback is invalid")
+
+diff --git a/apps/core/src/tuntun_core/api/routes/profiles.py b/apps/core/src/tuntun_core/api/routes/profiles.py
+new file mode 100644
+index 0000000..1b69b23
+--- /dev/null
++++ b/apps/core/src/tuntun_core/api/routes/profiles.py
+@@ -0,0 +1,249 @@
++from __future__ import annotations
++
++import json
++from typing import Any
++from uuid import UUID
++
++from fastapi import Depends, FastAPI, HTTPException, Request
++from fastapi.responses import JSONResponse
++from pydantic import ValidationError
++from tuntun_contracts.actions import ActionReceipt, ProfileActionDraft
++from tuntun_core.api.dtos import (
++    AcceptedOperationView,
++    ExactLabelMutationRequest,
++    OneTimeDownloadView,
++    ProfileDeleteRequest,
++    StepUpRequiredView,
++)
++from tuntun_core.api.mutations import PreparedMutation
++from tuntun_core.api.owner_auth import (
++    OwnerRequestContext,
++    owner_context,
++    revalidate_owner_request_context,
++)
++from tuntun_core.api.owner_reads import CanonicalUuidPath
++from tuntun_core.api.profile_action_mapper import (
++    ProfileDeleteIntent,
++    ProfileExportIntent,
++    ProfileLifecycleIntent,
++)
++from tuntun_core.api.profile_consent_dtos import ProfileExportRequest
++from tuntun_core.api.profile_mutations import OwnerProfileMutationPorts
++from tuntun_core.services.actions.receipts import ActionReceiptValidator
++from tuntun_core.services.data_lifecycle.deletion import ManagedBackupReconciliationPending
++
++_OWNER_CONTEXT = Depends(owner_context)
++_NO_STORE = {"Cache-Control": "no-store"}
++_CONFLICTS = frozenset(
++    {
++        "prepared_mutation_intent_mismatch",
++        "prepared_mutation_replay_mismatch",
++        "prepared_mutation_expired",
++        "prepared_mutation_not_open",
++    }
++)
++
++
++def register_owner_profile_routes(app: FastAPI) -> None:
++    async def export_profile(
++        profile_id: CanonicalUuidPath,
++        request: Request,
++        context: OwnerRequestContext = _OWNER_CONTEXT,
++    ) -> JSONResponse:
++        payload = await _parse_body(request, ProfileExportRequest)
++        intent = ProfileExportIntent(
++            profile_id=profile_id,
++            exact_label=payload.exact_label,
++            format=payload.desired_export.format,
++            scope=payload.desired_export.scope,
++        )
++        response = await _execute_or_prepare(request, context, intent, payload)
++        await revalidate_owner_request_context(request, context)
++        return response
++
++    async def delete_profile(
++        profile_id: CanonicalUuidPath,
++        request: Request,
++        context: OwnerRequestContext = _OWNER_CONTEXT,
++    ) -> JSONResponse:
++        payload = await _parse_body(request, ProfileDeleteRequest)
++        intent = ProfileDeleteIntent(profile_id=profile_id, exact_label=payload.exact_label)
++        response = await _execute_or_prepare(request, context, intent, payload)
++        await revalidate_owner_request_context(request, context)
++        return response
++
++    app.add_api_route(
++        "/api/v1/profiles/{profile_id}/exports",
++        export_profile,
++        methods=["POST"],
++        response_model=OneTimeDownloadView,
++        responses={428: {"model": StepUpRequiredView}},
++        openapi_extra=_request_schema(ProfileExportRequest),
++    )
++    app.add_api_route(
++        "/api/v1/profiles/{profile_id}",
++        delete_profile,
++        methods=["DELETE"],
++        response_model=AcceptedOperationView,
++        responses={428: {"model": StepUpRequiredView}},
++        openapi_extra=_request_schema(ProfileDeleteRequest),
++    )
++
++
++async def _parse_body[T: ExactLabelMutationRequest](request: Request, model: type[T]) -> T:
++    try:
++        if request.scope.get("query_string"):
++            raise ValueError("query not allowed")
++        raw = await request.body()
++        # Pydantic accepts the last duplicate field; a signed mutation must have
++        # exactly one unambiguous representation of each submitted field.
++        json.loads(raw, object_pairs_hook=_unique_object, parse_constant=_invalid_constant)
++        payload = model.model_validate_json(raw, strict=True)
++        values = request.headers.getlist("idempotency-key")
++        if len(values) != 1 or values[0] != str(payload.idempotency_key):
++            raise ValueError("idempotency header mismatch")
++        return payload
++    except (ValueError, TypeError, UnicodeError, RecursionError, ValidationError) as error:
++        raise _error(422, "profile_mutation_invalid") from error
++
++
++def _unique_object(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
++    result: dict[str, Any] = {}
++    for key, value in pairs:
++        if key in result:
++            raise ValueError("duplicate field")
++        result[key] = value
++    return result
++
++
++def _invalid_constant(value: str) -> None:
++    del value
++    raise ValueError("invalid JSON constant")
++
++
++async def _execute_or_prepare(
++    request: Request,
++    context: OwnerRequestContext,
++    intent: ProfileLifecycleIntent,
++    payload: ExactLabelMutationRequest,
++) -> JSONResponse:
++    ports = getattr(request.app.state, "owner_profile_mutation_ports", None)
++    if (
++        type(ports) is not OwnerProfileMutationPorts
++        or ports.mutations is None
++        or (type(intent) is ProfileExportIntent and ports.export_view is None)
++    ):
++        raise _error(503, "profile_mutation_unavailable")
++    try:
++        if payload.step_up_grant_id is None:
++            prepared = await ports.mutations.prepare(context, intent, payload.idempotency_key)
++            _require_prepared(prepared, context, intent, payload.idempotency_key)
++            view = StepUpRequiredView(
++                code="step_up_required",
++                prepared_mutation_id=prepared.id,
++                idempotency_key=payload.idempotency_key,
++                required_assurance="passkey_verified",
++                display_text=prepared.display_text,
++            )
++            return JSONResponse(view.model_dump(mode="json"), status_code=428, headers=_NO_STORE)
++        receipt = await ports.mutations.execute(
++            context, intent, payload.idempotency_key, payload.step_up_grant_id
++        )
++        if type(receipt) is not ActionReceipt:
++            raise TypeError("profile receipt is invalid")
++        ActionReceiptValidator().require_exact(
++            receipt,
++            proposal_id=receipt.proposal_id,
++            household_id=context.principal.household_id,
++            action_name=intent.action_name,
++            resource_scope=f"profile:{intent.profile_id}",
++            resource_id=intent.profile_id,
++            idempotency_key=payload.idempotency_key,
++        )
++        if type(intent) is ProfileExportIntent:
++            assert ports.export_view is not None
++            result = await ports.export_view(context, receipt)
++            if type(result) is not OneTimeDownloadView:
++                raise TypeError("profile result is invalid")
++            # Revalidate callbacks even when an instance was constructed without validation.
++            result = OneTimeDownloadView.model_validate(result.model_dump(mode="python"))
++            return JSONResponse(result.model_dump(mode="json"), headers=_NO_STORE)
++        accepted = AcceptedOperationView(operation_id=receipt.receipt_id, state="executed")
++        return JSONResponse(accepted.model_dump(mode="json"), headers=_NO_STORE)
++    except ManagedBackupReconciliationPending as error:
++        raise _error(503, "profile_mutation_external_pending") from error
++    except PermissionError as error:
++        # The action coordinator records the durable ambiguous claim and wraps
++        # provider failures with this fixed code; retry reconciles the same claim.
++        if str(error) == "execution_ambiguous_requires_reconciliation":
++            raise _error(503, "profile_mutation_external_pending") from error
++        if str(error) in _CONFLICTS:
++            raise _error(409, "profile_mutation_conflict") from error
++        raise _error(403, "profile_mutation_rejected") from error
++    except KeyError as error:
++        raise _error(409, "profile_mutation_conflict") from error
++    except Exception as error:
++        raise _error(503, "profile_mutation_unavailable") from error
++
++
++def _require_prepared(
++    prepared: PreparedMutation,
++    context: OwnerRequestContext,
++    intent: ProfileLifecycleIntent,
++    key: UUID,
++) -> None:
++    if type(prepared) is not PreparedMutation:
++        raise TypeError("profile preparation is invalid")
++    binding = prepared.binding
++    draft = prepared.proposal.draft
++    if (
++        type(draft) is not ProfileActionDraft
++        or prepared.proposal.required_assurance != "passkey_verified"
++        or prepared.proposal.resource_scope != f"profile:{intent.profile_id}"
++        or binding.household_id != context.principal.household_id
++        or binding.session_id != context.principal.admin_session_id
++        or binding.subject_id != context.principal.subject_id
++        or binding.action_name != intent.action_name
++        or binding.resource_type != "profile"
++        or binding.resource_id != intent.profile_id
++        or binding.idempotency_key != key
++        or draft.proposal_id != binding.proposal_id
++        or draft.action_name != intent.action_name
++        or draft.resource_id != intent.profile_id
++        or draft.subject_id != intent.profile_id
++        or draft.idempotency_key != key
++    ):
++        raise TypeError("profile preparation scope is invalid")
++
++
++def _request_schema(model: type[ExactLabelMutationRequest]) -> dict[str, Any]:
++    schema = model.model_json_schema()
++    definitions = schema.pop("$defs", {})
++
++    def inline(value: Any) -> Any:
++        if isinstance(value, list):
++            return [inline(item) for item in value]
++        if isinstance(value, dict):
++            if "$ref" in value:
++                return inline(definitions[value["$ref"].removeprefix("#/$defs/")])
++            return {key: inline(item) for key, item in value.items()}
++        return value
++
++    return {
++        "parameters": [
++            {
++                "name": "Idempotency-Key",
++                "in": "header",
++                "required": True,
++                "schema": {"type": "string", "format": "uuid"},
++            }
++        ],
++        "requestBody": {
++            "required": True,
++            "content": {"application/json": {"schema": inline(schema)}},
++        },
++    }
++
++
++def _error(status: int, code: str) -> HTTPException:
++    return HTTPException(status_code=status, detail={"code": code}, headers=_NO_STORE)
+
+diff --git a/apps/core/src/tuntun_core/bootstrap/owner_mutations.py b/apps/core/src/tuntun_core/bootstrap/owner_mutations.py
+new file mode 100644
+index 0000000..159352f
+--- /dev/null
++++ b/apps/core/src/tuntun_core/bootstrap/owner_mutations.py
+@@ -0,0 +1,143 @@
++from __future__ import annotations
++
++from dataclasses import dataclass
++from datetime import datetime
++from typing import Any, cast
++from uuid import UUID
++
++from tuntun_contracts.ports import ClockPort
++from tuntun_core.adapters.sqlcipher.async_unit_of_work import AsyncUnitOfWorkFactory
++from tuntun_core.adapters.sqlcipher.prepared_display_crypto import PreparedMutationDisplayCipher
++from tuntun_core.adapters.sqlcipher.profile_crypto import ProfileCrypto
++from tuntun_core.api.downloads import OwnerDownloadPorts
++from tuntun_core.api.mutations import MutationCoordinator
++from tuntun_core.api.owner_auth import OwnerAuthPorts, OwnerRequestContext
++from tuntun_core.api.profile_action_mapper import ProfileLifecycleActionMapper
++from tuntun_core.api.profile_mutations import OwnerProfileMutationPorts
++from tuntun_core.api.profile_results import OwnerProfileExportResults
++from tuntun_core.bootstrap.action_memory import (
++    ActionMemoryRuntime,
++    UuidFactory,
++    require_lifecycle_external_action_provider_ready,
++)
++from tuntun_core.services.actions.executor import ActionMutationCoordinatorPort
++from tuntun_core.services.auth.local import LocalAuthenticationService
++from tuntun_core.services.auth.owner_passkeys import (
++    ProductionOwnerPasskeyAuthService,
++    build_production_owner_auth_ports,
++)
++from tuntun_core.services.auth.webauthn import WebAuthnRelyingParty
++from tuntun_core.services.identity.runtime import Task1IdentityKeyBundle
++from tuntun_core.services.transactions.mutation_scope import AtomicMutationScope
++
++
++@dataclass(frozen=True, slots=True)
++class OwnerProfileMutationRuntime:
++    auth: OwnerAuthPorts
++    mutations: MutationCoordinator
++    profile_mutations: OwnerProfileMutationPorts
++    downloads: OwnerDownloadPorts
++
++
++class _HouseholdOwnerAuthority:
++    def __init__(self, household_id: UUID, service: ProductionOwnerPasskeyAuthService) -> None:
++        self._household_id = household_id
++        self._service = service
++
++    async def require_current_in_uow(
++        self,
++        uow: object,
++        context: OwnerRequestContext,
++        now: datetime,
++    ) -> OwnerRequestContext:
++        if type(context) is not OwnerRequestContext or (
++            context.principal.household_id != self._household_id
++        ):
++            raise PermissionError("owner_mutation_household_mismatch")
++        return await self._service.require_current_in_uow(uow, context, now)
++
++
++def build_owner_profile_mutation_runtime(
++    *,
++    household_id: UUID,
++    async_uow_factory: AsyncUnitOfWorkFactory,
++    clock: ClockPort,
++    keys: Task1IdentityKeyBundle,
++    action_memory: ActionMemoryRuntime,
++    authentication: LocalAuthenticationService,
++    relying_party: WebAuthnRelyingParty,
++) -> OwnerProfileMutationRuntime:
++    """Compose the existing authenticated action path; never accept an AuthContext.
++
++    The caller supplies the already-installed action/lifecycle and identity runtime.
++    This builder performs no provider, Keychain, listener, or hardware operations.
++    Auth ports and mutation revalidation share one production WebAuthn service;
++    issued grants use the same key material as the identity/action runtime.
++    """
++    if (
++        type(household_id) is not UUID
++        or type(async_uow_factory) is not AsyncUnitOfWorkFactory
++        or type(keys) is not Task1IdentityKeyBundle
++        or type(action_memory) is not ActionMemoryRuntime
++        or type(authentication) is not LocalAuthenticationService
++        or type(relying_party) is not WebAuthnRelyingParty
++    ):
++        raise TypeError("owner profile composition is incomplete")
++    require_lifecycle_external_action_provider_ready(action_memory.action_provider_registry)
++    ports = build_production_owner_auth_ports(
++        uow_factory=async_uow_factory,
++        clock=clock,
++        relying_party=relying_party,
++        local_authentication=authentication,
++        binding_root=keys.action_parameters.root_key,
++        binding_key_id=keys.action_parameters.key_id,
++    )
++    if (
++        type(ports) is not OwnerAuthPorts
++        or type(ports.sessions) is not ProductionOwnerPasskeyAuthService
++    ):
++        raise TypeError("owner profile composition authority is incomplete")
++    authority = _HouseholdOwnerAuthority(household_id, ports.sessions)
++    ids = UuidFactory()
++    mapper = ProfileLifecycleActionMapper(
++        authority=authority,
++        profile_crypto=ProfileCrypto(keys.profile.root_key, key_id=keys.profile.key_id),
++        commitments=action_memory.action_parameter_commitments,
++        provenance=action_memory.action_provenance,
++        sources=action_memory.local_action_sources,
++        clock=clock,
++        ids=ids,
++    )
++    mutation_scope = AtomicMutationScope(async_uow_factory)
++    coordinator = MutationCoordinator(
++        # The SQLCipher factory has registered the concrete repositories for these
++        # narrower structural UoW protocols in the existing identity/action builders.
++        proposals=cast(Any, action_memory.action_proposals),
++        prepared_display=PreparedMutationDisplayCipher(
++            keys.profile.root_key,
++            source_key_id=keys.profile.key_id,
++            household_id=household_id,
++        ),
++        mapper=mapper,
++        authority=authority,
++        clock=clock,
++        ids=ids,
++        uow_factory=cast(Any, mutation_scope),
++        actions=cast(ActionMutationCoordinatorPort, action_memory.action_mutations),
++    )
++    results = OwnerProfileExportResults(
++        uow_factory=cast(Any, mutation_scope),
++        authority=authority,
++        proposals=cast(Any, action_memory.action_proposals),
++        authentication=authentication,
++        store=action_memory.action_results,
++        clock=clock,
++    )
++    return OwnerProfileMutationRuntime(
++        auth=ports,
++        mutations=coordinator,
++        profile_mutations=OwnerProfileMutationPorts(
++            mutations=coordinator, export_view=results.view_for_receipt
++        ),
++        downloads=OwnerDownloadPorts(consume_once=results.consume_once, monotonic=clock.monotonic),
++    )
+
+diff --git a/tests/integration/api/test_owner_profile_routes.py b/tests/integration/api/test_owner_profile_routes.py
+new file mode 100644
+index 0000000..366d170
+--- /dev/null
++++ b/tests/integration/api/test_owner_profile_routes.py
+@@ -0,0 +1,360 @@
++from __future__ import annotations
++
++import asyncio
++import base64
++import json
++from dataclasses import replace
++from datetime import timedelta
++from uuid import UUID, uuid4
++
++import httpx
++import pytest
++from tuntun_contracts.actions import (
++    ActionBinding,
++    ActionReceipt,
++    ProfileActionDraft,
++    ValidatedActionProposal,
++)
++from tuntun_contracts.base import Commitment
++from tuntun_core.api.dtos import OneTimeDownloadView
++from tuntun_core.api.mutations import PreparedMutation
++from tuntun_core.api.owner_app import create_owner_app
++from tuntun_core.api.owner_auth import OwnerRequestContext
++from tuntun_core.api.profile_action_mapper import ProfileDeleteIntent, ProfileExportIntent
++from tuntun_core.api.profile_mutations import OwnerProfileMutationPorts
++from tuntun_core.services.data_lifecycle.deletion import ManagedBackupReconciliationPending
++
++from tests.integration.api import test_owner_app_composition as owner_support
++
++
++class Coordinator:
++    def __init__(self):
++        self.calls = []
++        self.error = None
++        self.proposal_id = uuid4()
++        self.prepared_id = uuid4()
++        self.receipt_id = uuid4()
++
++    async def prepare(self, context, intent, idempotency_key):
++        self.calls.append(("prepare", context, intent, idempotency_key))
++        if self.error is not None:
++            raise self.error
++        commitment = Commitment(
++            algorithm="HMAC-SHA-256",
++            key_id="test-key",
++            value_b64=base64.b64encode(bytes(32)).decode(),
++        )
++        draft = ProfileActionDraft(
++            proposal_id=self.proposal_id,
++            schema_version="1.0",
++            action_name=intent.action_name,
++            resource_type="profile",
++            resource_id=intent.profile_id,
++            subject_id=intent.profile_id,
++            expected_version=1,
++            parameters_commitment=commitment,
++            uncertainty_micros=0,
++            expires_at=owner_support._NOW + timedelta(minutes=4),
++            idempotency_key=idempotency_key,
++        )
++        binding = ActionBinding(
++            household_id=context.principal.household_id,
++            proposal_id=draft.proposal_id,
++            turn_id=uuid4(),
++            idempotency_key=idempotency_key,
++            action_name=intent.action_name,
++            resource_type="profile",
++            resource_id=intent.profile_id,
++            parameter_commitment=commitment,
++            policy_version="phase1-v1",
++            session_id=context.principal.admin_session_id,
++            subject_id=context.principal.subject_id,
++        )
++        return PreparedMutation(
++            id=self.prepared_id,
++            proposal=ValidatedActionProposal(
++                draft=draft,
++                binding=binding,
++                resource_scope=f"profile:{intent.profile_id}",
++                required_assurance="passkey_verified",
++            ),
++            display_text=f"Confirm {intent.exact_label}",
++            expires_at=draft.expires_at,
++        )
++
++    async def execute(self, context, intent, idempotency_key, grant_id):
++        self.calls.append(("execute", context, intent, idempotency_key, grant_id))
++        if self.error is not None:
++            raise self.error
++        return ActionReceipt(
++            receipt_id=self.receipt_id,
++            proposal_id=self.proposal_id,
++            household_id=context.principal.household_id,
++            action_name=intent.action_name,
++            resource_scope=f"profile:{intent.profile_id}",
++            resource_id=intent.profile_id,
++            idempotency_key=idempotency_key,
++            outcome="executed",
++            reason_code="executed",
++            occurred_at=owner_support._NOW,
++        )
++
++
++@pytest.fixture
++def fixture():
++    coordinator = Coordinator()
++    exports = []
++
++    async def export_view(context, receipt):
++        exports.append((context, receipt))
++        return OneTimeDownloadView(one_time_token="x" * 43, expires_in_seconds=60)
++
++    dependencies = owner_support._dependencies(
++        login=owner_support._Login(),
++        sessions=owner_support._Sessions(),
++        reads=owner_support._read_ports(owner_support._Reads()),
++    )
++    ports = OwnerProfileMutationPorts(mutations=coordinator, export_view=export_view)
++    app = create_owner_app(replace(dependencies, profile_mutations=ports))
++    return app, coordinator, exports
++
++
++def payload(export, *, grant=None):
++    result = {
++        "idempotency_key": str(uuid4()),
++        "step_up_grant_id": grant,
++        "exact_label": "Cafe\u0301",
++    }
++    if export:
++        result["desired_export"] = {"format": "ttbk", "scope": "whole_profile"}
++    return result
++
++
++async def request(
++    app,
++    body,
++    *,
++    export,
++    headers=None,
++    raw=None,
++    query="",
++    omit_key=False,
++    duplicate_key=False,
++    profile_id=None,
++):
++    all_headers = {
++        "Authorization": f"Tuntun {owner_support._TOKEN}",
++        "DPoP": owner_support._PROOF,
++        "Origin": "http://127.0.0.1:8787",
++        "Content-Type": "application/json",
++        "Idempotency-Key": body["idempotency_key"],
++    }
++    if headers is not None:
++        all_headers.update(headers)
++    if omit_key:
++        del all_headers["Idempotency-Key"]
++    header_pairs = list(all_headers.items())
++    if duplicate_key:
++        header_pairs.append(("Idempotency-Key", body["idempotency_key"]))
++    path = f"/api/v1/profiles/{profile_id or owner_support._PROFILE_ID}" + (
++        "/exports" if export else ""
++    )
++    transport = httpx.ASGITransport(app=app, client=("127.0.0.1", 47000))
++    async with httpx.AsyncClient(transport=transport, base_url="http://127.0.0.1:8787") as client:
++        return await client.request(
++            "POST" if export else "DELETE",
++            path + query,
++            headers=header_pairs,
++            content=raw if raw is not None else json.dumps(body, ensure_ascii=False).encode(),
++        )
++
++
++@pytest.mark.asyncio
++@pytest.mark.parametrize("export", [True, False])
++async def test_profile_routes_prepare_then_execute_exact_intent(fixture, export):
++    app, coordinator, exports = fixture
++    body = payload(export)
++    first = await request(app, body, export=export)
++    assert first.status_code == 428, first.text
++    assert first.headers["cache-control"] == "no-store"
++    assert first.json() == {
++        "code": "step_up_required",
++        "prepared_mutation_id": str(coordinator.prepared_id),
++        "idempotency_key": body["idempotency_key"],
++        "required_assurance": "passkey_verified",
++        "display_text": "Confirm Cafe\u0301",
++    }
++    assert first.headers["dpop-nonce"] == owner_support._NEXT_NONCE
++    assert len(coordinator.calls) == 1
++    grant = uuid4()
++    body["step_up_grant_id"] = str(grant)
++    second = await request(app, body, export=export)
++    assert second.status_code == 200, second.text
++    assert second.headers["cache-control"] == "no-store"
++    assert len(coordinator.calls) == 2
++    kind, context, intent, key, grant_id = coordinator.calls[-1]
++    assert kind == "execute" and type(context) is OwnerRequestContext
++    assert type(intent) is (ProfileExportIntent if export else ProfileDeleteIntent)
++    assert intent.exact_label.encode() == b"Cafe\xcc\x81"
++    assert intent.profile_id == owner_support._PROFILE_ID
++    assert key == UUID(body["idempotency_key"]) and grant_id == grant
++    assert coordinator.calls[0][2] == intent
++    if export:
++        assert second.json() == {"one_time_token": "x" * 43, "expires_in_seconds": 60}
++        assert exports[0][0] == context and exports[0][1].receipt_id == coordinator.receipt_id
++    else:
++        assert second.json() == {"operation_id": str(coordinator.receipt_id), "state": "executed"}
++        assert exports == []
++
++
++@pytest.mark.asyncio
++@pytest.mark.parametrize("export", [True, False])
++@pytest.mark.parametrize(
++    "change",
++    [
++        "missing_label",
++        "missing_grant",
++        "authority",
++        "wrong_header",
++        "query",
++        "duplicate",
++        "control",
++    ],
++)
++async def test_profile_routes_reject_untrusted_request_before_mapping(fixture, export, change):
++    app, coordinator, _ = fixture
++    body = payload(export)
++    headers = None
++    raw = None
++    query = ""
++    if change == "missing_label":
++        del body["exact_label"]
++    elif change == "missing_grant":
++        del body["step_up_grant_id"]
++    elif change == "authority":
++        body["owner_generation"] = 123
++    elif change == "wrong_header":
++        headers = {"Idempotency-Key": str(uuid4())}
++    elif change == "query":
++        query = "?profile_id=other"
++    elif change == "duplicate":
++        raw = json.dumps(body).encode()[:-1] + b',"exact_label":"other"}'
++    elif change == "control":
++        body["exact_label"] = "private\u0085label"
++    response = await request(app, body, export=export, headers=headers, raw=raw, query=query)
++    assert response.status_code == 422, response.text
++    assert coordinator.calls == []
++    assert "private" not in response.text and "other" not in response.text
++
++
++@pytest.mark.asyncio
++async def test_profile_routes_authenticate_before_mapping(fixture):
++    app, coordinator, _ = fixture
++    response = await request(
++        app, payload(True), export=True, headers={"Authorization": "Tuntun wrong"}
++    )
++    assert response.status_code == 401
++    assert coordinator.calls == []
++
++
++@pytest.mark.asyncio
++@pytest.mark.parametrize(
++    "error,status",
++    [
++        (PermissionError("profile_confirmation_label_mismatch"), 403),
++        (PermissionError("prepared_mutation_intent_mismatch"), 409),
++        (KeyError("private lookup"), 409),
++        (RuntimeError("private crash"), 503),
++        (ManagedBackupReconciliationPending("private backup"), 503),
++        (PermissionError("execution_ambiguous_requires_reconciliation"), 503),
++    ],
++)
++async def test_profile_route_errors_are_content_free_and_not_success(fixture, error, status):
++    app, coordinator, exports = fixture
++    coordinator.error = error
++    response = await request(app, payload(False, grant=str(uuid4())), export=False)
++    assert response.status_code == status
++    assert "private" not in response.text
++    assert exports == []
++
++
++@pytest.mark.asyncio
++async def test_profile_route_preserves_cancellation(fixture):
++    app, coordinator, _ = fixture
++    coordinator.error = asyncio.CancelledError()
++    with pytest.raises(asyncio.CancelledError):
++        await request(app, payload(True), export=True)
++
++
++def test_profile_route_openapi_documents_body_header_and_step_up(fixture):
++    app, _, _ = fixture
++    document = app.openapi()
++    for method, path in [
++        ("delete", "/api/v1/profiles/{profile_id}"),
++        ("post", "/api/v1/profiles/{profile_id}/exports"),
++    ]:
++        operation = document["paths"][path][method]
++        assert operation["requestBody"]["required"] is True
++        schema = operation["requestBody"]["content"]["application/json"]["schema"]
++        assert {"exact_label", "idempotency_key", "step_up_grant_id"} <= set(schema["required"])
++        assert any(
++            item["name"] == "Idempotency-Key" and item["required"]
++            for item in operation["parameters"]
++        )
++        assert "428" in operation["responses"]
++
++
++@pytest.mark.asyncio
++@pytest.mark.parametrize("execute", [True, False])
++@pytest.mark.parametrize("export", [True, False])
++async def test_profile_routes_revalidate_before_publication(fixture, execute, export):
++    app, coordinator, _ = fixture
++    sessions = app._inner.state.owner_auth_ports.sessions
++    sessions.reject_current_principal_after = 2
++    response = await request(
++        app, payload(export, grant=str(uuid4()) if execute else None), export=export
++    )
++    assert response.status_code == 401, response.text
++    assert len(coordinator.calls) == 1
++    assert sessions.current_principal_calls == 2
++    assert "prepared_mutation_id" not in response.text and "one_time_token" not in response.text
++
++
++@pytest.mark.asyncio
++@pytest.mark.parametrize("variant", ["missing", "duplicate", "compact_path", "braced_path"])
++async def test_profile_routes_require_canonical_path_and_single_key(fixture, variant):
++    app, coordinator, _ = fixture
++    profile_id = None
++    if variant == "compact_path":
++        profile_id = owner_support._PROFILE_ID.hex
++    if variant == "braced_path":
++        profile_id = "{" + str(owner_support._PROFILE_ID) + "}"
++    response = await request(
++        app,
++        payload(True),
++        export=True,
++        omit_key=variant == "missing",
++        duplicate_key=variant == "duplicate",
++        profile_id=profile_id,
++    )
++    assert response.status_code == (400 if variant == "braced_path" else 422), response.text
++    assert coordinator.calls == []
++
++
++@pytest.mark.asyncio
++@pytest.mark.parametrize("export", [True, False])
++async def test_missing_profile_ports_cannot_prepare(fixture, export):
++    app, coordinator, _ = fixture
++    app._inner.state.owner_profile_mutation_ports = OwnerProfileMutationPorts()
++    response = await request(app, payload(export), export=export)
++    assert response.status_code == 503
++    assert coordinator.calls == []
++
++
++@pytest.mark.asyncio
++async def test_export_without_result_port_cannot_prepare(fixture):
++    app, coordinator, _ = fixture
++    app._inner.state.owner_profile_mutation_ports = OwnerProfileMutationPorts(mutations=coordinator)
++    response = await request(app, payload(True), export=True)
++    assert response.status_code == 503
++    assert coordinator.calls == []
+
+diff --git a/tests/integration/storage/test_owner_profile_mutations.py b/tests/integration/storage/test_owner_profile_mutations.py
+new file mode 100644
+index 0000000..8089bbf
+--- /dev/null
++++ b/tests/integration/storage/test_owner_profile_mutations.py
+@@ -0,0 +1,443 @@
++from __future__ import annotations
++
++import base64
++import json
++from typing import Any
++from uuid import UUID, uuid4
++
++import httpx
++import pytest
++from cryptography.hazmat.primitives.asymmetric import ec
++from tuntun_core.adapters.sqlcipher.profile_crypto import ProfileCrypto
++from tuntun_core.api.auth_dtos import BoundActionRequest, BoundPasskeyAssertionRequest
++from tuntun_core.api.middleware import OwnerApiBoundaryConfig
++from tuntun_core.api.owner_app import OwnerAppDependencies, create_owner_app
++from tuntun_core.api.owner_auth import OwnerRequestContext
++from tuntun_core.api.profile_action_mapper import ProfileDeleteIntent, ProfileExportIntent
++from tuntun_core.bootstrap.action_memory import (
++    build_sqlcipher_action_memory_runtime,
++    build_sqlcipher_lifecycle_external_action_provider,
++    install_lifecycle_external_action_provider,
++)
++from tuntun_core.bootstrap.container import (
++    build_task1_identity_container,
++    build_task1_sqlcipher_uow_factory,
++)
++from tuntun_core.bootstrap.owner_mutations import (
++    OwnerProfileMutationRuntime,
++    build_owner_profile_mutation_runtime,
++)
++from tuntun_core.services.auth.webauthn import WebAuthnRelyingParty
++from tuntun_core.services.budget.evidence import BudgetEvidenceService
++from tuntun_core.services.data_lifecycle.deletion import ManagedBackupReconciliationPending
++
++from tests.integration.api import test_owner_app_composition as api_support
++from tests.integration.data_lifecycle.test_export_delete import (
++    _CompletingManagedBackupCatalog,
++    _insert_lifecycle_subject,
++    _profile_export_verifier,
++    _profile_export_writer,
++    _task1_test_keys,
++)
++from tests.integration.storage import test_production_owner_passkeys as passkeys
++from tests.security.test_loopback_dpop import _proof
++
++_HTTP_ORIGIN = "http://127.0.0.1:8787"
++_HTTP_RP_ID = "127.0.0.1"
++
++
++class Clock(passkeys._Clock):
++    def monotonic(self) -> float:
++        return self.now().timestamp()
++
++
++class _PendingOnceBackups(_CompletingManagedBackupCatalog):
++    def __init__(self):
++        self.pending = True
++
++    async def delete_all_containing(self, profile_id):
++        if self.pending:
++            self.pending = False
++            raise ManagedBackupReconciliationPending("private backup reconciliation detail")
++        return await super().delete_all_containing(profile_id)
++
++
++@pytest.mark.asyncio
++@pytest.mark.parametrize(
++    "intent_type,through_http,pending_backup",
++    [
++        (ProfileExportIntent, False, False),
++        (ProfileDeleteIntent, False, False),
++        (ProfileExportIntent, True, False),
++        (ProfileDeleteIntent, True, False),
++        (ProfileDeleteIntent, True, True),
++    ],
++)
++async def test_owner_profile_lifecycle_uses_real_admin_session_without_conversation_alias(
++    migrated_database: Any,
++    intent_type: type[ProfileExportIntent] | type[ProfileDeleteIntent],
++    through_http: bool,
++    pending_backup: bool,
++) -> None:
++    private_key = ec.generate_private_key(ec.SECP256R1())
++    household_id, owner_id = passkeys._seed_owner_and_passkey(migrated_database.engine, private_key)
++    principal = passkeys._principal(household_id, owner_id)
++    context = OwnerRequestContext(principal=principal)
++    if not through_http:
++        passkeys._seed_admin_session(migrated_database.engine, principal)
++        passkeys._seed_webauthn_session_authority(migrated_database.engine, principal)
++    profile_id = uuid4()
++    keys, clock = _task1_test_keys(), Clock()
++    with migrated_database.engine.begin() as connection:
++        if through_http:
++            connection.exec_driver_sql(
++                "UPDATE webauthn_credentials SET rp_id=?,origin=?", (_HTTP_RP_ID, _HTTP_ORIGIN)
++            )
++        _insert_lifecycle_subject(connection, household_id=household_id, subject_id=profile_id)
++        connection.exec_driver_sql(
++            "UPDATE subjects SET encrypted_display_label=? WHERE id=?",
++            (
++                ProfileCrypto(keys.profile.root_key, key_id=keys.profile.key_id).seal_display_label(
++                    household_id,
++                    owner_id,
++                    1,
++                    "Owner",
++                ),
++                str(owner_id),
++            ),
++        )
++        assert connection.exec_driver_sql("SELECT count(*) FROM sessions").scalar_one() == 0
++    factory = build_task1_sqlcipher_uow_factory(migrated_database.engine, clock, keys)
++    try:
++        identity = build_task1_identity_container(
++            factory, clock, keys, action_authorities_installed=True
++        )
++        actions = build_sqlcipher_action_memory_runtime(
++            factory,
++            clock,
++            keys,
++            identity_services=identity.identity_services,
++            budget_evidence=BudgetEvidenceService(bytes(range(32)), "budget-evidence-v1", clock),
++        )
++        provider = build_sqlcipher_lifecycle_external_action_provider(
++            factory,
++            clock,
++            keys,
++            receipts=actions.action_receipts,
++            action_results=actions.action_results,
++            memory_queries=actions.memory_queries,
++            subject_revocations=identity.subject_revocation_cascade,
++            backups=_PendingOnceBackups() if pending_backup else _CompletingManagedBackupCatalog(),
++            profile_export_verifier=_profile_export_verifier(),
++            profile_export_writer=_profile_export_writer(migrated_database.path.parent),
++        )
++        install_lifecycle_external_action_provider(actions.action_provider_registry, provider)
++        owner = build_owner_profile_mutation_runtime(
++            household_id=household_id,
++            async_uow_factory=factory,
++            clock=clock,
++            keys=keys,
++            action_memory=actions,
++            authentication=identity.identity_services.authentication,
++            relying_party=WebAuthnRelyingParty(
++                rp_id=_HTTP_RP_ID if through_http else passkeys._RP_ID,
++                origin=_HTTP_ORIGIN if through_http else passkeys._ORIGIN,
++                rp_name="Tuntun",
++            ),
++        )
++        if through_http:
++            await _exercise_http_runtime(
++                owner,
++                private_key,
++                household_id,
++                owner_id,
++                profile_id,
++                intent_type,
++                migrated_database.engine,
++                pending_backup,
++            )
++            return
++        authentication = owner.auth.step_up
++        assert authentication is not None
++        coordinator = owner.mutations
++        intent = intent_type(profile_id=profile_id, exact_label="Shalini")
++        idempotency_key = uuid4()
++        with pytest.raises(PermissionError, match="profile_confirmation_label_mismatch"):
++            await coordinator.prepare(
++                context, intent.model_copy(update={"exact_label": "wrong"}), idempotency_key
++            )
++        with migrated_database.engine.connect() as connection:
++            assert (
++                connection.exec_driver_sql("SELECT count(*) FROM prepared_mutations").scalar_one()
++                == 0
++            )
++        prepared = await coordinator.prepare(context, intent, idempotency_key)
++        repeated = await coordinator.prepare(context, intent, idempotency_key)
++        assert repeated == prepared
++        with pytest.raises(PermissionError, match="prepared_mutation_intent_mismatch"):
++            await coordinator.prepare(
++                context, intent.model_copy(update={"exact_label": "changed"}), idempotency_key
++            )
++        assert prepared.binding.subject_id == owner_id != profile_id
++        assert prepared.binding.session_id == principal.admin_session_id
++        assert prepared.binding.resource_id == profile_id
++        assert prepared.proposal.required_assurance == "passkey_verified"
++        with migrated_database.engine.connect() as connection:
++            assert connection.exec_driver_sql("SELECT count(*) FROM sessions").scalar_one() == 0
++            assert (
++                connection.exec_driver_sql("SELECT count(*) FROM action_proposals").scalar_one()
++                == 1
++            )
++            assert (
++                connection.exec_driver_sql("SELECT count(*) FROM prepared_mutations").scalar_one()
++                == 1
++            )
++            encrypted = connection.exec_driver_sql(
++                "SELECT display_ciphertext FROM prepared_mutations"
++            ).scalar_one()
++            assert b"Shalini" not in encrypted
++        options = await authentication.create_passkey_options(
++            BoundActionRequest(prepared_mutation_id=prepared.id, idempotency_key=idempotency_key),
++            context,
++        )
++        payload = json.loads(base64.b64decode(options.public_key_options_json_b64))
++        grant = await authentication.verify_passkey_assertion(
++            BoundPasskeyAssertionRequest(
++                prepared_mutation_id=prepared.id,
++                idempotency_key=idempotency_key,
++                assertion=passkeys._assertion(
++                    private_key=private_key,
++                    challenge=passkeys._unb64url(payload["challenge"]),
++                    user_handle=passkeys._user_handle(household_id, owner_id),
++                ),
++            ),
++            context,
++        )
++        with pytest.raises((PermissionError, KeyError)):
++            await coordinator.execute(context, intent, idempotency_key, uuid4())
++        receipt = await coordinator.execute(
++            context, intent, idempotency_key, grant.step_up_grant_id
++        )
++        assert receipt.action_name == intent.action_name
++        assert receipt.resource_id == profile_id
++        assert receipt.outcome == "executed"
++        assert (
++            await coordinator.execute(context, intent, idempotency_key, grant.step_up_grant_id)
++            == receipt
++        )
++        with migrated_database.engine.connect() as connection:
++            assert (
++                connection.exec_driver_sql("SELECT state FROM prepared_mutations").scalar_one()
++                == "executed"
++            )
++            result_count = connection.exec_driver_sql(
++                "SELECT count(*) FROM lifecycle_action_results"
++            ).scalar_one()
++            assert result_count == (1 if intent_type is ProfileExportIntent else 0)
++            if intent_type is ProfileDeleteIntent:
++                assert (
++                    connection.exec_driver_sql(
++                        "SELECT count(*) FROM subjects WHERE id=? AND active=1", (str(profile_id),)
++                    ).scalar_one()
++                    == 0
++                )
++            assert connection.exec_driver_sql("PRAGMA foreign_key_check").fetchall() == []
++        if intent_type is ProfileExportIntent:
++            async with factory() as uow:
++                auth = (
++                    await identity.identity_services.authentication.require_consumed_context_in_uow(
++                        uow, grant.step_up_grant_id, prepared.binding
++                    )
++                )
++                await uow.rollback()
++            result = await actions.action_results.recover_token_for_receipt(receipt, auth)
++            assert result.token is not None
++            consumed = await actions.action_results.consume_authenticated_once(
++                result.token, auth, receipt=receipt
++            )
++            assert consumed.filename == "profile-export.ttbk"
++            assert consumed.cache_control == "no-store"
++            assert consumed.payload is not None and consumed.payload.startswith(b"TTBK1")
++            assert b"Shalini" not in consumed.payload
++            with pytest.raises(PermissionError):
++                await actions.action_results.consume_authenticated_once(
++                    result.token, auth, receipt=receipt
++                )
++    finally:
++        await factory.aclose()
++
++
++async def _exercise_http_runtime(
++    runtime: OwnerProfileMutationRuntime,
++    private_key: ec.EllipticCurvePrivateKey,
++    household_id: UUID,
++    owner_id: UUID,
++    profile_id: UUID,
++    intent_type: type[ProfileExportIntent] | type[ProfileDeleteIntent],
++    engine: Any,
++    pending_backup: bool,
++) -> None:
++    app = create_owner_app(
++        OwnerAppDependencies(
++            boundary=OwnerApiBoundaryConfig(
++                access_mode="loopback",
++                allowed_host="127.0.0.1:8787",
++                allowed_origin=_HTTP_ORIGIN,
++            ),
++            auth=runtime.auth,
++            reads=api_support._read_ports(api_support._Reads()),
++            profile_mutations=runtime.profile_mutations,
++            downloads=runtime.downloads,
++        )
++    )
++    proof_key = ec.generate_private_key(ec.SECP256R1())
++    transport = httpx.ASGITransport(app=app, client=("127.0.0.1", 47000))
++    async with httpx.AsyncClient(
++        transport=transport, base_url=_HTTP_ORIGIN, headers={"Origin": _HTTP_ORIGIN}
++    ) as client:
++        options = await client.post("/api/v1/auth/login/passkey/options", json={})
++        assert options.status_code == 200, options.text
++        options_body = json.loads(base64.b64decode(options.json()["public_key_options_json_b64"]))
++        login = await client.post(
++            "/api/v1/auth/login/passkey/verify",
++            json={
++                "assertion": passkeys._assertion(
++                    private_key=private_key,
++                    challenge=passkeys._unb64url(options_body["challenge"]),
++                    user_handle=passkeys._user_handle(household_id, owner_id),
++                    origin=_HTTP_ORIGIN,
++                    rp_id=_HTTP_RP_ID,
++                ).model_dump(mode="json"),
++                "proof_public_key_p256_jwk_b64": passkeys._proof_public_key_b64(proof_key),
++            },
++        )
++        assert login.status_code == 200, login.text
++        session = login.json()
++        token, nonce = session["loopback_token"], session["proof_nonce"]
++
++        async def signed(method: str, path: str, payload: dict[str, Any] | None = None):
++            nonlocal nonce
++            raw = b"" if payload is None else json.dumps(payload, ensure_ascii=False).encode()
++            headers = {
++                "Authorization": f"Tuntun {token}",
++                "DPoP": _proof(
++                    proof_key,
++                    method=method,
++                    url=_HTTP_ORIGIN + path,
++                    body=raw,
++                    token=token,
++                    nonce=nonce,
++                    jti=str(uuid4()),
++                ),
++            }
++            if payload is not None:
++                headers["Content-Type"] = "application/json"
++                if "idempotency_key" in payload:
++                    headers["Idempotency-Key"] = payload["idempotency_key"]
++            response = await client.request(method, path, content=raw, headers=headers)
++            assert "dpop-nonce" in response.headers, response.text
++            nonce = response.headers["dpop-nonce"]
++            return response
++
++        export = intent_type is ProfileExportIntent
++        path = f"/api/v1/profiles/{profile_id}" + ("/exports" if export else "")
++        method = "POST" if export else "DELETE"
++        body = {
++            "idempotency_key": str(uuid4()),
++            "step_up_grant_id": None,
++            "exact_label": "Shalini",
++        }
++        if export:
++            body["desired_export"] = {"format": "ttbk", "scope": "whole_profile"}
++        wrong = await signed(method, path, {**body, "exact_label": "incorrect private label"})
++        assert wrong.status_code == 403 and "incorrect" not in wrong.text
++        prepared = await signed(method, path, body)
++        assert prepared.status_code == 428, prepared.text
++        again = await signed(method, path, body)
++        assert again.status_code == 428 and again.json() == prepared.json()
++        changed = await signed(method, path, {**body, "exact_label": "changed"})
++        assert changed.status_code == 409, changed.text
++        confirmation = prepared.json()
++        assert confirmation["required_assurance"] == "passkey_verified"
++        bound = {
++            "prepared_mutation_id": confirmation["prepared_mutation_id"],
++            "idempotency_key": body["idempotency_key"],
++        }
++        step_options = await signed("POST", "/api/v1/auth/step-up/passkey/options", bound)
++        assert step_options.status_code == 200, step_options.text
++        step_body = json.loads(base64.b64decode(step_options.json()["public_key_options_json_b64"]))
++        grant = await signed(
++            "POST",
++            "/api/v1/auth/step-up/passkey/verify",
++            {
++                **bound,
++                "assertion": passkeys._assertion(
++                    private_key=private_key,
++                    challenge=passkeys._unb64url(step_body["challenge"]),
++                    user_handle=passkeys._user_handle(household_id, owner_id),
++                    sign_count=3,
++                    origin=_HTTP_ORIGIN,
++                    rp_id=_HTTP_RP_ID,
++                ).model_dump(mode="json"),
++            },
++        )
++        assert grant.status_code == 200, grant.text
++        body["step_up_grant_id"] = grant.json()["step_up_grant_id"]
++        executed = await signed(method, path, body)
++        if pending_backup:
++            assert executed.status_code == 503, executed.text
++            assert executed.json() == {"detail": {"code": "profile_mutation_external_pending"}}
++            with engine.connect() as connection:
++                assert (
++                    connection.exec_driver_sql("SELECT state FROM prepared_mutations").scalar_one()
++                    == "external_pending"
++                )
++                assert (
++                    connection.exec_driver_sql("SELECT count(*) FROM action_receipts").scalar_one()
++                    == 0
++                )
++                assert (
++                    connection.exec_driver_sql(
++                    "SELECT consumed_at FROM authentication_grants WHERE id=?",
++                        (body["step_up_grant_id"],),
++                    ).scalar_one()
++                    is not None
++                )
++            executed = await signed(method, path, body)
++        assert executed.status_code == 200, executed.text
++        assert executed.headers["cache-control"] == "no-store"
++        replay = await signed(method, path, body)
++        assert replay.status_code == 200 and replay.json() == executed.json(), replay.text
++        if export:
++            result = executed.json()
++            assert result["expires_in_seconds"] == 60
++            download_path = f"/api/v1/downloads/{result['one_time_token']}"
++            download = await signed("GET", download_path)
++            assert download.status_code == 200, download.text
++            assert download.content.startswith(b"TTBK1")
++            assert b"Shalini" not in download.content
++            assert download.headers["cache-control"] == "no-store"
++            assert "profile-export.ttbk" in download.headers["content-disposition"]
++            consumed = await signed("GET", download_path)
++            assert consumed.status_code == 410, consumed.text
++            repeated_after_download = await signed(method, path, body)
++            assert repeated_after_download.status_code == 403, repeated_after_download.text
++        else:
++            assert executed.json()["state"] == "executed"
++        with engine.connect() as connection:
++            assert connection.exec_driver_sql("SELECT count(*) FROM sessions").scalar_one() == 0
++            assert connection.exec_driver_sql("PRAGMA foreign_key_check").fetchall() == []
++            assert (
++                connection.exec_driver_sql("SELECT state FROM prepared_mutations").scalar_one()
++                == "executed"
++            )
++            assert (
++                connection.exec_driver_sql("SELECT count(*) FROM action_receipts").scalar_one() == 1
++            )
++            if not export:
++                assert (
++                    connection.exec_driver_sql(
++                        "SELECT count(*) FROM subjects WHERE id=? AND active=1", (str(profile_id),)
++                    ).scalar_one()
++                    == 0
++                )
+
+diff --git a/apps/core/src/tuntun_core/api/owner_app.py b/apps/core/src/tuntun_core/api/owner_app.py
+index ecc3356..0fea9a0 100644
+--- a/apps/core/src/tuntun_core/api/owner_app.py
++++ b/apps/core/src/tuntun_core/api/owner_app.py
+@@ -11,8 +11,10 @@ from tuntun_core.api.downloads import OwnerDownloadPorts, register_owner_downloa
+ from tuntun_core.api.middleware import OwnerApiBoundaryConfig, OwnerApiSecurityMiddleware
+ from tuntun_core.api.owner_auth import OwnerAuthPorts
+ from tuntun_core.api.owner_reads import OwnerReadPorts
++from tuntun_core.api.profile_mutations import OwnerProfileMutationPorts
+ from tuntun_core.api.routes.owner_auth import register_owner_auth_routes
+ from tuntun_core.api.routes.owner_reads import register_owner_read_routes
++from tuntun_core.api.routes.profiles import register_owner_profile_routes
+ from tuntun_core.api.routes.search import register_owner_search_routes
+ from tuntun_core.api.routes.status import OwnerStatusPorts, register_owner_status_route
+ from tuntun_core.api.static import AdminStaticBundle, register_owner_static_routes
+@@ -26,6 +28,7 @@ class OwnerAppDependencies:
+     auth: OwnerAuthPorts
+     reads: OwnerReadPorts
+     downloads: OwnerDownloadPorts = field(default_factory=OwnerDownloadPorts)
++    profile_mutations: OwnerProfileMutationPorts = field(default_factory=OwnerProfileMutationPorts)
+     status: OwnerStatusPorts = field(default_factory=OwnerStatusPorts)
+     static: AdminStaticBundle | None = None
+ 
+@@ -40,6 +43,8 @@ class OwnerAppDependencies:
+             raise TypeError("owner read ports must be exact")
+         if type(self.downloads) is not OwnerDownloadPorts:
+             raise TypeError("owner download ports must be exact")
++        if type(self.profile_mutations) is not OwnerProfileMutationPorts:
++            raise TypeError("owner profile mutation ports must be exact")
+         if type(self.status) is not OwnerStatusPorts:
+             raise TypeError("owner status ports must be exact")
+         if self.static is not None and type(self.static) is not AdminStaticBundle:
+@@ -64,10 +69,12 @@ class OwnerApiApplication:
+         inner.state.owner_auth_ports = dependencies.auth
+         inner.state.owner_read_ports = dependencies.reads
+         inner.state.owner_download_ports = dependencies.downloads
++        inner.state.owner_profile_mutation_ports = dependencies.profile_mutations
+         inner.state.owner_status_ports = dependencies.status
+         inner.add_exception_handler(RequestValidationError, _validation_error_handler)
+         register_owner_auth_routes(inner)
+         register_owner_read_routes(inner)
++        register_owner_profile_routes(inner)
+         register_owner_search_routes(inner)
+         register_owner_status_route(inner)
+         register_owner_download_route(inner)
+diff --git a/tests/integration/api/test_owner_app_composition.py b/tests/integration/api/test_owner_app_composition.py
+index d2b998e..4eb7bc5 100644
+--- a/tests/integration/api/test_owner_app_composition.py
++++ b/tests/integration/api/test_owner_app_composition.py
+@@ -1698,6 +1698,7 @@ def test_owner_app_schema_identity_and_protected_read_inventory_are_exact() -> N
+         "/api/v1/privacy",
+         "/api/v1/profiles/{profile_id}",
+         "/api/v1/profiles/{profile_id}/consents",
++        "/api/v1/profiles/{profile_id}/exports",
+         "/api/v1/providers",
+         "/api/v1/reachy",
+         "/api/v1/search",

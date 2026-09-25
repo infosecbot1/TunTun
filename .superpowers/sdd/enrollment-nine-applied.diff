@@ -1,0 +1,752 @@
+--- /private/tmp/tuntun-enrollment-nine.KLBM7Y/original.py	2026-09-25 03:36:33
++++ tests/integration/identity/test_enrollment_sql.py	2026-09-25 03:39:26
+@@ -469,42 +469,48 @@
+ 
+ 
+ @pytest.mark.asyncio
++@pytest.mark.parametrize("lockout_case", ["reservation_inputs"], indirect=True)
+ @pytest.mark.parametrize("state", ("requested", "capturing"))
+ async def test_sql_enrollment_repository_approve_requires_calibrating_state(
+-    migrated_sqlcipher_engine,
+-    clock,
++    lockout_case,
++    monkeypatch,
+     state: str,
+ ) -> None:
+-    keys = task1_test_identity_keys()
+-    uow_factory, uow_factory_budget_guard = build_test_task1_accounting_factory(
+-        migrated_sqlcipher_engine.engine,
+-        clock,
+-        keys,
+-    )
+-    container = build_task1_identity_container(
+-        uow_factory, clock, keys, budget_guard=uow_factory_budget_guard
+-    )
+-    try:
+-        household_id, owner_id, child_id, consent = _seed_child_face_consent(
+-            migrated_sqlcipher_engine.engine,
+-            keys,
+-            clock.now(),
++    from tests.fixtures import owner_lockout_family as family_support
++
++    case = lockout_case
++    ready = await family_support.qualified_family(case, monkeypatch)
++
++    async def exercise():
++        keys = task1_test_identity_keys()
++        clock = case.clock
++        services = case.services
++        custody = custody_support.owner_custody_for(case.factory)
++        assert custody["factory"] is case.factory
++        services.authentication.require_uow_factory(case.factory)
++        services.enrollment_mutations.mutation_scope.require_uow_factory(case.factory)
++        household_id, owner_id, child_id, consent = await _seed_qualified_child_face_consent(
++            case, ready, keys
+         )
+         command = _enrollment_request(keys, household_id, owner_id, child_id, consent.id)
+-        session = await container.identity_services.enrollments.request(
++        session = await services.enrollments.request(
+             command,
+             _owner_passkey_auth(owner_id, command.action_binding, clock.now()),
+         )
+         if state == "capturing":
+-            with migrated_sqlcipher_engine.engine.begin() as connection:
++
++            def set_enrollment_state(connection):
+                 connection.exec_driver_sql(
+                     "UPDATE enrollment_sessions SET state='capturing' WHERE id=?",
+                     (str(session.id),),
+                 )
++
++            await lockout_support._canonical_sql(case.factory, set_enrollment_state, commit=True)
++
+         template_id = session.synthetic_template_id
+         assert template_id is not None
+ 
+-        async with uow_factory() as uow:
++        async with custody_support.owner_original(case.factory) as uow:
+             await _insert_staged_template(
+                 uow,
+                 template_id=template_id,
+@@ -522,41 +528,43 @@
+                     clock.now(),
+                 )
+             await uow.rollback()
+-    finally:
+-        await uow_factory.aclose()
+ 
++    await lockout_support._canonical_await(case.factory, exercise())
+ 
++
+ @pytest.mark.asyncio
++@pytest.mark.parametrize("lockout_case", ["reservation_inputs"], indirect=True)
+ async def test_sql_enrollment_rejects_non_staged_expired_template(
+-    migrated_sqlcipher_engine,
+-    clock,
++    lockout_case,
++    monkeypatch,
+ ) -> None:
+-    keys = task1_test_identity_keys()
+-    uow_factory, uow_factory_budget_guard = build_test_task1_accounting_factory(
+-        migrated_sqlcipher_engine.engine,
+-        clock,
+-        keys,
+-    )
+-    container = build_task1_identity_container(
+-        uow_factory, clock, keys, budget_guard=uow_factory_budget_guard
+-    )
+-    try:
+-        household_id, owner_id, child_id, consent = _seed_child_face_consent(
+-            migrated_sqlcipher_engine.engine,
+-            keys,
+-            clock.now(),
++    from tests.fixtures import owner_lockout_family as family_support
++
++    case = lockout_case
++    ready = await family_support.qualified_family(case, monkeypatch)
++
++    async def exercise():
++        keys = task1_test_identity_keys()
++        clock = case.clock
++        services = case.services
++        custody = custody_support.owner_custody_for(case.factory)
++        assert custody["factory"] is case.factory
++        services.authentication.require_uow_factory(case.factory)
++        services.enrollment_mutations.mutation_scope.require_uow_factory(case.factory)
++        household_id, owner_id, child_id, consent = await _seed_qualified_child_face_consent(
++            case, ready, keys
+         )
+         command = _enrollment_request(keys, household_id, owner_id, child_id, consent.id)
+-        session = await container.identity_services.enrollments.request(
++        session = await services.enrollments.request(
+             command,
+             _owner_passkey_auth(owner_id, command.action_binding, clock.now()),
+         )
+         template_id = session.synthetic_template_id
+         assert template_id is not None
+ 
+-        async with container.identity_services.enrollment_mutations.mutation_scope.open() as uow:
+-            await container.identity_services.enrollments.begin_capture_in_uow(uow, session.id)
+-            await container.identity_services.enrollments.mark_calibrating_in_uow(uow, session.id)
++        async with services.enrollment_mutations.mutation_scope.open() as uow:
++            await services.enrollments.begin_capture_in_uow(uow, session.id)
++            await services.enrollments.mark_calibrating_in_uow(uow, session.id)
+             await _insert_staged_template(
+                 uow,
+                 template_id=template_id,
+@@ -567,7 +575,7 @@
+                 expires_at=clock.now() - timedelta(seconds=1),
+             )
+             with pytest.raises(EnrollmentDenied, match="enrollment_template_scope_mismatch"):
+-                await container.identity_services.enrollments.complete_in_uow(
++                await services.enrollments.complete_in_uow(
+                     uow,
+                     session.id,
+                     (template_id,),
+@@ -575,10 +583,10 @@
+                     clock.now(),
+                 )
+             await uow.rollback()
+-    finally:
+-        await uow_factory.aclose()
+ 
++    await lockout_support._canonical_await(case.factory, exercise())
+ 
++
+ @pytest.mark.asyncio
+ async def test_sql_enrollment_expected_template_id_survives_reopened_factory_and_transitions(
+     migrated_sqlcipher_engine,
+@@ -629,128 +637,148 @@
+ 
+ 
+ @pytest.mark.asyncio
++@pytest.mark.parametrize("lockout_case", ["reservation_inputs"], indirect=True)
+ async def test_sql_null_expected_template_id_cannot_begin_capture(
+-    migrated_sqlcipher_engine,
+-    clock,
++    lockout_case,
++    monkeypatch,
+ ) -> None:
+-    keys = task1_test_identity_keys()
+-    uow_factory, uow_factory_budget_guard = build_test_task1_accounting_factory(
+-        migrated_sqlcipher_engine.engine,
+-        clock,
+-        keys,
+-    )
+-    container = build_task1_identity_container(
+-        uow_factory, clock, keys, budget_guard=uow_factory_budget_guard
+-    )
+-    try:
+-        household_id, owner_id, child_id, consent = _seed_child_face_consent(
+-            migrated_sqlcipher_engine.engine,
+-            keys,
+-            clock.now(),
++    from tests.fixtures import owner_lockout_family as family_support
++
++    case = lockout_case
++    ready = await family_support.qualified_family(case, monkeypatch)
++
++    async def exercise():
++        keys = task1_test_identity_keys()
++        clock = case.clock
++        services = case.services
++        custody = custody_support.owner_custody_for(case.factory)
++        assert custody["factory"] is case.factory
++        services.authentication.require_uow_factory(case.factory)
++        services.enrollment_mutations.mutation_scope.require_uow_factory(case.factory)
++        household_id, owner_id, child_id, consent = await _seed_qualified_child_face_consent(
++            case, ready, keys
+         )
+         command = _enrollment_request(keys, household_id, owner_id, child_id, consent.id)
+-        session = await container.identity_services.enrollments.request(
++        session = await services.enrollments.request(
+             command,
+             _owner_passkey_auth(owner_id, command.action_binding, clock.now()),
+         )
+         assert session.synthetic_template_id is not None
+-        with migrated_sqlcipher_engine.engine.begin() as connection:
++
++        def set_enrollment_state(connection):
+             connection.exec_driver_sql(
+                 "UPDATE enrollment_sessions SET synthetic_template_id=NULL WHERE id=?",
+                 (str(session.id),),
+             )
+ 
+-        async with container.identity_services.enrollment_mutations.mutation_scope.open() as uow:
++        await lockout_support._canonical_sql(case.factory, set_enrollment_state, commit=True)
++
++        async with services.enrollment_mutations.mutation_scope.open() as uow:
+             with pytest.raises(RuntimeError, match="enrollment_expected_template_required"):
+-                await container.identity_services.enrollments.begin_capture_in_uow(
++                await services.enrollments.begin_capture_in_uow(
+                     uow,
+                     session.id,
+                 )
+             await uow.rollback()
+ 
+-        with migrated_sqlcipher_engine.engine.connect() as connection:
++        def read_persisted(connection):
+             persisted = connection.exec_driver_sql(
+                 "SELECT state FROM enrollment_sessions WHERE id=?",
+                 (str(session.id),),
+             ).scalar_one()
++            return persisted
++
++        persisted = await lockout_support._canonical_sql(case.factory, read_persisted)
++
+         assert persisted == "requested"
+-    finally:
+-        await uow_factory.aclose()
+ 
++    await lockout_support._canonical_await(case.factory, exercise())
+ 
++
+ @pytest.mark.asyncio
++@pytest.mark.parametrize("lockout_case", ["reservation_inputs"], indirect=True)
+ async def test_sql_null_expected_template_id_cannot_mark_calibrating(
+-    migrated_sqlcipher_engine,
+-    clock,
++    lockout_case,
++    monkeypatch,
+ ) -> None:
+-    keys = task1_test_identity_keys()
+-    uow_factory, uow_factory_budget_guard = build_test_task1_accounting_factory(
+-        migrated_sqlcipher_engine.engine,
+-        clock,
+-        keys,
+-    )
+-    container = build_task1_identity_container(
+-        uow_factory, clock, keys, budget_guard=uow_factory_budget_guard
+-    )
+-    try:
+-        household_id, owner_id, child_id, consent = _seed_child_face_consent(
+-            migrated_sqlcipher_engine.engine,
+-            keys,
+-            clock.now(),
++    from tests.fixtures import owner_lockout_family as family_support
++
++    case = lockout_case
++    ready = await family_support.qualified_family(case, monkeypatch)
++
++    async def exercise():
++        keys = task1_test_identity_keys()
++        clock = case.clock
++        services = case.services
++        custody = custody_support.owner_custody_for(case.factory)
++        assert custody["factory"] is case.factory
++        services.authentication.require_uow_factory(case.factory)
++        services.enrollment_mutations.mutation_scope.require_uow_factory(case.factory)
++        household_id, owner_id, child_id, consent = await _seed_qualified_child_face_consent(
++            case, ready, keys
+         )
+         command = _enrollment_request(keys, household_id, owner_id, child_id, consent.id)
+-        session = await container.identity_services.enrollments.request(
++        session = await services.enrollments.request(
+             command,
+             _owner_passkey_auth(owner_id, command.action_binding, clock.now()),
+         )
+         assert session.synthetic_template_id is not None
+-        with migrated_sqlcipher_engine.engine.begin() as connection:
++
++        def set_enrollment_state(connection):
+             connection.exec_driver_sql(
+                 "UPDATE enrollment_sessions SET state='capturing', synthetic_template_id=NULL "
+                 "WHERE id=?",
+                 (str(session.id),),
+             )
+ 
+-        async with container.identity_services.enrollment_mutations.mutation_scope.open() as uow:
++        await lockout_support._canonical_sql(case.factory, set_enrollment_state, commit=True)
++
++        async with services.enrollment_mutations.mutation_scope.open() as uow:
+             with pytest.raises(RuntimeError, match="enrollment_expected_template_required"):
+-                await container.identity_services.enrollments.mark_calibrating_in_uow(
++                await services.enrollments.mark_calibrating_in_uow(
+                     uow,
+                     session.id,
+                 )
+             await uow.rollback()
+ 
+-        with migrated_sqlcipher_engine.engine.connect() as connection:
++        def read_persisted(connection):
+             persisted = connection.exec_driver_sql(
+                 "SELECT state FROM enrollment_sessions WHERE id=?",
+                 (str(session.id),),
+             ).scalar_one()
++            return persisted
++
++        persisted = await lockout_support._canonical_sql(case.factory, read_persisted)
++
+         assert persisted == "capturing"
+-    finally:
+-        await uow_factory.aclose()
+ 
++    await lockout_support._canonical_await(case.factory, exercise())
+ 
++
+ @pytest.mark.asyncio
++@pytest.mark.parametrize("lockout_case", ["reservation_inputs"], indirect=True)
+ async def test_sql_same_session_substituted_template_uuid_cannot_approve(
+-    migrated_sqlcipher_engine,
+-    clock,
++    lockout_case,
++    monkeypatch,
+ ) -> None:
+-    keys = task1_test_identity_keys()
+-    uow_factory, uow_factory_budget_guard = build_test_task1_accounting_factory(
+-        migrated_sqlcipher_engine.engine,
+-        clock,
+-        keys,
+-    )
+-    container = build_task1_identity_container(
+-        uow_factory, clock, keys, budget_guard=uow_factory_budget_guard
+-    )
+-    try:
+-        household_id, owner_id, child_id, consent = _seed_child_face_consent(
+-            migrated_sqlcipher_engine.engine,
+-            keys,
+-            clock.now(),
++    from tests.fixtures import owner_lockout_family as family_support
++
++    case = lockout_case
++    ready = await family_support.qualified_family(case, monkeypatch)
++
++    async def exercise():
++        keys = task1_test_identity_keys()
++        clock = case.clock
++        services = case.services
++        custody = custody_support.owner_custody_for(case.factory)
++        assert custody["factory"] is case.factory
++        services.authentication.require_uow_factory(case.factory)
++        services.enrollment_mutations.mutation_scope.require_uow_factory(case.factory)
++        household_id, owner_id, child_id, consent = await _seed_qualified_child_face_consent(
++            case, ready, keys
+         )
+         command = _enrollment_request(keys, household_id, owner_id, child_id, consent.id)
+-        session = await container.identity_services.enrollments.request(
++        session = await services.enrollments.request(
+             command,
+             _owner_passkey_auth(owner_id, command.action_binding, clock.now()),
+         )
+@@ -759,9 +787,9 @@
+         wrong_template_id = uuid4()
+         assert wrong_template_id != expected_template_id
+ 
+-        async with container.identity_services.enrollment_mutations.mutation_scope.open() as uow:
+-            await container.identity_services.enrollments.begin_capture_in_uow(uow, session.id)
+-            await container.identity_services.enrollments.mark_calibrating_in_uow(uow, session.id)
++        async with services.enrollment_mutations.mutation_scope.open() as uow:
++            await services.enrollments.begin_capture_in_uow(uow, session.id)
++            await services.enrollments.mark_calibrating_in_uow(uow, session.id)
+             await _insert_staged_template(
+                 uow,
+                 template_id=wrong_template_id,
+@@ -771,7 +799,7 @@
+                 created_at=clock.now(),
+             )
+             with pytest.raises(EnrollmentDenied, match="enrollment_template_scope_mismatch"):
+-                await container.identity_services.enrollments.complete_in_uow(
++                await services.enrollments.complete_in_uow(
+                     uow,
+                     session.id,
+                     (wrong_template_id,),
+@@ -780,7 +808,7 @@
+                 )
+             await uow.commit()
+ 
+-        with migrated_sqlcipher_engine.engine.connect() as connection:
++        def read_persisted(connection):
+             persisted = connection.exec_driver_sql(
+                 "SELECT state FROM enrollment_sessions WHERE id=?",
+                 (str(session.id),),
+@@ -789,34 +817,42 @@
+                 "SELECT expires_at FROM biometric_templates WHERE id=?",
+                 (str(wrong_template_id),),
+             ).scalar_one()
++            return persisted, wrong_template_expiry
++
++        persisted, wrong_template_expiry = await lockout_support._canonical_sql(
++            case.factory, read_persisted
++        )
++
+         assert persisted == "calibrating"
+         assert wrong_template_expiry is None
+-    finally:
+-        await uow_factory.aclose()
+ 
++    await lockout_support._canonical_await(case.factory, exercise())
+ 
++
+ @pytest.mark.asyncio
++@pytest.mark.parametrize("lockout_case", ["reservation_inputs"], indirect=True)
+ async def test_sql_enrollment_repository_approve_rejects_same_session_wrong_template_uuid(
+-    migrated_sqlcipher_engine,
+-    clock,
++    lockout_case,
++    monkeypatch,
+ ) -> None:
+-    keys = task1_test_identity_keys()
+-    uow_factory, uow_factory_budget_guard = build_test_task1_accounting_factory(
+-        migrated_sqlcipher_engine.engine,
+-        clock,
+-        keys,
+-    )
+-    container = build_task1_identity_container(
+-        uow_factory, clock, keys, budget_guard=uow_factory_budget_guard
+-    )
+-    try:
+-        household_id, owner_id, child_id, consent = _seed_child_face_consent(
+-            migrated_sqlcipher_engine.engine,
+-            keys,
+-            clock.now(),
++    from tests.fixtures import owner_lockout_family as family_support
++
++    case = lockout_case
++    ready = await family_support.qualified_family(case, monkeypatch)
++
++    async def exercise():
++        keys = task1_test_identity_keys()
++        clock = case.clock
++        services = case.services
++        custody = custody_support.owner_custody_for(case.factory)
++        assert custody["factory"] is case.factory
++        services.authentication.require_uow_factory(case.factory)
++        services.enrollment_mutations.mutation_scope.require_uow_factory(case.factory)
++        household_id, owner_id, child_id, consent = await _seed_qualified_child_face_consent(
++            case, ready, keys
+         )
+         command = _enrollment_request(keys, household_id, owner_id, child_id, consent.id)
+-        session = await container.identity_services.enrollments.request(
++        session = await services.enrollments.request(
+             command,
+             _owner_passkey_auth(owner_id, command.action_binding, clock.now()),
+         )
+@@ -825,7 +861,7 @@
+         wrong_template_id = uuid4()
+         assert wrong_template_id != expected_template_id
+ 
+-        async with uow_factory() as uow:
++        async with custody_support.owner_original(case.factory) as uow:
+             await uow.enrollments.begin_capture(session.id, clock.now())
+             await uow.enrollments.mark_calibrating(session.id, clock.now())
+             await _insert_staged_template(
+@@ -846,7 +882,7 @@
+                 )
+             await uow.commit()
+ 
+-        with migrated_sqlcipher_engine.engine.connect() as connection:
++        def read_persisted(connection):
+             persisted = connection.exec_driver_sql(
+                 "SELECT state FROM enrollment_sessions WHERE id=?",
+                 (str(session.id),),
+@@ -855,41 +891,49 @@
+                 "SELECT expires_at FROM biometric_templates WHERE id=?",
+                 (str(wrong_template_id),),
+             ).scalar_one()
++            return persisted, wrong_template_expiry
++
++        persisted, wrong_template_expiry = await lockout_support._canonical_sql(
++            case.factory, read_persisted
++        )
++
+         assert persisted == "calibrating"
+         assert wrong_template_expiry is None
+-    finally:
+-        await uow_factory.aclose()
+ 
++    await lockout_support._canonical_await(case.factory, exercise())
+ 
++
+ @pytest.mark.asyncio
++@pytest.mark.parametrize("lockout_case", ["reservation_inputs"], indirect=True)
+ async def test_sql_enrollment_repository_approval_missing_template_is_atomic(
+-    migrated_sqlcipher_engine,
+-    clock,
++    lockout_case,
++    monkeypatch,
+ ) -> None:
+-    keys = task1_test_identity_keys()
+-    uow_factory, uow_factory_budget_guard = build_test_task1_accounting_factory(
+-        migrated_sqlcipher_engine.engine,
+-        clock,
+-        keys,
+-    )
+-    container = build_task1_identity_container(
+-        uow_factory, clock, keys, budget_guard=uow_factory_budget_guard
+-    )
+-    try:
+-        household_id, owner_id, child_id, consent = _seed_child_face_consent(
+-            migrated_sqlcipher_engine.engine,
+-            keys,
+-            clock.now(),
++    from tests.fixtures import owner_lockout_family as family_support
++
++    case = lockout_case
++    ready = await family_support.qualified_family(case, monkeypatch)
++
++    async def exercise():
++        keys = task1_test_identity_keys()
++        clock = case.clock
++        services = case.services
++        custody = custody_support.owner_custody_for(case.factory)
++        assert custody["factory"] is case.factory
++        services.authentication.require_uow_factory(case.factory)
++        services.enrollment_mutations.mutation_scope.require_uow_factory(case.factory)
++        household_id, owner_id, child_id, consent = await _seed_qualified_child_face_consent(
++            case, ready, keys
+         )
+         command = _enrollment_request(keys, household_id, owner_id, child_id, consent.id)
+-        session = await container.identity_services.enrollments.request(
++        session = await services.enrollments.request(
+             command,
+             _owner_passkey_auth(owner_id, command.action_binding, clock.now()),
+         )
+         expected_template_id = session.synthetic_template_id
+         assert expected_template_id is not None
+ 
+-        async with uow_factory() as uow:
++        async with custody_support.owner_original(case.factory) as uow:
+             await uow.enrollments.begin_capture(session.id, clock.now())
+             await uow.enrollments.mark_calibrating(session.id, clock.now())
+             with pytest.raises(RuntimeError):
+@@ -902,50 +946,59 @@
+                 )
+             await uow.commit()
+ 
+-        with migrated_sqlcipher_engine.engine.connect() as connection:
++        def read_persisted(connection):
+             persisted = connection.exec_driver_sql(
+                 "SELECT state FROM enrollment_sessions WHERE id=?",
+                 (str(session.id),),
+             ).scalar_one()
++            return persisted
++
++        persisted = await lockout_support._canonical_sql(case.factory, read_persisted)
++
+         assert persisted == "calibrating"
+-    finally:
+-        await uow_factory.aclose()
+ 
++    await lockout_support._canonical_await(case.factory, exercise())
+ 
++
+ @pytest.mark.asyncio
++@pytest.mark.parametrize("lockout_case", ["reservation_inputs"], indirect=True)
+ async def test_sql_legacy_null_expected_template_id_fails_closed(
+-    migrated_sqlcipher_engine,
+-    clock,
++    lockout_case,
++    monkeypatch,
+ ) -> None:
+-    keys = task1_test_identity_keys()
+-    uow_factory, uow_factory_budget_guard = build_test_task1_accounting_factory(
+-        migrated_sqlcipher_engine.engine,
+-        clock,
+-        keys,
+-    )
+-    container = build_task1_identity_container(
+-        uow_factory, clock, keys, budget_guard=uow_factory_budget_guard
+-    )
+-    try:
+-        household_id, owner_id, child_id, consent = _seed_child_face_consent(
+-            migrated_sqlcipher_engine.engine,
+-            keys,
+-            clock.now(),
++    from tests.fixtures import owner_lockout_family as family_support
++
++    case = lockout_case
++    ready = await family_support.qualified_family(case, monkeypatch)
++
++    async def exercise():
++        keys = task1_test_identity_keys()
++        clock = case.clock
++        services = case.services
++        custody = custody_support.owner_custody_for(case.factory)
++        assert custody["factory"] is case.factory
++        services.authentication.require_uow_factory(case.factory)
++        services.enrollment_mutations.mutation_scope.require_uow_factory(case.factory)
++        household_id, owner_id, child_id, consent = await _seed_qualified_child_face_consent(
++            case, ready, keys
+         )
+         command = _enrollment_request(keys, household_id, owner_id, child_id, consent.id)
+-        session = await container.identity_services.enrollments.request(
++        session = await services.enrollments.request(
+             command,
+             _owner_passkey_auth(owner_id, command.action_binding, clock.now()),
+         )
+         assert session.synthetic_template_id is not None
+-        with migrated_sqlcipher_engine.engine.begin() as connection:
++
++        def set_enrollment_state(connection):
+             connection.exec_driver_sql(
+                 "UPDATE enrollment_sessions SET state='calibrating', synthetic_template_id=NULL "
+                 "WHERE id=?",
+                 (str(session.id),),
+             )
+ 
+-        async with container.identity_services.enrollment_mutations.mutation_scope.open() as uow:
++        await lockout_support._canonical_sql(case.factory, set_enrollment_state, commit=True)
++
++        async with services.enrollment_mutations.mutation_scope.open() as uow:
+             await _insert_staged_template(
+                 uow,
+                 template_id=session.synthetic_template_id,
+@@ -955,7 +1008,7 @@
+                 created_at=clock.now(),
+             )
+             with pytest.raises(EnrollmentDenied, match="enrollment_template_scope_mismatch"):
+-                await container.identity_services.enrollments.complete_in_uow(
++                await services.enrollments.complete_in_uow(
+                     uow,
+                     session.id,
+                     (session.synthetic_template_id,),
+@@ -963,29 +1016,31 @@
+                     clock.now(),
+                 )
+             await uow.rollback()
+-    finally:
+-        await uow_factory.aclose()
+ 
++    await lockout_support._canonical_await(case.factory, exercise())
+ 
++
+ @pytest.mark.asyncio
++@pytest.mark.parametrize("lockout_case", ["reservation_inputs"], indirect=True)
+ async def test_sql_template_from_prior_session_cannot_approve_reopened_enrollment(
+-    migrated_sqlcipher_engine,
+-    clock,
++    lockout_case,
++    monkeypatch,
+ ) -> None:
+-    keys = task1_test_identity_keys()
+-    uow_factory, uow_factory_budget_guard = build_test_task1_accounting_factory(
+-        migrated_sqlcipher_engine.engine,
+-        clock,
+-        keys,
+-    )
+-    container = build_task1_identity_container(
+-        uow_factory, clock, keys, budget_guard=uow_factory_budget_guard
+-    )
+-    try:
+-        household_id, owner_id, child_id, consent = _seed_child_face_consent(
+-            migrated_sqlcipher_engine.engine,
+-            keys,
+-            clock.now(),
++    from tests.fixtures import owner_lockout_family as family_support
++
++    case = lockout_case
++    ready = await family_support.qualified_family(case, monkeypatch)
++
++    async def exercise():
++        keys = task1_test_identity_keys()
++        clock = case.clock
++        services = case.services
++        custody = custody_support.owner_custody_for(case.factory)
++        assert custody["factory"] is case.factory
++        services.authentication.require_uow_factory(case.factory)
++        services.enrollment_mutations.mutation_scope.require_uow_factory(case.factory)
++        household_id, owner_id, child_id, consent = await _seed_qualified_child_face_consent(
++            case, ready, keys
+         )
+         first_command = _enrollment_request(
+             keys,
+@@ -994,19 +1049,19 @@
+             child_id,
+             consent.id,
+         )
+-        first_session = await container.identity_services.enrollments.request(
++        first_session = await services.enrollments.request(
+             first_command,
+             _owner_passkey_auth(owner_id, first_command.action_binding, clock.now()),
+         )
+         first_template_id = first_session.synthetic_template_id
+         assert first_template_id is not None
+ 
+-        async with container.identity_services.enrollment_mutations.mutation_scope.open() as uow:
+-            await container.identity_services.enrollments.begin_capture_in_uow(
++        async with services.enrollment_mutations.mutation_scope.open() as uow:
++            await services.enrollments.begin_capture_in_uow(
+                 uow,
+                 first_session.id,
+             )
+-            await container.identity_services.enrollments.mark_calibrating_in_uow(
++            await services.enrollments.mark_calibrating_in_uow(
+                 uow,
+                 first_session.id,
+             )
+@@ -1027,22 +1082,22 @@
+             child_id,
+             consent.id,
+         )
+-        second_session = await container.identity_services.enrollments.request(
++        second_session = await services.enrollments.request(
+             second_command,
+             _owner_passkey_auth(owner_id, second_command.action_binding, clock.now()),
+         )
+ 
+-        async with container.identity_services.enrollment_mutations.mutation_scope.open() as uow:
+-            await container.identity_services.enrollments.begin_capture_in_uow(
++        async with services.enrollment_mutations.mutation_scope.open() as uow:
++            await services.enrollments.begin_capture_in_uow(
+                 uow,
+                 second_session.id,
+             )
+-            await container.identity_services.enrollments.mark_calibrating_in_uow(
++            await services.enrollments.mark_calibrating_in_uow(
+                 uow,
+                 second_session.id,
+             )
+             with pytest.raises(EnrollmentDenied, match="enrollment_template_scope_mismatch"):
+-                await container.identity_services.enrollments.complete_in_uow(
++                await services.enrollments.complete_in_uow(
+                     uow,
+                     second_session.id,
+                     (first_template_id,),
+@@ -1050,5 +1105,5 @@
+                     clock.now(),
+                 )
+             await uow.rollback()
+-    finally:
+-        await uow_factory.aclose()
++
++    await lockout_support._canonical_await(case.factory, exercise())

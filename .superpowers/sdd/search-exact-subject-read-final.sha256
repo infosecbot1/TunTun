@@ -1,0 +1,2 @@
+bd65faabfd26b52d0795c58915a4ff6ac8a5eb5253b15c58286f605f4415390a  apps/core/src/tuntun_core/bootstrap/container.py
+18b877384faf8bafe6d4e94bd9e4df5791533eafe43b941551668934182ec72b  tests/integration/search/test_production_search_subject_read.py

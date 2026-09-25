@@ -1,0 +1,1980 @@
+--- /dev/null	2026-09-24 06:48:08
++++ apps/core/src/tuntun_core/bootstrap/search_process_binding.py	2026-09-24 06:47:42
+@@ -0,0 +1,57 @@
++from __future__ import annotations
++
++from pathlib import Path
++from uuid import UUID
++
++from tuntun_core.adapters.sqlcipher.async_unit_of_work import (
++    AsyncUnitOfWork,
++    AsyncUnitOfWorkFactory,
++)
++from tuntun_core.adapters.sqlcipher.restore_ownership import _require_restore_database_in_tx
++from tuntun_core.adapters.sqlcipher.unit_of_work import UnitOfWork
++from tuntun_core.bootstrap.lifecycle import CoreProcessLease
++from tuntun_core.config.secure_paths import absolute_lexical_path
++from tuntun_core.services.transactions.protocols import UnitOfWorkProtocol
++
++
++class _SearchProcessBinding:
++    def __init__(
++        self,
++        *,
++        lease: CoreProcessLease,
++        factory: AsyncUnitOfWorkFactory,
++        database: Path,
++        epoch: UUID,
++    ) -> None:
++        if type(lease) is not CoreProcessLease or type(factory) is not AsyncUnitOfWorkFactory:
++            raise TypeError("search_process_binding_roots_required")
++        if type(epoch) is not UUID or epoch.int == 0:
++            raise TypeError("search_process_epoch_required")
++        database = absolute_lexical_path(database)
++        lease.require_held()
++        if lease.path != database.parent / "core-process.lock":
++            raise PermissionError("search_process_database_root_mismatch")
++        self._lease, self._factory = lease, factory
++        self._database, self._epoch = database, epoch
++
++    def require_start(
++        self, original: object, transaction: UnitOfWorkProtocol, *, epoch: UUID
++    ) -> None:
++        self._lease.require_held()
++        if (
++            type(original) is not AsyncUnitOfWork
++            or type(transaction) is not UnitOfWork
++            or epoch != self._epoch
++            or original._sync is not transaction
++            or original._engine is not self._factory._engine
++            or transaction.engine is not self._factory._engine
++            or original._executor is not self._factory._executor
++            or original._transaction_lock is not self._factory._transaction_lock
++            or self._factory._closing
++            or self._factory._closed
++        ):
++            raise PermissionError("search_process_original_mismatch")
++        # This existing primitive proves only actual tx/native/path identity.
++        # It issues no restore fence or ownership/recovery capability.
++        _require_restore_database_in_tx(transaction, database=self._database)
++        self._lease.require_held()
+--- .superpowers/sdd/search-process-binding-before/apps/core/src/tuntun_core/bootstrap/container.py	2026-09-24 06:30:47
++++ apps/core/src/tuntun_core/bootstrap/container.py	2026-09-24 06:47:42
+@@ -142,6 +142,7 @@
+     OwnerProviderBudgetReadSources,
+ )
+ from tuntun_core.bootstrap.owner_reachy_access_sources import OwnerReachyAccessReadSources
++from tuntun_core.bootstrap.search_process_binding import _SearchProcessBinding
+ from tuntun_core.bootstrap.timers import (
+     FixedPromptPlayerPort,
+     TimerRuntime,
+@@ -2818,6 +2819,14 @@
+                 process_epoch = privacy_authority.state_snapshot().process_epoch
+                 search_status_lifecycle = SearchStatusLifecycle(process_epoch)
+                 search_status_bridge = _SearchStatusBridge(process_epoch=process_epoch, clock=clock)
++                search_status_bridge._configure_process_binding(
++                    _SearchProcessBinding(
++                        lease=lease,
++                        factory=sqlcipher_uow_factory,
++                        database=configured_state_root / _PRODUCTION_DATABASE_NAME,
++                        epoch=process_epoch,
++                    )
++                )
+                 search_status_repository = SqlSearchStatusRepository(
+                     budget_evidence=budget_evidence,
+                     clock=clock,
+@@ -3225,6 +3234,15 @@
+         status_repository = self._search_status_repository
+         if status is None or status_repository is None or self._search_status_lifecycle is None:
+             raise RuntimeError("controlled_search_status_graph_required")
++        process = status._process_binding
++        if (
++            type(process) is not _SearchProcessBinding
++            or process._lease is not self.core_process_lease
++            or process._factory is not self.core.sqlcipher_uow_factory
++            or process._epoch != status.process_epoch
++        ):
++            raise TypeError("production_search_process_binding_required")
++        process._lease.require_held()
+         if self.turn_coordinator is None or self.session_manager is None:
+             raise RuntimeError("controlled_search_turn_runtime_required")
+         sessions = self.session_manager
+@@ -3855,6 +3873,7 @@
+             if (
+                 self.task1_identity is None
+                 or self.privacy_post_response is None
++                or self._search_status_bridge is None
+                 or authority._sessions is not self.session_manager
+                 or authority._clock is not self.core.clock
+                 or authority._uow_factory is not self.core.sqlcipher_uow_factory
+@@ -3871,6 +3890,15 @@
+                 or search_workflow._handoff.operations is not self.core.operations
+             ):
+                 raise TypeError("production search receiving root mismatch")
++            process = self._search_status_bridge._process_binding
++            if (
++                type(process) is not _SearchProcessBinding
++                or process._lease is not self.core_process_lease
++                or process._factory is not self.core.sqlcipher_uow_factory
++                or process._epoch != self._search_status_bridge.process_epoch
++            ):
++                raise TypeError("production_search_process_binding_required")
++            process._lease.require_held()
+             authority._binding_status()
+             subject_contexts = authority
+             if identity is not None and identity is not authority._identity:
+--- .superpowers/sdd/search-process-binding-before/apps/core/src/tuntun_core/services/search/subject_binding.py	2026-09-24 06:30:49
++++ apps/core/src/tuntun_core/services/search/subject_binding.py	2026-09-24 06:31:42
+@@ -2,10 +2,11 @@
+ 
+ from dataclasses import dataclass
+ from datetime import datetime
+-from typing import Literal
++from typing import Literal, Protocol
+ from uuid import UUID
+ 
+ from tuntun_core.domain.profile import ProfileClass
++from tuntun_core.services.transactions.protocols import UnitOfWorkProtocol
+ 
+ 
+ @dataclass(frozen=True, slots=True, init=False, eq=False, repr=False)
+@@ -54,3 +55,9 @@
+             valid = False
+         if type(self.kind) is not str or not valid:
+             raise ValueError("search_subject_binding_invalid")
++
++
++class SearchProcessBindingPort(Protocol):
++    def require_start(
++        self, original: object, transaction: UnitOfWorkProtocol, *, epoch: UUID
++    ) -> None: ...
+--- .superpowers/sdd/search-process-binding-before/apps/core/src/tuntun_core/services/search/status_writes.py	2026-09-24 06:30:50
++++ apps/core/src/tuntun_core/services/search/status_writes.py	2026-09-24 06:47:42
+@@ -12,7 +12,11 @@
+ 
+ from tuntun_core.services.personalized_turn_context import ProviderTurnContext
+ from tuntun_core.services.search.status_lifecycle import SearchOperationKey, SearchOperationPhase
+-from tuntun_core.services.search.subject_binding import SearchSubjectCapture, SearchSubjectSnapshot
++from tuntun_core.services.search.subject_binding import (
++    SearchProcessBindingPort,
++    SearchSubjectCapture,
++    SearchSubjectSnapshot,
++)
+ from tuntun_core.services.storage_time import parse_utc_storage, utc_storage
+ from tuntun_core.services.transactions.protocols import (
+     AsyncUnitOfWorkProtocol,
+@@ -972,6 +976,11 @@
+ 
+     def __init__(self, bridge: _SearchStatusBridge) -> None:
+         self.__bridge = bridge
++
++    def require_start_process(
++        self, permit: SearchStatusStartPermit, transaction: UnitOfWorkProtocol
++    ) -> None:
++        self.__bridge._require_start_process(permit, transaction)
+ 
+     def subject_for_start(
+         self, permit: SearchStatusStartPermit, transaction: UnitOfWorkProtocol
+@@ -1043,7 +1052,33 @@
+         self._facet = _WorkerFacet(self)
+         self._subject_source: object | None = None
+         self._subject_preparation: _SubjectPreparation | None = None
++        self._process_binding: SearchProcessBindingPort | None = None
+ 
++    def _configure_process_binding(self, binding: SearchProcessBindingPort) -> None:
++        with self._lock:
++            if binding is None or self._process_binding is not None or self._slot is not None:
++                _reject()
++            self._process_binding = binding
++
++    def _require_start_process(
++        self, permit: SearchStatusStartPermit, transaction: UnitOfWorkProtocol
++    ) -> None:
++        self._worker(permit, transaction, claiming=False)
++        with self._lock:
++            slot = self._slot
++            if (
++                slot is None
++                or slot.start is not permit
++                or slot.attempt is None
++                or slot.attempt.original is None
++                or self._process_binding is None
++                or permit._process_epoch != self.process_epoch
++            ):
++                _reject()
++            original, binding = slot.attempt.original, self._process_binding
++        binding.require_start(original, transaction, epoch=permit._process_epoch)
++        self._worker(permit, transaction, claiming=False)
++
+     def _configure_subject_source(self, source: object) -> None:
+         if source is None:
+             _reject()
+--- .superpowers/sdd/search-process-binding-before/apps/core/src/tuntun_core/adapters/sqlcipher/search_status_repository.py	2026-09-24 06:30:51
++++ apps/core/src/tuntun_core/adapters/sqlcipher/search_status_repository.py	2026-09-24 06:31:45
+@@ -391,6 +391,7 @@
+         ):
+             raise SearchStatusWriteConflict("admission_mismatch")
+         subject = self._status.subject_for_start(ownership, uow)
++        self._status.require_start_process(ownership, uow)
+         if subject is not None:
+             if (subject.household_id, subject.turn_id, subject.context_session_id) != (
+                 household_id,
+--- /dev/null	2026-09-24 06:48:11
++++ tests/integration/search/test_search_process_binding.py	2026-09-24 06:47:42
+@@ -0,0 +1,101 @@
++from __future__ import annotations
++
++from copy import copy
++from uuid import uuid4
++
++import pytest
++from tuntun_core.adapters.sqlcipher.async_unit_of_work import AsyncUnitOfWorkFactory
++from tuntun_core.bootstrap.search_process_binding import _SearchProcessBinding
++
++from tests.integration.search.test_search_status_budget_writes import database
++
++__all__ = ["database"]
++pytestmark = pytest.mark.asyncio
++
++
++def _binding(database):
++    return _SearchProcessBinding(
++        lease=database.process_lease,
++        factory=database.factory,
++        database=database.path,
++        epoch=database.process_epoch,
++    )
++
++
++async def test_same_original_target_is_read_only_and_opens_no_verification_connection(
++    database,
++    monkeypatch,
++):
++    binding = _binding(database)
++    async with database.factory() as original:
++
++        def forbidden():
++            raise AssertionError("process verification opened a second connection")
++
++        with monkeypatch.context() as patch:
++            patch.setattr(database.engine, "connect", forbidden)
++
++            def verify(tx):
++                before = tx.exec_driver_sql("SELECT total_changes()").scalar_one()
++                binding.require_start(original, tx, epoch=database.process_epoch)
++                assert tx.exec_driver_sql("SELECT total_changes()").scalar_one() == before
++
++            await original.run_sync(verify)
++        await original.rollback()
++    assert original.terminal_release_complete
++    assert original.transaction_outcome.state == "rolled_back"
++    database.process_lease.require_held()
++
++
++async def test_same_engine_other_actual_factory_original_is_not_the_configured_original(database):
++    binding = _binding(database)
++    foreign = AsyncUnitOfWorkFactory(database.engine)
++    # Retain before first native entry. The database fixture must prove BOTH
++    # factories terminal before disposing their shared engine or releasing lease.
++    database.additional_factories.append(foreign)
++    assert foreign._engine is database.factory._engine
++    assert foreign._executor is not database.factory._executor
++    async with foreign() as original:
++        with pytest.raises(PermissionError, match="^search_process_original_mismatch$"):
++            await original.run_sync(
++                lambda tx: binding.require_start(
++                    original,
++                    tx,
++                    epoch=database.process_epoch,
++                )
++            )
++        await original.rollback()
++    assert original.terminal_release_complete
++    database.process_lease.require_held()
++
++
++async def test_copied_genuine_acquisition_cannot_configure_process_authority(database):
++    copied = copy(database.process_lease)
++    with pytest.raises(RuntimeError, match="^core_process_lease_not_acquired$"):
++        _SearchProcessBinding(
++            lease=copied,
++            factory=database.factory,
++            database=database.path,
++            epoch=database.process_epoch,
++        )
++    database.process_lease.require_held()
++
++
++async def test_wrong_epoch_or_closed_original_does_not_reuse_held_process_authority(database):
++    binding = _binding(database)
++    async with database.factory() as original:
++        with pytest.raises(PermissionError, match="^search_process_original_mismatch$"):
++            await original.run_sync(lambda tx: binding.require_start(original, tx, epoch=uuid4()))
++        await original.rollback()
++    assert original.terminal_release_complete
++    async with database.factory() as current:
++        with pytest.raises(PermissionError, match="^search_process_original_mismatch$"):
++            await current.run_sync(
++                lambda tx: binding.require_start(
++                    original,
++                    tx,
++                    epoch=database.process_epoch,
++                )
++            )
++        await current.rollback()
++    database.process_lease.require_held()
+--- .superpowers/sdd/search-process-binding-before/tests/integration/search/test_search_status_budget_writes.py	2026-09-24 06:30:52
++++ tests/integration/search/test_search_status_budget_writes.py	2026-09-24 06:47:42
+@@ -11,10 +11,11 @@
+ import asyncio
+ import json
+ import os
++import sys
+ from collections.abc import AsyncIterator, Iterator
+-from contextlib import asynccontextmanager, contextmanager
++from contextlib import asynccontextmanager, contextmanager, suppress
+ from copy import copy
+-from dataclasses import dataclass, replace
++from dataclasses import dataclass, field, replace
+ from datetime import UTC, datetime, timedelta
+ from pathlib import Path
+ from typing import Any
+@@ -34,6 +35,7 @@
+ )
+ from tuntun_core.adapters.sqlcipher.engine import create_sqlcipher_engine
+ from tuntun_core.adapters.sqlcipher.search_status_repository import SqlSearchStatusRepository
++from tuntun_core.bootstrap.lifecycle import CoreProcessLease
+ from tuntun_core.services.budget.catalog import PriceCatalog
+ from tuntun_core.services.budget.evidence import BudgetEvidenceService
+ from tuntun_core.services.budget.guard import BudgetGuard, BudgetTurnBindingV1
+@@ -72,8 +74,17 @@
+ class _Database:
+     engine: Engine
+     factory: AsyncUnitOfWorkFactory
++    path: Path
++    process_lease: CoreProcessLease
++    process_epoch: UUID
++    additional_factories: list[AsyncUnitOfWorkFactory] = field(default_factory=list)
++    additional_cleanup_tasks: list[asyncio.Task[None]] = field(default_factory=list)
++    additional_cleanup_errors: list[BaseException] = field(default_factory=list)
+ 
+ 
++_DATABASE_CUSTODY: list[dict[str, Any]] = []
++
++
+ @asynccontextmanager
+ async def _database_at(tmp_path: Path) -> AsyncIterator[_Database]:
+     private = Path(os.path.realpath(tmp_path)) / "owned-budget"
+@@ -85,14 +96,75 @@
+     config.attributes["sqlcipher_key"] = key
+     command.upgrade(config, "head")
+     engine = create_sqlcipher_engine(path, key)
+-    factory = AsyncUnitOfWorkFactory(engine)
++    custody: dict[str, Any] = {
++        "engine": engine,
++        "factory": None,
++        "lease": None,
++        "additional_factories": [],
++        "shutdowns": [],
++        "additional_cleanup_tasks": [],
++        "additional_cleanup_errors": [],
++    }
++    _DATABASE_CUSTODY.append(custody)
+     try:
+-        yield _Database(engine, factory)
++        factory = AsyncUnitOfWorkFactory(engine)
++        custody["factory"] = factory
++        lease = CoreProcessLease.acquire(private / "core-process.lock")
++        custody["lease"] = lease
++        yield _Database(
++            engine,
++            factory,
++            path,
++            lease,
++            uuid4(),
++            custody["additional_factories"],
++            custody["additional_cleanup_tasks"],
++            custody["additional_cleanup_errors"],
++        )
+     finally:
+-        await factory.aclose()
+-        engine.dispose()
+-        for candidate in (path, Path(f"{path}-wal"), Path(f"{path}-shm")):
+-            candidate.unlink(missing_ok=True)
++        primary = sys.exception()
++        try:
++            if custody["additional_cleanup_errors"]:
++                raise custody["additional_cleanup_errors"][0]
++            for cleanup_task in custody["additional_cleanup_tasks"]:
++                if not cleanup_task.done():
++                    raise RuntimeError("search_database_owner_cleanup_pending")
++                cleanup_task.result()
++            factories = list(reversed(custody["additional_factories"]))
++            if custody["factory"] is not None:
++                factories.append(custody["factory"])
++            for owned_factory in factories:
++                coroutine = owned_factory.aclose()
++                try:
++                    shutdown = asyncio.create_task(coroutine)
++                except BaseException:
++                    coroutine.close()
++                    raise
++                custody["shutdowns"].append(shutdown)
++                done, _ = await asyncio.wait({shutdown}, timeout=10)
++                if shutdown not in done:
++                    raise RuntimeError("search_database_shutdown_pending")
++                shutdown.result()
++                assert not owned_factory.terminal_cleanup_quarantined
++                assert owned_factory._active_owner is None
++                assert not owned_factory._transaction_lock.locked()
++            engine.dispose()
++            # Scratch deletion is still under the original held process lease;
++            # no supported competing acquisition can intervene before unlink.
++            if custody["lease"] is not None:
++                custody["lease"].require_held()
++                for candidate in (path, Path(f"{path}-wal"), Path(f"{path}-shm")):
++                    candidate.unlink(missing_ok=True)
++                custody["lease"].release_after_shutdown()
++        except BaseException as cleanup:
++            if primary is None:
++                raise
++            with suppress(BaseException):
++                BaseException.add_note(
++                    primary, f"search database cleanup: {type(cleanup).__name__}"
++                )
++        else:
++            _DATABASE_CUSTODY.remove(custody)
+ 
+ 
+ @pytest_asyncio.fixture
+--- .superpowers/sdd/search-process-binding-before/tests/fixtures/search_status_owned.py	2026-09-24 06:30:55
++++ tests/fixtures/search_status_owned.py	2026-09-24 06:47:42
+@@ -12,6 +12,7 @@
+ from tuntun_contracts.base import canonical_mapping_bytes
+ from tuntun_core.adapters.sqlcipher.async_unit_of_work import AsyncUnitOfWork
+ from tuntun_core.adapters.sqlcipher.search_status_repository import SqlSearchStatusRepository
++from tuntun_core.bootstrap.search_process_binding import _SearchProcessBinding
+ from tuntun_core.services.budget.evidence import BudgetEvidenceService
+ from tuntun_core.services.budget.guard import BudgetGuard
+ from tuntun_core.services.privacy.operation_lifetime import PrivacyOperationTracker
+@@ -138,7 +139,15 @@
+         admission = SessionAdmission(uuid4(), uuid4(), context_session_id=uuid4())
+     tracker = PrivacyOperationTracker(None, max_turns=2)
+     tracker.admit_turn(household_id=admission.household_id, turn_id=admission.turn_id, permit=None)
+-    bridge = _SearchStatusBridge(process_epoch=uuid4(), clock=clock)
++    bridge = _SearchStatusBridge(process_epoch=database.process_epoch, clock=clock)
++    bridge._configure_process_binding(
++        _SearchProcessBinding(
++            lease=database.process_lease,
++            factory=database.factory,
++            database=database.path,
++            epoch=database.process_epoch,
++        )
++    )
+     status = bridge._worker_facet()
+     repository = SqlSearchStatusRepository(budget_evidence=evidence, clock=clock, status=status)
+     originals: list[AsyncUnitOfWork] = []
+--- .superpowers/sdd/search-process-binding-before/tests/integration/search/test_search_status_mutations.py	2026-09-24 06:30:57
++++ tests/integration/search/test_search_status_mutations.py	2026-09-24 06:47:42
+@@ -15,17 +15,14 @@
+ 
+ import pytest
+ import pytest_asyncio
+-from alembic import command
+-from alembic.config import Config
+-from sqlalchemy import Engine, event
+-from tuntun_core.adapters.sqlcipher.async_unit_of_work import AsyncUnitOfWorkFactory
+-from tuntun_core.adapters.sqlcipher.engine import create_sqlcipher_engine
++from sqlalchemy import event
+ from tuntun_core.adapters.sqlcipher.search_status_repository import (
+     SearchStatusEvidence,
+     SearchStatusSourceUnavailable,
+     SearchStatusWriteConflict,
+     SqlSearchStatusRepository,
+ )
++from tuntun_core.bootstrap.search_process_binding import _SearchProcessBinding
+ from tuntun_core.services.budget.evidence import BudgetEvidenceService
+ from tuntun_core.services.privacy.operation_lifetime import PrivacyOperationTracker
+ from tuntun_core.services.search.operation_handoff import _Cleanup, _OperationHandoff, _Record
+@@ -42,6 +39,8 @@
+ from tuntun_core.workflows.conversation import SearchCloseReason
+ from tuntun_testing.fake_clock import FakeClock  # type: ignore[import-untyped]
+ 
++from tests.integration.search.test_search_status_budget_writes import _Database, _database_at
++
+ pytest_plugins = ("tests.fixtures.budget",)
+ pytestmark = pytest.mark.asyncio
+ 
+@@ -49,31 +48,12 @@
+ _MAX_SEQUENCE = (1 << 63) - 1
+ 
+ 
+-@dataclass(frozen=True, slots=True)
+-class _Database:
+-    engine: Engine
+-    factory: AsyncUnitOfWorkFactory
+-
+-
+ @asynccontextmanager
+ async def _scratch_database(tmp_path: Path, name: str) -> AsyncIterator[_Database]:
+-    private = Path(os.path.realpath(tmp_path)) / name
+-    private.mkdir(mode=0o700)
+-    path = private / "search-status-mutations.db"
+-    key = bytes(range(32))
+-    config = Config("apps/core/alembic.ini")
+-    config.attributes["sqlcipher_path"] = path
+-    config.attributes["sqlcipher_key"] = key
+-    command.upgrade(config, "head")
+-    engine = create_sqlcipher_engine(path, key)
+-    factory = AsyncUnitOfWorkFactory(engine)
+-    try:
+-        yield _Database(engine, factory)
+-    finally:
+-        await factory.aclose()
+-        engine.dispose()
+-        for candidate in (path, Path(f"{path}-wal"), Path(f"{path}-shm")):
+-            candidate.unlink(missing_ok=True)
++    root = Path(os.path.realpath(tmp_path)) / name
++    root.mkdir(mode=0o700)
++    async with _database_at(root) as database:
++        yield database
+ 
+ 
+ @pytest_asyncio.fixture
+@@ -128,14 +108,25 @@
+ 
+ @contextmanager
+ def _owner(
+-    budget_evidence: BudgetEvidenceService, *, household_id: UUID | None = None
++    database: _Database,
++    budget_evidence: BudgetEvidenceService,
++    *,
++    household_id: UUID | None = None,
+ ) -> Iterator[_Owner]:
+     # This context runs inside the test task, not an async fixture's other task.
+     admission = SessionAdmission(household_id or uuid4(), uuid4(), context_session_id=uuid4())
+     tracker = PrivacyOperationTracker(None, max_turns=2)
+     tracker.admit_turn(household_id=admission.household_id, turn_id=admission.turn_id, permit=None)
+     clock = FakeClock(_NOW)
+-    bridge = _SearchStatusBridge(process_epoch=uuid4(), clock=clock)
++    bridge = _SearchStatusBridge(process_epoch=database.process_epoch, clock=clock)
++    bridge._configure_process_binding(
++        _SearchProcessBinding(
++            lease=database.process_lease,
++            factory=database.factory,
++            database=database.path,
++            epoch=database.process_epoch,
++        )
++    )
+     repository = SqlSearchStatusRepository(
+         budget_evidence=budget_evidence, clock=clock, status=bridge._worker_facet()
+     )
+@@ -393,7 +384,7 @@
+ 
+ 
+ async def test_start_before_install_rejects_without_allocating(database, budget_evidence):
+-    with _owner(budget_evidence) as owner:
++    with _owner(database, budget_evidence) as owner:
+         before = dict(await _snapshot(database))
+         assert before["search_status_coverage"] == ((1, 1, 1, "incomplete", 0, None, None),)
+         await _reject(
+@@ -411,7 +402,7 @@
+     database,
+     budget_evidence,
+ ):
+-    with _owner(budget_evidence) as owner:
++    with _owner(database, budget_evidence) as owner:
+         await _install(database, owner)
+         before = dict(await _snapshot(database))
+         key = await _start(database, owner)
+@@ -455,7 +446,7 @@
+ 
+ 
+ async def test_start_rollback_same_permit_retry_allocates_sequence_one(database, budget_evidence):
+-    with _owner(budget_evidence) as owner:
++    with _owner(database, budget_evidence) as owner:
+         await _install(database, owner)
+         await _rollback(database, owner, owner.start, lambda tx: _start_write(tx, owner))
+         assert _cursor(owner) is None
+@@ -481,7 +472,7 @@
+     ],
+ )
+ async def test_start_rejects_each_changed_admission_argument(database, budget_evidence, field):
+-    with _owner(budget_evidence) as owner:
++    with _owner(database, budget_evidence) as owner:
+         await _install(database, owner)
+         replacement = (
+             owner.start._admitted_at - timedelta(microseconds=1)
+@@ -497,7 +488,7 @@
+ 
+ 
+ async def test_copied_start_permit_cannot_reach_first_repository_write(database, budget_evidence):
+-    with _owner(budget_evidence) as owner:
++    with _owner(database, budget_evidence) as owner:
+         await _install(database, owner)
+         copied = copy(owner.start)
+         assert copied is not owner.start
+@@ -511,7 +502,7 @@
+     other_database,
+     budget_evidence,
+ ):
+-    with _owner(budget_evidence) as owner:
++    with _owner(database, budget_evidence) as owner:
+         await _install(database, owner)
+         await _install(other_database, owner)
+         before = await _snapshot(database)
+@@ -547,7 +538,7 @@
+ 
+ @pytest.mark.parametrize("phase", ["starting", "deciding"])
+ async def test_second_actual_owner_cannot_replace_active_current(database, budget_evidence, phase):
+-    with _owner(budget_evidence) as first:
++    with _owner(database, budget_evidence) as first:
+         await _install(database, first)
+         key = await _start(database, first)
+         revision = 0
+@@ -556,7 +547,7 @@
+             revision = await _commit(
+                 database, first, permit, lambda tx: _transition_write(tx, first, permit)
+             )
+-        with _owner(budget_evidence, household_id=key.household_id) as second:
++        with _owner(database, budget_evidence, household_id=key.household_id) as second:
+             assert second.start._operation_id != first.start._operation_id
+             await _reject(
+                 database,
+@@ -577,7 +568,7 @@
+     budget_evidence,
+     last_sequence,
+ ):
+-    with _owner(budget_evidence) as owner:
++    with _owner(database, budget_evidence) as owner:
+         await _install(database, owner)
+ 
+         def watermark_only(tx):
+@@ -604,7 +595,7 @@
+     database,
+     budget_evidence,
+ ):
+-    with _owner(budget_evidence) as owner:
++    with _owner(database, budget_evidence) as owner:
+         await _install(database, owner)
+         key = await _start(database, owner)
+         permit = _mutation(owner)
+@@ -636,7 +627,7 @@
+     budget_evidence,
+     phase,
+ ):
+-    with _owner(budget_evidence) as owner:
++    with _owner(database, budget_evidence) as owner:
+         await _install(database, owner)
+         key = await _start(database, owner)
+         revision = 0
+@@ -689,7 +680,7 @@
+     phase,
+     validation,
+ ):
+-    with _owner(budget_evidence) as owner:
++    with _owner(database, budget_evidence) as owner:
+         await _install(database, owner)
+         await _start(database, owner)
+         permit = _mutation(owner, event)
+@@ -708,7 +699,7 @@
+     phase,
+     validation,
+ ):
+-    with _owner(budget_evidence) as owner:
++    with _owner(database, budget_evidence) as owner:
+         await _install(database, owner)
+         await _start(database, owner)
+         decision = _mutation(owner)
+@@ -723,7 +714,7 @@
+ 
+ 
+ async def test_transition_event_must_equal_captured_permit_event(database, budget_evidence):
+-    with _owner(budget_evidence) as owner:
++    with _owner(database, budget_evidence) as owner:
+         await _install(database, owner)
+         await _start(database, owner)
+         permit = _mutation(owner)
+@@ -753,7 +744,7 @@
+     budget_evidence,
+     event,
+ ):
+-    with _owner(budget_evidence) as owner:
++    with _owner(database, budget_evidence) as owner:
+         await _install(database, owner)
+         await _start(database, owner)
+         before = await _snapshot(database)
+@@ -773,7 +764,7 @@
+     budget_evidence,
+     field,
+ ):
+-    with _owner(budget_evidence) as owner:
++    with _owner(database, budget_evidence) as owner:
+         await _install(database, owner)
+         key = await _start(database, owner)
+         permit = _mutation(owner)
+@@ -792,7 +783,7 @@
+ 
+ 
+ async def test_stale_earlier_token_rejects_before_repository_cas(database, budget_evidence):
+-    with _owner(budget_evidence) as owner:
++    with _owner(database, budget_evidence) as owner:
+         await _install(database, owner)
+         await _start(database, owner)
+         earlier = _mutation(owner)
+@@ -810,7 +801,7 @@
+ 
+ 
+ async def test_transition_rollback_same_owner_retry_succeeds_once(database, budget_evidence):
+-    with _owner(budget_evidence) as owner:
++    with _owner(database, budget_evidence) as owner:
+         await _install(database, owner)
+         key = await _start(database, owner)
+         permit = _mutation(owner)
+@@ -850,7 +841,7 @@
+ 
+ @pytest.mark.parametrize("boundary", ["admission", "previous_transition"])
+ async def test_backward_trusted_clock_rejects_without_mutation(database, budget_evidence, boundary):
+-    with _owner(budget_evidence) as owner:
++    with _owner(database, budget_evidence) as owner:
+         await _install(database, owner)
+         if boundary == "admission":
+             # FakeClock forbids negative advance; move its mutable start value.
+@@ -888,7 +879,7 @@
+     ],
+ )
+ async def test_start_rejects_noncanonical_input(database, budget_evidence, field, value):
+-    with _owner(budget_evidence) as owner:
++    with _owner(database, budget_evidence) as owner:
+         await _install(database, owner)
+         await _reject(
+             database,
+@@ -899,7 +890,7 @@
+ 
+ 
+ async def test_start_rejects_preexisting_unbound_turn_receipt(database, budget_evidence):
+-    with _owner(budget_evidence) as owner:
++    with _owner(database, budget_evidence) as owner:
+         await _install(database, owner)
+         # Corruption only: this is not a positive terminal/source fixture.
+         async with database.factory() as original:
+@@ -923,7 +914,7 @@
+ 
+ 
+ async def test_committed_start_cannot_be_rebound_or_reclaimed(database, budget_evidence):
+-    with _owner(budget_evidence) as owner:
++    with _owner(database, budget_evidence) as owner:
+         await _install(database, owner)
+         key = await _start(database, owner)
+         before = await _snapshot(database)
+@@ -945,7 +936,7 @@
+ 
+ 
+ async def test_second_start_call_in_same_worker_is_rejected(database, budget_evidence):
+-    with _owner(budget_evidence) as owner:
++    with _owner(database, budget_evidence) as owner:
+         await _install(database, owner)
+ 
+         def write(tx):
+@@ -969,7 +960,7 @@
+ 
+ @pytest.mark.parametrize("table", ["search_status_current", "search_status_route_index"])
+ async def test_operation_conflict_rejects_before_first_insert(database, budget_evidence, table):
+-    with _owner(budget_evidence) as first, _owner(budget_evidence) as owner:
++    with _owner(database, budget_evidence) as first, _owner(database, budget_evidence) as owner:
+         await _install(database, first)
+         await _start(database, first)
+ 
+@@ -1008,7 +999,7 @@
+ 
+ @pytest.mark.parametrize("damage", ["pointer", "revision", "turn", "session", "coverage", "source"])
+ async def test_transition_reopens_exact_current_state(database, budget_evidence, damage):
+-    with _owner(budget_evidence) as owner:
++    with _owner(database, budget_evidence) as owner:
+         await _install(database, owner)
+         await _start(database, owner)
+         permit = _mutation(owner)
+@@ -1050,7 +1041,7 @@
+     budget_evidence,
+     statement_prefix,
+ ):
+-    with _owner(budget_evidence) as owner:
++    with _owner(database, budget_evidence) as owner:
+         await _install(database, owner)
+         transition = statement_prefix == "UPDATE search_status_current"
+         if transition:
+@@ -1102,7 +1093,7 @@
+     budget_evidence,
+     watermark,
+ ):
+-    with _owner(budget_evidence) as owner:
++    with _owner(database, budget_evidence) as owner:
+         await _install(database, owner)
+ 
+         def corrupt_retained_index(tx):
+@@ -1140,3 +1131,44 @@
+                 raise
+ 
+         await _reject(database, owner, owner.start, rejected_start, SearchStatusSourceUnavailable)
++
++
++async def test_actual_start_requires_configured_process_guard_before_sql_mutation(
++    database,
++    budget_evidence,
++):
++    with _owner(database, budget_evidence) as owner:
++        await _install(database, owner)
++        bridge = owner.handoff.status
++        retained = bridge._process_binding
++        assert type(retained) is _SearchProcessBinding
++        # Negative-only adversarial removal, not synthetic positive authority.
++        bridge._process_binding = None
++        try:
++            await _reject(database, owner, owner.start, lambda tx: _start_write(tx, owner))
++        finally:
++            bridge._process_binding = retained
++        assert owner.record.status.cursor is None
++        database.process_lease.require_held()
++
++
++async def test_live_process_guard_cannot_be_reconfigured_by_current_owner(
++    database,
++    budget_evidence,
++):
++    with _owner(database, budget_evidence) as owner:
++        bridge = owner.handoff.status
++        retained = bridge._process_binding
++        with pytest.raises(PermissionError):
++            bridge._configure_process_binding(
++                _SearchProcessBinding(
++                    lease=database.process_lease,
++                    factory=database.factory,
++                    database=database.path,
++                    epoch=database.process_epoch,
++                )
++            )
++        assert bridge._process_binding is retained
++        await _install(database, owner)
++        key = await _start(database, owner)
++        assert key == owner.record.status.cursor.key
+--- .superpowers/sdd/search-process-binding-before/tests/integration/search/test_search_status_bridge_transactions.py	2026-09-24 06:30:58
++++ tests/integration/search/test_search_status_bridge_transactions.py	2026-09-24 06:47:42
+@@ -21,6 +21,7 @@
+ from tuntun_core.adapters.sqlcipher.async_unit_of_work import AsyncUnitOfWorkFactory
+ from tuntun_core.adapters.sqlcipher.engine import create_sqlcipher_engine
+ from tuntun_core.adapters.sqlcipher.unit_of_work import UnitOfWork
++from tuntun_core.bootstrap.search_process_binding import _SearchProcessBinding
+ from tuntun_core.services.privacy.operation_lifetime import PrivacyOperationTracker
+ from tuntun_core.services.search.operation_handoff import (
+     _Cleanup,
+@@ -79,7 +80,7 @@
+ 
+ 
+ @pytest_asyncio.fixture
+-async def receipt_database(tmp_path: Path) -> AsyncIterator[_Database]:
++async def receipt_database(tmp_path: Path) -> AsyncIterator[Any]:
+     # Only the receipt-dependent mechanics cases need the actual source schema.
+     from tests.integration.search.test_search_status_budget_writes import _database_at
+ 
+@@ -87,7 +88,7 @@
+         async with source_database.factory() as original:
+             await original.run_sync(_create_probe)
+             await original.commit()
+-        yield _Database(source_database.engine, source_database.factory)
++        yield source_database
+ 
+ 
+ class _Resources:
+@@ -159,7 +160,15 @@
+     from tuntun_core.services.budget.evidence import BudgetEvidenceService
+ 
+     clock = FakeClock(NOW)
+-    bridge = _SearchStatusBridge(process_epoch=uuid4(), clock=clock)
++    bridge = _SearchStatusBridge(process_epoch=database.process_epoch, clock=clock)
++    bridge._configure_process_binding(
++        _SearchProcessBinding(
++            lease=database.process_lease,
++            factory=database.factory,
++            database=database.path,
++            epoch=database.process_epoch,
++        )
++    )
+     status = bridge._worker_facet()
+     evidence = BudgetEvidenceService(b"e" * 32, "budget-evidence-v1", clock)
+     repository = SqlSearchStatusRepository(budget_evidence=evidence, clock=clock, status=status)
+--- .superpowers/sdd/search-process-binding-before/tests/integration/search/test_search_status_workflow_shell.py	2026-09-24 06:30:59
++++ tests/integration/search/test_search_status_workflow_shell.py	2026-09-24 06:47:42
+@@ -10,7 +10,6 @@
+ from contextlib import asynccontextmanager, contextmanager
+ from dataclasses import dataclass, field
+ from threading import Event
+-from uuid import uuid4
+ 
+ import pytest
+ from sqlalchemy import event
+@@ -26,6 +25,7 @@
+     SqlSearchStatusRepository,
+ )
+ from tuntun_core.adapters.sqlcipher.unit_of_work import UnitOfWork
++from tuntun_core.bootstrap.search_process_binding import _SearchProcessBinding
+ from tuntun_core.services.privacy.operation_lifetime import PrivacyOperationTracker
+ from tuntun_core.services.search import workflow as workflow_module
+ from tuntun_core.services.search.operation_handoff import (
+@@ -148,7 +148,15 @@
+     operations.admit_turn(
+         household_id=admission.household_id, turn_id=admission.turn_id, permit=None
+     )
+-    bridge = _SearchStatusBridge(process_epoch=uuid4(), clock=route_clock)
++    bridge = _SearchStatusBridge(process_epoch=database.process_epoch, clock=route_clock)
++    bridge._configure_process_binding(
++        _SearchProcessBinding(
++            lease=database.process_lease,
++            factory=database.factory,
++            database=database.path,
++            epoch=database.process_epoch,
++        )
++    )
+     repository = SqlSearchStatusRepository(
+         budget_evidence=budget_evidence, clock=route_clock, status=bridge._worker_facet()
+     )
+--- .superpowers/sdd/search-process-binding-before/tests/fixtures/search_answer_path.py	2026-09-24 06:31:00
++++ tests/fixtures/search_answer_path.py	2026-09-24 06:47:42
+@@ -19,6 +19,7 @@
+     build_task1_identity_container,
+     install_task1_sqlcipher_repository_facades,
+ )
++from tuntun_core.bootstrap.search_process_binding import _SearchProcessBinding
+ from tuntun_core.domain.profile import ConsentPurpose, GrantConsent, Profile, ProfileClass
+ from tuntun_core.services.actions.parameter_binding import consent_parameters
+ from tuntun_core.services.budget.guard import BudgetGuard
+@@ -205,7 +206,7 @@
+         factory, clock, catalog, reviews, evidence, hard_limit=150_000_000, soft_limit=100_000_000
+     )
+     install_task1_sqlcipher_repository_facades(factory, clock, keys, guard)
+-    privacy = PrivacyAuthorityStore(uuid4())
++    privacy = PrivacyAuthorityStore(database.process_epoch)
+     privacy.reopen_after_verified_owner(privacy.observe_closed_for_verified_owner())
+     identity = build_task1_identity_container(
+         factory,
+@@ -282,6 +283,14 @@
+         await original.commit()
+     assert review == 1
+     bridge = _SearchStatusBridge(process_epoch=privacy.state_snapshot().process_epoch, clock=clock)
++    bridge._configure_process_binding(
++        _SearchProcessBinding(
++            lease=database.process_lease,
++            factory=factory,
++            database=database.path,
++            epoch=database.process_epoch,
++        )
++    )
+     repository = SqlSearchStatusRepository(
+         budget_evidence=evidence, clock=clock, status=bridge._worker_facet()
+     )
+--- .superpowers/sdd/search-process-binding-before/tests/unit/budget/test_boundaries.py	2026-09-24 06:31:01
++++ tests/unit/budget/test_boundaries.py	2026-09-24 06:47:28
+@@ -2,7 +2,6 @@
+ 
+ import hashlib
+ from datetime import timedelta
+-from types import SimpleNamespace
+ from uuid import uuid4
+ 
+ import pytest
+@@ -25,7 +24,10 @@
+ from tuntun_core.services.storage_time import utc_storage
+ 
+ from tests.fixtures.search_status_owned import _owner, start_deciding
++from tests.integration.search.test_search_status_budget_writes import database as search_database
+ 
++__all__ = ["search_database"]
++
+ pytest_plugins = ("tests.fixtures.provider_egress",)
+ 
+ 
+@@ -307,11 +309,12 @@
+ 
+ @pytest.mark.asyncio
+ async def test_web_search_budget_requires_exact_current_provider_review_purpose(
+-    async_uow_factory,
++    search_database,
+     route_clock,
+     catalog,
+     budget_evidence,
+ ) -> None:
++    async_uow_factory = search_database.factory
+     review = _valid_openai_provider_review(route_clock.now())
+     review["purposes"] = ["cloud_stt", "cloud_reasoning", "cloud_tts"]
+     await _insert_openai_provider_review(async_uow_factory, route_clock, review)
+@@ -331,7 +334,7 @@
+         ),
+         month_key="2026-08",
+     )
+-    database = SimpleNamespace(factory=async_uow_factory)
++    database = search_database
+     admission = SessionAdmission(request.household_id, request.turn_id, context_session_id=uuid4())
+     with _owner(database, route_clock, catalog, budget_evidence, admission=admission) as owner:
+         await start_deciding(database, owner)
+@@ -358,11 +361,12 @@
+ 
+ @pytest.mark.asyncio
+ async def test_web_search_budget_uses_real_provider_review_price_and_inserts_reservation(
+-    async_uow_factory,
++    search_database,
+     route_clock,
+     catalog,
+     budget_evidence,
+ ) -> None:
++    async_uow_factory = search_database.factory
+     await _insert_openai_provider_review(
+         async_uow_factory,
+         route_clock,
+@@ -385,7 +389,7 @@
+         month_key="2026-08",
+     )
+ 
+-    database = SimpleNamespace(factory=async_uow_factory)
++    database = search_database
+     admission = SessionAdmission(request.household_id, request.turn_id, context_session_id=uuid4())
+     with _owner(database, route_clock, catalog, budget_evidence, admission=admission) as owner:
+         await start_deciding(database, owner)
+--- .superpowers/sdd/search-process-binding-before/tests/integration/search/test_search_budget.py	2026-09-24 06:31:02
++++ tests/integration/search/test_search_budget.py	2026-09-24 06:47:28
+@@ -13,7 +13,10 @@
+ from tuntun_core.services.budget.pricing import Pricing
+ 
+ from tests.fixtures.search_status_owned import _owner, _review, _setting, start_deciding
++from tests.integration.search.test_search_status_budget_writes import database as search_database
+ 
++__all__ = ["search_database"]
++
+ pytest_plugins = ("tests.fixtures.provider_egress",)
+ 
+ 
+@@ -24,12 +27,13 @@
+ 
+ @pytest.mark.asyncio
+ async def test_search_call_count_is_server_issued_and_exactly_one(
+-    async_uow_factory,
++    search_database,
+     route_clock,
+     catalog,
+     budget_evidence,
+ ) -> None:
+-    database = SimpleNamespace(factory=async_uow_factory)
++    async_uow_factory = search_database.factory
++    database = search_database
+     with _owner(database, route_clock, catalog, budget_evidence) as owner:
+         await _setting(
+             database, "provider.review.openai", _review(route_clock.now()), route_clock.now()
+--- .superpowers/sdd/search-process-binding-before/tests/integration/search/test_search_accounting_verification.py	2026-09-24 06:31:03
++++ tests/integration/search/test_search_accounting_verification.py	2026-09-24 06:47:28
+@@ -43,6 +43,7 @@
+     _ready,
+     _reserve,
+ )
++from tests.integration.search.test_search_status_budget_writes import database as search_database
+ from tests.integration.search.test_search_status_receipt_signing import (
+     _assert_bound,
+     _outcome,
+@@ -63,6 +64,8 @@
+     _validation_sources,
+ )
+ 
++__all__ = ["search_database"]
++
+ pytest_plugins = ("tests.fixtures.provider_egress",)
+ 
+ 
+@@ -137,9 +140,10 @@
+ 
+ 
+ @pytest_asyncio.fixture
+-async def source_case(async_uow_factory, route_clock, catalog, budget_evidence):
++async def source_case(search_database, route_clock, catalog, budget_evidence):
++    async_uow_factory = search_database.factory
+     # This namespace observes the actual native factory; it does not wrap a UoW.
+-    database = SimpleNamespace(factory=async_uow_factory)
++    database = search_database
+ 
+     async def build(owner, stage, outcome, *, route_present, request_id):
+         now = route_clock.now()
+--- .superpowers/sdd/search-process-binding-before/tests/integration/data_lifecycle/test_profile_search_integrity.py	2026-09-24 06:31:04
++++ tests/integration/data_lifecycle/test_profile_search_integrity.py	2026-09-24 06:47:28
+@@ -16,6 +16,7 @@
+ 
+ from tests.fixtures.search_status_owned import _cursor
+ from tests.integration.search.test_search_receipts import _draft, _store
++from tests.integration.search.test_search_status_budget_writes import database as search_database
+ from tests.integration.search.test_search_status_receipt_signing import (
+     _assert_bound,
+     _outcome,
+@@ -31,6 +32,19 @@
+     _route,
+     _validation_sources,
+ )
++
++__all__ = ["search_database"]
++
++
++@pytest.fixture
++def route_database(search_database):
++    return search_database
++
++
++@pytest.fixture
++def async_uow_factory(route_database):
++    return route_database.factory
++
+ 
+ pytest_plugins = ("tests.fixtures.provider_egress",)
+ 
+@@ -64,6 +78,7 @@
+ @asynccontextmanager
+ async def _source_chain(
+     *,
++    database: Any,
+     async_uow_factory: Any,
+     route_clock: Any,
+     catalog: Any,
+@@ -74,7 +89,7 @@
+     assert stage in {"unconsumed", "settled", "receipt"}
+     # This is the SAME native factory, not a facade or a second authority stack.
+     # Enter and retain the real body in the calling test task through every write.
+-    database = SimpleNamespace(factory=async_uow_factory)
++    assert database.factory is async_uow_factory
+     async with _lifetime(database, route_clock, catalog, budget_evidence) as owner:
+         route, claim = await _route(database, owner, consume=False)
+         assert claim is None
+@@ -362,6 +377,7 @@
+     budget_evidence: Any,
+ ) -> None:
+     async with _source_chain(
++        database=route_database,
+         async_uow_factory=async_uow_factory,
+         route_clock=route_clock,
+         catalog=catalog,
+@@ -387,6 +403,7 @@
+     budget_evidence: Any,
+ ) -> None:
+     async with _source_chain(
++        database=route_database,
+         async_uow_factory=async_uow_factory,
+         route_clock=route_clock,
+         catalog=catalog,
+@@ -421,6 +438,7 @@
+     budget_evidence: Any,
+ ) -> None:
+     async with _source_chain(
++        database=route_database,
+         async_uow_factory=async_uow_factory,
+         route_clock=route_clock,
+         catalog=catalog,
+@@ -450,6 +468,7 @@
+     budget_evidence: Any,
+ ) -> None:
+     async with _source_chain(
++        database=route_database,
+         async_uow_factory=async_uow_factory,
+         route_clock=route_clock,
+         catalog=catalog,
+@@ -489,12 +508,14 @@
+ ) -> None:
+     async with (
+         _source_chain(
++            database=route_database,
+             async_uow_factory=async_uow_factory,
+             route_clock=route_clock,
+             catalog=catalog,
+             budget_evidence=budget_evidence,
+         ) as (first, first_ledger, first_receipt, first_store),
+         _source_chain(
++            database=route_database,
+             async_uow_factory=async_uow_factory,
+             route_clock=route_clock,
+             catalog=catalog,
+@@ -551,6 +572,7 @@
+     budget_evidence: Any,
+ ) -> None:
+     async with _source_chain(
++        database=route_database,
+         async_uow_factory=async_uow_factory,
+         route_clock=route_clock,
+         catalog=catalog,
+@@ -591,6 +613,7 @@
+     budget_evidence: Any,
+ ) -> None:
+     async with _source_chain(
++        database=route_database,
+         async_uow_factory=async_uow_factory,
+         route_clock=route_clock,
+         catalog=catalog,
+@@ -629,6 +652,7 @@
+     budget_evidence: Any,
+ ) -> None:
+     async with _source_chain(
++        database=route_database,
+         async_uow_factory=async_uow_factory,
+         route_clock=route_clock,
+         catalog=catalog,
+@@ -659,6 +683,7 @@
+     call_mismatch: bool,
+ ) -> None:
+     async with _source_chain(
++        database=route_database,
+         async_uow_factory=async_uow_factory,
+         route_clock=route_clock,
+         catalog=catalog,
+@@ -695,6 +720,7 @@
+     target_profile: bool,
+ ) -> None:
+     async with _source_chain(
++        database=route_database,
+         async_uow_factory=async_uow_factory,
+         route_clock=route_clock,
+         catalog=catalog,
+--- .superpowers/sdd/search-process-binding-before/tests/integration/search/test_search_status_graph.py	2026-09-24 06:31:05
++++ tests/integration/search/test_search_status_graph.py	2026-09-24 06:47:42
+@@ -9,13 +9,11 @@
+ 
+ import os
+ import stat
+-import sys
+-from contextlib import asynccontextmanager, contextmanager, suppress
++from contextlib import asynccontextmanager, contextmanager
+ from pathlib import Path
+ from uuid import uuid4
+ 
+ import pytest
+-from tuntun_core.adapters.sqlcipher.async_unit_of_work import AsyncUnitOfWorkFactory
+ from tuntun_core.adapters.sqlcipher.search_status_repository import SqlSearchStatusRepository
+ from tuntun_core.bootstrap import container as container_module
+ from tuntun_core.bootstrap.container import _SqlSearchRoutePersistence
+@@ -44,53 +42,35 @@
+     _Profiles,
+     _provider_egress,
+ )
+-from tests.integration.identity.test_production_container_wiring import (
+-    _build_privacy_enabled_production_container,
+-    _build_production_container,
+-    migrated_sqlcipher_engine,  # noqa: F401 -- existing all-migrations scratch fixture
+-)
++from tests.integration.search.test_search_process_binding_baseline import _production_case
+ 
+-__all__ = ["migrated_sqlcipher_engine"]
+ 
+-
+ class _UnusedResolver:
+     async def resolve(self, hostname, port):
+         raise AssertionError(("construction must not resolve a host", hostname, port))
+ 
+ 
+ @asynccontextmanager
+-async def _production(tmp_path, engine, clock, *, privacy=True):
+-    """Reuse the genuine scratch builder and its never-started lease teardown."""
+-    factory = AsyncUnitOfWorkFactory(engine)
+-    production = None
+-    try:
+-        builder = (
+-            _build_privacy_enabled_production_container if privacy else _build_production_container
+-        )
+-        production = builder(tmp_path=tmp_path, async_uow_factory=factory, clock=clock)
++async def _production(tmp_path, clock, *, privacy=True):
++    # Every genuine build owns a distinct actual database/application root.
++    # Unique parent also supports nested home/foreign construction in one test.
++    root = tmp_path / f"search-graph-{uuid4()}"
++    root.mkdir(mode=0o700)
++    async with _production_case(root, clock, privacy=privacy) as (production, factory):
++        if privacy:
++            binding = production._search_status_bridge._process_binding
++            assert binding._lease is production.core_process_lease
++            assert binding._factory is factory
++            assert (
++                binding._database
++                == root.resolve() / "search-process-binding" / "data" / "tuntun.db"
++            )
++            assert (
++                binding._epoch
++                == production.privacy_post_response.authority.state_snapshot().process_epoch
++            )
++            production.core_process_lease.require_held()
+         yield production, factory
+-    finally:
+-        # Every case leaves all owners unstarted. Do not turn teardown into a
+-        # successful operation/cleanup oracle; preserve primary assertion errors.
+-        primary = sys.exception()
+-        errors = []
+-        if production is not None:
+-            try:
+-                production.core_process_lease.release_after_shutdown()
+-            except BaseException as error:
+-                errors.append(error)
+-        try:
+-            await factory.aclose()
+-        except BaseException as error:
+-            errors.append(error)
+-        if primary is not None:
+-            for _ in errors:
+-                with suppress(BaseException):
+-                    BaseException.add_note(primary, "graph fixture teardown failed")
+-        elif errors:
+-            raise BaseExceptionGroup("graph fixture teardown failed", errors)
+-        # The imported migrated_sqlcipher_engine fixture disposes the real engine.
+-        # A failing ProductionContainer.build releases its own lease internally.
+ 
+ 
+ @contextmanager
+@@ -210,12 +190,9 @@
+ 
+ 
+ @pytest.mark.asyncio
+-async def test_build_retains_closed_authority_graph_without_admission(
+-    tmp_path, migrated_sqlcipher_engine, clock
+-):
+-    engine = migrated_sqlcipher_engine.engine
+-    assert _status_row_counts(engine) == (0, 0, 0)
+-    async with _production(tmp_path, engine, clock) as (production, factory):
++async def test_build_retains_closed_authority_graph_without_admission(tmp_path, clock):
++    async with _production(tmp_path, clock) as (production, factory):
++        assert _status_row_counts(factory._engine) == (0, 0, 0)
+         _assert_unadmitted(production)
+         lifecycle, bridge, repository = _graph(production)
+         authority = production.privacy_post_response.authority
+@@ -229,14 +206,12 @@
+         assert repository._status is bridge._worker_facet()
+         assert production.core.sqlcipher_uow_factory is factory
+         assert production.controlled_search is None
+-        assert _status_row_counts(engine) == (0, 0, 0)
++        assert _status_row_counts(factory._engine) == (0, 0, 0)
+ 
+ 
+ @pytest.mark.asyncio
+-async def test_actual_compose_reuses_graph_and_generic_guard(
+-    tmp_path, migrated_sqlcipher_engine, clock, monkeypatch
+-):
+-    async with _production(tmp_path, migrated_sqlcipher_engine.engine, clock) as (
++async def test_actual_compose_reuses_graph_and_generic_guard(tmp_path, clock, monkeypatch):
++    async with _production(tmp_path, clock) as (
+         production,
+         factory,
+     ):
+@@ -249,14 +224,14 @@
+         assert production.core.budget_guard is guard
+         assert production.privacy_post_response.authority.state_snapshot() == before
+         _assert_composed_graph(production, factory, clock, runtime, retained)
+-        assert _status_row_counts(migrated_sqlcipher_engine.engine) == (0, 0, 0)
++        assert _status_row_counts(factory._engine) == (0, 0, 0)
+ 
+ 
+ @pytest.mark.asyncio
+ async def test_second_successful_composition_rejects_without_replacing_objects(
+-    tmp_path, migrated_sqlcipher_engine, clock, monkeypatch
++    tmp_path, clock, monkeypatch
+ ):
+-    async with _production(tmp_path, migrated_sqlcipher_engine.engine, clock) as (
++    async with _production(tmp_path, clock) as (
+         production,
+         factory,
+     ):
+@@ -285,9 +260,9 @@
+ 
+ @pytest.mark.asyncio
+ async def test_failed_real_constructor_unregisters_its_canceller_and_retry_reuses_graph(
+-    tmp_path, migrated_sqlcipher_engine, clock, monkeypatch
++    tmp_path, clock, monkeypatch
+ ):
+-    async with _production(tmp_path, migrated_sqlcipher_engine.engine, clock) as (
++    async with _production(tmp_path, clock) as (
+         production,
+         factory,
+     ):
+@@ -331,9 +306,9 @@
+ 
+ @pytest.mark.asyncio
+ async def test_privacy_disabled_builder_preserves_search_prerequisite_rejection(
+-    tmp_path, migrated_sqlcipher_engine, clock, monkeypatch
++    tmp_path, clock, monkeypatch
+ ):
+-    async with _production(tmp_path, migrated_sqlcipher_engine.engine, clock, privacy=False) as (
++    async with _production(tmp_path, clock, privacy=False) as (
+         production,
+         factory,
+     ):
+@@ -348,17 +323,16 @@
+         assert production.controlled_search is None
+         assert production.core.operations._turns == {}
+         assert production.core.operations._entries == {}
+-        assert _status_row_counts(migrated_sqlcipher_engine.engine) == (0, 0, 0)
++        assert _status_row_counts(factory._engine) == (0, 0, 0)
+ 
+ 
+ @pytest.mark.asyncio
+ async def test_fresh_real_containers_have_distinct_authority_epochs_and_private_leases(
+-    tmp_path, migrated_sqlcipher_engine, clock
++    tmp_path, clock
+ ):
+-    # Sequential construction closes the first factory and releases its exact
+-    # lease before the next build. Database is shared scratch and remains empty;
+-    # validated ApplicationPaths state roots, authority, and factory are fresh.
+-    async with _production(tmp_path, migrated_sqlcipher_engine.engine, clock) as (
++    # Each build has a separate actual scratch database, private root and epoch;
++    # the preceding helper fully closes before sequential reuse.
++    async with _production(tmp_path, clock) as (
+         first,
+         first_factory,
+     ):
+@@ -370,7 +344,7 @@
+         _assert_unadmitted(first)
+     with pytest.raises(RuntimeError, match="^core_process_lease_not_held$"):
+         first_lease.require_held()
+-    async with _production(tmp_path, migrated_sqlcipher_engine.engine, clock) as (
++    async with _production(tmp_path, clock) as (
+         second,
+         second_factory,
+     ):
+@@ -398,9 +372,9 @@
+ @pytest.mark.asyncio
+ @pytest.mark.parametrize("runner", ("linear", "langgraph"))
+ async def test_install_and_fresh_engine_reuse_actual_bound_composed_workflow(
+-    tmp_path, migrated_sqlcipher_engine, clock, monkeypatch, runner
++    tmp_path, clock, monkeypatch, runner
+ ):
+-    async with _production(tmp_path, migrated_sqlcipher_engine.engine, clock) as (
++    async with _production(tmp_path, clock) as (
+         production,
+         factory,
+     ):
+@@ -472,9 +446,9 @@
+ @pytest.mark.asyncio
+ @pytest.mark.parametrize("mismatch", ("identity", "profiles", "provider"))
+ async def test_install_rejects_independent_subject_ports_or_prebuilt_context(
+-    tmp_path, migrated_sqlcipher_engine, clock, monkeypatch, mismatch
++    tmp_path, clock, monkeypatch, mismatch
+ ):
+-    async with _production(tmp_path, migrated_sqlcipher_engine.engine, clock) as (
++    async with _production(tmp_path, clock) as (
+         production,
+         _factory,
+     ):
+@@ -519,9 +493,9 @@
+ 
+ @pytest.mark.asyncio
+ async def test_failed_unstarted_install_releases_only_its_producer_and_retry_succeeds(
+-    tmp_path, migrated_sqlcipher_engine, clock, monkeypatch
++    tmp_path, clock, monkeypatch
+ ):
+-    async with _production(tmp_path, migrated_sqlcipher_engine.engine, clock) as (
++    async with _production(tmp_path, clock) as (
+         production,
+         _factory,
+     ):
+@@ -580,9 +554,9 @@
+     ),
+ )
+ async def test_required_graph_arguments_have_no_implicit_writer_fallback(
+-    tmp_path, migrated_sqlcipher_engine, clock, monkeypatch, constructor_name, missing
++    tmp_path, clock, monkeypatch, constructor_name, missing
+ ):
+-    async with _production(tmp_path, migrated_sqlcipher_engine.engine, clock) as (
++    async with _production(tmp_path, clock) as (
+         production,
+         factory,
+     ):
+@@ -667,11 +641,11 @@
+ 
+ @pytest.mark.asyncio
+ async def test_install_rejects_genuine_foreign_runtime_and_prebound_producer(
+-    tmp_path, migrated_sqlcipher_engine, clock, monkeypatch
++    tmp_path, clock, monkeypatch
+ ):
+     async with (
+-        _production(tmp_path, migrated_sqlcipher_engine.engine, clock) as (home, home_factory),
+-        _production(tmp_path, migrated_sqlcipher_engine.engine, clock) as (
++        _production(tmp_path, clock) as (home, home_factory),
++        _production(tmp_path, clock) as (
+             foreign,
+             foreign_factory,
+         ),
+--- .superpowers/sdd/search-process-binding-before/tests/integration/search/test_search_process_binding_baseline.py	2026-09-24 06:31:06
++++ tests/integration/search/test_search_process_binding_baseline.py	2026-09-24 06:32:42
+@@ -76,7 +76,7 @@
+ 
+ 
+ @asynccontextmanager
+-async def _production_case(tmp_path, clock, *, wrong_database=False):
++async def _production_case(tmp_path, clock, *, wrong_database=False, privacy=True):
+     paths = ApplicationPaths.create(tmp_path / "search-process-binding")
+     database = paths.data / ("other.db" if wrong_database else "tuntun.db")
+     key = bytes([1]) * 32
+@@ -100,18 +100,19 @@
+                 price_catalog=_price_catalog(),
+                 budget_evidence=_budget_evidence(clock),
+                 provider_defaults_path=_provider_defaults_path(tmp_path),
+-                privacy_post_response_enabled=True,
+-                privacy_component_ports=_privacy_component_ports(),
+-                privacy_audit_appender=_PrivacyAuditAppender(),
++                privacy_post_response_enabled=privacy,
++                privacy_component_ports=_privacy_component_ports() if privacy else None,
++                privacy_audit_appender=_PrivacyAuditAppender() if privacy else None,
+             )
+         custody["production"] = production
+         # No lifecycle/worker/provider is started. This genuine scanner sees the
+         # empty scratch database under its original writer before turn admission.
+-        async with factory() as original:
+-            await original.run_sync(
+-                production._search_status_repository.install_legacy_index_in_uow
+-            )
+-            await original.commit()
++        if privacy:
++            async with factory() as original:
++                await original.run_sync(
++                    production._search_status_repository.install_legacy_index_in_uow
++                )
++                await original.commit()
+         yield production, factory
+     finally:
+         primary = sys.exception()
+--- .superpowers/sdd/search-process-binding-before/tests/integration/search/test_controlled_search_workflow_composition.py	2026-09-24 06:31:07
++++ tests/integration/search/test_controlled_search_workflow_composition.py	2026-09-24 06:47:42
+@@ -4,7 +4,7 @@
+ from datetime import UTC, datetime, timedelta
+ from types import SimpleNamespace
+ from typing import Any
+-from uuid import UUID, uuid4
++from uuid import UUID
+ 
+ import pytest
+ import pytest_asyncio
+@@ -22,6 +22,7 @@
+     build_openai_search_wire_body_for_intent,
+ )
+ from tuntun_core.adapters.sqlcipher.search_status_repository import SqlSearchStatusRepository
++from tuntun_core.bootstrap.search_process_binding import _SearchProcessBinding
+ from tuntun_core.domain.profile import ProfileClass
+ from tuntun_core.services.personalized_turn_context import (
+     ProviderTurnContext,
+@@ -54,20 +55,26 @@
+ __all__ = ["database", "route_clock"]
+ 
+ 
+-def _status_graph(factory, clock, evidence, *, process_epoch=None):
+-    """Real graph only; caller owns installer and original transaction lifetime."""
+-    bridge = _SearchStatusBridge(
+-        process_epoch=uuid4() if process_epoch is None else process_epoch, clock=clock
++def _status_graph(database, clock, evidence):
++    """Exact passed fixture roots; caller owns original transaction lifetime."""
++    bridge = _SearchStatusBridge(process_epoch=database.process_epoch, clock=clock)
++    bridge._configure_process_binding(
++        _SearchProcessBinding(
++            lease=database.process_lease,
++            factory=database.factory,
++            database=database.path,
++            epoch=database.process_epoch,
++        )
+     )
+     repository = SqlSearchStatusRepository(
+         budget_evidence=evidence, clock=clock, status=bridge._worker_facet()
+     )
+-    return {"uow_factory": factory, "status": bridge, "status_repository": repository}
++    return {"uow_factory": database.factory, "status": bridge, "status_repository": repository}
+ 
+ 
+ @pytest_asyncio.fixture
+ async def status_graph(database, budget_evidence):
+-    graph = _status_graph(database.factory, FakeClock(NOW), budget_evidence)
++    graph = _status_graph(database, FakeClock(NOW), budget_evidence)
+     async with database.factory() as original:
+         await original.run_sync(graph["status_repository"].install_legacy_index_in_uow)
+         await original.commit()
+--- .superpowers/sdd/search-process-binding-before/tests/integration/search/test_search_operation_budget_drain.py	2026-09-24 06:31:07
++++ tests/integration/search/test_search_operation_budget_drain.py	2026-09-24 06:33:42
+@@ -42,6 +42,7 @@
+ from tests.integration.search import test_controlled_search_workflow_composition as composition
+ from tests.integration.search import test_search_workflow_branching as branching
+ from tests.integration.search.test_search_revocation import CommitSignalProbe
++from tests.integration.search.test_search_status_budget_writes import database as search_database
+ from tests.integration.search.test_two_pass_search import Resolver
+ from tests.security.search.test_redirect_gate import HeadTransport
+ from tests.unit.search.test_mode_policy import (
+@@ -52,8 +53,15 @@
+ )
+ 
+ pytest_plugins = ("tests.fixtures.provider_routes", "tests.fixtures.budget")
++__all__ = ["search_database"]
+ 
+ 
++@pytest_asyncio.fixture
++async def route_uow_factory(search_database):
++    # Shared database fixture owns shutdown/lease; no independent factory here.
++    yield search_database.factory
++
++
+ class _ObservedBudget:
+     def __init__(self, guard):
+         self.guard = guard
+@@ -132,7 +140,7 @@
+ 
+ @pytest_asyncio.fixture
+ async def search_harness(
+-    route_uow_factory, route_clock, catalog, provider_reviews, budget_evidence
++    route_uow_factory, route_clock, catalog, provider_reviews, budget_evidence, search_database
+ ):
+     signal = CommitSignalProbe()
+     route_uow_factory.register_commit_signal("search_route_revocation", signal)
+@@ -156,7 +164,8 @@
+             raise PermissionError("search_admission_unavailable")
+         return admission
+ 
+-    graph = composition._status_graph(route_uow_factory, route_clock, budget_evidence)
++    assert route_uow_factory is search_database.factory
++    graph = composition._status_graph(search_database, route_clock, budget_evidence)
+     async with route_uow_factory() as original:
+         await original.run_sync(graph["status_repository"].install_legacy_index_in_uow)
+         await original.commit()
+--- .superpowers/sdd/search-process-binding-before/tests/integration/privacy/global_reconciliation_support.py	2026-09-24 06:31:08
++++ tests/integration/privacy/global_reconciliation_support.py	2026-09-24 06:33:42
+@@ -3,7 +3,7 @@
+ import asyncio
+ from dataclasses import dataclass
+ from typing import TYPE_CHECKING, Any
+-from uuid import uuid4
++from uuid import UUID, uuid4
+ 
+ from tuntun_core.bootstrap.container import CoreContainer
+ from tuntun_core.services.budget.reconciler import ExpiredBudgetReconciler
+@@ -64,6 +64,7 @@
+     provider_defaults: Any,
+     route_request: Any,
+     reachy: Any,
++    process_epoch: UUID | None = None,
+ ) -> NativeCase:
+     from tuntun_core.services.privacy.reconciliation_boundary import (
+         PrivacyReconciliationBoundary,
+@@ -71,7 +72,7 @@
+ 
+     from tests.fixtures.provider_routes import PrerequisitesFake
+ 
+-    authority = PrivacyAuthorityStore(uuid4())
++    authority = PrivacyAuthorityStore(uuid4() if process_epoch is None else process_epoch)
+     tracker = PrivacyOperationTracker(authority)
+     authorizer = RouteAuthorizationService(
+         factory,
+--- .superpowers/sdd/search-process-binding-before/tests/integration/privacy/test_global_reconciliation_runtime.py	2026-09-24 06:31:09
++++ tests/integration/privacy/test_global_reconciliation_runtime.py	2026-09-24 06:47:42
+@@ -55,7 +55,10 @@
+ from tests.integration.privacy.global_reconciliation_support import NativeCase, make_native_case
+ from tests.integration.search import test_controlled_search_workflow_composition as search_case
+ from tests.integration.search import test_search_operation_budget_drain as search_budget
++from tests.integration.search.test_search_status_budget_writes import database as search_database
+ 
++__all__ = ["search_database"]
++
+ pytest_plugins = (
+     "tests.fixtures.provider_routes",
+     "tests.fixtures.budget",
+@@ -228,7 +231,13 @@
+     budget: _RecordingEffect
+ 
+ 
+-def _native(provider: Any, provider_route_request: Any, reachy: Any) -> NativeCase:
++def _native(
++    provider: Any,
++    provider_route_request: Any,
++    reachy: Any,
++    *,
++    process_epoch: UUID | None = None,
++) -> NativeCase:
+     return make_native_case(
+         factory=provider.factory,
+         clock=provider.clock,
+@@ -238,6 +247,7 @@
+         provider_defaults=load_provider_defaults(Path("config/providers/default.yaml")),
+         route_request=provider_route_request,
+         reachy=reachy,
++        process_epoch=process_epoch,
+     )
+ 
+ 
+@@ -266,8 +276,9 @@
+     reachy: Any,
+     repository: PrivacyPostResponseJobRepository | None = None,
+     components: PrivacyComponentReconciler | None = None,
++    process_epoch: UUID | None = None,
+ ) -> _Runtime:
+-    native = _native(provider, provider_route_request, reachy)
++    native = _native(provider, provider_route_request, reachy, process_epoch=process_epoch)
+     jobs = repository or PrivacyPostResponseJobRepository(provider.factory)
+     transport = _RecordingEffect(PrivacyTransportReconciliationAdapter(native.boundary))
+     budget = _RecordingEffect(
+@@ -825,7 +836,7 @@
+ 
+ @pytest.mark.asyncio
+ async def test_controlled_search_pending_handoff_is_covered_before_budget_scan(
+-    route_uow_factory: Any,
++    search_database: Any,
+     route_clock: Any,
+     catalog: Any,
+     provider_reviews: Any,
+@@ -833,6 +844,7 @@
+     provider_route_request: Any,
+     monkeypatch: pytest.MonkeyPatch,
+ ) -> None:
++    route_uow_factory = search_database.factory
+     route_uow_factory.register_commit_signal(
+         "search_route_revocation",
+         search_budget.CommitSignalProbe(),
+@@ -844,7 +856,12 @@
+         provider_reviews=provider_reviews,
+         evidence=budget_evidence,
+     )
+-    runtime = _runtime(provider, provider_route_request, reachy=_SafeReachy())
++    runtime = _runtime(
++        provider,
++        provider_route_request,
++        reachy=_SafeReachy(),
++        process_epoch=search_database.process_epoch,
++    )
+     native = runtime.native
+     search: Any | None = None
+     facade: Any | None = None
+@@ -858,12 +875,8 @@
+             context_session_id=search_case.SESSION_ID,
+         )
+         search = search_budget._ObservedBudget(native.core.budget_guard)
+-        graph = search_case._status_graph(
+-            provider.factory,
+-            provider.clock,
+-            provider.evidence,
+-            process_epoch=native.authority.state_snapshot().process_epoch,
+-        )
++        assert native.authority.state_snapshot().process_epoch == search_database.process_epoch
++        graph = search_case._status_graph(search_database, provider.clock, provider.evidence)
+         async with provider.factory() as original:
+             await original.run_sync(graph["status_repository"].install_legacy_index_in_uow)
+             await original.commit()
+--- .superpowers/sdd/search-process-binding-before/tests/integration/privacy/test_transport_reconciliation.py	2026-09-24 06:31:10
++++ tests/integration/privacy/test_transport_reconciliation.py	2026-09-24 06:47:42
+@@ -1,6 +1,7 @@
+ from __future__ import annotations
+ 
+ import asyncio
++import sys
+ from collections.abc import Callable
+ from contextlib import suppress
+ from dataclasses import replace
+@@ -30,8 +31,10 @@
+ from tests.integration.privacy.global_reconciliation_support import NativeCase, make_native_case
+ from tests.integration.search import test_controlled_search_workflow_composition as search_fixtures
+ from tests.integration.search import test_search_operation_handoff as search_handoff
++from tests.integration.search.test_search_status_budget_writes import database as search_database
+ 
+ pytest_plugins = ("tests.fixtures.provider_routes", "tests.fixtures.budget")
++__all__ = ["search_database"]
+ 
+ NOW = datetime(2026, 9, 21, 1, 2, 3, 4, tzinfo=UTC)
+ 
+@@ -116,6 +119,56 @@
+             await native.aclose()
+ 
+ 
++_SEARCH_NATIVE_CUSTODY: list[dict[str, Any]] = []
++
++
++@pytest_asyncio.fixture
++async def search_native_case(
++    search_database, route_clock, catalog, provider_reviews, budget_evidence, provider_route_request
++):
++    native = make_native_case(
++        factory=search_database.factory,
++        clock=route_clock,
++        catalog=catalog,
++        provider_reviews=provider_reviews,
++        budget_evidence=budget_evidence,
++        provider_defaults=load_provider_defaults(Path("config/providers/default.yaml")),
++        route_request=provider_route_request,
++        reachy=_Reachy(),
++        process_epoch=search_database.process_epoch,
++    )
++    custody: dict[str, Any] = {"native": native, "cleanup_task": None}
++    _SEARCH_NATIVE_CUSTODY.append(custody)
++    try:
++        yield native
++    finally:
++        primary = sys.exception()
++        try:
++            coroutine = native.aclose()
++            try:
++                task = asyncio.create_task(coroutine, name="search-native-fixture-close")
++            except BaseException as construction_error:
++                search_database.additional_cleanup_errors.append(construction_error)
++                with suppress(BaseException):
++                    coroutine.close()
++                raise
++            custody["cleanup_task"] = task
++            search_database.additional_cleanup_tasks.append(task)
++            done, _ = await asyncio.wait({task}, timeout=10)
++            if task not in done:
++                raise AssertionError("search native cleanup remains pending")
++            task.result()
++        except BaseException as cleanup:
++            if primary is None:
++                raise
++            with suppress(BaseException):
++                BaseException.add_note(
++                    primary, f"search native cleanup retained: {type(cleanup).__name__}"
++                )
++        else:
++            _SEARCH_NATIVE_CUSTODY.remove(custody)
++
++
+ def _adapter(case: NativeCase) -> Any:
+     try:
+         from tuntun_core.services.privacy.transport_reconciliation import (
+@@ -567,9 +620,10 @@
+ 
+ @pytest.mark.asyncio
+ async def test_adapter_cancellation_closes_real_controlled_search_owner(
+-    case_factory: Any,
++    search_native_case: Any,
++    search_database: Any,
+ ) -> None:
+-    case = case_factory()
++    case = search_native_case
+     _open_native(case)
+     turn_id = search_fixtures.TURN_ID
+     await case.sessions.open(
+@@ -577,11 +631,10 @@
+         turn_id,
+         context_session_id=search_fixtures.SESSION_ID,
+     )
++    assert case.core.sqlcipher_uow_factory is search_database.factory
++    assert case.authority.state_snapshot().process_epoch == search_database.process_epoch
+     graph = search_fixtures._status_graph(
+-        case.core.sqlcipher_uow_factory,
+-        case.core.clock,
+-        case.core.budget_evidence,
+-        process_epoch=case.authority.state_snapshot().process_epoch,
++        search_database, case.core.clock, case.core.budget_evidence
+     )
+     async with case.core.sqlcipher_uow_factory() as original:
+         await original.run_sync(graph["status_repository"].install_legacy_index_in_uow)
+--- .superpowers/sdd/search-process-binding-before/tests/integration/api/test_guest_bootstrap.py	2026-09-24 06:31:11
++++ tests/integration/api/test_guest_bootstrap.py	2026-09-24 06:47:42
+@@ -20,6 +20,7 @@
+ from tuntun_core.api.app import create_app
+ from tuntun_core.api.dependencies import SimulatedGuestAppDependencies
+ from tuntun_core.bootstrap.container import ControlledSearchProductionRuntime, ProductionContainer
++from tuntun_core.bootstrap.search_process_binding import _SearchProcessBinding
+ from tuntun_core.config.paths import ApplicationPaths
+ from tuntun_core.offline.local_asr import LocalAsrRecognizer
+ from tuntun_core.services.budget.guard import BudgetGuard
+@@ -308,9 +309,13 @@
+ 
+ 
+ class _SearchCore(_Core):
+-    def __init__(self, clock, factory, catalog, reviews, evidence) -> None:
++    def __init__(self, clock, database, catalog, reviews, evidence) -> None:
+         super().__init__(clock)
+-        self.privacy_authority = PrivacyAuthorityStore(uuid4(), observation_clock=clock)
++        factory = database.factory
++        database.process_lease.require_held()
++        self.privacy_authority = PrivacyAuthorityStore(
++            database.process_epoch, observation_clock=clock
++        )
+         self.privacy_authority.reopen_after_verified_owner(self.privacy_authority.state_snapshot())
+         self.operations = PrivacyOperationTracker(self.privacy_authority)
+         self.resilience = build_production_resilience_runtime(
+@@ -324,6 +329,14 @@
+         self.budget_evidence = evidence
+         epoch = self.privacy_authority.state_snapshot().process_epoch
+         bridge = _SearchStatusBridge(process_epoch=epoch, clock=clock)
++        bridge._configure_process_binding(
++            _SearchProcessBinding(
++                lease=database.process_lease,
++                factory=factory,
++                database=database.path,
++                epoch=database.process_epoch,
++            )
++        )
+         self.status_graph = dict(
+             search_status_lifecycle=SearchStatusLifecycle(epoch),
+             search_status_bridge=bridge,
+@@ -1361,7 +1374,7 @@
+ ) -> None:
+     reachy = _Reachy()
+     clock = FakeClock(datetime(2026, 8, 27, tzinfo=UTC))
+-    core = _SearchCore(clock, database.factory, catalog, provider_reviews, budget_evidence)
++    core = _SearchCore(clock, database, catalog, provider_reviews, budget_evidence)
+     coordinator = TurnCoordinator(
+         budget=_Budget(),
+         reachy=reachy,
+@@ -1370,7 +1383,7 @@
+         privacy_authority=core.privacy_authority,
+     )
+     session_manager = RealSessionManager(coordinator)
+-    process_lease = object()
++    process_lease = database.process_lease
+     startup = _Startup(process_lease)
+     reconciler = object()
+     lifecycle = _Lifecycle(reconciler, startup)
+@@ -1378,7 +1391,7 @@
+     provider_secrets = _ProviderSecrets()
+     container = ProductionContainer(
+         core=core,  # type: ignore[arg-type]
+-        core_process_lease=process_lease,  # type: ignore[arg-type]
++        core_process_lease=process_lease,
+         budget_reconciler=reconciler,  # type: ignore[arg-type]
+         startup_turn_recovery=startup,  # type: ignore[arg-type]
+         budget_lifecycle=lifecycle,  # type: ignore[arg-type]
+@@ -1499,7 +1512,7 @@
+     monkeypatch.setattr(SearchProviderExecutionAuthority, "__init__", capture_init)
+     reachy = _Reachy()
+     clock = FakeClock(datetime(2026, 8, 27, tzinfo=UTC))
+-    core = _SearchCore(clock, database.factory, catalog, provider_reviews, budget_evidence)
++    core = _SearchCore(clock, database, catalog, provider_reviews, budget_evidence)
+     coordinator = TurnCoordinator(
+         operations=core.operations,
+         privacy_authority=core.privacy_authority,
+@@ -1508,14 +1521,14 @@
+         clock=clock,
+     )
+     session_manager = RealSessionManager(coordinator)
+-    process_lease = object()
++    process_lease = database.process_lease
+     startup = _Startup(process_lease)
+     reconciler = object()
+     lifecycle = _Lifecycle(reconciler, startup)
+     task1_identity = _SearchTask1Identity(core.sqlcipher_uow_factory)
+     container = ProductionContainer(
+         core=core,  # type: ignore[arg-type]
+-        core_process_lease=process_lease,  # type: ignore[arg-type]
++        core_process_lease=process_lease,
+         budget_reconciler=reconciler,  # type: ignore[arg-type]
+         startup_turn_recovery=startup,  # type: ignore[arg-type]
+         budget_lifecycle=lifecycle,  # type: ignore[arg-type]
+@@ -1562,7 +1575,7 @@
+ ) -> None:
+     reachy = _Reachy()
+     clock = FakeClock(datetime(2026, 8, 27, tzinfo=UTC))
+-    core = _SearchCore(clock, database.factory, catalog, provider_reviews, budget_evidence)
++    core = _SearchCore(clock, database, catalog, provider_reviews, budget_evidence)
+     coordinator = TurnCoordinator(
+         operations=core.operations,
+         privacy_authority=core.privacy_authority,
+@@ -1571,14 +1584,14 @@
+         clock=clock,
+     )
+     session_manager = RealSessionManager(coordinator)
+-    process_lease = object()
++    process_lease = database.process_lease
+     startup = _Startup(process_lease)
+     reconciler = object()
+     lifecycle = _Lifecycle(reconciler, startup)
+     task1_identity = _SearchTask1Identity(core.sqlcipher_uow_factory)
+     container = ProductionContainer(
+         core=core,  # type: ignore[arg-type]
+-        core_process_lease=process_lease,  # type: ignore[arg-type]
++        core_process_lease=process_lease,
+         budget_reconciler=reconciler,  # type: ignore[arg-type]
+         startup_turn_recovery=startup,  # type: ignore[arg-type]
+         budget_lifecycle=lifecycle,  # type: ignore[arg-type]

@@ -1,0 +1,2 @@
+577854360cb4ff2378c078921e4cdb8ce447fd2499a4a61a480e981efb1502a1  apps/core/src/tuntun_core/services/auth/local_presence.py
+8ce0af399e05122bea135b2f29c118b48261b8ace272d49ad0f08b338318c6e8  tests/unit/auth/test_local_console_post_auth.py

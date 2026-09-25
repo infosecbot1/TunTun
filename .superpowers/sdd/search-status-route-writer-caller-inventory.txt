@@ -1,0 +1,63 @@
+SOURCE-ONLY direct caller inventory; no future draft imports/collection.
+tests/fixtures/search_status_owned.py:130:    handoff = _OperationHandoff(
+tests/integration/data_lifecycle/test_profile_search_transaction.py:105:        await routes.persist_issued_in_uow(uow, route)
+tests/integration/data_lifecycle/test_delete_backup_no_resurrection.py:444:        await routes.persist_issued_in_uow(uow, route)
+apps/core/src/tuntun_core/bootstrap/container.py:1725:    async def persist_issued(
+apps/core/src/tuntun_core/bootstrap/container.py:1753:            await self._routes.persist_issued_in_uow(
+apps/core/src/tuntun_core/bootstrap/container.py:1816:        await self.persist_issued(route, handoff=handoff, record=record, ownership=permit)
+apps/core/src/tuntun_core/bootstrap/container.py:3092:                mode_policy=WebModePolicy(
+apps/core/src/tuntun_core/bootstrap/container.py:3099:                    routes=_SqlSearchRoutePersistence(
+tests/integration/data_lifecycle/test_profile_search_integrity.py:629:        await SqlSearchRouteAuthorizations().persist_issued_in_uow(uow, route)
+tests/integration/search/test_search_accounting_verification.py:197:                await routes.persist_issued_in_uow(uow, route)
+tests/unit/search/test_mode_policy.py:109:        await self._routes.persist_issued(route, handoff=handoff, record=record)
+tests/unit/search/test_mode_policy.py:116:    async def persist_issued(self, route: SearchRouteAuthorization, *, handoff, record) -> None:
+tests/unit/search/test_mode_policy.py:124:    async def persist_issued(self, route: SearchRouteAuthorization, *, handoff, record) -> None:
+tests/unit/search/test_status_writes.py:45:    handoff = _OperationHandoff(
+tests/unit/search/test_status_writes.py:229:    handoff = _OperationHandoff(
+tests/unit/search/test_route_adapter_authorization.py:227:    await repo.persist_issued_in_uow(Uow(db), authorized_route)
+tests/unit/search/test_route_adapter_authorization.py:296:    await repo.persist_issued_in_uow(Uow(db), authorized_route)
+tests/unit/search/test_route_adapter_authorization.py:333:    await repo.persist_issued_in_uow(Uow(db), authorized_route)
+tests/unit/search/test_route_adapter_authorization.py:376:            await SqlSearchRouteAuthorizations().persist_issued_in_uow(uow, authorized_route)
+tests/unit/search/test_route_adapter_authorization.py:428:            await SqlSearchRouteAuthorizations().persist_issued_in_uow(uow, authorized_route)
+tests/unit/search/test_route_adapter_authorization.py:522:            await SqlSearchRouteAuthorizations().persist_issued_in_uow(uow, authorized_route)
+tests/unit/search/test_route_adapter_authorization.py:583:            await SqlSearchRouteAuthorizations().persist_issued_in_uow(uow, authorized_route)
+tests/unit/search/test_route_adapter_authorization.py:661:        await repo.persist_issued_in_uow(Uow(db), item)
+tests/unit/search/test_route_adapter_authorization.py:720:    await repo.persist_issued_in_uow(Uow(db), malformed)
+tests/unit/search/test_route_adapter_authorization.py:755:    await repo.persist_issued_in_uow(Uow(db), controlled_route)
+apps/core/src/tuntun_core/services/search/route_authorization.py:1606:    async def persist_issued_in_uow(
+apps/core/src/tuntun_core/services/search/workflow.py:798:        self._handoff = _OperationHandoff(
+apps/core/src/tuntun_core/services/search/workflow.py:869:            decision = await self._mode_policy.decide(
+tests/integration/search/test_search_provider_execution.py:95:        await routes.persist_issued_in_uow(uow, route)
+apps/core/src/tuntun_core/services/search/mode_policy.py:76:    async def persist_issued(
+apps/core/src/tuntun_core/services/search/mode_policy.py:316:            await self._routes.persist_issued(
+tests/integration/search/test_search_execution_authority.py:176:        await routes.persist_issued_in_uow(uow, route)
+tests/integration/search/test_search_receipts.py:167:        await routes.persist_issued_in_uow(uow, route)
+tests/integration/identity/test_subject_revocation_handlers.py:857:        await routes.persist_issued_in_uow(uow, route)
+tests/integration/identity/test_subject_revocation_handlers.py:1030:        await routes.persist_issued_in_uow(uow, route)
+tests/integration/search/test_search_status_route_writes.py:276:    adapter = _SqlSearchRoutePersistence(
+tests/integration/search/test_search_status_route_writes.py:286:    await adapter.persist_issued(
+tests/integration/search/test_search_status_route_writes.py:658:                adapter = _SqlSearchRoutePersistence(
+tests/integration/search/test_search_status_route_writes.py:700:                        await SqlSearchRouteAuthorizations().persist_issued_in_uow(
+tests/integration/search/test_search_status_route_policy.py:170:            state.policy = WebModePolicy(
+tests/integration/search/test_search_operation_budget_drain.py:134:    policy = WebModePolicy(
+tests/integration/search/test_search_operation_budget_drain.py:138:        routes=_SqlSearchRoutePersistence(
+tests/integration/search/test_search_status_mutations.py:122:    handoff = _OperationHandoff(
+tests/integration/privacy/test_global_reconciliation_runtime.py:868:        policy = search_budget.WebModePolicy(
+tests/integration/privacy/test_global_reconciliation_runtime.py:872:            routes=search_budget._SqlSearchRoutePersistence(
+tests/integration/search/test_search_revocation.py:322:        await repo.persist_issued_in_uow(Uow(db), item)
+tests/integration/search/test_search_revocation.py:354:    await repo.persist_issued_in_uow(Uow(db), revoked)
+tests/integration/search/test_search_revocation.py:395:    await repo.persist_issued_in_uow(Uow(db), consumed)
+tests/integration/search/test_search_revocation.py:470:            await repo.persist_issued_in_uow(uow, route_authorization)
+tests/integration/search/test_search_revocation.py:532:            await repo.persist_issued_in_uow(uow, route_authorization)
+tests/integration/search/test_search_revocation.py:600:            await repo.persist_issued_in_uow(uow, other)
+tests/integration/search/test_search_revocation.py:672:            await repo.persist_issued_in_uow(uow, route_authorization)
+tests/integration/search/test_search_revocation.py:749:                await repo.persist_issued_in_uow(uow, route_authorization)
+tests/integration/search/test_search_revocation.py:784:            await repo.persist_issued_in_uow(uow, route_authorization)
+tests/integration/search/test_search_revocation.py:876:            await repo.persist_issued_in_uow(uow, route_authorization)
+tests/integration/search/test_search_revocation.py:970:            await repo.persist_issued_in_uow(uow, route_authorization)
+tests/integration/search/test_search_revocation.py:1058:            await repo.persist_issued_in_uow(uow, route_authorization)
+tests/integration/search/test_search_revocation.py:1195:            await repo.persist_issued_in_uow(uow, route_authorization)
+tests/integration/search/test_search_revocation.py:1313:            await repo.persist_issued_in_uow(uow, route_authorization)
+tests/integration/search/test_search_status_bridge_transactions.py:80:    handoff = _OperationHandoff(
+tests/integration/search/test_search_revocation_accounting.py:91:        await routes.persist_issued_in_uow(uow, route)
+tests/integration/search/test_search_revocation_accounting.py:222:        await routes.persist_issued_in_uow(uow, route)

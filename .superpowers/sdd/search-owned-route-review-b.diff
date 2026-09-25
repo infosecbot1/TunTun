@@ -1,0 +1,2997 @@
+# Owned route integration independent review lane B
+
+Base and HEAD: f779ee813929fdcf142d4adc681d2704c83f3a09 (no commits; dirty worktree preserved).
+This is an exact BEFORE-IMAGE-relative task delta, not a HEAD diff.
+Full delta SHA256: 632c931dd05881ca32fe053d1356138dc86c2e2b8537ee08339a49d2629e6821.
+Source hashes independently match search-owned-route-integration-final.sha256.
+Review only this partition; root resolves cross-partition requirements.
+
+Files (6):
+- apps/core/src/tuntun_core/adapters/sqlcipher/search_status_repository.py
+- apps/core/src/tuntun_core/services/search/route_authorization.py
+- tests/integration/search/test_search_route_persistence.py
+- tests/integration/search/test_search_owned_route_entry_faults.py
+- tests/integration/search/test_search_owned_route_capture_authority.py
+- tests/integration/search/test_search_owned_route_preservation.py
+
+--- before/apps/core/src/tuntun_core/adapters/sqlcipher/search_status_repository.py
++++ after/apps/core/src/tuntun_core/adapters/sqlcipher/search_status_repository.py
+@@ -27,7 +27,11 @@
+ )
+ from tuntun_core.services.search.route_authorization import (
+     SqlSearchRouteAuthoritativePrerequisites,
++    _prove_unsent_search_route_budget_in_transaction,
++    _release_proven_unsent_search_route_budget_in_transaction,
+     _require_route_input,
++    _search_route_consume_markers,
++    _search_route_provider_calls,
+     parse_persisted_search_route_authorization,
+ )
+ from tuntun_core.services.search.status_lifecycle import SearchOperationKey, SearchOperationPhase
+@@ -35,6 +39,23 @@
+     SearchStatusMutationPermit,
+     SearchStatusStartPermit,
+     _Candidate,
++    _RouteAccounting12,
++    _RouteBudget13,
++    _RouteCall19,
++    _RouteCanonical,
++    _RouteCost20,
++    _RouteCurrent15,
++    _RouteHousehold4,
++    _RouteIndex12,
++    _RouteMarker6,
++    _RouteReceipt8,
++    _RouteReceiptProof,
++    _RouteRemovalCapture,
++    _RouteRemovalCursor,
++    _RouteRemovalScope,
++    _RouteRemovalSources,
++    _RouteRemovalToken,
++    _RouteTarget,
+     _SourceIds,
+     _WorkerFacet,
+ )
+@@ -207,6 +228,9 @@
+     admitted_at: datetime | None = None
+     transitioned_at: datetime | None = None
+     session_id: UUID | None = None
++    cleanup_complete: bool | None = None
++    ordering_kind: Literal["legacy_issue_time", "admission_sequence"] = "admission_sequence"
++    decision_audit_receipt_id: UUID | None = None
+ 
+ 
+ def _status_row(row: RowMapping, now: datetime, *, current: bool) -> _StatusRow:
+@@ -244,15 +268,19 @@
+         _require(receipt is None or phase in {"answered", "rejected"})
+     issued = None if current else _stored_time(row["issued_at"], now)
+     admitted = transitioned = session = None
++    cleanup_value: bool | None = None
++    audit_id: UUID | None = None
+     if current:
+         admitted = _stored_time(row["admitted_at"], now)
+         transitioned = _stored_time(row["transitioned_at"], now)
+         _require(admitted <= transitioned)
+         session = _blob(row["context_session_id"], optional=True)
+         cleanup = _integer(row["cleanup_complete"], 0, 1)
++        cleanup_value = bool(cleanup)
+         _require(not cleanup or phase in _TERMINAL)
+         _require((session is None) == (phase in _TERMINAL))
+-        _require(row["decision_audit_receipt_id"] is None)
++        audit_id = _blob(row["decision_audit_receipt_id"], optional=True)
++        _require(audit_id is None)
+     return _StatusRow(
+         household,
+         turn,
+@@ -267,9 +295,67 @@
+         admitted,
+         transitioned,
+         session,
++        cleanup_value,
++        cast(Literal["legacy_issue_time", "admission_sequence"], ordering),
++        audit_id,
+     )
+ 
+ 
++def _primitive_row(row: Sequence[object], length: int) -> tuple[object, ...]:
++    values = tuple(row)
++    _require(len(values) == length, "coverage_mismatch")
++    return values
++
++
++def _uuid_bytes(value: UUID | None) -> bytes | None:
++    return None if value is None else _uuid(value).bytes
++
++
++def _stored_optional(value: datetime | None) -> str | None:
++    return None if value is None else utc_storage(value)
++
++
++def _sources_snapshot(sources: _SourceIds) -> _RouteRemovalSources:
++    return (
++        _uuid_bytes(sources.reservation_id),
++        _uuid_bytes(sources.route_authorization_id),
++        _uuid_bytes(sources.receipt_id),
++        _uuid_bytes(sources.provider_call_id),
++        _uuid_bytes(sources.cost_ledger_id),
++        _uuid_bytes(sources.decision_audit_receipt_id),
++    )
++
++
++def _accounting_snapshot(value: VerifiedSearchAccounting) -> _RouteAccounting12:
++    return (
++        value.reservation_id.bytes,
++        _uuid_bytes(value.provider_call_id),
++        _uuid_bytes(value.cost_ledger_id),
++        value.reservation_state,
++        value.reservation_outcome,
++        value.transport_phase,
++        value.provider_call_outcome,
++        utc_storage(value.reservation_created_at),
++        _stored_optional(value.provider_call_finished_at),
++        _stored_optional(value.settled_at),
++        value.reserved_micros_sgd,
++        value.charged_micros_sgd,
++    )
++
++
++def _receipt_snapshot(value: VerifiedSearchReceipt) -> _RouteReceipt8:
++    return (
++        value.receipt_id.bytes,
++        value.route_authorization_id.bytes,
++        value.turn_id.bytes,
++        value.reservation_id.bytes,
++        value.provider_call_id.bytes,
++        value.cost_ledger_id.bytes,
++        value.outcome,
++        utc_storage(value.occurred_at),
++    )
++
++
+ class SqlSearchStatusRepository:
+     def __init__(
+         self, *, budget_evidence: BudgetEvidenceService, clock: _Clock, status: _WorkerFacet
+@@ -1697,3 +1783,708 @@
+         else:
+             _require(phase == "closing")
+         _require(phase in {"answered", "rejected"} or receipt is None)
++
++    @staticmethod
++    def _route_household_snapshot(
++        uow: UnitOfWorkProtocol, household_id: UUID, now: datetime
++    ) -> _RouteHousehold4 | None:
++        row = _read_one(
++            uow,
++            "SELECT household_id,last_sequence,current_operation_id,current_sequence "
++            "FROM search_status_household WHERE household_id=?",
++            (household_id.bytes,),
++        )
++        if row is None:
++            return None
++        household = _blob(row[0])
++        operation = _blob(row[2], optional=True)
++        assert household is not None
++        last = _integer(row[1])
++        sequence = None if row[3] is None else _integer(row[3], 1)
++        _require((operation is None) == (sequence is None), "coverage_mismatch")
++        _require(sequence is None or sequence <= last, "coverage_mismatch")
++        return household.bytes, last, _uuid_bytes(operation), sequence
++
++    @staticmethod
++    def _route_current_snapshot(
++        uow: UnitOfWorkProtocol, household_id: UUID, now: datetime
++    ) -> _RouteCurrent15 | None:
++        row = _read_one(
++            uow,
++            "SELECT household_id,operation_id,admission_sequence,turn_id,"
++            "context_session_id,revision,phase,validation_entered,cleanup_complete,"
++            "admitted_at,transitioned_at,reservation_id,route_authorization_id,"
++            "receipt_id,decision_audit_receipt_id FROM search_status_current "
++            "WHERE household_id=?",
++            (household_id.bytes,),
++        )
++        if row is None:
++            return None
++        values = _primitive_row(row, 15)
++        mapping = _read_mapping(
++            uow,
++            "SELECT * FROM search_status_current WHERE household_id=?",
++            (household_id.bytes,),
++        )
++        _require(mapping is not None, "coverage_mismatch")
++        assert mapping is not None
++        parsed = _status_row(mapping, now, current=True)
++        _require(parsed.household_id == household_id, "coverage_mismatch")
++        return cast(_RouteCurrent15, values)
++
++    @staticmethod
++    def _route_index_inventory(
++        uow: UnitOfWorkProtocol, turn_id: UUID, now: datetime
++    ) -> tuple[_RouteIndex12, ...]:
++        rows = _read_many(
++            uow,
++            "SELECT route_authorization_id,household_id,turn_id,reservation_id,"
++            "issued_at,receipt_id,ordering_kind,operation_id,admission_sequence,"
++            "revision,phase,validation_entered FROM search_status_route_index "
++            "WHERE turn_id=? ORDER BY route_authorization_id",
++            (turn_id.bytes,),
++        )
++        result: list[_RouteIndex12] = []
++        for row in rows:
++            values = _primitive_row(row, 12)
++            mapping = _read_mapping(
++                uow,
++                "SELECT * FROM search_status_route_index WHERE route_authorization_id=?",
++                (values[0],),
++            )
++            _require(mapping is not None, "coverage_mismatch")
++            assert mapping is not None
++            parsed = _status_row(mapping, now, current=False)
++            _require(parsed.turn_id == turn_id, "source_binding")
++            result.append(cast(_RouteIndex12, values))
++        return tuple(result)
++
++    def _route_canonical_inventory(
++        self, uow: UnitOfWorkProtocol, turn_id: UUID, now: datetime
++    ) -> tuple[tuple[_RouteCanonical, SearchRouteAuthorization], ...]:
++        result: list[tuple[_RouteCanonical, SearchRouteAuthorization]] = []
++        cursor = ""
++        while True:
++            rows = _read_many(
++                uow,
++                "SELECT key,value_json,version,updated_at FROM runtime_settings "
++                "WHERE key GLOB 'search.route.authorization.*' AND key>? "
++                "ORDER BY key COLLATE BINARY LIMIT 256",
++                (cursor,),
++            )
++            if not rows:
++                return tuple(result)
++            for key, raw, version, updated_at in rows:
++                _require(type(key) is str and key > cursor, "source_corrupt")
++                _require(type(raw) is str, "source_corrupt")
++                raw_bytes = raw.encode("utf-8")
++                _require(0 < len(raw_bytes) <= 65_536, "source_corrupt")
++                route = self._parse_route(key, raw, now)
++                _require(type(version) is int and version == 1, "source_binding")
++                source_time = _stored_time(updated_at, now)
++                _require(source_time == route.issued_at.astimezone(UTC), "source_binding")
++                if route.turn_id == turn_id:
++                    _require(
++                        route.purpose == "web_search",
++                        "unsupported_source_contract",
++                    )
++                    result.append(((key, raw_bytes, version, cast(str, updated_at)), route))
++                cursor = key
++
++    @staticmethod
++    def _route_budget_snapshot(
++        uow: UnitOfWorkProtocol, route: SearchRouteAuthorization
++    ) -> _RouteBudget13:
++        row = _read_one(
++            uow,
++            "SELECT request_id,attempt_id,provider,model,category,pricing_version,"
++            "outcome,state,gateway_ordering_version,transport_phase,"
++            "charged_micros_sgd,settled_at,reconciled_at FROM budget_reservations "
++            "WHERE id=? AND attempt_id=?",
++            (str(route.budget_reservation_id), str(route.attempt_id)),
++        )
++        _require(row is not None, "source_missing")
++        assert row is not None
++        return cast(_RouteBudget13, _primitive_row(row, 13))
++
++    @staticmethod
++    def _route_cost_snapshot(
++        uow: UnitOfWorkProtocol,
++        accounting: VerifiedSearchAccounting,
++    ) -> _RouteCost20 | None:
++        rows = _read_many(
++            uow,
++            "SELECT id,reservation_id,month_key,reserved_micros_sgd,"
++            "charged_micros_sgd,usage_json,provider_usage_receipt_json,"
++            "provider_usage_receipt_key_id,provider_usage_receipt_hmac_b64,"
++            "accounting_basis,reservation_primary_accounting_basis,"
++            "reservation_missing_evidence_policy,conservative_estimate_used,"
++            "estimate_overrun,hard_cap_exceeded,pricing_version,price_source_sha256,"
++            "fx_version,fx_source_sha256,settled_at FROM cost_ledger "
++            "WHERE reservation_id=? ORDER BY id",
++            (str(accounting.reservation_id),),
++        )
++        _require(len(rows) <= 1, "source_corrupt")
++        if accounting.cost_ledger_id is None:
++            _require(not rows, "source_binding")
++            return None
++        _require(len(rows) == 1, "source_binding")
++        values = _primitive_row(rows[0], 20)
++        _require(
++            values[0] == str(accounting.cost_ledger_id)
++            and values[1] == str(accounting.reservation_id),
++            "source_binding",
++        )
++        return cast(_RouteCost20, values)
++
++    def _route_receipt_proof(
++        self,
++        uow: UnitOfWorkProtocol,
++        route: SearchRouteAuthorization,
++        receipt: VerifiedSearchReceipt | None,
++        now: datetime,
++    ) -> _RouteReceiptProof | None:
++        key = f"{_RECEIPT_PREFIX}{route.turn_id}"
++        row = _read_one(
++            uow,
++            "SELECT key,value_json,version,updated_at FROM runtime_settings WHERE key=?",
++            (key,),
++        )
++        if receipt is None:
++            _require(row is None, "source_binding")
++            return None
++        _require(row is not None, "source_missing")
++        assert row is not None
++        stored_key, raw, version, updated_at = row
++        _require(stored_key == key and type(raw) is str, "source_binding")
++        raw_bytes = raw.encode("utf-8")
++        _require(0 < len(raw_bytes) <= 32_768, "source_corrupt")
++        _require(type(version) is int and version == 1, "source_binding")
++        _require(_stored_time(updated_at, now) == receipt.occurred_at, "source_binding")
++        return (
++            key,
++            raw_bytes,
++            version,
++            cast(str, updated_at),
++            _receipt_snapshot(receipt),
++        )
++
++    @staticmethod
++    def _scope_values(
++        scope: _RouteRemovalScope,
++    ) -> tuple[
++        UUID,
++        UUID,
++        int | None,
++        UUID,
++        UUID,
++        datetime,
++        _RouteRemovalCursor | None,
++    ]:
++        household_raw, operation_raw, sequence, turn_raw, session_raw, admitted_raw, cursor = scope
++        for raw in (household_raw, operation_raw, turn_raw, session_raw):
++            _require(type(raw) is bytes and len(raw) == 16 and raw != bytes(16))
++        if cursor is None:
++            _require(sequence is None)
++        else:
++            _require(type(sequence) is int and 1 <= sequence <= _MAX_INT)
++            _require(cursor[2] == sequence)
++        admitted = _stored_time(admitted_raw, datetime.max.replace(tzinfo=UTC))
++        return (
++            UUID(bytes=household_raw),
++            UUID(bytes=operation_raw),
++            sequence,
++            UUID(bytes=turn_raw),
++            UUID(bytes=session_raw),
++            admitted,
++            cursor,
++        )
++
++    @staticmethod
++    def _cursor_sources(
++        current: _StatusRow,
++        accounting: VerifiedSearchAccounting | None,
++    ) -> _SourceIds:
++        return _SourceIds(
++            reservation_id=current.reservation_id,
++            route_authorization_id=current.route_id,
++            receipt_id=current.receipt_id,
++            provider_call_id=None if accounting is None else accounting.provider_call_id,
++            cost_ledger_id=None if accounting is None else accounting.cost_ledger_id,
++            decision_audit_receipt_id=current.decision_audit_receipt_id,
++        )
++
++    @staticmethod
++    def _require_acknowledged_current(
++        current: _StatusRow,
++        cursor: _RouteRemovalCursor,
++        accounting: VerifiedSearchAccounting | None,
++    ) -> None:
++        _require(current.key is not None and current.phase is not None)
++        assert current.key is not None and current.phase is not None
++        sources = cursor[7]
++        _require(
++            (
++                current.key.household_id.bytes,
++                current.key.operation_id.bytes,
++                current.key.admission_sequence,
++                current.revision,
++                current.phase,
++                current.validation,
++                current.cleanup_complete,
++            )
++            == cursor[:7],
++            "source_binding",
++        )
++        _require(
++            sources[0] == _uuid_bytes(current.reservation_id)
++            and sources[1] == _uuid_bytes(current.route_id)
++            and sources[2] == _uuid_bytes(current.receipt_id)
++            and sources[5] == _uuid_bytes(current.decision_audit_receipt_id),
++            "source_binding",
++        )
++        # Consume may legitimately create a call after the acknowledged cursor.
++        # A non-null acknowledged accounting ID, however, cannot change.
++        if sources[3] is not None:
++            _require(
++                accounting is not None and sources[3] == _uuid_bytes(accounting.provider_call_id),
++                "source_binding",
++            )
++        if sources[4] is not None:
++            _require(
++                accounting is not None and sources[4] == _uuid_bytes(accounting.cost_ledger_id),
++                "source_binding",
++            )
++        expected_terminal_kind = "receipt" if current.receipt_id is not None else None
++        expected_terminal_id = _uuid_bytes(current.receipt_id)
++        _require(
++            cursor[8] == expected_terminal_kind and cursor[9] == expected_terminal_id,
++            "source_binding",
++        )
++
++    def _route_removal_capture(
++        self,
++        uow: UnitOfWorkProtocol,
++        scope: _RouteRemovalScope,
++        now: datetime,
++    ) -> _RouteRemovalCapture:
++        household_id, operation_id, sequence, turn_id, session_id, admitted_at, cursor = (
++            self._scope_values(scope)
++        )
++        _require(admitted_at <= now, "source_binding")
++        self._coverage(uow)
++
++        canonical_pairs = self._route_canonical_inventory(uow, turn_id, now)
++        canonical = tuple(item[0] for item in canonical_pairs)
++        indexes = self._route_index_inventory(uow, turn_id, now)
++        household_snapshot = self._route_household_snapshot(uow, household_id, now)
++        current_snapshot = self._route_current_snapshot(uow, household_id, now)
++
++        # This ordinary specialization never selects among several targets and
++        # never delegates legacy/historical evidence to the old helper.
++        _require(len(canonical_pairs) <= 1 and len(indexes) <= 1, "unsupported_source_contract")
++        _require(len(canonical_pairs) == len(indexes), "coverage_mismatch")
++
++        watermark, current = self._household(uow, household_id, now)
++        if not canonical_pairs:
++            if cursor is None:
++                _require(sequence is None, "source_binding")
++                _require(
++                    _read_one(
++                        uow,
++                        "SELECT 1 FROM search_status_current "
++                        "WHERE operation_id=? OR turn_id=? LIMIT 1",
++                        (operation_id.bytes, turn_id.bytes),
++                    )
++                    is None,
++                    "coverage_mismatch",
++                )
++                _require(
++                    _read_one(
++                        uow,
++                        "SELECT 1 FROM search_status_route_index "
++                        "WHERE operation_id=? OR turn_id=? LIMIT 1",
++                        (operation_id.bytes, turn_id.bytes),
++                    )
++                    is None,
++                    "coverage_mismatch",
++                )
++            else:
++                _require(sequence is not None and current is not None, "coverage_mismatch")
++                assert current is not None and sequence is not None
++                proof = self._prove(uow, current, now)
++                accounting = (
++                    None
++                    if current.reservation_id is None
++                    else self._accounting(
++                        uow,
++                        current.reservation_id,
++                        current.household_id,
++                        current.turn_id,
++                        None,
++                        now,
++                    )
++                )
++                self._require_acknowledged_current(current, cursor, accounting)
++                _require(
++                    current.key == SearchOperationKey(household_id, operation_id, sequence)
++                    and current.turn_id == turn_id
++                    and current.admitted_at == admitted_at
++                    and current.route_id is None
++                    and current.receipt_id is None
++                    and cursor[7][1] is None
++                    and cursor[7][2] is None
++                    and proof.route_authorization_id is None
++                    and proof.search_receipt_id is None,
++                    "source_binding",
++                )
++            return (
++                "empty",
++                scope,
++                canonical,
++                indexes,
++                household_snapshot,
++                current_snapshot,
++                None,
++            )
++
++        _require(cursor is not None and sequence is not None, "source_binding")
++        assert cursor is not None and sequence is not None
++        _require(current is not None and watermark is not None, "coverage_mismatch")
++        assert current is not None
++        canonical_row, route = canonical_pairs[0]
++        index_row = indexes[0]
++        route_id = route.route_authorization_id
++        index = self._index(uow, route_id, now)
++        _require(index is not None, "coverage_mismatch")
++        assert index is not None
++        _require(
++            index.ordering_kind == "admission_sequence"
++            and index.key == SearchOperationKey(household_id, operation_id, sequence)
++            and index.turn_id == turn_id
++            and index_row[0] == route_id.bytes
++            and current.route_id == route_id
++            and current.key == index.key,
++            "unsupported_source_contract",
++        )
++        self._same_copy(current, index)
++        self._match_route(index, route)
++        _require(
++            current.cleanup_complete is False
++            and current.admitted_at == admitted_at
++            and route.session_id == session_id
++            and (
++                current.session_id == session_id
++                or (current.phase in {"answered", "rejected"} and current.session_id is None)
++            ),
++            "source_binding",
++        )
++
++        evidence = self._prove(uow, current, now)
++        assert current.reservation_id is not None
++        accounting = self._accounting(
++            uow,
++            current.reservation_id,
++            household_id,
++            turn_id,
++            route,
++            now,
++        )
++        self._require_acknowledged_current(current, cursor, accounting)
++        receipt = None if current.receipt_id is None else self._receipt(uow, route, now)
++        _require(
++            evidence.search_receipt_id == (None if receipt is None else receipt.receipt_id),
++            "source_binding",
++        )
++        budget = self._route_budget_snapshot(uow, route)
++        markers = cast(tuple[_RouteMarker6, ...], _search_route_consume_markers(uow, route))
++        calls = cast(tuple[_RouteCall19, ...], _search_route_provider_calls(uow, route))
++        receipt_proof = self._route_receipt_proof(uow, route, receipt, now)
++        cost = self._route_cost_snapshot(uow, accounting)
++
++        disposition: Literal["unsent", "preserved"]
++        classification: Literal["unconsumed", "consumed", "preserved"]
++        proof_call_id: UUID | None
++        already_released = False
++        try:
++            classification, proof_call_id, _phase, already_released = (
++                _prove_unsent_search_route_budget_in_transaction(uow, route)
++            )
++            disposition = "unsent"
++            _require(receipt is None and accounting.cost_ledger_id is None, "source_binding")
++            _require(
++                current.phase in {"reserved", "first_pass", "closing"}
++                and current.validation is False
++                and current.session_id == session_id,
++                "source_binding",
++            )
++        except PermissionError as error:
++            if str(error) != "search_route_budget_not_proven_unsent":
++                raise
++            _require(
++                accounting.reservation_state in {"sent", "settled"},
++                "accounting_unavailable",
++            )
++            if accounting.reservation_state == "settled":
++                _require(
++                    accounting.provider_call_outcome == "succeeded"
++                    and accounting.provider_call_id is not None
++                    and accounting.cost_ledger_id is not None
++                    and cost is not None,
++                    "accounting_unavailable",
++                )
++            disposition = "preserved"
++            classification = "preserved"
++            proof_call_id = accounting.provider_call_id
++
++        _require(type(route.subject_id) is UUID and route.subject_id.int != 0)
++        _require(current_snapshot is not None and household_snapshot is not None)
++        assert current_snapshot is not None and household_snapshot is not None
++        target: _RouteTarget = (
++            canonical_row,
++            index_row,
++            household_snapshot,
++            current_snapshot,
++            budget,
++            markers,
++            calls,
++            _accounting_snapshot(accounting),
++            (receipt_proof, cost),
++            classification,
++            route.subject_id.bytes,
++            _uuid_bytes(proof_call_id),
++            already_released,
++        )
++        _require(target[11] == target[7][1], "source_binding")
++        return (
++            disposition,
++            scope,
++            canonical,
++            indexes,
++            household_snapshot,
++            current_snapshot,
++            target,
++        )
++
++    def capture_route_removal_in_uow(
++        self,
++        uow: UnitOfWorkProtocol,
++        *,
++        preparation: _RouteRemovalToken,
++    ) -> None:
++        scope = self._status.require_route_original(preparation, uow)
++        capture = self._route_removal_capture(uow, scope, self._now())
++        self._status._record_route_capture(preparation, uow, capture=capture)
++
++    @staticmethod
++    def _route_from_canonical(target: _RouteTarget) -> SearchRouteAuthorization:
++        key, raw_bytes, version, _updated_at = target[0]
++        _require(version == 1)
++        try:
++            raw = raw_bytes.decode("utf-8")
++        except UnicodeError:
++            raise SearchStatusSourceUnavailable("source_corrupt") from None
++        return SqlSearchStatusRepository._parse_route(
++            key,
++            raw,
++            datetime.max.replace(tzinfo=UTC),
++        )
++
++    @staticmethod
++    def _uuid_from_bytes(value: bytes | None) -> UUID | None:
++        if value is None:
++            return None
++        _require(type(value) is bytes and len(value) == 16 and value != bytes(16))
++        return UUID(bytes=value)
++
++    def remove_route_source_in_uow(
++        self,
++        uow: UnitOfWorkProtocol,
++        *,
++        ownership: SearchStatusMutationPermit,
++    ) -> None:
++        retained = self._status.route_removal_write_capture(ownership, uow)
++        now = self._now()
++        observed = self._route_removal_capture(uow, retained[1], now)
++        self._status.claim_route_removal(
++            ownership,
++            uow,
++            observed_capture=observed,
++        )
++        _require(observed[0] != "empty" and observed[6] is not None, "source_binding")
++        target = observed[6]
++        assert target is not None
++
++        if observed[0] == "preserved":
++            _require(target[9] == "preserved", "source_binding")
++            self._status.require_route_removal_claim(ownership, uow)
++            self._status._record_route_removal_candidate(
++                ownership,
++                uow,
++                candidate="preserved_sent",
++            )
++            return
++
++        _require(observed[0] == "unsent", "source_binding")
++        _require(target[9] in {"unconsumed", "consumed"}, "source_binding")
++        route = self._route_from_canonical(target)
++        index = target[1]
++        household = target[2]
++        current = target[3]
++        accounting = target[7]
++        proof_call_raw = target[11]
++
++        released_class = _release_proven_unsent_search_route_budget_in_transaction(
++            uow,
++            route,
++            now,
++        )
++        _require(released_class == target[9], "source_binding")
++
++        if target[9] == "consumed":
++            _require(len(target[5]) == 1, "source_binding")
++            marker = target[5][0]
++            self._write_one(
++                uow,
++                "DELETE FROM idempotency_receipts WHERE id=? AND operation=? "
++                "AND scope=? AND idempotency_key=? AND state=? AND expires_at=?",
++                marker,
++            )
++        else:
++            _require(not target[5], "source_binding")
++
++        self._write_one(
++            uow,
++            "DELETE FROM search_status_route_index "
++            "WHERE route_authorization_id=? AND household_id=? AND turn_id=? "
++            "AND reservation_id=? AND issued_at=? AND receipt_id IS NULL "
++            "AND ordering_kind='admission_sequence' AND operation_id=? "
++            "AND admission_sequence=? AND revision=? AND phase=? "
++            "AND validation_entered=?",
++            (
++                index[0],
++                index[1],
++                index[2],
++                index[3],
++                index[4],
++                index[7],
++                index[8],
++                index[9],
++                index[10],
++                index[11],
++            ),
++        )
++        self._write_one(
++            uow,
++            "DELETE FROM runtime_settings WHERE key=? "
++            "AND CAST(value_json AS BLOB)=? AND version=? AND updated_at=?",
++            target[0],
++        )
++        self._write_one(
++            uow,
++            "UPDATE search_status_current SET route_authorization_id=NULL,"
++            "phase='closing',revision=revision+1,transitioned_at=? "
++            "WHERE household_id=? AND operation_id=? AND admission_sequence=? "
++            "AND turn_id=? AND context_session_id=? AND revision=? AND phase=? "
++            "AND validation_entered=? AND cleanup_complete=0 AND admitted_at=? "
++            "AND transitioned_at=? AND reservation_id=? "
++            "AND route_authorization_id=? AND receipt_id IS NULL "
++            "AND decision_audit_receipt_id IS NULL",
++            (
++                utc_storage(now),
++                current[0],
++                current[1],
++                current[2],
++                current[3],
++                current[4],
++                current[5],
++                current[6],
++                current[7],
++                current[9],
++                current[10],
++                current[11],
++                current[12],
++            ),
++        )
++
++        household_id = UUID(bytes=current[0])
++        watermark, reopened = self._household(uow, household_id, now)
++        _require(reopened is not None and reopened.key is not None, "coverage_mismatch")
++        assert reopened is not None and reopened.key is not None
++        proof = self._prove(uow, reopened, now)
++        reopened_accounting = self._accounting(
++            uow,
++            UUID(bytes=accounting[0]),
++            household_id,
++            UUID(bytes=current[3]),
++            None,
++            now,
++        )
++        proof_call_id = self._uuid_from_bytes(proof_call_raw)
++        _require(
++            self._route_household_snapshot(uow, household_id, now) == household
++            and watermark == household[1]
++            and reopened.key
++            == SearchOperationKey(
++                UUID(bytes=current[0]),
++                UUID(bytes=current[1]),
++                current[2],
++            )
++            and reopened.revision == current[5] + 1
++            and reopened.phase == "closing"
++            and reopened.validation == bool(current[7])
++            and reopened.cleanup_complete is False
++            and reopened.turn_id == UUID(bytes=current[3])
++            and reopened.session_id == UUID(bytes=current[4])
++            and reopened.admitted_at == parse_utc_storage(current[9])
++            and reopened.reservation_id == UUID(bytes=current[11])
++            and reopened.route_id is None
++            and reopened.receipt_id is None
++            and reopened.decision_audit_receipt_id is None
++            and proof.route_authorization_id is None
++            and proof.search_receipt_id is None
++            and proof.decision_audit_receipt_id is None
++            and reopened_accounting.reservation_state == "released"
++            and reopened_accounting.transport_phase == "finished"
++            and reopened_accounting.provider_call_id == proof_call_id
++            and reopened_accounting.cost_ledger_id is None
++            and _read_one(
++                uow,
++                "SELECT 1 FROM search_status_route_index "
++                "WHERE route_authorization_id=? OR operation_id=? LIMIT 1",
++                (index[0], current[1]),
++            )
++            is None
++            and _read_one(
++                uow,
++                "SELECT 1 FROM runtime_settings WHERE key=?",
++                (target[0][0],),
++            )
++            is None,
++            "coverage_mismatch",
++        )
++
++        candidate = _Candidate(
++            effect="cursor",
++            key=reopened.key,
++            revision=current[5] + 1,
++            phase="closing",
++            validation_entered=bool(current[7]),
++            cleanup_complete=False,
++            sources=_SourceIds(
++                reservation_id=UUID(bytes=accounting[0]),
++                provider_call_id=proof_call_id,
++                cost_ledger_id=self._uuid_from_bytes(accounting[2]),
++            ),
++            terminal_source_kind=None,
++            terminal_source_id=None,
++            removed_source_fence=None,
++            removed_operation_key=None,
++            removed_operation_revision=None,
++        )
++        self._status.require_route_removal_claim(ownership, uow)
++        self._status._record_route_removal_candidate(
++            ownership,
++            uow,
++            candidate=candidate,
++        )
+--- before/apps/core/src/tuntun_core/services/search/route_authorization.py
++++ after/apps/core/src/tuntun_core/services/search/route_authorization.py
+@@ -7,7 +7,7 @@
+ from contextlib import suppress
+ from dataclasses import dataclass
+ from datetime import UTC, datetime, timedelta
+-from typing import Any, Literal, Protocol, Self, TypeVar, cast
++from typing import TYPE_CHECKING, Any, Literal, Protocol, Self, TypeVar, cast
+ from uuid import UUID, uuid4, uuid5
+ 
+ from pydantic import AwareDatetime, Field
+@@ -49,6 +49,11 @@
+ _PERIODIC_REVOCATION_DRAIN_SECONDS = 30
+ _T = TypeVar("_T")
+ SearchAdapterMode = Literal["controlled", "experimental_multi_pass"]
++
++
++if TYPE_CHECKING:
++    from tuntun_core.services.search.operation_handoff import _Cleanup, _OperationHandoff, _Record
++    from tuntun_core.workflows.conversation import SearchCloseReason
+ 
+ 
+ class SearchDenied(PermissionError):
+@@ -530,6 +535,16 @@
+         if subject_id is not None:
+             grouped[subject_id].append(route_id)
+     return {subject_id: tuple(values) for subject_id, values in grouped.items()}
++
++
++def _route_cleanup_error(primary: BaseException | None, secondary: BaseException) -> BaseException:
++    if primary is None:
++        return secondary
++    with suppress(BaseException):
++        BaseException.add_note(
++            primary, f"additional search route cleanup failure: {type(secondary).__name__}"
++        )
++    return primary
+ 
+ 
+ class SearchRouteTurnLifecycle:
+@@ -588,6 +603,107 @@
+                     now=now,
+                 )
+             await uow.commit()
++
++    async def close_owned_turn(
++        self,
++        *,
++        handoff: _OperationHandoff,
++        record: _Record,
++        cleanup: _Cleanup,
++        reason: SearchCloseReason,
++    ) -> None:
++        handoff._cleanup_owner(record, cleanup)
++        if handoff.routes is not self:
++            raise PermissionError("search_cleanup_owner")
++        if type(reason) is not str or reason not in _SEARCH_ROUTE_CLOSE_REASONS:
++            raise ValueError("search route lifecycle close reason invalid")
++        token = handoff._status_prepare_route_removal(record, cleanup)
++        try:
++            original = handoff._uow_factory()
++        except BaseException as primary:
++            try:
++                handoff._status_abandon_route_preparation(record, cleanup, token)
++            except BaseException as secondary:
++                _route_cleanup_error(primary, secondary)
++            raise
++
++        primary_error: BaseException | None = None
++        entered = False
++        bound = False
++        acknowledgment = "unresolved"
++        try:
++            handoff._status_note_route_original(record, cleanup, token, original)
++            await original.__aenter__()
++            entered = True
++            handoff._status_bind_route_original(record, cleanup, token, original)
++            bound = True
++            await original.run_sync(
++                lambda db: handoff._status_repository.capture_route_removal_in_uow(
++                    db, preparation=token
++                )
++            )
++            ownership = handoff._status_seal_route_removal(record, cleanup, token)
++            if ownership is None:
++                await original.rollback()
++            else:
++                await original.run_sync(
++                    lambda db: handoff._status_repository.remove_route_source_in_uow(
++                        db, ownership=ownership
++                    )
++                )
++                disposition, subject_id, revoked_ids = handoff._status_route_effect(
++                    record, cleanup, token
++                )
++                # The accessor validates disposition and all effect data against
++                # the retained claim/candidate. The shell supplies no target IDs.
++                assert disposition in {"unsent", "sent"}
++                await self._revocation_effects.schedule_after_commit(
++                    original,
++                    event_id=self._event_id_factory(),
++                    subject_id=subject_id,
++                    purpose=ConsentPurpose.WEB_SEARCH.value,
++                    revoked_route_authorization_ids=revoked_ids,
++                    now=_trusted_route_boundary_now(self._clock()),
++                )
++                await original.commit()
++        except BaseException as error:
++            primary_error = error
++            if not bound:
++                try:
++                    handoff._status_route_entry_failed(record, cleanup, token, original)
++                except BaseException as secondary:
++                    primary_error = _route_cleanup_error(primary_error, secondary)
++        finally:
++            try:
++                if entered:
++                    await original.__aexit__(
++                        None if primary_error is None else type(primary_error),
++                        primary_error,
++                        None if primary_error is None else primary_error.__traceback__,
++                    )
++                else:
++                    await original.aclose()
++            except BaseException as secondary:
++                primary_error = _route_cleanup_error(primary_error, secondary)
++                # Bounded same-task recovery of the same original, never a new
++                # factory result or a shield-created replacement task.
++                try:
++                    await original.aclose()
++                except BaseException as recovery_error:
++                    primary_error = _route_cleanup_error(primary_error, recovery_error)
++            try:
++                acknowledgment = handoff._status_ack_route_original(record, cleanup, token)
++            except BaseException as secondary:
++                primary_error = _route_cleanup_error(primary_error, secondary)
++            if acknowledgment == "unresolved":
++                try:
++                    handoff._status_route_recovery_failed(record, cleanup, token)
++                except BaseException as secondary:
++                    primary_error = _route_cleanup_error(primary_error, secondary)
++        if primary_error is not None:
++            raise primary_error
++        if acknowledgment not in {"committed", "checked_empty"}:
++            raise PermissionError("search_status_pending_recovery")
+ 
+ 
+ def _profile(value: ProfileClass | str) -> ProfileClass:
+@@ -753,8 +869,9 @@
+     route: SearchRouteAuthorization,
+ ) -> tuple[tuple[Any, ...], ...]:
+     rows = db.exec_driver_sql(
+-        "SELECT id,idempotency_key,state,expires_at FROM idempotency_receipts "
+-        "WHERE operation='search.route.consume' AND scope=? ORDER BY id",
++        "SELECT id,operation,scope,idempotency_key,state,expires_at "
++        "FROM idempotency_receipts WHERE operation='search.route.consume' "
++        "AND scope=? ORDER BY id",
+         (str(route.route_authorization_id),),
+     ).fetchall()
+     return tuple(tuple(cast(Any, row)) for row in rows)
+@@ -784,9 +901,9 @@
+     route: SearchRouteAuthorization,
+     markers: tuple[tuple[Any, ...], ...],
+ ) -> None:
+-    if len(markers) != 1 or len(markers[0]) != 4:
++    if len(markers) != 1 or len(markers[0]) != 6:
+         raise _search_route_consumption_integrity()
+-    marker_id, idempotency_key, state, expires_at = markers[0]
++    marker_id, operation, scope, idempotency_key, state, expires_at = markers[0]
+     try:
+         canonical_marker_id = str(UUID(str(marker_id)))
+         parsed_expiry = parse_utc_storage(expires_at)
+@@ -794,6 +911,8 @@
+         raise _search_route_consumption_integrity() from None
+     if (
+         marker_id != canonical_marker_id
++        or operation != "search.route.consume"
++        or scope != str(route.route_authorization_id)
+         or idempotency_key != str(route.attempt_id)
+         or state != "consumed"
+         or parsed_expiry != route.expires_at.astimezone(UTC)
+@@ -990,25 +1109,18 @@
+     return classification
+ 
+ 
+-def release_and_delete_proven_unsent_search_routes_in_transaction(
++def _selected_search_routes_for_unowned_preflight(
+     db: UnitOfWorkProtocol,
+     *,
+-    now: datetime,
+-    subject_id: UUID | None = None,
+-    purpose: str | None = None,
+-    turn_id: UUID | None = None,
+-) -> tuple[UUID, ...]:
+-    boundary_now = _trusted_route_boundary_now(now)
+-    if subject_id is not None and type(subject_id) is not UUID:
+-        raise TypeError("search route subject_id must be an exact UUID")
+-    if turn_id is not None and type(turn_id) is not UUID:
+-        raise TypeError("search route turn_id must be an exact UUID")
+-    if purpose is not None and purpose != ConsentPurpose.WEB_SEARCH.value:
+-        raise ValueError("search route release requires web_search purpose")
++    subject_id: UUID | None,
++    purpose: str | None,
++    turn_id: UUID | None,
++) -> tuple[tuple[str, SearchRouteAuthorization], ...]:
+     rows = db.exec_driver_sql(
+-        "SELECT key,value_json FROM runtime_settings WHERE key LIKE 'search.route.authorization.%'"
++        "SELECT key,value_json FROM runtime_settings "
++        "WHERE key LIKE 'search.route.authorization.%' ORDER BY key COLLATE BINARY"
+     ).fetchall()
+-    deleted_route_ids: list[UUID] = []
++    selected: list[tuple[str, SearchRouteAuthorization]] = []
+     for key, raw in rows:
+         if type(key) is not str:
+             raise PermissionError("search_route_authorization_corrupt")
+@@ -1021,31 +1133,107 @@
+             continue
+         if turn_id is not None and route.turn_id != turn_id:
+             continue
++        selected.append((key, route))
++    return tuple(selected)
++
++
++def _require_unowned_route_removal_preflight(
++    db: UnitOfWorkProtocol,
++    *,
++    subject_id: UUID | None,
++    purpose: str | None,
++    turn_id: UUID | None,
++) -> None:
++    coverage_rows = db.exec_driver_sql(
++        "SELECT singleton,projection_version,writer_protocol_version,state,"
++        "admission_baseline,installed_route_count,installed_receipt_count "
++        "FROM search_status_coverage LIMIT 2"
++    ).fetchall()
++    if len(coverage_rows) != 1 or tuple(coverage_rows[0][:5]) != (1, 1, 1, "complete", 0):
++        raise _search_route_cleanup_integrity()
++    installed_routes, installed_receipts = coverage_rows[0][5], coverage_rows[0][6]
++    if (
++        type(installed_routes) is not int
++        or installed_routes < 0
++        or type(installed_receipts) is not int
++        or installed_receipts < 0
++    ):
++        raise _search_route_cleanup_integrity()
++
++    selected = _selected_search_routes_for_unowned_preflight(
++        db,
++        subject_id=subject_id,
++        purpose=purpose,
++        turn_id=turn_id,
++    )
++    removable: list[SearchRouteAuthorization] = []
++    for _key, route in selected:
+         try:
+-            classification = _release_proven_unsent_search_route_budget_in_transaction(
+-                db,
+-                route,
+-                boundary_now,
+-            )
++            _prove_unsent_search_route_budget_in_transaction(db, route)
+         except PermissionError as error:
+             if str(error) == "search_route_budget_not_proven_unsent":
+                 continue
+             raise
+-        if classification == "consumed":
+-            marker = db.exec_driver_sql(
+-                "DELETE FROM idempotency_receipts WHERE operation='search.route.consume' "
+-                "AND scope=? AND idempotency_key=? AND state='consumed'",
+-                (str(route.route_authorization_id), str(route.attempt_id)),
+-            )
+-            if marker.rowcount != 1:
+-                raise _search_route_consumption_integrity()
+-        deleted = db.exec_driver_sql("DELETE FROM runtime_settings WHERE key=?", (key,))
+-        if deleted.rowcount != 1:
+-            raise RuntimeError("search route deletion lost ownership")
+-        deleted_route_ids.append(route.route_authorization_id)
+-    return tuple(deleted_route_ids)
++        removable.append(route)
++
++    # Finish the relationship read for every removable target before evaluating
++    # any rejection. This is the whole-set barrier used by mixed-set tests.
++    relationships: list[tuple[SearchRouteAuthorization, tuple[Any, ...], tuple[Any, ...]]] = []
++    for route in removable:
++        rows = db.exec_driver_sql(
++            "SELECT route_authorization_id,household_id,turn_id,reservation_id,"
++            "issued_at,receipt_id,ordering_kind,operation_id,admission_sequence,"
++            "revision,phase,validation_entered FROM search_status_route_index "
++            "WHERE route_authorization_id=? ORDER BY route_authorization_id",
++            (route.route_authorization_id.bytes,),
++        ).fetchall()
++        current_rows = db.exec_driver_sql(
++            "SELECT household_id,operation_id,admission_sequence,turn_id,"
++            "context_session_id,revision,phase,validation_entered,cleanup_complete,"
++            "admitted_at,transitioned_at,reservation_id,route_authorization_id,"
++            "receipt_id,decision_audit_receipt_id FROM search_status_current "
++            "WHERE route_authorization_id=? ORDER BY household_id",
++            (route.route_authorization_id.bytes,),
++        ).fetchall()
++        relationships.append((route, tuple(rows), tuple(current_rows)))
++
++    if any(
++        len(index_rows) != 1 or len(current_rows) > 1
++        for _route, index_rows, current_rows in relationships
++    ):
++        # Complete coverage plus a missing/duplicate index is corruption, never
++        # permission for the former destructive fallback.
++        raise _search_route_cleanup_integrity()
++    if relationships:
++        # Every proved removable route is indexed under complete coverage. A
++        # turn/subject selector is not its write authority.
++        raise PermissionError("search_route_removal_owner_required")
+ 
+ 
++def release_and_delete_proven_unsent_search_routes_in_transaction(
++    db: UnitOfWorkProtocol,
++    *,
++    now: datetime,
++    subject_id: UUID | None = None,
++    purpose: str | None = None,
++    turn_id: UUID | None = None,
++) -> tuple[UUID, ...]:
++    _trusted_route_boundary_now(now)
++    if subject_id is not None and type(subject_id) is not UUID:
++        raise TypeError("search route subject_id must be an exact UUID")
++    if turn_id is not None and type(turn_id) is not UUID:
++        raise TypeError("search route turn_id must be an exact UUID")
++    if purpose is not None and purpose != ConsentPurpose.WEB_SEARCH.value:
++        raise ValueError("search route release requires web_search purpose")
++    _require_unowned_route_removal_preflight(
++        db,
++        subject_id=subject_id,
++        purpose=purpose,
++        turn_id=turn_id,
++    )
++    return ()
++
++
+ def _profile_search_pending(reason: str) -> RuntimeError:
+     from tuntun_core.services.data_lifecycle.deletion import ManagedBackupReconciliationPending
+ 
+--- before/tests/integration/search/test_search_route_persistence.py
++++ after/tests/integration/search/test_search_route_persistence.py
+@@ -326,6 +326,28 @@
+             _, operation, scope, idempotency_key, *_ = params
+             self.idempotency.add((operation, scope, idempotency_key))
+             return Result()
++        if sql.startswith(
++            "SELECT id,operation,scope,idempotency_key,state,expires_at FROM idempotency_receipts"
++        ):
++            scope = str(params[0])
++            matches = sorted(
++                marker
++                for marker in self.idempotency
++                if marker[0] == "search.route.consume" and marker[1] == scope
++            )
++            return Result(
++                rows=[
++                    (
++                        str(UUID(int=90_000 + index)),
++                        marker[0],
++                        marker[1],
++                        marker[2],
++                        "consumed",
++                        utc_storage(route().expires_at),
++                    )
++                    for index, marker in enumerate(matches)
++                ]
++            )
+         if sql.startswith("SELECT id,idempotency_key,state,expires_at FROM idempotency_receipts"):
+             scope = str(params[0])
+             matches = sorted(
+@@ -343,7 +365,33 @@
+                     )
+                     for index, marker in enumerate(matches)
+                 ]
++            )
++        if sql.startswith(
++            "DELETE FROM idempotency_receipts WHERE id=? AND operation=? "
++            "AND scope=? AND idempotency_key=? AND state=? AND expires_at=?"
++        ):
++            marker_id, operation, scope, idempotency_key, state, expires_at = params
++            marker = (str(operation), str(scope), str(idempotency_key))
++            matches = sorted(
++                item
++                for item in self.idempotency
++                if item[0] == "search.route.consume" and item[1] == str(scope)
+             )
++            expected_id = None
++            for index, item in enumerate(matches):
++                if item == marker:
++                    expected_id = str(UUID(int=90_000 + index))
++                    break
++            if (
++                marker not in self.idempotency
++                or marker_id != expected_id
++                or operation != "search.route.consume"
++                or state != "consumed"
++                or expires_at != utc_storage(route().expires_at)
++            ):
++                return Result(rowcount=0)
++            self.idempotency.remove(marker)
++            return Result()
+         if sql.startswith("DELETE FROM idempotency_receipts"):
+             scope, idempotency_key = (str(value) for value in params)
+             marker = ("search.route.consume", scope, idempotency_key)
+--- before/tests/integration/search/test_search_owned_route_entry_faults.py
++++ after/tests/integration/search/test_search_owned_route_entry_faults.py
+@@ -2,22 +2,33 @@
+ 
+ import asyncio
+ from contextlib import asynccontextmanager
++from threading import get_ident
+ from types import SimpleNamespace
+-from uuid import UUID
++from typing import Literal
++from uuid import UUID, uuid4
+ 
+ import pytest
++from sqlalchemy import event
+ from sqlalchemy.engine import Connection
++from tuntun_contracts.base import Commitment, canonical_bytes
+ from tuntun_core.adapters.sqlcipher import async_unit_of_work as async_uow_module
+ from tuntun_core.adapters.sqlcipher.async_unit_of_work import AsyncUnitOfWork
+ from tuntun_core.adapters.sqlcipher.unit_of_work import UnitOfWork
++from tuntun_core.services.privacy.route_receipts import (
++    PrivacyRouteReceiptDraft,
++    PrivacyRouteReceiptRepository,
++)
+ from tuntun_core.services.search.route_authorization import (
+     SearchRouteRevocationEffects,
+     SearchRouteRevocationOutbox,
+     SearchRouteTurnLifecycle,
+     SqlSearchRouteAuthorizations,
++    release_and_delete_proven_unsent_search_routes_in_transaction,
+ )
+ from tuntun_core.services.search.source_gate import SourceGate
++from tuntun_core.services.search.status_writes import _SourceIds
+ from tuntun_core.services.search.workflow import InMemoryCitationRegistryManager
++from tuntun_core.services.storage_time import utc_storage
+ 
+ from tests.fixtures.search_status_owned import _cursor
+ from tests.integration.search.test_search_route_persistence import _real_route
+@@ -75,7 +86,7 @@
+     assert case.route_tasks == [cleanup.owner]
+     assert case.factory_tasks == [cleanup.owner]
+     assert getattr(case.body_primary, "__notes__", ()) == [
+-        "additional search cleanup failure: _EntryFault"
++        f"additional search cleanup failure: {type(primary).__name__}"
+     ]
+     assert case.owner.record.status is case.slot
+     assert not case.slot.retired and case.slot.finish_permit is None
+@@ -454,3 +465,615 @@
+         assert original.transaction_outcome == outcome and outcome.state == "unknown"
+         assert _cursor(case.owner) == case.cursor
+         assert len(case.factory_tasks) == 1
++
++
++_OwnedSqlStage = Literal[
++    "provider_call_close",
++    "reservation_release",
++    "marker_delete",
++    "index_delete",
++    "canonical_delete",
++    "current_cas",
++    "outbox_insert",
++]
++
++
++async def _install_owned_sql_fault(database, case, stage: _OwnedSqlStage):
++    route = case.route
++    trigger = f"owned_route_fault_{stage}"
++    tag = f"injected owned route {stage}"
++
++    def install(tx):
++        marker = tx.exec_driver_sql(
++            "SELECT id FROM idempotency_receipts "
++            "WHERE operation='search.route.consume' AND scope=? "
++            "AND idempotency_key=? AND state='consumed'",
++            (str(route.route_authorization_id), str(route.attempt_id)),
++        ).one()
++        marker_id = str(marker[0])
++        if stage == "provider_call_close":
++            sql = (
++                f"CREATE TRIGGER {trigger} BEFORE UPDATE OF outcome,transport_phase,finished_at "
++                "ON provider_calls "
++                f"WHEN OLD.authorization_id='{route.route_authorization_id}' "
++                "AND NEW.outcome='cancelled' AND NEW.transport_phase='finished' "
++                f"BEGIN SELECT RAISE(ABORT,'{tag}'); END"
++            )
++            fragment = "UPDATE provider_calls SET outcome='cancelled'"
++        elif stage == "reservation_release":
++            sql = (
++                f"CREATE TRIGGER {trigger} BEFORE UPDATE OF state,transport_phase,reconciled_at "
++                "ON budget_reservations "
++                f"WHEN OLD.id='{route.budget_reservation_id}' "
++                "AND NEW.state='released' AND NEW.transport_phase='finished' "
++                f"BEGIN SELECT RAISE(ABORT,'{tag}'); END"
++            )
++            fragment = "UPDATE budget_reservations SET state='released'"
++        elif stage == "marker_delete":
++            sql = (
++                f"CREATE TRIGGER {trigger} BEFORE DELETE ON idempotency_receipts "
++                f"WHEN OLD.id='{marker_id}' "
++                "AND OLD.operation='search.route.consume' "
++                f"AND OLD.scope='{route.route_authorization_id}' "
++                f"AND OLD.idempotency_key='{route.attempt_id}' AND OLD.state='consumed' "
++                f"BEGIN SELECT RAISE(ABORT,'{tag}'); END"
++            )
++            fragment = "DELETE FROM idempotency_receipts WHERE id=?"
++        elif stage == "index_delete":
++            sql = (
++                f"CREATE TRIGGER {trigger} BEFORE DELETE ON search_status_route_index "
++                f"WHEN OLD.route_authorization_id=X'{route.route_authorization_id.bytes.hex()}' "
++                f"BEGIN SELECT RAISE(ABORT,'{tag}'); END"
++            )
++            fragment = "DELETE FROM search_status_route_index"
++        elif stage == "canonical_delete":
++            sql = (
++                f"CREATE TRIGGER {trigger} BEFORE DELETE ON runtime_settings "
++                "WHEN OLD.key="
++                f"'search.route.authorization.{route.route_authorization_id}' "
++                f"BEGIN SELECT RAISE(ABORT,'{tag}'); END"
++            )
++            fragment = "DELETE FROM runtime_settings WHERE key=?"
++        elif stage == "current_cas":
++            sql = (
++                f"CREATE TRIGGER {trigger} BEFORE UPDATE OF "
++                "route_authorization_id,phase,revision,transitioned_at "
++                "ON search_status_current "
++                f"WHEN OLD.household_id=X'{route.household_id.bytes.hex()}' "
++                "AND NEW.route_authorization_id IS NULL AND NEW.phase='closing' "
++                f"BEGIN SELECT RAISE(ABORT,'{tag}'); END"
++            )
++            fragment = "UPDATE search_status_current SET route_authorization_id=NULL"
++        else:
++            assert stage == "outbox_insert"
++            sql = (
++                f"CREATE TRIGGER {trigger} BEFORE INSERT ON runtime_settings "
++                "WHEN NEW.key LIKE 'search.route.revocation.%' "
++                f"BEGIN SELECT RAISE(ABORT,'{tag}'); END"
++            )
++            fragment = "INSERT INTO runtime_settings"
++        tx.exec_driver_sql(sql)
++        return trigger, tag, fragment
++
++    async with database.factory() as original:
++        result = await original.run_sync(install)
++        await original.commit()
++    return result
++
++
++async def _drop_owned_sql_fault(database, trigger):
++    def drop(tx):
++        tx.exec_driver_sql(f"DROP TRIGGER IF EXISTS {trigger}")
++
++    async with database.factory() as original:
++        await original.run_sync(drop)
++        await original.commit()
++
++
++@pytest.mark.parametrize(
++    "stage",
++    (
++        "provider_call_close",
++        "reservation_release",
++        "marker_delete",
++        "index_delete",
++        "canonical_delete",
++        "current_cas",
++        "outbox_insert",
++    ),
++)
++async def test_owned_route_sql_fault_rolls_back_every_destructive_stage(
++    database,
++    route_clock,
++    catalog,
++    budget_evidence,
++    monkeypatch,
++    stage,
++):
++    async with _entry_case(database, route_clock, catalog, budget_evidence, monkeypatch) as case:
++        async with database.factory() as original:
++            route, claim = await SqlSearchRouteAuthorizations().consume_for_adapter_in_uow(
++                original,
++                case.route.route_authorization_id,
++                route_clock.now(),
++            )
++            assert route == case.route
++            assert claim.route_authorization_id == case.route.route_authorization_id
++            await original.commit()
++
++        before = await _snapshot(database)
++        trigger, tag, fragment = await _install_owned_sql_fault(database, case, stage)
++        handled = []
++
++        def observe_handle_error(context):
++            if tag in str(context.original_exception):
++                handled.append(
++                    (
++                        context.statement,
++                        context.original_exception,
++                        get_ident(),
++                    )
++                )
++
++        event.listen(database.engine, "handle_error", observe_handle_error)
++        try:
++            cleanup = _request_cleanup(case)
++            await _wait_event(case.route_finished)
++            await _quiesce_producer_once(case)
++        finally:
++            event.remove(database.engine, "handle_error", observe_handle_error)
++
++        assert len(case.route_errors) == 1
++        primary = case.route_errors[0]
++        _assert_cleanup_error(case, primary)
++        assert len(handled) == 1
++        statement, original_error, worker_thread = handled[0]
++        assert type(statement) is str and fragment in statement
++        assert tag in str(original_error)
++        assert worker_thread != get_ident()
++        assert case.route_tasks == [cleanup.owner]
++
++        assert len(case.originals) == 1
++        faulted = case.originals[0]
++        outcome = faulted.transaction_outcome
++        assert outcome is not None
++        assert outcome.state == "rolled_back" and outcome.exit_complete is True
++        assert faulted.terminal_release_complete is True
++        assert faulted._sync is None and faulted._task_owner is None
++        assert not faulted._owns_lock and not faulted._owner_claimed
++        assert not database.factory._transaction_lock.locked()
++        assert database.factory._active_owner is None
++
++        attempt = case.preparations[0]
++        assert attempt.original is None and attempt.capture is None
++        assert attempt.candidate is None and attempt.ownership is None
++        assert attempt.transaction_id == outcome.transaction_id
++        assert attempt.entry_settled and attempt.bound and attempt.claimed
++        assert attempt.settlement.done()
++        assert case.slot.route_removal is None
++        assert case.slot.route_removal_ack == (attempt.token, "rolled_back")
++        assert _cursor(case.owner) == case.cursor
++        assert case.signals == []
++        assert await _snapshot(database) == before
++
++        await _drop_owned_sql_fault(database, trigger)
++
++
++@asynccontextmanager
++async def _another_real_route(
++    database,
++    route_clock,
++    catalog,
++    budget_evidence,
++    *,
++    subject_id,
++):
++    from tests.fixtures.search_status_owned import _owner
++    from tests.integration.search.test_search_status_route_writes import (
++        _adapter,
++        _changed,
++        _persist,
++        _reserved_route,
++        _seal,
++    )
++
++    with _owner(database, route_clock, catalog, budget_evidence) as owner:
++        route = _changed(await _reserved_route(database, owner), subject_id=subject_id)
++        permit = _seal(owner, route)
++        adapter, originals = _adapter(database, owner)
++        try:
++            await _persist(adapter, owner, route, permit)
++            await _assert_second_bound(database, owner, route, permit)
++            yield owner, route
++        finally:
++            for original in (*originals, *owner.originals):
++                await original.aclose()
++
++
++@asynccontextmanager
++async def _route_mutation_observer(database):
++    statements = []
++
++    def observe(connection, cursor, statement, parameters, context, executemany):
++        normalized = " ".join(statement.upper().split())
++        destructive = (
++            normalized.startswith("UPDATE PROVIDER_CALLS"),
++            normalized.startswith("UPDATE BUDGET_RESERVATIONS"),
++            normalized.startswith("DELETE FROM IDEMPOTENCY_RECEIPTS"),
++            normalized.startswith("DELETE FROM SEARCH_STATUS_ROUTE_INDEX"),
++            normalized.startswith("UPDATE SEARCH_STATUS_CURRENT"),
++            normalized.startswith("DELETE FROM RUNTIME_SETTINGS")
++            and "SEARCH.ROUTE.AUTHORIZATION." in repr(parameters).upper(),
++            normalized.startswith("INSERT INTO RUNTIME_SETTINGS")
++            and "SEARCH.ROUTE.REVOCATION." in repr(parameters).upper(),
++        )
++        if any(destructive):
++            statements.append((normalized, parameters))
++
++    event.listen(database.engine, "before_cursor_execute", observe)
++    try:
++        yield statements
++    finally:
++        event.remove(database.engine, "before_cursor_execute", observe)
++
++
++@pytest.mark.parametrize(
++    "caller",
++    ("direct_helper", "turn_lifecycle", "subject_purpose"),
++)
++async def test_unowned_indexed_route_callers_fail_closed_without_mutation(
++    database,
++    route_clock,
++    catalog,
++    budget_evidence,
++    caller,
++):
++    async with _real_route(database, route_clock, catalog, budget_evidence) as (
++        owner,
++        route,
++        adapter,
++        signals,
++    ):
++        before = await _snapshot(database)
++        cursor = _cursor(owner)
++
++        async with _route_mutation_observer(database) as writes:
++            if caller == "turn_lifecycle":
++                lifecycle = SearchRouteTurnLifecycle(
++                    uow_factory=database.factory,
++                    revocation_effects=SearchRouteRevocationEffects(SearchRouteRevocationOutbox()),
++                    clock=route_clock.now,
++                )
++                with pytest.raises(
++                    PermissionError,
++                    match="^search_route_removal_owner_required$",
++                ):
++                    await lifecycle.close_turn(turn_id=route.turn_id, reason="cancel")
++            else:
++                async with database.factory() as original:
++                    with pytest.raises(
++                        PermissionError,
++                        match="^search_route_removal_owner_required$",
++                    ):
++                        if caller == "direct_helper":
++                            await original.run_sync(
++                                lambda tx: (
++                                    release_and_delete_proven_unsent_search_routes_in_transaction(
++                                        tx,
++                                        now=route_clock.now(),
++                                        turn_id=route.turn_id,
++                                    )
++                                )
++                            )
++                        else:
++                            assert caller == "subject_purpose"
++                            await SqlSearchRouteAuthorizations().invalidate_subject_purpose_in_uow(
++                                original,
++                                route.subject_id,
++                                "web_search",
++                                route_clock.now(),
++                            )
++                    await original.rollback()
++
++        assert writes == []
++        assert await _snapshot(database) == before
++        assert _cursor(owner) == cursor
++        assert signals == []
++
++
++async def test_unowned_mixed_selected_set_rejects_before_first_financial_mutation(
++    database,
++    route_clock,
++    catalog,
++    budget_evidence,
++):
++    async with (
++        _real_route(database, route_clock, catalog, budget_evidence) as (
++            first_owner,
++            first_route,
++            adapter,
++            signals,
++        ),
++        _another_real_route(
++            database,
++            route_clock,
++            catalog,
++            budget_evidence,
++            subject_id=first_route.subject_id,
++        ) as (second_owner, second_route),
++    ):
++        consumed = min(
++            (first_route, second_route),
++            key=lambda route: str(route.route_authorization_id),
++        )
++        async with database.factory() as original:
++            route, claim = await SqlSearchRouteAuthorizations().consume_for_adapter_in_uow(
++                original,
++                consumed.route_authorization_id,
++                route_clock.now(),
++            )
++            assert route == consumed
++            assert claim.route_authorization_id == consumed.route_authorization_id
++            await original.commit()
++
++        before = await _snapshot(database)
++        cursors = (_cursor(first_owner), _cursor(second_owner))
++        async with _route_mutation_observer(database) as writes, database.factory() as original:
++            with pytest.raises(
++                PermissionError,
++                match="^search_route_removal_owner_required$",
++            ):
++                await original.run_sync(
++                    lambda tx: release_and_delete_proven_unsent_search_routes_in_transaction(
++                        tx,
++                        now=route_clock.now(),
++                        subject_id=first_route.subject_id,
++                        purpose="web_search",
++                    )
++                )
++            await original.rollback()
++
++        assert writes == []
++        assert await _snapshot(database) == before
++        assert (_cursor(first_owner), _cursor(second_owner)) == cursors
++        assert signals == []
++
++
++@pytest.mark.parametrize("corruption", ("missing_index", "incomplete_coverage"))
++async def test_unowned_route_guard_rejects_incomplete_status_proof_without_mutation(
++    database,
++    route_clock,
++    catalog,
++    budget_evidence,
++    corruption,
++):
++    async with _real_route(database, route_clock, catalog, budget_evidence) as (
++        owner,
++        route,
++        adapter,
++        signals,
++    ):
++        async with database.factory() as original:
++            if corruption == "missing_index":
++                result = await original.run_sync(
++                    lambda tx: (
++                        tx.exec_driver_sql(
++                            "DELETE FROM search_status_route_index WHERE route_authorization_id=?",
++                            (route.route_authorization_id.bytes,),
++                        ).rowcount
++                    )
++                )
++                assert result == 1
++            else:
++                result = await original.run_sync(
++                    lambda tx: (
++                        tx.exec_driver_sql(
++                            "UPDATE search_status_coverage SET state='incomplete',"
++                            "installed_route_count=NULL,installed_receipt_count=NULL "
++                            "WHERE singleton=1 AND state='complete'"
++                        ).rowcount
++                    )
++                )
++                assert result == 1
++            await original.commit()
++
++        before = await _snapshot(database)
++        cursor = _cursor(owner)
++        async with _route_mutation_observer(database) as writes, database.factory() as original:
++            with pytest.raises(
++                PermissionError,
++                match="^search_route_cleanup_integrity$",
++            ):
++                await original.run_sync(
++                    lambda tx: release_and_delete_proven_unsent_search_routes_in_transaction(
++                        tx,
++                        now=route_clock.now(),
++                        turn_id=route.turn_id,
++                    )
++                )
++            await original.rollback()
++
++        assert writes == []
++        assert await _snapshot(database) == before
++        assert _cursor(owner) == cursor
++        assert signals == []
++
++
++def _privacy_route_draft(route, index):
++    request_id = uuid4()
++    return PrivacyRouteReceiptDraft(
++        receipt_id=uuid4(),
++        request_id=request_id,
++        attempt_id=uuid4(),
++        purpose="cloud_reasoning",
++        budget_category="llm",
++        household_id=route.household_id,
++        subject_id=route.subject_id,
++        session_id=route.session_id,
++        turn_id=route.turn_id,
++        correlation_id=request_id,
++        identity_mode="verified_subject",
++        identity_confidence_band="high",
++        language_mode="en",
++        removed_categories=(f"route_test_{index}",),
++        maximum_outbound_sensitivity="household",
++        provider="openai",
++        model="gpt-5.6-sol",
++        request_commitment=Commitment(
++            algorithm="HMAC-SHA-256",
++            key_id="privacy-route-request-v1",
++            value_b64="AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=",
++        ),
++        max_input_bytes=32_000,
++        max_input_units=8_000,
++        prompt_bundle_sha256="a" * 64,
++        policy_version="policy-v1",
++        model_manifest_sha256="b" * 64,
++        store=False,
++        memory_item_count=0,
++        memory_item_types=(),
++        consent_receipt_ids=(uuid4(),),
++        redaction_receipt_id=uuid4(),
++        budget_reservation_id=route.budget_reservation_id,
++        outcome="authorized",
++        retention_actions=("provider_store_false", "local_commitments_only"),
++        expires_at=route.expires_at,
++    )
++
++
++async def test_privacy_revoke_rolls_back_real_earlier_deletes_on_indexed_route_guard(
++    database,
++    route_clock,
++    catalog,
++    budget_evidence,
++):
++    async with _real_route(database, route_clock, catalog, budget_evidence) as (
++        owner,
++        route,
++        adapter,
++        signals,
++    ):
++        repository = PrivacyRouteReceiptRepository(
++            database.factory,
++            clock=route_clock,
++            receipt_hmac_root=bytes(range(32)),
++            receipt_hmac_key_id="privacy-route-hmac-v1",
++        )
++        recorded = []
++        for index in range(2):
++            recorded.append(await repository.record_once(_privacy_route_draft(route, index)))
++        receipts = tuple(recorded)
++        legacy_keys = {f"privacy.receipt.{receipt.receipt_id}" for receipt in receipts}
++        before = await _snapshot(database)
++        cursor = _cursor(owner)
++        observed_deletes = []
++
++        def observe(connection, cursor, statement, parameters, context, executemany):
++            normalized = " ".join(statement.upper().split())
++            if normalized == "DELETE FROM RUNTIME_SETTINGS WHERE KEY=?":
++                key = parameters[0]
++                if key in legacy_keys:
++                    observed_deletes.append(key)
++
++        event.listen(database.engine, "before_cursor_execute", observe)
++        try:
++            with pytest.raises(
++                PermissionError,
++                match="^search_route_removal_owner_required$",
++            ):
++                await repository.revoke_turn(route.turn_id)
++        finally:
++            event.remove(database.engine, "before_cursor_execute", observe)
++
++        assert observed_deletes == sorted(legacy_keys)
++        assert await _snapshot(database) == before
++        assert _cursor(owner) == cursor
++        assert signals == []
++        for receipt in receipts:
++            assert await repository.load(receipt.receipt_id) == receipt
++            async with database.factory() as original:
++                assert (
++                    await repository.require_active_in_uow(
++                        original,
++                        receipt.receipt_id,
++                        route.turn_id,
++                    )
++                    == receipt
++                )
++                await original.rollback()
++
++
++async def _assert_second_bound(database, owner, route, permit):
++    assert _cursor(owner) == (
++        permit._key,
++        3,
++        "reserved",
++        False,
++        False,
++        _SourceIds(
++            reservation_id=route.budget_reservation_id,
++            route_authorization_id=route.route_authorization_id,
++        ),
++    )
++    repository, key = owner.repository, permit._key
++
++    def read(tx):
++        repository.verify_bound_route_in_uow(
++            tx,
++            key=key,
++            resulting_revision=3,
++            route_authorization_id=route.route_authorization_id,
++            budget_reservation_id=route.budget_reservation_id,
++            issued_at=route.issued_at,
++        )
++        source = tx.exec_driver_sql(
++            "SELECT value_json,version,updated_at FROM runtime_settings WHERE key=?",
++            (SqlSearchRouteAuthorizations._key(route.route_authorization_id),),
++        ).one()
++        assert tuple(source) == (canonical_bytes(route).decode(), 1, utc_storage(route.issued_at))
++        current = (
++            tx.exec_driver_sql(
++                "SELECT * FROM search_status_current WHERE household_id=?",
++                (route.household_id.bytes,),
++            )
++            .mappings()
++            .one()
++        )
++        index = (
++            tx.exec_driver_sql(
++                "SELECT * FROM search_status_route_index WHERE route_authorization_id=?",
++                (route.route_authorization_id.bytes,),
++            )
++            .mappings()
++            .one()
++        )
++        for column in (
++            "household_id",
++            "operation_id",
++            "admission_sequence",
++            "turn_id",
++            "revision",
++            "phase",
++            "validation_entered",
++            "reservation_id",
++            "route_authorization_id",
++        ):
++            assert current[column] == index[column]
++        assert current["household_id"] == route.household_id.bytes
++        assert current["turn_id"] == route.turn_id.bytes
++        assert current["context_session_id"] == route.session_id.bytes
++        assert current["reservation_id"] == route.budget_reservation_id.bytes
++        assert current["route_authorization_id"] == route.route_authorization_id.bytes
++        assert (
++            current["revision"],
++            current["phase"],
++            current["validation_entered"],
++            current["cleanup_complete"],
++        ) == (3, "reserved", 0, 0)
++        assert index["ordering_kind"] == "admission_sequence"
++        assert index["issued_at"] == utc_storage(route.issued_at)
++        selected = repository.select_in_uow(tx, household_id=route.household_id)
++        assert selected.operation_key == key and selected.revision == 3
++
++    async with database.factory() as original:
++        await original.run_sync(read)
+--- before/tests/integration/search/test_search_owned_route_capture_authority.py
++++ after/tests/integration/search/test_search_owned_route_capture_authority.py
+@@ -0,0 +1,629 @@
++from __future__ import annotations
++
++import asyncio
++from contextlib import contextmanager
++from copy import copy
++from dataclasses import replace
++from uuid import uuid4
++
++import pytest
++from sqlalchemy import event
++from tuntun_core.adapters.sqlcipher.search_status_repository import SqlSearchStatusRepository
++from tuntun_core.adapters.sqlcipher.unit_of_work import UnitOfWork
++from tuntun_core.services.search import status_writes
++from tuntun_core.services.search.route_authorization import SqlSearchRouteAuthorizations
++from tuntun_core.services.search.status_writes import _SearchStatusBridge, _WorkerFacet
++
++from tests.fixtures.search_status_owned import _cursor
++from tests.integration.search.test_search_owned_route_entry_faults import (
++    _entry_case,
++    _quiesce_producer_once,
++    _request_cleanup,
++    _wait_event,
++)
++from tests.integration.search.test_search_status_budget_writes import (
++    _snapshot,
++    _snapshot_in_uow,
++    alternate_database,
++    database,
++    route_clock,
++)
++
++pytest_plugins = ("tests.fixtures.budget",)
++pytestmark = pytest.mark.asyncio
++__all__ = ["database", "alternate_database", "route_clock"]
++
++
++@contextmanager
++def _trace_sql(db):
++    assert type(db) is UnitOfWork and db.connection is not None
++    connection = db.connection
++    statements = []
++
++    def observed(conn, cursor, statement, parameters, context, executemany):
++        assert conn is connection
++        statements.append(statement)
++
++    event.listen(connection, "before_cursor_execute", observed)
++    try:
++        yield statements
++    finally:
++        event.remove(connection, "before_cursor_execute", observed)
++
++
++def _writes(statements):
++    verbs = {"INSERT", "UPDATE", "DELETE", "REPLACE", "CREATE", "DROP", "ALTER"}
++    return [sql for sql in statements if sql.lstrip().split(None, 1)[0].upper() in verbs]
++
++
++def _attempt_in_worker(case, db):
++    attempt = case.slot.route_removal
++    assert attempt is not None and case.cleanup is not None
++    assert attempt.owner is case.cleanup.owner
++    assert attempt.original is case.originals[-1]
++    assert attempt.entry_settled and attempt.bound
++    outcome = db.transaction_outcome
++    assert outcome is not None and outcome.state == "active" and not outcome.exit_complete
++    assert attempt.transaction_id == outcome.transaction_id
++    assert not case.originals[-1].terminal_release_complete
++    assert not case.owner.handoff.status._lock.locked()
++    return attempt
++
++
++async def _finish_rejection(case, database, before, cursor, signals, *, originals=1):
++    await _wait_event(case.route_finished)
++    await _quiesce_producer_once(case)
++    cleanup = case.cleanup
++    assert cleanup is not None and cleanup.owner is not None
++    assert cleanup.owner.done() and not cleanup.owner.cancelled()
++    assert cleanup.settlement.done()
++    result = cleanup.settlement.result()
++    assert result is cleanup.owner.result()
++    assert len(case.route_errors) == 1 and result.error is case.route_errors[0]
++    primary = case.route_errors[0]
++    assert isinstance(primary, PermissionError)
++    assert case.route_tasks == [cleanup.owner]
++    assert len(case.originals) == len(case.factory_tasks) == originals
++    assert case.factory_tasks == [cleanup.owner] * originals
++    assert getattr(case.body_primary, "__notes__", ()) == [
++        f"additional search cleanup failure: {type(primary).__name__}"
++    ]
++    for original in case.originals:
++        assert original.terminal_release_complete is True
++    original = case.originals[-1]
++    outcome = original.transaction_outcome
++    assert outcome is not None and outcome.state == "rolled_back" and outcome.exit_complete
++    attempt = case.preparations[-1]
++    assert attempt.settlement.done() and attempt.original is None
++    assert attempt.capture is None and attempt.candidate is None
++    assert case.slot.route_removal is None
++    assert case.slot.route_removal_ack == (attempt.token, "rolled_back")
++    assert case.slot.acknowledged_cause_generation == cleanup.acknowledged_cause_generation == 0
++    assert cleanup.applied_scopes == set()
++    assert case.slot.finish_permit is None and not case.slot.retired
++    assert case.owner.record.lease is None and case.owner.record.cleanup is None
++    assert _cursor(case.owner) == cursor
++    assert case.signals == signals and case.network_calls == []
++    assert await _snapshot(database) == before
++    return primary
++
++
++@pytest.mark.parametrize("empty", [False, True], ids=["route", "checked-empty-target"])
++async def test_owned_route_wrong_repository_bridge_rejects_before_capture_sql(
++    database, route_clock, catalog, budget_evidence, monkeypatch, empty
++):
++    async with _entry_case(database, route_clock, catalog, budget_evidence, monkeypatch) as case:
++        baseline = {
++            "sql": await _snapshot(database),
++            "cursor": _cursor(case.owner),
++            "signals": list(case.signals),
++        }
++        other = _SearchStatusBridge(process_epoch=uuid4(), clock=route_clock)
++        foreign = SqlSearchStatusRepository(
++            budget_evidence=budget_evidence, clock=route_clock, status=other._worker_facet()
++        )
++        foreign_capture = foreign.capture_route_removal_in_uow
++        probes = []
++
++        def capture(db, *, preparation):
++            attempt = _attempt_in_worker(case, db)
++            assert attempt.token is preparation and not attempt.capture_started
++            assert (attempt.cursor.sources.route_authorization_id is None) is empty
++            with _trace_sql(db) as statements:
++                try:
++                    foreign_capture(db, preparation=preparation)
++                finally:
++                    assert statements == []
++                    assert not attempt.capture_started and not attempt.capture_stored
++                    assert not attempt.claimed and attempt.candidate is None
++                    probes.append("foreign bridge rejected before SQL")
++
++        observed_route = case.lifecycle.close_owned_turn
++
++        async def empty_then_foreign(*, handoff, record, cleanup, reason):
++            assert asyncio.current_task() is cleanup.owner
++            # This is a real complete removal, not a fabricated empty cursor.
++            await case.owned_close(handoff=handoff, record=record, cleanup=cleanup, reason=reason)
++            assert len(case.originals) == 1
++            first = case.originals[0]
++            assert first.terminal_release_complete
++            assert first.transaction_outcome.state == "committed"
++            assert first.transaction_outcome.exit_complete
++            assert _cursor(case.owner)[1:3] == (4, "closing")
++            assert _cursor(case.owner)[5].route_authorization_id is None
++            assert cleanup.applied_scopes == set() and cleanup.acknowledged_cause_generation == 0
++
++            def prove_empty(db):
++                selected = case.owner.repository.select_in_uow(
++                    db, household_id=case.route.household_id
++                )
++                assert selected is not None and selected.revision == 4
++                assert selected.route_authorization_id is None and selected.phase == "closing"
++
++            async with database.factory() as read:
++                await read.run_sync(prove_empty)
++            baseline.update(
++                sql=await _snapshot(database),
++                cursor=_cursor(case.owner),
++                signals=list(case.signals),
++            )
++            handoff._status_repository = foreign
++            await observed_route(handoff=handoff, record=record, cleanup=cleanup, reason=reason)
++
++        with monkeypatch.context() as patch:
++            patch.setattr(foreign, "capture_route_removal_in_uow", capture)
++            if empty:
++                patch.setattr(case.lifecycle, "close_owned_turn", empty_then_foreign)
++            else:
++                patch.setattr(case.owner.handoff, "_status_repository", foreign)
++            _request_cleanup(case)
++            await _wait_event(case.route_finished)
++            await _finish_rejection(
++                case,
++                database,
++                baseline["sql"],
++                baseline["cursor"],
++                baseline["signals"],
++                originals=2 if empty else 1,
++            )
++        assert probes == ["foreign bridge rejected before SQL"]
++
++
++@pytest.mark.parametrize("token_kind", ["wrong", "copied"])
++async def test_owned_route_wrong_or_copied_token_rejects_before_capture_sql(
++    database, route_clock, catalog, budget_evidence, monkeypatch, token_kind
++):
++    async with _entry_case(database, route_clock, catalog, budget_evidence, monkeypatch) as case:
++        before = await _snapshot(database)
++        real_capture = case.owner.repository.capture_route_removal_in_uow
++        probes = []
++
++        def capture(db, *, preparation):
++            attempt = _attempt_in_worker(case, db)
++            assert attempt.token is preparation
++            invalid = object() if token_kind == "wrong" else copy(preparation)
++            assert invalid is not preparation
++            with _trace_sql(db) as statements:
++                try:
++                    real_capture(db, preparation=invalid)
++                finally:
++                    assert statements == [] and not attempt.capture_started
++                    assert not attempt.capture_stored and not attempt.claimed
++                    probes.append(token_kind)
++
++        with monkeypatch.context() as patch:
++            patch.setattr(case.owner.repository, "capture_route_removal_in_uow", capture)
++            _request_cleanup(case)
++            await _finish_rejection(case, database, before, case.cursor, [])
++        assert probes == [token_kind]
++
++
++async def test_owned_route_binding_rejects_a_different_genuine_original(
++    database, route_clock, catalog, budget_evidence, monkeypatch
++):
++    async with _entry_case(database, route_clock, catalog, budget_evidence, monkeypatch) as case:
++        before = await _snapshot(database)
++        wrong = case.owner.originals[0]
++        assert wrong.terminal_release_complete and wrong.transaction_outcome.exit_complete
++        bind = case.owner.handoff._status_bind_route_original
++        probes = []
++
++        def wrong_bind(record, cleanup, token, original):
++            assert asyncio.current_task() is cleanup.owner
++            attempt = case.slot.route_removal
++            assert attempt.original is original is case.originals[-1]
++            assert wrong is not original
++            assert original.transaction_outcome.state == "active"
++            assert (
++                original.transaction_outcome.transaction_id
++                != wrong.transaction_outcome.transaction_id
++            )
++            try:
++                bind(record, cleanup, token, wrong)
++            finally:
++                assert attempt.original is original and not attempt.bound
++                assert not attempt.capture_started and not attempt.claimed
++                probes.append("wrong original")
++
++        with monkeypatch.context() as patch:
++            patch.setattr(case.owner.handoff, "_status_bind_route_original", wrong_bind)
++            _request_cleanup(case)
++            await _finish_rejection(case, database, before, case.cursor, [])
++        assert probes == ["wrong original"]
++        assert case.preparations[-1].entry_settled and not case.preparations[-1].bound
++
++
++async def test_owned_route_worker_rejects_a_different_real_active_transaction(
++    database, alternate_database, route_clock, catalog, budget_evidence, monkeypatch
++):
++    async with _entry_case(database, route_clock, catalog, budget_evidence, monkeypatch) as case:
++        before, other_before = await _snapshot(database), await _snapshot(alternate_database)
++        real_capture = case.owner.repository.capture_route_removal_in_uow
++        probes = []
++
++        def capture(db, *, preparation):
++            attempt = _attempt_in_worker(case, db)
++            foreign = UnitOfWork(alternate_database.engine)
++            try:
++                with foreign:
++                    observed = foreign.transaction_outcome
++                    assert observed is not None and observed.state == "active"
++                    assert observed.transaction_id != attempt.transaction_id
++                    with _trace_sql(foreign) as statements:
++                        try:
++                            real_capture(foreign, preparation=preparation)
++                        finally:
++                            assert statements == [] and not attempt.capture_started
++                            probes.append("different active transaction")
++            finally:
++                assert foreign.transaction_outcome.state == "rolled_back"
++                assert foreign.closed
++                assert foreign.connection is not None and foreign.connection.closed
++
++        with monkeypatch.context() as patch:
++            patch.setattr(case.owner.repository, "capture_route_removal_in_uow", capture)
++            _request_cleanup(case)
++            await _finish_rejection(case, database, before, case.cursor, [])
++        assert probes == ["different active transaction"]
++        assert await _snapshot(alternate_database) == other_before
++
++
++@pytest.mark.parametrize("boundary", ["capture", "store", "claim"])
++async def test_owned_route_capture_store_and_claim_are_one_shot(
++    database, route_clock, catalog, budget_evidence, monkeypatch, boundary
++):
++    async with _entry_case(database, route_clock, catalog, budget_evidence, monkeypatch) as case:
++        before = await _snapshot(database)
++        real_capture = case.owner.repository.capture_route_removal_in_uow
++        real_store = _WorkerFacet._record_route_capture
++        real_claim = _WorkerFacet.claim_route_removal
++        firsts = []
++
++        def duplicate_capture(db, *, preparation):
++            assert real_capture(db, preparation=preparation) is None
++            attempt = _attempt_in_worker(case, db)
++            retained = attempt.capture
++            assert attempt.capture_started and attempt.capture_stored and retained is not None
++            firsts.append("capture")
++            with _trace_sql(db) as statements:
++                try:
++                    real_capture(db, preparation=preparation)
++                finally:
++                    assert statements == [] and attempt.capture is retained
++                    assert not attempt.claimed and attempt.candidate is None
++
++        def duplicate_store(facet, preparation, db, *, capture):
++            if facet is not case.owner.status:
++                return real_store(facet, preparation, db, capture=capture)
++            assert real_store(facet, preparation, db, capture=capture) is None
++            attempt = _attempt_in_worker(case, db)
++            assert attempt.capture is capture and attempt.capture_stored
++            firsts.append("store")
++            with _trace_sql(db) as statements:
++                try:
++                    real_store(facet, preparation, db, capture=capture)
++                finally:
++                    assert statements == [] and attempt.capture is capture
++                    assert not attempt.claimed and attempt.candidate is None
++
++        def duplicate_claim(facet, ownership, db, *, observed_capture):
++            if facet is not case.owner.status:
++                return real_claim(facet, ownership, db, observed_capture=observed_capture)
++            attempt = _attempt_in_worker(case, db)
++            assert attempt.sealed and attempt.ownership is ownership and not attempt.claimed
++            # observed_capture came from the real writer's complete reopening.
++            assert observed_capture == attempt.capture
++            assert real_claim(facet, ownership, db, observed_capture=observed_capture) is None
++            assert attempt.claimed and attempt.candidate is None
++            firsts.append("claim")
++            with _trace_sql(db) as statements:
++                try:
++                    real_claim(facet, ownership, db, observed_capture=observed_capture)
++                finally:
++                    assert statements == [] and attempt.claimed and attempt.candidate is None
++
++        with monkeypatch.context() as patch:
++            if boundary == "capture":
++                patch.setattr(
++                    case.owner.repository, "capture_route_removal_in_uow", duplicate_capture
++                )
++            elif boundary == "store":
++                patch.setattr(_WorkerFacet, "_record_route_capture", duplicate_store)
++            else:
++                patch.setattr(_WorkerFacet, "claim_route_removal", duplicate_claim)
++            _request_cleanup(case)
++            await _finish_rejection(case, database, before, case.cursor, [])
++        assert firsts == [boundary]
++
++
++async def test_owned_route_equal_replacement_fence_is_not_the_minted_fence(
++    database, route_clock, catalog, budget_evidence, monkeypatch
++):
++    async with _entry_case(database, route_clock, catalog, budget_evidence, monkeypatch) as case:
++        before = await _snapshot(database)
++        real_remove = case.owner.repository.remove_route_source_in_uow
++        probes = []
++
++        def remove(db, *, ownership):
++            attempt = _attempt_in_worker(case, db)
++            assert attempt.sealed and attempt.ownership is ownership
++            minted = ownership._source_fence
++            assert minted is not None and attempt.source_fence is minted
++            equal_replacement = replace(minted)
++            assert equal_replacement == minted and equal_replacement is not minted
++            # Deliberate negative tampering, not a way to mint positive authority.
++            object.__setattr__(ownership, "_source_fence", equal_replacement)
++            try:
++                with _trace_sql(db) as statements:
++                    try:
++                        real_remove(db, ownership=ownership)
++                    finally:
++                        assert statements == [] and not attempt.claimed
++                        assert attempt.candidate is None and attempt.source_fence is minted
++                        probes.append("same permit, different equal fence")
++            finally:
++                object.__setattr__(ownership, "_source_fence", minted)
++
++        with monkeypatch.context() as patch:
++            patch.setattr(case.owner.repository, "remove_route_source_in_uow", remove)
++            _request_cleanup(case)
++            await _finish_rejection(case, database, before, case.cursor, [])
++        assert probes == ["same permit, different equal fence"]
++
++
++def _replace_path(value, path, replacement):
++    if not path:
++        return replacement
++    assert type(value) is tuple
++    index, *rest = path
++    return value[:index] + (_replace_path(value[index], rest, replacement),) + value[index + 1 :]
++
++
++@pytest.mark.parametrize("boundary", ["store", "claim"])
++@pytest.mark.parametrize(
++    "bad_kind", ["object", "bytes-subclass", "tuple-subclass", "list", "sql-row", "bool-revision"]
++)
++async def test_owned_route_nested_nonprimitive_capture_rejects_outside_lock(
++    database, route_clock, catalog, budget_evidence, monkeypatch, boundary, bad_kind
++):
++    async with _entry_case(database, route_clock, catalog, budget_evidence, monkeypatch) as case:
++        before = await _snapshot(database)
++        real_store, real_claim = (
++            _WorkerFacet._record_route_capture,
++            _WorkerFacet.claim_route_removal,
++        )
++        validate = status_writes._route_capture_values
++        comparisons, validation_locks, injected = [], [], []
++
++        def explosive_eq(self, other):
++            comparisons.append(case.owner.handoff.status._lock.locked())
++            raise AssertionError("a foreign capture leaf must never be compared")
++
++        class Foreign:
++            __eq__ = explosive_eq
++
++        class ForeignBytes(bytes):
++            __eq__ = explosive_eq
++
++        class ForeignTuple(tuple):
++            __eq__ = explosive_eq
++
++        def validate_outside_lock(value):
++            locked = case.owner.handoff.status._lock.locked()
++            validation_locks.append(locked)
++            assert not locked
++            return validate(value)
++
++        def malformed(db, capture):
++            assert type(capture) is tuple and capture[0] == "unsent"
++            assert type(capture[6][7]) is tuple and type(capture[6][7][0]) is bytes
++            path = (6, 7, 0)
++            if bad_kind == "object":
++                bad = Foreign()
++            elif bad_kind == "bytes-subclass":
++                bad = ForeignBytes(capture[6][7][0])
++            elif bad_kind == "tuple-subclass":
++                path, bad = (6, 7), ForeignTuple(capture[6][7])
++            elif bad_kind == "list":
++                bad = [capture[6][7][0]]
++            elif bad_kind == "sql-row":
++                bad = db.exec_driver_sql("SELECT 1").one()
++            else:
++                path, bad = (5, 5), True
++            injected.append((boundary, bad_kind))
++            return _replace_path(capture, path, bad)
++
++        def store(facet, preparation, db, *, capture):
++            if facet is not case.owner.status:
++                return real_store(facet, preparation, db, capture=capture)
++            attempt = _attempt_in_worker(case, db)
++            assert attempt.capture_started and not attempt.capture_stored
++            bad = malformed(db, capture)
++            try:
++                real_store(facet, preparation, db, capture=bad)
++            finally:
++                assert not attempt.capture_stored and attempt.capture is None
++                assert not attempt.claimed and comparisons == []
++
++        def claim(facet, ownership, db, *, observed_capture):
++            if facet is not case.owner.status:
++                return real_claim(facet, ownership, db, observed_capture=observed_capture)
++            attempt = _attempt_in_worker(case, db)
++            assert attempt.capture_stored and attempt.sealed and not attempt.claimed
++            retained = attempt.capture
++            bad = malformed(db, observed_capture)
++            try:
++                real_claim(facet, ownership, db, observed_capture=bad)
++            finally:
++                assert not attempt.claimed and attempt.capture is retained
++                assert attempt.candidate is None and comparisons == []
++
++        with monkeypatch.context() as patch:
++            patch.setattr(status_writes, "_route_capture_values", validate_outside_lock)
++            if boundary == "store":
++                patch.setattr(_WorkerFacet, "_record_route_capture", store)
++            else:
++                patch.setattr(_WorkerFacet, "claim_route_removal", claim)
++            _request_cleanup(case)
++            await _finish_rejection(case, database, before, case.cursor, [])
++        assert injected == [(boundary, bad_kind)]
++        assert validation_locks and not any(validation_locks) and comparisons == []
++
++
++def _drift(db, case, kind):
++    route = case.route
++    household, route_id = route.household_id.bytes, route.route_authorization_id.bytes
++    key = SqlSearchRouteAuthorizations._key(route.route_authorization_id)
++
++    def write(sql, parameters):
++        assert db.exec_driver_sql(sql, parameters).rowcount == 1
++
++    if kind == "watermark":
++        # Still a valid current proof; only complete retained-capture equality rejects it.
++        write(
++            "UPDATE search_status_household SET last_sequence=last_sequence+1 WHERE household_id=?",
++            (household,),
++        )
++    elif kind == "revision":
++        write(
++            "UPDATE search_status_current SET revision=revision+1 WHERE household_id=?",
++            (household,),
++        )
++        write(
++            "UPDATE search_status_route_index SET revision=revision+1 "
++            "WHERE route_authorization_id=?",
++            (route_id,),
++        )
++    elif kind == "missing-source":
++        write("DELETE FROM runtime_settings WHERE key=?", (key,))
++    elif kind == "missing-index":
++        write("DELETE FROM search_status_route_index WHERE route_authorization_id=?", (route_id,))
++    elif kind == "source-bytes":
++        write("UPDATE runtime_settings SET value_json=value_json||' ' WHERE key=?", (key,))
++    elif kind == "extra-source":
++        write(
++            "INSERT INTO runtime_settings(key,value_json,version,updated_at) "
++            "SELECT ?,value_json,version,updated_at FROM runtime_settings WHERE key=?",
++            (SqlSearchRouteAuthorizations._key(uuid4()), key),
++        )
++    elif kind == "extra-index":
++        # Negative extra legacy target; do not pretend it is authentic finance authority.
++        write(
++            "INSERT INTO search_status_route_index "
++            "(route_authorization_id,household_id,turn_id,reservation_id,issued_at,receipt_id,"
++            "ordering_kind,operation_id,admission_sequence,revision,phase,validation_entered) "
++            "SELECT ?,household_id,turn_id,?,issued_at,NULL,'legacy_issue_time',"
++            "NULL,NULL,0,NULL,NULL "
++            "FROM search_status_route_index WHERE route_authorization_id=?",
++            (uuid4().bytes, uuid4().bytes, route_id),
++        )
++    elif kind == "current-operation":
++        changed = uuid4().bytes
++        write(
++            "UPDATE search_status_current SET operation_id=? WHERE household_id=?",
++            (changed, household),
++        )
++        write(
++            "UPDATE search_status_household SET current_operation_id=? WHERE household_id=?",
++            (changed, household),
++        )
++        write(
++            "UPDATE search_status_route_index SET operation_id=? WHERE route_authorization_id=?",
++            (changed, route_id),
++        )
++    elif kind == "historical-index":
++        write(
++            "UPDATE search_status_route_index SET ordering_kind='legacy_issue_time',"
++            "operation_id=NULL,admission_sequence=NULL,revision=0,phase=NULL,"
++            "validation_entered=NULL "
++            "WHERE route_authorization_id=?",
++            (route_id,),
++        )
++    else:
++        raise AssertionError(kind)
++
++
++@pytest.mark.parametrize(
++    "kind",
++    [
++        "watermark",
++        "revision",
++        "missing-source",
++        "missing-index",
++        "source-bytes",
++        "extra-source",
++        "extra-index",
++        "current-operation",
++        "historical-index",
++    ],
++)
++async def test_owned_route_reopens_whole_target_set_before_first_write(
++    database, route_clock, catalog, budget_evidence, monkeypatch, kind
++):
++    async with _entry_case(database, route_clock, catalog, budget_evidence, monkeypatch) as case:
++        before = await _snapshot(database)
++        real_remove, real_claim = (
++            case.owner.repository.remove_route_source_in_uow,
++            _WorkerFacet.claim_route_removal,
++        )
++        probes, compared = [], []
++
++        def claim(facet, ownership, db, *, observed_capture):
++            if facet is case.owner.status:
++                attempt = _attempt_in_worker(case, db)
++                assert not attempt.claimed and attempt.capture is not None
++                compared.append((kind, observed_capture != attempt.capture))
++            return real_claim(facet, ownership, db, observed_capture=observed_capture)
++
++        def remove(db, *, ownership):
++            attempt = _attempt_in_worker(case, db)
++            assert attempt.capture_stored and attempt.sealed and attempt.ownership is ownership
++            assert not attempt.claimed and attempt.candidate is None
++            captured = attempt.capture
++            pristine = _snapshot_in_uow(db)
++            _drift(db, case, kind)
++            drifted = _snapshot_in_uow(db)
++            assert drifted != pristine
++            with _trace_sql(db) as statements:
++                try:
++                    real_remove(db, ownership=ownership)
++                finally:
++                    assert statements and not _writes(statements)
++                    assert not attempt.claimed and attempt.candidate is None
++                    assert attempt.capture is captured
++                    probes.append(kind)
++            # Normal return is forbidden: the error must escape this callback
++            # and force native original rollback of the injected SQL too.
++            raise AssertionError("reobserved drift was accepted")
++
++        with monkeypatch.context() as patch:
++            patch.setattr(case.owner.repository, "remove_route_source_in_uow", remove)
++            patch.setattr(_WorkerFacet, "claim_route_removal", claim)
++            _request_cleanup(case)
++            await _finish_rejection(case, database, before, case.cursor, [])
++        assert probes == [kind]
++        if kind == "watermark":
++            # This proof was valid enough to reach the genuine atomic deep comparison.
++            assert compared == [("watermark", True)]
++        else:
++            assert not compared or compared == [(kind, True)]
+--- before/tests/integration/search/test_search_owned_route_preservation.py
++++ after/tests/integration/search/test_search_owned_route_preservation.py
+@@ -0,0 +1,431 @@
++"""Authentic settled and receipt-bound current route preservation."""
++
++from __future__ import annotations
++
++import asyncio
++from types import SimpleNamespace
++from uuid import UUID
++
++import pytest
++from tuntun_core.adapters.sqlcipher.async_unit_of_work import AsyncUnitOfWork
++from tuntun_core.services.search.receipts import (
++    ControlledSearchReceiptStore,
++    verify_persisted_search_receipt_in_uow,
++    verify_search_accounting_in_uow,
++)
++from tuntun_core.services.search.route_authorization import (
++    SearchRouteRevocationEffects,
++    SearchRouteRevocationOutbox,
++    SearchRouteTurnLifecycle,
++    SqlSearchRouteAuthorizations,
++)
++from tuntun_core.services.search.source_gate import SourceGate
++from tuntun_core.services.search.two_pass import TwoPassSearchOrchestrator
++from tuntun_core.services.search.workflow import InMemoryCitationRegistryManager
++from tuntun_core.workflows.conversation import ControlledSearchPlannedBranch
++
++from tests.fixtures.search_answer_path import _provider_context, answer_fixture
++from tests.fixtures.search_status_owned import _cursor
++from tests.integration.search.test_openai_search_adapter import provider_response
++from tests.integration.search.test_search_route_persistence import (
++    _cleanup_completion_state,
++)
++from tests.integration.search.test_search_status_answer_path import _ReceiptFactory
++from tests.integration.search.test_search_status_budget_writes import (
++    _snapshot,
++    database,
++    route_clock,
++)
++
++pytest_plugins = ("tests.fixtures.budget",)
++pytestmark = pytest.mark.asyncio
++__all__ = ["database", "route_clock"]
++
++
++class _PreservationBoundary(RuntimeError):
++    pass
++
++
++def _assert_native_release(original):
++    assert type(original) is AsyncUnitOfWork
++    outcome = original.transaction_outcome
++    assert outcome is not None
++    assert type(outcome.transaction_id) is UUID and outcome.transaction_id.int != 0
++    assert outcome.state == "committed" and outcome.exit_complete is True
++    assert original.terminal_release_complete is True
++    assert original._task_owner is None and original._sync is None
++    assert not original._owns_lock and not original._owner_claimed
++    return outcome.transaction_id
++
++
++async def _assert_strict_preserved_graph(case):
++    f, route = case.fixture, case.route
++    cursor = case.cursor
++    sources = cursor.sources
++    assert route.session_id == f.admission.context_session_id
++    assert route.session_id == case.record.status.start._context_session_id
++
++    def read(db):
++        accounting = verify_search_accounting_in_uow(
++            db,
++            reservation_id=route.budget_reservation_id,
++            household_id=route.household_id,
++            turn_id=route.turn_id,
++            route=route,
++            budget_evidence=f.evidence,
++            now=f.clock.now(),
++        )
++        assert (
++            accounting.reservation_state,
++            accounting.transport_phase,
++            accounting.provider_call_outcome,
++        ) == ("settled", "finished", "succeeded")
++        assert accounting.settled_at is not None
++        assert accounting.charged_micros_sgd is not None
++        assert accounting.provider_call_id is not None
++        assert accounting.cost_ledger_id is not None
++        assert accounting.provider_call_id == sources.provider_call_id
++        assert accounting.cost_ledger_id == sources.cost_ledger_id
++        receipt = verify_persisted_search_receipt_in_uow(
++            db, route=route, budget_evidence=f.evidence, now=f.clock.now()
++        )
++        if case.phase == "validating":
++            assert receipt is None and sources.receipt_id is None
++            assert case.receipts == []
++        else:
++            assert receipt is not None and len(case.receipts) == 1
++            assert receipt.receipt_id == sources.receipt_id
++            assert receipt.receipt_id == case.receipts[0].receipt_id
++            expected = (
++                "answered_with_citations"
++                if case.phase == "answered"
++                else "no_accepted_public_sources"
++            )
++            assert receipt.outcome == case.receipts[0].decision_code == expected
++            assert receipt.route_authorization_id == route.route_authorization_id
++            assert receipt.provider_call_id == accounting.provider_call_id
++            assert receipt.cost_ledger_id == accounting.cost_ledger_id
++
++        selected = f.repository.select_in_uow(db, household_id=route.household_id)
++        assert selected is not None
++        assert selected.operation_key == cursor.key
++        assert (selected.revision, selected.phase, selected.validation_entered) == (
++            case.revision,
++            case.phase,
++            True,
++        )
++        assert selected.turn_id == route.turn_id
++        assert selected.route_authorization_id == route.route_authorization_id
++        assert selected.reservation_id == route.budget_reservation_id
++        assert selected.provider_call_id == sources.provider_call_id
++        assert selected.cost_ledger_id == sources.cost_ledger_id
++        assert selected.search_receipt_id == sources.receipt_id
++        assert selected.decision_audit_receipt_id is None
++
++        current = db.exec_driver_sql(
++            "SELECT context_session_id,revision,phase,validation_entered,"
++            "cleanup_complete,receipt_id FROM search_status_current "
++            "WHERE household_id=?",
++            (route.household_id.bytes,),
++        ).one()
++        expected_session = route.session_id.bytes if case.phase == "validating" else None
++        expected_receipt = None if sources.receipt_id is None else sources.receipt_id.bytes
++        assert tuple(current) == (
++            expected_session,
++            case.revision,
++            case.phase,
++            1,
++            0,
++            expected_receipt,
++        )
++        index = db.exec_driver_sql(
++            "SELECT operation_id,admission_sequence,revision,phase,"
++            "validation_entered,receipt_id FROM search_status_route_index "
++            "WHERE household_id=? AND route_authorization_id=?",
++            (route.household_id.bytes, route.route_authorization_id.bytes),
++        ).one()
++        assert tuple(index) == (
++            cursor.key.operation_id.bytes,
++            cursor.key.admission_sequence,
++            case.revision,
++            case.phase,
++            1,
++            expected_receipt,
++        )
++
++    async with f.database.factory() as original:
++        stored_route = await SqlSearchRouteAuthorizations().require_issued_in_uow(
++            original, route.route_authorization_id
++        )
++        assert stored_route == route
++        assert stored_route.session_id == f.admission.context_session_id
++        await original.run_sync(read)
++        await original.rollback()
++
++
++async def _assert_only_reconciliation_added(case):
++    async with case.fixture.database.factory() as original:
++        events = await SearchRouteRevocationOutbox().pending_in_uow(original)
++        await original.rollback()
++    assert len(events) == 1
++    event = events[0]
++    assert event.subject_id == case.route.subject_id
++    assert event.purpose == "web_search"
++    assert event.revoked_route_authorization_ids == ()
++    assert event.occurred_at == case.fixture.clock.now()
++    outbox_key = SearchRouteRevocationOutbox._key(event.event_id)
++    after = dict(await _snapshot(case.fixture.database))
++    assert all(row[0] != outbox_key for row in case.before["runtime_settings"])
++    added = tuple(row for row in after["runtime_settings"] if row[0] == outbox_key)
++    assert len(added) == 1
++    after["runtime_settings"] = tuple(
++        row for row in after["runtime_settings"] if row[0] != outbox_key
++    )
++    assert after == case.before
++    assert case.signals == ["search_route_revocation"]
++
++
++async def _arm_and_stop(case, monkeypatch):
++    f, record = case.fixture, case.record
++    handoff, slot = f.workflow._handoff, record.status
++    assert slot is not None and slot.cursor is not None
++    assert not case.armed and not record.closing
++    assert record.cleanup is None and record.lease is not None
++    assert record.producer_quiescent is not None and not record.producer_quiescent.done()
++    assert slot.attempt is None and slot.acknowledgment == "committed"
++    assert slot.route_removal is None
++    assert not slot.finish_attempted and slot.finish_permit is None and not slot.retired
++    assert (slot.cursor.revision, slot.cursor.phase, slot.cursor.validation_entered) == (
++        case.revision,
++        case.phase,
++        True,
++    )
++    assert not slot.cursor.cleanup_complete
++    case.cursor = slot.cursor
++    case.cursor_value = _cursor(case.owner)
++    await _assert_strict_preserved_graph(case)
++    async with f.database.factory() as original:
++        assert await SearchRouteRevocationOutbox().pending_in_uow(original) == ()
++        await original.rollback()
++    case.before = dict(await _snapshot(f.database))
++
++    def forbidden_legacy_factory():
++        raise AssertionError("owned cleanup must use its handoff native factory")
++
++    lifecycle = SearchRouteTurnLifecycle(
++        uow_factory=forbidden_legacy_factory,
++        revocation_effects=SearchRouteRevocationEffects(SearchRouteRevocationOutbox()),
++        clock=f.clock.now,
++    )
++    real_close = lifecycle.close_owned_turn
++    native_factory = handoff._uow_factory
++    real_ack = handoff._status_ack_route_original
++
++    class NoNetwork:
++        async def resolve(self, hostname, port):
++            case.network_calls.append("resolve")
++            raise AssertionError("preservation cleanup must not resolve sources")
++
++        async def head(self, *args, **kwargs):
++            case.network_calls.append("head")
++            raise AssertionError("preservation cleanup must not send requests")
++
++    network = NoNetwork()
++    handoff.citations = InMemoryCitationRegistryManager(
++        source_gate=SourceGate(network), head_transport=network, clock=f.clock
++    )
++    handoff.routes = lifecycle
++
++    def observe_factory():
++        cleanup = record.cleanup
++        assert cleanup is case.cleanup and asyncio.current_task() is cleanup.owner
++        attempt = slot.route_removal
++        assert attempt is not None and attempt.original is None
++        assert attempt.owner is cleanup.owner
++        original = native_factory()
++        assert type(original) is AsyncUnitOfWork
++        assert original.transaction_outcome is None
++        assert original.terminal_release_complete is False
++        case.originals.append(original)
++        case.factory_tasks.append(asyncio.current_task())
++        return original
++
++    def observe_ack(actual_record, cleanup, token):
++        assert actual_record is record and cleanup is case.cleanup
++        assert asyncio.current_task() is cleanup.owner
++        attempt = slot.route_removal
++        assert attempt is not None and attempt.token is token
++        assert attempt.original is case.originals[0]
++        assert attempt.owner is cleanup.owner
++        assert attempt.bound and attempt.entry_settled and attempt.sealed and attempt.claimed
++        assert attempt.capture_started and attempt.capture_stored
++        assert attempt.capture is not None and attempt.capture[0] == "preserved"
++        assert attempt.candidate == "preserved_sent"
++        assert attempt.ownership is not None
++        assert attempt.ownership._cause_generation is None
++        assert attempt.ownership._causes is None
++        assert attempt.ownership._context_session_id == f.admission.context_session_id
++        assert attempt.transaction_id == _assert_native_release(attempt.original)
++        result = real_ack(actual_record, cleanup, token)
++        assert result == "committed"
++        assert slot.route_removal_ack == (token, "committed")
++        assert slot.route_removal is None and attempt.settlement.done()
++        case.acknowledgments.append(result)
++        return result
++
++    async def observe_close(handoff, record, cleanup, *, reason):
++        assert handoff is f.workflow._handoff and record is case.record
++        assert cleanup is record.cleanup is case.cleanup
++        assert asyncio.current_task() is cleanup.owner
++        assert handoff.routes is lifecycle and reason == "error"
++        assert not case.route_tasks, "a preserved route must not be closed twice"
++        case.route_tasks.append(asyncio.current_task())
++        before_completion = _cleanup_completion_state(slot, cleanup)
++        await real_close(handoff=handoff, record=record, cleanup=cleanup, reason=reason)
++        # These observations precede every await and outer _clean continuation.
++        assert _cleanup_completion_state(slot, cleanup) == before_completion
++        assert slot.cursor is case.cursor
++        assert _cursor(case.owner) == case.cursor_value
++        assert slot.route_removal is None and slot.attempt is None
++        assert slot.acknowledged_cause_generation == cleanup.acknowledged_cause_generation == 0
++        assert cleanup.applied_scopes == set()
++        assert not slot.finish_attempted and slot.finish_permit is None
++        assert not slot.retired and not slot.cursor.cleanup_complete
++        assert len(case.originals) == 1
++        _assert_native_release(case.originals[0])
++        assert not f.database.factory._transaction_lock.locked()
++        assert f.database.factory._active_owner is None
++        case.immediate_returns.append(case.cursor_value)
++        await _assert_strict_preserved_graph(case)
++        await _assert_only_reconciliation_added(case)
++
++    monkeypatch.setattr(handoff, "_uow_factory", observe_factory)
++    monkeypatch.setattr(handoff, "_status_ack_route_original", observe_ack)
++    monkeypatch.setattr(lifecycle, "close_owned_turn", observe_close)
++    case.armed = True
++    case.cleanup = handoff._request(record, "error")
++    assert case.cleanup.owner is not None
++    assert case.cleanup.owner is not asyncio.current_task()
++    # No yield after _request: actual answer() except quiesces the producer.
++    raise case.primary
++
++
++@pytest.mark.parametrize(
++    ("boundary", "branch", "phase", "revision"),
++    (
++        pytest.param("settled", "answer", "validating", 5, id="settled"),
++        pytest.param("receipt", "answer", "answered", 6, id="answered"),
++        pytest.param("receipt", "no_sources", "rejected", 6, id="rejected-no-sources"),
++        pytest.param("receipt", "bad_citation", "rejected", 6, id="rejected-bad-citation"),
++    ),
++)
++async def test_owned_cleanup_preserves_genuine_settled_and_terminal_routes(
++    database,
++    route_clock,
++    catalog,
++    budget_evidence,
++    monkeypatch,
++    boundary,
++    branch,
++    phase,
++    revision,
++):
++    provider_calls = []
++    signals = []
++
++    async def invoke(payload):
++        provider_calls.append("bounded_local_response")
++        return provider_response()
++
++    async with answer_fixture(
++        database,
++        route_clock,
++        catalog,
++        budget_evidence,
++        invoke=invoke,
++        orchestrators=lambda f: _ReceiptFactory(f, branch),
++    ) as fixture:
++        signal_sink = fixture.identity_container.search_route_revocation_worker
++        native_offer = signal_sink.offer_nowait
++
++        def observe_offer():
++            signals.append("search_route_revocation")
++            return native_offer()
++
++        monkeypatch.setattr(signal_sink, "offer_nowait", observe_offer)
++        plan = await fixture.workflow.decide(fixture.admission.turn_id, _provider_context())
++        assert type(plan) is ControlledSearchPlannedBranch
++        handoff, record = fixture.workflow._handoff, fixture.workflow._handoff.current
++        case = SimpleNamespace(
++            fixture=fixture,
++            record=record,
++            route=plan.route,
++            owner=SimpleNamespace(handoff=handoff, record=record),
++            phase=phase,
++            revision=revision,
++            armed=False,
++            cleanup=None,
++            primary=_PreservationBoundary("stop at real acknowledged producer boundary"),
++            receipts=[],
++            originals=[],
++            factory_tasks=[],
++            route_tasks=[],
++            acknowledgments=[],
++            immediate_returns=[],
++            signals=signals,
++            network_calls=[],
++        )
++        real_validation = TwoPassSearchOrchestrator._enter_validation
++        real_receipt = ControlledSearchReceiptStore.record
++
++        async def after_validation(orchestrator, **kwargs):
++            result = await real_validation(orchestrator, **kwargs)
++            assert kwargs["handoff"] is handoff and kwargs["record"] is record
++            assert result == (record.status.cursor.key, 5)
++            if boundary == "settled":
++                await _arm_and_stop(case, monkeypatch)
++            return result
++
++        async def after_receipt(store, draft, **kwargs):
++            assert boundary == "receipt", "settled stop must precede receipt production"
++            assert kwargs["handoff"] is handoff and kwargs["record"] is record
++            receipt = await real_receipt(store, draft, **kwargs)
++            case.receipts.append(receipt)
++            await _arm_and_stop(case, monkeypatch)
++            raise AssertionError("boundary sentinel must propagate")
++
++        monkeypatch.setattr(TwoPassSearchOrchestrator, "_enter_validation", after_validation)
++        monkeypatch.setattr(ControlledSearchReceiptStore, "record", after_receipt)
++        async with asyncio.timeout(10):
++            with pytest.raises(_PreservationBoundary) as stopped:
++                await fixture.workflow.answer(fixture.admission.turn_id, plan)
++        assert stopped.value is case.primary
++        assert case.armed and case.cleanup is not None
++        cleanup, slot = case.cleanup, record.status
++        assert cleanup.owner.done() and not cleanup.owner.cancelled()
++        assert cleanup.settlement.done()
++        result = cleanup.settlement.result()
++        assert result is cleanup.owner.result()
++        assert type(result.error) is PermissionError
++        assert str(result.error) == "search_status_pending_recovery"
++        assert getattr(case.primary, "__notes__", ()) == [
++            "additional search cleanup failure: PermissionError"
++        ]
++        assert case.factory_tasks == case.route_tasks == [cleanup.owner]
++        assert case.acknowledgments == ["committed"]
++        assert case.immediate_returns == [case.cursor_value]
++        assert len(case.originals) == 1
++        _assert_native_release(case.originals[0])
++        assert slot.cursor is case.cursor and _cursor(case.owner) == case.cursor_value
++        assert slot.route_removal is None
++        assert slot.acknowledged_cause_generation == cleanup.acknowledged_cause_generation == 0
++        assert not slot.retired and not slot.cursor.cleanup_complete
++        assert slot.finish_permit is None
++        # Outer finish records CLOSED before discovering Gate B is still pending.
++        # The settlement above, not this coarse phase, is the completion result.
++        assert record.phase == "CLOSED" and record.closing
++        assert record.lease is None and record.cleanup is None
++        assert case.network_calls == []
++        assert provider_calls == ["bounded_local_response"]
++        await _assert_strict_preserved_graph(case)
++        await _assert_only_reconciliation_added(case)
+

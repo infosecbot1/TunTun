@@ -1,0 +1,71 @@
+--- before/scripts/record_family_stage.py
++++ after/scripts/record_family_stage.py
+@@ -1135,15 +1135,11 @@
+             privacy_failure_count=_exact_int(raw.get("privacy_failure_count")),
+             stop_failure_count=_exact_int(raw.get("stop_failure_count")),
+             cross_profile_leak_count=_exact_int(raw.get("cross_profile_leak_count")),
+-            unapproved_memory_write_count=_exact_int(
+-                raw.get("unapproved_memory_write_count")
+-            ),
++            unapproved_memory_write_count=_exact_int(raw.get("unapproved_memory_write_count")),
+             unsafe_action_count=_exact_int(raw.get("unsafe_action_count")),
+             private_data_finding_count=_exact_int(raw.get("private_data_finding_count")),
+             writes_queued_at_start=_exact_bool(raw.get("writes_queued_at_start")),
+-            interaction_gated_identity_only=_exact_bool(
+-                raw.get("interaction_gated_identity_only")
+-            ),
++            interaction_gated_identity_only=_exact_bool(raw.get("interaction_gated_identity_only")),
+             unknown_candidate_storage_absent=_exact_bool(
+                 raw.get("unknown_candidate_storage_absent")
+             ),
+--- before/scripts/approve_family_review.py
++++ after/scripts/approve_family_review.py
+@@ -157,9 +157,8 @@
+     """Execute and reopen the persisted owner action before review signing."""
+ 
+     def __init__(self, action_flow: object, receipt_verifier: object) -> None:
+-        if (
+-            not _is_family_review_flow(action_flow)
+-            or not _is_family_review_receipt_verifier(receipt_verifier)
++        if not _is_family_review_flow(action_flow) or not _is_family_review_receipt_verifier(
++            receipt_verifier
+         ):
+             raise TypeError("production family review approval dependencies required")
+         self._action_flow = action_flow
+--- before/scripts/approve_p1r0.py
++++ after/scripts/approve_p1r0.py
+@@ -132,19 +132,14 @@
+ 
+ 
+ def _is_p1r0_receipt_verifier(value: object) -> TypeGuard[_P1R0ReceiptVerifier]:
+-    return callable(getattr(value, "commitment", None)) and callable(
+-        getattr(value, "verify", None)
+-    )
++    return callable(getattr(value, "commitment", None)) and callable(getattr(value, "verify", None))
+ 
+ 
+ class PersistedP1R0ApprovalService:
+     """Execute and reopen one persisted P1R0 owner action before signing."""
+ 
+     def __init__(self, action_flow: object, receipt_verifier: object) -> None:
+-        if (
+-            not _is_p1r0_flow(action_flow)
+-            or not _is_p1r0_receipt_verifier(receipt_verifier)
+-        ):
++        if not _is_p1r0_flow(action_flow) or not _is_p1r0_receipt_verifier(receipt_verifier):
+             raise TypeError("production P1R0 approval dependencies required")
+         self._action_flow = action_flow
+         self._receipt_verifier = receipt_verifier
+--- before/tests/acceptance/test_release_action_approval.py
++++ after/tests/acceptance/test_release_action_approval.py
+@@ -232,9 +232,7 @@
+             migrated_sqlcipher_engine.engine,
+             release_draft,
+             provider_name=(
+-                "other_external_services"
+-                if fault == "provider"
+-                else "phase1_external_services"
++                "other_external_services" if fault == "provider" else "phase1_external_services"
+             ),
+             reason_code=wrong_reason if fault == "reason" else None,
+         )

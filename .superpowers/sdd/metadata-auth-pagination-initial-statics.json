@@ -1,0 +1,23 @@
+{
+  "ruff": {
+    "chunk_id": "96a0ba",
+    "wall_time_seconds": 0.466429459,
+    "exit_code": 1,
+    "original_token_count": 298,
+    "output": "E501 Line too long (104 > 100)\n   --> tests/integration/storage/test_owner_metadata_views.py:556:101\n    |\n554 |             ),\n555 |             \"credential_rp\": (\"UPDATE webauthn_credentials SET rp_id='other.invalid'\", ()),\n556 |             \"credential_origin\": (\"UPDATE webauthn_credentials SET origin='https://other.invalid'\", ()),\n    |                                                                                                     ^^^^\n557 |             \"session_revoked\": (\"UPDATE admin_sessions SET revoked_at=?\", (utc_storage(auth._NOW),)),\n558 |         }\n    |\n\nE501 Line too long (101 > 100)\n   --> tests/integration/storage/test_owner_metadata_views.py:557:101\n    |\n555 |             \"credential_rp\": (\"UPDATE webauthn_credentials SET rp_id='other.invalid'\", ()),\n556 |             \"credential_origin\": (\"UPDATE webauthn_credentials SET origin='https://other.invalid'\", ()),\n557 |             \"session_revoked\": (\"UPDATE admin_sessions SET revoked_at=?\", (utc_storage(auth._NOW),)),\n    |                                                                                                     ^\n558 |         }\n559 |         if mutation == \"expiry\":\n    |\n\nFound 2 errors.\n"
+  },
+  "format": {
+    "chunk_id": "0f7355",
+    "wall_time_seconds": 0.287353167,
+    "exit_code": 1,
+    "original_token_count": 208,
+    "output": "unformatted: File would be reformatted\n   --> tests/integration/storage/test_owner_metadata_views.py:556:35\n    |\n555 |             \"credential_rp\": (\"UPDATE webauthn_credentials SET rp_id='other.invalid'\", ()),\n    -             \"credential_origin\": (\"UPDATE webauthn_credentials SET origin='https://other.invalid'\", ()),\n    -             \"session_revoked\": (\"UPDATE admin_sessions SET revoked_at=?\", (utc_storage(auth._NOW),)),\n556 +             \"credential_origin\": (\n557 +                 \"UPDATE webauthn_credentials SET origin='https://other.invalid'\",\n558 +                 (),\n559 +             ),\n560 +             \"session_revoked\": (\n561 +                 \"UPDATE admin_sessions SET revoked_at=?\",\n562 +                 (utc_storage(auth._NOW),),\n563 +             ),\n564 |         }\n    |\n\n1 file would be reformatted\n"
+  },
+  "ast": {
+    "chunk_id": "ddb626",
+    "wall_time_seconds": 0.379496833,
+    "exit_code": 0,
+    "original_token_count": 107,
+    "output": "All 22 neighboring functions/classes of functions unchanged, including legacy fixtures/helper and transaction-order singleton\nAll 50 neighboring top-level nodes exact after documented imports/helper\nAll original parameter matrices, assertions, exact exceptions and forbidden-decoder failures preserved\nOriginal profile INSERT/defaults/UUID expressions, all original SQL calls and exact authority mutation dictionary preserved\n"
+  }
+}

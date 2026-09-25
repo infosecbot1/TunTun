@@ -1,0 +1,10 @@
+[
+  {
+    "path": "apps/core/src/tuntun_core/services/budget/guard.py",
+    "sha256": "6c99a82e57151f59dce1a28e149005b84112fffde7dd20501f1d5002f5797f42"
+  },
+  {
+    "path": "tests/integration/budget/test_accounting_snapshot.py",
+    "sha256": "d8df42e54149512aac9ae5c4e22d9cc31c81b17f4fa54f053c047b728a4ca724"
+  }
+]

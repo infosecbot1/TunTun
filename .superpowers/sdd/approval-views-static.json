@@ -1,0 +1,24 @@
+{
+  "red": {
+    "chunk_id": "f7c1b0",
+    "wall_time_seconds": 0.22055325,
+    "exit_code": 1,
+    "original_token_count": 93,
+    "output": "Traceback (most recent call last):\n  File \"/private/tmp/tuntun-approval-views.uUCZTk/verify.py\", line 24, in <module>\n    assert [arg.arg for arg in new.args.args] == [\"lockout_case\"], \"selected view still uses unowned migrated_database\"\n           ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^\nAssertionError: selected view still uses unowned migrated_database\n"
+  },
+  "initial": {
+    "chunk_id": "93e837",
+    "wall_time_seconds": 0.385259333,
+    "exit_code": 0,
+    "original_token_count": 51,
+    "output": "Found 1 error (1 fixed, 0 remaining).\n1 file left unchanged\nAll checks passed!\nPASS: two exact adapted full bodies; preference fields/public stage; unchanged definitions; bound sole-factory composition\n"
+  },
+  "final": {
+    "chunk_id": "13afab",
+    "wall_time_seconds": 0.316979166,
+    "exit_code": 0,
+    "original_token_count": 42,
+    "output": "All checks passed!\n1 file already formatted\nPASS: two exact adapted full bodies; preference fields/public stage; unchanged definitions; bound sole-factory composition\n"
+  },
+  "verifier": "/private/tmp/tuntun-approval-views.uUCZTk/verify.py"
+}

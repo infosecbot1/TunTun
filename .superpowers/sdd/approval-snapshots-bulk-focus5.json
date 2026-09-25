@@ -1,0 +1,33 @@
+{
+  "selectors": [
+    "tests/integration/storage/test_owner_approval_snapshots.py::test_stage_one_candidate_limit_probes_overflow_without_prefix_success",
+    "tests/integration/storage/test_owner_approval_snapshots.py::test_cumulative_support_capacity_counts_unique_rows_and_probes_unseen_overflow",
+    "tests/integration/storage/test_owner_approval_snapshots.py::test_duplicate_enrollment_page_cannot_hide_unseen_support_at_capacity"
+  ],
+  "cmd": "PYTHONDONTWRITEBYTECODE=1 .venv/bin/python -c '\nimport os, signal, subprocess, sys\ndisk = os.statvfs(\".\")\nif disk.f_bavail * disk.f_frsize < 512 * 1024 * 1024:\n    raise SystemExit(\"insufficient scratch space: test not launched\")\ndef interrupted(signum, frame):\n    raise KeyboardInterrupt\nsignal.signal(signal.SIGTERM, interrupted)\nchild_env = dict(os.environ, TMPDIR=\"/private/tmp\", PYTHONDONTWRITEBYTECODE=\"1\")\nchild = subprocess.Popen(sys.argv[1:], start_new_session=True, env=child_env)\ntry:\n    result = child.wait(timeout=180)\nexcept BaseException:\n    try:\n        os.killpg(child.pid, signal.SIGKILL)\n    except ProcessLookupError:\n        pass\n    child.wait(timeout=10)\n    raise\nraise SystemExit(result)\n' .venv/bin/python -B -m pytest -q --tb=short -p no:cacheprovider --basetemp='/private/tmp/tuntun-snapshot-isolation.NUh9or/bulk5' 'tests/integration/storage/test_owner_approval_snapshots.py::test_stage_one_candidate_limit_probes_overflow_without_prefix_success' 'tests/integration/storage/test_owner_approval_snapshots.py::test_cumulative_support_capacity_counts_unique_rows_and_probes_unseen_overflow' 'tests/integration/storage/test_owner_approval_snapshots.py::test_duplicate_enrollment_page_cannot_hide_unseen_support_at_capacity'",
+  "initial": {
+    "chunk_id": "b4a8dc",
+    "wall_time_seconds": 1.000378458,
+    "session_id": 45526,
+    "original_token_count": 0,
+    "output": ""
+  },
+  "intermediate": [
+    {
+      "chunk_id": "85d8e0",
+      "output": ".."
+    },
+    {
+      "chunk_id": "dfae14",
+      "output": "3 failed, 2 passed, 2 warnings in 49.98s; all3 failures RuntimeError(owner_lockout_canonical_wait_timeout); full tool output retained in task",
+      "session_id": 45526
+    }
+  ],
+  "terminal": {
+    "chunk_id": "e47c80",
+    "wall_time_seconds": 0.000007334,
+    "exit_code": 1,
+    "original_token_count": 0,
+    "output": ""
+  }
+}

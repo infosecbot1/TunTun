@@ -1,0 +1,71 @@
+{
+  "before": {
+    "definitions": 8,
+    "sourceExpandedCases": 49,
+    "items": [
+      {
+        "name": "test_enrollment_states_and_historical_schedule",
+        "cases": 24
+      },
+      {
+        "name": "test_corrupt_approved_enrollment_unavailable",
+        "cases": 12
+      },
+      {
+        "name": "test_revoked_template_suppresses_both_schedule_fields",
+        "cases": 1
+      },
+      {
+        "name": "test_scoped_cross_household_rows_are_unavailable",
+        "cases": 1
+      },
+      {
+        "name": "test_enrollment_invalid_stored_times_and_uuid",
+        "cases": 8
+      },
+      {
+        "name": "test_enrollment_extra_backlink_and_bad_revocation_fail",
+        "cases": 1
+      },
+      {
+        "name": "test_enrollment_never_calls_payload_decoders_and_preserves_all_rows",
+        "cases": 1
+      },
+      {
+        "name": "test_unexpected_adult_expiry_and_template_creation_after_approval_fail",
+        "cases": 1
+      }
+    ]
+  },
+  "after": {
+    "definitions": 6,
+    "sourceExpandedCases": 13,
+    "items": [
+      {
+        "name": "test_revoked_template_suppresses_both_schedule_fields",
+        "cases": 1
+      },
+      {
+        "name": "test_scoped_cross_household_rows_are_unavailable",
+        "cases": 1
+      },
+      {
+        "name": "test_enrollment_invalid_stored_times_and_uuid",
+        "cases": 8
+      },
+      {
+        "name": "test_enrollment_extra_backlink_and_bad_revocation_fail",
+        "cases": 1
+      },
+      {
+        "name": "test_enrollment_never_calls_payload_decoders_and_preserves_all_rows",
+        "cases": 1
+      },
+      {
+        "name": "test_unexpected_adult_expiry_and_template_creation_after_approval_fail",
+        "cases": 1
+      }
+    ]
+  },
+  "classification": "source inventory, not collected or passing test results"
+}

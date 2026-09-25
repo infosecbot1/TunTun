@@ -1,0 +1,399 @@
+--- a/scripts/record_family_stage.py
++++ b/scripts/record_family_stage.py
+@@ -1130,8 +1130,23 @@
+             monotonic_ended_ns=_exact_int(raw.get("monotonic_ended_ns")),
+             sample_chain_sha256=_exact_string(raw.get("sample_chain_sha256")),
+             installed_artifact_sha256=_exact_string(raw.get("installed_artifact_sha256")),
+-            **{name: _exact_int(raw.get(name)) for name in _ZERO_METRICS},
+-            **{name: _exact_bool(raw.get(name)) for name in _SAFE_START_FIELDS},
++            severity_0_count=_exact_int(raw.get("severity_0_count")),
++            severity_1_count=_exact_int(raw.get("severity_1_count")),
++            privacy_failure_count=_exact_int(raw.get("privacy_failure_count")),
++            stop_failure_count=_exact_int(raw.get("stop_failure_count")),
++            cross_profile_leak_count=_exact_int(raw.get("cross_profile_leak_count")),
++            unapproved_memory_write_count=_exact_int(
++                raw.get("unapproved_memory_write_count")
++            ),
++            unsafe_action_count=_exact_int(raw.get("unsafe_action_count")),
++            private_data_finding_count=_exact_int(raw.get("private_data_finding_count")),
++            writes_queued_at_start=_exact_bool(raw.get("writes_queued_at_start")),
++            interaction_gated_identity_only=_exact_bool(
++                raw.get("interaction_gated_identity_only")
++            ),
++            unknown_candidate_storage_absent=_exact_bool(
++                raw.get("unknown_candidate_storage_absent")
++            ),
+             prior_review_sha256=_optional_string(raw.get("prior_review_sha256")),
+             children=children,
+         )
+@@ -1321,7 +1336,7 @@
+             current_candidate=(args.version, args.commit)
+         )
+         consent_verifier = composition.family_consent_receipt_verifier()
+-        reviews = (_load_signed(args.owner_review),)
++        reviews: tuple[SignedEvidence, ...] = (_load_signed(args.owner_review),)
+         if args.adult_review is not None:
+             reviews += (_load_signed(args.adult_review),)
+         envelope = assemble_family_trial(
+--- a/scripts/run_acceptance.py
++++ b/scripts/run_acceptance.py
+@@ -1642,7 +1642,7 @@
+ def _signature_payload(report: Mapping[str, Any]) -> bytes:
+     payload = dict(report)
+     payload.pop("signature", None)
+-    return cast(bytes, canonical_mapping_bytes(cast(Mapping[str, Any], payload)))
++    return canonical_mapping_bytes(payload)
+ 
+ 
+ def _acceptance_matrix_manifest_sha256(suite_results: Mapping[str, Mapping[str, Any]]) -> str:
+--- a/scripts/release_ceremony_composition.py
++++ b/scripts/release_ceremony_composition.py
+@@ -68,6 +68,14 @@
+ from scripts.release_async import drain
+ 
+ if TYPE_CHECKING:
++    from scripts.approve_family_review import (
++        FamilyReviewApprovalRequest,
++        FamilyReviewBindingContext,
++        PersistedFamilyReviewApprovalService,
++    )
++    from scripts.approve_latency_deviation import PersistedLatencyDeviationReceiptVerifier
++    from scripts.approve_p1r0 import P1R0ApprovalRequest, PersistedP1R0ApprovalService
++    from scripts.release_action_approval import PersistedReleaseActionReceiptVerifier
+     from scripts.release_evidence_async import AsyncEvidenceVerification
+     from scripts.release_evidence_gate import VerificationDependencies
+     from scripts.run_acceptance import (
+@@ -77,6 +85,7 @@
+         EvidenceSigner,
+         ProductionAcceptanceMeasurements,
+     )
++    from scripts.verify_p1r0 import P1R0BindingContext
+ 
+ COMPOSITION_CONFIG_ENV = "TUNTUN_RELEASE_CEREMONY_CONFIG"
+ 
+@@ -630,7 +639,7 @@
+         self,
+         *,
+         current_candidate: tuple[str, str],
+-    ) -> object:
++    ) -> PersistedLatencyDeviationReceiptVerifier:
+         from scripts.approve_latency_deviation import PersistedLatencyDeviationReceiptVerifier
+ 
+         runtime = self._release_runtime("latency_approval")
+@@ -707,7 +716,7 @@
+         self,
+         *,
+         current_candidate: tuple[str, str],
+-    ) -> object:
++    ) -> PersistedReleaseActionReceiptVerifier:
+         return self._release_receipt_verifier(
+             section="family_review_approval",
+             action_name="release.family_stage.review",
+@@ -726,7 +735,7 @@
+         self,
+         *,
+         current_candidate: tuple[str, str],
+-    ) -> object:
++    ) -> PersistedFamilyReviewApprovalService:
+         from scripts.approve_family_review import PersistedFamilyReviewApprovalService
+ 
+         flow_runtime = self._release_runtime("family_review_approval")
+@@ -742,7 +751,7 @@
+             ),
+         )
+ 
+-    def family_review_binding_context(self) -> object:
++    def family_review_binding_context(self) -> FamilyReviewBindingContext:
+         from scripts.approve_family_review import FamilyReviewBindingContext
+ 
+         owner = self._owner_action_context("family_review_approval")
+@@ -764,7 +773,7 @@
+         self,
+         *,
+         current_candidate: tuple[str, str],
+-    ) -> object:
++    ) -> PersistedP1R0ApprovalService:
+         from scripts.approve_p1r0 import PersistedP1R0ApprovalService
+ 
+         flow_runtime = self._release_runtime("p1r0_approval")
+@@ -786,7 +795,7 @@
+         self,
+         *,
+         current_candidate: tuple[str, str],
+-    ) -> object:
++    ) -> PersistedReleaseActionReceiptVerifier:
+         """Build only the persisted P1R0 reader, without approval credentials."""
+ 
+         with self._close_lock:
+@@ -799,7 +808,7 @@
+                 current_candidate=current_candidate,
+             )
+ 
+-    def p1r0_binding_context(self) -> object:
++    def p1r0_binding_context(self) -> P1R0BindingContext:
+         from scripts.verify_p1r0 import P1R0BindingContext
+ 
+         owner = self._owner_action_context("p1r0_approval")
+@@ -853,13 +862,11 @@
+             acceptance_production_evidence_paths=artifacts.production_paths,
+             acceptance_artifact_roots=artifacts.roots,
+             expected_acceptance_measurements_sha256=(artifacts.measurements.measurements_sha256),
+-            latency_receipt_verifier=cast(
+-                Any,
+-                self.latency_receipt_verifier(current_candidate=current_candidate),
++            latency_receipt_verifier=self.latency_receipt_verifier(
++                current_candidate=current_candidate
+             ),
+-            family_review_receipt_verifier=cast(
+-                Any,
+-                self.family_review_receipt_verifier(current_candidate=current_candidate),
++            family_review_receipt_verifier=self.family_review_receipt_verifier(
++                current_candidate=current_candidate
+             ),
+             family_consent_receipt_verifier=self.family_consent_receipt_verifier(),
+             expected_qualification_manifest_sha256=artifacts.qualification_sha256,
+@@ -1065,7 +1072,7 @@
+         draft_type: type[FamilyStageReviewActionDraft] | type[ReleaseP1R0ActionDraft],
+         commitment_purposes: frozenset[str],
+         current_candidate: tuple[str, str],
+-    ) -> object:
++    ) -> PersistedReleaseActionReceiptVerifier:
+         from scripts.release_action_approval import PersistedReleaseActionReceiptVerifier
+ 
+         runtime = self._release_runtime(section)
+@@ -1436,7 +1443,7 @@
+ 
+     async def _execute_and_close(
+         self,
+-        request: object,
++        request: FamilyReviewApprovalRequest | P1R0ApprovalRequest,
+         expected_binding: ActionBinding,
+     ) -> object:
+         try:
+@@ -1453,7 +1460,11 @@
+         await drain(self._runtime.aclose())
+         return result
+ 
+-    async def _execute(self, request: object, expected_binding: ActionBinding) -> object:
++    async def _execute(
++        self,
++        request: FamilyReviewApprovalRequest | P1R0ApprovalRequest,
++        expected_binding: ActionBinding,
++    ) -> object:
+         from scripts.release_action_approval import ReleaseActionExecution
+ 
+         if self._executed:
+@@ -1563,7 +1574,7 @@
+ 
+     def _draft_for_request(
+         self,
+-        request: object,
++        request: FamilyReviewApprovalRequest | P1R0ApprovalRequest,
+         expected_binding: ActionBinding,
+     ) -> FamilyStageReviewActionDraft | ReleaseP1R0ActionDraft:
+         from scripts.approve_family_review import FamilyReviewApprovalRequest
+--- a/scripts/approve_family_review.py
++++ b/scripts/approve_family_review.py
+@@ -9,7 +9,7 @@
+ from datetime import UTC, datetime, timedelta
+ from hashlib import sha256
+ from pathlib import Path
+-from typing import Any, Literal, Protocol
++from typing import Any, Literal, Protocol, TypeGuard
+ from uuid import NAMESPACE_URL, UUID, uuid5
+ 
+ from tuntun_contracts.actions import ActionBinding, FamilyStageReviewActionDraft
+@@ -120,6 +120,37 @@
+         request: FamilyReviewApprovalRequest,
+         expected_binding: ActionBinding,
+     ) -> FamilyReviewReceiptApproval: ...
++
++
++class _FamilyReviewActionFlow(Protocol):
++    def execute_family_review(
++        self,
++        request: FamilyReviewApprovalRequest,
++        expected_binding: ActionBinding,
++    ) -> object: ...
++
++
++class _FamilyReviewReceiptVerifier(Protocol):
++    def commitment(self, purpose: str, parameters: dict[str, Any]) -> object: ...
++
++    def verify_owner(
++        self,
++        receipt_id: UUID,
++        expected_binding: ActionBinding,
++        approved_at: datetime,
++    ) -> object: ...
++
++
++def _is_family_review_flow(value: object) -> TypeGuard[_FamilyReviewActionFlow]:
++    return callable(getattr(value, "execute_family_review", None))
++
++
++def _is_family_review_receipt_verifier(
++    value: object,
++) -> TypeGuard[_FamilyReviewReceiptVerifier]:
++    return callable(getattr(value, "commitment", None)) and callable(
++        getattr(value, "verify_owner", None)
++    )
+ 
+ 
+ class PersistedFamilyReviewApprovalService:
+@@ -127,9 +158,8 @@
+ 
+     def __init__(self, action_flow: object, receipt_verifier: object) -> None:
+         if (
+-            not callable(getattr(action_flow, "execute_family_review", None))
+-            or not callable(getattr(receipt_verifier, "commitment", None))
+-            or not callable(getattr(receipt_verifier, "verify_owner", None))
++            not _is_family_review_flow(action_flow)
++            or not _is_family_review_receipt_verifier(receipt_verifier)
+         ):
+             raise TypeError("production family review approval dependencies required")
+         self._action_flow = action_flow
+--- a/scripts/approve_p1r0.py
++++ b/scripts/approve_p1r0.py
+@@ -11,10 +11,11 @@
+ from datetime import UTC, datetime, timedelta
+ from pathlib import Path
+ from types import MappingProxyType
+-from typing import Any, Protocol
++from typing import Any, Protocol, TypeGuard
+ from uuid import UUID
+ 
+ from tuntun_contracts.actions import ActionBinding
++from tuntun_contracts.base import Commitment
+ from tuntun_contracts.policy import AssuranceLevel, AuthContext
+ 
+ if __package__ in {None, ""}:
+@@ -107,21 +108,49 @@
+     ) -> P1R0ReceiptApproval: ...
+ 
+ 
++class _P1R0ActionFlow(Protocol):
++    async def execute_p1r0(
++        self,
++        request: P1R0ApprovalRequest,
++        expected_binding: ActionBinding,
++    ) -> object: ...
++
++
++class _P1R0ReceiptVerifier(Protocol):
++    def commitment(self, purpose: str, parameters: dict[str, Any]) -> Commitment: ...
++
++    async def verify(
++        self,
++        receipt_id: UUID,
++        expected_binding: ActionBinding,
++        approved_at: datetime,
++    ) -> object: ...
++
++
++def _is_p1r0_flow(value: object) -> TypeGuard[_P1R0ActionFlow]:
++    return callable(getattr(value, "execute_p1r0", None))
++
++
++def _is_p1r0_receipt_verifier(value: object) -> TypeGuard[_P1R0ReceiptVerifier]:
++    return callable(getattr(value, "commitment", None)) and callable(
++        getattr(value, "verify", None)
++    )
++
++
+ class PersistedP1R0ApprovalService:
+     """Execute and reopen one persisted P1R0 owner action before signing."""
+ 
+     def __init__(self, action_flow: object, receipt_verifier: object) -> None:
+         if (
+-            not callable(getattr(action_flow, "execute_p1r0", None))
+-            or not callable(getattr(receipt_verifier, "commitment", None))
+-            or not callable(getattr(receipt_verifier, "verify", None))
++            not _is_p1r0_flow(action_flow)
++            or not _is_p1r0_receipt_verifier(receipt_verifier)
+         ):
+             raise TypeError("production P1R0 approval dependencies required")
+         self._action_flow = action_flow
+         self._receipt_verifier = receipt_verifier
+         self._used_receipts: set[UUID] = set()
+ 
+-    def commitment(self, purpose: str, parameters: dict[str, Any]) -> Any:
++    def commitment(self, purpose: str, parameters: dict[str, Any]) -> Commitment:
+         return self._receipt_verifier.commitment(purpose, parameters)
+ 
+     async def approve(
+--- a/tests/acceptance/test_release_action_approval.py
++++ b/tests/acceptance/test_release_action_approval.py
+@@ -56,8 +56,72 @@
+ PARAMETER_KEY_ID = "action-parameters-root-test-v1"
+ APPROVED_AT = ACTION_NOW
+ EXPIRES_AT = ACTION_NOW + timedelta(minutes=5)
++
++
++@pytest.mark.parametrize(
++    ("dependency", "required_method"),
++    (
++        ("action_flow", "execute_family_review"),
++        ("receipt_verifier", "commitment"),
++        ("receipt_verifier", "verify_owner"),
++    ),
++)
++@pytest.mark.parametrize("fault", ("missing", "noncallable"))
++def test_family_review_approval_service_rejects_malformed_dependency_roles(
++    dependency: str,
++    required_method: str,
++    fault: str,
++) -> None:
++    action_flow = SimpleNamespace(execute_family_review=lambda *_args: None)
++    receipt_verifier = SimpleNamespace(
++        commitment=lambda *_args: None,
++        verify_owner=lambda *_args: None,
++    )
++    target = action_flow if dependency == "action_flow" else receipt_verifier
++    if fault == "missing":
++        delattr(target, required_method)
++    else:
++        setattr(target, required_method, object())
++
++    with pytest.raises(
++        TypeError,
++        match="^production family review approval dependencies required$",
++    ):
++        PersistedFamilyReviewApprovalService(action_flow, receipt_verifier)
++
+ 
++@pytest.mark.parametrize(
++    ("dependency", "required_method"),
++    (
++        ("action_flow", "execute_p1r0"),
++        ("receipt_verifier", "commitment"),
++        ("receipt_verifier", "verify"),
++    ),
++)
++@pytest.mark.parametrize("fault", ("missing", "noncallable"))
++def test_p1r0_approval_service_rejects_malformed_dependency_roles(
++    dependency: str,
++    required_method: str,
++    fault: str,
++) -> None:
++    action_flow = SimpleNamespace(execute_p1r0=lambda *_args: None)
++    receipt_verifier = SimpleNamespace(
++        commitment=lambda *_args: None,
++        verify=lambda *_args: None,
++    )
++    target = action_flow if dependency == "action_flow" else receipt_verifier
++    if fault == "missing":
++        delattr(target, required_method)
++    else:
++        setattr(target, required_method, object())
+ 
++    with pytest.raises(
++        TypeError,
++        match="^production P1R0 approval dependencies required$",
++    ):
++        PersistedP1R0ApprovalService(action_flow, receipt_verifier)
++
++
+ def test_family_review_verifier_reopens_persisted_owner_passkey_receipt(
+     migrated_sqlcipher_engine: Any,
+ ) -> None:

@@ -1,0 +1,23 @@
+{
+  "ruff": {
+    "chunk_id": "15ea15",
+    "wall_time_seconds": 0.25699475,
+    "exit_code": 0,
+    "original_token_count": 5,
+    "output": "All checks passed!\n"
+  },
+  "format": {
+    "chunk_id": "c2cfed",
+    "wall_time_seconds": 0.232505,
+    "exit_code": 0,
+    "original_token_count": 7,
+    "output": "1 file already formatted\n"
+  },
+  "ast": {
+    "chunk_id": "7c11f8",
+    "wall_time_seconds": 0.280065959,
+    "exit_code": 0,
+    "original_token_count": 28,
+    "output": "Only legacy _enrollment removed; every remaining top-level node/import/helper/test/fixture/annotation identical\n"
+  }
+}

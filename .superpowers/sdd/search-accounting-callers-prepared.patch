@@ -1,0 +1,335 @@
+*** Begin Patch
+*** Update File: tests/integration/search/test_search_accounting_verification.py
+@@
+ from __future__ import annotations
+ 
++from contextlib import asynccontextmanager
+ from dataclasses import FrozenInstanceError, fields, replace
+@@
+-from tuntun_contracts.search import SearchRouteAuthorization
++from tuntun_contracts.search import SearchRouteAuthorization, WebModeDecision
+ from tuntun_core.services.budget.evidence import BudgetEvidenceQuarantined
+-from tuntun_core.services.budget.guard import BudgetGuard
+@@
+ from tuntun_core.services.search.route_authorization import SqlSearchRouteAuthorizations
++from tuntun_core.workflows.conversation import ControlledSearchPlannedBranch
+ 
++from tests.fixtures.search_status_owned import _cursor, _owner
+ from tests.integration.search.test_search_receipts import (
+     _accounting_snapshot,
+     _draft,
+-    _settled_route,
+     _store,
+ )
+ from tests.integration.search.test_search_route_persistence import route as route_fixture
++from tests.integration.search.test_search_status_budget_writes import (
++    _prepare as _prepare_reservation,
++    _ready,
++    _reserve,
++)
++from tests.integration.search.test_search_status_receipt_signing import (
++    _assert_bound,
++    _outcome,
++    _prepare as _prepare_receipt,
++    _record,
++)
++from tests.integration.search.test_search_status_route_writes import (
++    _adapter,
++    _persist,
++    _seal as _seal_route,
++)
++from tests.integration.search.test_search_status_validation_transitions import (
++    _attempt,
++    _validation_sources,
++)
+@@
+ async def test_real_success_reopens_in_caller_uow_without_writes(
+-    async_uow_factory, route_clock, catalog, provider_reviews, budget_evidence, record_receipt
++    source_case, record_receipt
+ ):
+-    route, ledger = await _settled_route(
+-        async_uow_factory=async_uow_factory,
+-        route_clock=route_clock,
+-        catalog=catalog,
+-        provider_reviews=provider_reviews,
+-        budget_evidence=budget_evidence,
+-    )
+-    receipt = None
+-    if record_receipt:
+-        receipt = await _store(async_uow_factory, route_clock, budget_evidence).record(
+-            _draft(route)
+-        )
++    case = await source_case(record_receipt=record_receipt)
++    route, ledger, receipt = case.route, case.ledger, case.receipt
++    async_uow_factory, route_clock, budget_evidence = case.factory, case.clock, case.evidence
+     before = await _accounting_snapshot(async_uow_factory=async_uow_factory, route=route)
++    sources_before = await _source_snapshot(case.factory)
+@@
+     assert before == await _accounting_snapshot(async_uow_factory=async_uow_factory, route=route)
++    assert sources_before == await _source_snapshot(case.factory)
+ 
+ 
+ @pytest_asyncio.fixture
+-async def source_case(async_uow_factory, route_clock, catalog, provider_reviews, budget_evidence):
+-    async def create(stage="settled", outcome="succeeded", *, route_present=True, request_id=None):
++async def source_case(async_uow_factory, route_clock, catalog, budget_evidence):
++    # This namespace observes the actual native factory; it does not wrap a UoW.
++    database = SimpleNamespace(factory=async_uow_factory)
++
++    async def build(owner, stage, outcome, *, route_present, request_id):
+         now = route_clock.now()
+-        active_catalog = catalog
+-        if stage == "deny_unknown_price":
+-            active_catalog = replace(
+-                catalog, prices=tuple(p for p in catalog.prices if p.category != "web_search")
+-            )
+-        guard = BudgetGuard(
+-            async_uow_factory,
+-            route_clock,
+-            active_catalog,
+-            provider_reviews,
+-            budget_evidence,
+-            hard_limit=0 if stage == "deny_hard_limit" else 150_000_000,
+-        )
++        guard = owner.guard
++        await _ready(database, owner)
+         request = BudgetReservationRequest(
+-            household_id=uuid4(),
+-            turn_id=uuid4(),
++            household_id=owner.record.admission.household_id,
++            turn_id=owner.record.admission.turn_id,
+@@
+-        reservation = await guard.reserve(request)
++        prepared, permit, _ = _prepare_reservation(owner, request)
++        reservation = await _reserve(owner, prepared, permit)
++        assert owner.originals[-1].transaction_outcome.state == "committed"
++        assert owner.originals[-1].transaction_outcome.exit_complete
++        assert _cursor(owner)[1] == 2
+         case = SimpleNamespace(
+@@
+             clock=route_clock,
+             evidence=budget_evidence,
++            owner=owner,
++            database=database,
++            receipt=None,
++            ledger=None,
+@@
+             household_id=request.household_id,
+             turn_id=request.turn_id,
++            session_id=owner.record.admission.context_session_id,
+@@
+         routes = SqlSearchRouteAuthorizations()
+         if route_present:
+-            async with async_uow_factory() as uow:
+-                await routes.persist_issued_in_uow(uow, route)
+-                await uow.commit()
++            route_permit = _seal_route(owner, route)
++            adapter, originals = _adapter(database, owner)
++            try:
++                await _persist(adapter, owner, route, route_permit)
++            finally:
++                owner.originals.extend(originals)
++            assert originals[-1].transaction_outcome.state == "committed"
++            assert originals[-1].transaction_outcome.exit_complete
++            assert _cursor(owner)[1] == 3
+             case.route = route
++            plan = ControlledSearchPlannedBranch(
++                decision=WebModeDecision(
++                    schema_version="1.0",
++                    cloud_state="ONLINE_ALLOWED",
++                    web_mode="controlled",
++                    reason_code="accounting_repository_fixture",
++                    reasoning_route_allowed=True,
++                    search_authorization=route,
++                ),
++                route=route,
++                request_intent="synthetic bounded accounting verification",
++            )
++            owner.handoff.publish_plan(owner.record, plan)
++            assert owner.handoff.answer(route.turn_id, plan) is owner.record
++            first = owner.handoff.status_mutation(
++                owner.record, event="first_pass_entered", sources=_cursor(owner)[5]
++            )
++            await _attempt(database, owner, first, phase="first_pass", validation=False)
+@@
+         if stage == "settled":
+             await guard.settle(
+                 BudgetSettlementRequest(
+                     reservation_id=reservation.reservation_id, attempt_id=request.attempt_id
+                 )
+             )
++            async with async_uow_factory() as uow:
++                row = await uow.run_sync(
++                    lambda db: tuple(db.exec_driver_sql(
++                        "SELECT id,charged_micros_sgd FROM cost_ledger WHERE reservation_id=?",
++                        (str(reservation.reservation_id),),
++                    ).one())
++                )
++                await uow.rollback()
++            case.ledger = SimpleNamespace(id=UUID(row[0]), charged_micros_sgd=row[1])
+         return case
+ 
++    @asynccontextmanager
++    async def owned(
++        stage="settled", outcome="succeeded", *, route_present=True, request_id=None
++    ):
++        active_catalog = catalog
++        if stage == "deny_unknown_price":
++            active_catalog = replace(
++                catalog, prices=tuple(p for p in catalog.prices if p.category != "web_search")
++            )
++        # Entered by the calling TEST TASK, never by this async fixture task.
++        # Repository-level setup proves owned finance, not speaker/route policy.
++        with _owner(
++            database, route_clock, active_catalog, budget_evidence,
++            hard=0 if stage == "deny_hard_limit" else 150_000_000,
++            soft=0 if stage == "deny_hard_limit" else 100_000_000,
++        ) as owner:
++            try:
++                yield await build(
++                    owner, stage, outcome, route_present=route_present, request_id=request_id
++                )
++            finally:
++                # Native-resource/lifetime drainage only: no D completion,
++                # current-slot deletion, fake cleanup or handoff.finish.
++                for original in owner.originals:
++                    await original.aclose()
++
++    async def create(
++        stage="settled", outcome="succeeded", *, route_present=True, request_id=None,
++        record_receipt=False,
++    ):
++        async with owned(
++            stage, outcome, route_present=route_present, request_id=request_id
++        ) as case:
++            if record_receipt:
++                assert stage == "settled" and outcome == "succeeded" and route_present
++                case.receipt = await _record_owned_receipt(case, _draft(case.route))
++            # Only read evidence escapes the live owner; no store/permit/handoff.
++            return SimpleNamespace(
++                request=case.request, reservation=case.reservation, route=case.route,
++                call_id=case.call_id, factory=case.factory, clock=case.clock,
++                evidence=case.evidence, receipt=case.receipt, ledger=case.ledger,
++            )
++
++    create.owned = owned
+     return create
+ 
+ 
++def _owned_store(case):
++    originals = []
++
++    def factory():
++        original = case.factory()
++        originals.append(original)
++        case.owner.originals.append(original)
++        return original
++
++    store = _store(
++        factory, case.clock, case.evidence,
++        status=case.owner.status, status_repository=case.owner.repository,
++    )
++    return store, originals
++
++
++async def _record_owned_receipt(case, draft):
++    owner = case.owner
++    sources = await _validation_sources(case.database, owner, case.route)
++    validation = owner.handoff.status_mutation(
++        owner.record, event="validation_entered", sources=sources
++    )
++    await _attempt(case.database, owner, validation, phase="validating", validation=True)
++    case.clock.advance(timedelta(seconds=1))
++    store, originals = _owned_store(case)
++    permit, prepared = await _prepare_receipt(owner, store, draft, sources, originals)
++    receipt = await _record(store, owner, draft, permit)
++    _outcome(owner, originals, permit, "committed")
++    await _assert_bound(case.database, owner, permit, prepared, receipt)
++    return receipt
++
++
++async def _source_snapshot(factory):
++    async with factory() as uow:
++        result = await uow.run_sync(_snapshot)
++        await uow.rollback()
++    return result
++
++
+ def _verify(db, case, **overrides):
+@@
+             "runtime_settings",
+             "idempotency_receipts",
++            "search_status_coverage",
++            "search_status_household",
++            "search_status_current",
++            "search_status_route_index",
+@@
+ async def test_receipt_stays_success_only(source_case, outcome):
+-    case = await source_case("settled", outcome)
+-    with pytest.raises(PermissionError):
+-        await _store(case.factory, case.clock, case.evidence).record(_draft(case.route))
++    async with source_case.owned("settled", outcome) as case:
++        owner = case.owner
++        owner.handoff.check(owner.record)
++        store, originals = _owned_store(case)
++        async with case.factory() as uow:
++            accounting = await uow.run_sync(lambda db: _verify(db, case))
++            await uow.rollback()
++        sources = replace(
++            _cursor(owner)[5], provider_call_id=accounting.provider_call_id,
++            cost_ledger_id=accounting.cost_ledger_id,
++        )
++        assert accounting.reservation_state == "settled"
++        assert accounting.provider_call_outcome == outcome
++        assert sources.provider_call_id is not None and sources.cost_ledger_id is not None
++        before = await _source_snapshot(case.factory)
++        fence = _cursor(owner)
++        # Unsuccessful sources cannot reach a validation/receipt permit.
++        # The real preparer rejects source proof, not a missing constructor/owner.
++        with pytest.raises(PermissionError, match="accounting_unavailable") as caught:
++            await store._prepare_input(_draft(case.route), validation_sources=sources)
++        assert type(caught.value) is SearchSourceVerificationError
++        assert originals[-1].transaction_outcome.state == "rolled_back"
++        assert originals[-1].transaction_outcome.exit_complete
++        assert _cursor(owner) == fence
++        assert before == await _source_snapshot(case.factory)
+     async with case.factory() as uow:
+@@
+ async def test_receipt_reopening_checks_all_retained_bindings(source_case, field, value):
+-    case = await source_case()
+-    receipt = await _store(case.factory, case.clock, case.evidence).record(_draft(case.route))
++    case = await source_case(record_receipt=True)
++    receipt = case.receipt
+@@
+ async def test_historical_success_ignores_current_policy_month_and_expiry(source_case):
+-    case = await source_case()
+-    receipt = await _store(case.factory, case.clock, case.evidence).record(_draft(case.route))
++    case = await source_case(record_receipt=True)
++    receipt = case.receipt
+@@
+ async def test_no_accepted_sources_receipt_is_verified(source_case):
+-    case = await source_case()
+-    draft = _draft(case.route)
+-    draft = replace(
+-        draft,
+-        excerpts=(),
+-        answer=draft.answer.model_copy(update={"citation_ids": ()}),
+-        decision_code="no_accepted_public_sources",
+-    )
+-    receipt = await _store(case.factory, case.clock, case.evidence).record(draft)
++    async with source_case.owned() as case:
++        draft = _draft(case.route)
++        draft = replace(
++            draft,
++            excerpts=(),
++            answer=draft.answer.model_copy(update={"citation_ids": ()}),
++            decision_code="no_accepted_public_sources",
++        )
++        receipt = await _record_owned_receipt(case, draft)
+@@
+ async def test_unsupported_multipass_receipt_is_explicit(source_case):
+-    case = await source_case()
+-    receipt = await _store(case.factory, case.clock, case.evidence).record(_draft(case.route))
++    case = await source_case(record_receipt=True)
++    receipt = case.receipt
+*** End Patch

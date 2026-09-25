@@ -1,0 +1,80 @@
+{
+  "status": "SOURCE FROZEN; runtime covering gates pending; full static acceptance open",
+  "files": [
+    {
+      "path": "apps/core/src/tuntun_core/adapters/sqlcipher/search_status_repository.py",
+      "before_sha256": "6ca60279717221493fa4a74edfb2bb8fde61da9313f4d5bc9b1d1466f6b02e7a",
+      "final_sha256": "7a973affa5139283f37102177c008f0271f9c7979851f2a5fc28a29ad05a103b"
+    },
+    {
+      "path": "apps/core/src/tuntun_core/bootstrap/container.py",
+      "before_sha256": "56c8e7734da39b997206facc4995cdc8cc6b334a645aa8f293b731b54bf3e4f4",
+      "final_sha256": "efd788bb399ceac7cb0dc947d682a5e66ff73be1de87a59700db9bb24a710801"
+    },
+    {
+      "path": "apps/core/src/tuntun_core/services/search/mode_policy.py",
+      "before_sha256": "097c85d285e61d8479b4ff562b022ca4499dafb62536d2f2b1fb0e03ea5ef4c2",
+      "final_sha256": "77733f5b7a44e08e7c7ac7d3df85656cd9c5411240fc11adf48f9a8b916be161"
+    },
+    {
+      "path": "apps/core/src/tuntun_core/services/search/operation_handoff.py",
+      "before_sha256": "b08c0ee5f5460ba312f6f94a9683ee6d1a4d2f3429eb54d0c967702ce786b655",
+      "final_sha256": "5af723b915842d7c804d2570207b0c44ff5e3a4098fb412a8506383e8666d4e4"
+    },
+    {
+      "path": "apps/core/src/tuntun_core/services/search/route_authorization.py",
+      "before_sha256": "1168fa5bb17b0a49d98074677dfe14b683719a8ea078784ace7c9fbffe8a9526",
+      "final_sha256": "5433ab318e4cee33811437e9a9d149cc14b1c05f36c23b52f47a885da065dcba"
+    },
+    {
+      "path": "apps/core/src/tuntun_core/services/search/status_writes.py",
+      "before_sha256": "ca842e989002067d24a0ee1e4da2571ed47d2ea2ad9ad06fbd40ef742bdc942e",
+      "final_sha256": "e8fc5adb7a335ccc5b5e81af30220f8783c726898b1413b32657e75bcd1714e8"
+    },
+    {
+      "path": "apps/core/src/tuntun_core/services/search/workflow.py",
+      "before_sha256": "805083a59856bc32f66a6cd3365541b6e53b43a483d1af40b2a0d0e51c72ee8f",
+      "final_sha256": "efe82855dccf5bc72209e721c1d2964bff08e58f67195b62c111e007875dfaea"
+    },
+    {
+      "path": "tests/integration/search/test_search_route_persistence.py",
+      "before_sha256": "325de716233c71ef5288434e97b38a39f328e9ba501036d58237a9c21b49aba1",
+      "final_sha256": "99c7d8a1653902629e8f4077e1a31878a47bb81b057f3ff299bb0bc51c055d4c"
+    },
+    {
+      "path": "tests/integration/search/test_search_status_bridge_transactions.py",
+      "before_sha256": "826e85fb7996c4127ca71ab602d9a9d5ea27402c475fdfe9f5eb1e9d298d6efd",
+      "final_sha256": "bfcc9bd426d221e94a2aecdde8f1c97a97420c802054044a962c3ba26de2b31f"
+    },
+    {
+      "path": "tests/integration/search/test_search_status_persistence.py",
+      "before_sha256": "67ddf3efd58f50742e0bde51ffc8d5ec1c3192fdd77dbece07f796ee59445397",
+      "final_sha256": "c764f03dfb89206cac492aa30f69ca1ad499b18e3572e37f314d5dbfe826305d"
+    },
+    {
+      "path": "tests/integration/search/test_search_status_route_policy.py",
+      "before_sha256": "434943497aaa914337b78c6427706a1fb917c7b773697e3190c849e533e11f85",
+      "final_sha256": "76ceff8b4b124a90afa682617cfbd38823cb0fc02a85a925e0f37cea9b867969"
+    },
+    {
+      "path": "tests/integration/search/test_search_status_route_shell.py",
+      "before_sha256": "2975c09a41c19b10f6427576829682bfa4982029af5f261ef9d05fb195ebf8f6",
+      "final_sha256": "aabeaf312347aadf354196bf7475cc358728b4c0e6286e2218a6ba8864f6bf3b"
+    },
+    {
+      "path": "tests/integration/search/test_search_status_route_writes.py",
+      "before_sha256": "2544a379d2dcd25e92e0dfd606cab606d168154bdba2aab4769b300878080a55",
+      "final_sha256": "1fd24ae9b1644873820be530d7daeb1bcf0b3bf01859b15ad2c4b5ae7cad5f6f"
+    },
+    {
+      "path": "tests/unit/search/test_mode_policy.py",
+      "before_sha256": "39ec3af704a85e8bc51994d50cb7f134ec2f0bf49483bbf2da38c494f5895188",
+      "final_sha256": "5e3d0e1600d7beea912cb6a1ea9f830d36e2ca044b2def3ca7c463fe866b65a4"
+    },
+    {
+      "path": "tests/unit/search/test_status_writes.py",
+      "before_sha256": "2919ba9809d10f924f3168269c5eb60db77833fb6df8977b8fad81b476157b81",
+      "final_sha256": "fc74b4a0723d47dd8dec16c736d5e0e445d0027e568932c7662654fc38fc4c98"
+    }
+  ]
+}

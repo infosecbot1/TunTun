@@ -1,0 +1,3783 @@
+# Complete profile-search cleanup review scope
+# Existing production/caller changes: exact implementation-before captures.
+# Four new prepared modules: ABSENT before source-only preparation; complete final bodies included.
+# Archive test: original pre-preparation dirty copy a09d37d0, not later prepared baseline.
+# This package replaces (not adds to) the narrower implementation-only diff for review.
+# HEAD unchanged f779ee813929fdcf142d4adc681d2704c83f3a09; no commits.
+
+--- a/apps/core/src/tuntun_core/services/search/receipts.py
++++ b/apps/core/src/tuntun_core/services/search/receipts.py
+@@ -150,9 +150,7 @@
+ 
+     @staticmethod
+     def key_for_turn(turn_id: UUID) -> str:
+-        if type(turn_id) is not UUID:
+-            raise TypeError("search receipt turn id must be an exact UUID")
+-        return f"{_RECEIPT_PREFIX}{turn_id}"
++        return search_receipt_key_for_turn(turn_id)
+ 
+     async def load_for_turn(self, turn_id: UUID) -> SearchReceipt | None:
+         key = self.key_for_turn(turn_id)
+@@ -161,7 +159,7 @@
+             await uow.rollback()
+         if raw is None:
+             return None
+-        return _parse_receipt(raw)
++        return parse_persisted_search_receipt(raw)
+ 
+     async def record(self, draft: SearchReceiptDraft) -> SearchReceipt:
+         if type(draft) is not SearchReceiptDraft:
+@@ -498,8 +496,18 @@
+     if type(row[0]) is not str:
+         raise PermissionError("search_receipt_binding")
+     return row[0]
++
++
++def search_receipt_key_for_turn(turn_id: UUID) -> str:
++    if type(turn_id) is not UUID:
++        raise TypeError("search receipt turn id must be an exact UUID")
++    return f"{_RECEIPT_PREFIX}{turn_id}"
+ 
+ 
++def parse_persisted_search_receipt(raw: object) -> SearchReceipt:
++    return _parse_receipt(raw)
++
++
+ def _parse_receipt(raw: object) -> SearchReceipt:
+     if type(raw) is not str:
+         raise PermissionError("search_receipt_binding")
+--- a/apps/core/src/tuntun_core/services/search/route_authorization.py
++++ b/apps/core/src/tuntun_core/services/search/route_authorization.py
+@@ -1025,8 +1025,223 @@
+             raise RuntimeError("search route deletion lost ownership")
+         deleted_route_ids.append(route.route_authorization_id)
+     return tuple(deleted_route_ids)
++
++
++def _profile_search_pending(reason: str) -> RuntimeError:
++    from tuntun_core.services.data_lifecycle.deletion import ManagedBackupReconciliationPending
+ 
++    return ManagedBackupReconciliationPending(reason)
++
++
++def _profile_search_graph(
++    db: UnitOfWorkProtocol,
++) -> tuple[dict[UUID, SearchRouteAuthorization], dict[str, tuple[UUID, ...]]]:
++    """Read the complete ownership graph, without repairing ambiguous history."""
++    # Receipt persistence depends on this module; defer the reciprocal parser import.
++    from tuntun_core.services.search.receipts import (
++        parse_persisted_search_receipt,
++        search_receipt_key_for_turn,
++    )
+ 
++    routes: dict[UUID, SearchRouteAuthorization] = {}
++    receipts: dict[str, tuple[UUID, ...]] = {}
++    for key, raw in db.exec_driver_sql(
++        "SELECT key,value_json FROM runtime_settings WHERE key GLOB 'search.route.authorization.*'"
++    ).fetchall():
++        try:
++            route = parse_persisted_search_route_authorization(raw)
++            if key != SqlSearchRouteAuthorizations._key(route.route_authorization_id):
++                raise ValueError("route key mismatch")
++        except (PermissionError, ValueError):
++            raise _profile_search_pending("profile_search_receipt_integrity") from None
++        routes[route.route_authorization_id] = route
++
++    referenced: set[UUID] = set()
++    for key, raw in db.exec_driver_sql(
++        "SELECT key,value_json FROM runtime_settings WHERE key GLOB 'search.receipt.*'"
++    ).fetchall():
++        try:
++            receipt = parse_persisted_search_receipt(raw)
++            if key != search_receipt_key_for_turn(receipt.turn_id):
++                raise ValueError("receipt key mismatch")
++        except (PermissionError, ValueError):
++            raise _profile_search_pending("profile_search_receipt_integrity") from None
++        route_ids = receipt.route_authorization_ids
++        if any(route_id not in routes for route_id in route_ids):
++            raise _profile_search_pending("profile_search_receipt_orphan_unassignable")
++        receipt_routes = tuple(routes[route_id] for route_id in route_ids)
++        if (
++            not receipt_routes
++            or len(set(route_ids)) != len(route_ids)
++            or any(route.turn_id != receipt.turn_id for route in receipt_routes)
++            or len({route.subject_id for route in receipt_routes}) != 1
++            or len({route.household_id for route in receipt_routes}) != 1
++        ):
++            raise _profile_search_pending("profile_search_receipt_integrity")
++        receipts[key] = tuple(route_ids)
++        referenced.update(route_ids)
++
++    consumed: set[UUID] = set()
++    for scope, attempt in db.exec_driver_sql(
++        "SELECT scope,idempotency_key FROM idempotency_receipts "
++        "WHERE operation='search.route.consume'"
++    ).fetchall():
++        try:
++            route_id, attempt_id = UUID(scope), UUID(attempt)
++            if scope != str(route_id) or attempt != str(attempt_id):
++                raise ValueError("noncanonical marker")
++            route = routes[route_id]
++            if route.attempt_id != attempt_id:
++                raise ValueError("unassignable marker")
++        except (ValueError, TypeError, KeyError, AttributeError):
++            raise _profile_search_pending(
++                "profile_search_consumption_orphan_unassignable"
++            ) from None
++        try:
++            if sum(item.attempt_id == attempt_id for item in routes.values()) != 1:
++                raise _search_route_consumption_integrity()
++            _require_exact_search_route_consume_marker(
++                route, _search_route_consume_markers(db, route)
++            )
++            _require_profile_search_call(route, _search_route_provider_calls(db, route))
++        except PermissionError:
++            raise _profile_search_pending("profile_search_receipt_integrity") from None
++        consumed.add(route_id)
++    if not referenced.issubset(consumed):
++        raise _profile_search_pending("profile_search_receipt_integrity")
++    return routes, receipts
++
++
++def _require_profile_search_call(
++    route: SearchRouteAuthorization,
++    calls: tuple[tuple[Any, ...], ...],
++) -> tuple[Any, ...]:
++    if len(calls) != 1:
++        raise _search_route_consumption_integrity()
++    values = calls[0]
++    if (
++        len(values) != 19
++        or values[1:12]
++        != (
++            str(route.request_id),
++            str(route.attempt_id),
++            str(route.route_authorization_id),
++            str(route.budget_reservation_id),
++            route.purpose,
++            route.provider,
++            route.model,
++            None,
++            route.request_commitment.key_id,
++            route.request_commitment.value_b64,
++            route.purpose,
++        )
++        or values[13] != 1
++    ):
++        raise _search_route_consumption_integrity()
++    try:
++        if str(UUID(values[0])) != values[0]:
++            raise ValueError("noncanonical call")
++    except (ValueError, TypeError, AttributeError):
++        raise _search_route_consumption_integrity() from None
++    return values
++
++
++def require_profile_search_cleanup_complete_in_transaction(
++    db: UnitOfWorkProtocol,
++    *,
++    profile_id: UUID,
++) -> None:
++    if type(profile_id) is not UUID:
++        raise TypeError("profile id must be an exact UUID")
++    routes, _receipts = _profile_search_graph(db)
++    if any(route.subject_id == profile_id for route in routes.values()):
++        raise _profile_search_pending("profile_search_evidence_retained")
++
++
++def destroy_profile_search_evidence_in_transaction(
++    db: UnitOfWorkProtocol,
++    *,
++    subject_id: UUID,
++    now: datetime,
++) -> tuple[UUID, ...]:
++    """Delete exact profile evidence only after authentic provider finalization."""
++    if type(subject_id) is not UUID:
++        raise TypeError("search route subject_id must be an exact UUID")
++    now = _trusted_route_boundary_now(now)
++    routes, receipts = _profile_search_graph(db)
++    target_ids = {key for key, route in routes.items() if route.subject_id == subject_id}
++    consumed_ids: set[UUID] = set()
++    for route_id in sorted(target_ids, key=str):
++        route = routes[route_id]
++        calls = _search_route_provider_calls(db, route)
++        if not calls:
++            classification = _release_proven_unsent_search_route_budget_in_transaction(
++                db, route, now
++            )
++            if classification != "unconsumed":
++                raise _search_route_consumption_integrity()
++            continue
++        values = _require_profile_search_call(route, calls)
++        _require_exact_search_route_consume_marker(route, _search_route_consume_markers(db, route))
++        if (
++            values[12] not in {"succeeded", "failed", "cancelled", "ambiguous"}
++            or values[14] != "finished"
++        ):
++            raise _search_route_cleanup_integrity()
++        try:
++            parse_utc_storage(values[15])
++        except (TypeError, ValueError):
++            raise _search_route_cleanup_integrity() from None
++        reservation = db.exec_driver_sql(
++            "SELECT request_id,attempt_id,provider,model,category,pricing_version,"
++            "state,transport_phase,settled_at,reconciled_at FROM budget_reservations WHERE id=?",
++            (str(route.budget_reservation_id),),
++        ).fetchone()
++        if reservation is None or tuple(reservation[:6]) != (
++            str(route.request_id),
++            str(route.attempt_id),
++            route.provider,
++            route.model,
++            route.purpose,
++            route.pricing_version,
++        ):
++            raise _search_route_cleanup_integrity()
++        if reservation[6] not in {"released", "settled"} or reservation[7] != "finished":
++            raise _search_route_cleanup_integrity()
++        try:
++            parse_utc_storage(reservation[9])
++            if reservation[6] == "settled":
++                parse_utc_storage(reservation[8])
++        except (TypeError, ValueError):
++            raise _search_route_cleanup_integrity() from None
++        consumed_ids.add(route_id)
++
++    for key, route_ids in receipts.items():
++        if target_ids.intersection(route_ids):
++            if not set(route_ids).issubset(target_ids):
++                raise _profile_search_pending("profile_search_receipt_integrity")
++            deleted = db.exec_driver_sql("DELETE FROM runtime_settings WHERE key=?", (key,))
++            if deleted.rowcount != 1:
++                raise _search_route_cleanup_integrity()
++    for route_id in sorted(target_ids, key=str):
++        route = routes[route_id]
++        if route_id in consumed_ids:
++            deleted = db.exec_driver_sql(
++                "DELETE FROM idempotency_receipts WHERE operation='search.route.consume' "
++                "AND scope=? AND idempotency_key=? AND state='consumed'",
++                (str(route_id), str(route.attempt_id)),
++            )
++            if deleted.rowcount != 1:
++                raise _search_route_consumption_integrity()
++        deleted = db.exec_driver_sql(
++            "DELETE FROM runtime_settings WHERE key=?",
++            (SqlSearchRouteAuthorizations._key(route_id),),
++        )
++        if deleted.rowcount != 1:
++            raise _search_route_cleanup_integrity()
++    return tuple(sorted(target_ids, key=str))
++
++
+ class StaticSearchPolicyVersion:
+     def __init__(self, version: str) -> None:
+         if type(version) is not str or not 1 <= len(version) <= 128:
+--- a/apps/core/src/tuntun_core/adapters/sqlcipher/data_lifecycle.py
++++ b/apps/core/src/tuntun_core/adapters/sqlcipher/data_lifecycle.py
+@@ -26,17 +26,22 @@
+ from sqlalchemy.exc import IntegrityError as SqlAlchemyIntegrityError
+ from sqlalchemy.exc import OperationalError as SqlAlchemyOperationalError
+ from tuntun_contracts.actions import ActionReceipt
++from tuntun_contracts.budget import BudgetSettlementRequest
+ from tuntun_contracts.memory import MemoryReadContext, MemoryRecord
+ from tuntun_contracts.policy import AuthContext
+ from tuntun_contracts.ports import ClockPort
+ from tuntun_core.adapters.sqlcipher.async_unit_of_work import AsyncUnitOfWorkFactory
+ from tuntun_core.adapters.sqlcipher.connection import _registry_snapshot, open_sqlcipher
++from tuntun_core.adapters.sqlcipher.identity_repositories import (
++    finalize_revoked_subject_provider_calls_in_transaction,
++)
+ from tuntun_core.adapters.sqlcipher.local_memory import LocalMemoryQueryService
+ from tuntun_core.adapters.sqlcipher.memory_projection import current_memory_owner_generation
+ from tuntun_core.adapters.sqlcipher.profile_crypto import ProfileCrypto
+ from tuntun_core.config.secure_paths import ensure_private_directory
+ from tuntun_core.domain.profile import Profile
+ from tuntun_core.services.actions.approval_closure_port import ApprovalClosureHistoryPort
++from tuntun_core.services.budget.guard import BudgetGuard
+ from tuntun_core.services.data_lifecycle.backup import (
+     BackupCreateCommand,
+     BackupIntegrityState,
+@@ -69,8 +74,12 @@
+     _sanitize_result_filename,
+ )
+ from tuntun_core.services.identity.subject_revocation import SubjectAuthorityRevocationCascade
++from tuntun_core.services.identity.subject_revocation_handlers import (
++    ProviderRevocationEvidenceQuarantined,
++)
+ from tuntun_core.services.search.route_authorization import (
+-    release_and_delete_proven_unsent_search_routes_in_transaction,
++    destroy_profile_search_evidence_in_transaction,
++    require_profile_search_cleanup_complete_in_transaction,
+ )
+ from tuntun_core.services.storage_time import parse_utc_storage, utc_storage
+ from tuntun_core.services.transactions.identity_uow import IdentityUnitOfWork
+@@ -1982,11 +1991,6 @@
+             "AND json_extract(value_json,'$.route.subject_id')=?",
+             (str(profile_id),),
+         )
+-        release_and_delete_proven_unsent_search_routes_in_transaction(
+-            tx,
+-            subject_id=profile_id,
+-            now=parse_utc_storage(now_text),
+-        )
+     if _table_exists(tx, "auth_credentials"):
+         tx.exec_driver_sql(
+             "UPDATE auth_credentials SET active=0,revoked_at=? "
+@@ -2781,6 +2785,22 @@
+             await uow.commit()
+ 
+ 
++class SqlProfileDeletionSourceIntegrity:
++    def __init__(self, uow_factory: AsyncUnitOfWorkFactory) -> None:
++        self._uow_factory = uow_factory
++
++    async def require_profile_search_cleanup_complete(self, profile_id: UUID) -> None:
++        async with self._uow_factory() as uow:
++            try:
++                await uow.run_sync(
++                    lambda tx: require_profile_search_cleanup_complete_in_transaction(
++                        tx, profile_id=profile_id
++                    )
++                )
++            finally:
++                await uow.rollback()
++
++
+ class SqlProfileDataDestroyer:
+     def __init__(
+         self,
+@@ -2788,11 +2808,19 @@
+         clock: ClockPort,
+         *,
+         closures: ApprovalClosureHistoryPort,
++        budget_guard: BudgetGuard,
+         subject_revocations: SubjectAuthorityRevocationCascade | None = None,
+     ) -> None:
+         self._uow_factory = uow_factory
+         self._clock = clock
+         self._closures = closures
++        if (
++            type(budget_guard) is not BudgetGuard
++            or budget_guard._uow_factory is not uow_factory
++            or budget_guard._clock is not clock
++        ):
++            raise TypeError("profile deletion budget guard factory/clock mismatch")
++        self._budget_guard = budget_guard
+         self._subject_revocations = subject_revocations
+ 
+     async def destroy_profile_data(
+@@ -2805,18 +2833,35 @@
+             raise TypeError("profile data destruction requires exact profile identity")
+         if expected_version < 1 or type(auth) is not AuthContext or auth.subject_id is None:
+             raise PermissionError("profile_deletion_not_authorized")
+-        if self._subject_revocations is not None:
+-            return await self._destroy_with_subject_revocation_cascade(
+-                profile_id,
+-                expected_version,
+-                auth,
++        try:
++            if self._subject_revocations is not None:
++                return await self._destroy_with_subject_revocation_cascade(
++                    profile_id, expected_version, auth
++                )
++            return await self._destroy_without_subject_revocation_cascade(
++                profile_id, expected_version, auth
+             )
++        except ProviderRevocationEvidenceQuarantined as error:
++            if type(error.request) is not BudgetSettlementRequest:
++                raise TypeError("profile deletion quarantine request invalid") from error
++            await self._budget_guard.freeze_evidence_quarantine(
++                error.request, self._clock.now(), error.reason_code
++            )
++            raise PermissionError(error.reason_code) from error
+ 
+-        return await self._destroy_without_subject_revocation_cascade(
+-            profile_id,
+-            expected_version,
+-            auth,
++    def _destroy_profile_search_dependencies(
++        self,
++        tx: UnitOfWorkProtocol,
++        *,
++        profile_id: UUID,
++        now: datetime,
++    ) -> tuple[UUID, ...]:
++        finalize_revoked_subject_provider_calls_in_transaction(
++            tx, profile_id, now, self._budget_guard
+         )
++        deleted = destroy_profile_search_evidence_in_transaction(tx, subject_id=profile_id, now=now)
++        require_profile_search_cleanup_complete_in_transaction(tx, profile_id=profile_id)
++        return deleted
+ 
+     async def _destroy_with_subject_revocation_cascade(
+         self,
+@@ -2855,6 +2900,7 @@
+                 )
+ 
+                 def fence_and_close(tx: UnitOfWorkProtocol) -> None:
++                    self._destroy_profile_search_dependencies(tx, profile_id=profile_id, now=now)
+                     _mark_deletion_job_tombstone_pending(
+                         tx,
+                         profile_id=profile_id,
+@@ -2893,6 +2939,11 @@
+                 expected_version,
+                 current.authority_generation,
+                 now,
++            )
++            await uow.run_sync(
++                lambda tx: self._destroy_profile_search_dependencies(
++                    tx, profile_id=profile_id, now=now
++                )
+             )
+             await subject_revocations.apply_in_uow(identity_uow, current, revoked, auth, now)
+             await self._dispose_open_action_claims_for_profile(
+@@ -2967,8 +3018,10 @@
+             )
+             if household_id != auth.binding.household_id:
+                 raise PermissionError("profile_deletion_not_authorized")
+-            now_text = utc_storage(self._clock.now())
++            now = self._clock.now()
++            now_text = utc_storage(now)
+             if version == expected_version + 1 and active == 0 and row["revoked_at"] is not None:
++                self._destroy_profile_search_dependencies(tx, profile_id=profile_id, now=now)
+                 _mark_deletion_job_tombstone_pending(
+                     tx,
+                     profile_id=profile_id,
+@@ -2995,6 +3048,7 @@
+                 now_text=now_text,
+             )
+             actor_id = cast(UUID, auth.subject_id)
++            self._destroy_profile_search_dependencies(tx, profile_id=profile_id, now=now)
+             _close_profile_deletion_inventories(
+                 tx,
+                 household_id=household_id,
+--- a/apps/core/src/tuntun_core/services/data_lifecycle/deletion.py
++++ b/apps/core/src/tuntun_core/services/data_lifecycle/deletion.py
+@@ -68,6 +68,10 @@
+     deleted_backup_ids: tuple[UUID, ...]
+ 
+ 
++class ProfileDeletionSourceIntegrityPort(Protocol):
++    async def require_profile_search_cleanup_complete(self, profile_id: UUID) -> None: ...
++
++
+ class ProfileSessionRevocationPort(Protocol):
+     async def revoke_subject(self, profile_id: UUID) -> None: ...
+ 
+@@ -180,6 +184,7 @@
+         self,
+         *,
+         sessions: ProfileSessionRevocationPort,
++        source_integrity: ProfileDeletionSourceIntegrityPort,
+         profile_data: ProfileDataDestroyerPort,
+         deletion_jobs: ProfileDeletionJobRepositoryPort,
+         backups: ManagedBackupCatalogPort,
+@@ -190,6 +195,9 @@
+         action_results: ProfileActionResultCleanupPort | None = None,
+         privacy_authority: PrivacyAuthorityPort | None = None,
+     ) -> None:
++        if not callable(getattr(source_integrity, "require_profile_search_cleanup_complete", None)):
++            raise TypeError("source integrity must expose require_profile_search_cleanup_complete")
++        self._source_integrity = source_integrity
+         self._sessions = sessions
+         self._profile_data = profile_data
+         self._deletion_jobs = deletion_jobs
+@@ -270,6 +278,7 @@
+         household_id: UUID,
+         revoke_sessions: bool,
+     ) -> ProfileDeletionOutcome:
++        await self._source_integrity.require_profile_search_cleanup_complete(job.profile_id)
+         if revoke_sessions:
+             await self._sessions.revoke_subject(job.profile_id)
+         await self._cancel_action_results_for_deleted_profile(job.profile_id)
+--- a/apps/core/src/tuntun_core/bootstrap/action_memory.py
++++ b/apps/core/src/tuntun_core/bootstrap/action_memory.py
+@@ -35,6 +35,7 @@
+     SqlOneTimeActionResultStore,
+     SqlProfileDataDestroyer,
+     SqlProfileDeletionJobRepository,
++    SqlProfileDeletionSourceIntegrity,
+     SqlProfileExportSource,
+     SqlProfileSessionRevocations,
+     action_result_repository_facades,
+@@ -86,6 +87,7 @@
+     MacOSLocalConsoleInspector,
+ )
+ from tuntun_core.services.budget.evidence import BudgetEvidenceService
++from tuntun_core.services.budget.guard import BudgetGuard
+ from tuntun_core.services.data_lifecycle.backup import (
+     BackupExternalActionProvider,
+     BackupLifecycleActionCommandMapper,
+@@ -455,6 +457,7 @@
+     keys: Task1IdentityKeyBundle,
+     *,
+     receipts: ProductionActionReceiptFactory,
++    budget_guard: BudgetGuard,
+     action_results: SqlOneTimeActionResultStore,
+     memory_queries: LocalMemoryQueryService,
+     subject_revocations: SubjectAuthorityRevocationCascade,
+@@ -543,10 +546,12 @@
+         PrivateCommitmentService(keys.action_parameters)
+     )
+     profile_deletions = ProfileDeletionService(
++        source_integrity=SqlProfileDeletionSourceIntegrity(async_uow_factory),
+         sessions=SqlProfileSessionRevocations(async_uow_factory, clock),
+         profile_data=SqlProfileDataDestroyer(
+             async_uow_factory,
+             clock,
++            budget_guard=budget_guard,
+             closures=ApprovalClosureHistory(
+                 evidence=ApprovalEvidenceRepository(commitments=profile_closure_commitments),
+                 commitments=profile_closure_commitments,
+--- a/apps/core/src/tuntun_core/bootstrap/container.py
++++ b/apps/core/src/tuntun_core/bootstrap/container.py
+@@ -2516,6 +2516,7 @@
+                 clock,
+                 task1_keys,
+                 receipts=action_memory.action_receipts,
++                budget_guard=core.budget_guard,
+                 action_results=action_memory.action_results,
+                 memory_queries=action_memory.memory_queries,
+                 subject_revocations=task1_identity.subject_revocation_cascade,
+--- a/tests/integration/data_lifecycle/test_export_delete.py
++++ b/tests/integration/data_lifecycle/test_export_delete.py
+@@ -63,6 +63,7 @@
+     SqlOneTimeActionResultStore,
+     SqlProfileDataDestroyer,
+     SqlProfileDeletionJobRepository,
++    SqlProfileDeletionSourceIntegrity,
+     SqlProfileExportSource,
+     SqlProfileSessionRevocations,
+     _post_deletion_backup_id,
+@@ -157,7 +158,7 @@
+ from tuntun_core.services.storage_time import utc_storage
+ from tuntun_core.services.transactions.identity_uow import IdentityUnitOfWork
+ 
+-from tests.identity_support import build_test_task1_accounting_factory
++from tests.identity_support import build_test_budget_guard, build_test_task1_accounting_factory
+ 
+ NOW = datetime(2026, 9, 5, 9, 15, tzinfo=UTC)
+ PARAMETER_ROOT = b"P" * 32
+@@ -1856,10 +1857,12 @@
+             quarantine_dir=database.path.parent / "post-delete-quarantine",
+         )
+     service = ProfileDeletionService(
++        source_integrity=SqlProfileDeletionSourceIntegrity(factory),
+         sessions=SqlProfileSessionRevocations(factory, clock),
+         profile_data=SqlProfileDataDestroyer(
+             factory,
+             clock,
++            budget_guard=factory_budget_guard,
+             closures=_profile_approval_closures(keys),
+             subject_revocations=identity.subject_revocation_cascade,
+         ),
+@@ -2282,7 +2285,17 @@
+         ).profile_delete(deletion.validated.draft, deletion.validated.binding)
+         auth = _auth(deletion.validated.binding)
+         await SqlProfileDeletionJobRepository(factory, clock).begin_or_resume(command, auth)
+-        return factory, clock, profile_id, deletion, action, memory, auth, identity
++        return (
++            factory,
++            clock,
++            profile_id,
++            deletion,
++            action,
++            memory,
++            auth,
++            identity,
++            factory_budget_guard,
++        )
+     except BaseException as error:
+         try:
+             await factory.aclose()
+@@ -3097,6 +3110,7 @@
+             factory,
+             clock,
+             keys,
++            budget_guard=factory_budget_guard,
+             receipts=runtime.action_receipts,
+             action_results=runtime.action_results,
+             memory_queries=runtime.memory_queries,
+@@ -5645,6 +5659,7 @@
+     backups = ManagedBackupCatalog(profile_backup_ids={profile_id: (uuid4(), uuid4())})
+     database = _DatabaseMaintenance()
+     service = ProfileDeletionService(
++        source_integrity=_CleanProfileSearchIntegrity(),
+         sessions=sessions,
+         profile_data=data,
+         deletion_jobs=jobs,
+@@ -5832,6 +5847,7 @@
+         destroyer = SqlProfileDataDestroyer(
+             factory,
+             clock,
++            budget_guard=factory_budget_guard,
+             closures=_profile_approval_closures(keys),
+         )
+ 
+@@ -5936,12 +5952,14 @@
+         memory,
+         auth,
+         identity,
++        factory_budget_guard,
+     ) = await _profile_closure_scenario(lifecycle_database)
+     try:
+         keys = _task1_test_keys()
+         destroyer = SqlProfileDataDestroyer(
+             factory,
+             clock,
++            budget_guard=factory_budget_guard,
+             closures=_profile_approval_closures(keys),
+             subject_revocations=identity.subject_revocation_cascade,
+         )
+@@ -6008,6 +6026,7 @@
+         memory,
+         auth,
+         _identity,
++        factory_budget_guard,
+     ) = await _profile_closure_scenario(lifecycle_database)
+     try:
+         with lifecycle_database.engine.begin() as connection:
+@@ -6071,6 +6090,7 @@
+                 await SqlProfileDataDestroyer(
+                     factory,
+                     clock,
++                    budget_guard=factory_budget_guard,
+                     closures=_profile_approval_closures(_task1_test_keys()),
+                 ).destroy_profile_data(
+                     profile_id,
+@@ -6104,6 +6124,7 @@
+         memory,
+         auth,
+         _identity,
++        factory_budget_guard,
+     ) = await _profile_closure_scenario(lifecycle_database)
+     task: asyncio.Task[object] | None = None
+     waiter: asyncio.Task[bool] | None = None
+@@ -6156,6 +6177,7 @@
+             SqlProfileDataDestroyer(
+                 factory,
+                 clock,
++                budget_guard=factory_budget_guard,
+                 closures=_profile_approval_closures(_task1_test_keys()),
+             ).destroy_profile_data(
+                 profile_id,
+@@ -6272,6 +6294,7 @@
+             factory,
+             clock,
+             keys,
++            budget_guard=factory_budget_guard,
+             receipts=runtime.action_receipts,
+             action_results=runtime.action_results,
+             memory_queries=runtime.memory_queries,
+@@ -6453,6 +6476,7 @@
+             factory,
+             clock,
+             keys,
++            budget_guard=factory_budget_guard,
+             receipts=runtime.action_receipts,
+             action_results=runtime.action_results,
+             memory_queries=runtime.memory_queries,
+@@ -6586,6 +6610,7 @@
+             restarted_factory,
+             clock,
+             keys,
++            budget_guard=restarted_factory_budget_guard,
+             receipts=restarted_runtime.action_receipts,
+             action_results=restarted_runtime.action_results,
+             memory_queries=restarted_runtime.memory_queries,
+@@ -6684,6 +6709,7 @@
+             factory,
+             clock,
+             keys,
++            budget_guard=factory_budget_guard,
+             receipts=runtime.action_receipts,
+             action_results=runtime.action_results,
+             memory_queries=runtime.memory_queries,
+@@ -6798,6 +6824,7 @@
+             restarted_factory,
+             clock,
+             keys,
++            budget_guard=restarted_factory_budget_guard,
+             receipts=restarted_runtime.action_receipts,
+             action_results=restarted_runtime.action_results,
+             memory_queries=restarted_runtime.memory_queries,
+@@ -7333,9 +7360,11 @@
+ 
+         clock = _MutableClock(NOW)
+         deletion_jobs = SqlProfileDeletionJobRepository(async_uow_factory, clock)
++        factory_budget_guard = build_test_budget_guard(async_uow_factory, clock, _task1_test_keys())
+         destroyer = SqlProfileDataDestroyer(
+             async_uow_factory,
+             clock,
++            budget_guard=factory_budget_guard,
+             closures=_profile_approval_closures(_task1_test_keys()),
+         )
+         await deletion_jobs.begin_or_resume(command, auth)
+@@ -7386,3 +7415,387 @@
+ 
+ async def _unused_post_deletion_backup(job_id: UUID, profile_id: UUID) -> PostDeletionBackup:
+     return PostDeletionBackup(job_id=job_id, profile_id=profile_id, backup_id=uuid4())
++
++
++class _CleanProfileSearchIntegrity:
++    async def require_profile_search_cleanup_complete(self, profile_id: UUID) -> None:
++        assert type(profile_id) is UUID
++
++
++def _search_case_deletion_service(case: Any) -> ProfileDeletionService:
++    clock = case.guard._clock
++    return ProfileDeletionService(
++        sessions=SqlProfileSessionRevocations(case.factory, clock),
++        source_integrity=SqlProfileDeletionSourceIntegrity(case.factory),
++        profile_data=case.destroyer,
++        deletion_jobs=SqlProfileDeletionJobRepository(case.factory, clock),
++        backups=_CompletingManagedBackupCatalog(),
++        database=SqlDatabaseMaintenance(case.factory),
++        binding_verifier=ActionBindingVerifier(),
++        parameter_verifier=ActionParameterBindingVerifier(PARAMETER_ROOT, key_id=PARAMETER_KEY_ID),
++        action_results=SqlOneTimeActionResultStore(case.factory, clock=clock),
++    )
++
++
++@pytest.mark.asyncio
++@pytest.mark.parametrize("decision_code", ("answered_with_citations", "no_accepted_public_sources"))
++@pytest.mark.parametrize("cascade", (True, False))
++async def test_authentic_search_profile_service_completes_and_replays_preserving_audit(
++    lifecycle_database,
++    decision_code,
++    cascade,
++):
++    from tuntun_core.services.audit.ledger import AsyncAuditLedger, AuditLedger
++
++    from tests.integration.data_lifecycle.test_profile_search_transaction import (
++        _chain_snapshot,
++        _complete_rows,
++        _full_snapshot,
++        _profile_case,
++        _profile_state,
++    )
++
++    case = await _profile_case(
++        migrated_database=lifecycle_database,
++        decision_code=decision_code,
++        transport_phase="network_invocation_starting",
++    )
++    try:
++        if not cascade:
++            case.destroyer = SqlProfileDataDestroyer(
++                case.factory,
++                case.guard._clock,
++                budget_guard=case.guard,
++                closures=_profile_approval_closures(_task1_test_keys()),
++            )
++        keys = _task1_test_keys()
++        audit = AsyncAuditLedger(
++            AuditLedger(
++                keys.audit_chain.key_id,
++                keys.audit_chain.root_key,
++                case.guard._clock,
++            )
++        )
++        async with case.factory() as uow:
++            profile = await uow.profiles.get(case.profile_id)
++            await audit.append(uow, uow.profiles.created_audit(profile, case.auth))
++            await audit.seal(uow, 1, 1)
++            await uow.commit()
++        async with case.factory() as uow:
++            audit_before = await uow.run_sync(
++                lambda db: (
++                    _complete_rows(db, "SELECT * FROM audit_receipts ORDER BY ordinal"),
++                    _complete_rows(db, "SELECT * FROM audit_segments ORDER BY first_ordinal"),
++                )
++            )
++            await uow.rollback()
++        assert all(audit_before)
++        target_before = await _chain_snapshot(case.factory, case.target)
++        unrelated_before = await _chain_snapshot(case.factory, case.unrelated)
++        service = _search_case_deletion_service(case)
++        outcome = await service.delete_or_resume(case.command, case.auth)
++        assert outcome.state == "complete"
++        assert (await _profile_state(case))[1] == ("complete",)
++        after = await _chain_snapshot(case.factory, case.target)
++        assert after["route"] == after["receipt"] == after["marker"] == ()
++        for name in ("call", "reservation", "ledger"):
++            assert after[name] == target_before[name]
++        assert await _chain_snapshot(case.factory, case.unrelated) == unrelated_before
++        async with case.factory() as uow:
++            audit_after = await uow.run_sync(
++                lambda db: (
++                    _complete_rows(db, "SELECT * FROM audit_receipts ORDER BY ordinal"),
++                    _complete_rows(db, "SELECT * FROM audit_segments ORDER BY first_ordinal"),
++                )
++            )
++            await uow.rollback()
++        assert audit_after == audit_before
++        committed = await _full_snapshot(case.factory)
++        assert await service.delete_or_resume(case.command, case.auth) == outcome
++        assert await _full_snapshot(case.factory) == committed
++    finally:
++        await case.factory.aclose()
++
++
++@pytest.mark.asyncio
++@pytest.mark.parametrize("cascade", (True, False))
++async def test_profile_search_consumed_proven_unsent_finalizes_before_route_loss(
++    lifecycle_database,
++    cascade,
++):
++    from tests.integration.data_lifecycle.test_profile_search_transaction import (
++        _chain_snapshot,
++        _one,
++        _profile_case,
++    )
++
++    case = await _profile_case(
++        migrated_database=lifecycle_database,
++        decision_code=None,
++        transport_phase="claim_begun",
++    )
++    try:
++        if not cascade:
++            case.destroyer = SqlProfileDataDestroyer(
++                case.factory,
++                case.guard._clock,
++                budget_guard=case.guard,
++                closures=_profile_approval_closures(_task1_test_keys()),
++            )
++        before = await _chain_snapshot(case.factory, case.target)
++        assert _one(before["call"])["transport_phase"] == "claim_begun"
++        assert _one(before["reservation"])["state"] == "reserved"
++        assert (
++            await _search_case_deletion_service(case).delete(case.command, case.auth)
++        ).state == "complete"
++        after = await _chain_snapshot(case.factory, case.target)
++        assert after["route"] == after["receipt"] == after["marker"] == after["ledger"] == ()
++        assert _one(after["call"])["outcome"] == "cancelled"
++        assert _one(after["reservation"])["state"] == "released"
++        if cascade:
++            assert await case.identity.revocation_worker.run_one_periodic_drain() == 1
++        assert await _chain_snapshot(case.factory, case.target) == after
++    finally:
++        await case.factory.aclose()
++
++
++@pytest.mark.asyncio
++@pytest.mark.parametrize("record", ("route", "receipt", "marker"))
++async def test_profile_search_exact_delete_row_count_failure_rolls_back_service(
++    lifecycle_database,
++    record,
++):
++    from tests.integration.data_lifecycle.test_profile_search_transaction import (
++        _full_snapshot,
++        _profile_case,
++        _profile_state,
++    )
++
++    case = await _profile_case(
++        migrated_database=lifecycle_database,
++        decision_code="answered_with_citations",
++        transport_phase="network_invocation_starting",
++    )
++    table = "idempotency_receipts" if record == "marker" else "runtime_settings"
++    when = (
++        "OLD.operation='search.route.consume'"
++        if record == "marker"
++        else "OLD.key="
++        + "'"
++        + (
++            case.target.receipt_key
++            if record == "receipt"
++            else f"search.route.authorization.{case.target.route.route_authorization_id}"
++        )
++        + "'"
++    )
++    try:
++        with lifecycle_database.engine.begin() as db:
++            db.exec_driver_sql(
++                f"CREATE TRIGGER test_profile_search_delete_fence BEFORE DELETE ON {table} "
++                f"WHEN {when} BEGIN SELECT RAISE(IGNORE); END"
++            )
++        before = await _full_snapshot(case.factory)
++        with pytest.raises(PermissionError, match="search_route_(cleanup|consumption)_integrity"):
++            await _search_case_deletion_service(case).delete(case.command, case.auth)
++        after = await _full_snapshot(case.factory)
++        # Session revocation is intentionally committed before the destroy UoW.
++        assert all(dict(row)["speaker_subject_id"] is None for row in after["sessions"])
++        assert {key: value for key, value in after.items() if key != "sessions"} == {
++            key: value for key, value in before.items() if key != "sessions"
++        }
++        assert (await _profile_state(case))[1] == ("open",)
++    finally:
++        with lifecycle_database.engine.begin() as db:
++            db.exec_driver_sql("DROP TRIGGER IF EXISTS test_profile_search_delete_fence")
++        await case.factory.aclose()
++
++
++@pytest.mark.asyncio
++@pytest.mark.parametrize("failure", ("ledger_insert", "terminal_verification", "settlement"))
++async def test_profile_search_failed_accounting_never_completes_service(
++    lifecycle_database,
++    monkeypatch,
++    failure,
++):
++    from tests.integration.data_lifecycle.test_profile_search_transaction import (
++        _chain_snapshot,
++        _full_snapshot,
++        _profile_case,
++        _profile_state,
++    )
++
++    case = await _profile_case(
++        migrated_database=lifecycle_database,
++        decision_code="answered_with_citations" if failure == "terminal_verification" else None,
++        transport_phase="marked_sent",
++    )
++    try:
++        if failure == "ledger_insert":
++            with lifecycle_database.engine.begin() as db:
++                db.exec_driver_sql(
++                    "CREATE TRIGGER test_profile_search_ledger_fence BEFORE INSERT ON cost_ledger "
++                    "BEGIN SELECT RAISE(IGNORE); END"
++                )
++            reason = "budget_ledger_insert_failed"
++        elif failure == "terminal_verification":
++            with lifecycle_database.engine.begin() as db:
++                db.exec_driver_sql(
++                    "DELETE FROM cost_ledger WHERE reservation_id=?",
++                    (str(case.target.route.budget_reservation_id),),
++                )
++            reason = "budget_terminal_settlement_unproven"
++        else:
++
++            def fail(*args, **kwargs):
++                raise PermissionError("injected_settlement_failure")
++
++            monkeypatch.setattr(case.guard, "settle_in_transaction", fail)
++            reason = "injected_settlement_failure"
++        before = await _full_snapshot(case.factory)
++        target_before = await _chain_snapshot(case.factory, case.target)
++        with pytest.raises(PermissionError, match=reason):
++            await _search_case_deletion_service(case).delete(case.command, case.auth)
++        after = await _full_snapshot(case.factory)
++        # Session revocation is intentionally committed before the destroy UoW.
++        assert all(dict(row)["speaker_subject_id"] is None for row in after["sessions"])
++        assert {key: value for key, value in after.items() if key != "sessions"} == {
++            key: value for key, value in before.items() if key != "sessions"
++        }
++        assert await _chain_snapshot(case.factory, case.target) == target_before
++        assert (await _profile_state(case))[1] == ("open",)
++    finally:
++        if failure == "ledger_insert":
++            with lifecycle_database.engine.begin() as db:
++                db.exec_driver_sql("DROP TRIGGER IF EXISTS test_profile_search_ledger_fence")
++        await case.factory.aclose()
++
++
++@pytest.mark.asyncio
++@pytest.mark.parametrize("transport_phase", ("marked_sent", "network_invocation_starting"))
++async def test_profile_search_inflight_service_completes_then_worker_drains(
++    lifecycle_database,
++    transport_phase,
++):
++    from tests.integration.data_lifecycle.test_profile_search_transaction import (
++        _chain_snapshot,
++        _one,
++        _profile_case,
++        _profile_state,
++    )
++
++    case = await _profile_case(
++        migrated_database=lifecycle_database,
++        decision_code=None,
++        transport_phase=transport_phase,
++    )
++    try:
++        service = _search_case_deletion_service(case)
++        outcome = await service.delete(case.command, case.auth)
++        assert outcome.state == "complete"
++        assert (await _profile_state(case))[1] == ("complete",)
++        after = await _chain_snapshot(case.factory, case.target)
++        assert after["route"] == after["receipt"] == after["marker"] == ()
++        ledger = _one(after["ledger"])
++        assert ledger["conservative_estimate_used"] == 1
++        assert ledger["charged_micros_sgd"] == ledger["reserved_micros_sgd"]
++        assert _one(after["call"])["outcome"] == "ambiguous"
++        assert _one(after["reservation"])["state"] == "settled"
++        assert await case.identity.revocation_worker.run_one_periodic_drain() == 1
++        assert await case.identity.revocation_worker.run_one_periodic_drain() == 0
++        assert await _chain_snapshot(case.factory, case.target) == after
++        assert await service.delete(case.command, case.auth) == outcome
++    finally:
++        await case.factory.aclose()
++
++
++@pytest.mark.asyncio
++@pytest.mark.parametrize(
++    "corruption", ("missing_receipt_route", "malformed_receipt", "orphan_current", "orphan_expired")
++)
++async def test_profile_search_unassignable_graph_rolls_back_active_service(
++    lifecycle_database,
++    corruption,
++):
++    from tests.integration.data_lifecycle.test_profile_search_transaction import (
++        _full_snapshot,
++        _profile_case,
++        _profile_state,
++    )
++
++    case = await _profile_case(
++        migrated_database=lifecycle_database,
++        decision_code="answered_with_citations",
++        transport_phase="network_invocation_starting",
++    )
++    try:
++        with lifecycle_database.engine.begin() as db:
++            if corruption == "missing_receipt_route":
++                values = case.target.receipt.model_dump(mode="python")
++                values["route_authorization_ids"] = (uuid4(),)
++                receipt = type(case.target.receipt).model_validate(values)
++                db.exec_driver_sql(
++                    "UPDATE runtime_settings SET value_json=? WHERE key=?",
++                    (canonical_bytes(receipt).decode(), case.target.receipt_key),
++                )
++                reason = "profile_search_receipt_orphan_unassignable"
++            elif corruption == "malformed_receipt":
++                db.exec_driver_sql(
++                    "UPDATE runtime_settings SET value_json='{}' WHERE key=?",
++                    (case.target.receipt_key,),
++                )
++                reason = "profile_search_receipt_integrity"
++            else:
++                expiry = NOW + timedelta(days=-1 if corruption == "orphan_expired" else 1)
++                db.exec_driver_sql(
++                    "INSERT INTO idempotency_receipts "
++                    "(id,operation,scope,idempotency_key,state,first_seen_at,"
++                    "last_seen_at,expires_at) "
++                    "VALUES (?,'search.route.consume',?,?,'consumed',?,?,?)",
++                    (
++                        str(uuid4()),
++                        str(uuid4()),
++                        str(uuid4()),
++                        utc_storage(NOW),
++                        utc_storage(NOW),
++                        utc_storage(expiry),
++                    ),
++                )
++                reason = "profile_search_consumption_orphan_unassignable"
++        before = await _full_snapshot(case.factory)
++        with pytest.raises(ManagedBackupReconciliationPending, match=reason):
++            await _search_case_deletion_service(case).delete(case.command, case.auth)
++        after = await _full_snapshot(case.factory)
++        assert {key: value for key, value in after.items() if key != "sessions"} == {
++            key: value for key, value in before.items() if key != "sessions"
++        }
++        assert (await _profile_state(case))[1] == ("open",)
++    finally:
++        await case.factory.aclose()
++
++
++@pytest.mark.asyncio
++async def test_profile_search_destroyer_requires_same_factory_and_clock(lifecycle_database):
++    from tests.integration.data_lifecycle.test_profile_search_transaction import _profile_case
++
++    case = await _profile_case(
++        migrated_database=lifecycle_database,
++        decision_code=None,
++        transport_phase="claim_begun",
++    )
++    other_factory = AsyncUnitOfWorkFactory(lifecycle_database.engine)
++    try:
++        for factory, clock in (
++            (case.factory, _MutableClock(NOW)),
++            (other_factory, case.guard._clock),
++        ):
++            with pytest.raises(TypeError, match="budget guard factory/clock mismatch"):
++                SqlProfileDataDestroyer(
++                    factory,
++                    clock,
++                    budget_guard=case.guard,
++                    closures=_profile_approval_closures(_task1_test_keys()),
++                )
++    finally:
++        await other_factory.aclose()
++        await case.factory.aclose()
+--- a/tests/e2e/test_privacy_interrupt.py
++++ b/tests/e2e/test_privacy_interrupt.py
+@@ -1026,6 +1026,7 @@
+     )
+     auth = _auth(binding, profile_id)
+     service = ProfileDeletionService(
++        source_integrity=_CleanProfileSearchIntegrity(),
+         sessions=_ProfileSessions(),
+         profile_data=_ProfileData(),
+         deletion_jobs=SqlProfileDeletionJobRepository(factory, FakeClock(_NOW)),
+@@ -1179,3 +1180,8 @@
+     assert authority.is_closed
+     assert harness.worker.global_sweep_requested
+     assert harness.activation_job_count(privacy.receipt_id) == 0
++
++
++class _CleanProfileSearchIntegrity:
++    async def require_profile_search_cleanup_complete(self, profile_id: UUID) -> None:
++        assert type(profile_id) is UUID
+--- a/tests/security/test_deletion_completeness.py
++++ b/tests/security/test_deletion_completeness.py
+@@ -261,6 +261,7 @@
+     jobs = _DeletionJobs(profile_id, idempotency_key)
+     database = _DatabaseMaintenance()
+     service = ProfileDeletionService(
++        source_integrity=_CleanProfileSearchIntegrity(),
+         sessions=sessions,
+         profile_data=data,
+         deletion_jobs=jobs,
+@@ -387,3 +388,8 @@
+     assert database.checkpoints == 1
+     assert jobs.job.state == "complete"
+     assert jobs.job.post_deletion_backup_id == outcome.post_deletion_backup_id
++
++
++class _CleanProfileSearchIntegrity:
++    async def require_profile_search_cleanup_complete(self, profile_id: UUID) -> None:
++        assert type(profile_id) is UUID
+--- a/tests/integration/test_owner_provider_budget_http.py
++++ b/tests/integration/test_owner_provider_budget_http.py
+@@ -196,6 +196,7 @@
+             factory,
+             clock,
+             keys,
++            budget_guard=budget_guard,
+             receipts=actions.action_receipts,
+             action_results=actions.action_results,
+             memory_queries=actions.memory_queries,
+--- a/tests/integration/storage/test_owner_profile_results.py
++++ b/tests/integration/storage/test_owner_profile_results.py
+@@ -172,6 +172,7 @@
+             factory,
+             clock,
+             keys,
++            budget_guard=budget_guard,
+             receipts=actions.action_receipts,
+             action_results=actions.action_results,
+             memory_queries=actions.memory_queries,
+--- a/tests/integration/storage/test_owner_profile_mutations.py
++++ b/tests/integration/storage/test_owner_profile_mutations.py
+@@ -183,6 +183,7 @@
+             factory,
+             clock,
+             keys,
++            budget_guard=budget_guard,
+             receipts=actions.action_receipts,
+             action_results=actions.action_results,
+             memory_queries=actions.memory_queries,
+--- a/tests/integration/storage/test_owner_read_runtime.py
++++ b/tests/integration/storage/test_owner_read_runtime.py
+@@ -363,6 +363,7 @@
+             factory,
+             clock,
+             keys,
++            budget_guard=budget_guard,
+             receipts=actions.action_receipts,
+             action_results=actions.action_results,
+             memory_queries=actions.memory_queries,
+--- a/tests/integration/storage/test_owner_memory_mutations.py
++++ b/tests/integration/storage/test_owner_memory_mutations.py
+@@ -196,6 +196,7 @@
+             factory,
+             clock,
+             keys,
++            budget_guard=budget_guard,
+             receipts=actions.action_receipts,
+             action_results=actions.action_results,
+             memory_queries=actions.memory_queries,
+--- a/tests/integration/identity/test_production_container_wiring.py
++++ b/tests/integration/identity/test_production_container_wiring.py
+@@ -1587,6 +1587,11 @@
+             assert not hasattr(provider._memory_exports, "_action_results")
+             assert not hasattr(provider._profile_exports, "_action_results")
+             assert startup_lifecycle._profile_deletions is provider.profile_deletions
++            destroyer = provider.profile_deletions._profile_data
++            assert destroyer._budget_guard is production.core.budget_guard
++            assert destroyer._uow_factory is async_uow_factory
++            assert destroyer._clock is clock
++            assert provider.profile_deletions._source_integrity._uow_factory is async_uow_factory
+         for action_name in BACKUP_ACTION_NAMES:
+             provider = production.action_memory.action_provider_registry.get(action_name).provider
+             assert type(provider) is BackupExternalActionProvider
+--- a/tests/unit/data_lifecycle/test_profile_deletion_source_integrity.py
++++ b/tests/unit/data_lifecycle/test_profile_deletion_source_integrity.py
+@@ -0,0 +1,581 @@
++from __future__ import annotations
++
++import asyncio
++from dataclasses import dataclass, replace
++from datetime import UTC, datetime
++from typing import Any
++from uuid import UUID, uuid4
++
++import pytest
++from tuntun_contracts.actions import ActionBinding
++from tuntun_contracts.base import canonical_mapping_bytes
++from tuntun_contracts.commitments import commit_private
++from tuntun_contracts.policy import AssuranceLevel, AuthContext
++from tuntun_core.services.actions.parameter_binding import (
++    ActionBindingVerifier,
++    ActionParameterBindingVerifier,
++)
++from tuntun_core.services.data_lifecycle.deletion import (
++    BackupReconciliationResult,
++    ManagedBackupReconciliationPending,
++    PostDeletionBackup,
++    ProfileDeletionCommand,
++    ProfileDeletionJob,
++    ProfileDeletionOutcome,
++    ProfileDeletionService,
++    profile_delete_parameters,
++)
++
++NOW = datetime(2026, 9, 23, 10, tzinfo=UTC)
++PARAMETER_ROOT = b"P" * 32
++PARAMETER_KEY_ID = "params-v1"
++
++Event = tuple[Any, ...]
++
++
++def _command(
++    profile_id: UUID,
++    household_id: UUID,
++    idempotency_key: UUID,
++) -> tuple[ProfileDeletionCommand, AuthContext]:
++    proposal_id = uuid4()
++    parameters = profile_delete_parameters(profile_id=profile_id, expected_version=3)
++    binding = ActionBinding(
++        household_id=household_id,
++        proposal_id=proposal_id,
++        turn_id=uuid4(),
++        idempotency_key=idempotency_key,
++        action_name="profile.delete",
++        resource_type="profile",
++        resource_id=profile_id,
++        parameter_commitment=commit_private(
++            PARAMETER_ROOT,
++            PARAMETER_KEY_ID,
++            "action.parameters",
++            canonical_mapping_bytes(parameters),
++        ),
++        policy_version="phase1-v1",
++        session_id=uuid4(),
++        subject_id=profile_id,
++    )
++    command = ProfileDeletionCommand(
++        household_id=household_id,
++        proposal_id=proposal_id,
++        idempotency_key=idempotency_key,
++        profile_id=profile_id,
++        expected_version=3,
++        binding=binding,
++    )
++    auth = AuthContext(
++        grant_id=uuid4(),
++        subject_id=profile_id,
++        binding=binding,
++        assurance=AssuranceLevel.PASSKEY_VERIFIED,
++        assurance_source="passkey",
++        consumed_at=NOW,
++    )
++    return command, auth
++
++
++class _SourceIntegrity:
++    """Deterministic port fake; it does not model SQL graph ownership."""
++
++    def __init__(
++        self,
++        events: list[Event],
++        outcomes: tuple[str | None, ...] = (),
++    ) -> None:
++        self.events = events
++        self.outcomes = list(outcomes)
++        self.profile_ids: list[UUID] = []
++
++    async def require_profile_search_cleanup_complete(self, profile_id: UUID) -> None:
++        self.events.append(("source_integrity", profile_id))
++        self.profile_ids.append(profile_id)
++        outcome = self.outcomes.pop(0) if self.outcomes else None
++        if outcome is not None:
++            raise ManagedBackupReconciliationPending(outcome)
++
++
++class _SuspendingSourceIntegrity:
++    def __init__(self, events: list[Event]) -> None:
++        self.events = events
++        self.profile_ids: list[UUID] = []
++        self.entered = asyncio.Event()
++        self.release = asyncio.Event()
++
++    async def require_profile_search_cleanup_complete(self, profile_id: UUID) -> None:
++        self.events.append(("source_integrity", profile_id))
++        self.profile_ids.append(profile_id)
++        self.entered.set()
++        await self.release.wait()
++
++
++class _Sessions:
++    def __init__(self, events: list[Event]) -> None:
++        self.events = events
++
++    async def revoke_subject(self, profile_id: UUID) -> None:
++        self.events.append(("sessions", profile_id))
++
++
++class _ActionResults:
++    def __init__(self, events: list[Event]) -> None:
++        self.events = events
++
++    async def cancel_available_for_deleted_profile(self, profile_id: UUID) -> tuple[str, ...]:
++        self.events.append(("action_results", profile_id))
++        return ()
++
++
++class _ProfileData:
++    def __init__(self, events: list[Event], tombstone_receipt_id: UUID) -> None:
++        self.events = events
++        self.tombstone_receipt_id = tombstone_receipt_id
++
++    async def destroy_profile_data(
++        self,
++        profile_id: UUID,
++        expected_version: int,
++        auth: AuthContext,
++    ) -> UUID:
++        assert type(auth) is AuthContext
++        self.events.append(("destroy", profile_id, expected_version))
++        return self.tombstone_receipt_id
++
++
++class _DeletionJobs:
++    def __init__(self, events: list[Event], job: ProfileDeletionJob) -> None:
++        self.events = events
++        self.job = job
++
++    async def begin_or_resume(
++        self,
++        command: ProfileDeletionCommand,
++        auth: AuthContext,
++    ) -> ProfileDeletionJob:
++        assert type(command) is ProfileDeletionCommand
++        assert type(auth) is AuthContext
++        self.events.append(("job_lookup", command.profile_id, command.idempotency_key))
++        return self.job
++
++    async def require_completed_in_uow(
++        self,
++        uow: object,
++        command: ProfileDeletionCommand,
++    ) -> ProfileDeletionJob:
++        del uow, command
++        raise AssertionError("completion lookup is outside this boundary")
++
++    async def mark_backup_reconciliation_pending(
++        self,
++        job_id: UUID,
++        tombstone_receipt_id: UUID,
++    ) -> ProfileDeletionJob:
++        self.events.append(("mark_pending", job_id, tombstone_receipt_id))
++        self.job = replace(
++            self.job,
++            state="backup_reconciliation_pending",
++            tombstone_receipt_id=tombstone_receipt_id,
++        )
++        return self.job
++
++    async def complete_once(
++        self,
++        job_id: UUID,
++        post_deletion_backup_id: UUID,
++    ) -> ProfileDeletionJob:
++        self.events.append(("complete", job_id, post_deletion_backup_id))
++        self.job = replace(
++            self.job,
++            state="complete",
++            post_deletion_backup_id=post_deletion_backup_id,
++        )
++        return self.job
++
++    async def pending_backup_reconciliation_jobs(self) -> tuple[ProfileDeletionJob, ...]:
++        self.events.append(("pending_job_lookup",))
++        if self.job.state == "backup_reconciliation_pending":
++            return (self.job,)
++        return ()
++
++
++class _Backups:
++    def __init__(self, events: list[Event], post_deletion_backup_id: UUID) -> None:
++        self.events = events
++        self.post_deletion_backup_id = post_deletion_backup_id
++
++    async def delete_all_containing(self, profile_id: UUID) -> BackupReconciliationResult:
++        self.events.append(("backups", profile_id))
++        return BackupReconciliationResult(deleted_backup_ids=())
++
++    async def create_verified_post_deletion_once(
++        self,
++        job_id: UUID,
++        profile_id: UUID,
++    ) -> PostDeletionBackup:
++        self.events.append(("archive_adopt", job_id, profile_id))
++        return PostDeletionBackup(
++            job_id=job_id,
++            profile_id=profile_id,
++            backup_id=self.post_deletion_backup_id,
++        )
++
++
++class _PostDeletionBackups:
++    def __init__(self, events: list[Event], backup_id: UUID) -> None:
++        self.events = events
++        self.backup_id = backup_id
++
++    async def create_verified_post_deletion_backup(
++        self,
++        *,
++        job_id: UUID,
++        profile_id: UUID,
++        household_id: UUID,
++    ) -> PostDeletionBackup:
++        self.events.append(("archive_create", job_id, profile_id, household_id))
++        return PostDeletionBackup(
++            job_id=job_id,
++            profile_id=profile_id,
++            backup_id=self.backup_id,
++        )
++
++
++class _Database:
++    def __init__(self, events: list[Event]) -> None:
++        self.events = events
++
++    async def checkpoint_truncate_wal(self) -> None:
++        self.events.append(("wal",))
++
++
++@dataclass(slots=True)
++class _Harness:
++    service: ProfileDeletionService
++    jobs: _DeletionJobs
++    integrity: Any
++    events: list[Event]
++    profile_id: UUID
++    household_id: UUID
++    job_id: UUID
++    idempotency_key: UUID
++    tombstone_receipt_id: UUID
++    post_deletion_backup_id: UUID
++    command: ProfileDeletionCommand
++    auth: AuthContext
++
++
++def _service_dependencies(
++    *,
++    events: list[Event],
++    jobs: _DeletionJobs,
++    tombstone_receipt_id: UUID,
++    post_deletion_backup_id: UUID,
++) -> dict[str, object]:
++    return {
++        "sessions": _Sessions(events),
++        "profile_data": _ProfileData(events, tombstone_receipt_id),
++        "deletion_jobs": jobs,
++        "backups": _Backups(events, post_deletion_backup_id),
++        "database": _Database(events),
++        "binding_verifier": ActionBindingVerifier(),
++        "parameter_verifier": ActionParameterBindingVerifier(
++            PARAMETER_ROOT,
++            key_id=PARAMETER_KEY_ID,
++        ),
++        "post_deletion_backups": _PostDeletionBackups(events, post_deletion_backup_id),
++        "action_results": _ActionResults(events),
++    }
++
++
++def _harness(
++    *,
++    state: str = "backup_reconciliation_pending",
++    integrity: Any | None = None,
++    integrity_outcomes: tuple[str | None, ...] = (),
++) -> _Harness:
++    events: list[Event] = []
++    profile_id = uuid4()
++    household_id = uuid4()
++    job_id = uuid4()
++    idempotency_key = uuid4()
++    tombstone_receipt_id = uuid4()
++    post_deletion_backup_id = uuid4()
++    command, auth = _command(profile_id, household_id, idempotency_key)
++    job = ProfileDeletionJob(
++        job_id=job_id,
++        profile_id=profile_id,
++        idempotency_key=idempotency_key,
++        state=state,  # type: ignore[arg-type]
++        tombstone_receipt_id=(
++            tombstone_receipt_id if state == "backup_reconciliation_pending" else None
++        ),
++        household_id=household_id,
++    )
++    jobs = _DeletionJobs(events, job)
++    source_integrity = integrity or _SourceIntegrity(events, integrity_outcomes)
++    dependencies = _service_dependencies(
++        events=events,
++        jobs=jobs,
++        tombstone_receipt_id=tombstone_receipt_id,
++        post_deletion_backup_id=post_deletion_backup_id,
++    )
++    service = ProfileDeletionService(
++        **dependencies,
++        source_integrity=source_integrity,
++    )
++    return _Harness(
++        service=service,
++        jobs=jobs,
++        integrity=source_integrity,
++        events=events,
++        profile_id=profile_id,
++        household_id=household_id,
++        job_id=job_id,
++        idempotency_key=idempotency_key,
++        tombstone_receipt_id=tombstone_receipt_id,
++        post_deletion_backup_id=post_deletion_backup_id,
++        command=command,
++        auth=auth,
++    )
++
++
++def _event_names(events: list[Event]) -> list[str]:
++    return [str(event[0]) for event in events]
++
++
++def _bare_dependencies() -> dict[str, object]:
++    events: list[Event] = []
++    profile_id, household_id, idempotency_key = uuid4(), uuid4(), uuid4()
++    jobs = _DeletionJobs(
++        events,
++        ProfileDeletionJob(
++            job_id=uuid4(),
++            profile_id=profile_id,
++            idempotency_key=idempotency_key,
++            state="backup_reconciliation_pending",
++            tombstone_receipt_id=uuid4(),
++            household_id=household_id,
++        ),
++    )
++    return _service_dependencies(
++        events=events,
++        jobs=jobs,
++        tombstone_receipt_id=uuid4(),
++        post_deletion_backup_id=uuid4(),
++    )
++
++
++def test_source_integrity_is_a_required_constructor_dependency() -> None:
++    with pytest.raises(TypeError):
++        ProfileDeletionService(**_bare_dependencies())
++
++
++@pytest.mark.parametrize(
++    "invalid",
++    [
++        object(),
++        type("MissingIntegrityMethod", (), {})(),
++        type(
++            "NonCallableIntegrity",
++            (),
++            {"require_profile_search_cleanup_complete": None},
++        )(),
++    ],
++)
++def test_source_integrity_rejects_missing_or_noncallable_method(invalid: object) -> None:
++    with pytest.raises(TypeError):
++        ProfileDeletionService(**_bare_dependencies(), source_integrity=invalid)
++
++
++def test_source_integrity_accepts_a_correctly_shaped_async_port() -> None:
++    events: list[Event] = []
++    integrity = _SourceIntegrity(events)
++
++    service = ProfileDeletionService(
++        **_bare_dependencies(),
++        source_integrity=integrity,
++    )
++
++    assert type(service) is ProfileDeletionService
++
++
++@pytest.mark.asyncio
++@pytest.mark.parametrize(
++    "reason",
++    [
++        "profile_search_evidence_retained",
++        "profile_search_receipt_orphan_unassignable",
++        "profile_search_receipt_integrity",
++        "profile_search_consumption_orphan_unassignable",
++    ],
++)
++async def test_startup_pending_job_propagates_integrity_reason_before_effects(
++    reason: str,
++) -> None:
++    harness = _harness(integrity_outcomes=(reason,))
++
++    with pytest.raises(ManagedBackupReconciliationPending) as caught:
++        await harness.service.reconcile_pending()
++
++    assert caught.value.args == (reason,)
++    assert harness.integrity.profile_ids == [harness.profile_id]
++    assert harness.events == [
++        ("pending_job_lookup",),
++        ("source_integrity", harness.profile_id),
++    ]
++    assert harness.jobs.job.state == "backup_reconciliation_pending"
++    assert harness.jobs.job.profile_id == harness.profile_id
++    assert not {
++        "sessions",
++        "action_results",
++        "backups",
++        "wal",
++        "archive_create",
++        "archive_adopt",
++        "destroy",
++        "complete",
++    }.intersection(_event_names(harness.events))
++
++
++@pytest.mark.asyncio
++async def test_authenticated_pending_replay_checks_integrity_before_downstream_effects() -> None:
++    reason = "profile_search_evidence_retained"
++    harness = _harness(integrity_outcomes=(reason,))
++
++    with pytest.raises(ManagedBackupReconciliationPending) as caught:
++        await harness.service.delete_or_resume(harness.command, harness.auth)
++
++    assert caught.value.args == (reason,)
++    assert harness.events == [
++        ("job_lookup", harness.profile_id, harness.idempotency_key),
++        ("source_integrity", harness.profile_id),
++    ]
++    assert harness.jobs.job.state == "backup_reconciliation_pending"
++    assert "destroy" not in _event_names(harness.events)
++
++
++@pytest.mark.asyncio
++async def test_positive_startup_control_runs_guard_before_reconciliation_sequence() -> None:
++    harness = _harness()
++
++    outcomes = await harness.service.reconcile_pending()
++
++    assert outcomes == (
++        ProfileDeletionOutcome(
++            job_id=harness.job_id,
++            profile_id=harness.profile_id,
++            state="complete",
++            post_deletion_backup_id=harness.post_deletion_backup_id,
++        ),
++    )
++    assert harness.events == [
++        ("pending_job_lookup",),
++        ("source_integrity", harness.profile_id),
++        ("sessions", harness.profile_id),
++        ("action_results", harness.profile_id),
++        ("backups", harness.profile_id),
++        ("wal",),
++        ("archive_create", harness.job_id, harness.profile_id, harness.household_id),
++        ("archive_adopt", harness.job_id, harness.profile_id),
++        ("complete", harness.job_id, harness.post_deletion_backup_id),
++    ]
++    assert harness.jobs.job.state == "complete"
++
++
++@pytest.mark.asyncio
++async def test_fresh_authorized_delete_becomes_pending_before_guard_and_rechecks_on_retry() -> None:
++    reason = "profile_search_receipt_integrity"
++    harness = _harness(state="open", integrity_outcomes=(reason, None))
++
++    with pytest.raises(ManagedBackupReconciliationPending) as caught:
++        await harness.service.delete_or_resume(harness.command, harness.auth)
++
++    assert caught.value.args == (reason,)
++    assert harness.events == [
++        ("job_lookup", harness.profile_id, harness.idempotency_key),
++        ("sessions", harness.profile_id),
++        ("destroy", harness.profile_id, 3),
++        ("mark_pending", harness.job_id, harness.tombstone_receipt_id),
++        ("source_integrity", harness.profile_id),
++    ]
++    assert harness.jobs.job.state == "backup_reconciliation_pending"
++    assert not {
++        "action_results",
++        "backups",
++        "wal",
++        "archive_create",
++        "archive_adopt",
++        "complete",
++    }.intersection(_event_names(harness.events))
++
++    outcome = await harness.service.delete_or_resume(harness.command, harness.auth)
++
++    assert outcome.state == "complete"
++    assert _event_names(harness.events).count("destroy") == 1
++    assert harness.integrity.profile_ids == [harness.profile_id, harness.profile_id]
++    assert harness.events[5:] == [
++        ("job_lookup", harness.profile_id, harness.idempotency_key),
++        ("source_integrity", harness.profile_id),
++        ("sessions", harness.profile_id),
++        ("action_results", harness.profile_id),
++        ("backups", harness.profile_id),
++        ("wal",),
++        ("archive_create", harness.job_id, harness.profile_id, harness.household_id),
++        ("archive_adopt", harness.job_id, harness.profile_id),
++        ("complete", harness.job_id, harness.post_deletion_backup_id),
++    ]
++
++
++@pytest.mark.asyncio
++async def test_suspended_integrity_guard_blocks_every_downstream_effect_until_release() -> None:
++    events: list[Event] = []
++    integrity = _SuspendingSourceIntegrity(events)
++    harness = _harness(integrity=integrity)
++    integrity.events = harness.events
++
++    reconciliation = asyncio.create_task(harness.service.reconcile_pending())
++    guard_entry = asyncio.create_task(integrity.entered.wait())
++    try:
++        completed, _pending = await asyncio.wait(
++            {reconciliation, guard_entry},
++            timeout=1.0,
++            return_when=asyncio.FIRST_COMPLETED,
++        )
++        if not completed:
++            raise AssertionError("integrity guard did not start before diagnostic timeout")
++        if reconciliation in completed:
++            await reconciliation
++            if guard_entry not in completed:
++                raise AssertionError("pending reconciliation completed without invoking guard")
++        await guard_entry
++        if reconciliation.done():
++            await reconciliation
++            raise AssertionError("pending reconciliation completed while guard was suspended")
++
++        assert harness.events == [
++            ("pending_job_lookup",),
++            ("source_integrity", harness.profile_id),
++        ]
++        assert harness.jobs.job.state == "backup_reconciliation_pending"
++
++        integrity.release.set()
++        outcomes = await reconciliation
++
++        assert outcomes[0].state == "complete"
++        assert harness.events[2:] == [
++            ("sessions", harness.profile_id),
++            ("action_results", harness.profile_id),
++            ("backups", harness.profile_id),
++            ("wal",),
++            ("archive_create", harness.job_id, harness.profile_id, harness.household_id),
++            ("archive_adopt", harness.job_id, harness.profile_id),
++            ("complete", harness.job_id, harness.post_deletion_backup_id),
++        ]
++    finally:
++        integrity.release.set()
++        for owned_task in (guard_entry, reconciliation):
++            if not owned_task.done():
++                owned_task.cancel()
++        await asyncio.gather(guard_entry, reconciliation, return_exceptions=True)
+--- a/tests/integration/data_lifecycle/test_profile_search_integrity.py
++++ b/tests/integration/data_lifecycle/test_profile_search_integrity.py
+@@ -0,0 +1,516 @@
++from __future__ import annotations
++
++from datetime import timedelta
++from typing import Any
++from uuid import UUID, uuid4
++
++import pytest
++from sqlalchemy import event
++from tuntun_contracts.base import canonical_bytes
++from tuntun_core.adapters.sqlcipher.data_lifecycle import SqlProfileDeletionSourceIntegrity
++from tuntun_core.services.data_lifecycle.deletion import ManagedBackupReconciliationPending
++from tuntun_core.services.storage_time import utc_storage
++
++from tests.integration.search.test_search_receipts import _draft, _settled_route, _store
++
++pytest_plugins = ("tests.fixtures.provider_egress",)
++
++UNRELATED_PROFILE_ID = UUID("00000000-0000-4000-8000-00000000d501")
++
++Snapshot = dict[str, tuple[tuple[tuple[str, object], ...], ...]]
++
++_READ_STATEMENT_VERBS = {"SELECT"}
++_TRANSACTION_CONTROL_VERBS = {
++    "BEGIN",
++    "COMMIT",
++    "END",
++    "RELEASE",
++    "ROLLBACK",
++    "SAVEPOINT",
++}
++
++
++def _statement_class(statement: str) -> str:
++    tokens = statement.lstrip().split(maxsplit=1)
++    if not tokens:
++        return "unknown"
++    verb = tokens[0].upper()
++    if verb in _READ_STATEMENT_VERBS:
++        return "read"
++    if verb in _TRANSACTION_CONTROL_VERBS:
++        return "transaction_control"
++    return "unknown"
++
++
++async def _settled_receipt(
++    *,
++    async_uow_factory: Any,
++    route_clock: Any,
++    catalog: Any,
++    provider_reviews: Any,
++    budget_evidence: Any,
++) -> tuple[Any, Any, Any, Any]:
++    route, ledger = await _settled_route(
++        async_uow_factory=async_uow_factory,
++        route_clock=route_clock,
++        catalog=catalog,
++        provider_reviews=provider_reviews,
++        budget_evidence=budget_evidence,
++    )
++    assert ledger is not None
++    store = _store(async_uow_factory, route_clock, budget_evidence)
++    receipt = await store.record(_draft(route))
++    return route, ledger, receipt, store
++
++
++async def _source_snapshot(async_uow_factory: Any) -> Snapshot:
++    def read(db: Any) -> Snapshot:
++        queries = {
++            "runtime_settings": (
++                "SELECT * FROM runtime_settings "
++                "WHERE key GLOB 'search.route.authorization.*' "
++                "OR key GLOB 'search.receipt.*' ORDER BY key"
++            ),
++            "consume_markers": (
++                "SELECT * FROM idempotency_receipts "
++                "WHERE operation='search.route.consume' "
++                "ORDER BY operation,scope,idempotency_key,id"
++            ),
++            "provider_calls": "SELECT * FROM provider_calls ORDER BY id",
++            "budget_reservations": "SELECT * FROM budget_reservations ORDER BY id",
++            "cost_ledger": "SELECT * FROM cost_ledger ORDER BY id",
++        }
++        snapshot: Snapshot = {}
++        for name, statement in queries.items():
++            rows = db.exec_driver_sql(statement).mappings().all()
++            snapshot[name] = tuple(tuple((str(key), row[key]) for key in row) for row in rows)
++        return snapshot
++
++    async with async_uow_factory() as uow:
++        snapshot = await uow.run_sync(read)
++        await uow.rollback()
++    return snapshot
++
++
++async def _mutate_one(
++    async_uow_factory: Any,
++    statement: str,
++    parameters: tuple[object, ...],
++) -> None:
++    def mutate(db: Any) -> None:
++        result = db.exec_driver_sql(statement, parameters)
++        assert result.rowcount == 1
++        result.close()
++        return None
++
++    async with async_uow_factory() as uow:
++        outcome = await uow.run_sync(mutate)
++        assert outcome is None
++        await uow.commit()
++
++
++def _route_key(route: Any) -> str:
++    return f"search.route.authorization.{route.route_authorization_id}"
++
++
++async def _delete_route(async_uow_factory: Any, route: Any) -> None:
++    await _mutate_one(
++        async_uow_factory,
++        "DELETE FROM runtime_settings WHERE key=?",
++        (_route_key(route),),
++    )
++
++
++async def _delete_marker(async_uow_factory: Any, route: Any) -> None:
++    await _mutate_one(
++        async_uow_factory,
++        "DELETE FROM idempotency_receipts "
++        "WHERE operation='search.route.consume' AND scope=? AND idempotency_key=?",
++        (str(route.route_authorization_id), str(route.attempt_id)),
++    )
++
++
++async def _delete_receipt(async_uow_factory: Any, store: Any, route: Any) -> None:
++    await _mutate_one(
++        async_uow_factory,
++        "DELETE FROM runtime_settings WHERE key=?",
++        (store.key_for_turn(route.turn_id),),
++    )
++
++
++async def _require_integrity_with_read_only_trace(
++    *,
++    async_uow_factory: Any,
++    route_database: Any,
++    profile_id: UUID,
++) -> tuple[str, ...]:
++    statements: list[str] = []
++
++    def observe(
++        _connection: Any,
++        _cursor: Any,
++        statement: str,
++        _parameters: Any,
++        _context: Any,
++        _executemany: bool,
++    ) -> None:
++        statements.append(statement)
++
++    event.listen(route_database.engine, "before_cursor_execute", observe)
++    try:
++        await SqlProfileDeletionSourceIntegrity(
++            async_uow_factory
++        ).require_profile_search_cleanup_complete(profile_id)
++    finally:
++        event.remove(route_database.engine, "before_cursor_execute", observe)
++        assert statements, "integrity validation must execute observed SQL"
++        unknown = tuple(
++            statement for statement in statements if _statement_class(statement) == "unknown"
++        )
++        assert unknown == ()
++    return tuple(statements)
++
++
++async def _assert_pending_without_mutation(
++    *,
++    async_uow_factory: Any,
++    route_database: Any,
++    profile_id: UUID,
++    reason: str,
++) -> None:
++    before = await _source_snapshot(async_uow_factory)
++
++    with pytest.raises(ManagedBackupReconciliationPending) as caught:
++        await _require_integrity_with_read_only_trace(
++            async_uow_factory=async_uow_factory,
++            route_database=route_database,
++            profile_id=profile_id,
++        )
++
++    assert caught.value.args == (reason,)
++    assert await _source_snapshot(async_uow_factory) == before
++
++
++@pytest.mark.parametrize(
++    "statement",
++    [
++        "DELETE FROM runtime_settings",
++        "/* hidden write */ UPDATE runtime_settings SET value_json='x'",
++        "WITH doomed AS (SELECT 1) DELETE FROM runtime_settings",
++    ],
++)
++def test_statement_classifier_rejects_unclassified_write_prefixes(statement: str) -> None:
++    assert _statement_class(statement) == "unknown"
++
++
++@pytest.mark.asyncio
++async def test_empty_search_graph_passes_without_changes(
++    async_uow_factory: Any,
++    route_database: Any,
++) -> None:
++    before = await _source_snapshot(async_uow_factory)
++    assert all(rows == () for rows in before.values())
++
++    await _require_integrity_with_read_only_trace(
++        async_uow_factory=async_uow_factory,
++        route_database=route_database,
++        profile_id=UNRELATED_PROFILE_ID,
++    )
++
++    assert await _source_snapshot(async_uow_factory) == before
++
++
++@pytest.mark.asyncio
++async def test_genuine_target_settled_graph_is_retained_evidence(
++    async_uow_factory: Any,
++    route_database: Any,
++    route_clock: Any,
++    catalog: Any,
++    provider_reviews: Any,
++    budget_evidence: Any,
++) -> None:
++    route, _ledger, _receipt, _store_instance = await _settled_receipt(
++        async_uow_factory=async_uow_factory,
++        route_clock=route_clock,
++        catalog=catalog,
++        provider_reviews=provider_reviews,
++        budget_evidence=budget_evidence,
++    )
++
++    await _assert_pending_without_mutation(
++        async_uow_factory=async_uow_factory,
++        route_database=route_database,
++        profile_id=route.subject_id,
++        reason="profile_search_evidence_retained",
++    )
++
++
++@pytest.mark.asyncio
++@pytest.mark.parametrize("remove_marker", [False, True])
++async def test_target_route_without_receipt_is_found_independently(
++    remove_marker: bool,
++    async_uow_factory: Any,
++    route_database: Any,
++    route_clock: Any,
++    catalog: Any,
++    provider_reviews: Any,
++    budget_evidence: Any,
++) -> None:
++    route, ledger = await _settled_route(
++        async_uow_factory=async_uow_factory,
++        route_clock=route_clock,
++        catalog=catalog,
++        provider_reviews=provider_reviews,
++        budget_evidence=budget_evidence,
++    )
++    assert ledger is not None
++    if remove_marker:
++        await _delete_marker(async_uow_factory, route)
++
++    await _assert_pending_without_mutation(
++        async_uow_factory=async_uow_factory,
++        route_database=route_database,
++        profile_id=route.subject_id,
++        reason="profile_search_evidence_retained",
++    )
++
++
++@pytest.mark.asyncio
++async def test_valid_receipt_without_route_or_marker_is_orphan_unassignable(
++    async_uow_factory: Any,
++    route_database: Any,
++    route_clock: Any,
++    catalog: Any,
++    provider_reviews: Any,
++    budget_evidence: Any,
++) -> None:
++    route, _ledger, _receipt, _store_instance = await _settled_receipt(
++        async_uow_factory=async_uow_factory,
++        route_clock=route_clock,
++        catalog=catalog,
++        provider_reviews=provider_reviews,
++        budget_evidence=budget_evidence,
++    )
++    await _delete_route(async_uow_factory, route)
++    await _delete_marker(async_uow_factory, route)
++    assert route.subject_id != UNRELATED_PROFILE_ID
++
++    await _assert_pending_without_mutation(
++        async_uow_factory=async_uow_factory,
++        route_database=route_database,
++        profile_id=UNRELATED_PROFILE_ID,
++        reason="profile_search_receipt_orphan_unassignable",
++    )
++
++
++@pytest.mark.asyncio
++@pytest.mark.parametrize("corruption", ["malformed", "wrong_key"])
++async def test_malformed_or_wrong_key_receipt_is_integrity_failure(
++    corruption: str,
++    async_uow_factory: Any,
++    route_database: Any,
++    route_clock: Any,
++    catalog: Any,
++    provider_reviews: Any,
++    budget_evidence: Any,
++) -> None:
++    route, _ledger, _receipt, store = await _settled_receipt(
++        async_uow_factory=async_uow_factory,
++        route_clock=route_clock,
++        catalog=catalog,
++        provider_reviews=provider_reviews,
++        budget_evidence=budget_evidence,
++    )
++    receipt_key = store.key_for_turn(route.turn_id)
++    if corruption == "malformed":
++        await _mutate_one(
++            async_uow_factory,
++            "UPDATE runtime_settings SET value_json=? WHERE key=?",
++            ("{}", receipt_key),
++        )
++    else:
++        await _mutate_one(
++            async_uow_factory,
++            "UPDATE runtime_settings SET key=? WHERE key=?",
++            (store.key_for_turn(uuid4()), receipt_key),
++        )
++    assert route.subject_id != UNRELATED_PROFILE_ID
++
++    await _assert_pending_without_mutation(
++        async_uow_factory=async_uow_factory,
++        route_database=route_database,
++        profile_id=UNRELATED_PROFILE_ID,
++        reason="profile_search_receipt_integrity",
++    )
++
++
++@pytest.mark.asyncio
++async def test_valid_shaped_receipt_with_mixed_genuine_routes_is_integrity_failure(
++    async_uow_factory: Any,
++    route_database: Any,
++    route_clock: Any,
++    catalog: Any,
++    provider_reviews: Any,
++    budget_evidence: Any,
++) -> None:
++    first, first_ledger, first_receipt, first_store = await _settled_receipt(
++        async_uow_factory=async_uow_factory,
++        route_clock=route_clock,
++        catalog=catalog,
++        provider_reviews=provider_reviews,
++        budget_evidence=budget_evidence,
++    )
++    second, second_ledger, _second_receipt, _second_store = await _settled_receipt(
++        async_uow_factory=async_uow_factory,
++        route_clock=route_clock,
++        catalog=catalog,
++        provider_reviews=provider_reviews,
++        budget_evidence=budget_evidence,
++    )
++    assert first.subject_id != second.subject_id
++    assert first.household_id != second.household_id
++    assert first.turn_id != second.turn_id
++    mixed_values = first_receipt.model_dump(mode="python")
++    mixed_values.update(
++        {
++            "route_authorization_ids": (
++                first.route_authorization_id,
++                second.route_authorization_id,
++            ),
++            "budget_reservation_ids": (
++                first.budget_reservation_id,
++                second.budget_reservation_id,
++            ),
++            "budget_settlement_ids": (first_ledger.id, second_ledger.id),
++            "mode": "experimental_multi_pass",
++            "pass_count": 2,
++        }
++    )
++    mixed_receipt = type(first_receipt).model_validate(mixed_values)
++    await _mutate_one(
++        async_uow_factory,
++        "UPDATE runtime_settings SET value_json=? WHERE key=?",
++        (
++            canonical_bytes(mixed_receipt).decode("utf-8"),
++            first_store.key_for_turn(first.turn_id),
++        ),
++    )
++    assert UNRELATED_PROFILE_ID not in {first.subject_id, second.subject_id}
++
++    await _assert_pending_without_mutation(
++        async_uow_factory=async_uow_factory,
++        route_database=route_database,
++        profile_id=UNRELATED_PROFILE_ID,
++        reason="profile_search_receipt_integrity",
++    )
++
++
++@pytest.mark.asyncio
++@pytest.mark.parametrize("marker_corruption", ["missing", "wrong_expiry"])
++async def test_receipt_referenced_route_requires_exact_marker(
++    marker_corruption: str,
++    async_uow_factory: Any,
++    route_database: Any,
++    route_clock: Any,
++    catalog: Any,
++    provider_reviews: Any,
++    budget_evidence: Any,
++) -> None:
++    route, _ledger, _receipt, _store_instance = await _settled_receipt(
++        async_uow_factory=async_uow_factory,
++        route_clock=route_clock,
++        catalog=catalog,
++        provider_reviews=provider_reviews,
++        budget_evidence=budget_evidence,
++    )
++    if marker_corruption == "missing":
++        await _delete_marker(async_uow_factory, route)
++    else:
++        await _mutate_one(
++            async_uow_factory,
++            "UPDATE idempotency_receipts SET expires_at=? "
++            "WHERE operation='search.route.consume' AND scope=? AND idempotency_key=?",
++            (
++                utc_storage(route.expires_at + timedelta(seconds=1)),
++                str(route.route_authorization_id),
++                str(route.attempt_id),
++            ),
++        )
++    assert route.subject_id != UNRELATED_PROFILE_ID
++
++    await _assert_pending_without_mutation(
++        async_uow_factory=async_uow_factory,
++        route_database=route_database,
++        profile_id=UNRELATED_PROFILE_ID,
++        reason="profile_search_receipt_integrity",
++    )
++
++
++@pytest.mark.asyncio
++@pytest.mark.parametrize("expired", [False, True])
++async def test_orphan_consume_marker_is_unassignable_regardless_of_expiry(
++    expired: bool,
++    async_uow_factory: Any,
++    route_database: Any,
++    route_clock: Any,
++    catalog: Any,
++    provider_reviews: Any,
++    budget_evidence: Any,
++) -> None:
++    route, _ledger, _receipt, store = await _settled_receipt(
++        async_uow_factory=async_uow_factory,
++        route_clock=route_clock,
++        catalog=catalog,
++        provider_reviews=provider_reviews,
++        budget_evidence=budget_evidence,
++    )
++    await _delete_route(async_uow_factory, route)
++    await _delete_receipt(async_uow_factory, store, route)
++    if expired:
++        await _mutate_one(
++            async_uow_factory,
++            "UPDATE idempotency_receipts SET expires_at=? "
++            "WHERE operation='search.route.consume' AND scope=? AND idempotency_key=?",
++            (
++                utc_storage(route_clock.now() - timedelta(seconds=1)),
++                str(route.route_authorization_id),
++                str(route.attempt_id),
++            ),
++        )
++    assert route.subject_id != UNRELATED_PROFILE_ID
++
++    await _assert_pending_without_mutation(
++        async_uow_factory=async_uow_factory,
++        route_database=route_database,
++        profile_id=UNRELATED_PROFILE_ID,
++        reason="profile_search_consumption_orphan_unassignable",
++    )
++
++
++@pytest.mark.asyncio
++async def test_complete_unrelated_graph_passes_and_preserves_exact_source_bytes(
++    async_uow_factory: Any,
++    route_database: Any,
++    route_clock: Any,
++    catalog: Any,
++    provider_reviews: Any,
++    budget_evidence: Any,
++) -> None:
++    route, _ledger, _receipt, _store_instance = await _settled_receipt(
++        async_uow_factory=async_uow_factory,
++        route_clock=route_clock,
++        catalog=catalog,
++        provider_reviews=provider_reviews,
++        budget_evidence=budget_evidence,
++    )
++    assert route.subject_id != UNRELATED_PROFILE_ID
++    before = await _source_snapshot(async_uow_factory)
++    assert all(before[name] for name in before)
++
++    await _require_integrity_with_read_only_trace(
++        async_uow_factory=async_uow_factory,
++        route_database=route_database,
++        profile_id=UNRELATED_PROFILE_ID,
++    )
++
++    assert await _source_snapshot(async_uow_factory) == before
+--- a/tests/integration/data_lifecycle/test_profile_search_transaction.py
++++ b/tests/integration/data_lifecycle/test_profile_search_transaction.py
+@@ -0,0 +1,556 @@
++from __future__ import annotations
++
++from dataclasses import replace
++from datetime import timedelta
++from types import SimpleNamespace
++from typing import Any
++from uuid import UUID, uuid4
++
++import pytest
++from tuntun_contracts.budget import (
++    BudgetReservationRequest,
++    BudgetSettlementRequest,
++    WebSearchUsageUnits,
++)
++from tuntun_contracts.search import SearchAnswer, SearchRouteAuthorization
++from tuntun_core.adapters.sqlcipher.data_lifecycle import (
++    SqlProfileDataDestroyer,
++    SqlProfileDeletionJobRepository,
++)
++from tuntun_core.bootstrap.container import build_task1_identity_container
++from tuntun_core.services.budget.evidence import BudgetEvidenceService
++from tuntun_core.services.budget.month import singapore_month_key
++from tuntun_core.services.providers.call_repository import ProviderCallRepository
++from tuntun_core.services.providers.redaction_repository import RedactionReceiptRepository
++from tuntun_core.services.search.route_authorization import SqlSearchRouteAuthorizations
++from tuntun_core.services.storage_time import utc_storage
++
++from tests.identity_support import build_test_task1_accounting_factory
++from tests.integration.data_lifecycle.test_export_delete import (
++    NOW,
++    _insert_lifecycle_household,
++    _insert_lifecycle_subject,
++    _MutableClock,
++    _profile_approval_closures,
++    _profile_delete_command_for,
++    _task1_test_keys,
++)
++from tests.integration.search.test_search_receipts import _draft, _store
++from tests.integration.search.test_search_route_persistence import route as route_fixture
++from tests.integration.storage.conftest import migrated_database as migrated_database
++
++
++def _complete_rows(db: Any, statement: str, parameters: tuple[object, ...] = ()) -> tuple:
++    return tuple(
++        tuple((str(key), row[key]) for key in row)
++        for row in db.exec_driver_sql(statement, parameters).mappings().all()
++    )
++
++
++async def _authentic_search_chain(
++    *,
++    factory: Any,
++    clock: _MutableClock,
++    guard: Any,
++    budget_evidence: Any,
++    household_id: UUID,
++    subject_id: UUID,
++    transport_phase: str,
++    decision_code: str | None,
++    turn_id: UUID | None = None,
++    record_receipt: bool = True,
++) -> SimpleNamespace:
++    now = clock.now()
++    request_id, attempt_id = uuid4(), uuid4()
++    turn_id = turn_id or uuid4()
++    reservation = await guard.reserve(
++        BudgetReservationRequest(
++            household_id=household_id,
++            turn_id=turn_id,
++            request_id=request_id,
++            attempt_id=attempt_id,
++            provider="openai",
++            model="gpt-5.6-sol",
++            category="web_search",
++            usage_ceiling=WebSearchUsageUnits(
++                category="web_search",
++                input_tokens=2_000,
++                output_tokens=1_000,
++                web_search_calls=1,
++            ),
++            month_key=singapore_month_key(now),
++        )
++    )
++    assert reservation.outcome in {"allow", "allow_soft_warning"}
++
++    values = route_fixture().model_dump(mode="python")
++    values.update(
++        route_authorization_id=uuid4(),
++        request_id=request_id,
++        attempt_id=attempt_id,
++        household_id=household_id,
++        subject_id=subject_id,
++        session_id=uuid4(),
++        turn_id=turn_id,
++        consent_receipt_id=uuid4(),
++        budget_reservation_id=reservation.reservation_id,
++        idempotency_key=uuid4(),
++        pricing_version=reservation.pricing_version,
++        issued_at=now,
++        expires_at=now + timedelta(seconds=30),
++    )
++    route = SearchRouteAuthorization.model_validate(values)
++    routes = SqlSearchRouteAuthorizations()
++    async with factory() as uow:
++        await routes.persist_issued_in_uow(uow, route)
++        _, claim = await routes.consume_for_adapter_in_uow(
++            uow,
++            route.route_authorization_id,
++            now,
++        )
++        await uow.commit()
++
++    if transport_phase != "claim_begun":
++        await guard.mark_sent(route.budget_reservation_id, route.attempt_id)
++    calls = ProviderCallRepository(
++        factory,
++        clock,
++        RedactionReceiptRepository(factory, clock),
++        evidence=budget_evidence,
++    )
++    if transport_phase == "network_invocation_starting" or decision_code is not None:
++        await calls.mark_network_invocation_starting(claim.provider_call_id)
++
++    receipt = None
++    store = _store(factory, clock, budget_evidence)
++    if decision_code is not None:
++        usage_receipt = budget_evidence.attest_provider_usage(
++            call_id=claim.provider_call_id,
++            route=route,
++            category="web_search",
++            accounting_basis="provider_reported_exact",
++            billable_usage=WebSearchUsageUnits(
++                category="web_search",
++                input_tokens=11,
++                output_tokens=7,
++                web_search_calls=1,
++            ),
++            provider_response_identifier=f"profile-search-{claim.provider_call_id}",
++        )
++        await calls.finish(claim.provider_call_id, "succeeded", route, usage_receipt)
++        await guard.settle(
++            BudgetSettlementRequest(
++                reservation_id=route.budget_reservation_id,
++                attempt_id=route.attempt_id,
++            )
++        )
++        draft = _draft(route)
++        if decision_code == "no_accepted_public_sources":
++            draft = replace(
++                draft,
++                excerpts=(),
++                answer=SearchAnswer(
++                    schema_version="1.0",
++                    answer_text="No accepted public sources were available.",
++                    citation_ids=(),
++                ),
++                decision_code=decision_code,
++            )
++        if record_receipt:
++            receipt = await store.record(draft)
++
++    return SimpleNamespace(
++        route=route,
++        claim=claim,
++        receipt=receipt,
++        receipt_key=store.key_for_turn(route.turn_id),
++    )
++
++
++def _seed_owner_profile(engine: Any, household_id: UUID, profile_id: UUID) -> None:
++    with engine.begin() as connection:
++        _insert_lifecycle_household(
++            connection,
++            household_id=household_id,
++            speaker_subject_id=profile_id,
++        )
++        _insert_lifecycle_subject(
++            connection,
++            household_id=household_id,
++            subject_id=profile_id,
++            profile_class="owner",
++            version=3,
++        )
++        connection.exec_driver_sql(
++            "INSERT INTO current_owner_authority "
++            "(household_id,subject_id,owner_generation,changed_at) VALUES (?,?,1,?)",
++            (str(household_id), str(profile_id), utc_storage(NOW)),
++        )
++
++
++async def _profile_case(
++    *,
++    migrated_database: Any,
++    decision_code: str | None,
++    transport_phase: str,
++) -> SimpleNamespace:
++    clock = _MutableClock(NOW)
++    keys = _task1_test_keys()
++    factory, guard = build_test_task1_accounting_factory(
++        migrated_database.engine,
++        clock,
++        keys,
++    )
++    try:
++        budget_evidence = BudgetEvidenceService(
++            keys.receipt.root_key,
++            keys.receipt.key_id,
++            clock,
++        )
++        identity = build_task1_identity_container(
++            factory,
++            clock,
++            keys,
++            budget_guard=guard,
++            action_authorities_installed=True,
++        )
++        profile_id, household_id = uuid4(), uuid4()
++        target = await _authentic_search_chain(
++            factory=factory,
++            clock=clock,
++            guard=guard,
++            budget_evidence=budget_evidence,
++            household_id=household_id,
++            subject_id=profile_id,
++            transport_phase=transport_phase,
++            decision_code=decision_code,
++        )
++        unrelated = await _authentic_search_chain(
++            factory=factory,
++            clock=clock,
++            guard=guard,
++            budget_evidence=budget_evidence,
++            household_id=uuid4(),
++            subject_id=uuid4(),
++            transport_phase="network_invocation_starting",
++            decision_code="answered_with_citations",
++        )
++        _seed_owner_profile(migrated_database.engine, household_id, profile_id)
++        command, auth = _profile_delete_command_for(
++            profile_id=profile_id,
++            household_id=household_id,
++            actor_id=profile_id,
++        )
++        await SqlProfileDeletionJobRepository(factory, clock).begin_or_resume(command, auth)
++        destroyer = SqlProfileDataDestroyer(
++            factory,
++            clock,
++            closures=_profile_approval_closures(keys),
++            subject_revocations=identity.subject_revocation_cascade,
++            budget_guard=guard,
++        )
++        return SimpleNamespace(
++            factory=factory,
++            guard=guard,
++            identity=identity,
++            profile_id=profile_id,
++            household_id=household_id,
++            command=command,
++            auth=auth,
++            destroyer=destroyer,
++            target=target,
++            unrelated=unrelated,
++        )
++    except BaseException:
++        await factory.aclose()
++        raise
++
++
++async def _chain_snapshot(factory: Any, chain: SimpleNamespace) -> dict[str, tuple]:
++    route = chain.route
++    route_key = f"search.route.authorization.{route.route_authorization_id}"
++
++    def read(db: Any) -> dict[str, tuple]:
++        return {
++            "route": _complete_rows(
++                db,
++                "SELECT * FROM runtime_settings WHERE key=?",
++                (route_key,),
++            ),
++            "receipt": _complete_rows(
++                db,
++                "SELECT * FROM runtime_settings WHERE key=?",
++                (chain.receipt_key,),
++            ),
++            "marker": _complete_rows(
++                db,
++                "SELECT * FROM idempotency_receipts "
++                "WHERE operation='search.route.consume' AND scope=? ORDER BY id",
++                (str(route.route_authorization_id),),
++            ),
++            "call": _complete_rows(
++                db,
++                "SELECT * FROM provider_calls WHERE id=?",
++                (str(chain.claim.provider_call_id),),
++            ),
++            "reservation": _complete_rows(
++                db,
++                "SELECT * FROM budget_reservations WHERE id=?",
++                (str(route.budget_reservation_id),),
++            ),
++            "ledger": _complete_rows(
++                db,
++                "SELECT * FROM cost_ledger WHERE reservation_id=? ORDER BY id",
++                (str(route.budget_reservation_id),),
++            ),
++        }
++
++    async with factory() as uow:
++        snapshot = await uow.run_sync(read)
++        await uow.rollback()
++    return snapshot
++
++
++async def _full_snapshot(factory: Any) -> dict[str, tuple]:
++    statements = {
++        "households": "SELECT * FROM households ORDER BY id",
++        "sessions": "SELECT * FROM sessions ORDER BY id",
++        "subjects": "SELECT * FROM subjects ORDER BY id",
++        "owners": "SELECT * FROM current_owner_authority ORDER BY household_id",
++        "settings": "SELECT * FROM runtime_settings ORDER BY key",
++        "idempotency": "SELECT * FROM idempotency_receipts ORDER BY operation,scope,id",
++        "calls": "SELECT * FROM provider_calls ORDER BY id",
++        "reservations": "SELECT * FROM budget_reservations ORDER BY id",
++        "ledger": "SELECT * FROM cost_ledger ORDER BY id",
++        "revocations": "SELECT * FROM subject_revocation_outbox ORDER BY id",
++        "effects": "SELECT * FROM subject_revocation_effects ORDER BY id",
++    }
++
++    def read(db: Any) -> dict[str, tuple]:
++        return {name: _complete_rows(db, statement) for name, statement in statements.items()}
++
++    async with factory() as uow:
++        snapshot = await uow.run_sync(read)
++        await uow.rollback()
++    return snapshot
++
++
++async def _profile_state(case: SimpleNamespace) -> tuple[tuple, tuple]:
++    async with case.factory() as uow:
++        state = await uow.run_sync(
++            lambda db: (
++                tuple(
++                    db.exec_driver_sql(
++                        "SELECT active,authority_generation,version,revoked_at "
++                        "FROM subjects WHERE id=?",
++                        (str(case.profile_id),),
++                    ).one()
++                ),
++                tuple(
++                    db.exec_driver_sql(
++                        "SELECT state FROM idempotency_receipts "
++                        "WHERE operation='profile.delete' AND scope=? AND idempotency_key=?",
++                        (f"profile:{case.profile_id}", str(case.command.idempotency_key)),
++                    ).one()
++                ),
++            )
++        )
++        await uow.rollback()
++    return state
++
++
++def _one(rows: tuple) -> dict[str, object]:
++    assert len(rows) == 1
++    return dict(rows[0])
++
++
++@pytest.mark.asyncio
++@pytest.mark.parametrize(
++    "decision_code",
++    ("answered_with_citations", "no_accepted_public_sources"),
++)
++async def test_profile_delete_removes_settled_search_source_atomically_and_replays(
++    migrated_database,
++    decision_code: str,
++) -> None:
++    case = await _profile_case(
++        migrated_database=migrated_database,
++        decision_code=decision_code,
++        transport_phase="network_invocation_starting",
++    )
++    try:
++        target_before = await _chain_snapshot(case.factory, case.target)
++        unrelated_before = await _chain_snapshot(case.factory, case.unrelated)
++        assert target_before["route"]
++        assert target_before["receipt"]
++        assert target_before["marker"]
++        assert len(target_before["ledger"]) == 1
++
++        tombstone = await case.destroyer.destroy_profile_data(
++            case.profile_id,
++            3,
++            case.auth,
++        )
++
++        target_after = await _chain_snapshot(case.factory, case.target)
++        assert target_after["route"] == ()
++        assert target_after["receipt"] == ()
++        assert target_after["marker"] == ()
++        assert target_after["call"] == target_before["call"]
++        assert target_after["reservation"] == target_before["reservation"]
++        assert target_after["ledger"] == target_before["ledger"]
++        assert await _chain_snapshot(case.factory, case.unrelated) == unrelated_before
++        profile, job = await _profile_state(case)
++        assert profile[:3] == (0, 2, 4)
++        assert profile[3] == utc_storage(NOW)
++        assert job == ("backup_reconciliation_pending",)
++
++        committed = await _full_snapshot(case.factory)
++        replay = await case.destroyer.destroy_profile_data(
++            case.profile_id,
++            3,
++            case.auth,
++        )
++        assert replay == tombstone
++        assert await _full_snapshot(case.factory) == committed
++    finally:
++        await case.factory.aclose()
++
++
++@pytest.mark.asyncio
++@pytest.mark.parametrize("transport_phase", ("marked_sent", "network_invocation_starting"))
++async def test_profile_delete_finalizes_inflight_search_before_source_removal_and_worker_drain(
++    migrated_database,
++    transport_phase: str,
++) -> None:
++    case = await _profile_case(
++        migrated_database=migrated_database,
++        decision_code=None,
++        transport_phase=transport_phase,
++    )
++    try:
++        target_before = await _chain_snapshot(case.factory, case.target)
++        unrelated_before = await _chain_snapshot(case.factory, case.unrelated)
++        assert target_before["route"]
++        assert target_before["receipt"] == ()
++        assert target_before["marker"]
++        assert target_before["ledger"] == ()
++
++        await case.destroyer.destroy_profile_data(case.profile_id, 3, case.auth)
++
++        target_after = await _chain_snapshot(case.factory, case.target)
++        reservation = _one(target_after["reservation"])
++        call = _one(target_after["call"])
++        ledger = _one(target_after["ledger"])
++        assert target_after["route"] == ()
++        assert target_after["receipt"] == ()
++        assert target_after["marker"] == ()
++        assert (call["outcome"], call["transport_phase"]) == ("ambiguous", "finished")
++        assert (reservation["state"], reservation["transport_phase"]) == (
++            "settled",
++            "finished",
++        )
++        assert ledger["reserved_micros_sgd"] == reservation["reserved_micros_sgd"]
++        assert ledger["charged_micros_sgd"] == reservation["charged_micros_sgd"]
++        assert ledger["charged_micros_sgd"] == ledger["reserved_micros_sgd"]
++        assert ledger["conservative_estimate_used"] == 1
++        assert ledger["usage_json"] == "null"
++        assert ledger["provider_usage_receipt_json"] is None
++        assert await _chain_snapshot(case.factory, case.unrelated) == unrelated_before
++
++        assert await case.identity.revocation_worker.run_one_periodic_drain() == 1
++        assert await case.identity.revocation_worker.run_one_periodic_drain() == 0
++        assert await _chain_snapshot(case.factory, case.target) == target_after
++        assert await _chain_snapshot(case.factory, case.unrelated) == unrelated_before
++    finally:
++        await case.factory.aclose()
++
++
++@pytest.mark.asyncio
++async def test_profile_delete_ledger_insert_failure_rolls_back_every_source_and_profile_row(
++    migrated_database,
++) -> None:
++    case = await _profile_case(
++        migrated_database=migrated_database,
++        decision_code=None,
++        transport_phase="marked_sent",
++    )
++    trigger = f"test_profile_delete_ledger_ignore_{case.target.route.attempt_id.hex}"
++    installed = False
++    try:
++        before = await _full_snapshot(case.factory)
++        target_before = await _chain_snapshot(case.factory, case.target)
++        unrelated_before = await _chain_snapshot(case.factory, case.unrelated)
++        try:
++            async with case.factory() as uow:
++                created = await uow.run_sync(
++                    lambda db: int(
++                        db.exec_driver_sql(
++                            f"CREATE TRIGGER {trigger} BEFORE INSERT ON cost_ledger "
++                            "BEGIN SELECT RAISE(IGNORE); END"
++                        ).rowcount
++                    )
++                )
++                assert isinstance(created, int)
++                await uow.commit()
++            installed = True
++
++            with pytest.raises(PermissionError, match="budget_ledger_insert_failed"):
++                await case.destroyer.destroy_profile_data(case.profile_id, 3, case.auth)
++        finally:
++            if installed:
++                async with case.factory() as uow:
++                    removed = await uow.run_sync(
++                        lambda db: int(db.exec_driver_sql(f"DROP TRIGGER {trigger}").rowcount)
++                    )
++                    assert isinstance(removed, int)
++                    await uow.commit()
++
++        assert await _full_snapshot(case.factory) == before
++        assert await _chain_snapshot(case.factory, case.target) == target_before
++        assert await _chain_snapshot(case.factory, case.unrelated) == unrelated_before
++        profile, job = await _profile_state(case)
++        assert profile[:3] == (1, 1, 3)
++        assert profile[3] is None
++        assert job == ("open",)
++    finally:
++        await case.factory.aclose()
++
++
++@pytest.mark.asyncio
++async def test_profile_delete_terminal_ledger_contradiction_rolls_back_every_source_and_profile_row(
++    migrated_database,
++) -> None:
++    case = await _profile_case(
++        migrated_database=migrated_database,
++        decision_code="answered_with_citations",
++        transport_phase="network_invocation_starting",
++    )
++    try:
++        async with case.factory() as uow:
++            changed = await uow.run_sync(
++                lambda db: int(
++                    db.exec_driver_sql(
++                        "UPDATE cost_ledger SET usage_json='{}' WHERE reservation_id=?",
++                        (str(case.target.route.budget_reservation_id),),
++                    ).rowcount
++                )
++            )
++            assert changed == 1
++            await uow.commit()
++        before = await _full_snapshot(case.factory)
++        target_before = await _chain_snapshot(case.factory, case.target)
++        unrelated_before = await _chain_snapshot(case.factory, case.unrelated)
++
++        with pytest.raises(PermissionError, match="budget_terminal_settlement_unproven"):
++            await case.destroyer.destroy_profile_data(case.profile_id, 3, case.auth)
++
++        assert await _full_snapshot(case.factory) == before
++        assert await _chain_snapshot(case.factory, case.target) == target_before
++        assert await _chain_snapshot(case.factory, case.unrelated) == unrelated_before
++        profile, job = await _profile_state(case)
++        assert profile[:3] == (1, 1, 3)
++        assert profile[3] is None
++        assert job == ("open",)
++    finally:
++        await case.factory.aclose()
+--- a/tests/integration/data_lifecycle/test_profile_search_pending_reconciliation.py
++++ b/tests/integration/data_lifecycle/test_profile_search_pending_reconciliation.py
+@@ -0,0 +1,502 @@
++from __future__ import annotations
++
++from datetime import timedelta
++from types import SimpleNamespace
++from typing import Any, NoReturn
++from uuid import UUID, uuid4
++
++import pytest
++from tuntun_contracts.base import canonical_bytes
++from tuntun_core.adapters.sqlcipher.data_lifecycle import (
++    SqlProfileDeletionJobRepository,
++    SqlProfileDeletionSourceIntegrity,
++    _post_deletion_backup_id,
++    _profile_deletion_tombstone_id,
++)
++from tuntun_core.services.actions.parameter_binding import ActionBindingVerifier
++from tuntun_core.services.budget.evidence import BudgetEvidenceService
++from tuntun_core.services.data_lifecycle.deletion import (
++    BackupReconciliationResult,
++    ManagedBackupReconciliationPending,
++    PostDeletionBackup,
++    ProfileDeletionService,
++)
++from tuntun_core.services.storage_time import utc_storage
++
++from tests.identity_support import build_test_task1_accounting_factory
++from tests.integration.data_lifecycle.test_export_delete import (
++    NOW,
++    _MutableClock,
++    _profile_delete_command_for,
++    _task1_test_keys,
++)
++from tests.integration.data_lifecycle.test_profile_search_transaction import (
++    _authentic_search_chain,
++    _seed_owner_profile,
++)
++from tests.integration.storage.conftest import migrated_database as migrated_database
++
++
++def _complete_rows(db: Any, statement: str, parameters: tuple[object, ...] = ()) -> tuple:
++    return tuple(
++        tuple((str(key), row[key]) for key in row)
++        for row in db.exec_driver_sql(statement, parameters).mappings().all()
++    )
++
++
++async def _pending_case(migrated_database: Any) -> SimpleNamespace:
++    clock = _MutableClock(NOW)
++    keys = _task1_test_keys()
++    factory, guard = build_test_task1_accounting_factory(
++        migrated_database.engine,
++        clock,
++        keys,
++    )
++    try:
++        evidence = BudgetEvidenceService(
++            keys.receipt.root_key,
++            keys.receipt.key_id,
++            clock,
++        )
++        profile_id, household_id = uuid4(), uuid4()
++        _seed_owner_profile(migrated_database.engine, household_id, profile_id)
++        command, auth = _profile_delete_command_for(
++            profile_id=profile_id,
++            household_id=household_id,
++            actor_id=profile_id,
++        )
++        jobs = SqlProfileDeletionJobRepository(factory, clock)
++        open_job = await jobs.begin_or_resume(command, auth)
++        pending = await jobs.mark_backup_reconciliation_pending(
++            open_job.job_id,
++            _profile_deletion_tombstone_id(profile_id, command.idempotency_key),
++        )
++        assert pending.state == "backup_reconciliation_pending"
++        with migrated_database.engine.begin() as connection:
++            changed = connection.exec_driver_sql(
++                "UPDATE subjects SET active=0,authority_generation=2,version=4,"
++                "updated_at=?,revoked_at=? WHERE id=? AND active=1 AND version=3",
++                (utc_storage(NOW), utc_storage(NOW), str(profile_id)),
++            ).rowcount
++            assert changed == 1
++        return SimpleNamespace(
++            factory=factory,
++            guard=guard,
++            evidence=evidence,
++            clock=clock,
++            jobs=jobs,
++            job=pending,
++            profile_id=profile_id,
++            household_id=household_id,
++        )
++    except BaseException:
++        await factory.aclose()
++        raise
++
++
++async def _settled_chain(
++    case: SimpleNamespace,
++    *,
++    subject_id: UUID | None = None,
++    turn_id: UUID | None = None,
++    record_receipt: bool = True,
++) -> SimpleNamespace:
++    return await _authentic_search_chain(
++        factory=case.factory,
++        clock=case.clock,
++        guard=case.guard,
++        budget_evidence=case.evidence,
++        household_id=case.household_id if subject_id == case.profile_id else uuid4(),
++        subject_id=subject_id or uuid4(),
++        transport_phase="network_invocation_starting",
++        decision_code="answered_with_citations",
++        turn_id=turn_id,
++        record_receipt=record_receipt,
++    )
++
++
++async def _mutate_one(
++    factory: Any,
++    statement: str,
++    parameters: tuple[object, ...],
++) -> None:
++    async with factory() as uow:
++        changed = await uow.run_sync(
++            lambda db: int(db.exec_driver_sql(statement, parameters).rowcount)
++        )
++        assert changed == 1
++        await uow.commit()
++
++
++def _route_key(chain: SimpleNamespace) -> str:
++    return f"search.route.authorization.{chain.route.route_authorization_id}"
++
++
++async def _delete_route(case: SimpleNamespace, chain: SimpleNamespace) -> None:
++    await _mutate_one(
++        case.factory,
++        "DELETE FROM runtime_settings WHERE key=?",
++        (_route_key(chain),),
++    )
++
++
++async def _delete_receipt(case: SimpleNamespace, chain: SimpleNamespace) -> None:
++    await _mutate_one(
++        case.factory,
++        "DELETE FROM runtime_settings WHERE key=?",
++        (chain.receipt_key,),
++    )
++
++
++async def _delete_marker(case: SimpleNamespace, chain: SimpleNamespace) -> None:
++    await _mutate_one(
++        case.factory,
++        "DELETE FROM idempotency_receipts "
++        "WHERE operation='search.route.consume' AND scope=? AND idempotency_key=?",
++        (
++            str(chain.route.route_authorization_id),
++            str(chain.route.attempt_id),
++        ),
++    )
++
++
++async def _ledger_id(case: SimpleNamespace, chain: SimpleNamespace) -> UUID:
++    async with case.factory() as uow:
++        raw = await uow.run_sync(
++            lambda db: str(
++                db.exec_driver_sql(
++                    "SELECT id FROM cost_ledger WHERE reservation_id=?",
++                    (str(chain.route.budget_reservation_id),),
++                ).scalar_one()
++            )
++        )
++        await uow.rollback()
++    return UUID(raw)
++
++
++async def _state_snapshot(case: SimpleNamespace) -> dict[str, tuple]:
++    profile_id = str(case.profile_id)
++    scope = f"profile:{case.profile_id}"
++    statements = {
++        "search_sources": (
++            "SELECT * FROM runtime_settings "
++            "WHERE key GLOB 'search.route.authorization.*' "
++            "OR key GLOB 'search.receipt.*' ORDER BY key",
++            (),
++        ),
++        "consume_markers": (
++            "SELECT * FROM idempotency_receipts "
++            "WHERE operation='search.route.consume' ORDER BY scope,idempotency_key,id",
++            (),
++        ),
++        "provider_calls": ("SELECT * FROM provider_calls ORDER BY id", ()),
++        "reservations": ("SELECT * FROM budget_reservations ORDER BY id", ()),
++        "ledger": ("SELECT * FROM cost_ledger ORDER BY id", ()),
++        "deletion_job": (
++            "SELECT * FROM idempotency_receipts "
++            "WHERE operation='profile.delete' AND scope=? ORDER BY id",
++            (scope,),
++        ),
++        "profile": ("SELECT * FROM subjects WHERE id=?", (profile_id,)),
++        "sessions": (
++            "SELECT * FROM sessions WHERE speaker_subject_id=? ORDER BY id",
++            (profile_id,),
++        ),
++        "managed_backups": ("SELECT * FROM managed_backups ORDER BY backup_id", ()),
++    }
++
++    def read(db: Any) -> dict[str, tuple]:
++        return {
++            name: _complete_rows(db, statement, parameters)
++            for name, (statement, parameters) in statements.items()
++        }
++
++    async with case.factory() as uow:
++        snapshot = await uow.run_sync(read)
++        await uow.rollback()
++    return snapshot
++
++
++class _DestroyForbidden:
++    async def destroy_profile_data(self, *_args: object, **_kwargs: object) -> UUID:
++        raise AssertionError("upgrade-pending reconciliation must not rerun destruction")
++
++
++class _ForbiddenDownstream:
++    def __init__(self) -> None:
++        self.calls: list[str] = []
++
++    def _called(self, operation: str) -> NoReturn:
++        self.calls.append(operation)
++        raise AssertionError(f"integrity must run before downstream effect: {operation}")
++
++    async def revoke_subject(self, _profile_id: UUID) -> None:
++        self._called("sessions")
++
++    async def cancel_available_for_deleted_profile(self, _profile_id: UUID) -> tuple[str, ...]:
++        self._called("action_results")
++
++    async def delete_all_containing(self, _profile_id: UUID) -> BackupReconciliationResult:
++        self._called("backups.delete")
++
++    async def checkpoint_truncate_wal(self) -> None:
++        self._called("database.checkpoint")
++
++    async def create_verified_post_deletion_backup(
++        self,
++        *,
++        job_id: UUID,
++        profile_id: UUID,
++        household_id: UUID,
++    ) -> PostDeletionBackup:
++        del job_id, profile_id, household_id
++        self._called("post_delete_archive")
++
++    async def create_verified_post_deletion_once(
++        self,
++        job_id: UUID,
++        profile_id: UUID,
++    ) -> PostDeletionBackup:
++        del job_id, profile_id
++        self._called("backups.create")
++
++
++class _OrderedDownstream:
++    def __init__(self, case: SimpleNamespace) -> None:
++        self.case = case
++        self.calls: list[str] = []
++
++    async def revoke_subject(self, profile_id: UUID) -> None:
++        assert profile_id == self.case.profile_id
++        self.calls.append("sessions")
++
++    async def cancel_available_for_deleted_profile(self, profile_id: UUID) -> tuple[str, ...]:
++        assert profile_id == self.case.profile_id
++        self.calls.append("action_results")
++        return ()
++
++    async def delete_all_containing(self, profile_id: UUID) -> BackupReconciliationResult:
++        assert profile_id == self.case.profile_id
++        self.calls.append("backups.delete")
++        return BackupReconciliationResult(deleted_backup_ids=())
++
++    async def checkpoint_truncate_wal(self) -> None:
++        self.calls.append("database.checkpoint")
++
++    async def create_verified_post_deletion_backup(
++        self,
++        *,
++        job_id: UUID,
++        profile_id: UUID,
++        household_id: UUID,
++    ) -> PostDeletionBackup:
++        assert (job_id, profile_id, household_id) == (
++            self.case.job.job_id,
++            self.case.profile_id,
++            self.case.household_id,
++        )
++        self.calls.append("post_delete_archive")
++        return PostDeletionBackup(
++            job_id=job_id,
++            profile_id=profile_id,
++            backup_id=_post_deletion_backup_id(job_id, profile_id),
++        )
++
++    async def create_verified_post_deletion_once(
++        self,
++        job_id: UUID,
++        profile_id: UUID,
++    ) -> PostDeletionBackup:
++        assert (job_id, profile_id) == (self.case.job.job_id, self.case.profile_id)
++        self.calls.append("backups.create")
++        return PostDeletionBackup(
++            job_id=job_id,
++            profile_id=profile_id,
++            backup_id=_post_deletion_backup_id(job_id, profile_id),
++        )
++
++
++def _service(case: SimpleNamespace, downstream: Any) -> ProfileDeletionService:
++    return ProfileDeletionService(
++        sessions=downstream,
++        source_integrity=SqlProfileDeletionSourceIntegrity(case.factory),
++        profile_data=_DestroyForbidden(),
++        deletion_jobs=case.jobs,
++        backups=downstream,
++        database=downstream,
++        binding_verifier=ActionBindingVerifier(),
++        post_deletion_backups=downstream,
++        action_results=downstream,
++    )
++
++
++async def _assert_pending_failure(case: SimpleNamespace, reason: str) -> None:
++    downstream = _ForbiddenDownstream()
++    service = _service(case, downstream)
++    before = await _state_snapshot(case)
++
++    with pytest.raises(ManagedBackupReconciliationPending) as caught:
++        await service.reconcile_pending()
++
++    assert caught.value.args == (reason,)
++    assert downstream.calls == []
++    assert await _state_snapshot(case) == before
++    pending = await case.jobs.pending_backup_reconciliation_jobs()
++    assert len(pending) == 1
++    assert pending[0].job_id == case.job.job_id
++    assert pending[0].state == "backup_reconciliation_pending"
++
++
++@pytest.mark.asyncio
++async def test_upgrade_pending_target_graph_blocks_before_every_downstream_effect(
++    migrated_database,
++) -> None:
++    case = await _pending_case(migrated_database)
++    try:
++        await _settled_chain(case, subject_id=case.profile_id)
++        await _assert_pending_failure(case, "profile_search_evidence_retained")
++    finally:
++        await case.factory.aclose()
++
++
++@pytest.mark.asyncio
++@pytest.mark.parametrize(
++    ("shape", "reason"),
++    (
++        ("orphan", "profile_search_receipt_orphan_unassignable"),
++        ("malformed", "profile_search_receipt_integrity"),
++        ("missing", "profile_search_receipt_orphan_unassignable"),
++        ("mixed", "profile_search_receipt_integrity"),
++    ),
++)
++async def test_upgrade_pending_receipt_graph_blocks_before_downstream_effects(
++    migrated_database,
++    shape: str,
++    reason: str,
++) -> None:
++    case = await _pending_case(migrated_database)
++    try:
++        first = await _settled_chain(case)
++        assert first.receipt is not None
++        first_ledger_id = await _ledger_id(case, first)
++        if shape == "orphan":
++            await _delete_route(case, first)
++            await _delete_marker(case, first)
++        elif shape == "malformed":
++            await _mutate_one(
++                case.factory,
++                "UPDATE runtime_settings SET value_json=? WHERE key=?",
++                ("{}", first.receipt_key),
++            )
++        else:
++            receipt_values = first.receipt.model_dump(mode="python")
++            if shape == "missing":
++                second_route_id = uuid4()
++                second_reservation_id = uuid4()
++                second_ledger_id = uuid4()
++            else:
++                second = await _settled_chain(
++                    case,
++                    turn_id=first.route.turn_id,
++                    record_receipt=False,
++                )
++                second_route_id = second.route.route_authorization_id
++                second_reservation_id = second.route.budget_reservation_id
++                second_ledger_id = await _ledger_id(case, second)
++                assert second.receipt is None
++                assert second.route.turn_id == first.route.turn_id
++                assert second.route.subject_id != first.route.subject_id
++                assert second.route.household_id != first.route.household_id
++            receipt_values.update(
++                route_authorization_ids=(
++                    first.route.route_authorization_id,
++                    second_route_id,
++                ),
++                budget_reservation_ids=(
++                    first.route.budget_reservation_id,
++                    second_reservation_id,
++                ),
++                budget_settlement_ids=(first_ledger_id, second_ledger_id),
++                mode="experimental_multi_pass",
++                pass_count=2,
++            )
++            changed_receipt = type(first.receipt).model_validate(receipt_values)
++            await _mutate_one(
++                case.factory,
++                "UPDATE runtime_settings SET value_json=? WHERE key=?",
++                (canonical_bytes(changed_receipt).decode("utf-8"), first.receipt_key),
++            )
++
++        await _assert_pending_failure(case, reason)
++    finally:
++        await case.factory.aclose()
++
++
++@pytest.mark.asyncio
++@pytest.mark.parametrize("expired", (False, True))
++async def test_upgrade_pending_orphan_marker_blocks_regardless_of_expiry(
++    migrated_database,
++    expired: bool,
++) -> None:
++    case = await _pending_case(migrated_database)
++    try:
++        chain = await _settled_chain(case)
++        await _delete_route(case, chain)
++        await _delete_receipt(case, chain)
++        if expired:
++            await _mutate_one(
++                case.factory,
++                "UPDATE idempotency_receipts SET expires_at=? "
++                "WHERE operation='search.route.consume' AND scope=? AND idempotency_key=?",
++                (
++                    utc_storage(case.clock.now() - timedelta(seconds=1)),
++                    str(chain.route.route_authorization_id),
++                    str(chain.route.attempt_id),
++                ),
++            )
++        await _assert_pending_failure(
++            case,
++            "profile_search_consumption_orphan_unassignable",
++        )
++    finally:
++        await case.factory.aclose()
++
++
++@pytest.mark.asyncio
++async def test_upgrade_pending_complete_unrelated_graph_preserves_source_and_orders_completion(
++    migrated_database,
++) -> None:
++    case = await _pending_case(migrated_database)
++    try:
++        unrelated = await _settled_chain(case)
++        assert unrelated.route.subject_id != case.profile_id
++        before = await _state_snapshot(case)
++        downstream = _OrderedDownstream(case)
++
++        outcomes = await _service(case, downstream).reconcile_pending()
++
++        assert len(outcomes) == 1
++        outcome = outcomes[0]
++        assert outcome.job_id == case.job.job_id
++        assert outcome.profile_id == case.profile_id
++        assert outcome.state == "complete"
++        assert outcome.post_deletion_backup_id == _post_deletion_backup_id(
++            case.job.job_id,
++            case.profile_id,
++        )
++        assert downstream.calls == [
++            "sessions",
++            "action_results",
++            "backups.delete",
++            "database.checkpoint",
++            "post_delete_archive",
++            "backups.create",
++        ]
++        after = await _state_snapshot(case)
++        for name in before.keys() - {"deletion_job"}:
++            assert after[name] == before[name]
++        job = dict(after["deletion_job"][0])
++        assert job["state"] == "complete"
++        assert await case.jobs.pending_backup_reconciliation_jobs() == ()
++    finally:
++        await case.factory.aclose()
+--- a/tests/integration/data_lifecycle/test_delete_backup_no_resurrection.py
++++ b/tests/integration/data_lifecycle/test_delete_backup_no_resurrection.py
+@@ -5,14 +5,23 @@
+ import os
+ from collections.abc import Callable, Iterator
+ from dataclasses import dataclass
++from datetime import timedelta
+ from pathlib import Path
+ from typing import Any, Literal, NoReturn, Protocol, cast
+ from uuid import UUID, uuid4
+ 
+ import pytest
+ from alembic import command as alembic_command
++from tuntun_contracts.base import canonical_mapping_bytes
++from tuntun_contracts.budget import (
++    BudgetReservationRequest,
++    BudgetSettlementRequest,
++    WebSearchUsageUnits,
++)
++from tuntun_contracts.commitments import commit_private
+ from tuntun_contracts.policy import AuthContext
+ from tuntun_contracts.reachy import SafetyReceipt
++from tuntun_contracts.search import SearchRouteAuthorization
+ from tuntun_core.adapters.sqlcipher import data_lifecycle as sql_lifecycle
+ from tuntun_core.adapters.sqlcipher.async_unit_of_work import AsyncUnitOfWorkFactory
+ from tuntun_core.adapters.sqlcipher.data_lifecycle import (
+@@ -23,6 +32,8 @@
+ from tuntun_core.adapters.sqlcipher.engine import create_sqlcipher_engine
+ from tuntun_core.bootstrap.lifecycle import StartupTurnRecovery
+ from tuntun_core.config.secure_paths import ensure_private_directory
++from tuntun_core.services.budget.evidence import BudgetEvidenceService
++from tuntun_core.services.budget.month import singapore_month_key
+ from tuntun_core.services.data_lifecycle.backup import (
+     BackupCatalogPort,
+     BackupCreateCommand,
+@@ -39,7 +50,12 @@
+ )
+ from tuntun_core.services.data_lifecycle.deletion import ManagedBackupReconciliationPending
+ from tuntun_core.services.data_lifecycle.recovery import DataLifecycleStartupReconciler
++from tuntun_core.services.providers.call_repository import ProviderCallRepository
++from tuntun_core.services.providers.redaction_repository import RedactionReceiptRepository
++from tuntun_core.services.search.receipts import ControlledSearchReceiptStore
++from tuntun_core.services.search.route_authorization import SqlSearchRouteAuthorizations
+ 
++from tests.identity_support import build_test_budget_guard
+ from tests.integration.data_lifecycle.test_export_delete import (
+     BACKUP_LOCAL_SLOT_KEY,
+     SQLCIPHER_KEY,
+@@ -52,7 +68,9 @@
+     _seed_deleted_profile_memory,
+     _seed_deletion_inventory,
+     _sql_profile_deletion_service,
++    _task1_test_keys,
+ )
++from tests.integration.search.test_search_receipts import _draft as _search_receipt_draft
+ 
+ _LOCAL_SLOT_RECIPIENT_ID = "local-slot"
+ _LOCAL_SLOT_KEY_ID = "local-slot-v1"
+@@ -160,6 +178,26 @@
+     backup_id: UUID
+     path: Path
+     manifest_sha256: str
++
++
++type _SettledSearchAccounting = tuple[
++    tuple[object, ...],
++    tuple[object, ...],
++    tuple[object, ...],
++]
++
++
++@dataclass(frozen=True, slots=True)
++class _SettledSearchArchiveProof:
++    route_authorization_id: UUID
++    turn_id: UUID
++    attempt_id: UUID
++    reservation_id: UUID
++    provider_call_id: UUID
++    settlement_id: UUID
++    route_key: str
++    receipt_key: str
++    accounting: _SettledSearchAccounting
+ 
+ 
+ class _ReadyRecoveryLease:
+@@ -297,6 +335,193 @@
+     )
+ 
+ 
++def _read_settled_search_accounting(
++    db: Any,
++    *,
++    reservation_id: UUID,
++    attempt_id: UUID,
++    provider_call_id: UUID,
++    settlement_id: UUID,
++) -> _SettledSearchAccounting:
++    reservation = tuple(
++        db.exec_driver_sql(
++            "SELECT * FROM budget_reservations WHERE id=? AND attempt_id=?",
++            (str(reservation_id), str(attempt_id)),
++        ).one()
++    )
++    provider_call = tuple(
++        db.exec_driver_sql(
++            "SELECT * FROM provider_calls WHERE id=? AND budget_reservation_id=? AND attempt_id=?",
++            (str(provider_call_id), str(reservation_id), str(attempt_id)),
++        ).one()
++    )
++    cost_ledger = tuple(
++        db.exec_driver_sql(
++            "SELECT * FROM cost_ledger WHERE reservation_id=?",
++            (str(reservation_id),),
++        ).one()
++    )
++    assert cost_ledger[0] == str(settlement_id)
++    return reservation, provider_call, cost_ledger
++
++
++async def _persist_settled_target_search(
++    factory: AsyncUnitOfWorkFactory,
++    *,
++    clock: _Clock,
++    inventory_route: SearchRouteAuthorization,
++) -> _SettledSearchArchiveProof:
++    keys = _task1_test_keys()
++    evidence = BudgetEvidenceService(keys.receipt.root_key, keys.receipt.key_id, clock)
++    guard = build_test_budget_guard(factory, clock, keys)
++    now = clock.now()
++    request_id = uuid4()
++    attempt_id = uuid4()
++    turn_id = uuid4()
++    route_authorization_id = uuid4()
++    reservation = await guard.reserve(
++        BudgetReservationRequest(
++            household_id=inventory_route.household_id,
++            turn_id=turn_id,
++            request_id=request_id,
++            attempt_id=attempt_id,
++            provider="openai",
++            model="gpt-5.6-sol",
++            category="web_search",
++            usage_ceiling=WebSearchUsageUnits(
++                category="web_search",
++                input_tokens=2_000,
++                output_tokens=1_000,
++                web_search_calls=1,
++            ),
++            month_key=singapore_month_key(now),
++        )
++    )
++    assert reservation.outcome in {"allow", "allow_soft_warning"}
++    assert reservation.pricing_version is not None
++    route = SearchRouteAuthorization(
++        schema_version="1.0",
++        route_authorization_id=route_authorization_id,
++        request_id=request_id,
++        attempt_id=attempt_id,
++        household_id=inventory_route.household_id,
++        subject_id=inventory_route.subject_id,
++        subject_authority_generation=inventory_route.subject_authority_generation,
++        session_id=inventory_route.session_id,
++        turn_id=turn_id,
++        experimental_parent_capability_id=None,
++        pass_number=1,
++        consent_receipt_id=inventory_route.consent_receipt_id,
++        consent_generation=inventory_route.consent_generation,
++        privacy_generation=inventory_route.privacy_generation,
++        purpose="web_search",
++        provider="openai",
++        model="gpt-5.6-sol",
++        provider_review_version="provider-review-v1",
++        policy_version="policy-v1",
++        pricing_version=reservation.pricing_version,
++        citation_review_version="citation-review-v1",
++        source_cap=8,
++        pass_cap=1,
++        budget_reservation_id=reservation.reservation_id,
++        idempotency_key=uuid4(),
++        request_commitment=commit_private(
++            keys.receipt.root_key,
++            keys.receipt.key_id,
++            "provider.request.web_search",
++            canonical_mapping_bytes(
++                {
++                    "profile_id": str(inventory_route.subject_id),
++                    "route_authorization_id": str(route_authorization_id),
++                }
++            ),
++        ),
++        issued_at=now,
++        expires_at=now + timedelta(seconds=30),
++    )
++    routes = SqlSearchRouteAuthorizations()
++    async with factory() as uow:
++        await routes.persist_issued_in_uow(uow, route)
++        persisted_route, claim = await routes.consume_for_adapter_in_uow(
++            uow,
++            route.route_authorization_id,
++            now,
++        )
++        await uow.commit()
++    assert persisted_route == route
++
++    await guard.mark_sent(route.budget_reservation_id, route.attempt_id)
++    provider_calls = ProviderCallRepository(
++        factory,
++        clock,
++        RedactionReceiptRepository(factory, clock),
++        evidence=evidence,
++    )
++    await provider_calls.mark_network_invocation_starting(claim.provider_call_id)
++    usage_receipt = evidence.attest_provider_usage(
++        call_id=claim.provider_call_id,
++        route=route,
++        category="web_search",
++        accounting_basis="provider_reported_exact",
++        billable_usage=WebSearchUsageUnits(
++            category="web_search",
++            input_tokens=11,
++            output_tokens=7,
++            web_search_calls=1,
++        ),
++        provider_response_identifier="resp_profile_search_archive_1",
++    )
++    await provider_calls.finish(
++        claim.provider_call_id,
++        "succeeded",
++        route,
++        usage_receipt,
++    )
++    settlement = await guard.settle(
++        BudgetSettlementRequest(
++            reservation_id=route.budget_reservation_id,
++            attempt_id=route.attempt_id,
++        )
++    )
++    receipt_store = ControlledSearchReceiptStore(
++        uow_factory=factory,
++        routes=routes,
++        clock=clock,
++        budget_evidence=evidence,
++        commitment_root=keys.receipt.root_key,
++        commitment_key_id=keys.receipt.key_id,
++    )
++    receipt = await receipt_store.record(_search_receipt_draft(route))
++    assert receipt.route_authorization_ids == (route.route_authorization_id,)
++    assert receipt.budget_reservation_ids == (route.budget_reservation_id,)
++    assert receipt.actual_cost_micro_sgd == settlement.charged_micros_sgd
++    assert len(receipt.budget_settlement_ids) == 1
++    settlement_id = receipt.budget_settlement_ids[0]
++
++    async with factory() as uow:
++        accounting = await uow.run_sync(
++            lambda db: _read_settled_search_accounting(
++                db,
++                reservation_id=route.budget_reservation_id,
++                attempt_id=route.attempt_id,
++                provider_call_id=claim.provider_call_id,
++                settlement_id=settlement_id,
++            )
++        )
++        await uow.rollback()
++    return _SettledSearchArchiveProof(
++        route_authorization_id=route.route_authorization_id,
++        turn_id=route.turn_id,
++        attempt_id=route.attempt_id,
++        reservation_id=route.budget_reservation_id,
++        provider_call_id=claim.provider_call_id,
++        settlement_id=settlement_id,
++        route_key=routes._key(route.route_authorization_id),
++        receipt_key=receipt_store.key_for_turn(route.turn_id),
++        accounting=accounting,
++    )
++
++
+ def _crash_now() -> NoReturn:
+     os._exit(_CRASH_EXIT_CODE)
+ 
+@@ -462,6 +687,7 @@
+     profile_id: UUID,
+     pre_delete_archives: tuple[_ManagedArchive, ...],
+     post_deletion_backup_id: UUID,
++    settled_search: _SettledSearchArchiveProof,
+ ) -> None:
+     for archive in pre_delete_archives:
+         assert not archive.path.exists()
+@@ -473,10 +699,57 @@
+ 
+     post_delete_path = database.path.parent / "managed-backups" / f"{post_deletion_backup_id}.ttbk"
+     assert post_delete_path.exists()
+-    assert profile_id not in await _active_profiles_in_archive(
++    quarantine = database.path.parent / f"post-delete-{post_deletion_backup_id}"
++    ensure_private_directory(quarantine)
++    verified = BackupReader(quarantine).verify(
+         post_delete_path,
+-        database.path.parent / f"post-delete-{post_deletion_backup_id}",
++        BackupIdentity.local_slot(
++            _LOCAL_SLOT_RECIPIENT_ID,
++            _LOCAL_SLOT_KEY_ID,
++            BACKUP_LOCAL_SLOT_KEY,
++        ),
+     )
++    assert profile_id not in await SqlCipherBackupContentIndexer().active_profile_ids(
++        verified.path,
++        SQLCIPHER_KEY,
++    )
++    archive_engine = create_sqlcipher_engine(verified.path, SQLCIPHER_KEY)
++    try:
++        with archive_engine.connect() as connection:
++            route_count = int(
++                connection.exec_driver_sql(
++                    "SELECT count(*) FROM runtime_settings WHERE key=?",
++                    (settled_search.route_key,),
++                ).scalar_one()
++            )
++            receipt_count = int(
++                connection.exec_driver_sql(
++                    "SELECT count(*) FROM runtime_settings WHERE key=?",
++                    (settled_search.receipt_key,),
++                ).scalar_one()
++            )
++            marker_count = int(
++                connection.exec_driver_sql(
++                    "SELECT count(*) FROM idempotency_receipts "
++                    "WHERE operation='search.route.consume' "
++                    "AND scope=? AND idempotency_key=?",
++                    (
++                        str(settled_search.route_authorization_id),
++                        str(settled_search.attempt_id),
++                    ),
++                ).scalar_one()
++            )
++            accounting = _read_settled_search_accounting(
++                connection,
++                reservation_id=settled_search.reservation_id,
++                attempt_id=settled_search.attempt_id,
++                provider_call_id=settled_search.provider_call_id,
++                settlement_id=settled_search.settlement_id,
++            )
++        assert (route_count, receipt_count, marker_count) == (0, 0, 0)
++        assert accounting == settled_search.accounting
++    finally:
++        archive_engine.dispose()
+ 
+ 
+ def _uuid_text(value: object) -> UUID:
+@@ -600,7 +873,7 @@
+     profile_id = uuid4()
+     clock = _Clock()
+     wal_sentinel = f"C21-WAL-SENTINEL:{profile_id}".encode("ascii")
+-    _seed_deletion_inventory(
++    inventory_route = _seed_deletion_inventory(
+         lifecycle_database,
+         household_id=household_id,
+         profile_id=profile_id,
+@@ -622,6 +895,11 @@
+         backups=None,
+     )
+     try:
++        settled_search = await _persist_settled_target_search(
++            factory,
++            clock=clock,
++            inventory_route=inventory_route,
++        )
+         pre_delete_archives = (
+             await _create_real_managed_backup(
+                 lifecycle_database,
+@@ -674,6 +952,7 @@
+         profile_id=profile_id,
+         pre_delete_archives=pre_delete_archives,
+         post_deletion_backup_id=outcome.post_deletion_backup_id,
++        settled_search=settled_search,
+     )
+     _assert_wal_sentinel_absent(lifecycle_database, wal_sentinel)
+ 
+@@ -685,7 +964,7 @@
+     household_id = uuid4()
+     profile_id = uuid4()
+     clock = _Clock()
+-    _seed_deletion_inventory(
++    inventory_route = _seed_deletion_inventory(
+         lifecycle_database,
+         household_id=household_id,
+         profile_id=profile_id,
+@@ -696,6 +975,19 @@
+         household_id=household_id,
+         profile_id=profile_id,
+     )
++    factory, _deletion = _sql_profile_deletion_service(
++        lifecycle_database,
++        clock=clock,
++        backups=None,
++    )
++    try:
++        settled_search = await _persist_settled_target_search(
++            factory,
++            clock=clock,
++            inventory_route=inventory_route,
++        )
++    finally:
++        await factory.aclose()
+ 
+     _run_delete_crash_boundary(
+         lifecycle_database,
+@@ -742,6 +1034,7 @@
+         profile_id=profile_id,
+         pre_delete_archives=(),
+         post_deletion_backup_id=outcome.post_deletion_backup_id,
++        settled_search=settled_search,
+     )

@@ -1,0 +1,13 @@
+# Owner-read root verification matrix
+
+Status: planned, not run or accepted yet. Root will run on frozen sources after task reports; task-specific tests/reviews are separate.
+
+```sh
+.venv/bin/python -m pytest -q tests/unit/api/test_owner_profile_cursor.py tests/unit/api/test_owner_read_composition.py tests/unit/api/test_owner_profile_composition.py tests/unit/api/test_profile_action_mapper.py tests/contract/test_owner_profile_read_label_fidelity.py tests/contract/test_owner_profile_consent_dtos.py tests/contract/test_owner_api_contract.py tests/contract/test_owner_api_openapi.py tests/contract/test_dependency_direction.py tests/integration/storage/test_owner_metadata_views.py tests/integration/storage/test_owner_read_runtime.py tests/integration/storage/test_owner_profile_mutations.py tests/integration/storage/test_owner_profile_results.py tests/integration/storage/test_profile_persona_version_coherence.py tests/integration/storage/test_production_owner_passkeys.py tests/integration/api/test_owner_app_composition.py tests/integration/api/test_owner_profile_routes.py
+```
+
+Ruff check/format --check and compileall on all12 owned Python source/test files. Strict mypy with --follow-imports=silent and MYPYPATH=apps/core/src:apps/edge/src:packages/contracts/src:packages/testing/src:packages/privacy_atomic/src on the7 changed production modules. Preserve all127 pre-task dirty paths except the3 authorized existing-source overlaps: bootstrap/owner_mutations.py, services/auth/owner_passkeys.py, api/profile_consent_dtos.py. Compare source hashes before/after root run, task reviews, and final cumulative integration review. HEAD and index stay unchanged; no commit or real-system action.
+
+Also run existing async boundary regression nodes in tests/integration/storage/test_async_transactions.py: test_supported_composites_are_rebuilt_with_owned_mutable_members, test_record_source_retention_dedupes_across_calls_and_fails_closed_at_bound, test_clean_exported_enum_preserves_singleton_identity. These directly retain shared data-transfer/record-bound/enum invariants after the reader-specific max-page correction; the shared boundary source is unchanged.
+
+The matrix covers concrete source and HTTP composition, credential/session revalidation, opaque cursor and max101-row async traversal, exact Unicode label roundtrips, existing profile mutations/results and persona-version regression, API/OpenAPI shapes and dependency direction. It does not exercise installed listeners, real passkey ceremonies/hardware, the15 unsupported read sources, unanswered inactive policy or child365-day schedule compatibility, or full Phase1 acceptance.

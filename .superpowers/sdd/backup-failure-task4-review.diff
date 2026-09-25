@@ -1,0 +1,450 @@
+# Task4 exact-baseline package and head-fixture integration
+
+No commits. HEAD f779ee813929fdcf142d4adc681d2704c83f3a09 unchanged. Each diff excludes all pre-existing dirty edits using captured source copies.
+
+diff --git a/.superpowers/sdd/backup-failure-before/Makefile b/Makefile
+index 08e6450..f230b37 100644
+--- a/.superpowers/sdd/backup-failure-before/Makefile
++++ b/Makefile
+@@ -92,12 +92,12 @@ core-wheel-smoke:
+ 	uv build --package tuntun-privacy-atomic --wheel --out-dir "$$smoke/dist"; \
+ 	uv build --package tuntun-core --out-dir "$$smoke/dist"; \
+ 	set -- "$$smoke"/dist/tuntun_core-*.whl; \
+ 	[ "$$#" -eq 1 ] && [ -f "$$1" ]; \
+ 	core_wheel="$$1"; \
+ 	uv venv --python 3.12 "$$smoke/venv"; \
+ 	uv pip install --resolution highest --find-links "$$smoke/dist" --python "$$smoke/venv/bin/python" "$$core_wheel"; \
+ 	mkdir -m 700 "$$smoke/private-db"; \
+-	TUNTUN_CORE_WHEEL_DB="$$smoke/private-db/identity.db" env -u PYTHONPATH "$$smoke/venv/bin/python" -c 'import importlib.util as u, json, os; from importlib.metadata import requires, version; from pathlib import Path; from uuid import UUID; assert u.find_spec("tuntun_testing") is None; from typer.testing import CliRunner; from tuntun_core.cli.main import app; import tuntun_core.cli.commands.simulate; from tuntun_core.adapters.sqlcipher import migrations as migration_module; from tuntun_core.adapters.sqlcipher.connection import open_sqlcipher; from tuntun_core.adapters.sqlcipher.crypto import RecordCipher, RecordContext; assert "tuntun-contracts==0.1.0-beta.1" in (requires("tuntun-core") or []); assert version("tuntun-contracts") == "0.1.0b1"; config_path = migration_module._migration_config_path(); assert "_migration_assets" in config_path.parts; assert (config_path.parent / "migrations" / "versions" / "0003_biometric_template_enrollment_binding.py").is_file(); assert (config_path.parent / "migrations" / "versions" / "0004_authentication.py").is_file(); assert (config_path.parent / "migrations" / "versions" / "0005_memory.py").is_file(); assert (config_path.parent / "migrations" / "versions" / "0006_timers.py").is_file(); assert (config_path.parent / "migrations" / "versions" / "0007_privacy_post_response_jobs.py").is_file(); assert (config_path.parent / "migrations" / "versions" / "0008_prepared_mutations.py").is_file(); assert (config_path.parent / "migrations" / "versions" / "0009_lifecycle_action_results.py").is_file(); assert (config_path.parent / "migrations" / "versions" / "0010_production_webauthn.py").is_file(); assert (config_path.parent / "migrations" / "versions" / "0011_local_presence_recovery.py").is_file(); assert (config_path.parent / "migrations" / "versions" / "0012_managed_backups.py").is_file(); assert (config_path.parent / "migrations" / "versions" / "0013_restore_webauthn_challenge_compat.py").is_file(); assert (config_path.parent / "migrations" / "versions" / "0014_argon2id_human_credentials.py").is_file(); assert (config_path.parent / "migrations" / "versions" / "0015_owner_action_sessions.py").is_file(); assert (config_path.parent / "migrations" / "versions" / "0016_private_beta_child_trial_consent.py").is_file(); key = bytes(range(32)); db_path = Path(os.environ["TUNTUN_CORE_WHEEL_DB"]); migration_module.upgrade_encrypted(db_path, key, None); db = open_sqlcipher(db_path, key); assert db.execute("SELECT version_num FROM alembic_version").fetchall() == [("0016_private_beta_child_trial_consent",)]; consent_schema = db.execute("SELECT sql FROM sqlite_master WHERE type=? AND name=?", ("table", "consent_receipts")).fetchone()[0]; assert "private_beta_child_trial" in consent_schema; assert "guardian_generation IS NOT NULL" in consent_schema; enrollment_columns = {row[1] for row in db.execute("PRAGMA table_info(enrollment_sessions)")}; template_columns = {row[1] for row in db.execute("PRAGMA table_info(biometric_templates)")}; memory_columns = {row[1] for row in db.execute("PRAGMA table_info(memory_records)")}; proposal_columns = {row[1] for row in db.execute("PRAGMA table_info(memory_proposals)")}; timer_columns = {row[1] for row in db.execute("PRAGMA table_info(timers)")}; privacy_tables = {row[0] for row in db.execute("SELECT name FROM sqlite_master WHERE type=? AND name LIKE ?", ("table", "privacy_post_response_%"))}; prepared_columns = {row[1] for row in db.execute("PRAGMA table_info(prepared_mutations)")}; lan_session_fk = {(row[2], row[3], row[4]) for row in db.execute("PRAGMA foreign_key_list(lan_admin_sessions)")}; lifecycle_tables = {row[0] for row in db.execute("SELECT name FROM sqlite_master WHERE type=?", ("table",))}; managed_backup_columns = {row[1] for row in db.execute("PRAGMA table_info(managed_backups)")}; assert "synthetic_template_id" in enrollment_columns; assert "enrollment_session_id" in template_columns; assert "content_json" in memory_columns; assert "confidence_micros" in proposal_columns; assert {"state", "claim_id", "announcement_receipt_id"} <= timer_columns; assert {"privacy_post_response_jobs", "privacy_post_response_component_jobs"} <= privacy_tables; assert {"admin_session_id", "owner_generation", "intent_commitment_hmac"} <= prepared_columns; assert ("admin_sessions", "admin_session_id", "id") in lan_session_fk; assert "lifecycle_action_results" in lifecycle_tables; assert "webauthn_credentials" in lifecycle_tables; assert "local_presence_receipts" in lifecycle_tables; assert "managed_backups" in lifecycle_tables; assert "managed_backup_profile_index" in lifecycle_tables; assert "backup_recovery_recipients" in lifecycle_tables; assert "content_indexed_at" in managed_backup_columns; db.close(); context = RecordContext(household_id=UUID(int=1), table="biometric_templates", row_id=UUID(int=2), purpose="voice-template", schema_version="1.0"); cipher = RecordCipher(bytes(range(32))); encrypted = cipher.encrypt(b"isolated-wheel-record-sentinel", context); assert cipher.decrypt(encrypted, context) == b"isolated-wheel-record-sentinel"; result = CliRunner().invoke(app, ["version"]); assert result.exit_code == 0 and result.stdout == "0.1.0-beta.1\n"; missing = CliRunner().invoke(app, ["simulate", "--scenario", "missing.yaml"]); assert missing.exit_code == 2 and missing.stdout == "" and missing.stderr == "simulation-extra-required\n"; models = CliRunner().invoke(app, ["models", "list"]); assert models.exit_code == 0; model_payload = json.loads(models.stdout); assert [entry["id"] for entry in model_payload] == ["vosk-small-en-us-0.15", "vosk-small-hi-0.22"]'; \
++	TUNTUN_CORE_WHEEL_DB="$$smoke/private-db/identity.db" env -u PYTHONPATH "$$smoke/venv/bin/python" -c 'import importlib.util as u, json, os; from importlib.metadata import requires, version; from pathlib import Path; from uuid import UUID; assert u.find_spec("tuntun_testing") is None; from typer.testing import CliRunner; from tuntun_core.cli.main import app; import tuntun_core.cli.commands.simulate; from tuntun_core.adapters.sqlcipher import migrations as migration_module; from tuntun_core.adapters.sqlcipher.connection import open_sqlcipher; from tuntun_core.adapters.sqlcipher.crypto import RecordCipher, RecordContext; assert "tuntun-contracts==0.1.0-beta.1" in (requires("tuntun-core") or []); assert version("tuntun-contracts") == "0.1.0b1"; config_path = migration_module._migration_config_path(); assert "_migration_assets" in config_path.parts; assert (config_path.parent / "migrations" / "versions" / "0003_biometric_template_enrollment_binding.py").is_file(); assert (config_path.parent / "migrations" / "versions" / "0004_authentication.py").is_file(); assert (config_path.parent / "migrations" / "versions" / "0005_memory.py").is_file(); assert (config_path.parent / "migrations" / "versions" / "0006_timers.py").is_file(); assert (config_path.parent / "migrations" / "versions" / "0007_privacy_post_response_jobs.py").is_file(); assert (config_path.parent / "migrations" / "versions" / "0008_prepared_mutations.py").is_file(); assert (config_path.parent / "migrations" / "versions" / "0009_lifecycle_action_results.py").is_file(); assert (config_path.parent / "migrations" / "versions" / "0010_production_webauthn.py").is_file(); assert (config_path.parent / "migrations" / "versions" / "0011_local_presence_recovery.py").is_file(); assert (config_path.parent / "migrations" / "versions" / "0012_managed_backups.py").is_file(); assert (config_path.parent / "migrations" / "versions" / "0013_restore_webauthn_challenge_compat.py").is_file(); assert (config_path.parent / "migrations" / "versions" / "0014_argon2id_human_credentials.py").is_file(); assert (config_path.parent / "migrations" / "versions" / "0015_owner_action_sessions.py").is_file(); assert (config_path.parent / "migrations" / "versions" / "0016_private_beta_child_trial_consent.py").is_file(); assert (config_path.parent / "migrations" / "versions" / "0017_failed_backup_creation.py").is_file(); key = bytes(range(32)); db_path = Path(os.environ["TUNTUN_CORE_WHEEL_DB"]); migration_module.upgrade_encrypted(db_path, key, None); db = open_sqlcipher(db_path, key); assert db.execute("SELECT version_num FROM alembic_version").fetchall() == [("0017_failed_backup_creation",)]; consent_schema = db.execute("SELECT sql FROM sqlite_master WHERE type=? AND name=?", ("table", "consent_receipts")).fetchone()[0]; assert "private_beta_child_trial" in consent_schema; assert "guardian_generation IS NOT NULL" in consent_schema; enrollment_columns = {row[1] for row in db.execute("PRAGMA table_info(enrollment_sessions)")}; template_columns = {row[1] for row in db.execute("PRAGMA table_info(biometric_templates)")}; memory_columns = {row[1] for row in db.execute("PRAGMA table_info(memory_records)")}; proposal_columns = {row[1] for row in db.execute("PRAGMA table_info(memory_proposals)")}; timer_columns = {row[1] for row in db.execute("PRAGMA table_info(timers)")}; privacy_tables = {row[0] for row in db.execute("SELECT name FROM sqlite_master WHERE type=? AND name LIKE ?", ("table", "privacy_post_response_%"))}; prepared_columns = {row[1] for row in db.execute("PRAGMA table_info(prepared_mutations)")}; lan_session_fk = {(row[2], row[3], row[4]) for row in db.execute("PRAGMA foreign_key_list(lan_admin_sessions)")}; lifecycle_tables = {row[0] for row in db.execute("SELECT name FROM sqlite_master WHERE type=?", ("table",))}; managed_backup_columns = {row[1] for row in db.execute("PRAGMA table_info(managed_backups)")}; assert "synthetic_template_id" in enrollment_columns; assert "enrollment_session_id" in template_columns; assert "content_json" in memory_columns; assert "confidence_micros" in proposal_columns; assert {"state", "claim_id", "announcement_receipt_id"} <= timer_columns; assert {"privacy_post_response_jobs", "privacy_post_response_component_jobs"} <= privacy_tables; assert {"admin_session_id", "owner_generation", "intent_commitment_hmac"} <= prepared_columns; assert ("admin_sessions", "admin_session_id", "id") in lan_session_fk; assert "lifecycle_action_results" in lifecycle_tables; assert "webauthn_credentials" in lifecycle_tables; assert "local_presence_receipts" in lifecycle_tables; assert "managed_backups" in lifecycle_tables; assert "managed_backup_profile_index" in lifecycle_tables; assert "backup_recovery_recipients" in lifecycle_tables; assert "content_indexed_at" in managed_backup_columns; db.close(); context = RecordContext(household_id=UUID(int=1), table="biometric_templates", row_id=UUID(int=2), purpose="voice-template", schema_version="1.0"); cipher = RecordCipher(bytes(range(32))); encrypted = cipher.encrypt(b"isolated-wheel-record-sentinel", context); assert cipher.decrypt(encrypted, context) == b"isolated-wheel-record-sentinel"; result = CliRunner().invoke(app, ["version"]); assert result.exit_code == 0 and result.stdout == "0.1.0-beta.1\n"; missing = CliRunner().invoke(app, ["simulate", "--scenario", "missing.yaml"]); assert missing.exit_code == 2 and missing.stdout == "" and missing.stderr == "simulation-extra-required\n"; models = CliRunner().invoke(app, ["models", "list"]); assert models.exit_code == 0; model_payload = json.loads(models.stdout); assert [entry["id"] for entry in model_payload] == ["vosk-small-en-us-0.15", "vosk-small-hi-0.22"]'; \
+ 	env -u PYTHONPATH "$$smoke/venv/bin/python" -c 'from datetime import UTC, datetime; from importlib.resources import files as resource_files; from tuntun_core.resources.live_cloud_bundle import load_packaged_live_cloud_poc_resource_bundle; from tuntun_core.services.policy.action_registry import ActionRegistry; policy = resource_files("tuntun_core").joinpath("_policy_assets/default.yaml"); assert policy.is_file(); assert ActionRegistry.default().version == "phase1-v1"; bundle = load_packaged_live_cloud_poc_resource_bundle(); bundle.require_current(datetime(2026, 9, 9, tzinfo=UTC)); assert bundle.resource_sha256("provider-defaults") != "0" * 64; assert bundle.provider_defaults_path.is_file(); assert bundle.resource_sha256("offline-prompt-timer-due") != "0" * 64; assert bundle.offline_prompt_manifest.ids == ("confirm", "unavailable", "timer_due"); assert bundle.offline_prompt_manifest_path.is_file(); assert [row.model for row in bundle.price_catalog.prices] == ["gpt-5.6-sol", "gpt-transcribe", "tts-1"]; assert [entry.model_id for entry in bundle.model_registry.models] == ["vosk-small-en-us-0.15", "vosk-small-hi-0.22"]'; \
+ 	TUNTUN_CORE_WHEEL_DB="$$smoke/private-db/identity.db" env -u PYTHONPATH "$$smoke/venv/bin/python" -c 'import os; from pathlib import Path; from tuntun_core.adapters.sqlcipher.connection import open_sqlcipher; key = bytes(range(32)); db = open_sqlcipher(Path(os.environ["TUNTUN_CORE_WHEEL_DB"]), key); tables = {row[0] for row in db.execute("SELECT name FROM sqlite_master WHERE type=? AND name LIKE ?", ("table", "action_%"))}; assert {"action_proposals", "action_execution_claims", "action_receipts"} <= tables; db.close()'
+ check: lint typecheck test test-security test-contract web-test web-build verify-private-data scenario-typecheck scenario-check privacy-atomic-wheel-smoke core-wheel-smoke
+
+diff --git a/.superpowers/sdd/backup-failure-before/apps/core/pyproject.toml b/apps/core/pyproject.toml
+index a8b751f..1785124 100644
+--- a/.superpowers/sdd/backup-failure-before/apps/core/pyproject.toml
++++ b/apps/core/pyproject.toml
+@@ -66,11 +66,12 @@ path = "hatch_build.py"
+ "migrations/versions/0009_lifecycle_action_results.py" = "tuntun_core/_migration_assets/migrations/versions/0009_lifecycle_action_results.py"
+ "migrations/versions/0010_production_webauthn.py" = "tuntun_core/_migration_assets/migrations/versions/0010_production_webauthn.py"
+ "migrations/versions/0011_local_presence_recovery.py" = "tuntun_core/_migration_assets/migrations/versions/0011_local_presence_recovery.py"
+ "migrations/versions/0012_managed_backups.py" = "tuntun_core/_migration_assets/migrations/versions/0012_managed_backups.py"
+ "migrations/versions/0013_restore_webauthn_challenge_compat.py" = "tuntun_core/_migration_assets/migrations/versions/0013_restore_webauthn_challenge_compat.py"
+ "migrations/versions/0014_argon2id_human_credentials.py" = "tuntun_core/_migration_assets/migrations/versions/0014_argon2id_human_credentials.py"
+ "migrations/versions/0015_owner_action_sessions.py" = "tuntun_core/_migration_assets/migrations/versions/0015_owner_action_sessions.py"
+ "migrations/versions/0016_private_beta_child_trial_consent.py" = "tuntun_core/_migration_assets/migrations/versions/0016_private_beta_child_trial_consent.py"
++"migrations/versions/0017_failed_backup_creation.py" = "tuntun_core/_migration_assets/migrations/versions/0017_failed_backup_creation.py"
+ "src/tuntun_core/_preflight_artifacts/native/preflight-bootstrap/main.c" = "tuntun_core/_preflight_artifacts/native/preflight-bootstrap/main.c"
+ "src/tuntun_core/_preflight_artifacts/native/preflight-spawn/preflight_spawn.c" = "tuntun_core/_preflight_artifacts/native/preflight-spawn/preflight_spawn.c"
+ "src/tuntun_core/_preflight_artifacts/security/phase1-preflight-source-policy-v1.json" = "tuntun_core/_preflight_artifacts/security/phase1-preflight-source-policy-v1.json"
+
+diff --git a/.superpowers/sdd/backup-failure-before/tests/unit/test_package_smoke.py b/tests/unit/test_package_smoke.py
+index 62c8004..aab6025 100644
+--- a/.superpowers/sdd/backup-failure-before/tests/unit/test_package_smoke.py
++++ b/tests/unit/test_package_smoke.py
+@@ -33,29 +33,39 @@ def test_core_wheel_smoke_assertions_track_beta_package_metadata() -> None:
+     installed_contracts_version = str(Version(contracts_version))
+ 
+     assert f'assert "{contracts_requirement}" in (requires("tuntun-core") or [])' in makefile
+     assert f'assert version("tuntun-contracts") == "{installed_contracts_version}"' in makefile
+     assert f'assert result.exit_code == 0 and result.stdout == "{core_version}\\n"' in makefile
+ 
+ 
+ def test_core_wheel_smoke_assertions_track_packaged_migration_head() -> None:
++    core_pyproject = tomllib.loads((_ROOT / "apps/core/pyproject.toml").read_text())
+     makefile = (_ROOT / "Makefile").read_text()
++    force_include = core_pyproject["tool"]["hatch"]["build"]["targets"]["wheel"]["force-include"]
+ 
+     assert (
+         'assert (config_path.parent / "migrations" / "versions" / '
+         '"0015_owner_action_sessions.py").is_file()'
+     ) in makefile
+     assert (
+         'assert (config_path.parent / "migrations" / "versions" / '
+         '"0016_private_beta_child_trial_consent.py").is_file()'
+     ) in makefile
++    assert (
++        force_include["migrations/versions/0017_failed_backup_creation.py"]
++        == "tuntun_core/_migration_assets/migrations/versions/0017_failed_backup_creation.py"
++    )
++    assert (
++        'assert (config_path.parent / "migrations" / "versions" / '
++        '"0017_failed_backup_creation.py").is_file()'
++    ) in makefile
+     assert (
+         'assert db.execute("SELECT version_num FROM alembic_version").fetchall() '
+-        '== [("0016_private_beta_child_trial_consent",)]'
++        '== [("0017_failed_backup_creation",)]'
+     ) in makefile
+     assert "private_beta_child_trial" in makefile
+     assert "guardian_generation IS NOT NULL" in makefile
+     assert '"webauthn_credentials" in lifecycle_tables' in makefile
+ 
+ 
+ def test_core_wheel_smoke_assertions_track_live_cloud_resource_bundle() -> None:
+     makefile = (_ROOT / "Makefile").read_text()
+
+diff --git a/.superpowers/sdd/backup-failure-before/tests/security/test_scenario_guard.py b/tests/security/test_scenario_guard.py
+index 3668add..d987370 100644
+--- a/.superpowers/sdd/backup-failure-before/tests/security/test_scenario_guard.py
++++ b/tests/security/test_scenario_guard.py
+@@ -1387,17 +1387,18 @@ with Path(os.environ["TUNTUN_UV_LOG"]).open("a", encoding="utf-8") as handle:
+     assert "0009_lifecycle_action_results" in makefile
+     assert "0010_production_webauthn" in makefile
+     assert "0011_local_presence_recovery" in makefile
+     assert "0012_managed_backups" in makefile
+     assert "0013_restore_webauthn_challenge_compat" in makefile
+     assert "0014_argon2id_human_credentials" in makefile
+     assert "0015_owner_action_sessions" in makefile
+     assert "0016_private_beta_child_trial_consent" in makefile
+-    assert '[("0016_private_beta_child_trial_consent",)]' in makefile
++    assert "0017_failed_backup_creation" in makefile
++    assert '[("0017_failed_backup_creation",)]' in makefile
+     assert "private_beta_child_trial" in makefile
+     assert "guardian_generation IS NOT NULL" in makefile
+     assert '"lifecycle_action_results" in lifecycle_tables' in makefile
+     assert '"local_presence_receipts" in lifecycle_tables' in makefile
+     assert '"managed_backups" in lifecycle_tables' in makefile
+     assert '"synthetic_template_id" in enrollment_columns' in makefile
+     assert '"enrollment_session_id" in template_columns' in makefile
+     assert '"content_json" in memory_columns' in makefile
+@@ -1460,16 +1461,19 @@ with Path(os.environ["TUNTUN_UV_LOG"]).open("a", encoding="utf-8") as handle:
+         "tuntun_core/_migration_assets/migrations/versions/0014_argon2id_human_credentials.py"
+     )
+     assert force_include["migrations/versions/0015_owner_action_sessions.py"] == (
+         "tuntun_core/_migration_assets/migrations/versions/0015_owner_action_sessions.py"
+     )
+     assert force_include["migrations/versions/0016_private_beta_child_trial_consent.py"] == (
+         "tuntun_core/_migration_assets/migrations/versions/0016_private_beta_child_trial_consent.py"
+     )
++    assert force_include["migrations/versions/0017_failed_backup_creation.py"] == (
++        "tuntun_core/_migration_assets/migrations/versions/0017_failed_backup_creation.py"
++    )
+     assert all("policies/default.yaml" not in source for source in force_include)
+ 
+ 
+ def test_guard_is_active_before_a_failing_yaml_import_and_error_is_content_free(
+     tmp_path: Path,
+ ) -> None:
+     shadow = tmp_path / "shadow"
+     shadow.mkdir()
+
+diff --git a/.superpowers/sdd/backup-failure-before/tests/security/test_identity_negative_reachability.py b/tests/security/test_identity_negative_reachability.py
+index fba7622..71caeeb 100644
+--- a/.superpowers/sdd/backup-failure-before/tests/security/test_identity_negative_reachability.py
++++ b/tests/security/test_identity_negative_reachability.py
+@@ -192,13 +192,13 @@ async def test_head_migrated_sqlcipher_schema_excludes_unknown_candidates(tmp_pa
+             schema = [
+                 dict(row)
+                 for row in connection.exec_driver_sql(
+                     "SELECT type,name,tbl_name,sql FROM sqlite_master ORDER BY type,name"
+                 ).mappings()
+             ]
+ 
+         assert isinstance(cipher_version, str) and cipher_version
+-        assert revision == "0016_private_beta_child_trial_consent"
++        assert revision == "0017_failed_backup_creation"
+         tables = {row["name"] for row in schema if row["type"] == "table"}
+         assert {"subjects", "biometric_templates", "enrollment_sessions"} <= tables
+         assert "unknown_identity_candidates" not in tables
+         _assert_no_passive_identity(schema)
+
+diff --git a/.superpowers/sdd/backup-failure-before/tests/integration/storage/test_durable_face_liveness.py b/tests/integration/storage/test_durable_face_liveness.py
+index fb20d75..73f3b5d 100644
+--- a/.superpowers/sdd/backup-failure-before/tests/integration/storage/test_durable_face_liveness.py
++++ b/tests/integration/storage/test_durable_face_liveness.py
+@@ -631,12 +631,12 @@ async def test_storage_and_public_audit_retain_no_observations_or_raw_binding(
+             supplied.idempotency_key,
+             supplied.session_id,
+             supplied.subject_id,
+         ):
+             assert raw_id is not None
+             assert str(raw_id) not in retained
+         assert '"steps"' not in retained
+         assert "blink" not in retained
+-        assert revision == "0016_private_beta_child_trial_consent"
++        assert revision == "0017_failed_backup_creation"
+         assert "identity_challenges" not in tables
+     finally:
+         await factory.aclose()
+
+diff --git a/.superpowers/sdd/backup-failure-before/tests/integration/storage/test_owner_action_sessions.py b/tests/integration/storage/test_owner_action_sessions.py
+index 28c62e3..d351489 100644
+--- a/.superpowers/sdd/backup-failure-before/tests/integration/storage/test_owner_action_sessions.py
++++ b/tests/integration/storage/test_owner_action_sessions.py
+@@ -261,11 +261,11 @@ def test_downgrade_refuses_admin_backed_proposals(migrated_database):
+     with pytest.raises(RuntimeError, match="admin-backed action proposal downgrade refused"):
+         command.downgrade(_config(migrated_database.path), "0014_argon2id_human_credentials")
+     with migrated_database.engine.connect() as connection:
+         assert connection.exec_driver_sql(
+             "SELECT admin_session_id FROM action_proposals"
+         ).scalar_one() == _owner_auth_uuid(9103)
+         assert (
+             connection.exec_driver_sql("SELECT version_num FROM alembic_version").scalar_one()
+-            == "0016_private_beta_child_trial_consent"
++            == "0017_failed_backup_creation"
+         )
+         assert connection.exec_driver_sql("PRAGMA foreign_key_check").all() == []
+
+diff --git a/.superpowers/sdd/backup-failure-before/tests/integration/storage/test_enrolled_face_templates.py b/tests/integration/storage/test_enrolled_face_templates.py
+index 484e526..a0c298c 100644
+--- a/.superpowers/sdd/backup-failure-before/tests/integration/storage/test_enrolled_face_templates.py
++++ b/tests/integration/storage/test_enrolled_face_templates.py
+@@ -374,17 +374,17 @@ async def test_reader_scope_filters_and_operations_do_not_write(
+         assert await enrolled.reader.revalidate(enrolled.snapshot) == enrolled.snapshot
+         assert _counts(migrated_database) == before
+         assert not any(
+             hasattr(enrolled.reader, name) for name in ("insert", "update", "delete", "decrypt")
+         )
+         with migrated_database.engine.connect() as connection:
+             assert (
+                 connection.exec_driver_sql("SELECT version_num FROM alembic_version").scalar_one()
+-                == "0016_private_beta_child_trial_consent"
++                == "0017_failed_backup_creation"
+             )
+ 
+ 
+ @pytest.mark.asyncio
+ @pytest.mark.parametrize("state", ("calibrating", "revoked", "expired"))
+ async def test_unapproved_revoked_or_expired_template_is_not_eligible(
+     migrated_database: MigratedDatabase,
+     clock,
+
+diff --git a/.superpowers/sdd/backup-failure-before/tests/integration/deploy/test_core_macos_lifecycle.py b/tests/integration/deploy/test_core_macos_lifecycle.py
+index b532159..9c09bcd 100644
+--- a/.superpowers/sdd/backup-failure-before/tests/integration/deploy/test_core_macos_lifecycle.py
++++ b/tests/integration/deploy/test_core_macos_lifecycle.py
+@@ -669,17 +669,17 @@ def test_storage_migration_graph_rejects_non_linear_edge(tmp_path: Path) -> None
+         storage_commands._verify_linear_migration_graph(versions)
+ 
+ 
+ def test_storage_migration_graph_accepts_packaged_current_authoritative_head() -> None:
+     root = Path(__file__).resolve().parents[3]
+ 
+     assert (
+         storage_commands._verify_linear_migration_graph(root / "apps/core/migrations/versions")
+-        == "0016_private_beta_child_trial_consent"
++        == "0017_failed_backup_creation"
+     )
+ 
+ 
+ def test_storage_migration_graph_derives_newer_linear_authoritative_heads(tmp_path: Path) -> None:
+     versions = tmp_path / "versions"
+     versions.mkdir()
+     previous: str | None = None
+     for number in range(1, 13):
+
+diff --git a/.superpowers/sdd/backup-failure-before/tests/integration/storage/test_child_trial_consent.py b/tests/integration/storage/test_child_trial_consent.py
+index 190238b..25ce272 100644
+--- a/.superpowers/sdd/backup-failure-before/tests/integration/storage/test_child_trial_consent.py
++++ b/tests/integration/storage/test_child_trial_consent.py
+@@ -726,17 +726,17 @@ async def test_ninth_current_pointer_is_rejected_before_receipt_insertion(
+     ],
+ )
+ def test_head_schema_accepts_granted_and_revoked_trial_history_with_optional_expiry(
+     tmp_path: Path,
+     granted: bool,
+     expires_at: str | None,
+ ) -> None:
+     path = _private_path(tmp_path, f"trial-valid-{granted}-{expires_at is not None}.db")
+-    command.upgrade(_config(path), "head")
++    command.upgrade(_config(path), "0016_private_beta_child_trial_consent")
+     db = open_sqlcipher(path, KEY)
+     try:
+         timestamp = "2026-08-27T08:00:00.000000Z"
+         household_id, guardian_id, child_id, _other_actor_id = _seed_identity(
+             db,
+             timestamp=timestamp,
+         )
+         receipt_id = _insert_trial_receipt(
+@@ -768,17 +768,17 @@ def test_head_schema_accepts_granted_and_revoked_trial_history_with_optional_exp
+         "actor_mismatch",
+     ],
+ )
+ def test_head_schema_rejects_malformed_trial_guardian_shape(
+     tmp_path: Path,
+     invalid_shape: str,
+ ) -> None:
+     path = _private_path(tmp_path, f"trial-invalid-{invalid_shape}.db")
+-    command.upgrade(_config(path), "head")
++    command.upgrade(_config(path), "0016_private_beta_child_trial_consent")
+     db = open_sqlcipher(path, KEY)
+     try:
+         timestamp = "2026-08-27T08:00:00.000000Z"
+         household_id, guardian_id, child_id, other_actor_id = _seed_identity(
+             db,
+             timestamp=timestamp,
+         )
+         attempted_guardian: str | None = guardian_id
+@@ -898,17 +898,17 @@ def test_migration_rewrites_only_target_check_and_preserves_referenced_storage(
+         before_children = {
+             table: _table_snapshot(db, table, include_sql=True)
+             for table in ("enrollment_sessions", "biometric_templates")
+         }
+         initial_schema_version = _schema_version(db)
+     finally:
+         db.close()
+ 
+-    command.upgrade(config, "head")
++    command.upgrade(config, "0016_private_beta_child_trial_consent")
+     db = open_sqlcipher(path, KEY)
+     try:
+         new_sql = _consent_schema(db)
+         assert new_sql == old_sql.replace(_OLD_PURPOSE_CHECK, _NEW_COMBINED_FRAGMENT, 1)
+         assert _table_snapshot(db, "consent_receipts", include_sql=False) == before_consent
+         assert {
+             table: _table_snapshot(db, table, include_sql=True)
+             for table in ("enrollment_sessions", "biometric_templates")
+@@ -927,17 +927,17 @@ def test_migration_rewrites_only_target_check_and_preserves_referenced_storage(
+         assert {
+             table: _table_snapshot(db, table, include_sql=True)
+             for table in ("enrollment_sessions", "biometric_templates")
+         } == before_children
+         assert _schema_version(db) == initial_schema_version + 2
+     finally:
+         db.close()
+ 
+-    command.upgrade(config, "head")
++    command.upgrade(config, "0016_private_beta_child_trial_consent")
+     db = open_sqlcipher(path, KEY)
+     try:
+         assert _consent_schema(db) == new_sql
+         assert _table_snapshot(db, "consent_receipts", include_sql=False) == before_consent
+         assert _schema_version(db) == initial_schema_version + 3
+         assert db.execute("SELECT version_num FROM alembic_version").fetchall() == [
+             ("0016_private_beta_child_trial_consent",)
+         ]
+@@ -947,17 +947,17 @@ def test_migration_rewrites_only_target_check_and_preserves_referenced_storage(
+ 
+ @pytest.mark.parametrize("granted", [True, False])
+ def test_downgrade_refuses_any_trial_history_without_mutation(
+     tmp_path: Path,
+     granted: bool,
+ ) -> None:
+     path = _private_path(tmp_path, f"trial-downgrade-refusal-{granted}.db")
+     config = _config(path)
+-    command.upgrade(config, "head")
++    command.upgrade(config, "0016_private_beta_child_trial_consent")
+     db = open_sqlcipher(path, KEY)
+     try:
+         timestamp = "2026-08-27T08:00:00.000000Z"
+         household_id, guardian_id, child_id, _other_actor_id = _seed_identity(
+             db,
+             timestamp=timestamp,
+         )
+         receipt_id = _insert_trial_receipt(
+@@ -1027,17 +1027,17 @@ def test_upgrade_rejects_unexpected_targeted_schema_shape_before_mutation(
+         drifted_version = _schema_version(db)
+     finally:
+         db.close()
+ 
+     with pytest.raises(
+         RuntimeError,
+         match="consent_receipts purpose schema shape unexpected",
+     ):
+-        command.upgrade(config, "head")
++        command.upgrade(config, "0016_private_beta_child_trial_consent")
+ 
+     db = open_sqlcipher(path, KEY)
+     try:
+         assert _consent_schema(db) == drifted
+         assert _schema_version(db) == drifted_version
+         assert db.execute("SELECT version_num FROM alembic_version").fetchall() == [
+             ("0015_owner_action_sessions",)
+         ]
+@@ -1048,17 +1048,17 @@ def test_upgrade_rejects_unexpected_targeted_schema_shape_before_mutation(
+ 
+ @pytest.mark.parametrize("drift", ["altered", "duplicate"])
+ def test_downgrade_rejects_unexpected_targeted_schema_shape_before_mutation(
+     tmp_path: Path,
+     drift: str,
+ ) -> None:
+     path = _private_path(tmp_path, f"trial-downgrade-shape-{drift}.db")
+     config = _config(path)
+-    command.upgrade(config, "head")
++    command.upgrade(config, "0016_private_beta_child_trial_consent")
+     db = open_sqlcipher(path, KEY)
+     try:
+         original = _consent_schema(db)
+         replacement = (
+             _NEW_COMBINED_FRAGMENT.replace("guardian_generation IS NOT NULL", "1=1")
+             if drift == "altered"
+             else _NEW_COMBINED_FRAGMENT + ", \n\t" + _NEW_COMBINED_FRAGMENT
+         )
+@@ -1130,17 +1130,17 @@ def test_upgrade_foreign_key_failure_rolls_back_schema_revision_and_version(
+         schema_version_before = _schema_version(db)
+     finally:
+         db.close()
+ 
+     with pytest.raises(
+         RuntimeError,
+         match="sqlite foreign key check failed after child trial consent schema change",
+     ):
+-        command.upgrade(config, "head")
++        command.upgrade(config, "0016_private_beta_child_trial_consent")
+ 
+     db = open_sqlcipher(path, KEY)
+     try:
+         assert _consent_schema(db) == schema_before
+         assert _schema_version(db) == schema_version_before
+         assert db.execute("SELECT version_num FROM alembic_version").fetchall() == [
+             ("0015_owner_action_sessions",)
+         ]
+@@ -1170,17 +1170,17 @@ def test_upgrade_integrity_failure_rolls_back_schema_revision_and_version(
+             return _SyntheticRows()
+         return original(self, statement, parameters, execution_options)
+ 
+     monkeypatch.setattr(Connection, "exec_driver_sql", injected)
+     with pytest.raises(
+         RuntimeError,
+         match="sqlite integrity check failed after child trial consent schema change",
+     ):
+-        command.upgrade(config, "head")
++        command.upgrade(config, "0016_private_beta_child_trial_consent")
+ 
+     db = open_sqlcipher(path, KEY)
+     try:
+         assert _consent_schema(db) == schema_before
+         assert _schema_version(db) == schema_version_before
+         assert db.execute("SELECT version_num FROM alembic_version").fetchall() == [
+             ("0015_owner_action_sessions",)
+         ]
+@@ -1227,17 +1227,17 @@ def test_rewrite_result_failures_have_stable_errors_and_roll_back(
+         if statement.startswith("SELECT sql FROM sqlite_master"):
+             schema_reads += 1
+             if fault == "readback" and schema_reads == 2:
+                 return _WrongReadback()
+         return original(self, statement, parameters, execution_options)
+ 
+     monkeypatch.setattr(Connection, "exec_driver_sql", injected)
+     with pytest.raises(RuntimeError, match=error):
+-        command.upgrade(config, "head")
++        command.upgrade(config, "0016_private_beta_child_trial_consent")
+ 
+     db = open_sqlcipher(path, KEY)
+     try:
+         assert _consent_schema(db) == schema_before
+         assert _schema_version(db) == schema_version_before
+         assert db.execute("SELECT version_num FROM alembic_version").fetchall() == [
+             ("0015_owner_action_sessions",)
+         ]
+@@ -1270,17 +1270,17 @@ def test_rewrite_fault_always_attempts_to_disable_writable_schema(
+             raise RuntimeError("injected schema version failure")
+         return original(self, statement, parameters, execution_options)
+ 
+     monkeypatch.setattr(Connection, "exec_driver_sql", injected)
+     expected = (
+         "injected schema update failure" if fault == "update" else "injected schema version failure"
+     )
+     with pytest.raises(RuntimeError, match=expected):
+-        command.upgrade(config, "head")
++        command.upgrade(config, "0016_private_beta_child_trial_consent")
+ 
+     assert "PRAGMA writable_schema=OFF" in statements
+     db = open_sqlcipher(path, KEY)
+     try:
+         assert db.execute("PRAGMA writable_schema").fetchone() == (0,)
+         assert _consent_schema(db) == schema_before
+         assert _schema_version(db) == schema_version_before
+         assert db.execute("SELECT version_num FROM alembic_version").fetchall() == [

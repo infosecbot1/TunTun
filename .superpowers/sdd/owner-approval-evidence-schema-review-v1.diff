@@ -1,0 +1,1097 @@
+# Approval schema Task2B review v1
+# Two new files and exact existing test beforecopy; no commits.
+
+# 9eed68e335539cb88039dcae9b945bd904829fc5b14a4841226df30b7bc6c72d  apps/core/migrations/versions/0022_owner_approval_evidence.py
+diff --git a/apps/core/migrations/versions/0022_owner_approval_evidence.py b/apps/core/migrations/versions/0022_owner_approval_evidence.py
+new file mode 100644
+index 0000000..a0f221b
+--- /dev/null
++++ b/apps/core/migrations/versions/0022_owner_approval_evidence.py
+@@ -0,0 +1,114 @@
++from __future__ import annotations
++
++import sqlalchemy as sa
++from alembic import op
++from sqlalchemy.schema import SchemaItem
++
++revision = "0022_owner_approval_evidence"
++down_revision = "0021_child_memory_locators"
++branch_labels = None
++depends_on = None
++
++
++def _uuid_check() -> sa.CheckConstraint:
++    return sa.CheckConstraint(
++        "typeof(request_id)='text' AND length(request_id)=36 "
++        "AND length(CAST(request_id AS BLOB))=36 "
++        "AND substr(request_id,1,8) NOT GLOB '*[^0-9a-f]*' "
++        "AND substr(request_id,9,1)='-' "
++        "AND substr(request_id,10,4) NOT GLOB '*[^0-9a-f]*' "
++        "AND substr(request_id,14,1)='-' "
++        "AND substr(request_id,15,4) NOT GLOB '*[^0-9a-f]*' "
++        "AND substr(request_id,19,1)='-' "
++        "AND substr(request_id,20,4) NOT GLOB '*[^0-9a-f]*' "
++        "AND substr(request_id,24,1)='-' "
++        "AND substr(request_id,25,12) NOT GLOB '*[^0-9a-f]*'"
++    )
++
++
++def _create_evidence_table(source: str, *, event: bool) -> None:
++    request_table = f"{source}_approval_request_evidence"
++    table = f"{source}_approval_{'event' if event else 'request'}_evidence"
++    elements: list[SchemaItem] = [
++        sa.Column("request_id", sa.Text, nullable=False),
++        sa.Column("request_version", sa.Integer, nullable=False),
++        sa.Column("payload", sa.LargeBinary, nullable=False),
++        sa.Column("key_id", sa.Text, nullable=False),
++        sa.Column("mac", sa.Text, nullable=False),
++        _uuid_check(),
++        sa.CheckConstraint("typeof(request_version)='integer' AND request_version=1"),
++        sa.CheckConstraint("typeof(payload)='blob' AND length(payload) BETWEEN 1 AND 8192"),
++        sa.CheckConstraint(
++            "typeof(key_id)='text' AND length(key_id) BETWEEN 8 AND 128 "
++            "AND length(CAST(key_id AS BLOB))=length(key_id) "
++            "AND substr(key_id,1,1) GLOB '[A-Za-z0-9]' "
++            "AND key_id NOT GLOB '*[^A-Za-z0-9_.:-]*'"
++        ),
++        sa.CheckConstraint(
++            "typeof(mac)='text' AND length(mac)=44 "
++            "AND length(CAST(mac AS BLOB))=44 "
++            "AND substr(mac,1,42) NOT GLOB '*[^A-Za-z0-9+/]*' "
++            "AND substr(mac,43,1) GLOB '[AEIMQUYcgkosw048]' "
++            "AND substr(mac,44,1)='='"
++        ),
++    ]
++    if event:
++        elements.extend(
++            [
++                sa.Column("record_kind", sa.Text, nullable=False),
++                sa.CheckConstraint("record_kind IN ('decision','closure')"),
++                sa.PrimaryKeyConstraint("request_id", "request_version", "record_kind"),
++                sa.ForeignKeyConstraint(
++                    ["request_id", "request_version"],
++                    [f"{request_table}.request_id", f"{request_table}.request_version"],
++                    ondelete="CASCADE",
++                ),
++            ]
++        )
++    elif source == "action":
++        elements.extend(
++            [
++                sa.PrimaryKeyConstraint("request_id"),
++                sa.UniqueConstraint("request_id", "request_version"),
++                sa.ForeignKeyConstraint(
++                    ["request_id"], ["action_proposals.id"], ondelete="CASCADE"
++                ),
++            ]
++        )
++    else:
++        elements.extend(
++            [
++                sa.PrimaryKeyConstraint("request_id", "request_version"),
++                sa.ForeignKeyConstraint(
++                    ["request_id", "request_version"],
++                    ["memory_proposals.proposal_id", "memory_proposals.proposal_version"],
++                    ondelete="CASCADE",
++                ),
++            ]
++        )
++    op.create_table(table, *elements)
++    op.execute(
++        f"CREATE TRIGGER {table}_no_update BEFORE UPDATE ON {table} "
++        "BEGIN SELECT RAISE(ABORT,'approval evidence immutable'); END"
++    )
++
++
++def upgrade() -> None:
++    for source in ("action", "memory"):
++        # Add/drop columns directly: rebuilding would risk unrelated source triggers.
++        op.execute(
++            f"ALTER TABLE {source}_proposals ADD COLUMN approval_evidence_format "
++            "INTEGER NOT NULL DEFAULT 0 CHECK (typeof(approval_evidence_format)='integer' "
++            "AND approval_evidence_format IN (0,1))"
++        )
++        _create_evidence_table(source, event=False)
++        _create_evidence_table(source, event=True)
++
++
++def downgrade() -> None:
++    for source in ("memory", "action"):
++        for kind in ("event", "request"):
++            table = f"{source}_approval_{kind}_evidence"
++            op.execute(f"DROP TRIGGER {table}_no_update")
++            op.drop_table(table)
++        op.execute(f"ALTER TABLE {source}_proposals DROP COLUMN approval_evidence_format")
+
+# 63880a3e0ccb6c9a947b4f7a7435fa35d4cd584232cb197174b335ce6ef837f1  tests/integration/storage/test_owner_approval_evidence_migration.py
+diff --git a/tests/integration/storage/test_owner_approval_evidence_migration.py b/tests/integration/storage/test_owner_approval_evidence_migration.py
+new file mode 100644
+index 0000000..e12cf35
+--- /dev/null
++++ b/tests/integration/storage/test_owner_approval_evidence_migration.py
+@@ -0,0 +1,483 @@
++from __future__ import annotations
++
++import base64
++from collections.abc import Iterator
++from pathlib import Path
++from uuid import UUID
++
++import pytest
++from alembic import command
++from alembic.config import Config
++from alembic.operations import Operations
++from sqlcipher3 import dbapi2 as sqlcipher3  # type: ignore[import-untyped]
++from tuntun_core.adapters.sqlcipher.connection import open_sqlcipher
++
++_KEY = bytes(range(32))
++_PREVIOUS = "0021_child_memory_locators"
++_HEAD = "0022_owner_approval_evidence"
++_NOW = "2026-09-21T09:00:00.000000Z"
++_LATER = "2026-09-21T09:15:00.000000Z"
++_MAC = base64.b64encode(_KEY).decode("ascii")
++_TABLES = tuple(
++    f"{source}_approval_{kind}_evidence"
++    for source in ("action", "memory")
++    for kind in ("request", "event")
++)
++
++
++def _id(value: int) -> str:
++    return str(UUID(int=value))
++
++
++def _config(path: Path) -> Config:
++    config = Config("apps/core/alembic.ini")
++    config.attributes["sqlcipher_path"] = path
++    config.attributes["sqlcipher_key"] = _KEY
++    return config
++
++
++def _insert(db: sqlcipher3.Connection, table: str, values: dict[str, object]) -> None:
++    # Table/column identifiers are test-owned constants, not external input.
++    db.execute(
++        f"INSERT INTO {table} ({','.join(values)}) VALUES ({','.join('?' for _ in values)})",
++        tuple(values.values()),
++    )
++
++
++def _seed(db: sqlcipher3.Connection) -> None:
++    _insert(
++        db,
++        "households",
++        dict(
++            id=_id(1),
++            display_label_ciphertext=b"household",
++            timezone="Asia/Singapore",
++            created_at=_NOW,
++        ),
++    )
++    _insert(
++        db,
++        "subjects",
++        dict(
++            id=_id(2),
++            household_id=_id(1),
++            guardian_id=None,
++            guardian_generation=0,
++            profile_class="adult",
++            encrypted_display_label=b"subject",
++            encrypted_persona_traits=None,
++            current_consent_receipt_ids=b"[]",
++            active=1,
++            authority_generation=1,
++            version=1,
++            next_reenrollment_reminder_at=None,
++            created_at=_NOW,
++            updated_at=_NOW,
++            revoked_at=None,
++        ),
++    )
++    _insert(
++        db,
++        "devices",
++        dict(
++            id=_id(3),
++            household_id=_id(1),
++            kind="test-device",
++            certificate_fingerprint="approval-schema-fixture",
++            signing_public_key=b"p" * 32,
++            signing_key_id="fixture-signing",
++            last_sequence=0,
++            paired_at=_NOW,
++            revoked_at=None,
++        ),
++    )
++    _insert(
++        db,
++        "sessions",
++        dict(
++            id=_id(4),
++            household_id=_id(1),
++            device_id=_id(3),
++            state="active",
++            speaker_subject_id=_id(2),
++            opened_at=_NOW,
++            last_activity_at=_NOW,
++            closed_at=None,
++        ),
++    )
++    _insert(
++        db,
++        "action_proposals",
++        dict(
++            id=_id(5),
++            household_id=_id(1),
++            subject_id=_id(2),
++            subject_authority_generation=1,
++            session_id=_id(4),
++            turn_id=_id(7),
++            origin="local",
++            schema_version="1.0",
++            action_name="timer.create",
++            resource_type="timer",
++            resource_id=None,
++            resource_scope="timer:fixture",
++            draft_ciphertext=b"d",
++            draft_nonce=b"n",
++            wrapped_dek=b"w",
++            root_key_id="fixture-root",
++            parameter_commitment_key_id="fixture-param",
++            parameter_commitment_hmac=_KEY,
++            draft_commitment_key_id="fixture-draft",
++            draft_commitment_hmac=_KEY,
++            provenance_receipt_id=_id(8),
++            provenance_commitment_key_id="fixture-provenance",
++            provenance_commitment_hmac=_KEY,
++            uncertainty_micros=0,
++            idempotency_key=_id(9),
++            policy_version="fixture-policy",
++            required_assurance="identified",
++            status="pending",
++            execution_receipt_id=None,
++            created_at=_NOW,
++            expires_at=_LATER,
++        ),
++    )
++    commitment = '{"algorithm":"HMAC-SHA-256","key_id":"fixture-key","value_b64":"' + _MAC + '"}'
++    _insert(
++        db,
++        "memory_proposals",
++        dict(
++            proposal_id=_id(6),
++            proposal_version=1,
++            status="pending",
++            operation="create",
++            household_id=_id(1),
++            subject_id=_id(2),
++            session_id=_id(4),
++            turn_id=_id(10),
++            actor_subject_id=_id(2),
++            idempotency_key=_id(11),
++            target_memory_id=None,
++            expected_memory_version=None,
++            kind="preference",
++            audience="subject_private",
++            sensitivity="personal",
++            content_json='{"kind":"preference","category":"food",'
++            '"key":"breakfast","value":"idli","strength_micros":900000}',
++            confidence_micros=900000,
++            reason="asked",
++            claim_commitment_json=commitment,
++            source_receipt_ids_json='["' + _id(12) + '"]',
++            expires_at=_LATER,
++            created_at=_NOW,
++            decided_at=None,
++            decided_by_subject_id=None,
++            decision_grant_id=None,
++        ),
++    )
++    for source in ("action", "memory"):
++        db.execute(f"CREATE INDEX fixture_{source}_status ON {source}_proposals(status)")
++        db.execute(
++            f"CREATE TRIGGER fixture_{source}_no_status_change BEFORE UPDATE OF status "
++            f"ON {source}_proposals BEGIN SELECT RAISE(ABORT,'fixture status immutable'); END"
++        )
++
++
++def _previous_database(tmp_path: Path) -> Path:
++    private = tmp_path / "private"
++    private.mkdir(mode=0o700)
++    path = private / "evidence.db"
++    command.upgrade(_config(path), _PREVIOUS)
++    db = open_sqlcipher(path, _KEY)
++    try:
++        _seed(db)
++    finally:
++        db.close()
++    return path
++
++
++@pytest.fixture
++def db(tmp_path: Path) -> Iterator[sqlcipher3.Connection]:
++    path = _previous_database(tmp_path)
++    command.upgrade(_config(path), "head")
++    connection = open_sqlcipher(path, _KEY)
++    try:
++        yield connection
++    finally:
++        connection.close()
++
++
++def _values(table: str, **changes: object) -> dict[str, object]:
++    values: dict[str, object] = dict(
++        request_id=_id(5 if table.startswith("action") else 6),
++        request_version=1,
++        payload=b"synthetic evidence; SQL does not verify signatures",
++        key_id="fixture-key",
++        mac=_MAC,
++    )
++    if "_event_" in table:
++        values["record_kind"] = "decision"
++    values.update(changes)
++    return values
++
++
++def _populate(db: sqlcipher3.Connection) -> None:
++    for table in _TABLES:
++        _insert(db, table, _values(table))
++        if "_event_" in table:
++            _insert(db, table, _values(table, record_kind="closure"))
++
++
++def _parents(db: sqlcipher3.Connection) -> dict[str, tuple[object, ...]]:
++    return {
++        source: db.execute(f"SELECT * FROM {source}_proposals").fetchone()
++        for source in ("action", "memory")
++    }
++
++
++def _other_artifacts(db: sqlcipher3.Connection) -> list[tuple[str, str, str]]:
++    return db.execute(
++        "SELECT type,name,sql FROM sqlite_master WHERE type IN ('index','trigger') "
++        "AND name NOT LIKE '%approval%_evidence%' ORDER BY name"
++    ).fetchall()
++
++
++def test_upgrade_preserves_legacy_rows_without_backfill_and_round_trips(tmp_path: Path) -> None:
++    path = _previous_database(tmp_path)
++    connection = open_sqlcipher(path, _KEY)
++    try:
++        parents, artifacts = _parents(connection), _other_artifacts(connection)
++    finally:
++        connection.close()
++    command.upgrade(_config(path), "head")
++    connection = open_sqlcipher(path, _KEY)
++    try:
++        assert connection.execute("SELECT version_num FROM alembic_version").fetchone() == (_HEAD,)
++        assert _other_artifacts(connection) == artifacts
++        for source, row in _parents(connection).items():
++            assert row[:-1] == parents[source]
++            assert row[-1] == 0
++        for table in _TABLES:
++            assert connection.execute(f"SELECT COUNT(*) FROM {table}").fetchone() == (0,)
++        _populate(connection)
++        for source in ("action", "memory"):
++            connection.execute(f"UPDATE {source}_proposals SET approval_evidence_format=1")
++    finally:
++        connection.close()
++    command.downgrade(_config(path), _PREVIOUS)
++    connection = open_sqlcipher(path, _KEY)
++    try:
++        assert _parents(connection) == parents
++        assert _other_artifacts(connection) == artifacts
++        names = {row[0] for row in connection.execute("SELECT name FROM sqlite_master")}
++        assert not names.intersection(_TABLES)
++        assert not names.intersection(f"{table}_no_update" for table in _TABLES)
++    finally:
++        connection.close()
++    command.upgrade(_config(path), "head")
++    connection = open_sqlcipher(path, _KEY)
++    try:
++        for source, row in _parents(connection).items():
++            assert row == (*parents[source], 0)
++        for table in _TABLES:
++            assert connection.execute(f"SELECT COUNT(*) FROM {table}").fetchone() == (0,)
++    finally:
++        connection.close()
++
++
++@pytest.mark.parametrize("table", _TABLES)
++@pytest.mark.parametrize(
++    ("field", "value"),
++    [
++        ("payload", b""),
++        ("payload", b"x" * 8193),
++        ("payload", "text"),
++        ("payload", 1),
++        ("payload", None),
++        ("key_id", "short"),
++        ("key_id", "x" * 129),
++        ("key_id", "_fixture"),
++        ("key_id", "fixture key"),
++        ("key_id", b"fixture-key"),
++        ("mac", "x" * 43),
++        ("mac", _MAC[:-1] + "x"),
++        ("mac", "!" + _MAC[1:]),
++        ("mac", _MAC[:-2] + "B="),
++        ("mac", _MAC.encode()),
++        ("request_id", "ABCDEFAB-0000-0000-0000-000000000005"),
++        ("request_id", _id(5).replace("-", "x")),
++        ("request_id", _id(5).encode()),
++        ("request_id", None),
++        ("request_version", 2),
++        ("request_version", 1.5),
++        ("request_version", b"1"),
++        ("request_version", None),
++    ],
++)
++def test_evidence_rejects_invalid_stored_values(
++    db: sqlcipher3.Connection,
++    table: str,
++    field: str,
++    value: object,
++) -> None:
++    if "_event_" in table:
++        parent = table.replace("_event_", "_request_")
++        _insert(db, parent, _values(parent))
++    with pytest.raises(sqlcipher3.IntegrityError, match="CHECK|NOT NULL"):
++        _insert(db, table, _values(table, **{field: value}))
++
++
++@pytest.mark.parametrize("table", _TABLES)
++def test_canonical_text_rejects_nul_suffix(db: sqlcipher3.Connection, table: str) -> None:
++    if "_event_" in table:
++        parent = table.replace("_event_", "_request_")
++        _insert(db, parent, _values(parent))
++    for field in ("key_id", "mac", "request_id"):
++        values = _values(table)
++        values[field] = str(values[field]) + "\x00hidden"
++        with pytest.raises(sqlcipher3.IntegrityError, match="CHECK"):
++            _insert(db, table, values)
++
++
++@pytest.mark.parametrize("table", _TABLES)
++def test_boundaries_affinity_immutability_and_event_slots(
++    db: sqlcipher3.Connection, table: str
++) -> None:
++    if "_event_" in table:
++        parent = table.replace("_event_", "_request_")
++        _insert(db, parent, _values(parent))
++    for payload, key in ((b"x", "12345678"), (b"x" * 8192, "a" * 128)):
++        db.execute("BEGIN")
++        try:
++            _insert(db, table, _values(table, payload=payload, key_id=key, request_version="1"))
++            assert db.execute(
++                f"SELECT typeof(request_version),request_version FROM {table}"
++            ).fetchone() == ("integer", 1)
++            with pytest.raises(sqlcipher3.IntegrityError, match="immutable"):
++                db.execute(f"UPDATE {table} SET payload=?", (b"changed",))
++            with pytest.raises(sqlcipher3.IntegrityError):
++                _insert(db, table, _values(table, payload=b"opposite decision"))
++            if "_event_" in table:
++                _insert(db, table, _values(table, record_kind="closure"))
++                with pytest.raises(sqlcipher3.IntegrityError):
++                    _insert(db, table, _values(table, record_kind="approved"))
++        finally:
++            db.execute("ROLLBACK")
++        assert db.execute(f"SELECT COUNT(*) FROM {table}").fetchone() == (0,)
++
++
++@pytest.mark.parametrize("source", ("action", "memory"))
++def test_markers_are_checked_but_do_not_falsely_authenticate_evidence(
++    db: sqlcipher3.Connection, source: str
++) -> None:
++    table = f"{source}_proposals"
++    for value in (-1, 2, 1.5, "bad", b"1", None):
++        with pytest.raises(sqlcipher3.IntegrityError):
++            db.execute(f"UPDATE {table} SET approval_evidence_format=?", (value,))
++    db.execute(f"UPDATE {table} SET approval_evidence_format='1'")
++    assert db.execute(
++        f"SELECT typeof(approval_evidence_format),approval_evidence_format FROM {table}"
++    ).fetchone() == ("integer", 1)
++    evidence = f"{source}_approval_request_evidence"
++    assert db.execute(f"SELECT COUNT(*) FROM {evidence}").fetchone() == (0,)
++    db.execute(f"UPDATE {table} SET approval_evidence_format=0")
++    _insert(db, evidence, _values(evidence, payload=b"not JSON or an authentic signature"))
++    # Repository verification must reject both mismatches; SQL makes no such claim.
++    assert db.execute(f"SELECT approval_evidence_format FROM {table}").fetchone() == (0,)
++
++
++def test_exact_parent_foreign_keys_and_fixture_parent_delete_cascades(
++    db: sqlcipher3.Connection,
++) -> None:
++    for table in _TABLES:
++        with pytest.raises(sqlcipher3.IntegrityError, match="FOREIGN KEY"):
++            _insert(db, table, _values(table, request_id=_id(999)))
++    memory_fk = db.execute("PRAGMA foreign_key_list(memory_approval_request_evidence)").fetchall()
++    assert {(row[2], row[3], row[4], row[6]) for row in memory_fk} == {
++        ("memory_proposals", "request_id", "proposal_id", "CASCADE"),
++        ("memory_proposals", "request_version", "proposal_version", "CASCADE"),
++    }
++    action_fk = db.execute("PRAGMA foreign_key_list(action_approval_request_evidence)").fetchall()
++    assert {(row[2], row[3], row[4], row[6]) for row in action_fk} == {
++        ("action_proposals", "request_id", "id", "CASCADE"),
++    }
++    for source in ("action", "memory"):
++        event_fk = db.execute(
++            f"PRAGMA foreign_key_list({source}_approval_event_evidence)"
++        ).fetchall()
++        assert {(row[2], row[3], row[4], row[6]) for row in event_fk} == {
++            (f"{source}_approval_request_evidence", column, column, "CASCADE")
++            for column in ("request_id", "request_version")
++        }
++    _populate(db)
++    db.execute("BEGIN")
++    try:
++        for source in ("action", "memory"):
++            db.execute(f"DELETE FROM {source}_proposals")
++        for table in _TABLES:
++            assert db.execute(f"SELECT COUNT(*) FROM {table}").fetchone() == (0,)
++    finally:
++        db.execute("ROLLBACK")
++    assert all(row is not None for row in _parents(db).values())
++    for table in _TABLES:
++        expected = 2 if "_event_" in table else 1
++        assert db.execute(f"SELECT COUNT(*) FROM {table}").fetchone() == (expected,)
++    # This is explicit schema compatibility, not an installed purge worker.
++    for source in ("action", "memory"):
++        db.execute(f"DELETE FROM {source}_proposals")
++    assert all(db.execute(f"SELECT COUNT(*) FROM {table}").fetchone() == (0,) for table in _TABLES)
++
++
++@pytest.mark.parametrize("direction", ("upgrade", "downgrade"))
++def test_revision_failure_rolls_back_schema_and_retained_rows(
++    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, direction: str
++) -> None:
++    path = _previous_database(tmp_path)
++    if direction == "downgrade":
++        command.upgrade(_config(path), "head")
++    connection = open_sqlcipher(path, _KEY)
++    try:
++        if direction == "downgrade":
++            _populate(connection)
++            for source in ("action", "memory"):
++                connection.execute(f"UPDATE {source}_proposals SET approval_evidence_format=1")
++        parents = _parents(connection)
++        schema = connection.execute(
++            "SELECT type,name,sql FROM sqlite_master ORDER BY name"
++        ).fetchall()
++        version = connection.execute("SELECT version_num FROM alembic_version").fetchone()
++    finally:
++        connection.close()
++
++    method = "create_table" if direction == "upgrade" else "drop_table"
++    original = getattr(Operations, method)
++
++    def change_then_fail(
++        self: Operations, table_name: str, *args: object, **kwargs: object
++    ) -> object:
++        result = original(self, table_name, *args, **kwargs)
++        if table_name.endswith("approval_event_evidence"):
++            raise RuntimeError("injected evidence revision failure")
++        return result
++
++    with monkeypatch.context() as patch:
++        patch.setattr(Operations, method, change_then_fail)
++        with pytest.raises(RuntimeError, match="injected evidence revision failure"):
++            if direction == "upgrade":
++                command.upgrade(_config(path), "head")
++            else:
++                command.downgrade(_config(path), _PREVIOUS)
++    connection = open_sqlcipher(path, _KEY)
++    try:
++        assert _parents(connection) == parents
++        assert (
++            connection.execute("SELECT type,name,sql FROM sqlite_master ORDER BY name").fetchall()
++            == schema
++        )
++        assert connection.execute("SELECT version_num FROM alembic_version").fetchone() == version
++        if direction == "downgrade":
++            for table in _TABLES:
++                expected = 2 if "_event_" in table else 1
++                assert connection.execute(f"SELECT COUNT(*) FROM {table}").fetchone() == (expected,)
++    finally:
++        connection.close()
+
+# 4e181fcbe134cbcce1a1f319dc9794666a5bc4c7b8fb7c72dfc13230783387e4  tests/integration/storage/test_migrations.py
+diff --git a/.superpowers/sdd/owner-approval-read-before/tests/integration/storage/test_migrations.py b/tests/integration/storage/test_migrations.py
+index b50f461..f9cb013 100644
+--- a/.superpowers/sdd/owner-approval-read-before/tests/integration/storage/test_migrations.py
++++ b/tests/integration/storage/test_migrations.py
+@@ -44,24 +44,28 @@ EXPECTED_TABLES = {
+     "budget_reservations",
+     "cost_ledger",
+     "runtime_settings",
+     "reachy_core_tx_sequences",
+     "reachy_duplex_correlations",
+ }
+ EXPECTED_TRIGGERS = {"audit_receipts_no_update", "audit_receipts_no_delete"}
+ EXPECTED_HEAD_TRIGGERS = EXPECTED_TRIGGERS | {
+     "action_proposals_admin_session_binding",
+     "action_proposals_session_binding_immutable",
+     "admin_sessions_action_binding_immutable",
+     "memory_record_child_authorities_no_update",
++    "action_approval_request_evidence_no_update",
++    "action_approval_event_evidence_no_update",
++    "memory_approval_request_evidence_no_update",
++    "memory_approval_event_evidence_no_update",
+ }
+ TASK1_TABLES = {
+     "subjects",
+     "current_owner_authority",
+     "consent_receipts",
+     "guest_disclosure_challenges",
+     "guest_session_consent_receipts",
+     "enrollment_sessions",
+     "biometric_templates",
+     "subject_revocation_outbox",
+     "subject_revocation_effects",
+     "auth_credentials",
+@@ -71,24 +75,30 @@ TASK1_TABLES = {
+     "action_proposals",
+     "action_execution_claims",
+     "action_receipts",
+     "timers",
+ }
+ MEMORY_TABLES = {
+     "memory_records",
+     "memory_proposals",
+     "memory_proposal_child_authorities",
+     "memory_record_child_authorities",
+     "child_memory_approval_locators",
+ }
++APPROVAL_EVIDENCE_TABLES = {
++    "action_approval_request_evidence",
++    "action_approval_event_evidence",
++    "memory_approval_request_evidence",
++    "memory_approval_event_evidence",
++}
+ PRIVACY_TABLES = {
+     "privacy_post_response_jobs",
+     "privacy_post_response_component_jobs",
+ }
+ OWNER_AUTH_TABLES = {
+     "prepared_mutations",
+     "lan_origin_commissioning",
+     "lan_admin_sessions",
+     "lan_origin_cleanup_jobs",
+ }
+ LIFECYCLE_TABLES = {
+     "lifecycle_action_results",
+@@ -104,35 +114,36 @@ WEBAUTHN_TABLES = {
+ LOCAL_PRESENCE_TABLES = {
+     "local_presence_receipts",
+ }
+ BACKUP_TABLES = {
+     "managed_backups",
+     "managed_backup_profile_index",
+     "backup_recovery_recipients",
+ }
+ EXPECTED_HEAD_TABLES = (
+     EXPECTED_TABLES
+     | TASK1_TABLES
+     | MEMORY_TABLES
++    | APPROVAL_EVIDENCE_TABLES
+     | PRIVACY_TABLES
+     | OWNER_AUTH_TABLES
+     | LIFECYCLE_TABLES
+     | WEBAUTHN_TABLES
+     | LOCAL_PRESENCE_TABLES
+     | BACKUP_TABLES
+ )
+ MAX_QUOTE_MICROS_SGD = 1_000_000_000_000
+ 
+ assert len(EXPECTED_TABLES) == 17
+-assert len(EXPECTED_HEAD_TABLES) == 56
++assert len(EXPECTED_HEAD_TABLES) == 60
+ 
+ PRIVACY_ACK_NAMES = {
+     "reachy",
+     "stt",
+     "llm",
+     "tts",
+     "outputs",
+     "graph",
+     "ephemeral",
+     "identity_buffers",
+     "admin_cache",
+ }
+@@ -265,31 +276,34 @@ def _private_path(tmp_path: Path, name: str) -> Path:
+     root.mkdir(mode=0o700, exist_ok=True)
+     root.chmod(0o700)
+     return root / name
+ 
+ 
+ def _config(path: Path, key: bytes = KEY) -> Config:
+     config = Config("apps/core/alembic.ini")
+     config.attributes["sqlcipher_path"] = path
+     config.attributes["sqlcipher_key"] = key
+     return config
+ 
+ 
+-def test_release_migration_graph_has_single_child_memory_approval_locator_head(
++def test_release_migration_graph_has_single_owner_approval_evidence_head(
+     tmp_path: Path,
+ ) -> None:
+     config = _config(_private_path(tmp_path, "single-head.db"))
+     script = ScriptDirectory.from_config(config)
+ 
+-    assert script.get_heads() == ["0021_child_memory_locators"]
++    assert script.get_heads() == ["0022_owner_approval_evidence"]
++    assert script.get_revision("0022_owner_approval_evidence").down_revision == (
++        "0021_child_memory_locators"
++    )
+     assert script.get_revision("0021_child_memory_locators").down_revision == (
+         "0020_child_memory_record_auth"
+     )
+     assert script.get_revision("0020_child_memory_record_auth").down_revision == (
+         "0019_child_memory_proposal_auth"
+     )
+     assert script.get_revision("0019_child_memory_proposal_auth").down_revision == (
+         "0018_owner_backup_page_index"
+     )
+     assert script.get_revision("0018_owner_backup_page_index").down_revision == (
+         "0017_failed_backup_creation"
+     )
+@@ -376,25 +390,25 @@ def test_upgrade_from_old_0010_rebuilds_webauthn_challenge_restore_checks(
+         _insert_restore_webauthn_challenge(db, challenge_id=_owner_auth_uuid(9702))
+         with pytest.raises(sqlcipher3.IntegrityError):
+             _insert_restore_webauthn_challenge(
+                 db,
+                 challenge_id=_owner_auth_uuid(9703),
+                 purpose="restore_admin",
+             )
+         assert db.execute(
+             "SELECT purpose FROM webauthn_challenges WHERE id=?",
+             (_owner_auth_uuid(9702),),
+         ).fetchone() == ("restore",)
+         assert db.execute("SELECT version_num FROM alembic_version").fetchall() == [
+-            ("0021_child_memory_locators",)
++            ("0022_owner_approval_evidence",)
+         ]
+     finally:
+         db.close()
+ 
+ 
+ def test_0014_argon2id_migration_preserves_legacy_verifier_rows(
+     tmp_path: Path,
+ ) -> None:
+     path = _private_path(tmp_path, "argon2-legacy-preserve.db")
+     config = _config(path)
+     command.upgrade(config, "0013_restore_webauthn_challenge_compat")
+     db = open_sqlcipher(path, KEY)
+@@ -408,25 +422,25 @@ def test_0014_argon2id_migration_preserves_legacy_verifier_rows(
+             scheme="scrypt-sha256-v1",
+             salt=b"s" * 16,
+             digest=b"d" * 32,
+         )
+     finally:
+         db.close()
+ 
+     command.upgrade(config, "head")
+ 
+     db = open_sqlcipher(path, KEY)
+     try:
+         assert db.execute("SELECT version_num FROM alembic_version").fetchall() == [
+-            ("0021_child_memory_locators",)
++            ("0022_owner_approval_evidence",)
+         ]
+         assert db.execute(
+             "SELECT verifier_scheme,verifier_salt,verifier_hmac FROM auth_credentials WHERE id=?",
+             (credential_id,),
+         ).fetchone() == ("scrypt-sha256-v1", b"s" * 16, b"d" * 32)
+     finally:
+         db.close()
+ 
+     command.downgrade(config, "0013_restore_webauthn_challenge_compat")
+ 
+     db = open_sqlcipher(path, KEY)
+     try:
+@@ -459,25 +473,25 @@ def test_0014_argon2id_downgrade_refuses_new_verifiers_fail_closed(
+             salt=b"a" * 16,
+             digest=b"b" * 32,
+         )
+     finally:
+         db.close()
+ 
+     with pytest.raises(RuntimeError, match="argon2id verifier downgrade refused"):
+         command.downgrade(config, "0013_restore_webauthn_challenge_compat")
+ 
+     db = open_sqlcipher(path, KEY)
+     try:
+         assert db.execute("SELECT version_num FROM alembic_version").fetchall() == [
+-            ("0021_child_memory_locators",)
++            ("0022_owner_approval_evidence",)
+         ]
+         assert db.execute(
+             "SELECT verifier_scheme FROM auth_credentials WHERE id=?",
+             (credential_id,),
+         ).fetchone() == ("argon2id-v1$m=65536,t=3,p=1",)
+     finally:
+         db.close()
+ 
+ 
+ def test_0014_argon2id_migration_rejects_legacy_factor_scheme_mismatch_before_rewrite(
+     tmp_path: Path,
+ ) -> None:
+@@ -1754,116 +1768,116 @@ def test_foundation_upgrade_downgrade_upgrade(tmp_path: Path) -> None:
+     db.close()
+ 
+ 
+ def test_lifecycle_migration_state_verifier_accepts_exact_main_head_and_absent_search(
+     tmp_path: Path,
+ ) -> None:
+     path = _private_path(tmp_path, "lifecycle-state.db")
+     command.upgrade(_config(path), "head")
+ 
+     assert storage_commands._verify_installed_migration_state(
+         path,
+         KEY,
+-        "0021_child_memory_locators",
++        "0022_owner_approval_evidence",
+     ) == {
+-        "database_head": "0021_child_memory_locators",
++        "database_head": "0022_owner_approval_evidence",
+         "search_feature": "absent",
+     }
+ 
+ 
+ def test_lifecycle_migration_state_verifier_rejects_arbitrary_main_head(
+     tmp_path: Path,
+ ) -> None:
+     path = _private_path(tmp_path, "lifecycle-main-drift.db")
+     command.upgrade(_config(path), "head")
+     db = open_sqlcipher(path, KEY)
+     db.execute("DELETE FROM alembic_version")
+     db.execute("INSERT INTO alembic_version (version_num) VALUES (?)", ("9999_backdoor",))
+     db.commit()
+     db.close()
+ 
+     with pytest.raises(storage_commands.InstallationError, match="phase1 migration graph mismatch"):
+         storage_commands._verify_installed_migration_state(
+             path,
+             KEY,
+-            "0021_child_memory_locators",
++            "0022_owner_approval_evidence",
+         )
+ 
+ 
+ def test_lifecycle_migration_state_verifier_rejects_arbitrary_search_namespace(
+     tmp_path: Path,
+ ) -> None:
+     path = _private_path(tmp_path, "lifecycle-search-drift.db")
+     command.upgrade(_config(path), "head")
+     db = open_sqlcipher(path, KEY)
+     db.execute(
+         "CREATE TABLE alembic_version_experimental_search (version_num VARCHAR(64) NOT NULL)"
+     )
+     db.execute(
+         "INSERT INTO alembic_version_experimental_search (version_num) VALUES (?)",
+         ("search_9999_backdoor",),
+     )
+     db.commit()
+     db.close()
+ 
+     with pytest.raises(storage_commands.InstallationError, match="phase1 migration graph mismatch"):
+         storage_commands._verify_installed_migration_state(
+             path,
+             KEY,
+-            "0021_child_memory_locators",
++            "0022_owner_approval_evidence",
+         )
+ 
+ 
+ def test_lifecycle_migration_state_verifier_rejects_search_tables_without_namespace(
+     tmp_path: Path,
+ ) -> None:
+     path = _private_path(tmp_path, "lifecycle-search-table-without-namespace.db")
+     command.upgrade(_config(path), "head")
+     db = open_sqlcipher(path, KEY)
+     db.execute("CREATE TABLE search_capabilities (id TEXT PRIMARY KEY)")
+     db.commit()
+     db.close()
+ 
+     with pytest.raises(storage_commands.InstallationError, match="phase1 migration graph mismatch"):
+         storage_commands._verify_installed_migration_state(
+             path,
+             KEY,
+-            "0021_child_memory_locators",
++            "0022_owner_approval_evidence",
+         )
+ 
+ 
+ def test_lifecycle_migration_state_verifier_accepts_exact_search_namespace(
+     tmp_path: Path,
+ ) -> None:
+     path = _private_path(tmp_path, "lifecycle-search-exact.db")
+     command.upgrade(_config(path), "head")
+     db = open_sqlcipher(path, KEY)
+     db.execute(
+         "CREATE TABLE alembic_version_experimental_search (version_num VARCHAR(64) NOT NULL)"
+     )
+     db.execute(
+         "INSERT INTO alembic_version_experimental_search (version_num) VALUES (?)",
+         ("search_0001_experimental_search",),
+     )
+     db.execute("CREATE TABLE search_capabilities (id TEXT PRIMARY KEY)")
+     db.execute("CREATE TABLE experimental_search_attempts (id TEXT PRIMARY KEY)")
+     db.commit()
+     db.close()
+ 
+     assert storage_commands._verify_installed_migration_state(
+         path,
+         KEY,
+-        "0021_child_memory_locators",
++        "0022_owner_approval_evidence",
+     ) == {
+-        "database_head": "0021_child_memory_locators",
++        "database_head": "0022_owner_approval_evidence",
+         "search_feature": "present",
+     }
+ 
+ 
+ def test_lifecycle_migration_state_verifier_rejects_search_namespace_missing_table(
+     tmp_path: Path,
+ ) -> None:
+     path = _private_path(tmp_path, "lifecycle-search-missing-table.db")
+     command.upgrade(_config(path), "head")
+     db = open_sqlcipher(path, KEY)
+     db.execute(
+         "CREATE TABLE alembic_version_experimental_search (version_num VARCHAR(64) NOT NULL)"
+@@ -1871,25 +1885,25 @@ def test_lifecycle_migration_state_verifier_rejects_search_namespace_missing_tab
+     db.execute(
+         "INSERT INTO alembic_version_experimental_search (version_num) VALUES (?)",
+         ("search_0001_experimental_search",),
+     )
+     db.execute("CREATE TABLE search_capabilities (id TEXT PRIMARY KEY)")
+     db.commit()
+     db.close()
+ 
+     with pytest.raises(storage_commands.InstallationError, match="phase1 migration graph mismatch"):
+         storage_commands._verify_installed_migration_state(
+             path,
+             KEY,
+-            "0021_child_memory_locators",
++            "0022_owner_approval_evidence",
+         )
+ 
+ 
+ @pytest.mark.parametrize(
+     "extra_table",
+     (
+         "alembic_version_experimental_search_shadow",
+         "experimental_search_shadow",
+         "search_capabilities_shadow",
+     ),
+ )
+ def test_lifecycle_migration_state_verifier_rejects_unexpected_search_feature_table(
+@@ -1907,25 +1921,25 @@ def test_lifecycle_migration_state_verifier_rejects_unexpected_search_feature_ta
+         ("search_0001_experimental_search",),
+     )
+     db.execute("CREATE TABLE search_capabilities (id TEXT PRIMARY KEY)")
+     db.execute("CREATE TABLE experimental_search_attempts (id TEXT PRIMARY KEY)")
+     db.execute(f"CREATE TABLE {extra_table} (id TEXT PRIMARY KEY)")
+     db.commit()
+     db.close()
+ 
+     with pytest.raises(storage_commands.InstallationError, match="phase1 migration graph mismatch"):
+         storage_commands._verify_installed_migration_state(
+             path,
+             KEY,
+-            "0021_child_memory_locators",
++            "0022_owner_approval_evidence",
+         )
+ 
+ 
+ def test_lifecycle_migration_state_verifier_rejects_unexpected_search_feature_view(
+     tmp_path: Path,
+ ) -> None:
+     path = _private_path(tmp_path, "lifecycle-search-extra-view.db")
+     command.upgrade(_config(path), "head")
+     db = open_sqlcipher(path, KEY)
+     db.execute(
+         "CREATE TABLE alembic_version_experimental_search (version_num VARCHAR(64) NOT NULL)"
+     )
+@@ -1934,25 +1948,25 @@ def test_lifecycle_migration_state_verifier_rejects_unexpected_search_feature_vi
+         ("search_0001_experimental_search",),
+     )
+     db.execute("CREATE TABLE search_capabilities (id TEXT PRIMARY KEY)")
+     db.execute("CREATE TABLE experimental_search_attempts (id TEXT PRIMARY KEY)")
+     db.execute("CREATE VIEW experimental_search_shadow AS SELECT id FROM search_capabilities")
+     db.commit()
+     db.close()
+ 
+     with pytest.raises(storage_commands.InstallationError, match="phase1 migration graph mismatch"):
+         storage_commands._verify_installed_migration_state(
+             path,
+             KEY,
+-            "0021_child_memory_locators",
++            "0022_owner_approval_evidence",
+         )
+ 
+ 
+ def test_revision_0001_ignores_tables_added_to_future_application_metadata(
+     tmp_path: Path,
+ ) -> None:
+     future = Table("future_phase_table", metadata, Column("id", Integer, primary_key=True))
+     try:
+         path = _private_path(tmp_path, "frozen-0001.db")
+         command.upgrade(_config(path), "0001_foundation")
+         db = open_sqlcipher(path, KEY)
+         assert _non_sqlite_tables(db) == EXPECTED_TABLES
+@@ -2014,25 +2028,25 @@ def test_downgrade_ddl_is_atomic_when_revision_fails(
+     def drop_then_fail(self: MetaData, *args: object, **kwargs: object) -> None:
+         original_drop_all(self, *args, **kwargs)  # type: ignore[arg-type]
+         raise RuntimeError("injected downgrade failure")
+ 
+     monkeypatch.setattr(MetaData, "drop_all", drop_then_fail)
+     with pytest.raises(RuntimeError, match="injected downgrade failure"):
+         command.downgrade(config, "base")
+ 
+     db = open_sqlcipher(path, KEY)
+     assert _non_sqlite_tables(db) == EXPECTED_HEAD_TABLES
+     assert _triggers(db) == EXPECTED_HEAD_TRIGGERS
+     assert db.execute("SELECT version_num FROM alembic_version").fetchall() == [
+-        ("0021_child_memory_locators",)
++        ("0022_owner_approval_evidence",)
+     ]
+     db.close()
+ 
+ 
+ def test_enrollment_template_binding_columns_are_migrated(
+     tmp_path: Path,
+ ) -> None:
+     path = _private_path(tmp_path, "biometric-template-binding.db")
+     command.upgrade(_config(path), "head")
+     db = open_sqlcipher(path, KEY)
+ 
+     template_columns = {
+@@ -2091,25 +2105,25 @@ def test_enrollment_template_binding_columns_are_migrated(
+ 
+     command.upgrade(_config(path), "head")
+     db = open_sqlcipher(path, KEY)
+     reupgraded_template_columns = {
+         str(row[1]): tuple(row) for row in db.execute("PRAGMA table_info('biometric_templates')")
+     }
+     reupgraded_enrollment_columns = {
+         str(row[1]): tuple(row) for row in db.execute("PRAGMA table_info('enrollment_sessions')")
+     }
+     assert "enrollment_session_id" in reupgraded_template_columns
+     assert "synthetic_template_id" in reupgraded_enrollment_columns
+     assert db.execute("SELECT version_num FROM alembic_version").fetchall() == [
+-        ("0021_child_memory_locators",)
++        ("0022_owner_approval_evidence",)
+     ]
+     db.close()
+ 
+ 
+ def test_0007_adds_content_minimized_privacy_post_response_jobs(
+     tmp_path: Path,
+ ) -> None:
+     path = _private_path(tmp_path, "privacy-post-response.db")
+     config = _config(path)
+     command.upgrade(config, "0007_privacy_post_response_jobs")
+     db = open_sqlcipher(path, KEY)
+     try:
+

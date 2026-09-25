@@ -1,0 +1,350 @@
+from __future__ import annotations
+
+import importlib
+import importlib.util
+from dataclasses import MISSING, fields
+from datetime import UTC, datetime, timedelta
+from types import SimpleNamespace
+from typing import Any, cast
+from uuid import UUID, uuid4
+
+import pytest
+from tuntun_contracts.policy import AdminSessionPrincipal
+from tuntun_core.adapters.sqlcipher.async_unit_of_work import AsyncUnitOfWorkFactory
+from tuntun_core.api.lifecycle_dtos import BackupFilter
+from tuntun_core.api.owner_auth import OwnerAuthPorts, OwnerRequestContext
+from tuntun_core.api.owner_reads import OwnerReadPorts
+from tuntun_core.bootstrap import owner_mutations
+from tuntun_core.bootstrap.action_memory import ActionMemoryRuntime
+from tuntun_core.bootstrap.owner_mutations import OwnerProfileMutationRuntime
+from tuntun_core.services.auth.local import LocalAuthenticationService
+from tuntun_core.services.auth.owner_passkeys import ProductionOwnerPasskeyAuthService
+from tuntun_core.services.auth.webauthn import WebAuthnRelyingParty
+from tuntun_core.services.identity.runtime import (
+    Task1IdentityKeyBundle,
+    Task1IdentityKeyMaterial,
+)
+
+_NOW = datetime(2026, 9, 20, 8, 0, tzinfo=UTC)
+
+
+class _Clock:
+    def now(self) -> datetime:
+        return _NOW
+
+    def monotonic(self) -> float:
+        return _NOW.timestamp()
+
+
+def _keys() -> Task1IdentityKeyBundle:
+    def material(index: int) -> Task1IdentityKeyMaterial:
+        return Task1IdentityKeyMaterial(
+            root_key=bytes([index]) + bytes(range(1, 32)),
+            key_id=f"owner-read-key-{index}",
+        )
+
+    return Task1IdentityKeyBundle(
+        profile=material(1),
+        receipt=material(2),
+        action_parameters=material(3),
+        audit_chain=material(4),
+        audit_payload=material(5),
+    )
+
+
+def _principal(household_id: UUID) -> AdminSessionPrincipal:
+    return AdminSessionPrincipal(
+        admin_session_id=uuid4(),
+        household_id=household_id,
+        subject_id=uuid4(),
+        owner_generation=1,
+        profile_version=1,
+        session_version=1,
+        access_mode="loopback",
+        authenticated_at=_NOW,
+        idle_expires_at=_NOW + timedelta(minutes=15),
+        absolute_expires_at=_NOW + timedelta(hours=8),
+    )
+
+
+def _composition_module() -> Any:
+    module_name = "tuntun_core.bootstrap.owner_read_views"
+    assert importlib.util.find_spec(module_name) is not None, (
+        "owner read composition implementation is required"
+    )
+    return importlib.import_module(module_name)
+
+
+def _service_with_passkey_spy(
+    calls: list[OwnerRequestContext],
+) -> ProductionOwnerPasskeyAuthService:
+    service = object.__new__(ProductionOwnerPasskeyAuthService)
+
+    async def passkeys(context: OwnerRequestContext) -> object:
+        calls.append(context)
+        return object()
+
+    service.passkeys = passkeys  # type: ignore[method-assign]
+    return service
+
+
+def _auth(service: ProductionOwnerPasskeyAuthService) -> OwnerAuthPorts:
+    return OwnerAuthPorts(
+        login=service,
+        loopback_proofs=service,
+        sessions=service,
+        step_up=service,
+        credentials=service,
+    )
+
+
+def test_owner_profile_runtime_requires_real_read_bundle() -> None:
+    runtime_fields = {field.name: field for field in fields(OwnerProfileMutationRuntime)}
+
+    assert "reads" in runtime_fields
+    assert runtime_fields["reads"].default is MISSING
+    assert runtime_fields["reads"].default_factory is MISSING
+
+
+def test_owner_profile_runtime_builds_reads_once_from_existing_sources(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    household_id = uuid4()
+    factory = object.__new__(AsyncUnitOfWorkFactory)
+    keys = _keys()
+    clock = _Clock()
+    service = _service_with_passkey_spy([])
+    auth = _auth(service)
+    reads = object.__new__(OwnerReadPorts)
+    action_memory = object.__new__(ActionMemoryRuntime)
+    for name in (
+        "action_provider_registry",
+        "action_results",
+        "action_provenance",
+        "local_action_sources",
+        "action_proposals",
+        "action_parameter_commitments",
+        "action_mutations",
+    ):
+        object.__setattr__(action_memory, name, object())
+    authentication = object.__new__(LocalAuthenticationService)
+    relying_party = WebAuthnRelyingParty(
+        rp_id="localhost",
+        origin="http://localhost:8787",
+        rp_name="Tuntun",
+    )
+    read_calls: list[dict[str, object]] = []
+
+    def build_reads(**dependencies: object) -> OwnerReadPorts:
+        read_calls.append(dependencies)
+        return reads
+
+    class _Coordinator:
+        async def prepare(self, *args: object) -> None:
+            del args
+
+        async def execute(self, *args: object) -> None:
+            del args
+
+    class _Results:
+        async def view_for_receipt(self, *args: object) -> None:
+            del args
+
+        async def consume_once(self, *args: object) -> None:
+            del args
+
+    coordinator = _Coordinator()
+    results = _Results()
+    monkeypatch.setattr(
+        owner_mutations,
+        "require_lifecycle_external_action_provider_ready",
+        lambda _: None,
+    )
+    monkeypatch.setattr(owner_mutations, "build_production_owner_auth_ports", lambda **_: auth)
+    monkeypatch.setattr(owner_mutations, "build_owner_read_ports", build_reads)
+    monkeypatch.setattr(owner_mutations, "ProfileLifecycleActionMapper", lambda **_: object())
+    monkeypatch.setattr(owner_mutations, "AtomicMutationScope", lambda _: object())
+    monkeypatch.setattr(owner_mutations, "MutationCoordinator", lambda **_: coordinator)
+    monkeypatch.setattr(owner_mutations, "OwnerProfileExportResults", lambda **_: results)
+
+    runtime = owner_mutations.build_owner_profile_mutation_runtime(
+        household_id=household_id,
+        async_uow_factory=factory,
+        clock=clock,
+        keys=keys,
+        action_memory=action_memory,
+        authentication=authentication,
+        relying_party=relying_party,
+    )
+
+    assert runtime.auth is auth
+    assert runtime.reads is reads
+    assert len(read_calls) == 1
+    assert read_calls[0] == {
+        "household_id": household_id,
+        "async_uow_factory": factory,
+        "clock": clock,
+        "keys": keys,
+        "auth": auth,
+    }
+
+
+@pytest.mark.asyncio
+async def test_owner_read_builder_reuses_exact_sources_and_fails_closed(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    module = _composition_module()
+    household_id = uuid4()
+    factory = object.__new__(AsyncUnitOfWorkFactory)
+    keys = _keys()
+    clock = _Clock()
+    passkey_calls: list[OwnerRequestContext] = []
+    service = _service_with_passkey_spy(passkey_calls)
+    auth = _auth(service)
+    metadata_captured: dict[str, object] = {}
+    backup_captured: dict[str, object] = {}
+    backup_result = object()
+
+    class _Metadata:
+        def __init__(self, **dependencies: object) -> None:
+            metadata_captured.update(dependencies)
+
+        async def profile(self, context: OwnerRequestContext, profile_id: UUID) -> object:
+            return (context, profile_id)
+
+        async def profiles(self, context: OwnerRequestContext, filters: object) -> object:
+            return (context, filters)
+
+        async def enrollment(self, context: OwnerRequestContext, enrollment_id: UUID) -> object:
+            return (context, enrollment_id)
+
+    class _Backups:
+        def __init__(self, **dependencies: object) -> None:
+            backup_captured.update(dependencies)
+
+        async def backups(
+            self,
+            context: OwnerRequestContext,
+            filters: BackupFilter,
+        ) -> object:
+            assert type(filters) is BackupFilter
+            return (context, filters, backup_result)
+
+    monkeypatch.setattr(module, "SqlOwnerMetadataReader", _Metadata)
+    monkeypatch.setattr(module, "SqlOwnerBackupReader", _Backups, raising=False)
+    reads = module.build_owner_read_ports(
+        household_id=household_id,
+        async_uow_factory=factory,
+        clock=clock,
+        keys=keys,
+        auth=auth,
+    )
+
+    assert type(reads) is OwnerReadPorts
+    expected_dependencies = {
+        "household_id": household_id,
+        "async_uow_factory": factory,
+        "clock": clock,
+        "keys": keys,
+        "authority": service,
+    }
+    assert metadata_captured == expected_dependencies
+    assert backup_captured == expected_dependencies
+    context = OwnerRequestContext(principal=_principal(household_id))
+    await reads.passkeys(context)
+    assert passkey_calls == [context]
+    filters = BackupFilter()
+    assert await reads.backups(context, filters) == (context, filters, backup_result)
+
+    wrong_context = OwnerRequestContext(principal=_principal(uuid4()))
+    with pytest.raises(PermissionError, match="owner_read_household_mismatch"):
+        await reads.passkeys(wrong_context)
+    assert passkey_calls == [context]
+
+    unsupported_calls = (
+        (reads.overview_reader, (context,)),
+        (reads.provider_list_reader, (context,)),
+        (reads.budget_reader, (context,)),
+        (reads.reachy_reader, (context,)),
+        (reads.offline_capability_reader, (context,)),
+        (reads.privacy_reader, (context,)),
+        (reads.access_config_reader, (context,)),
+        (reads.consent_list_reader, (context, uuid4())),
+        (reads.memory_reader, (context, "memh_v1_abcdefghijklmnop")),
+        (reads.memory_list_reader, (context, object())),
+        (reads.approval_list_reader, (context, object())),
+        (reads.owner_search_reader, (context, object())),
+        (reads.search_status_reader, (context,)),
+        (reads.audit_list_reader, (context, object())),
+    )
+    assert len(unsupported_calls) == 14
+    for reader, arguments in unsupported_calls:
+        with pytest.raises(PermissionError, match="^owner_read_source_unavailable$"):
+            await reader(*arguments)
+
+
+@pytest.mark.parametrize(
+    "replacement",
+    [
+        OwnerAuthPorts(login=None, loopback_proofs=None, sessions=None),
+        OwnerAuthPorts(
+            login=cast(Any, SimpleNamespace()),
+            loopback_proofs=cast(Any, SimpleNamespace()),
+            sessions=cast(Any, SimpleNamespace()),
+            step_up=cast(Any, SimpleNamespace()),
+            credentials=cast(Any, SimpleNamespace()),
+        ),
+    ],
+)
+def test_owner_read_builder_rejects_incomplete_authority_before_source(
+    replacement: OwnerAuthPorts,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    module = _composition_module()
+    source_calls: list[object] = []
+
+    class _Metadata:
+        def __init__(self, **dependencies: object) -> None:
+            source_calls.append(dependencies)
+
+    monkeypatch.setattr(module, "SqlOwnerMetadataReader", _Metadata)
+    with pytest.raises(TypeError, match="owner read composition authority is incomplete"):
+        module.build_owner_read_ports(
+            household_id=uuid4(),
+            async_uow_factory=object.__new__(AsyncUnitOfWorkFactory),
+            clock=_Clock(),
+            keys=_keys(),
+            auth=replacement,
+        )
+    assert source_calls == []
+
+
+def test_owner_read_builder_rejects_split_authority_before_source(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    module = _composition_module()
+    service = _service_with_passkey_spy([])
+    other = _service_with_passkey_spy([])
+    source_calls: list[object] = []
+
+    class _Metadata:
+        def __init__(self, **dependencies: object) -> None:
+            source_calls.append(dependencies)
+
+    monkeypatch.setattr(module, "SqlOwnerMetadataReader", _Metadata)
+    split = OwnerAuthPorts(
+        login=service,
+        loopback_proofs=service,
+        sessions=service,
+        step_up=other,
+        credentials=service,
+    )
+    with pytest.raises(TypeError, match="owner read composition authority is incomplete"):
+        module.build_owner_read_ports(
+            household_id=uuid4(),
+            async_uow_factory=object.__new__(AsyncUnitOfWorkFactory),
+            clock=_Clock(),
+            keys=_keys(),
+            auth=split,
+        )
+    assert source_calls == []

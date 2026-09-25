@@ -1,0 +1,86 @@
+{
+  "combined": {
+    "cmd": "env TMPDIR=/private/tmp .venv/bin/python -m pytest -q -p no:cacheprovider tests/integration/cli/test_direct_restore_continuity.py tests/security/test_sqlcipher.py::test_probe_is_sanitized_and_records_driver_runtime tests/integration/storage/test_native_terminal_lifetime.py::test_uncaptured_qualified_original_never_acknowledges_swallowed_close tests/integration/storage/test_prebind_native_terminal.py::test_sync_prebind_error_retained_before_termination_without_outer_close tests/integration/data_lifecycle/test_restore_ownership_projection.py::test_managed_native_close_pending_preserves_published_files tests/integration/data_lifecycle/test_restore_ownership_projection.py::test_managed_projection_failure_preserves_completed_restore_and_original_error tests/integration/data_lifecycle/test_restore_ownership_projection.py::test_managed_success_returns_only_after_sql_closure tests/integration/data_lifecycle/test_restore_ownership_projection.py::test_restore_note_failure_cannot_drop_original --tb=short",
+    "initial": {
+      "chunk_id": "b21a06",
+      "wall_time_seconds": 1.000594,
+      "session_id": 63969,
+      "original_token_count": 0,
+      "output": ""
+    },
+    "updates": [
+      {
+        "chunk_id": "d13604",
+        "wall_time_seconds": 0.000008042,
+        "exit_code": 0,
+        "original_token_count": 205,
+        "output": "..................                                                       [100%]\n=============================== warnings summary ===============================\n.venv/lib/python3.12/site-packages/langgraph/checkpoint/base/__init__.py:17\n  /Users/smishra9/Applications/funProj/Projec_TunTun/Project_TunTun/.worktrees/live-cloud-production-composition/.venv/lib/python3.12/site-packages/langgraph/checkpoint/base/__init__.py:17: LangChainPendingDeprecationWarning: The default value of `allowed_objects` will change in a future version. Pass an explicit value (e.g., allowed_objects='messages' or allowed_objects='core') to suppress this warning.\n    from langgraph.checkpoint.serde.jsonplus import JsonPlusSerializer\n\n-- Docs: https://docs.pytest.org/en/stable/how-to/capture-warnings.html\n18 passed, 1 warning in 5.55s\n"
+      }
+    ]
+  },
+  "legacy": {
+    "cmd": "env TMPDIR=/private/tmp .venv/bin/python -m pytest -q -p no:cacheprovider tests/integration/cli/test_installed_storage_cli.py -k storage_restore --tb=short",
+    "initial": {
+      "chunk_id": "e4333e",
+      "wall_time_seconds": 1.001540625,
+      "session_id": 71130,
+      "original_token_count": 0,
+      "output": ""
+    },
+    "updates": [
+      {
+        "chunk_id": "c5d3e5",
+        "wall_time_seconds": 0.000013625,
+        "exit_code": 0,
+        "original_token_count": 209,
+        "output": "...........                                                              [100%]\n=============================== warnings summary ===============================\n.venv/lib/python3.12/site-packages/langgraph/checkpoint/base/__init__.py:17\n  /Users/smishra9/Applications/funProj/Projec_TunTun/Project_TunTun/.worktrees/live-cloud-production-composition/.venv/lib/python3.12/site-packages/langgraph/checkpoint/base/__init__.py:17: LangChainPendingDeprecationWarning: The default value of `allowed_objects` will change in a future version. Pass an explicit value (e.g., allowed_objects='messages' or allowed_objects='core') to suppress this warning.\n    from langgraph.checkpoint.serde.jsonplus import JsonPlusSerializer\n\n-- Docs: https://docs.pytest.org/en/stable/how-to/capture-warnings.html\n11 passed, 3 deselected, 1 warning in 0.50s\n"
+      }
+    ]
+  },
+  "ruff": {
+    "cmd": ".venv/bin/python -m ruff check --no-cache apps/core/src/tuntun_core/adapters/sqlcipher/restore_ownership.py apps/core/src/tuntun_core/adapters/sqlcipher/probe.py apps/core/src/tuntun_core/cli/commands/storage_probe.py tests/integration/cli/test_direct_restore_continuity.py tests/integration/cli/test_installed_storage_cli.py",
+    "result": {
+      "chunk_id": "a7a638",
+      "wall_time_seconds": 0.281220625,
+      "exit_code": 0,
+      "original_token_count": 5,
+      "output": "All checks passed!\n"
+    }
+  },
+  "format": {
+    "cmd": ".venv/bin/python -m ruff format --check --no-cache apps/core/src/tuntun_core/adapters/sqlcipher/restore_ownership.py apps/core/src/tuntun_core/adapters/sqlcipher/probe.py apps/core/src/tuntun_core/cli/commands/storage_probe.py tests/integration/cli/test_direct_restore_continuity.py tests/integration/cli/test_installed_storage_cli.py",
+    "result": {
+      "chunk_id": "44ad68",
+      "wall_time_seconds": 0.226277458,
+      "exit_code": 0,
+      "original_token_count": 7,
+      "output": "5 files already formatted\n"
+    }
+  },
+  "strictMypy": {
+    "cmd": "env TMPDIR=/private/tmp MYPYPATH=apps/core/src:apps/edge/src:packages/contracts/src:packages/privacy_atomic/src:packages/testing/src .venv/bin/python -m mypy --strict --no-incremental --cache-dir=/dev/null apps/core/src/tuntun_core/adapters/sqlcipher/restore_ownership.py apps/core/src/tuntun_core/adapters/sqlcipher/probe.py apps/core/src/tuntun_core/cli/commands/storage_probe.py",
+    "initial": {
+      "chunk_id": "740c62",
+      "wall_time_seconds": 1.002503542,
+      "session_id": 71773,
+      "original_token_count": 0,
+      "output": ""
+    },
+    "updates": [
+      {
+        "chunk_id": "843cd5",
+        "wall_time_seconds": 0.000036959,
+        "exit_code": 0,
+        "original_token_count": 30,
+        "output": "pyproject.toml: note: unused section(s): module = ['LocalAuthentication']\nSuccess: no issues found in 3 source files\n"
+      }
+    ]
+  },
+  "hashes": {
+    "chunk_id": "6fb446",
+    "wall_time_seconds": 0.333085708,
+    "exit_code": 0,
+    "original_token_count": 154,
+    "output": "138f09db0f9bd91f88c9fbdf1c20ff5524f31b471464bf23eb1f65b0959acd8f  apps/core/src/tuntun_core/adapters/sqlcipher/restore_ownership.py\n3a14b53a766d9a14457d3ed884d16146f683f92fd23e52bc93a0de74d44b55d7  apps/core/src/tuntun_core/adapters/sqlcipher/probe.py\ne1ee0584a618b628bb12b6400a718c0cef5b7b5b919c13a614e87af5958a01f7  apps/core/src/tuntun_core/cli/commands/storage_probe.py\n9507d8a5bb4836b8ac1ce160093e6c988f286f148d76f29550533141195571ec  tests/integration/cli/test_direct_restore_continuity.py\n5eca35108d4194edc82943759ba3005682b1915397160c2af2108afd681925d5  tests/integration/cli/test_installed_storage_cli.py\n"
+  }
+}

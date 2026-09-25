@@ -1,0 +1,31 @@
+{
+  "command": "tuntun_task_tmp=$(mktemp -d /private/tmp/tuntun-recovery-diagnostic.XXXXXX) && PYTHONDONTWRITEBYTECODE=1 .venv/bin/python -c '\nimport os, signal, subprocess, sys\ndisk = os.statvfs(\".\")\nif disk.f_bavail * disk.f_frsize < 512 * 1024 * 1024:\n    raise SystemExit(\"insufficient scratch space: test not launched\")\ndef interrupted(signum, frame):\n    raise KeyboardInterrupt\nsignal.signal(signal.SIGTERM, interrupted)\nchild_env = dict(os.environ, TMPDIR=\"/private/tmp\", PYTHONDONTWRITEBYTECODE=\"1\")\nchild = subprocess.Popen(sys.argv[1:], start_new_session=True, env=child_env)\ntry:\n    result = child.wait(timeout=180)\nexcept BaseException:\n    try:\n        os.killpg(child.pid, signal.SIGKILL)\n    except ProcessLookupError:\n        pass\n    child.wait(timeout=10)\n    raise\nraise SystemExit(result)\n' .venv/bin/python -B -m pytest -q --tb=short -p no:cacheprovider --basetemp=\"$tuntun_task_tmp\" 'tests/integration/search/test_search_status_completion_native.py::test_native_shell_fault_child[close-secondary_recovery]' 'tests/integration/search/test_search_status_completion_native.py::test_native_shell_fault_child[completion-secondary_recovery]'",
+  "nodes": [
+    "tests/integration/search/test_search_status_completion_native.py::test_native_shell_fault_child[close-secondary_recovery]",
+    "tests/integration/search/test_search_status_completion_native.py::test_native_shell_fault_child[completion-secondary_recovery]"
+  ],
+  "raw": [
+    {
+      "chunk_id": "1b9e10",
+      "wall_time_seconds": 1.000886708,
+      "session_id": 38648,
+      "original_token_count": 0,
+      "output": ""
+    },
+    {
+      "chunk_id": "e0af83",
+      "wall_time_seconds": 5.001339916,
+      "session_id": 38648,
+      "original_token_count": 1,
+      "output": "."
+    },
+    {
+      "chunk_id": "a162e6",
+      "wall_time_seconds": 0.000007542,
+      "exit_code": 1,
+      "original_token_count": 923,
+      "output": "F                                                                       [100%]\n=================================== FAILURES ===================================\n_________ test_native_shell_fault_child[completion-secondary_recovery] _________\ntests/integration/search/test_search_status_completion_native.py:224: in test_native_shell_fault_child\n    assert child.returncode == 0, f\"{stdout}\\n{stderr}\"\nE   AssertionError: \nE     /Users/smishra9/Applications/funProj/Projec_TunTun/Project_TunTun/.worktrees/live-cloud-production-composition/.venv/lib/python3.12/site-packages/langgraph/checkpoint/base/__init__.py:17: LangChainPendingDeprecationWarning: The default value of `allowed_objects` will change in a future version. Pass an explicit value (e.g., allowed_objects='messages' or allowed_objects='core') to suppress this warning.\nE       from langgraph.checkpoint.serde.jsonplus import JsonPlusSerializer\nE     Traceback (most recent call last):\nE       File \"<frozen runpy>\", line 198, in _run_module_as_main\nE       File \"<frozen runpy>\", line 88, in _run_code\nE       File \"/Users/smishra9/Applications/funProj/Projec_TunTun/Project_TunTun/.worktrees/live-cloud-production-composition/tests/integration/search/test_search_status_completion_native.py\", line 1025, in <module>\nE         asyncio.run(_fault_child(path, fault, root))\nE       File \"/Users/smishra9/.local/share/uv/python/cpython-3.12.14-macos-aarch64-none/lib/python3.12/asyncio/runners.py\", line 195, in run\nE         return runner.run(main)\nE                ^^^^^^^^^^^^^^^^\nE       File \"/Users/smishra9/.local/share/uv/python/cpython-3.12.14-macos-aarch64-none/lib/python3.12/asyncio/runners.py\", line 118, in run\nE         return self._loop.run_until_complete(task)\nE                ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^\nE       File \"/Users/smishra9/.local/share/uv/python/cpython-3.12.14-macos-aarch64-none/lib/python3.12/asyncio/base_events.py\", line 691, in run_until_complete\nE         return future.result()\nE                ^^^^^^^^^^^^^^^\nE       File \"/Users/smishra9/Applications/funProj/Projec_TunTun/Project_TunTun/.worktrees/live-cloud-production-composition/tests/integration/search/test_search_status_completion_native.py\", line 734, in _fault_child\nE         assert fixture_error is None and database.additional_cleanup_errors == [], (\nE                ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^\nE     AssertionError: (True, ['exit', 'recovery', 'recovery'], TransactionOutcome(transaction_id=UUID('1d49aa73-d65e-4ee4-8f20-2515059d6edf'), state='rolled_back', exit_complete=True))\nE     \nE   assert 1 == 0\nE    +  where 1 = <Popen: returncode: 1 args: ['/Users/smishra9/Applications/funProj/Projec_Tu...>.returncode\n=============================== warnings summary ===============================\n.venv/lib/python3.12/site-packages/langgraph/checkpoint/base/__init__.py:17\n  /Users/smishra9/Applications/funProj/Projec_TunTun/Project_TunTun/.worktrees/live-cloud-production-composition/.venv/lib/python3.12/site-packages/langgraph/checkpoint/base/__init__.py:17: LangChainPendingDeprecationWarning: The default value of `allowed_objects` will change in a future version. Pass an explicit value (e.g., allowed_objects='messages' or allowed_objects='core') to suppress this warning.\n    from langgraph.checkpoint.serde.jsonplus import JsonPlusSerializer\n\n-- Docs: https://docs.pytest.org/en/stable/how-to/capture-warnings.html\n=========================== short test summary info ============================\nFAILED tests/integration/search/test_search_status_completion_native.py::test_native_shell_fault_child[completion-secondary_recovery]\n1 failed, 1 passed, 1 warning in 18.44s\n"
+    }
+  ],
+  "session": null
+}

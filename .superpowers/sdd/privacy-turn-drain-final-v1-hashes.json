@@ -1,0 +1,22 @@
+[
+  {
+    "path": "apps/core/src/tuntun_core/services/sessions/turn_coordinator.py",
+    "sha256": "b538ae3fc27936070f79c2ed924c7e16fb4a8af56257878b9e8ba1b91f5e1469"
+  },
+  {
+    "path": "tests/integration/test_turn_cancellation.py",
+    "sha256": "ade057443b39533c94c7e372c120919c94ec35dc75f7a8ab74b91dcbc494b3a1"
+  },
+  {
+    "path": "tests/integration/budget/test_turn_cancellation_drain.py",
+    "sha256": "278d384d5f5a4af4cb7b80c93377ad28d4c8053123f26bf52542767c0d586113"
+  },
+  {
+    "path": "docs/superpowers/specs/2026-09-21-turn-cancellation-drain-design.md",
+    "sha256": "bb57db5a26d59b7a846f253e19a389fa2bc9a2bbad6e7b1e156786448e4815b6"
+  },
+  {
+    "path": "docs/superpowers/plans/2026-09-21-turn-cancellation-drain.md",
+    "sha256": "a25b657981eac99cf1bf7d384ef4cc2a13ec51e989be7f54951333c6dd8dba3c"
+  }
+]

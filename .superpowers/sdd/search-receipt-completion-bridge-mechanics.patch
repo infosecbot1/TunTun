@@ -1,0 +1,103 @@
+*** Begin Patch
+*** Update File: /Users/smishra9/Applications/funProj/Projec_TunTun/Project_TunTun/.worktrees/live-cloud-production-composition/tests/integration/search/test_search_status_bridge_transactions.py
+@@
+-            ack = handoff.status_acknowledge(record, first)
+-            assert ack == ("committed" if ordering == "after" else "rolled_back")
+-            assert cleanup.acknowledged_cause_generation == (1 if ordering == "after" else 0)
+-            for wide, reason in cleanup.scopes.items():
+-                await handoff._direct_owned(record, cleanup, reason)
+-                cleanup.applied_scopes.add(wide)
+-            assert record.status.cause_generation != record.status.acknowledged_cause_generation
++            ack = handoff.status_acknowledge(record, first)
++            assert ack == ("committed" if ordering == "after" else "rolled_back")
++            expected_ack = int(ordering == "after")
++            assert cleanup.acknowledged_cause_generation == expected_ack
++            assert record.status.cause_generation == cleanup.cause_generation == 2
++            assert record.status.acknowledged_cause_generation == expected_ack
++            cursor = record.status.cursor
++            assert cursor.revision == terminal.revision + expected_ack
++            assert cursor.phase == terminal.phase == "answered"
++            assert cursor.validation_entered and not cursor.cleanup_complete
++            assert cursor.sources == terminal.sources
++            assert cursor.terminal_source_kind == "receipt"
++            assert cursor.terminal_source_id == terminal.terminal_source_id
++            for wide, reason in cleanup.scopes.items():
++                # Resource hooks only: this test owns probe acknowledgment.
++                handoff._cleanup_owner(record, cleanup)
++                await handoff.routes.close_owned_turn(
++                    handoff=handoff, record=record, cleanup=cleanup, reason=reason
++                )
++                await handoff.citations.close_turn(
++                    turn_id=record.admission.turn_id, reason=reason
++                )
++                cleanup.applied_scopes.add(wide)
++            assert cleanup.applied_scopes == set(cleanup.scopes) == {False, True}
++            assert record.status.cursor is cursor
++            assert record.status.cause_generation == cleanup.cause_generation == 2
++            assert (
++                record.status.acknowledged_cause_generation
++                == cleanup.acknowledged_cause_generation
++                == expected_ack
++            )
+@@
+-            assert follow._expected_revision == terminal.revision + int(ordering == "after")
++            assert follow._expected_revision == terminal.revision + int(ordering == "after")
++            assert follow._cause_generation == 2
++            assert follow._causes == frozenset({"error", "privacy_shield"})
+@@
+-            assert record.status.cursor.phase == "answered"
+-            assert record.status.cursor.terminal_source_id == terminal.terminal_source_id
+-            completion = handoff.finish(record, "CLOSED")
++            assert (
++                record.status.cause_generation
++                == record.status.acknowledged_cause_generation
++                == cleanup.acknowledged_cause_generation
++                == 2
++            )
++            assert record.status.cursor.sources == terminal.sources
++            assert record.status.cursor.validation_entered
++            assert not record.status.cursor.cleanup_complete
++            assert record.status.cursor.phase == "answered"
++            assert record.status.cursor.terminal_source_id == terminal.terminal_source_id
++            completion = handoff.finish(record, "CLOSED")
+@@
+-            else:
+-                for wide, reason in cleanup.scopes.items():
+-                    await handoff._direct_owned(record, cleanup, reason)
+-                    cleanup.applied_scopes.add(wide)
+-            assert handoff.finish(record, "CLOSED") is None
+-            assert record.lease is None and record.status.finish_permit is None
++            else:
++                for wide, reason in cleanup.scopes.items():
++                    # Resource hooks only: keep the generation deliberately unacked.
++                    handoff._cleanup_owner(record, cleanup)
++                    await handoff.routes.close_owned_turn(
++                        handoff=handoff, record=record, cleanup=cleanup, reason=reason
++                    )
++                    await handoff.citations.close_turn(
++                        turn_id=record.admission.turn_id, reason=reason
++                    )
++                    cleanup.applied_scopes.add(wide)
++            assert record.status.cause_generation == cleanup.cause_generation == 1
++            expected_ack = int(blocked_by == "scope")
++            assert (
++                record.status.acknowledged_cause_generation
++                == cleanup.acknowledged_cause_generation
++                == expected_ack
++            )
++            assert set(cleanup.scopes) == {False}
++            assert cleanup.applied_scopes == (set() if blocked_by == "scope" else {False})
++            cursor = record.status.cursor
++            assert cursor.revision == terminal.revision + expected_ack
++            assert cursor.phase == terminal.phase == "answered"
++            assert cursor.validation_entered and not cursor.cleanup_complete
++            assert cursor.sources == terminal.sources
++            assert cursor.terminal_source_kind == "receipt"
++            assert cursor.terminal_source_id == terminal.terminal_source_id
++            assert handoff.finish(record, "CLOSED") is None
++            assert record.lease is None and record.status.finish_permit is None
++            assert record.status.finish_attempted and not record.status.retired
++            assert record.status.finish_owner_ref is None
++            assert record.status.completed_predecessor is None
++            assert record.status.cursor is cursor
+*** End Patch

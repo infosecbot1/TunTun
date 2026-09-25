@@ -1,0 +1,2 @@
+7fe5e1a8644e2ce393f7d847ce23e2bd7f342d1877ced892f90d4005d41fed73  apps/core/src/tuntun_core/adapters/sqlcipher/search_status_repository.py
+3f698e839e640da98ae62983cc34a02f61c7a54551a56bbc7b64c84c5887143b  tests/integration/search/test_search_status_persistence.py

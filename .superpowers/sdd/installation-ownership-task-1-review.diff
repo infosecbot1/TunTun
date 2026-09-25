@@ -1,0 +1,2283 @@
+# Installation ownership foundation task review
+
+HEAD before/after: f779ee813929fdcf142d4adc681d2704c83f3a09 (no commits).
+Eight existing files compare to pre-dispatch copies. Search-status beforeimage is reconstructed from the implementer's exact four edits and ROOT pre-read; see brief correction. New files compare to /dev/null.
+All 15 paths below are now frozen for review. No unrelated HEAD-wide diff.
+
+
+## apps/core/src/tuntun_core/services/identity/installation_ownership.py
+
+```diff
+--- /dev/null	2026-09-24 00:04:57
++++ apps/core/src/tuntun_core/services/identity/installation_ownership.py	2026-09-23 23:49:09
+@@ -0,0 +1,90 @@
++from __future__ import annotations
++
++import hashlib
++from typing import Annotated, Literal
++from uuid import UUID
++
++from pydantic import BaseModel, ConfigDict, Field, field_validator
++from tuntun_contracts.base import canonical_mapping_bytes
++
++Digest = Annotated[str, Field(pattern=r"^[0-9a-f]{64}$")]
++Identifier = Annotated[
++    str,
++    Field(pattern=r"^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$"),
++]
++
++
++class OwnershipIntent(BaseModel):
++    model_config = ConfigDict(extra="forbid", frozen=True, strict=True)
++    schema_version: Literal["tuntun.installation-ownership.intent.v1"]
++    installation_epoch: Identifier
++    database_genesis_id: Identifier
++    install_record_id: Identifier
++    target_id: Annotated[str, Field(pattern=r"^target:[A-Za-z0-9_-]{8,64}$")]
++    target_public_key_sha256: Digest
++    approved_uid: Annotated[int, Field(ge=1)]
++    home_sha256: Digest
++    home_device: Annotated[int, Field(ge=0)]
++    home_inode: Annotated[int, Field(gt=0)]
++    approval_commitment_sha256: Digest
++    source_policy_sha256: Digest
++    consumed_claim_sha256: Digest
++    preflight_report_sha256: Digest
++    candidate_manifest_sha256: Digest
++
++    @field_validator("installation_epoch", "database_genesis_id", "install_record_id")
++    @classmethod
++    def non_nil_identifiers(cls, value: str) -> str:
++        if UUID(value).int == 0 or str(UUID(value)) != value:
++            raise ValueError("ownership identifier invalid")
++        return value
++
++    def canonical(self) -> bytes:
++        return canonical_mapping_bytes(self.model_dump(mode="python"))
++
++    def digest(self) -> str:
++        return hashlib.sha256(self.canonical()).hexdigest()
++
++
++class OwnershipReady(BaseModel):
++    model_config = ConfigDict(extra="forbid", frozen=True, strict=True)
++    schema_version: Literal["tuntun.installation-ownership.ready.v1"]
++    intent_sha256: Digest
++    installation_epoch: Identifier
++    database_genesis_id: Identifier
++
++    @field_validator("installation_epoch", "database_genesis_id")
++    @classmethod
++    def non_nil_identifiers(cls, value: str) -> str:
++        if UUID(value).int == 0 or str(UUID(value)) != value:
++            raise ValueError("ownership identifier invalid")
++        return value
++
++    def canonical(self) -> bytes:
++        return canonical_mapping_bytes(self.model_dump(mode="python"))
++
++
++class OwnershipFence(BaseModel):
++    model_config = ConfigDict(extra="forbid", frozen=True, strict=True)
++    schema_version: Literal["tuntun.installation-ownership.closed.v1"]
++    first_operation_id: Identifier
++    reason: Literal["restore", "rollback", "failed_install", "enrolled", "inconsistent"]
++
++    @field_validator("first_operation_id")
++    @classmethod
++    def non_nil_identifiers(cls, value: str) -> str:
++        if UUID(value).int == 0 or str(UUID(value)) != value:
++            raise ValueError("ownership identifier invalid")
++        return value
++
++    def canonical(self) -> bytes:
++        return canonical_mapping_bytes(self.model_dump(mode="python"))
++
++
++class SignedOwnershipRecord(BaseModel):
++    model_config = ConfigDict(extra="forbid", frozen=True, strict=True)
++    payload_b64: Annotated[str, Field(min_length=4, max_length=24000)]
++    signature_b64: Annotated[str, Field(min_length=4, max_length=256)]
++
++    def canonical(self) -> bytes:
++        return canonical_mapping_bytes(self.model_dump(mode="python"))
+
+```
+
+## apps/core/src/tuntun_core/deploy/ownership_store.py
+
+```diff
+--- /dev/null	2026-09-24 00:04:57
++++ apps/core/src/tuntun_core/deploy/ownership_store.py	2026-09-24 00:01:15
+@@ -0,0 +1,275 @@
++from __future__ import annotations
++
++import base64
++import fcntl
++import os
++import stat
++from collections.abc import Callable, Iterator
++from contextlib import contextmanager
++from pathlib import Path
++from uuid import UUID, uuid4
++
++from cryptography.hazmat.primitives import hashes, serialization
++from cryptography.hazmat.primitives.asymmetric import ec
++
++from tuntun_core.config.secure_paths import (
++    _require_no_unsafe_acl,
++    absolute_lexical_path,
++    ensure_private_directory,
++    open_trusted_directory,
++)
++from tuntun_core.deploy.host_approval import read_owner_only_fd_bounded
++from tuntun_core.deploy.installed_authority import TARGET_KEY_ID, MacOSLocalPresenceSigner
++from tuntun_core.services.identity.installation_ownership import (
++    OwnershipFence,
++    SignedOwnershipRecord,
++)
++
++INTENT_DOMAIN = b"tuntun:installation-ownership:intent:v1\0"
++READY_DOMAIN = b"tuntun:installation-ownership:ready:v1\0"
++_NAMES = frozenset({"intent.json", "ready.json", "closed.json"})
++_MAX_BYTES = 32768
++
++
++def _private(fd: int) -> None:
++    row = os.fstat(fd)
++    if (
++        not stat.S_ISREG(row.st_mode)
++        or row.st_nlink != 1
++        or row.st_uid != os.geteuid()
++        or stat.S_IMODE(row.st_mode) != 0o600
++    ):
++        raise PermissionError("ownership_storage_invalid")
++    _require_no_unsafe_acl(fd, "ownership_storage_invalid")
++
++
++def _finish_cleanup(
++    operations: tuple[tuple[str, Callable[[], None]], ...],
++    primary: BaseException | None,
++) -> None:
++    failures: list[tuple[str, BaseException]] = []
++    for label, operation in operations:
++        try:
++            operation()
++        except BaseException as caught:
++            failures.append((label, caught))
++    if not failures:
++        return
++    if primary is not None:
++        for label, _ in failures:
++            primary.add_note(f"ownership cleanup failed: {label}")
++        return
++    label, first_error = failures[0]
++    first_error.add_note(f"ownership cleanup failed: {label}")
++    for secondary, _ in failures[1:]:
++        first_error.add_note(f"ownership cleanup failed: {secondary}")
++    raise first_error
++
++
++class LockedOwnershipStore:
++    def __init__(self, parent_fd: int) -> None:
++        self._parent_fd = parent_fd
++
++    def read(self, name: str) -> bytes | None:
++        if name not in _NAMES:
++            raise ValueError("ownership_name_invalid")
++        try:
++            fd = os.open(
++                name,
++                os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK | os.O_CLOEXEC,
++                dir_fd=self._parent_fd,
++            )
++        except FileNotFoundError:
++            return None
++        primary: BaseException | None = None
++        try:
++            _private(fd)
++            before = os.fstat(fd)
++            raw = read_owner_only_fd_bounded(fd, _MAX_BYTES)
++            after = os.stat(name, dir_fd=self._parent_fd, follow_symlinks=False)
++            if (
++                before.st_dev,
++                before.st_ino,
++                before.st_size,
++                before.st_mtime_ns,
++                before.st_ctime_ns,
++            ) != (after.st_dev, after.st_ino, after.st_size, after.st_mtime_ns, after.st_ctime_ns):
++                raise PermissionError("ownership_storage_changed")
++            return raw
++        except BaseException as error:
++            primary = error
++            raise
++        finally:
++            _finish_cleanup((("record descriptor", lambda: os.close(fd)),), primary)
++
++    def publish(self, name: str, raw: bytes) -> None:
++        if name not in _NAMES or type(raw) is not bytes or not 0 < len(raw) <= _MAX_BYTES:
++            raise ValueError("ownership_record_invalid")
++        existing = self.read(name)
++        if existing is not None:
++            if existing != raw:
++                raise PermissionError("ownership_record_conflict")
++            return
++        temporary = f".{name}.{uuid4().hex}.tmp"
++        fd = os.open(
++            temporary,
++            os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW | os.O_CLOEXEC,
++            0o600,
++            dir_fd=self._parent_fd,
++        )
++        published = False
++        identity = os.fstat(fd)
++        primary: BaseException | None = None
++
++        def unlink_owned_temporary() -> None:
++            try:
++                current = os.stat(temporary, dir_fd=self._parent_fd, follow_symlinks=False)
++            except FileNotFoundError:
++                return
++            if (current.st_dev, current.st_ino) != (identity.st_dev, identity.st_ino):
++                raise PermissionError("ownership_temporary_changed")
++            os.unlink(temporary, dir_fd=self._parent_fd)
++
++        try:
++            _private(fd)
++            offset = 0
++            while offset < len(raw):
++                written = os.write(fd, raw[offset:])
++                if written <= 0:
++                    raise OSError("ownership_write_incomplete")
++                offset += written
++            os.fsync(fd)
++            os.link(
++                temporary,
++                name,
++                src_dir_fd=self._parent_fd,
++                dst_dir_fd=self._parent_fd,
++                follow_symlinks=False,
++            )
++            published = True
++        except BaseException as error:
++            primary = error
++            raise
++        finally:
++            _finish_cleanup(
++                (
++                    ("temporary descriptor", lambda: os.close(fd)),
++                    ("owned temporary", unlink_owned_temporary),
++                    ("directory durability", lambda: os.fsync(self._parent_fd)),
++                ),
++                primary,
++            )
++        if not published or self.read(name) != raw:
++            raise PermissionError("ownership_publication_unconfirmed")
++
++    def require_open(self) -> None:
++        try:
++            os.stat("closed.json", dir_fd=self._parent_fd, follow_symlinks=False)
++        except FileNotFoundError:
++            return
++        raise PermissionError("ownership_closed")
++
++    def require_fenced(self) -> OwnershipFence:
++        raw = self.read("closed.json")
++        if raw is None:
++            raise PermissionError("ownership_closure_unconfirmed")
++        fence = OwnershipFence.model_validate_json(raw)
++        if fence.canonical() != raw:
++            raise PermissionError("ownership_closure_unconfirmed")
++        return fence
++
++    def fence(self, reason: str, operation_id: UUID) -> OwnershipFence:
++        existing = self.read("closed.json")
++        if existing is not None:
++            return self.require_fenced()
++        fence = OwnershipFence.model_validate(
++            {
++                "schema_version": "tuntun.installation-ownership.closed.v1",
++                "first_operation_id": str(operation_id),
++                "reason": reason,
++            }
++        )
++        self.publish("closed.json", fence.canonical())
++        return self.require_fenced()
++
++
++class OwnershipStore:
++    def __init__(self, database: Path) -> None:
++        self.database = absolute_lexical_path(database)
++        self.root = self.database.parent / "ownership-continuity"
++
++    @contextmanager
++    def locked(self) -> Iterator[LockedOwnershipStore]:
++        ensure_private_directory(self.root)
++        with open_trusted_directory(self.root) as parent:
++            parent.revalidate()
++            fd = os.open(
++                "lock",
++                os.O_RDWR | os.O_CREAT | os.O_NOFOLLOW | os.O_CLOEXEC,
++                0o600,
++                dir_fd=parent.fd,
++            )
++            acquired = False
++            primary: BaseException | None = None
++            try:
++                _private(fd)
++                named = os.stat("lock", dir_fd=parent.fd, follow_symlinks=False)
++                opened = os.fstat(fd)
++                if (named.st_dev, named.st_ino) != (opened.st_dev, opened.st_ino):
++                    raise PermissionError("ownership_storage_changed")
++                try:
++                    fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
++                except BlockingIOError:
++                    raise PermissionError("ownership_busy") from None
++                acquired = True
++                after = os.stat("lock", dir_fd=parent.fd, follow_symlinks=False)
++                _private(fd)
++                if (after.st_dev, after.st_ino) != (opened.st_dev, opened.st_ino):
++                    raise PermissionError("ownership_storage_changed")
++                os.fsync(fd)
++                os.fsync(parent.fd)
++                parent.revalidate()
++                yield LockedOwnershipStore(parent.fd)
++                parent.revalidate()
++            except BaseException as error:
++                primary = error
++                raise
++            finally:
++                release = (
++                    ()
++                    if not acquired
++                    else (("lock release", lambda: fcntl.flock(fd, fcntl.LOCK_UN)),)
++                )
++                _finish_cleanup((*release, ("lock descriptor", lambda: os.close(fd))), primary)
++
++
++def sign_record(payload: bytes, domain: bytes, signer: MacOSLocalPresenceSigner) -> bytes:
++    if domain not in {INTENT_DOMAIN, READY_DOMAIN}:
++        raise ValueError("ownership_domain_invalid")
++    signature = signer.sign(TARGET_KEY_ID, domain + payload)
++    return SignedOwnershipRecord(
++        payload_b64=base64.b64encode(payload).decode("ascii"),
++        signature_b64=base64.b64encode(signature).decode("ascii"),
++    ).canonical()
++
++
++def verify_record(raw: bytes, domain: bytes, public_der: bytes) -> bytes:
++    if domain not in {INTENT_DOMAIN, READY_DOMAIN}:
++        raise ValueError("ownership_domain_invalid")
++    record = SignedOwnershipRecord.model_validate_json(raw)
++    if record.canonical() != raw:
++        raise PermissionError("ownership_signature_invalid")
++    payload = base64.b64decode(record.payload_b64, validate=True)
++    signature = base64.b64decode(record.signature_b64, validate=True)
++    if (
++        base64.b64encode(payload).decode("ascii") != record.payload_b64
++        or base64.b64encode(signature).decode("ascii") != record.signature_b64
++    ):
++        raise PermissionError("ownership_signature_invalid")
++    public = serialization.load_der_public_key(public_der)
++    if not isinstance(public, ec.EllipticCurvePublicKey) or not isinstance(
++        public.curve, ec.SECP256R1
++    ):
++        raise PermissionError("ownership_signature_invalid")
++    public.verify(signature, domain + payload, ec.ECDSA(hashes.SHA256()))
++    return payload
+
+```
+
+## apps/core/src/tuntun_core/adapters/sqlcipher/installation_ownership.py
+
+```diff
+--- /dev/null	2026-09-24 00:04:57
++++ apps/core/src/tuntun_core/adapters/sqlcipher/installation_ownership.py	2026-09-24 00:00:16
+@@ -0,0 +1,174 @@
++from __future__ import annotations
++
++import re
++from typing import Any
++from uuid import UUID
++
++from tuntun_core.services.identity.installation_ownership import OwnershipIntent
++
++_CLOSED = frozenset({"closed_enrolled", "closed_restore", "closed_failed"})
++_STATES = _CLOSED | {"unavailable", "eligible"}
++
++
++def _uuid(value: object) -> str:
++    if (
++        type(value) is not str
++        or len(value) != 36
++        or str(UUID(value)) != value
++        or UUID(value).int == 0
++    ):
++        raise PermissionError("ownership_projection_invalid")
++    return value
++
++
++def _present(tx: Any) -> bool:
++    return (
++        tx.exec_driver_sql(
++            "SELECT 1 FROM sqlite_master WHERE type='table' AND name='installation_ownership'"
++        ).fetchone()
++        is not None
++    )
++
++
++def ownership_row_in_tx(tx: Any) -> dict[str, Any]:
++    if not _present(tx):
++        raise PermissionError("ownership_projection_missing")
++    rows = (
++        tx.exec_driver_sql(
++            "SELECT singleton,revision,substr(state,1,32) AS state,length(state) AS state_length,"
++            "CASE WHEN length(CAST(scope_json AS BLOB))<=8192 THEN scope_json END AS scope_json,"
++            "length(CAST(scope_json AS BLOB)) AS scope_length,"
++            "substr(scope_sha256,1,65) AS scope_sha256,"
++            "substr(closure_id,1,37) AS closure_id,substr(household_id,1,37) AS household_id,"
++            "substr(subject_id,1,37) AS subject_id FROM installation_ownership LIMIT 2"
++        )
++        .mappings()
++        .all()
++    )
++    if len(rows) != 1 or rows[0]["singleton"] != 1:
++        raise PermissionError("ownership_projection_invalid")
++    row = dict(rows[0])
++    if (
++        type(row["singleton"]) is not int
++        or type(row["revision"]) is not int
++        or row["revision"] < 0
++        or type(row["state"]) is not str
++        or row["state"] not in _STATES
++        or row["state_length"] != len(row["state"])
++    ):
++        raise PermissionError("ownership_projection_invalid")
++    if row["scope_length"] is None:
++        if row["scope_json"] is not None or row["scope_sha256"] is not None:
++            raise PermissionError("ownership_projection_invalid")
++    else:
++        if (
++            type(row["scope_json"]) is not str
++            or type(row["scope_length"]) is not int
++            or not 2 <= row["scope_length"] <= 8192
++            or type(row["scope_sha256"]) is not str
++            or re.fullmatch(r"[0-9a-f]{64}", row["scope_sha256"]) is None
++        ):
++            raise PermissionError("ownership_projection_invalid")
++        scope = OwnershipIntent.model_validate_json(row["scope_json"])
++        if (
++            scope.canonical().decode("utf-8") != row["scope_json"]
++            or scope.digest() != row["scope_sha256"]
++        ):
++            raise PermissionError("ownership_projection_invalid")
++    for name in ("closure_id", "household_id", "subject_id"):
++        if row[name] is not None:
++            _uuid(row[name])
++    if row["state"] == "unavailable":
++        valid = (
++            row["revision"] == 0
++            and row["scope_json"] is None
++            and all(row[name] is None for name in ("closure_id", "household_id", "subject_id"))
++        )
++    elif row["state"] == "eligible":
++        valid = (
++            row["revision"] == 1
++            and row["scope_json"] is not None
++            and all(row[name] is None for name in ("closure_id", "household_id", "subject_id"))
++        )
++    elif row["state"] == "closed_enrolled":
++        valid = row["revision"] >= 1 and all(
++            row[name] is not None for name in ("closure_id", "household_id", "subject_id")
++        )
++    else:
++        valid = (
++            row["revision"] >= 1
++            and row["closure_id"] is not None
++            and row["household_id"] is None
++            and row["subject_id"] is None
++        )
++    if not valid:
++        raise PermissionError("ownership_projection_invalid")
++    return row
++
++
++def _require_no_owner_history(tx: Any) -> None:
++    queries = (
++        "SELECT 1 FROM subjects WHERE profile_class='owner' LIMIT 1",
++        "SELECT 1 FROM current_owner_authority LIMIT 1",
++        "SELECT 1 FROM webauthn_credentials WHERE capability='owner_admin' LIMIT 1",
++        "SELECT 1 FROM auth_credentials WHERE capability='owner_admin' LIMIT 1",
++        "SELECT 1 FROM enrollment_sessions LIMIT 1",
++    )
++    if any(tx.exec_driver_sql(query).fetchone() is not None for query in queries):
++        raise PermissionError("ownership_history_present")
++
++
++def seed_genesis_in_tx(tx: Any, intent: OwnershipIntent) -> None:
++    if type(intent) is not OwnershipIntent:
++        raise TypeError("ownership_intent_exact_required")
++    row = ownership_row_in_tx(tx)
++    if row["state"] != "unavailable" or row["scope_json"] is not None:
++        raise PermissionError("ownership_genesis_unavailable")
++    _require_no_owner_history(tx)
++    changed = tx.exec_driver_sql(
++        "UPDATE installation_ownership SET revision=revision+1,state='eligible',"
++        "scope_json=?,scope_sha256=? WHERE singleton=1 AND revision=? AND state='unavailable'",
++        (intent.canonical().decode("utf-8"), intent.digest(), row["revision"]),
++    ).rowcount
++    if changed != 1:
++        raise PermissionError("ownership_genesis_changed")
++
++
++def require_exact_genesis_in_tx(tx: Any, intent: OwnershipIntent) -> None:
++    row = ownership_row_in_tx(tx)
++    if (
++        row["state"] != "eligible"
++        or row["closure_id"] is not None
++        or row["scope_json"] != intent.canonical().decode("utf-8")
++        or row["scope_sha256"] != intent.digest()
++    ):
++        raise PermissionError("ownership_genesis_unavailable")
++    _require_no_owner_history(tx)
++
++
++def close_ownership_in_tx(
++    tx: Any,
++    *,
++    state: str,
++    closure_id: str,
++    household_id: str | None = None,
++    subject_id: str | None = None,
++) -> bool:
++    for value in (closure_id, household_id, subject_id):
++        if value is not None and (
++            type(value) is not str or str(UUID(value)) != value or UUID(value).int == 0
++        ):
++            raise ValueError("ownership_closure_identity_invalid")
++    if state not in {"closed_enrolled", "closed_restore", "closed_failed"}:
++        raise ValueError("ownership_closure_invalid")
++    row = ownership_row_in_tx(tx)
++    if row["state"] in _CLOSED:
++        return True
++    changed = tx.exec_driver_sql(
++        "UPDATE installation_ownership SET revision=revision+1,state=?,closure_id=?,"
++        "household_id=?,subject_id=? WHERE singleton=1 AND revision=?",
++        (state, closure_id, household_id, subject_id, row["revision"]),
++    ).rowcount
++    if changed != 1:
++        raise PermissionError("ownership_projection_changed")
++    return True
+
+```
+
+## apps/core/migrations/versions/0024_installation_ownership.py
+
+```diff
+--- /dev/null	2026-09-24 00:04:58
++++ apps/core/migrations/versions/0024_installation_ownership.py	2026-09-23 23:58:47
+@@ -0,0 +1,87 @@
++"""Installation ownership provenance; no automatic positive genesis."""
++
++from alembic import op
++
++revision = "0024_installation_ownership"
++down_revision = "0023_search_status_lifecycle"
++branch_labels = None
++depends_on = None
++
++_CREATE_TABLE = """
++CREATE TABLE installation_ownership (
++ singleton INTEGER PRIMARY KEY CHECK(singleton=1),
++ revision INTEGER NOT NULL CHECK(typeof(revision)='integer' AND revision>=0),
++ state VARCHAR(32) NOT NULL CHECK(state IN
++   ('unavailable','eligible','closed_enrolled','closed_restore','closed_failed')),
++ scope_json VARCHAR(8192),
++ scope_sha256 VARCHAR(64),
++ closure_id VARCHAR(36),
++ household_id VARCHAR(36),
++ subject_id VARCHAR(36),
++ CHECK((scope_json IS NULL AND scope_sha256 IS NULL) OR
++       (typeof(scope_json)='text' AND length(CAST(scope_json AS BLOB)) BETWEEN 2 AND 8192
++        AND typeof(scope_sha256)='text' AND length(scope_sha256)=64
++        AND scope_sha256 NOT GLOB '*[^0-9a-f]*')),
++ CHECK(closure_id IS NULL OR (typeof(closure_id)='text' AND length(closure_id)=36
++       AND substr(closure_id,9,1)='-' AND substr(closure_id,14,1)='-'
++       AND substr(closure_id,19,1)='-' AND substr(closure_id,24,1)='-'
++       AND length(replace(closure_id,'-',''))=32
++       AND replace(closure_id,'-','') NOT GLOB '*[^0-9a-f]*'
++       AND replace(closure_id,'-','')<>'00000000000000000000000000000000')),
++ CHECK(household_id IS NULL OR (typeof(household_id)='text' AND length(household_id)=36
++       AND substr(household_id,9,1)='-' AND substr(household_id,14,1)='-'
++       AND substr(household_id,19,1)='-' AND substr(household_id,24,1)='-'
++       AND length(replace(household_id,'-',''))=32
++       AND replace(household_id,'-','') NOT GLOB '*[^0-9a-f]*'
++       AND replace(household_id,'-','')<>'00000000000000000000000000000000')),
++ CHECK(subject_id IS NULL OR (typeof(subject_id)='text' AND length(subject_id)=36
++       AND substr(subject_id,9,1)='-' AND substr(subject_id,14,1)='-'
++       AND substr(subject_id,19,1)='-' AND substr(subject_id,24,1)='-'
++       AND length(replace(subject_id,'-',''))=32
++       AND replace(subject_id,'-','') NOT GLOB '*[^0-9a-f]*'
++       AND replace(subject_id,'-','')<>'00000000000000000000000000000000')),
++ CHECK((state='unavailable' AND revision=0 AND scope_json IS NULL AND closure_id IS NULL
++        AND household_id IS NULL AND subject_id IS NULL)
++    OR (state='eligible' AND revision=1 AND scope_json IS NOT NULL AND closure_id IS NULL
++        AND household_id IS NULL AND subject_id IS NULL)
++    OR (state='closed_enrolled' AND revision>=1 AND closure_id IS NOT NULL
++        AND household_id IS NOT NULL AND subject_id IS NOT NULL)
++    OR (state IN ('closed_restore','closed_failed') AND revision>=1 AND closure_id IS NOT NULL
++        AND household_id IS NULL AND subject_id IS NULL))
++)
++"""
++_NO_DELETE = """
++CREATE TRIGGER installation_ownership_no_delete BEFORE DELETE ON installation_ownership
++BEGIN SELECT RAISE(ABORT,'installation ownership cannot be removed'); END
++"""
++_NO_REINSERT = """
++CREATE TRIGGER installation_ownership_no_reinsert BEFORE INSERT ON installation_ownership
++WHEN EXISTS (SELECT 1 FROM installation_ownership)
++BEGIN SELECT RAISE(ABORT,'installation ownership cannot be replaced'); END
++"""
++_TRANSITION = """
++CREATE TRIGGER installation_ownership_transition BEFORE UPDATE ON installation_ownership
++WHEN NEW.singleton<>OLD.singleton OR NEW.revision<>OLD.revision+1
++ OR (OLD.scope_json IS NOT NULL AND
++     (NEW.scope_json IS NOT OLD.scope_json OR NEW.scope_sha256 IS NOT OLD.scope_sha256))
++ OR NOT ((OLD.state='unavailable' AND NEW.state IN
++             ('eligible','closed_enrolled','closed_restore','closed_failed'))
++         OR (OLD.state='eligible' AND NEW.state IN
++             ('closed_enrolled','closed_restore','closed_failed')))
++ OR (NEW.state<>'eligible' AND NEW.scope_json IS NOT OLD.scope_json)
++BEGIN SELECT RAISE(ABORT,'installation ownership transition invalid'); END
++"""
++
++
++def upgrade() -> None:
++    op.execute(_CREATE_TABLE)
++    op.execute(
++        "INSERT INTO installation_ownership(singleton,revision,state) VALUES(1,0,'unavailable')"
++    )
++    op.execute(_NO_DELETE)
++    op.execute(_NO_REINSERT)
++    op.execute(_TRANSITION)
++
++
++def downgrade() -> None:
++    raise RuntimeError("installation ownership downgrade forbidden")
+
+```
+
+## tests/unit/deploy/test_ownership_store.py
+
+```diff
+--- /dev/null	2026-09-24 00:04:58
++++ tests/unit/deploy/test_ownership_store.py	2026-09-23 23:59:01
+@@ -0,0 +1,161 @@
++from __future__ import annotations
++
++import os
++from pathlib import Path
++from uuid import UUID, uuid4
++
++import pytest
++from cryptography.exceptions import InvalidSignature
++from cryptography.hazmat.primitives import hashes, serialization
++from cryptography.hazmat.primitives.asymmetric import ec
++from tuntun_core.deploy import ownership_store as storage
++from tuntun_core.deploy.installed_authority import TARGET_KEY_ID
++
++
++class SyntheticSigner:
++    def __init__(self) -> None:
++        self.key = ec.generate_private_key(ec.SECP256R1())
++
++    def sign(self, key_id: str, payload: bytes) -> bytes:
++        assert key_id == TARGET_KEY_ID
++        return self.key.sign(payload, ec.ECDSA(hashes.SHA256()))
++
++    def public_der(self) -> bytes:
++        return self.key.public_key().public_bytes(
++            serialization.Encoding.DER,
++            serialization.PublicFormat.SubjectPublicKeyInfo,
++        )
++
++
++def test_restore_fence_survives_store_reopening(tmp_path: Path) -> None:
++    database = tmp_path.resolve() / "tuntun.db"
++    operation = uuid4()
++    with storage.OwnershipStore(database).locked() as store:
++        first = store.fence("restore", operation)
++        assert store.require_fenced() == first
++    with storage.OwnershipStore(database).locked() as store:
++        assert store.fence("rollback", uuid4()) == first
++        with pytest.raises(PermissionError, match="ownership_closed"):
++            store.require_open()
++
++
++def test_second_store_cannot_enter_the_same_lock(tmp_path: Path) -> None:
++    database = tmp_path.resolve() / "tuntun.db"
++    with (
++        storage.OwnershipStore(database).locked(),
++        pytest.raises(PermissionError, match="ownership_busy"),
++        storage.OwnershipStore(database).locked(),
++    ):
++        raise AssertionError("second lock was admitted")
++
++
++def test_signatures_bind_domain_payload_and_actual_target() -> None:
++    signer = SyntheticSigner()
++    other = SyntheticSigner()
++    payload = b'{"fixture":"synthetic"}'
++    signed = storage.sign_record(payload, storage.INTENT_DOMAIN, signer)
++    assert storage.verify_record(signed, storage.INTENT_DOMAIN, signer.public_der()) == payload
++    with pytest.raises(InvalidSignature):
++        storage.verify_record(signed, storage.READY_DOMAIN, signer.public_der())
++    with pytest.raises(InvalidSignature):
++        storage.verify_record(signed, storage.INTENT_DOMAIN, other.public_der())
++    with pytest.raises(PermissionError, match="ownership_signature_invalid"):
++        storage.verify_record(signed + b"\n", storage.INTENT_DOMAIN, signer.public_der())
++
++
++@pytest.mark.parametrize("name", ["../outside", "unknown.json", "lock", ""])
++def test_record_names_are_closed(tmp_path: Path, name: str) -> None:
++    with storage.OwnershipStore(tmp_path.resolve() / "db").locked() as owned:
++        with pytest.raises(ValueError, match="ownership_name_invalid"):
++            owned.read(name)
++        with pytest.raises(ValueError, match="ownership_record_invalid"):
++            owned.publish(name, b"synthetic")
++
++
++def test_published_record_is_private_immutable_and_reopenable(tmp_path: Path) -> None:
++    database = tmp_path.resolve() / "db"
++    raw = b"synthetic intent"
++    with storage.OwnershipStore(database).locked() as owned:
++        owned.publish("intent.json", raw)
++        owned.publish("intent.json", raw)
++        with pytest.raises(PermissionError, match="ownership_record_conflict"):
++            owned.publish("intent.json", b"other intent")
++    record = database.parent / "ownership-continuity" / "intent.json"
++    assert record.stat().st_mode & 0o777 == 0o600
++    assert record.stat().st_nlink == 1
++    with storage.OwnershipStore(database).locked() as owned:
++        assert owned.read("intent.json") == raw
++    assert record.read_bytes() == raw
++
++
++@pytest.mark.parametrize("shape", ["symlink", "hardlink", "world_readable", "oversized"])
++def test_unsafe_positive_record_never_reads(tmp_path: Path, shape: str) -> None:
++    database = tmp_path.resolve() / "db"
++    with storage.OwnershipStore(database).locked() as owned:
++        root = database.parent / "ownership-continuity"
++        record = root / "intent.json"
++        if shape == "symlink":
++            foreign = tmp_path.resolve() / "foreign"
++            foreign.write_bytes(b"foreign")
++            foreign.chmod(0o600)
++            record.symlink_to(foreign)
++        else:
++            record.write_bytes(b"x" * (32769 if shape == "oversized" else 1))
++            record.chmod(0o644 if shape == "world_readable" else 0o600)
++            if shape == "hardlink":
++                os.link(record, root / "unexpected-alias")
++        with pytest.raises((OSError, PermissionError, ValueError)):
++            owned.read("intent.json")
++
++
++@pytest.mark.parametrize("shape", ["malformed", "symlink", "directory"])
++def test_any_named_closure_denies_but_malformed_cannot_acknowledge(
++    tmp_path: Path, shape: str
++) -> None:
++    database = tmp_path.resolve() / "db"
++    with storage.OwnershipStore(database).locked() as owned:
++        marker = database.parent / "ownership-continuity" / "closed.json"
++        if shape == "directory":
++            marker.mkdir(mode=0o700)
++        elif shape == "symlink":
++            marker.symlink_to(tmp_path.resolve() / "missing")
++        else:
++            marker.write_bytes(b"not-json")
++            marker.chmod(0o600)
++        with pytest.raises(PermissionError, match="ownership_closed"):
++            owned.require_open()
++        with pytest.raises((OSError, PermissionError, ValueError)):
++            owned.require_fenced()
++
++
++def test_durable_fence_is_first_operation_wins(tmp_path: Path) -> None:
++    database = tmp_path.resolve() / "db"
++    first_id = UUID(int=10)
++    with storage.OwnershipStore(database).locked() as owned:
++        first = owned.fence("restore", first_id)
++    marker = database.parent / "ownership-continuity" / "closed.json"
++    before = marker.read_bytes()
++    with storage.OwnershipStore(database).locked() as owned:
++        assert owned.fence("failed_install", uuid4()) == first
++        assert owned.require_fenced().first_operation_id == str(first_id)
++    assert marker.read_bytes() == before
++
++
++def test_publication_failure_is_not_a_success_receipt(tmp_path: Path, monkeypatch) -> None:
++    database = tmp_path.resolve() / "db"
++    with storage.OwnershipStore(database).locked() as owned:
++        failure = OSError("synthetic fsync failure")
++
++        def fail_fsync(fd: int) -> None:
++            raise failure
++
++        with monkeypatch.context() as injection:
++            injection.setattr(storage.os, "fsync", fail_fsync)
++            with pytest.raises(OSError) as caught:
++                owned.fence("restore", uuid4())
++            assert caught.value is failure
++        assert owned.read("closed.json") is None
++        assert list((database.parent / "ownership-continuity").glob("*.tmp")) == []
++    with storage.OwnershipStore(database).locked() as owned:
++        owned.fence("restore", uuid4())
++        owned.require_fenced()
+
+```
+
+## tests/integration/storage/test_installation_ownership.py
+
+```diff
+--- /dev/null	2026-09-24 00:04:59
++++ tests/integration/storage/test_installation_ownership.py	2026-09-24 00:00:42
+@@ -0,0 +1,127 @@
++from __future__ import annotations
++
++from uuid import UUID
++
++import pytest
++from sqlalchemy.exc import IntegrityError
++from tuntun_core.adapters.sqlcipher.installation_ownership import (
++    close_ownership_in_tx,
++    ownership_row_in_tx,
++    require_exact_genesis_in_tx,
++    seed_genesis_in_tx,
++)
++from tuntun_core.adapters.sqlcipher.unit_of_work import UnitOfWork
++from tuntun_core.services.identity.installation_ownership import OwnershipIntent
++
++
++def fixture_intent() -> OwnershipIntent:
++    return OwnershipIntent(
++        schema_version="tuntun.installation-ownership.intent.v1",
++        installation_epoch=str(UUID(int=10)),
++        database_genesis_id=str(UUID(int=11)),
++        install_record_id=str(UUID(int=12)),
++        target_id="target:synthetic-01",
++        target_public_key_sha256="a" * 64,
++        approved_uid=501,
++        home_sha256="b" * 64,
++        home_device=1,
++        home_inode=2,
++        approval_commitment_sha256="c" * 64,
++        source_policy_sha256="d" * 64,
++        consumed_claim_sha256="e" * 64,
++        preflight_report_sha256="f" * 64,
++        candidate_manifest_sha256="1" * 64,
++    )
++
++
++def test_generic_migration_never_creates_positive_scope(migrated_database) -> None:
++    with migrated_database.engine.connect() as connection:
++        row = connection.exec_driver_sql(
++            "SELECT state,scope_json,scope_sha256 FROM installation_ownership WHERE singleton=1"
++        ).one()
++    assert tuple(row) == ("unavailable", None, None)
++
++
++def test_genesis_and_closure_share_actual_transaction_rollback(migrated_database) -> None:
++    intent = fixture_intent()
++    with UnitOfWork(migrated_database.engine) as tx:
++        seed_genesis_in_tx(tx, intent)
++        require_exact_genesis_in_tx(tx, intent)
++        tx.commit()
++    with UnitOfWork(migrated_database.engine) as tx:
++        assert close_ownership_in_tx(
++            tx,
++            state="closed_enrolled",
++            closure_id=str(UUID(int=20)),
++            household_id=str(UUID(int=21)),
++            subject_id=str(UUID(int=22)),
++        )
++        assert ownership_row_in_tx(tx)["state"] == "closed_enrolled"
++    with UnitOfWork(migrated_database.engine) as tx:
++        require_exact_genesis_in_tx(tx, intent)
++        assert ownership_row_in_tx(tx)["revision"] == 1
++
++
++def test_first_terminal_closure_preserves_original_scope_and_identity(migrated_database) -> None:
++    intent = fixture_intent()
++    original_id = str(UUID(int=30))
++    with UnitOfWork(migrated_database.engine) as tx:
++        seed_genesis_in_tx(tx, intent)
++        close_ownership_in_tx(tx, state="closed_restore", closure_id=original_id)
++        tx.commit()
++    with UnitOfWork(migrated_database.engine) as tx:
++        assert close_ownership_in_tx(tx, state="closed_failed", closure_id=str(UUID(int=31)))
++        row = ownership_row_in_tx(tx)
++        assert (row["state"], row["revision"], row["closure_id"]) == (
++            "closed_restore",
++            2,
++            original_id,
++        )
++        assert row["scope_json"] == intent.canonical().decode()
++        assert row["scope_sha256"] == intent.digest()
++        with pytest.raises(PermissionError, match="ownership_genesis_unavailable"):
++            require_exact_genesis_in_tx(tx, intent)
++
++
++@pytest.mark.parametrize(
++    "statement",
++    [
++        "DELETE FROM installation_ownership",
++        "INSERT OR REPLACE INTO installation_ownership(singleton,revision,state) "
++        "VALUES(1,0,'unavailable')",
++        "UPDATE installation_ownership SET revision=3,state='unavailable',"
++        "scope_json=NULL,scope_sha256=NULL,closure_id=NULL",
++        "UPDATE installation_ownership SET revision=3,state='eligible',closure_id=NULL",
++    ],
++)
++def test_sql_trigger_prevents_terminal_reset(migrated_database, statement: str) -> None:
++    with UnitOfWork(migrated_database.engine) as tx:
++        seed_genesis_in_tx(tx, fixture_intent())
++        close_ownership_in_tx(tx, state="closed_restore", closure_id=str(UUID(int=40)))
++        tx.commit()
++    with UnitOfWork(migrated_database.engine) as tx:
++        with pytest.raises(IntegrityError):
++            tx.exec_driver_sql(statement)
++        assert ownership_row_in_tx(tx)["state"] == "closed_restore"
++
++
++@pytest.mark.parametrize(
++    "column,value",
++    [
++        ("state", "eligible" + "x" * 100),
++        ("revision", -1),
++        ("scope_json", "x" * 8193),
++        ("scope_sha256", "g" * 64),
++        ("closure_id", str(UUID(int=0))),
++    ],
++)
++def test_strict_reader_rejects_corrupt_stored_rows(migrated_database, column, value) -> None:
++    with UnitOfWork(migrated_database.engine) as tx:
++        seed_genesis_in_tx(tx, fixture_intent())
++        tx.commit()
++    with UnitOfWork(migrated_database.engine) as tx:
++        tx.exec_driver_sql("DROP TRIGGER installation_ownership_transition")
++        tx.exec_driver_sql("PRAGMA ignore_check_constraints=ON")
++        tx.exec_driver_sql(f"UPDATE installation_ownership SET {column}=?", (value,))
++        with pytest.raises((PermissionError, ValueError)):
++            ownership_row_in_tx(tx)
+
+```
+
+## apps/core/src/tuntun_core/adapters/sqlcipher/models.py
+
+```diff
+--- .superpowers/sdd/installation-ownership-task-1-before/apps/core/src/tuntun_core/adapters/sqlcipher/models.py	2026-09-09 14:20:55
++++ apps/core/src/tuntun_core/adapters/sqlcipher/models.py	2026-09-24 00:00:23
+@@ -111,29 +111,74 @@
+         "'ephemeral','identity_buffers','admin_cache')"
+     ),
+     sa.CheckConstraint(
+         "(state='pending' AND downstream_receipt_id IS NULL "
+         "AND completed_at IS NULL) OR "
+         "(state='completed' AND downstream_receipt_id IS NOT NULL "
+         "AND completed_at IS NOT NULL)"
+     ),
+ )
+ sa.Index(
+     "ix_privacy_post_response_drain",
+     privacy_post_response_jobs.c.state,
+     privacy_post_response_jobs.c.leased_until,
+     privacy_post_response_jobs.c.created_at,
+ )
+ 
+ PRIVACY_POST_RESPONSE_TABLE_NAMES = frozenset(
+     {"privacy_post_response_jobs", "privacy_post_response_component_jobs"}
+ )
+ 
++installation_ownership = Table(
++    "installation_ownership",
++    metadata,
++    sa.Column("singleton", sa.Integer(), primary_key=True),
++    sa.Column("revision", sa.Integer(), nullable=False),
++    sa.Column("state", sa.String(32), nullable=False),
++    sa.Column("scope_json", sa.String(8192)),
++    sa.Column("scope_sha256", sa.String(64)),
++    sa.Column("closure_id", sa.String(36)),
++    sa.Column("household_id", sa.String(36)),
++    sa.Column("subject_id", sa.String(36)),
++    sa.CheckConstraint("singleton=1"),
++    sa.CheckConstraint("typeof(revision)='integer' AND revision>=0"),
++    sa.CheckConstraint(
++        "state IN ('unavailable','eligible','closed_enrolled','closed_restore','closed_failed')"
++    ),
++    sa.CheckConstraint(
++        "(scope_json IS NULL AND scope_sha256 IS NULL) OR "
++        "(typeof(scope_json)='text' AND length(CAST(scope_json AS BLOB)) BETWEEN 2 AND 8192 "
++        "AND typeof(scope_sha256)='text' AND length(scope_sha256)=64 "
++        "AND scope_sha256 NOT GLOB '*[^0-9a-f]*')"
++    ),
++    *(
++        sa.CheckConstraint(
++            f"{name} IS NULL OR (typeof({name})='text' AND length({name})=36 "
++            f"AND substr({name},9,1)='-' AND substr({name},14,1)='-' "
++            f"AND substr({name},19,1)='-' AND substr({name},24,1)='-' "
++            f"AND length(replace({name},'-',''))=32 "
++            f"AND replace({name},'-','') NOT GLOB '*[^0-9a-f]*' "
++            f"AND replace({name},'-','')<>'00000000000000000000000000000000')"
++        )
++        for name in ("closure_id", "household_id", "subject_id")
++    ),
++    sa.CheckConstraint(
++        "(state='unavailable' AND revision=0 AND scope_json IS NULL AND closure_id IS NULL "
++        "AND household_id IS NULL AND subject_id IS NULL) OR "
++        "(state='eligible' AND revision=1 AND scope_json IS NOT NULL AND closure_id IS NULL "
++        "AND household_id IS NULL AND subject_id IS NULL) OR "
++        "(state='closed_enrolled' AND revision>=1 AND closure_id IS NOT NULL "
++        "AND household_id IS NOT NULL AND subject_id IS NOT NULL) OR "
++        "(state IN ('closed_restore','closed_failed') AND revision>=1 AND closure_id IS NOT NULL "
++        "AND household_id IS NULL AND subject_id IS NULL)"
++    ),
++)
++
+ __all__ = [
+     "metadata",
+     *sorted(FOUNDATION_TABLE_NAMES),
+     *sorted(PRIVACY_POST_RESPONSE_TABLE_NAMES),
+ ]
+ 
+ # Give static analyzers a useful declaration for the dynamically exported
+ # tables without making a second table collection.
+ _application_tables: tuple[Table, ...] = tuple(metadata.sorted_tables)
+
+```
+
+## apps/core/pyproject.toml
+
+```diff
+--- .superpowers/sdd/installation-ownership-task-1-before/apps/core/pyproject.toml	2026-09-23 02:59:28
++++ apps/core/pyproject.toml	2026-09-23 23:51:31
+@@ -61,23 +61,24 @@
+ "migrations/versions/0004_authentication.py" = "tuntun_core/_migration_assets/migrations/versions/0004_authentication.py"
+ "migrations/versions/0005_memory.py" = "tuntun_core/_migration_assets/migrations/versions/0005_memory.py"
+ "migrations/versions/0006_timers.py" = "tuntun_core/_migration_assets/migrations/versions/0006_timers.py"
+ "migrations/versions/0007_privacy_post_response_jobs.py" = "tuntun_core/_migration_assets/migrations/versions/0007_privacy_post_response_jobs.py"
+ "migrations/versions/0008_prepared_mutations.py" = "tuntun_core/_migration_assets/migrations/versions/0008_prepared_mutations.py"
+ "migrations/versions/0009_lifecycle_action_results.py" = "tuntun_core/_migration_assets/migrations/versions/0009_lifecycle_action_results.py"
+ "migrations/versions/0010_production_webauthn.py" = "tuntun_core/_migration_assets/migrations/versions/0010_production_webauthn.py"
+ "migrations/versions/0011_local_presence_recovery.py" = "tuntun_core/_migration_assets/migrations/versions/0011_local_presence_recovery.py"
+ "migrations/versions/0012_managed_backups.py" = "tuntun_core/_migration_assets/migrations/versions/0012_managed_backups.py"
+ "migrations/versions/0013_restore_webauthn_challenge_compat.py" = "tuntun_core/_migration_assets/migrations/versions/0013_restore_webauthn_challenge_compat.py"
+ "migrations/versions/0014_argon2id_human_credentials.py" = "tuntun_core/_migration_assets/migrations/versions/0014_argon2id_human_credentials.py"
+ "migrations/versions/0015_owner_action_sessions.py" = "tuntun_core/_migration_assets/migrations/versions/0015_owner_action_sessions.py"
+ "migrations/versions/0016_private_beta_child_trial_consent.py" = "tuntun_core/_migration_assets/migrations/versions/0016_private_beta_child_trial_consent.py"
+ "migrations/versions/0017_failed_backup_creation.py" = "tuntun_core/_migration_assets/migrations/versions/0017_failed_backup_creation.py"
+ "migrations/versions/0018_owner_backup_page_index.py" = "tuntun_core/_migration_assets/migrations/versions/0018_owner_backup_page_index.py"
+ "migrations/versions/0019_child_memory_proposal_auth.py" = "tuntun_core/_migration_assets/migrations/versions/0019_child_memory_proposal_auth.py"
+ "migrations/versions/0020_child_memory_record_auth.py" = "tuntun_core/_migration_assets/migrations/versions/0020_child_memory_record_auth.py"
+ "migrations/versions/0021_child_memory_locators.py" = "tuntun_core/_migration_assets/migrations/versions/0021_child_memory_locators.py"
+ "migrations/versions/0022_owner_approval_evidence.py" = "tuntun_core/_migration_assets/migrations/versions/0022_owner_approval_evidence.py"
+ "migrations/versions/0023_search_status_lifecycle.py" = "tuntun_core/_migration_assets/migrations/versions/0023_search_status_lifecycle.py"
++"migrations/versions/0024_installation_ownership.py" = "tuntun_core/_migration_assets/migrations/versions/0024_installation_ownership.py"
+ "src/tuntun_core/_preflight_artifacts/native/preflight-bootstrap/main.c" = "tuntun_core/_preflight_artifacts/native/preflight-bootstrap/main.c"
+ "src/tuntun_core/_preflight_artifacts/native/preflight-spawn/preflight_spawn.c" = "tuntun_core/_preflight_artifacts/native/preflight-spawn/preflight_spawn.c"
+ "src/tuntun_core/_preflight_artifacts/security/phase1-preflight-source-policy-v1.json" = "tuntun_core/_preflight_artifacts/security/phase1-preflight-source-policy-v1.json"
+
+```
+
+## Makefile
+
+```diff
+--- .superpowers/sdd/installation-ownership-task-1-before/Makefile	2026-09-23 02:59:28
++++ Makefile	2026-09-23 23:54:39
+@@ -80,24 +80,24 @@
+ core-wheel-smoke:
+ 	@set -eu; \
+ 	base="$${TMPDIR:-/tmp}"; \
+ 	case "$$base" in /*) ;; *) exit 97 ;; esac; \
+ 	base="$$(cd "$$base" && pwd -P)"; \
+ 	while [ "$$base" != / ] && [ "$${base%/}" != "$$base" ]; do base="$${base%/}"; done; \
+ 	prefix="$${base%/}/tuntun-core-wheel."; \
+ 	smoke="$$(mktemp -d "$${prefix}XXXXXX")"; \
+ 	cleanup() { case "$$smoke" in "$$prefix"*) rm -rf -- "$$smoke" ;; *) exit 97 ;; esac; }; \
+ 	trap cleanup 0; \
+ 	export UV_CACHE_DIR="$$smoke/uv-cache"; \
+ 	uv build --package tuntun-contracts --wheel --out-dir "$$smoke/dist"; \
+ 	uv build --package tuntun-privacy-atomic --wheel --out-dir "$$smoke/dist"; \
+ 	uv build --package tuntun-core --out-dir "$$smoke/dist"; \
+ 	set -- "$$smoke"/dist/tuntun_core-*.whl; \
+ 	[ "$$#" -eq 1 ] && [ -f "$$1" ]; \
+ 	core_wheel="$$1"; \
+ 	uv venv --python 3.12 "$$smoke/venv"; \
+ 	uv pip install --resolution highest --find-links "$$smoke/dist" --python "$$smoke/venv/bin/python" "$$core_wheel"; \
+ 	mkdir -m 700 "$$smoke/private-db"; \
+-	TUNTUN_CORE_WHEEL_DB="$$smoke/private-db/identity.db" env -u PYTHONPATH "$$smoke/venv/bin/python" -c 'import importlib.util as u, json, os; from importlib.metadata import requires, version; from pathlib import Path; from uuid import UUID; assert u.find_spec("tuntun_testing") is None; from typer.testing import CliRunner; from tuntun_core.cli.main import app; import tuntun_core.cli.commands.simulate; from tuntun_core.adapters.sqlcipher import migrations as migration_module; from tuntun_core.adapters.sqlcipher.connection import open_sqlcipher; from tuntun_core.adapters.sqlcipher.crypto import RecordCipher, RecordContext; assert "tuntun-contracts==0.1.0-beta.1" in (requires("tuntun-core") or []); assert version("tuntun-contracts") == "0.1.0b1"; config_path = migration_module._migration_config_path(); assert "_migration_assets" in config_path.parts; assert (config_path.parent / "migrations" / "versions" / "0003_biometric_template_enrollment_binding.py").is_file(); assert (config_path.parent / "migrations" / "versions" / "0004_authentication.py").is_file(); assert (config_path.parent / "migrations" / "versions" / "0005_memory.py").is_file(); assert (config_path.parent / "migrations" / "versions" / "0006_timers.py").is_file(); assert (config_path.parent / "migrations" / "versions" / "0007_privacy_post_response_jobs.py").is_file(); assert (config_path.parent / "migrations" / "versions" / "0008_prepared_mutations.py").is_file(); assert (config_path.parent / "migrations" / "versions" / "0009_lifecycle_action_results.py").is_file(); assert (config_path.parent / "migrations" / "versions" / "0010_production_webauthn.py").is_file(); assert (config_path.parent / "migrations" / "versions" / "0011_local_presence_recovery.py").is_file(); assert (config_path.parent / "migrations" / "versions" / "0012_managed_backups.py").is_file(); assert (config_path.parent / "migrations" / "versions" / "0013_restore_webauthn_challenge_compat.py").is_file(); assert (config_path.parent / "migrations" / "versions" / "0014_argon2id_human_credentials.py").is_file(); assert (config_path.parent / "migrations" / "versions" / "0015_owner_action_sessions.py").is_file(); assert (config_path.parent / "migrations" / "versions" / "0016_private_beta_child_trial_consent.py").is_file(); assert (config_path.parent / "migrations" / "versions" / "0017_failed_backup_creation.py").is_file(); assert (config_path.parent / "migrations" / "versions" / "0018_owner_backup_page_index.py").is_file(); assert (config_path.parent / "migrations" / "versions" / "0019_child_memory_proposal_auth.py").is_file(); assert (config_path.parent / "migrations" / "versions" / "0020_child_memory_record_auth.py").is_file(); assert (config_path.parent / "migrations" / "versions" / "0021_child_memory_locators.py").is_file(); assert (config_path.parent / "migrations" / "versions" / "0022_owner_approval_evidence.py").is_file(); assert (config_path.parent / "migrations" / "versions" / "0023_search_status_lifecycle.py").is_file(); key = bytes(range(32)); db_path = Path(os.environ["TUNTUN_CORE_WHEEL_DB"]); migration_module.upgrade_encrypted(db_path, key, None); db = open_sqlcipher(db_path, key); assert db.execute("SELECT version_num FROM alembic_version").fetchall() == [("0023_search_status_lifecycle",)]; consent_schema = db.execute("SELECT sql FROM sqlite_master WHERE type=? AND name=?", ("table", "consent_receipts")).fetchone()[0]; assert "private_beta_child_trial" in consent_schema; assert "guardian_generation IS NOT NULL" in consent_schema; enrollment_columns = {row[1] for row in db.execute("PRAGMA table_info(enrollment_sessions)")}; template_columns = {row[1] for row in db.execute("PRAGMA table_info(biometric_templates)")}; memory_columns = {row[1] for row in db.execute("PRAGMA table_info(memory_records)")}; proposal_columns = {row[1] for row in db.execute("PRAGMA table_info(memory_proposals)")}; timer_columns = {row[1] for row in db.execute("PRAGMA table_info(timers)")}; privacy_tables = {row[0] for row in db.execute("SELECT name FROM sqlite_master WHERE type=? AND name LIKE ?", ("table", "privacy_post_response_%"))}; prepared_columns = {row[1] for row in db.execute("PRAGMA table_info(prepared_mutations)")}; lan_session_fk = {(row[2], row[3], row[4]) for row in db.execute("PRAGMA foreign_key_list(lan_admin_sessions)")}; lifecycle_tables = {row[0] for row in db.execute("SELECT name FROM sqlite_master WHERE type=?", ("table",))}; managed_backup_columns = {row[1] for row in db.execute("PRAGMA table_info(managed_backups)")}; assert "synthetic_template_id" in enrollment_columns; assert "enrollment_session_id" in template_columns; assert "content_json" in memory_columns; assert "confidence_micros" in proposal_columns; assert {"state", "claim_id", "announcement_receipt_id"} <= timer_columns; assert {"privacy_post_response_jobs", "privacy_post_response_component_jobs"} <= privacy_tables; assert {"admin_session_id", "owner_generation", "intent_commitment_hmac"} <= prepared_columns; assert ("admin_sessions", "admin_session_id", "id") in lan_session_fk; assert "lifecycle_action_results" in lifecycle_tables; assert "webauthn_credentials" in lifecycle_tables; assert "local_presence_receipts" in lifecycle_tables; assert "managed_backups" in lifecycle_tables; assert "managed_backup_profile_index" in lifecycle_tables; assert "backup_recovery_recipients" in lifecycle_tables; assert "memory_record_child_authorities" in lifecycle_tables; assert "child_memory_approval_locators" in lifecycle_tables; assert {name for name in lifecycle_tables if name.startswith("search_status_")} == {"search_status_coverage", "search_status_household", "search_status_current", "search_status_route_index"}; assert db.execute("SELECT singleton,projection_version,writer_protocol_version,state,admission_baseline,installed_route_count,installed_receipt_count FROM search_status_coverage").fetchall() == [(1, 1, 1, "incomplete", 0, None, None)]; assert db.execute("SELECT COUNT(*) FROM search_status_household").fetchone() == (0,); assert db.execute("SELECT COUNT(*) FROM search_status_current").fetchone() == (0,); assert db.execute("SELECT COUNT(*) FROM search_status_route_index").fetchone() == (0,); assert "content_indexed_at" in managed_backup_columns; db.close(); context = RecordContext(household_id=UUID(int=1), table="biometric_templates", row_id=UUID(int=2), purpose="voice-template", schema_version="1.0"); cipher = RecordCipher(bytes(range(32))); encrypted = cipher.encrypt(b"isolated-wheel-record-sentinel", context); assert cipher.decrypt(encrypted, context) == b"isolated-wheel-record-sentinel"; result = CliRunner().invoke(app, ["version"]); assert result.exit_code == 0 and result.stdout == "0.1.0-beta.1\n"; missing = CliRunner().invoke(app, ["simulate", "--scenario", "missing.yaml"]); assert missing.exit_code == 2 and missing.stdout == "" and missing.stderr == "simulation-extra-required\n"; models = CliRunner().invoke(app, ["models", "list"]); assert models.exit_code == 0; model_payload = json.loads(models.stdout); assert [entry["id"] for entry in model_payload] == ["vosk-small-en-us-0.15", "vosk-small-hi-0.22"]'; \
++	TUNTUN_CORE_WHEEL_DB="$$smoke/private-db/identity.db" env -u PYTHONPATH "$$smoke/venv/bin/python" -c 'import importlib.util as u, json, os; from importlib.metadata import requires, version; from pathlib import Path; from uuid import UUID; assert u.find_spec("tuntun_testing") is None; from typer.testing import CliRunner; from tuntun_core.cli.main import app; import tuntun_core.cli.commands.simulate; from tuntun_core.adapters.sqlcipher import migrations as migration_module; from tuntun_core.adapters.sqlcipher.connection import open_sqlcipher; from tuntun_core.adapters.sqlcipher.crypto import RecordCipher, RecordContext; assert "tuntun-contracts==0.1.0-beta.1" in (requires("tuntun-core") or []); assert version("tuntun-contracts") == "0.1.0b1"; config_path = migration_module._migration_config_path(); assert "_migration_assets" in config_path.parts; assert (config_path.parent / "migrations" / "versions" / "0003_biometric_template_enrollment_binding.py").is_file(); assert (config_path.parent / "migrations" / "versions" / "0004_authentication.py").is_file(); assert (config_path.parent / "migrations" / "versions" / "0005_memory.py").is_file(); assert (config_path.parent / "migrations" / "versions" / "0006_timers.py").is_file(); assert (config_path.parent / "migrations" / "versions" / "0007_privacy_post_response_jobs.py").is_file(); assert (config_path.parent / "migrations" / "versions" / "0008_prepared_mutations.py").is_file(); assert (config_path.parent / "migrations" / "versions" / "0009_lifecycle_action_results.py").is_file(); assert (config_path.parent / "migrations" / "versions" / "0010_production_webauthn.py").is_file(); assert (config_path.parent / "migrations" / "versions" / "0011_local_presence_recovery.py").is_file(); assert (config_path.parent / "migrations" / "versions" / "0012_managed_backups.py").is_file(); assert (config_path.parent / "migrations" / "versions" / "0013_restore_webauthn_challenge_compat.py").is_file(); assert (config_path.parent / "migrations" / "versions" / "0014_argon2id_human_credentials.py").is_file(); assert (config_path.parent / "migrations" / "versions" / "0015_owner_action_sessions.py").is_file(); assert (config_path.parent / "migrations" / "versions" / "0016_private_beta_child_trial_consent.py").is_file(); assert (config_path.parent / "migrations" / "versions" / "0017_failed_backup_creation.py").is_file(); assert (config_path.parent / "migrations" / "versions" / "0018_owner_backup_page_index.py").is_file(); assert (config_path.parent / "migrations" / "versions" / "0019_child_memory_proposal_auth.py").is_file(); assert (config_path.parent / "migrations" / "versions" / "0020_child_memory_record_auth.py").is_file(); assert (config_path.parent / "migrations" / "versions" / "0021_child_memory_locators.py").is_file(); assert (config_path.parent / "migrations" / "versions" / "0022_owner_approval_evidence.py").is_file(); assert (config_path.parent / "migrations" / "versions" / "0023_search_status_lifecycle.py").is_file(); assert (config_path.parent / "migrations" / "versions" / "0024_installation_ownership.py").is_file(); key = bytes(range(32)); db_path = Path(os.environ["TUNTUN_CORE_WHEEL_DB"]); migration_module.upgrade_encrypted(db_path, key, None); db = open_sqlcipher(db_path, key); assert db.execute("SELECT version_num FROM alembic_version").fetchall() == [("0024_installation_ownership",)]; consent_schema = db.execute("SELECT sql FROM sqlite_master WHERE type=? AND name=?", ("table", "consent_receipts")).fetchone()[0]; assert "private_beta_child_trial" in consent_schema; assert "guardian_generation IS NOT NULL" in consent_schema; enrollment_columns = {row[1] for row in db.execute("PRAGMA table_info(enrollment_sessions)")}; template_columns = {row[1] for row in db.execute("PRAGMA table_info(biometric_templates)")}; memory_columns = {row[1] for row in db.execute("PRAGMA table_info(memory_records)")}; proposal_columns = {row[1] for row in db.execute("PRAGMA table_info(memory_proposals)")}; timer_columns = {row[1] for row in db.execute("PRAGMA table_info(timers)")}; privacy_tables = {row[0] for row in db.execute("SELECT name FROM sqlite_master WHERE type=? AND name LIKE ?", ("table", "privacy_post_response_%"))}; prepared_columns = {row[1] for row in db.execute("PRAGMA table_info(prepared_mutations)")}; lan_session_fk = {(row[2], row[3], row[4]) for row in db.execute("PRAGMA foreign_key_list(lan_admin_sessions)")}; lifecycle_tables = {row[0] for row in db.execute("SELECT name FROM sqlite_master WHERE type=?", ("table",))}; managed_backup_columns = {row[1] for row in db.execute("PRAGMA table_info(managed_backups)")}; assert "synthetic_template_id" in enrollment_columns; assert "enrollment_session_id" in template_columns; assert "content_json" in memory_columns; assert "confidence_micros" in proposal_columns; assert {"state", "claim_id", "announcement_receipt_id"} <= timer_columns; assert {"privacy_post_response_jobs", "privacy_post_response_component_jobs"} <= privacy_tables; assert {"admin_session_id", "owner_generation", "intent_commitment_hmac"} <= prepared_columns; assert ("admin_sessions", "admin_session_id", "id") in lan_session_fk; assert "lifecycle_action_results" in lifecycle_tables; assert "webauthn_credentials" in lifecycle_tables; assert "local_presence_receipts" in lifecycle_tables; assert "managed_backups" in lifecycle_tables; assert "managed_backup_profile_index" in lifecycle_tables; assert "backup_recovery_recipients" in lifecycle_tables; assert "memory_record_child_authorities" in lifecycle_tables; assert "child_memory_approval_locators" in lifecycle_tables; assert {name for name in lifecycle_tables if name.startswith("search_status_")} == {"search_status_coverage", "search_status_household", "search_status_current", "search_status_route_index"}; assert db.execute("SELECT singleton,projection_version,writer_protocol_version,state,admission_baseline,installed_route_count,installed_receipt_count FROM search_status_coverage").fetchall() == [(1, 1, 1, "incomplete", 0, None, None)]; assert db.execute("SELECT COUNT(*) FROM search_status_household").fetchone() == (0,); assert db.execute("SELECT COUNT(*) FROM search_status_current").fetchone() == (0,); assert db.execute("SELECT COUNT(*) FROM search_status_route_index").fetchone() == (0,); assert "content_indexed_at" in managed_backup_columns; db.close(); context = RecordContext(household_id=UUID(int=1), table="biometric_templates", row_id=UUID(int=2), purpose="voice-template", schema_version="1.0"); cipher = RecordCipher(bytes(range(32))); encrypted = cipher.encrypt(b"isolated-wheel-record-sentinel", context); assert cipher.decrypt(encrypted, context) == b"isolated-wheel-record-sentinel"; result = CliRunner().invoke(app, ["version"]); assert result.exit_code == 0 and result.stdout == "0.1.0-beta.1\n"; missing = CliRunner().invoke(app, ["simulate", "--scenario", "missing.yaml"]); assert missing.exit_code == 2 and missing.stdout == "" and missing.stderr == "simulation-extra-required\n"; models = CliRunner().invoke(app, ["models", "list"]); assert models.exit_code == 0; model_payload = json.loads(models.stdout); assert [entry["id"] for entry in model_payload] == ["vosk-small-en-us-0.15", "vosk-small-hi-0.22"]'; \
+ 	env -u PYTHONPATH "$$smoke/venv/bin/python" -c 'from datetime import UTC, datetime; from importlib.resources import files as resource_files; from tuntun_core.resources.live_cloud_bundle import load_packaged_live_cloud_poc_resource_bundle; from tuntun_core.services.policy.action_registry import ActionRegistry; policy = resource_files("tuntun_core").joinpath("_policy_assets/default.yaml"); assert policy.is_file(); assert ActionRegistry.default().version == "phase1-v1"; bundle = load_packaged_live_cloud_poc_resource_bundle(); bundle.require_current(datetime(2026, 9, 9, tzinfo=UTC)); assert bundle.resource_sha256("provider-defaults") != "0" * 64; assert bundle.provider_defaults_path.is_file(); assert bundle.resource_sha256("offline-prompt-timer-due") != "0" * 64; assert bundle.offline_prompt_manifest.ids == ("confirm", "unavailable", "timer_due"); assert bundle.offline_prompt_manifest_path.is_file(); assert [row.model for row in bundle.price_catalog.prices] == ["gpt-5.6-sol", "gpt-transcribe", "tts-1"]; assert [entry.model_id for entry in bundle.model_registry.models] == ["vosk-small-en-us-0.15", "vosk-small-hi-0.22"]'; \
+ 	TUNTUN_CORE_WHEEL_DB="$$smoke/private-db/identity.db" env -u PYTHONPATH "$$smoke/venv/bin/python" -c 'import os; from pathlib import Path; from tuntun_core.adapters.sqlcipher.connection import open_sqlcipher; key = bytes(range(32)); db = open_sqlcipher(Path(os.environ["TUNTUN_CORE_WHEEL_DB"]), key); tables = {row[0] for row in db.execute("SELECT name FROM sqlite_master WHERE type=? AND name LIKE ?", ("table", "action_%"))}; assert {"action_proposals", "action_execution_claims", "action_receipts"} <= tables; db.close()'
+ check: lint typecheck test test-security test-contract web-test web-build verify-private-data scenario-typecheck scenario-check privacy-atomic-wheel-smoke core-wheel-smoke
+
+```
+
+## tests/integration/storage/test_migrations.py
+
+```diff
+--- .superpowers/sdd/installation-ownership-task-1-before/tests/integration/storage/test_migrations.py	2026-09-23 02:59:27
++++ tests/integration/storage/test_migrations.py	2026-09-24 00:00:43
+@@ -40,40 +40,43 @@
+     "redaction_receipts",
+     "provider_calls",
+     "provider_response_receipts",
+     "provider_prices",
+     "budget_reservations",
+     "cost_ledger",
+     "runtime_settings",
+     "reachy_core_tx_sequences",
+     "reachy_duplex_correlations",
+ }
+ EXPECTED_TRIGGERS = {"audit_receipts_no_update", "audit_receipts_no_delete"}
+ EXPECTED_HEAD_TRIGGERS = EXPECTED_TRIGGERS | {
+     "action_proposals_admin_session_binding",
+     "action_proposals_session_binding_immutable",
+     "admin_sessions_action_binding_immutable",
+     "memory_record_child_authorities_no_update",
+     "action_approval_request_evidence_no_update",
+     "action_approval_event_evidence_no_update",
+     "memory_approval_request_evidence_no_update",
+     "memory_approval_event_evidence_no_update",
++    "installation_ownership_no_delete",
++    "installation_ownership_no_reinsert",
++    "installation_ownership_transition",
+ }
+ TASK1_TABLES = {
+     "subjects",
+     "current_owner_authority",
+     "consent_receipts",
+     "guest_disclosure_challenges",
+     "guest_session_consent_receipts",
+     "enrollment_sessions",
+     "biometric_templates",
+     "subject_revocation_outbox",
+     "subject_revocation_effects",
+     "auth_credentials",
+     "authentication_challenges",
+     "authentication_grants",
+     "admin_sessions",
+     "action_proposals",
+     "action_execution_claims",
+     "action_receipts",
+     "timers",
+ }
+@@ -120,45 +123,46 @@
+     "backup_recovery_recipients",
+ }
+ SEARCH_STATUS_TABLES = {
+     "search_status_coverage",
+     "search_status_household",
+     "search_status_current",
+     "search_status_route_index",
+ }
+ EXPECTED_HEAD_TABLES = (
+     EXPECTED_TABLES
+     | TASK1_TABLES
+     | MEMORY_TABLES
+     | APPROVAL_EVIDENCE_TABLES
+     | PRIVACY_TABLES
+     | OWNER_AUTH_TABLES
+     | LIFECYCLE_TABLES
+     | WEBAUTHN_TABLES
+     | LOCAL_PRESENCE_TABLES
+     | BACKUP_TABLES
+     | SEARCH_STATUS_TABLES
++    | {"installation_ownership"}
+ )
+ MAX_QUOTE_MICROS_SGD = 1_000_000_000_000
+ 
+ assert len(EXPECTED_TABLES) == 17
+-assert len(EXPECTED_HEAD_TABLES) == 64
++assert len(EXPECTED_HEAD_TABLES) == 65
+ 
+ PRIVACY_ACK_NAMES = {
+     "reachy",
+     "stt",
+     "llm",
+     "tts",
+     "outputs",
+     "graph",
+     "ephemeral",
+     "identity_buffers",
+     "admin_cache",
+ }
+ PRIVACY_JOB_COLUMNS = {
+     "id",
+     "activation_receipt_id",
+     "authority_generation",
+     "source_code",
+     "turn_id",
+     "receipt_state",
+     "local_authority_closed",
+@@ -281,43 +285,43 @@
+ def _private_path(tmp_path: Path, name: str) -> Path:
+     root = Path(os.path.realpath(tmp_path)) / "private"
+     root.mkdir(mode=0o700, exist_ok=True)
+     root.chmod(0o700)
+     return root / name
+ 
+ 
+ def _config(path: Path, key: bytes = KEY) -> Config:
+     config = Config("apps/core/alembic.ini")
+     config.attributes["sqlcipher_path"] = path
+     config.attributes["sqlcipher_key"] = key
+     return config
+ 
+ 
+ def test_release_migration_graph_has_single_search_status_lifecycle_head(
+     tmp_path: Path,
+ ) -> None:
+     config = _config(_private_path(tmp_path, "single-head.db"))
+     script = ScriptDirectory.from_config(config)
+ 
+-    assert script.get_heads() == ["0023_search_status_lifecycle"]
+-    assert script.get_revision("0023_search_status_lifecycle").down_revision == (
+-        "0022_owner_approval_evidence"
++    assert script.get_heads() == ["0024_installation_ownership"]
++    assert script.get_revision("0024_installation_ownership").down_revision == (
++        "0023_search_status_lifecycle"
+     )
+     assert script.get_revision("0022_owner_approval_evidence").down_revision == (
+         "0021_child_memory_locators"
+     )
+     assert script.get_revision("0021_child_memory_locators").down_revision == (
+         "0020_child_memory_record_auth"
+     )
+     assert script.get_revision("0020_child_memory_record_auth").down_revision == (
+         "0019_child_memory_proposal_auth"
+     )
+     assert script.get_revision("0019_child_memory_proposal_auth").down_revision == (
+         "0018_owner_backup_page_index"
+     )
+     assert script.get_revision("0018_owner_backup_page_index").down_revision == (
+         "0017_failed_backup_creation"
+     )
+     assert script.get_revision("0017_failed_backup_creation").down_revision == (
+         "0016_private_beta_child_trial_consent"
+     )
+     assert script.get_revision("0016_private_beta_child_trial_consent").down_revision == (
+@@ -392,102 +396,102 @@
+             _insert_restore_webauthn_challenge(db, challenge_id=_owner_auth_uuid(9701))
+     finally:
+         db.close()
+ 
+     command.upgrade(config, "head")
+ 
+     db = open_sqlcipher(path, KEY)
+     try:
+         _insert_restore_webauthn_challenge(db, challenge_id=_owner_auth_uuid(9702))
+         with pytest.raises(sqlcipher3.IntegrityError):
+             _insert_restore_webauthn_challenge(
+                 db,
+                 challenge_id=_owner_auth_uuid(9703),
+                 purpose="restore_admin",
+             )
+         assert db.execute(
+             "SELECT purpose FROM webauthn_challenges WHERE id=?",
+             (_owner_auth_uuid(9702),),
+         ).fetchone() == ("restore",)
+         assert db.execute("SELECT version_num FROM alembic_version").fetchall() == [
+-            ("0023_search_status_lifecycle",)
++            ("0024_installation_ownership",)
+         ]
+     finally:
+         db.close()
+ 
+ 
+ def test_0014_argon2id_migration_preserves_legacy_verifier_rows(
+     tmp_path: Path,
+ ) -> None:
+     path = _private_path(tmp_path, "argon2-legacy-preserve.db")
+     config = _config(path)
+     command.upgrade(config, "0013_restore_webauthn_challenge_compat")
+     db = open_sqlcipher(path, KEY)
+     try:
+         _seed_0007_admin_session(db, access_mode="loopback")
+         credential_id = _owner_auth_uuid(9901)
+         _insert_auth_credential(
+             db,
+             credential_id=credential_id,
+             subject_id=_owner_auth_uuid(9102),
+             scheme="scrypt-sha256-v1",
+             salt=b"s" * 16,
+             digest=b"d" * 32,
+         )
+     finally:
+         db.close()
+ 
+-    command.upgrade(config, "head")
++    command.upgrade(config, "0023_search_status_lifecycle")
+ 
+     db = open_sqlcipher(path, KEY)
+     try:
+         assert db.execute("SELECT version_num FROM alembic_version").fetchall() == [
+             ("0023_search_status_lifecycle",)
+         ]
+         assert db.execute(
+             "SELECT verifier_scheme,verifier_salt,verifier_hmac FROM auth_credentials WHERE id=?",
+             (credential_id,),
+         ).fetchone() == ("scrypt-sha256-v1", b"s" * 16, b"d" * 32)
+     finally:
+         db.close()
+ 
+     command.downgrade(config, "0013_restore_webauthn_challenge_compat")
+ 
+     db = open_sqlcipher(path, KEY)
+     try:
+         assert db.execute("SELECT version_num FROM alembic_version").fetchall() == [
+             ("0013_restore_webauthn_challenge_compat",)
+         ]
+         assert db.execute(
+             "SELECT verifier_scheme,verifier_salt,verifier_hmac FROM auth_credentials WHERE id=?",
+             (credential_id,),
+         ).fetchone() == ("scrypt-sha256-v1", b"s" * 16, b"d" * 32)
+     finally:
+         db.close()
+ 
+ 
+ def test_0014_argon2id_downgrade_refuses_new_verifiers_fail_closed(
+     tmp_path: Path,
+ ) -> None:
+     path = _private_path(tmp_path, "argon2-downgrade-refusal.db")
+     config = _config(path)
+-    command.upgrade(config, "head")
++    command.upgrade(config, "0023_search_status_lifecycle")
+     db = open_sqlcipher(path, KEY)
+     try:
+         _seed_0007_admin_session(db, access_mode="loopback")
+         credential_id = _owner_auth_uuid(9902)
+         _insert_auth_credential(
+             db,
+             credential_id=credential_id,
+             subject_id=_owner_auth_uuid(9102),
+             scheme="argon2id-v1$m=65536,t=3,p=1",
+             salt=b"a" * 16,
+             digest=b"b" * 32,
+         )
+     finally:
+         db.close()
+ 
+     with pytest.raises(RuntimeError, match="argon2id verifier downgrade refused"):
+         command.downgrade(config, "0013_restore_webauthn_challenge_compat")
+ 
+     db = open_sqlcipher(path, KEY)
+     try:
+@@ -1761,230 +1765,248 @@
+     with pytest.raises(sqlcipher3.IntegrityError, match="append-only"):
+         db.execute("UPDATE audit_receipts SET ordinal=2")
+     with pytest.raises(sqlcipher3.IntegrityError, match="append-only"):
+         db.execute("DELETE FROM audit_receipts")
+     db.close()
+ 
+     command.downgrade(config, "base")
+     db = open_sqlcipher(path, KEY)
+     assert _non_sqlite_tables(db) == {"alembic_version"}
+     assert _triggers(db) == set()
+     assert db.execute("SELECT version_num FROM alembic_version").fetchall() == []
+     db.close()
+ 
+     command.upgrade(config, "head")
+     db = open_sqlcipher(path, KEY)
+     assert _non_sqlite_tables(db) == EXPECTED_HEAD_TABLES
+     assert _triggers(db) == EXPECTED_HEAD_TRIGGERS
+     db.close()
+ 
+ 
++def test_installation_ownership_current_head_cannot_be_downgraded(tmp_path: Path) -> None:
++    path = _private_path(tmp_path, "ownership-downgrade.db")
++    config = _config(path)
++    command.upgrade(config, "head")
++    with pytest.raises(RuntimeError, match="installation ownership downgrade forbidden"):
++        command.downgrade(config, "0023_search_status_lifecycle")
++    db = open_sqlcipher(path, KEY)
++    try:
++        assert db.execute("SELECT version_num FROM alembic_version").fetchall() == [
++            ("0024_installation_ownership",)
++        ]
++        assert db.execute("SELECT state FROM installation_ownership").fetchall() == [
++            ("unavailable",)
++        ]
++    finally:
++        db.close()
++
++
+ def test_lifecycle_migration_state_verifier_accepts_exact_main_head_and_absent_search(
+     tmp_path: Path,
+ ) -> None:
+     path = _private_path(tmp_path, "lifecycle-state.db")
+     command.upgrade(_config(path), "head")
+ 
+     assert storage_commands._verify_installed_migration_state(
+         path,
+         KEY,
+-        "0023_search_status_lifecycle",
++        "0024_installation_ownership",
+     ) == {
+-        "database_head": "0023_search_status_lifecycle",
++        "database_head": "0024_installation_ownership",
+         "search_feature": "absent",
+     }
+ 
+ 
+ def test_lifecycle_migration_state_verifier_rejects_arbitrary_main_head(
+     tmp_path: Path,
+ ) -> None:
+     path = _private_path(tmp_path, "lifecycle-main-drift.db")
+     command.upgrade(_config(path), "head")
+     db = open_sqlcipher(path, KEY)
+     db.execute("DELETE FROM alembic_version")
+     db.execute("INSERT INTO alembic_version (version_num) VALUES (?)", ("9999_backdoor",))
+     db.commit()
+     db.close()
+ 
+     with pytest.raises(storage_commands.InstallationError, match="phase1 migration graph mismatch"):
+         storage_commands._verify_installed_migration_state(
+             path,
+             KEY,
+-            "0023_search_status_lifecycle",
++            "0024_installation_ownership",
+         )
+ 
+ 
+ def test_lifecycle_migration_state_verifier_rejects_arbitrary_search_namespace(
+     tmp_path: Path,
+ ) -> None:
+     path = _private_path(tmp_path, "lifecycle-search-drift.db")
+     command.upgrade(_config(path), "head")
+     db = open_sqlcipher(path, KEY)
+     db.execute(
+         "CREATE TABLE alembic_version_experimental_search (version_num VARCHAR(64) NOT NULL)"
+     )
+     db.execute(
+         "INSERT INTO alembic_version_experimental_search (version_num) VALUES (?)",
+         ("search_9999_backdoor",),
+     )
+     db.commit()
+     db.close()
+ 
+     with pytest.raises(storage_commands.InstallationError, match="phase1 migration graph mismatch"):
+         storage_commands._verify_installed_migration_state(
+             path,
+             KEY,
+-            "0023_search_status_lifecycle",
++            "0024_installation_ownership",
+         )
+ 
+ 
+ def test_lifecycle_migration_state_verifier_rejects_search_tables_without_namespace(
+     tmp_path: Path,
+ ) -> None:
+     path = _private_path(tmp_path, "lifecycle-search-table-without-namespace.db")
+     command.upgrade(_config(path), "head")
+     db = open_sqlcipher(path, KEY)
+     db.execute("CREATE TABLE search_capabilities (id TEXT PRIMARY KEY)")
+     db.commit()
+     db.close()
+ 
+     with pytest.raises(storage_commands.InstallationError, match="phase1 migration graph mismatch"):
+         storage_commands._verify_installed_migration_state(
+             path,
+             KEY,
+-            "0023_search_status_lifecycle",
++            "0024_installation_ownership",
+         )
+ 
+ 
+ def test_lifecycle_migration_state_verifier_accepts_exact_search_namespace(
+     tmp_path: Path,
+ ) -> None:
+     path = _private_path(tmp_path, "lifecycle-search-exact.db")
+     command.upgrade(_config(path), "head")
+     db = open_sqlcipher(path, KEY)
+     db.execute(
+         "CREATE TABLE alembic_version_experimental_search (version_num VARCHAR(64) NOT NULL)"
+     )
+     db.execute(
+         "INSERT INTO alembic_version_experimental_search (version_num) VALUES (?)",
+         ("search_0001_experimental_search",),
+     )
+     db.execute("CREATE TABLE search_capabilities (id TEXT PRIMARY KEY)")
+     db.execute("CREATE TABLE experimental_search_attempts (id TEXT PRIMARY KEY)")
+     db.commit()
+     db.close()
+ 
+     assert storage_commands._verify_installed_migration_state(
+         path,
+         KEY,
+-        "0023_search_status_lifecycle",
++        "0024_installation_ownership",
+     ) == {
+-        "database_head": "0023_search_status_lifecycle",
++        "database_head": "0024_installation_ownership",
+         "search_feature": "present",
+     }
+ 
+ 
+ def test_lifecycle_migration_state_verifier_rejects_search_namespace_missing_table(
+     tmp_path: Path,
+ ) -> None:
+     path = _private_path(tmp_path, "lifecycle-search-missing-table.db")
+     command.upgrade(_config(path), "head")
+     db = open_sqlcipher(path, KEY)
+     db.execute(
+         "CREATE TABLE alembic_version_experimental_search (version_num VARCHAR(64) NOT NULL)"
+     )
+     db.execute(
+         "INSERT INTO alembic_version_experimental_search (version_num) VALUES (?)",
+         ("search_0001_experimental_search",),
+     )
+     db.execute("CREATE TABLE search_capabilities (id TEXT PRIMARY KEY)")
+     db.commit()
+     db.close()
+ 
+     with pytest.raises(storage_commands.InstallationError, match="phase1 migration graph mismatch"):
+         storage_commands._verify_installed_migration_state(
+             path,
+             KEY,
+-            "0023_search_status_lifecycle",
++            "0024_installation_ownership",
+         )
+ 
+ 
+ @pytest.mark.parametrize(
+     "extra_table",
+     (
+         "alembic_version_experimental_search_shadow",
+         "experimental_search_shadow",
+         "search_capabilities_shadow",
+     ),
+ )
+ def test_lifecycle_migration_state_verifier_rejects_unexpected_search_feature_table(
+     tmp_path: Path,
+     extra_table: str,
+ ) -> None:
+     path = _private_path(tmp_path, "lifecycle-search-extra-table.db")
+     command.upgrade(_config(path), "head")
+     db = open_sqlcipher(path, KEY)
+     db.execute(
+         "CREATE TABLE alembic_version_experimental_search (version_num VARCHAR(64) NOT NULL)"
+     )
+     db.execute(
+         "INSERT INTO alembic_version_experimental_search (version_num) VALUES (?)",
+         ("search_0001_experimental_search",),
+     )
+     db.execute("CREATE TABLE search_capabilities (id TEXT PRIMARY KEY)")
+     db.execute("CREATE TABLE experimental_search_attempts (id TEXT PRIMARY KEY)")
+     db.execute(f"CREATE TABLE {extra_table} (id TEXT PRIMARY KEY)")
+     db.commit()
+     db.close()
+ 
+     with pytest.raises(storage_commands.InstallationError, match="phase1 migration graph mismatch"):
+         storage_commands._verify_installed_migration_state(
+             path,
+             KEY,
+-            "0023_search_status_lifecycle",
++            "0024_installation_ownership",
+         )
+ 
+ 
+ def test_lifecycle_migration_state_verifier_rejects_unexpected_search_feature_view(
+     tmp_path: Path,
+ ) -> None:
+     path = _private_path(tmp_path, "lifecycle-search-extra-view.db")
+     command.upgrade(_config(path), "head")
+     db = open_sqlcipher(path, KEY)
+     db.execute(
+         "CREATE TABLE alembic_version_experimental_search (version_num VARCHAR(64) NOT NULL)"
+     )
+     db.execute(
+         "INSERT INTO alembic_version_experimental_search (version_num) VALUES (?)",
+         ("search_0001_experimental_search",),
+     )
+     db.execute("CREATE TABLE search_capabilities (id TEXT PRIMARY KEY)")
+     db.execute("CREATE TABLE experimental_search_attempts (id TEXT PRIMARY KEY)")
+     db.execute("CREATE VIEW experimental_search_shadow AS SELECT id FROM search_capabilities")
+     db.commit()
+     db.close()
+ 
+     with pytest.raises(storage_commands.InstallationError, match="phase1 migration graph mismatch"):
+         storage_commands._verify_installed_migration_state(
+             path,
+             KEY,
+-            "0023_search_status_lifecycle",
++            "0024_installation_ownership",
+         )
+ 
+ 
+ def test_revision_0001_ignores_tables_added_to_future_application_metadata(
+     tmp_path: Path,
+ ) -> None:
+     future = Table("future_phase_table", metadata, Column("id", Integer, primary_key=True))
+     try:
+         path = _private_path(tmp_path, "frozen-0001.db")
+         command.upgrade(_config(path), "0001_foundation")
+         db = open_sqlcipher(path, KEY)
+         assert _non_sqlite_tables(db) == EXPECTED_TABLES
+         db.close()
+         assert "future_phase_table" not in FOUNDATION_0001_METADATA.tables
+         assert set(FOUNDATION_0001_METADATA.tables) == FOUNDATION_TABLE_NAMES
+         assert all(
+             metadata.tables[name] is not FOUNDATION_0001_METADATA.tables[name]
+             for name in FOUNDATION_TABLE_NAMES
+         )
+     finally:
+@@ -2015,65 +2037,69 @@
+         raise RuntimeError("injected revision failure")
+ 
+     monkeypatch.setattr(MetaData, "create_all", create_then_fail)
+     with pytest.raises(RuntimeError, match="injected revision failure"):
+         command.upgrade(_config(path), "head")
+ 
+     db = open_sqlcipher(path, KEY)
+     assert _non_sqlite_tables(db) <= {"alembic_version"}
+     if "alembic_version" in _non_sqlite_tables(db):
+         assert db.execute("SELECT version_num FROM alembic_version").fetchall() == []
+     assert _triggers(db) == set()
+     db.close()
+ 
+ 
+ def test_downgrade_ddl_is_atomic_when_revision_fails(
+     tmp_path: Path,
+     monkeypatch: pytest.MonkeyPatch,
+ ) -> None:
+     path = _private_path(tmp_path, "failed-downgrade.db")
+     config = _config(path)
+-    command.upgrade(config, "head")
++    command.upgrade(config, "0023_search_status_lifecycle")
+     original_drop_all = MetaData.drop_all
+ 
+     def drop_then_fail(self: MetaData, *args: object, **kwargs: object) -> None:
+         original_drop_all(self, *args, **kwargs)  # type: ignore[arg-type]
+         raise RuntimeError("injected downgrade failure")
+ 
+     monkeypatch.setattr(MetaData, "drop_all", drop_then_fail)
+     with pytest.raises(RuntimeError, match="injected downgrade failure"):
+         command.downgrade(config, "base")
+ 
+     db = open_sqlcipher(path, KEY)
+-    assert _non_sqlite_tables(db) == EXPECTED_HEAD_TABLES
+-    assert _triggers(db) == EXPECTED_HEAD_TRIGGERS
++    assert _non_sqlite_tables(db) == EXPECTED_HEAD_TABLES - {"installation_ownership"}
++    assert _triggers(db) == EXPECTED_HEAD_TRIGGERS - {
++        "installation_ownership_no_delete",
++        "installation_ownership_no_reinsert",
++        "installation_ownership_transition",
++    }
+     assert db.execute("SELECT version_num FROM alembic_version").fetchall() == [
+         ("0023_search_status_lifecycle",)
+     ]
+     db.close()
+ 
+ 
+ def test_enrollment_template_binding_columns_are_migrated(
+     tmp_path: Path,
+ ) -> None:
+     path = _private_path(tmp_path, "biometric-template-binding.db")
+-    command.upgrade(_config(path), "head")
++    command.upgrade(_config(path), "0023_search_status_lifecycle")
+     db = open_sqlcipher(path, KEY)
+ 
+     template_columns = {
+         str(row[1]): tuple(row) for row in db.execute("PRAGMA table_info('biometric_templates')")
+     }
+     enrollment_columns = {
+         str(row[1]): tuple(row) for row in db.execute("PRAGMA table_info('enrollment_sessions')")
+     }
+     foreign_keys = {
+         (str(row[2]), str(row[3]), str(row[4]))
+         for row in db.execute("PRAGMA foreign_key_list('biometric_templates')")
+     }
+     template_indexes = {
+         str(row[1]) for row in db.execute("PRAGMA index_list('biometric_templates')")
+     }
+     enrollment_indexes = {
+         str(row[1]): tuple(row) for row in db.execute("PRAGMA index_list('enrollment_sessions')")
+     }
+     enrollment_schema = str(
+         db.execute(
+@@ -2107,41 +2133,41 @@
+         str(row[1]): tuple(row) for row in db.execute("PRAGMA table_info('enrollment_sessions')")
+     }
+     assert "enrollment_session_id" not in downgraded_template_columns
+     assert "synthetic_template_id" not in downgraded_enrollment_columns
+     assert db.execute("SELECT version_num FROM alembic_version").fetchall() == [
+         ("0002_profiles_consent_enrollment",)
+     ]
+     db.close()
+ 
+     command.upgrade(_config(path), "head")
+     db = open_sqlcipher(path, KEY)
+     reupgraded_template_columns = {
+         str(row[1]): tuple(row) for row in db.execute("PRAGMA table_info('biometric_templates')")
+     }
+     reupgraded_enrollment_columns = {
+         str(row[1]): tuple(row) for row in db.execute("PRAGMA table_info('enrollment_sessions')")
+     }
+     assert "enrollment_session_id" in reupgraded_template_columns
+     assert "synthetic_template_id" in reupgraded_enrollment_columns
+     assert db.execute("SELECT version_num FROM alembic_version").fetchall() == [
+-        ("0023_search_status_lifecycle",)
++        ("0024_installation_ownership",)
+     ]
+     db.close()
+ 
+ 
+ def test_0007_adds_content_minimized_privacy_post_response_jobs(
+     tmp_path: Path,
+ ) -> None:
+     path = _private_path(tmp_path, "privacy-post-response.db")
+     config = _config(path)
+     command.upgrade(config, "0007_privacy_post_response_jobs")
+     db = open_sqlcipher(path, KEY)
+     try:
+         assert _non_sqlite_tables(db) >= PRIVACY_TABLES
+         assert set(_table_columns(db, "privacy_post_response_jobs")) == PRIVACY_JOB_COLUMNS
+         assert set(_table_columns(db, "privacy_post_response_component_jobs")) == (
+             PRIVACY_COMPONENT_JOB_COLUMNS
+         )
+         assert _primary_key_columns(db, "privacy_post_response_jobs") == ("id",)
+         assert _primary_key_columns(db, "privacy_post_response_component_jobs") == (
+             "privacy_job_id",
+
+```
+
+## tests/integration/timers/test_timer_migration.py
+
+```diff
+--- .superpowers/sdd/installation-ownership-task-1-before/tests/integration/timers/test_timer_migration.py	2026-09-23 18:36:30
++++ tests/integration/timers/test_timer_migration.py	2026-09-23 23:54:08
+@@ -2,36 +2,36 @@
+ 
+ import os
+ from pathlib import Path
+ 
+ from tuntun_core.adapters.sqlcipher.connection import open_sqlcipher
+ from tuntun_core.adapters.sqlcipher.migrations import upgrade_encrypted
+ 
+ KEY = bytes(range(32))
+ 
+ 
+ def test_timer_schema_is_encrypted_and_constrains_transition_shapes(tmp_path: Path) -> None:
+     private = Path(os.path.realpath(tmp_path)) / "private"
+     private.mkdir(mode=0o700)
+     private.chmod(0o700)
+     path = private / "tuntun.db"
+ 
+     upgrade_encrypted(path, KEY, None)
+     database = open_sqlcipher(path, KEY)
+     try:
+         assert database.execute("SELECT version_num FROM alembic_version").fetchall() == [
+-            ("0023_search_status_lifecycle",)
++            ("0024_installation_ownership",)
+         ]
+         columns = {
+             str(row[1]): (str(row[2]), int(row[3]))
+             for row in database.execute("PRAGMA table_info(timers)")
+         }
+         assert columns["timer_id"] == ("VARCHAR(36)", 1)
+         assert columns["label_hmac_b64"] == ("VARCHAR(44)", 1)
+         assert columns["state"] == ("VARCHAR(16)", 1)
+         indexes = {
+             str(row[1]): bool(row[2]) for row in database.execute("PRAGMA index_list('timers')")
+         }
+         assert indexes["ux_timers_household_create_idempotency"] is True
+         assert "ix_timers_due_state" in indexes
+     finally:
+         database.close()
+
+```
+
+## tests/integration/deploy/test_core_macos_lifecycle.py
+
+```diff
+--- .superpowers/sdd/installation-ownership-task-1-before/tests/integration/deploy/test_core_macos_lifecycle.py	2026-09-23 02:57:36
++++ tests/integration/deploy/test_core_macos_lifecycle.py	2026-09-23 23:54:08
+@@ -657,41 +657,41 @@
+             "\n".join(
+                 (
+                     f"revision = {revision!r}",
+                     f"down_revision = {down_revision!r}",
+                     "branch_labels = None",
+                     "depends_on = None",
+                 )
+             ),
+             encoding="utf-8",
+         )
+ 
+     with pytest.raises(InstallationError, match="phase1 migration graph mismatch"):
+         storage_commands._verify_linear_migration_graph(versions)
+ 
+ 
+ def test_storage_migration_graph_accepts_packaged_current_authoritative_head() -> None:
+     root = Path(__file__).resolve().parents[3]
+ 
+     assert (
+         storage_commands._verify_linear_migration_graph(root / "apps/core/migrations/versions")
+-        == "0023_search_status_lifecycle"
++        == "0024_installation_ownership"
+     )
+ 
+ 
+ def test_storage_migration_graph_derives_newer_linear_authoritative_heads(tmp_path: Path) -> None:
+     versions = tmp_path / "versions"
+     versions.mkdir()
+     previous: str | None = None
+     for number in range(1, 13):
+         revision = f"{number:04d}_migration"
+         (versions / f"{revision}.py").write_text(
+             "\n".join(
+                 (
+                     f"revision = {revision!r}",
+                     f"down_revision = {previous!r}",
+                     "branch_labels = None",
+                     "depends_on = None",
+                 )
+             ),
+             encoding="utf-8",
+         )
+
+```
+
+## tests/unit/test_package_smoke.py
+
+```diff
+--- .superpowers/sdd/installation-ownership-task-1-before/tests/unit/test_package_smoke.py	2026-09-23 03:01:28
++++ tests/unit/test_package_smoke.py	2026-09-23 23:54:22
+@@ -91,46 +91,55 @@
+     )
+     assert (
+         'assert (config_path.parent / "migrations" / "versions" / '
+         '"0021_child_memory_locators.py").is_file()'
+     ) in makefile
+     assert (
+         force_include["migrations/versions/0022_owner_approval_evidence.py"]
+         == "tuntun_core/_migration_assets/migrations/versions/"
+         "0022_owner_approval_evidence.py"
+     )
+     assert (
+         'assert (config_path.parent / "migrations" / "versions" / '
+         '"0022_owner_approval_evidence.py").is_file()'
+     ) in makefile
+     assert (
+         force_include["migrations/versions/0023_search_status_lifecycle.py"]
+         == "tuntun_core/_migration_assets/migrations/versions/"
+         "0023_search_status_lifecycle.py"
+     )
+     assert (
++        force_include["migrations/versions/0024_installation_ownership.py"]
++        == "tuntun_core/_migration_assets/migrations/versions/"
++        "0024_installation_ownership.py"
++    )
++    assert (
+         'assert (config_path.parent / "migrations" / "versions" / '
+         '"0023_search_status_lifecycle.py").is_file()'
+     ) in makefile
+     assert (
++        'assert (config_path.parent / "migrations" / "versions" / '
++        '"0024_installation_ownership.py").is_file()'
++    ) in makefile
++    assert (
+         'assert db.execute("SELECT version_num FROM alembic_version").fetchall() '
+-        '== [("0023_search_status_lifecycle",)]'
++        '== [("0024_installation_ownership",)]'
+     ) in makefile
+     assert "private_beta_child_trial" in makefile
+     assert "guardian_generation IS NOT NULL" in makefile
+     assert '"webauthn_credentials" in lifecycle_tables' in makefile
+     assert '"child_memory_approval_locators" in lifecycle_tables' in makefile
+     assert (
+         'assert {name for name in lifecycle_tables if name.startswith("search_status_")} '
+         '== {"search_status_coverage", "search_status_household", '
+         '"search_status_current", "search_status_route_index"}'
+     ) in makefile
+     assert (
+         'assert db.execute("SELECT singleton,projection_version,writer_protocol_version,'
+         "state,admission_baseline,installed_route_count,installed_receipt_count "
+         'FROM search_status_coverage").fetchall() '
+         '== [(1, 1, 1, "incomplete", 0, None, None)]'
+     ) in makefile
+     for table in (
+         "search_status_household",
+         "search_status_current",
+         "search_status_route_index",
+
+```
+
+## tests/integration/storage/test_owner_action_sessions.py
+
+```diff
+--- .superpowers/sdd/installation-ownership-task-1-before/tests/integration/storage/test_owner_action_sessions.py	2026-09-20 19:59:20
++++ tests/integration/storage/test_owner_action_sessions.py	2026-09-24 00:04:19
+@@ -1,33 +1,34 @@
+ from __future__ import annotations
+ 
+ from dataclasses import replace
+ from pathlib import Path
+ from uuid import UUID
+ 
+ import pytest
+ from alembic import command
+ from sqlalchemy.exc import IntegrityError
+ from sqlcipher3 import dbapi2 as sqlcipher3  # type: ignore[import-untyped]
+ from tuntun_core.adapters.sqlcipher.action_repositories import action_repository_facades
+ from tuntun_core.adapters.sqlcipher.async_unit_of_work import AsyncUnitOfWorkFactory
+ from tuntun_core.adapters.sqlcipher.connection import open_sqlcipher
++from tuntun_core.adapters.sqlcipher.engine import create_sqlcipher_engine
+ 
+ from tests.integration.actions.test_action_repository import _persisted
+ from tests.integration.storage.conftest import MigratedDatabase
+ from tests.integration.storage.test_migrations import (
+     KEY,
+     _config,
+     _owner_auth_uuid,
+     _private_path,
+     _seed_0007_admin_session,
+     _seed_0008_action_proposal,
+     _seed_0008_action_receipt,
+     _seed_0008_external_claim,
+ )
+ 
+ 
+ def _seed(database: MigratedDatabase) -> None:
+     db = open_sqlcipher(database.path, database.key)
+     try:
+         _seed_0007_admin_session(db, access_mode="loopback")
+     finally:
+@@ -206,66 +207,72 @@
+     path = _private_path(tmp_path, "owner-session-preservation.db")
+     config = _config(path)
+     command.upgrade(config, "0014_argon2id_human_credentials")
+     db = open_sqlcipher(path, KEY)
+     try:
+         _seed_0007_admin_session(db, access_mode="loopback")
+         proposal_id, idempotency_key = _seed_0008_action_proposal(db, sequence=1)
+         _seed_0008_external_claim(db, sequence=1, proposal_id=proposal_id)
+         _seed_0008_action_receipt(
+             db, sequence=1, proposal_id=proposal_id, idempotency_key=idempotency_key
+         )
+         tables = ("action_proposals", "action_receipts", "action_execution_claims")
+         before = {table: db.execute(f"SELECT * FROM {table}").fetchall() for table in tables}
+         columns = [row[1] for row in db.execute("PRAGMA table_info(action_proposals)")]
+         original_schema = db.execute(
+             "SELECT sql FROM sqlite_master WHERE name='action_proposals'"
+         ).fetchone()[0]
+         db.commit()
+     finally:
+         db.close()
+-    command.upgrade(config, "head")
++    command.upgrade(config, "0023_search_status_lifecycle")
+     db = open_sqlcipher(path, KEY)
+     try:
+         assert db.execute(
+             "SELECT admin_session_id,conversation_session_id FROM action_proposals"
+         ).fetchall() == [(None, _owner_auth_uuid(9105))]
+         assert (
+             db.execute(f"SELECT {','.join(columns)} FROM action_proposals").fetchall()
+             == before["action_proposals"]
+         )
+         for table in tables[1:]:
+             assert db.execute(f"SELECT * FROM {table}").fetchall() == before[table]
+         with pytest.raises(sqlcipher3.IntegrityError):
+             db.execute("DELETE FROM sessions")
+     finally:
+         db.close()
+     command.downgrade(config, "0014_argon2id_human_credentials")
+     db = open_sqlcipher(path, KEY)
+     try:
+         for table in tables:
+             assert db.execute(f"SELECT * FROM {table}").fetchall() == before[table]
+         assert (
+             db.execute("SELECT sql FROM sqlite_master WHERE name='action_proposals'").fetchone()[0]
+             == original_schema
+         )
+         assert db.execute("PRAGMA integrity_check").fetchall() == [("ok",)]
+         assert db.execute("PRAGMA foreign_key_check").fetchall() == []
+     finally:
+         db.close()
+ 
+ 
+-def test_downgrade_refuses_admin_backed_proposals(migrated_database):
+-    values = _raw_admin_values(migrated_database)
+-    with migrated_database.engine.begin() as connection:
+-        _insert_raw(connection, values)
+-    with pytest.raises(RuntimeError, match="admin-backed action proposal downgrade refused"):
+-        command.downgrade(_config(migrated_database.path), "0014_argon2id_human_credentials")
+-    with migrated_database.engine.connect() as connection:
+-        assert connection.exec_driver_sql(
+-            "SELECT admin_session_id FROM action_proposals"
+-        ).scalar_one() == _owner_auth_uuid(9103)
+-        assert (
+-            connection.exec_driver_sql("SELECT version_num FROM alembic_version").scalar_one()
+-            == "0021_child_memory_locators"
+-        )
+-        assert connection.exec_driver_sql("PRAGMA foreign_key_check").all() == []
++def test_downgrade_refuses_admin_backed_proposals(tmp_path: Path):
++    path = _private_path(tmp_path, "owner-session-downgrade-refusal.db")
++    command.upgrade(_config(path), "0021_child_memory_locators")
++    database = MigratedDatabase(create_sqlcipher_engine(path, KEY), path, KEY)
++    try:
++        values = _raw_admin_values(database)
++        with database.engine.begin() as connection:
++            _insert_raw(connection, values)
++        with pytest.raises(RuntimeError, match="admin-backed action proposal downgrade refused"):
++            command.downgrade(_config(path), "0014_argon2id_human_credentials")
++        with database.engine.connect() as connection:
++            assert connection.exec_driver_sql(
++                "SELECT admin_session_id FROM action_proposals"
++            ).scalar_one() == _owner_auth_uuid(9103)
++            assert (
++                connection.exec_driver_sql("SELECT version_num FROM alembic_version").scalar_one()
++                == "0021_child_memory_locators"
++            )
++            assert connection.exec_driver_sql("PRAGMA foreign_key_check").all() == []
++    finally:
++        database.engine.dispose()
+
+```
+
+## tests/integration/search/test_search_status_schema.py
+
+```diff
+--- .superpowers/sdd/installation-ownership-task-1-before/tests/integration/search/test_search_status_schema.py	2026-09-24 00:03:44
++++ tests/integration/search/test_search_status_schema.py	2026-09-24 00:04:19
+@@ -1,37 +1,38 @@
+ from __future__ import annotations
+ 
+ from collections.abc import Iterator
+ from pathlib import Path
+ from uuid import UUID
+ 
+ import pytest
+ from alembic import command
+ from alembic.config import Config
+ from alembic.operations import Operations
+ from sqlcipher3 import dbapi2 as sqlcipher3  # type: ignore[import-untyped]
+ from tuntun_core.adapters.sqlcipher.connection import open_sqlcipher
+ from tuntun_core.adapters.sqlcipher.migrations import upgrade_encrypted
+ 
+ _KEY = bytes(range(32))
+ _PREVIOUS = "0022_owner_approval_evidence"
+ _HEAD = "0023_search_status_lifecycle"
++_CURRENT_HEAD = "0024_installation_ownership"
+ _NOW = "2026-09-23T09:00:00.000000Z"
+ _TABLES = (
+     "search_status_coverage",
+     "search_status_household",
+     "search_status_current",
+     "search_status_route_index",
+ )
+ _TERMINAL = ("answered", "rejected", "no_web", "interrupted", "failed")
+ _ACTIVE = ("starting", "deciding", "reserved", "first_pass", "validating", "closing")
+ _UUID_FIELDS = {
+     "search_status_household": ("household_id", "current_operation_id"),
+     "search_status_current": (
+         "household_id",
+         "operation_id",
+         "turn_id",
+         "context_session_id",
+         "reservation_id",
+         "route_authorization_id",
+         "receipt_id",
+         "decision_audit_receipt_id",
+@@ -215,120 +216,126 @@
+                     value_json='{"synthetic":"unchanged pre-migration bytes"}',
+                     version=7,
+                     updated_at=_NOW,
+                 ),
+             )
+         db.execute("CREATE INDEX fixture_search_source_version ON runtime_settings(version)")
+         for action in ("UPDATE", "DELETE"):
+             db.execute(
+                 f"CREATE TRIGGER fixture_search_source_no_{action.lower()} "
+                 f"BEFORE {action} ON runtime_settings "
+                 "BEGIN SELECT RAISE(ABORT,'fixture source must remain unchanged'); END"
+             )
+     finally:
+         db.close()
+     return path
+ 
+ 
+ @pytest.fixture(scope="module")
+ def schema_path(tmp_path_factory: pytest.TempPathFactory) -> Path:
+     path = _previous_database(tmp_path_factory.mktemp("search-status-schema"))
+-    command.upgrade(_config(path), "head")
++    command.upgrade(_config(path), _HEAD)
+     return path
+ 
+ 
+ @pytest.fixture
+ def db(schema_path: Path) -> Iterator[sqlcipher3.Connection]:
+     connection = open_sqlcipher(schema_path, _KEY)
+     try:
+         connection.execute("BEGIN")
+         yield connection
+     finally:
+         if connection.in_transaction:
+             connection.execute("ROLLBACK")
+         connection.close()
+ 
+ 
+ def test_upgrade_creates_only_incomplete_schema_and_preserves_sources(tmp_path: Path) -> None:
+     path = _previous_database(tmp_path)
+     connection = open_sqlcipher(path, _KEY)
+     try:
+         before_rows = _source_rows(connection)
+         before_schema = _schema(connection)
+         assert connection.execute("SELECT version_num FROM alembic_version").fetchone() == (
+             _PREVIOUS,
+         )
+     finally:
+         connection.close()
+     backup = path.with_name("before-search-status.db")
+     upgrade_encrypted(path, _KEY, backup)
+     connection = open_sqlcipher(path, _KEY)
+     try:
+         names = {row[1] for row in _schema(connection) if row[0] == "table"}
+         # Apply this test patch alone first: this assertion genuinely fails on
+         # missing schema while the existing migration/SQLCipher harness works.
+         assert set(_TABLES) <= names
+-        assert connection.execute("SELECT version_num FROM alembic_version").fetchone() == (_HEAD,)
++        assert connection.execute("SELECT version_num FROM alembic_version").fetchone() == (
++            _CURRENT_HEAD,
++        )
+         assert _source_rows(connection) == before_rows
+-        assert [row for row in _schema(connection) if row[2] not in _TABLES] == before_schema
++        assert [
++            row
++            for row in _schema(connection)
++            if row[2] not in _TABLES and row[2] != "installation_ownership"
++        ] == before_schema
+         assert connection.execute("SELECT * FROM search_status_coverage").fetchall() == [
+             (1, 1, 1, "incomplete", 0, None, None)
+         ]
+         for table in _TABLES[1:]:
+             assert connection.execute(f"SELECT COUNT(*) FROM {table}").fetchone() == (0,)
+     finally:
+         connection.close()
+     copied = open_sqlcipher(backup, _KEY)
+     try:
+         assert _source_rows(copied) == before_rows
+         assert _schema(copied) == before_schema
+         assert copied.execute("SELECT version_num FROM alembic_version").fetchone() == (_PREVIOUS,)
+     finally:
+         copied.close()
+ 
+ 
+ def test_downgrade_removes_only_own_schema_and_reupgrade_stays_incomplete(tmp_path: Path) -> None:
+     path = _previous_database(tmp_path)
+     connection = open_sqlcipher(path, _KEY)
+     try:
+         before_rows, before_schema = _source_rows(connection), _schema(connection)
+     finally:
+         connection.close()
+-    command.upgrade(_config(path), "head")
++    command.upgrade(_config(path), _HEAD)
+     connection = open_sqlcipher(path, _KEY)
+     try:
+         _insert(connection, "search_status_household", _household())
+         _insert(connection, "search_status_current", _current())
+         _insert(connection, "search_status_route_index", _route(legacy=True))
+     finally:
+         connection.close()
+     command.downgrade(_config(path), _PREVIOUS)
+     connection = open_sqlcipher(path, _KEY)
+     try:
+         assert _source_rows(connection) == before_rows
+         assert _schema(connection) == before_schema
+         assert connection.execute("SELECT version_num FROM alembic_version").fetchone() == (
+             _PREVIOUS,
+         )
+     finally:
+         connection.close()
+-    command.upgrade(_config(path), "head")
++    command.upgrade(_config(path), _HEAD)
+     connection = open_sqlcipher(path, _KEY)
+     try:
+         assert connection.execute("SELECT * FROM search_status_coverage").fetchall() == [
+             (1, 1, 1, "incomplete", 0, None, None)
+         ]
+         for table in _TABLES[1:]:
+             assert connection.execute(f"SELECT COUNT(*) FROM {table}").fetchone() == (0,)
+         assert _source_rows(connection) == before_rows
+     finally:
+         connection.close()
+ 
+ 
+ def test_exact_columns_nullability_unique_keys_indexes_and_foreign_keys(
+     db: sqlcipher3.Connection,
+ ) -> None:
+     columns = {
+         "search_status_coverage": (
+             ("singleton", "INTEGER", 1),
+             ("projection_version", "INTEGER", 1),
+             ("writer_protocol_version", "INTEGER", 1),
+@@ -857,54 +864,54 @@
+     assert db.execute("PRAGMA foreign_keys").fetchone() == (1,)
+     with pytest.raises(sqlcipher3.IntegrityError, match="FOREIGN KEY"):
+         _insert(db, "search_status_current", _current())
+     _insert(db, "search_status_household", _household())
+     _insert(db, "search_status_current", _current())
+     _insert(db, "search_status_route_index", _route())
+     with pytest.raises(sqlcipher3.IntegrityError, match="FOREIGN KEY"):
+         db.execute("DELETE FROM search_status_household")
+     db.execute("DELETE FROM search_status_current")
+     db.execute("DELETE FROM search_status_household")
+     assert db.execute("SELECT COUNT(*) FROM search_status_route_index").fetchone() == (1,)
+     # No fabricated runtime_settings FK or cascade from the bounded current row.
+ 
+ 
+ @pytest.mark.parametrize("direction", ("upgrade", "downgrade"))
+ def test_revision_failure_rolls_back_schema_sources_and_version(
+     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, direction: str
+ ) -> None:
+     path = _previous_database(tmp_path)
+     if direction == "downgrade":
+-        command.upgrade(_config(path), "head")
++        command.upgrade(_config(path), _HEAD)
+     connection = open_sqlcipher(path, _KEY)
+     try:
+         before_rows, before_schema = _source_rows(connection), _schema(connection)
+         before_version = connection.execute("SELECT version_num FROM alembic_version").fetchone()
+     finally:
+         connection.close()
+     method = "create_table" if direction == "upgrade" else "drop_table"
+     original = getattr(Operations, method)
+ 
+     def change_then_fail(
+         self: Operations, table_name: str, *args: object, **kwargs: object
+     ) -> object:
+         result = original(self, table_name, *args, **kwargs)
+         if table_name == "search_status_route_index":
+             raise RuntimeError("injected search status revision failure")
+         return result
+ 
+     with monkeypatch.context() as patch:
+         patch.setattr(Operations, method, change_then_fail)
+         with pytest.raises(RuntimeError, match="injected search status revision failure"):
+             if direction == "upgrade":
+-                command.upgrade(_config(path), "head")
++                command.upgrade(_config(path), _HEAD)
+             else:
+                 command.downgrade(_config(path), _PREVIOUS)
+     connection = open_sqlcipher(path, _KEY)
+     try:
+         assert _schema(connection) == before_schema
+         assert _source_rows(connection) == before_rows
+         assert connection.execute("SELECT version_num FROM alembic_version").fetchone() == (
+             before_version
+         )
+     finally:
+         connection.close()
+
+```

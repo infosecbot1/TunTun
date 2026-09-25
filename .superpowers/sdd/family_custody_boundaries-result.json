@@ -1,0 +1,7 @@
+{
+  "session_id": 49007,
+  "terminal_chunk_id": "61804e",
+  "exit_code": 0,
+  "summary": "6 passed, 2 warnings in 48.64s",
+  "observation": "Terminal output returned 2026-09-25; earlier partial output chunk b9cb40. No restart."
+}

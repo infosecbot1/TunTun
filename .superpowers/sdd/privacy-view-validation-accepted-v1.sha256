@@ -1,0 +1,10 @@
+0ebe5cadaeaf8cf606bd16ec75bd58368b03413ff2c9bc91cc4da7150bc1a0ad  apps/core/src/tuntun_core/api/operational_dtos.py
+0ca4a86317b4b3be7298dd996cc658a0bdc63edd049a00dbd8cc10f4544971fb  tests/contract/test_privacy_effect_evidence.py
+3870508f6ebf4324763cc8423ace822d33f7e8f9b494fe798def7ad241eb1efa  apps/admin/src/api/owner-console-client.ts
+6b0e2d92fa76d8001b380fd8515d300d44e2dca89348a1af51aaf2fe8477d7f6  apps/admin/src/api/privacy-evidence-validation.test.ts
+21d9e846c34d1b1de77542cde4830c063c2ece1f92c6b7241672c87b9b6695f8  docs/superpowers/specs/2026-09-21-owner-privacy-evidence-validation-design.md
+4ba2485cb4304f83de82a3e8898b47f96022113f2dafc0e22fbe97a639f594b7  docs/superpowers/plans/2026-09-21-owner-privacy-evidence-validation.md
+37d903695194e71537dc6e0748e072a6045fcaab2e5a976806d55ee2ad23015d  .superpowers/sdd/privacy-view-validation-root-final-v1.md
+6c8ca36c2c3a06eb5b01e753994e2caebe2f63453bc3961664f678675c9101e4  .superpowers/sdd/privacy-view-validation-final-review-v1.md
+bd4df2b552c3b2acebe7c5f518499dd64f4f18f209658562019456e70ac379c4  .superpowers/sdd/privacy-view-validation-task-1-review-v2.md
+5a5709883c3e7d50e669d0a9ef6b9065276eca256c350a6a6650185c388ea8b7  .superpowers/sdd/privacy-view-validation-task-2-review-v2.md

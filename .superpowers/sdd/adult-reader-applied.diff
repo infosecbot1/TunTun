@@ -1,0 +1,496 @@
+--- /private/tmp/tuntun-adult-reader.TIHTwB/original.py	2026-09-25 03:04:43
++++ tests/integration/storage/test_enrolled_face_templates.py	2026-09-25 03:05:21
+@@ -32,6 +32,7 @@
+ from tuntun_core.services.storage_time import utc_storage
+ from tuntun_core.services.transactions.identity_uow import IdentityUnitOfWork
+ 
++from tests import owner_lockout_support as lockout_support
+ from tests.identity_support import (
+     build_test_task1_accounting_factory,
+     task1_test_identity_keys,
+@@ -43,6 +44,8 @@
+ )
+ from tests.integration.storage.conftest import MigratedDatabase
+ 
++pytest_plugins = ("tests.owner_lockout_support",)
++
+ _MODEL_VERSION = "face-yunet-sface:synthetic-v1"
+ 
+ 
+@@ -200,8 +203,139 @@
+                 receipt_hmac,
+                 utc_storage(expires_at),
+                 str(enrolled.consent.id),
++            ),
++        )
++
++
++def _seed_adult_enrolled_template_rows(
++    connection,
++    signer: HmacReceiptSigner,
++    codec: SqlCipherFaceTemplateCodec,
++    *,
++    household_id: UUID,
++    now,
++    consent_expires_at,
++    count: int,
++    create_household: bool,
++) -> None:
++    if create_household:
++        connection.exec_driver_sql(
++            "INSERT INTO households(id,display_label_ciphertext,timezone,created_at) "
++            "VALUES(?,?,?,?)",
++            (str(household_id), b"household-label", "Asia/Singapore", utc_storage(now)),
++        )
++    for _index in range(count):
++        subject_id, consent_id, enrollment_id, template_id = (
++            uuid4(),
++            uuid4(),
++            uuid4(),
++            uuid4(),
++        )
++        key_id, receipt_hmac = signer.sign_fields(
++            "subject_consent_receipt",
++            _subject_consent_receipt_fields(
++                household_id=household_id,
++                subject_id=subject_id,
++                purpose=ConsentPurpose.FACE,
++                actor_id=subject_id,
++                guardian_id=None,
++                guardian_generation=None,
++                granted=True,
++                policy_version="phase1-identity-test-v1",
++                disclosure_version="phase1-biometric-disclosure-v1",
++                created_at=now,
++                expires_at=consent_expires_at,
++            ),
++        )
++        encrypted = codec.encrypt_face_template(
++            bytearray(b"small-synthetic-template"),
++            household_id=household_id,
++            template_id=template_id,
++        )
++        connection.exec_driver_sql(
++            "INSERT INTO subjects "
++            "(id,household_id,guardian_id,guardian_generation,profile_class,"
++            "encrypted_display_label,encrypted_persona_traits,current_consent_receipt_ids,"
++            "active,authority_generation,version,next_reenrollment_reminder_at,"
++            "created_at,updated_at,revoked_at) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,NULL)",
++            (
++                str(subject_id),
++                str(household_id),
++                None,
++                0,
++                "adult",
++                b"adult-label".ljust(28, b"."),
++                None,
++                _receipt_ids_blob((consent_id,)),
++                1,
++                1,
++                1,
++                None,
++                utc_storage(now),
++                utc_storage(now),
++            ),
++        )
++        connection.exec_driver_sql(
++            "INSERT INTO consent_receipts "
++            "(id,household_id,subject_id,actor_id,guardian_id,guardian_generation,"
++            "purpose,granted,policy_version,disclosure_version,commitment_key_id,"
++            "receipt_hmac,created_at,expires_at) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
++            (
++                str(consent_id),
++                str(household_id),
++                str(subject_id),
++                str(subject_id),
++                None,
++                None,
++                "face",
++                1,
++                "phase1-identity-test-v1",
++                "phase1-biometric-disclosure-v1",
++                key_id,
++                receipt_hmac,
++                utc_storage(now),
++                utc_storage(consent_expires_at),
++            ),
++        )
++        connection.exec_driver_sql(
++            "INSERT INTO enrollment_sessions "
++            "(id,subject_id,modality,state,auth_receipt_id,consent_receipt_id,"
++            "reenrollment_days,created_at,expires_at,closed_at,synthetic_template_id) "
++            "VALUES (?,?,?,?,?,?,?,?,?,?,?)",
++            (
++                str(enrollment_id),
++                str(subject_id),
++                "face",
++                "approved",
++                str(uuid4()),
++                str(consent_id),
++                180,
++                utc_storage(now),
++                utc_storage(now + timedelta(minutes=5)),
++                utc_storage(now),
++                str(template_id),
+             ),
+         )
++        connection.exec_driver_sql(
++            "INSERT INTO biometric_templates "
++            "(id,enrollment_session_id,subject_id,modality,model_version,ciphertext,nonce,"
++            "wrapped_dek,root_key_id,consent_receipt_id,created_at,expires_at,revoked_at) "
++            "VALUES (?,?,?,?,?,?,?,?,?,?,?,?,NULL)",
++            (
++                str(template_id),
++                str(enrollment_id),
++                str(subject_id),
++                "face",
++                _MODEL_VERSION,
++                encrypted.ciphertext,
++                encrypted.nonce_envelope,
++                encrypted.wrapped_dek,
++                encrypted.root_key_id,
++                str(consent_id),
++                utc_storage(now),
++                None,
++            ),
++        )
+ 
+ 
+ def _seed_adult_enrolled_templates(
+@@ -217,126 +351,46 @@
+     signer = HmacReceiptSigner(keys.receipt.root_key, key_id=keys.receipt.key_id)
+     consent_expires_at = now + timedelta(days=1)
+     with database.engine.begin() as connection:
+-        if create_household:
+-            connection.exec_driver_sql(
+-                "INSERT INTO households(id,display_label_ciphertext,timezone,created_at) "
+-                "VALUES(?,?,?,?)",
+-                (str(household_id), b"household-label", "Asia/Singapore", utc_storage(now)),
+-            )
+-        for _index in range(count):
+-            subject_id, consent_id, enrollment_id, template_id = (
+-                uuid4(),
+-                uuid4(),
+-                uuid4(),
+-                uuid4(),
+-            )
+-            key_id, receipt_hmac = signer.sign_fields(
+-                "subject_consent_receipt",
+-                _subject_consent_receipt_fields(
+-                    household_id=household_id,
+-                    subject_id=subject_id,
+-                    purpose=ConsentPurpose.FACE,
+-                    actor_id=subject_id,
+-                    guardian_id=None,
+-                    guardian_generation=None,
+-                    granted=True,
+-                    policy_version="phase1-identity-test-v1",
+-                    disclosure_version="phase1-biometric-disclosure-v1",
+-                    created_at=now,
+-                    expires_at=consent_expires_at,
+-                ),
+-            )
+-            encrypted = codec.encrypt_face_template(
+-                bytearray(b"small-synthetic-template"),
+-                household_id=household_id,
+-                template_id=template_id,
+-            )
+-            connection.exec_driver_sql(
+-                "INSERT INTO subjects "
+-                "(id,household_id,guardian_id,guardian_generation,profile_class,"
+-                "encrypted_display_label,encrypted_persona_traits,current_consent_receipt_ids,"
+-                "active,authority_generation,version,next_reenrollment_reminder_at,"
+-                "created_at,updated_at,revoked_at) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,NULL)",
+-                (
+-                    str(subject_id),
+-                    str(household_id),
+-                    None,
+-                    0,
+-                    "adult",
+-                    b"adult-label".ljust(28, b"."),
+-                    None,
+-                    _receipt_ids_blob((consent_id,)),
+-                    1,
+-                    1,
+-                    1,
+-                    None,
+-                    utc_storage(now),
+-                    utc_storage(now),
+-                ),
+-            )
+-            connection.exec_driver_sql(
+-                "INSERT INTO consent_receipts "
+-                "(id,household_id,subject_id,actor_id,guardian_id,guardian_generation,"
+-                "purpose,granted,policy_version,disclosure_version,commitment_key_id,"
+-                "receipt_hmac,created_at,expires_at) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
+-                (
+-                    str(consent_id),
+-                    str(household_id),
+-                    str(subject_id),
+-                    str(subject_id),
+-                    None,
+-                    None,
+-                    "face",
+-                    1,
+-                    "phase1-identity-test-v1",
+-                    "phase1-biometric-disclosure-v1",
+-                    key_id,
+-                    receipt_hmac,
+-                    utc_storage(now),
+-                    utc_storage(consent_expires_at),
+-                ),
+-            )
+-            connection.exec_driver_sql(
+-                "INSERT INTO enrollment_sessions "
+-                "(id,subject_id,modality,state,auth_receipt_id,consent_receipt_id,"
+-                "reenrollment_days,created_at,expires_at,closed_at,synthetic_template_id) "
+-                "VALUES (?,?,?,?,?,?,?,?,?,?,?)",
+-                (
+-                    str(enrollment_id),
+-                    str(subject_id),
+-                    "face",
+-                    "approved",
+-                    str(uuid4()),
+-                    str(consent_id),
+-                    180,
+-                    utc_storage(now),
+-                    utc_storage(now + timedelta(minutes=5)),
+-                    utc_storage(now),
+-                    str(template_id),
+-                ),
+-            )
+-            connection.exec_driver_sql(
+-                "INSERT INTO biometric_templates "
+-                "(id,enrollment_session_id,subject_id,modality,model_version,ciphertext,nonce,"
+-                "wrapped_dek,root_key_id,consent_receipt_id,created_at,expires_at,revoked_at) "
+-                "VALUES (?,?,?,?,?,?,?,?,?,?,?,?,NULL)",
+-                (
+-                    str(template_id),
+-                    str(enrollment_id),
+-                    str(subject_id),
+-                    "face",
+-                    _MODEL_VERSION,
+-                    encrypted.ciphertext,
+-                    encrypted.nonce_envelope,
+-                    encrypted.wrapped_dek,
+-                    encrypted.root_key_id,
+-                    str(consent_id),
+-                    utc_storage(now),
+-                    None,
+-                ),
+-            )
++        _seed_adult_enrolled_template_rows(
++            connection,
++            signer,
++            codec,
++            household_id=household_id,
++            now=now,
++            consent_expires_at=consent_expires_at,
++            count=count,
++            create_household=create_household,
++        )
+ 
+ 
++async def _seed_adult_enrolled_templates_owned(
++    factory: AsyncUnitOfWorkFactory,
++    keys: Task1IdentityKeyBundle,
++    codec: SqlCipherFaceTemplateCodec,
++    *,
++    household_id: UUID,
++    now,
++    count: int,
++    create_household: bool,
++) -> None:
++    signer = HmacReceiptSigner(keys.receipt.root_key, key_id=keys.receipt.key_id)
++    consent_expires_at = now + timedelta(days=1)
++
++    def seed(connection):
++        _seed_adult_enrolled_template_rows(
++            connection,
++            signer,
++            codec,
++            household_id=household_id,
++            now=now,
++            consent_expires_at=consent_expires_at,
++            count=count,
++            create_household=create_household,
++        )
++
++    await lockout_support._canonical_sql(factory, seed, commit=True)
++
++
+ @pytest.mark.asyncio
+ async def test_authorized_child_face_template_round_trips_on_real_sqlcipher(
+     migrated_database: MigratedDatabase,
+@@ -827,41 +881,46 @@
+ 
+ 
+ @pytest.mark.asyncio
++@pytest.mark.parametrize("lockout_case", ["guest_identity_base"], indirect=True)
+ async def test_reader_allows_64_and_denies_instead_of_truncating_at_65(
+-    migrated_database: MigratedDatabase,
+-    clock,
++    lockout_case,
+ ) -> None:
+-    keys = task1_test_identity_keys()
+-    household_id = uuid4()
+-    codec = SqlCipherFaceTemplateCodec(RecordCipher(b"m" * 32, root_key_id="many-test-v1"))
+-    _seed_adult_enrolled_templates(
+-        migrated_database,
+-        keys,
+-        codec,
+-        household_id=household_id,
+-        now=clock.now(),
+-        count=64,
+-        create_household=True,
+-    )
+-    factory, factory_budget_guard = build_test_task1_accounting_factory(
+-        migrated_database.engine, clock, keys
+-    )
+-    container = build_task1_identity_container(
+-        factory, clock, keys, budget_guard=factory_budget_guard
+-    )
+-    reader = build_enrolled_face_template_reader(
+-        async_uow_factory=factory,
+-        consents=container.identity_services.consents,
+-        clock=clock,
+-    )
+-    try:
++    case = lockout_case
++
++    async def exercise():
++        factory, keys, clock = case.factory, case.keys, case.clock
++        assert case.phase == "guest_identity_base"
++        assert case.custody["factory"] is factory
++        assert case.identity.identity_services is case.services
++        assert case.custody["originals"] == []
++        assert not factory._registration_closed
++        reader = build_enrolled_face_template_reader(
++            async_uow_factory=factory,
++            consents=case.services.consents,
++            clock=clock,
++        )
++        assert vars(reader)["_uow_factory"] is factory
++        assert case.custody["originals"] == []
++        assert not factory._registration_closed
++
++        household_id = uuid4()
++        codec = SqlCipherFaceTemplateCodec(RecordCipher(b"m" * 32, root_key_id="many-test-v1"))
++        await _seed_adult_enrolled_templates_owned(
++            factory,
++            keys,
++            codec,
++            household_id=household_id,
++            now=clock.now(),
++            count=64,
++            create_household=True,
++        )
+         snapshot = await reader.snapshot(
+             household_id=household_id,
+             model_version=_MODEL_VERSION,
+         )
+         assert len(snapshot.templates) == 64
+-        _seed_adult_enrolled_templates(
+-            migrated_database,
++        await _seed_adult_enrolled_templates_owned(
++            factory,
+             keys,
+             codec,
+             household_id=household_id,
+@@ -874,54 +933,62 @@
+             match="enrolled_face_templates_limit_exceeded",
+         ):
+             await reader.snapshot(household_id=household_id, model_version=_MODEL_VERSION)
+-    finally:
+-        await factory.aclose()
+ 
++    await lockout_support._canonical_await(case.factory, exercise())
+ 
++
+ @pytest.mark.asyncio
++@pytest.mark.parametrize("lockout_case", ["guest_identity_base"], indirect=True)
+ async def test_approved_adult_template_survives_enrollment_ceremony_expiry(
+-    migrated_database: MigratedDatabase,
+-    clock,
++    lockout_case,
+ ) -> None:
+-    keys = task1_test_identity_keys()
+-    household_id = uuid4()
+-    codec = SqlCipherFaceTemplateCodec(RecordCipher(b"a" * 32, root_key_id="adult-test-v1"))
+-    _seed_adult_enrolled_templates(
+-        migrated_database,
+-        keys,
+-        codec,
+-        household_id=household_id,
+-        now=clock.now(),
+-        count=1,
+-        create_household=True,
+-    )
+-    with migrated_database.engine.begin() as connection:
+-        connection.exec_driver_sql(
+-            "UPDATE enrollment_sessions SET expires_at=?",
+-            (utc_storage(clock.now() - timedelta(seconds=1)),),
++    case = lockout_case
++
++    async def exercise():
++        factory, keys, clock = case.factory, case.keys, case.clock
++        assert case.phase == "guest_identity_base"
++        assert case.custody["factory"] is factory
++        assert case.identity.identity_services is case.services
++        assert case.custody["originals"] == []
++        assert not factory._registration_closed
++        reader = build_enrolled_face_template_reader(
++            async_uow_factory=factory,
++            consents=case.services.consents,
++            clock=clock,
+         )
+-    factory, factory_budget_guard = build_test_task1_accounting_factory(
+-        migrated_database.engine, clock, keys
+-    )
+-    container = build_task1_identity_container(
+-        factory, clock, keys, budget_guard=factory_budget_guard
+-    )
+-    reader = build_enrolled_face_template_reader(
+-        async_uow_factory=factory,
+-        consents=container.identity_services.consents,
+-        clock=clock,
+-    )
+-    try:
++        assert vars(reader)["_uow_factory"] is factory
++        assert case.custody["originals"] == []
++        assert not factory._registration_closed
++
++        household_id = uuid4()
++        codec = SqlCipherFaceTemplateCodec(RecordCipher(b"a" * 32, root_key_id="adult-test-v1"))
++        await _seed_adult_enrolled_templates_owned(
++            factory,
++            keys,
++            codec,
++            household_id=household_id,
++            now=clock.now(),
++            count=1,
++            create_household=True,
++        )
++
++        def expire_ceremony(connection):
++            connection.exec_driver_sql(
++                "UPDATE enrollment_sessions SET expires_at=?",
++                (utc_storage(clock.now() - timedelta(seconds=1)),),
++            )
++
++        await lockout_support._canonical_sql(factory, expire_ceremony, commit=True)
+         snapshot = await reader.snapshot(
+             household_id=household_id,
+             model_version=_MODEL_VERSION,
+         )
+         assert len(snapshot.templates) == 1
+         assert snapshot.templates[0].template_expires_at is None
+-    finally:
+-        await factory.aclose()
+ 
++    await lockout_support._canonical_await(case.factory, exercise())
+ 
++
+ @pytest.mark.asyncio
+ async def test_revalidate_rejects_forged_snapshot_shape_before_refresh(
+     migrated_database: MigratedDatabase,

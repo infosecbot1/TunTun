@@ -1,0 +1,448 @@
+# Task4 exact pre-task diff
+Base/head: f779ee813929fdcf142d4adc681d2704c83f3a09 (no commits permitted).
+Two files; prior accepted dirty changes excluded via exact source backup. New test compared to /dev/null.
+
+--- /private/tmp/tuntun-owner-reads-before.YOpkUU/profile_consent_dtos.py	2026-09-20 11:28:25
++++ apps/core/src/tuntun_core/api/profile_consent_dtos.py	2026-09-20 11:35:31
+@@ -1,41 +1,50 @@
+ from __future__ import annotations
+ 
+-from typing import Annotated, Final, Literal
++import json
++from collections.abc import Callable, Mapping
++from typing import Annotated, Any, Final, Literal, cast
+ from uuid import UUID
+ 
+-from pydantic import AwareDatetime, Field, model_validator
++from pydantic import (
++    AwareDatetime,
++    Field,
++    TypeAdapter,
++    ValidationInfo,
++    field_validator,
++    model_validator,
++)
+ from tuntun_core.api.dtos import (
+     AcceptedOperationView,
+     BoundMutationRequest,
+     ExactLabelMutationRequest,
+     OneTimeDownloadView,
+     OwnerApiModel,
+     ProfileDeleteRequest,
+ )
+ from tuntun_core.domain.profile import ConsentPurpose, ProfileClass
+ 
+ _NO_CONTROL_CHARS_PATTERN: Final = r"^[^\x00-\x1f\x7f]+$"
+ _OPAQUE_CURSOR_PATTERN: Final = r"^[A-Za-z0-9_-]+$"
+ 
+ type ConsentDecision = Literal["granted", "revoked"]
+ type ConsentHealth = Literal["ok", "needs_attention", "unavailable"]
+ type ConsentState = Literal["granted", "revoked", "expired", "missing"]
+ type CreatableProfileClass = Literal[ProfileClass.ADULT, ProfileClass.K2, ProfileClass.N1]
+ type ProfileExportFormat = Literal["ttbk"]
+ type ProfileExportScope = Literal["whole_profile"]
+ type StatusEventKind = Literal[
+     "overview_changed",
+     "operation_state_changed",
+     "profile_created",
+     "profile_deleted",
+     "profile_export_ready",
+     "profile_updated",
+     "consent_granted",
+     "consent_revoked",
+     "approval_state_changed",
+     "budget_changed",
+     "provider_review_changed",
+     "provider_state_changed",
+ ]
+ 
+ type DisplayLabel = Annotated[
+@@ -91,88 +100,157 @@
+ 
+ 
+ class ConsentGrantRequest(BoundMutationRequest):
+     desired_consent: ConsentGrantFields
+ 
+ 
+ class ConsentRevokeRequest(BoundMutationRequest):
+     desired_consent: ConsentRevokeFields
+ 
+ 
+ class ProfileExportRequest(ExactLabelMutationRequest):
+     desired_export: ProfileExportFields
+ 
+ 
+ class OverviewView(OwnerApiModel):
+     generated_at: AwareDatetime
+     profile_count: Annotated[int, Field(ge=0, le=16)]
+     active_profile_count: Annotated[int, Field(ge=0, le=16)]
+     consent_health: ConsentHealth
+     pending_operation_count: Annotated[int, Field(ge=0, le=128)]
+ 
+     @model_validator(mode="after")
+     def active_profile_count_cannot_exceed_total(self) -> OverviewView:
+         if self.active_profile_count > self.profile_count:
+             raise ValueError("active_profile_count cannot exceed profile_count")
+         return self
+ 
+ 
+ class ProfileSummaryView(OwnerApiModel):
+     profile_id: UUID
+     profile_class: ProfileClass
+     display_label: DisplayLabel
+     active: bool
+     consent_health: ConsentHealth
+     updated_at: AwareDatetime
++
++    @model_validator(mode="before")
++    @classmethod
++    def normalize_and_validate_contract_value(
++        cls,
++        value: Any,
++        info: ValidationInfo,
++    ) -> Any:
++        normalize = cast(
++            Callable[[Any, ValidationInfo], Any],
++            super().normalize_and_validate_contract_value,
++        )
++        if not isinstance(value, Mapping) or "display_label" not in value:
++            return normalize(value, info)
++        raw_display_label = value["display_label"]
++        normalized_input = dict(value)
++        del normalized_input["display_label"]
++        normalized = normalize(normalized_input, info)
++        if not isinstance(normalized, Mapping):
++            return normalized
++        result = dict(normalized)
++        result["display_label"] = raw_display_label
++        return result
++
++    @field_validator("display_label")
++    @classmethod
++    def display_label_is_utf8_encodable(cls, value: str) -> str:
++        try:
++            value.encode("utf-8")
++        except UnicodeEncodeError as error:
++            raise ValueError("display_label must be UTF-8 encodable") from error
++        return value
+ 
+ 
+ class ProfileView(ProfileSummaryView):
+     created_at: AwareDatetime
+     revoked_at: AwareDatetime | None = None
+ 
+     @model_validator(mode="after")
+     def revoked_profiles_are_inactive(self) -> ProfileView:
+         if self.revoked_at is not None and self.active:
+             raise ValueError("revoked profiles must be inactive")
+         return self
+ 
+ 
+ class ProfileListView(OwnerApiModel):
+     profiles: Annotated[tuple[ProfileSummaryView, ...], Field(max_length=100)] = ()
+     next_cursor: OpaquePageCursor | None = None
+ 
++    @model_validator(mode="before")
++    @classmethod
++    def normalize_and_validate_contract_value(
++        cls,
++        value: Any,
++        info: ValidationInfo,
++    ) -> Any:
++        normalize = cast(
++            Callable[[Any, ValidationInfo], Any],
++            super().normalize_and_validate_contract_value,
++        )
++        if not isinstance(value, Mapping) or "profiles" not in value:
++            return normalize(value, info)
++        raw_profiles = value["profiles"]
++        normalized_input = dict(value)
++        del normalized_input["profiles"]
++        normalized = normalize(normalized_input, info)
++        if not isinstance(normalized, Mapping):
++            return normalized
++        result = dict(normalized)
++        if info.mode == "json":
++            profiles_json = json.dumps(
++                raw_profiles,
++                allow_nan=False,
++                ensure_ascii=True,
++                separators=(",", ":"),
++            )
++            profiles_field = cls.model_fields["profiles"]
++            result["profiles"] = TypeAdapter(profiles_field.rebuild_annotation()).validate_json(
++                profiles_json,
++                strict=True,
++                context=info.context,
++            )
++        else:
++            result["profiles"] = raw_profiles
++        return result
+ 
++
+ class ConsentView(OwnerApiModel):
+     purpose: ConsentPurpose
+     state: ConsentState
+     display_text: DisplayText
+     granted_at: AwareDatetime | None = None
+     expires_at: AwareDatetime | None = None
+     updated_at: AwareDatetime
+ 
+ 
+ class ConsentListView(OwnerApiModel):
+     profile_id: UUID
+     consents: Annotated[tuple[ConsentView, ...], Field(max_length=8)] = ()
+ 
+ 
+ class ConsentReceiptView(OwnerApiModel):
+     purpose: ConsentPurpose
+     decision: ConsentDecision
+     state: ConsentState
+     display_text: DisplayText
+     issued_at: AwareDatetime
+     expires_at: AwareDatetime | None = None
+ 
+     @model_validator(mode="after")
+     def receipt_state_matches_decision(self) -> ConsentReceiptView:
+         if self.decision == "granted" and self.state != "granted":
+             raise ValueError("granted consent receipt must have granted state")
+         if self.decision == "revoked" and self.state != "revoked":
+             raise ValueError("revoked consent receipt must have revoked state")
+         return self
+ 
+ 
+ class StatusEventView(OwnerApiModel):
+     event_id: UUID
+     sequence: Annotated[int, Field(ge=0)]
+     kind: StatusEventKind
+
+--- /dev/null	2026-09-20 11:37:36
++++ tests/contract/test_owner_profile_read_label_fidelity.py	2026-09-20 11:36:01
+@@ -0,0 +1,227 @@
++from __future__ import annotations
++
++from datetime import UTC, datetime
++from uuid import UUID
++
++import pytest
++from pydantic import ValidationError
++from tuntun_core.api.profile_consent_dtos import (
++    ProfileClass,
++    ProfileDeleteRequest,
++    ProfileExportRequest,
++    ProfileListView,
++    ProfileSummaryView,
++    ProfileView,
++)
++
++_DECOMPOSED_LABEL = "Cafe\u0301"
++_EXACT_LABELS = (
++    _DECOMPOSED_LABEL,
++    "  family \U0001f468\u200d\U0001f469\u200d\U0001f467  ",
++)
++_UPDATED_AT = datetime(2026, 9, 20, 2, 3, 4, tzinfo=UTC)
++_CREATED_AT = datetime(2026, 9, 19, 1, 2, 3, tzinfo=UTC)
++
++
++def _summary_mapping(label: object) -> dict[str, object]:
++    return {
++        "profile_id": UUID(int=1),
++        "profile_class": ProfileClass.ADULT,
++        "display_label": label,
++        "active": True,
++        "consent_health": "unavailable",
++        "updated_at": _UPDATED_AT,
++    }
++
++
++def _summary_json(label: str) -> str:
++    return (
++        '{"profile_id":"00000000-0000-0000-0000-000000000001",'
++        '"profile_class":"adult","display_label":"'
++        + label
++        + '","active":true,"consent_health":"unavailable",'
++        '"updated_at":"2026-09-20T02:03:04Z"}'
++    )
++
++
++def _detail_mapping(label: object) -> dict[str, object]:
++    return {
++        **_summary_mapping(label),
++        "created_at": _CREATED_AT,
++        "revoked_at": None,
++    }
++
++
++def _detail_json(label: str) -> str:
++    return _summary_json(label)[:-1] + ',"created_at":"2026-09-19T01:02:03Z"}'
++
++
++@pytest.mark.parametrize("label", _EXACT_LABELS)
++@pytest.mark.parametrize("model_type", (ProfileSummaryView, ProfileView))
++def test_profile_read_constructors_preserve_exact_labels(
++    label: str,
++    model_type: type[ProfileSummaryView],
++) -> None:
++    payload = _detail_mapping(label) if model_type is ProfileView else _summary_mapping(label)
++
++    result = model_type(**payload)
++
++    assert result.display_label == label
++
++
++@pytest.mark.parametrize("label", _EXACT_LABELS)
++@pytest.mark.parametrize(
++    ("model_type", "python_payload", "json_payload"),
++    (
++        (ProfileSummaryView, _summary_mapping, _summary_json),
++        (ProfileView, _detail_mapping, _detail_json),
++    ),
++)
++def test_profile_read_validation_and_roundtrip_preserve_exact_labels(
++    label: str,
++    model_type: type[ProfileSummaryView],
++    python_payload: object,
++    json_payload: object,
++) -> None:
++    assert callable(python_payload)
++    assert callable(json_payload)
++    from_python = model_type.model_validate(python_payload(label), strict=True)
++    from_json = model_type.model_validate_json(json_payload(label), strict=True)
++
++    assert from_python.display_label == label
++    assert from_json.display_label == label
++    assert model_type.model_validate(from_python.model_dump(), strict=True).display_label == label
++    json_roundtrip = model_type.model_validate_json(from_json.model_dump_json(), strict=True)
++    assert json_roundtrip.display_label == label
++
++
++@pytest.mark.parametrize("label", _EXACT_LABELS)
++def test_profile_list_preserves_raw_nested_mappings_and_prebuilt_models(label: str) -> None:
++    raw_python = ProfileListView.model_validate(
++        {"profiles": (_summary_mapping(label),), "next_cursor": None},
++        strict=True,
++    )
++    raw_json = ProfileListView.model_validate_json(
++        '{"profiles":[' + _summary_json(label) + '],"next_cursor":null}',
++        strict=True,
++    )
++    prebuilt_summary = ProfileSummaryView.model_validate(_summary_mapping(label), strict=True)
++    prebuilt = ProfileListView(profiles=(prebuilt_summary,), next_cursor=None)
++
++    for result in (raw_python, raw_json, prebuilt):
++        assert result.profiles[0].display_label == label
++        assert (
++            ProfileListView.model_validate(result.model_dump(), strict=True)
++            .profiles[0]
++            .display_label
++            == label
++        )
++        assert (
++            ProfileListView.model_validate_json(result.model_dump_json(), strict=True)
++            .profiles[0]
++            .display_label
++            == label
++        )
++
++
++def test_exact_profile_read_label_can_be_reused_for_export_and_delete() -> None:
++    profile = ProfileView.model_validate(_detail_mapping(_DECOMPOSED_LABEL), strict=True)
++    export_request = ProfileExportRequest(
++        idempotency_key=UUID(int=2),
++        step_up_grant_id=None,
++        exact_label=profile.display_label,
++        desired_export={"format": "ttbk", "scope": "whole_profile"},
++    )
++    delete_request = ProfileDeleteRequest(
++        idempotency_key=UUID(int=3),
++        step_up_grant_id=UUID(int=4),
++        exact_label=profile.display_label,
++    )
++
++    assert export_request.exact_label == _DECOMPOSED_LABEL
++    assert delete_request.exact_label == _DECOMPOSED_LABEL
++
++
++@pytest.mark.parametrize(
++    "invalid_label",
++    (42, "", "line\nbreak", "delete\x7f", "x" * 129, "\ud800"),
++)
++def test_profile_read_label_still_rejects_invalid_values(invalid_label: object) -> None:
++    with pytest.raises(ValidationError):
++        ProfileSummaryView.model_validate(_summary_mapping(invalid_label), strict=True)
++
++
++def test_profile_read_json_still_rejects_invalid_utf8() -> None:
++    invalid_utf8 = _summary_json("valid").encode("utf-8").replace(b"valid", b"\xff")
++
++    with pytest.raises(ValidationError):
++        ProfileSummaryView.model_validate_json(invalid_utf8, strict=True)
++
++
++@pytest.mark.parametrize(
++    "profiles",
++    (
++        ({**_summary_mapping("valid"), "unexpected": True},),
++        ({**_summary_mapping("valid"), "active": "true"},),
++        ({**_summary_mapping("valid"), "display_label": "bad\x00label"},),
++        ("not-a-profile",),
++    ),
++)
++def test_profile_list_still_rejects_malformed_nested_values(
++    profiles: tuple[object, ...],
++) -> None:
++    with pytest.raises(ValidationError):
++        ProfileListView.model_validate(
++            {"profiles": profiles, "next_cursor": None},
++            strict=True,
++        )
++
++
++@pytest.mark.parametrize(
++    "nested_json",
++    (
++        _summary_json("valid")[:-1] + ',"unexpected":true}',
++        _summary_json("valid").replace('"active":true', '"active":"true"'),
++        _summary_json(r"bad\u0000label"),
++        '"not-a-profile"',
++    ),
++)
++def test_profile_list_json_still_rejects_malformed_nested_values(nested_json: str) -> None:
++    with pytest.raises(ValidationError):
++        ProfileListView.model_validate_json(
++            '{"profiles":[' + nested_json + '],"next_cursor":null}',
++            strict=True,
++        )
++
++
++def test_profile_read_models_still_forbid_extra_fields() -> None:
++    with pytest.raises(ValidationError):
++        ProfileSummaryView.model_validate(
++            {**_summary_mapping("valid"), "unexpected": True},
++            strict=True,
++        )
++    with pytest.raises(ValidationError):
++        ProfileListView.model_validate(
++            {"profiles": (), "next_cursor": None, "unexpected": True},
++            strict=True,
++        )
++
++
++def test_profile_read_label_json_schema_is_unchanged() -> None:
++    summary_schema = ProfileSummaryView.model_json_schema()
++    detail_schema = ProfileView.model_json_schema()
++    list_schema = ProfileListView.model_json_schema()
++    expected_label_schema = {
++        "maxLength": 128,
++        "minLength": 1,
++        "pattern": r"^[^\x00-\x1f\x7f]+$",
++        "type": "string",
++    }
++
++    assert summary_schema["$defs"]["DisplayLabel"] == expected_label_schema
++    assert detail_schema["$defs"]["DisplayLabel"] == expected_label_schema
++    assert list_schema["$defs"]["DisplayLabel"] == expected_label_schema
++    assert list_schema["properties"]["profiles"]["maxItems"] == 100
++    assert summary_schema["additionalProperties"] is False
++    assert detail_schema["additionalProperties"] is False
++    assert list_schema["additionalProperties"] is False

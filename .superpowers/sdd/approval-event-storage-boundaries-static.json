@@ -1,0 +1,24 @@
+{
+  "initial_ast": {
+    "chunk_id": "42e589",
+    "wall_time_seconds": 0.519141708,
+    "exit_code": 1,
+    "original_token_count": 66,
+    "output": "Traceback (most recent call last):\n  File \"/private/tmp/tuntun-event-storage-opening.4EtHjf/verify-boundaries.py\", line 50, in <module>\n    assert dump(node) == dump(new[name]), name\n           ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^\nAssertionError: _accepted_event_stage\n"
+  },
+  "initial_ast_note": "Verifier normalized the helper AST in place before unchanged-neighbor comparison; corrected to deepcopy. No implementation source change needed.",
+  "final_ast": {
+    "chunk_id": "0fe546",
+    "wall_time_seconds": 0.359044,
+    "exit_code": 0,
+    "original_token_count": 36,
+    "output": "PASS:5 exact normalized original bodies/matrices;9asserts;5raises;21other tests and 36 existing helpers/tests unchanged; no new helpers/imports\n"
+  },
+  "ruff": {
+    "chunk_id": "d93714",
+    "wall_time_seconds": 5.382111417,
+    "exit_code": 0,
+    "original_token_count": 48,
+    "output": "1 file reformatted\nAll checks passed!\n1 file already formatted\nd2a20f544575cba011159a508661182fd05164bc164cc9ecfbed37f5113cdfbc  tests/integration/storage/test_owner_approval_event_storage.py\n"
+  }
+}

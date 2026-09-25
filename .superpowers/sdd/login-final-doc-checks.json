@@ -1,0 +1,23 @@
+{
+  "sha": {
+    "chunk_id": "c056a6",
+    "wall_time_seconds": 0.5834455,
+    "exit_code": 0,
+    "original_token_count": 445,
+    "output": "a4a94bc2c1b6afd308f4d0ccdaf13ef4d93771faa0a8f1b63d9824d6d36646a4  apps/core/src/tuntun_core/services/auth/owner_lockout_records.py\n015511da3eaa4f01ce15349dda740ad5ce61107747a4417cd8e176376cfbb83e  apps/core/src/tuntun_core/services/auth/owner_lockout_ports.py\n73451e62727a1f782cbe8686198aa55ed3f445969acdc8637bd5f0bba1003806  apps/core/src/tuntun_core/services/auth/owner_lockout_challenge.py\n02cf25802d2277d3f8d64d4f2a8ee4b167c4c1508c688f14c41412240bc73b15  apps/core/src/tuntun_core/services/auth/owner_lockout_login.py\nf9ded24839a426685ce5390146b93881bc0b79119390bbf46cc6f603b236ea25  apps/core/src/tuntun_core/services/auth/owner_passkeys.py\nb671d6cb44379b0a0c8fa101a69b8b1658265a6a8d31c41bb0a2b9d30fcdc193  apps/core/src/tuntun_core/adapters/sqlcipher/owner_lockout_repositories.py\n1acdd6b21c7a7b78ad4f8e2357abff7185917f4a5f966164740564458bdd14b5  tests/owner_lockout_support.py\n64c87b04a387519867641142388ed5d260bc815ff88623e16b04c30cd6c58dfa  tests/unit/auth/test_owner_lockout_login_evidence.py\n66eb8dc52d5d231c815d7bcdece882b913a4154f37c9df2844a2ebdc1ba14afa  tests/integration/storage/test_owner_lockout_candidate_connected.py\na0a8c8769fd0ba7455502163c8d2bbc30954040d36823758b10587298b74d15b  tests/integration/storage/test_owner_lockout_login.py\n556618b0e739fbdeb955a86c3150a5a544105ada509bbdac874469c2a8d81fb1  tests/integration/storage/test_owner_lockout_login_negatives.py\n308f2c1f7914c0c4d533f547953f4d1bf6268f51da2326f84c7f034bafd7e409  tests/integration/storage/test_owner_lockout_login_boundaries.py\n1b68349a12943d187d1ef189a127be384dbcab3c5bf06eeab331c5aba4187264  tests/integration/storage/test_owner_lockout_login_retention.py\nb57763fcbe52202266d958009a218bebcd2f1a26885914f576dda3e9745daafa  tests/integration/storage/test_owner_lockout_login_unmatched.py\n"
+  },
+  "diff": {
+    "chunk_id": "f5ead8",
+    "wall_time_seconds": 1.046491792,
+    "exit_code": 0,
+    "original_token_count": 0,
+    "output": ""
+  },
+  "disk": {
+    "chunk_id": "038da5",
+    "wall_time_seconds": 0.2264715,
+    "exit_code": 0,
+    "original_token_count": 63,
+    "output": "Filesystem      Size    Used   Avail Capacity iused ifree %iused  Mounted on\n/dev/disk3s5   926Gi   844Gi    17Gi    98%     17M  182M    9%   /System/Volumes/Data\n/dev/disk3s5   926Gi   844Gi    17Gi    98%     17M  182M    9%   /System/Volumes/Data\n"
+  }
+}

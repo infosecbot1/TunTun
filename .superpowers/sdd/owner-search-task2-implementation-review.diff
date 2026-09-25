@@ -1,0 +1,1001 @@
+# Task2 new-file review packet
+
+All four paths absent at Search baseline; HEAD f779ee8 remains unchanged. Full before-relative new-file diffs follow.
+
+--- /dev/null
++++ apps/core/src/tuntun_core/services/owner_search.py
+@@ -0,0 +1,300 @@
++from __future__ import annotations
++
++import re
++import unicodedata
++from dataclasses import dataclass
++from typing import Final, Literal
++from uuid import UUID
++
++from pydantic import TypeAdapter
++from tuntun_core.api.lifecycle_dtos import BackupConfirmationLabel
++from tuntun_core.api.owner_admin_dtos import (
++    OwnerConsoleRouteId,
++    OwnerSearchFilter,
++    OwnerSearchResultView,
++    OwnerSearchView,
++)
++from tuntun_core.api.profile_consent_dtos import DisplayLabel
++
++CANONICAL_OWNER_SEARCH_ROUTE_LABELS: Final[tuple[tuple[OwnerConsoleRouteId, str, str], ...]] = (
++    ("home", "Home", "होम"),
++    ("family", "Family + memory", "परिवार और स्मृति"),
++    ("approvals", "Approvals", "अनुमोदन"),
++    ("people-identity", "People & identity", "लोग और पहचान"),
++    ("memory", "Memory", "स्मृति"),
++    ("ai-budget", "AI & budget", "एआई और बजट"),
++    ("reachy-offline", "Reachy & offline", "रीची और ऑफलाइन"),
++    ("privacy", "Privacy", "गोपनीयता"),
++    ("privacy-access", "Privacy & access", "गोपनीयता और पहुंच"),
++    ("backups", "Backups", "बैकअप"),
++    ("audit", "Audit", "ऑडिट"),
++    ("system", "System", "सिस्टम"),
++)
++
++_ROUTE_IDS: Final = frozenset(route_id for route_id, _, _ in CANONICAL_OWNER_SEARCH_ROUTE_LABELS)
++_DISPLAY_LABEL: Final[TypeAdapter[str]] = TypeAdapter(DisplayLabel)
++_BACKUP_LABEL: Final[TypeAdapter[str]] = TypeAdapter(BackupConfirmationLabel)
++_BACKUP_HANDLE = re.compile(r"^backh_v1_[A-Z2-7]{72}$", re.ASCII)
++
++
++def _exact_text(value: object, field_name: str, *, maximum: int = 256) -> str:
++    if type(value) is not str:
++        raise TypeError(f"{field_name} must be an exact string")
++    text = value
++    if not 1 <= len(text) <= maximum or any(
++        ord(character) < 32 or ord(character) == 127 for character in text
++    ):
++        raise ValueError(f"{field_name} is invalid")
++    return text
++
++
++@dataclass(frozen=True, slots=True)
++class OwnerSearchRouteLabel:
++    route_id: OwnerConsoleRouteId
++    english_label: str
++    hindi_label: str
++
++    def __post_init__(self) -> None:
++        if type(self.route_id) is not str:
++            raise TypeError("owner search route id must be an exact string")
++        if self.route_id not in _ROUTE_IDS:
++            raise ValueError("owner search route id is invalid")
++        _exact_text(self.english_label, "owner search English route label")
++        _exact_text(self.hindi_label, "owner search Hindi route label")
++
++
++@dataclass(frozen=True, slots=True)
++class OwnerSearchProviderLabel:
++    provider: Literal["openai", "qwen"]
++    label: str
++
++    def __post_init__(self) -> None:
++        if type(self.provider) is not str:
++            raise TypeError("owner search provider must be an exact string")
++        if self.provider not in {"openai", "qwen"}:
++            raise ValueError("owner search provider is invalid")
++        _exact_text(self.label, "owner search provider label")
++
++
++@dataclass(frozen=True, slots=True)
++class OwnerSearchCatalog:
++    routes: tuple[OwnerSearchRouteLabel, ...]
++    providers: tuple[OwnerSearchProviderLabel, ...]
++
++    def __post_init__(self) -> None:
++        if type(self.routes) is not tuple or any(
++            type(route) is not OwnerSearchRouteLabel for route in self.routes
++        ):
++            raise TypeError("owner search routes must be an exact route-label tuple")
++        if type(self.providers) is not tuple or any(
++            type(provider) is not OwnerSearchProviderLabel for provider in self.providers
++        ):
++            raise TypeError("owner search providers must be an exact provider-label tuple")
++        expected_routes = tuple(
++            OwnerSearchRouteLabel(route_id, english, hindi)
++            for route_id, english, hindi in CANONICAL_OWNER_SEARCH_ROUTE_LABELS
++        )
++        if self.routes != expected_routes:
++            raise ValueError("owner search routes must match the canonical catalog")
++        expected_provider_sets = (
++            (OwnerSearchProviderLabel("openai", "OpenAI"),),
++            (
++                OwnerSearchProviderLabel("openai", "OpenAI"),
++                OwnerSearchProviderLabel("qwen", "Qwen"),
++            ),
++        )
++        if self.providers not in expected_provider_sets:
++            raise ValueError("owner search providers must match the canonical catalog")
++
++
++@dataclass(frozen=True, slots=True)
++class OwnerSearchProfileLabel:
++    profile_id: UUID
++    label: str
++
++    def __post_init__(self) -> None:
++        if type(self.profile_id) is not UUID:
++            raise TypeError("owner search profile id must be an exact UUID")
++        if type(self.label) is not str:
++            raise TypeError("owner search profile label must be an exact string")
++        _DISPLAY_LABEL.validate_python(self.label, strict=True)
++
++
++@dataclass(frozen=True, slots=True)
++class OwnerSearchBackupLabel:
++    backup_id: UUID
++    backup_handle: str
++    label: str
++
++    def __post_init__(self) -> None:
++        if type(self.backup_id) is not UUID:
++            raise TypeError("owner search backup id must be an exact UUID")
++        if type(self.backup_handle) is not str:
++            raise TypeError("owner search backup handle must be an exact string")
++        if _BACKUP_HANDLE.fullmatch(self.backup_handle) is None:
++            raise ValueError("owner search backup handle is invalid")
++        if type(self.label) is not str:
++            raise TypeError("owner search backup label must be an exact string")
++        _BACKUP_LABEL.validate_python(self.label, strict=True)
++
++
++def project_owner_search(
++    filters: OwnerSearchFilter,
++    catalog: OwnerSearchCatalog,
++    profiles: tuple[OwnerSearchProfileLabel, ...],
++    backups: tuple[OwnerSearchBackupLabel, ...],
++) -> OwnerSearchView:
++    if type(filters) is not OwnerSearchFilter:
++        raise TypeError("owner search filters must have the exact public type")
++    validated_filters = OwnerSearchFilter.model_validate(
++        filters.model_dump(mode="python"),
++        strict=True,
++    )
++    if type(catalog) is not OwnerSearchCatalog:
++        raise TypeError("owner search catalog must have the exact type")
++    if type(profiles) is not tuple or any(
++        type(profile) is not OwnerSearchProfileLabel for profile in profiles
++    ):
++        raise TypeError("owner search profiles must be an exact profile-label tuple")
++    if type(backups) is not tuple or any(
++        type(backup) is not OwnerSearchBackupLabel for backup in backups
++    ):
++        raise TypeError("owner search backups must be an exact backup-label tuple")
++    if len(profiles) > 16 or len({profile.profile_id for profile in profiles}) != len(profiles):
++        raise ValueError("owner search profile corpus is invalid")
++    if len(backups) > 256 or len({backup.backup_id for backup in backups}) != len(backups):
++        raise ValueError("owner search backup corpus is invalid")
++
++    normalized_query = _normalized(validated_filters.query)
++    if not normalized_query:
++        return OwnerSearchView(query=validated_filters.query, results=(), truncated=False)
++
++    candidates: list[_OwnerSearchCandidate] = []
++    for route in catalog.routes:
++        route_id = str(route.route_id)
++        terms = (
++            route.english_label,
++            route.hindi_label,
++            route_id,
++            route_id.replace("-", " "),
++        )
++        tier = min(_match_tier(normalized_query, _normalized(term)) for term in terms)
++        if tier < 3:
++            candidates.append(
++                _OwnerSearchCandidate(
++                    tier=tier,
++                    source_priority=0,
++                    normalized_label=_normalized(route.english_label),
++                    logical_identity=route_id,
++                    result_id=f"route:{route_id}",
++                    kind="route",
++                    label=route.english_label,
++                    target_route=route.route_id,
++                )
++            )
++    for profile in profiles:
++        tier = _match_tier(normalized_query, _normalized(profile.label))
++        if tier < 3:
++            candidates.append(
++                _OwnerSearchCandidate(
++                    tier=tier,
++                    source_priority=1,
++                    normalized_label=_normalized(profile.label),
++                    logical_identity=str(profile.profile_id),
++                    result_id=f"owner_record:profile:{profile.profile_id}",
++                    kind="owner_record",
++                    label=profile.label,
++                    target_route="people-identity",
++                )
++            )
++    for provider in catalog.providers:
++        tier = _match_tier(normalized_query, _normalized(provider.label))
++        if tier < 3:
++            candidates.append(
++                _OwnerSearchCandidate(
++                    tier=tier,
++                    source_priority=2,
++                    normalized_label=_normalized(provider.label),
++                    logical_identity=provider.provider,
++                    result_id=f"owner_record:provider:{provider.provider}",
++                    kind="owner_record",
++                    label=provider.label,
++                    target_route="ai-budget",
++                )
++            )
++    for backup in backups:
++        tier = _match_tier(normalized_query, _normalized(backup.label))
++        if tier < 3:
++            candidates.append(
++                _OwnerSearchCandidate(
++                    tier=tier,
++                    source_priority=3,
++                    normalized_label=_normalized(backup.label),
++                    logical_identity=str(backup.backup_id),
++                    result_id=f"owner_record:backup:{backup.backup_handle}",
++                    kind="owner_record",
++                    label=backup.label,
++                    target_route="backups",
++                )
++            )
++
++    unique_candidates: dict[tuple[int, str], _OwnerSearchCandidate] = {}
++    for candidate in candidates:
++        unique_candidates.setdefault(
++            (candidate.source_priority, candidate.logical_identity),
++            candidate,
++        )
++    eligible = sorted(
++        unique_candidates.values(),
++        key=lambda candidate: (
++            candidate.tier,
++            candidate.source_priority,
++            candidate.normalized_label,
++            candidate.logical_identity,
++        ),
++    )[: validated_filters.limit + 1]
++    results = tuple(candidate.to_result() for candidate in eligible[: validated_filters.limit])
++    return OwnerSearchView(
++        query=validated_filters.query,
++        results=results,
++        truncated=len(eligible) > validated_filters.limit,
++    )
++
++
++def _normalized(value: str) -> str:
++    return " ".join(unicodedata.normalize("NFC", value).split()).casefold()
++
++
++def _match_tier(query: str, term: str) -> int:
++    if term == query:
++        return 0
++    if term.startswith(query) or any(token.startswith(query) for token in term.split()):
++        return 1
++    if query in term:
++        return 2
++    return 3
++
++
++@dataclass(frozen=True, slots=True)
++class _OwnerSearchCandidate:
++    tier: int
++    source_priority: int
++    normalized_label: str
++    logical_identity: str
++    result_id: str
++    kind: Literal["owner_record", "route"]
++    label: str
++    target_route: OwnerConsoleRouteId
++
++    def to_result(self) -> OwnerSearchResultView:
++        validated = OwnerSearchResultView.model_validate(
++            {
++                "result_id": self.result_id,
++                "kind": self.kind,
++                "label": self.label,
++                "target_route": self.target_route,
++                "description": None,
++            },
++            strict=True,
++        )
++        return validated.model_copy(update={"label": self.label})
+
+--- /dev/null
++++ apps/core/src/tuntun_core/bootstrap/owner_search_catalog.py
+@@ -0,0 +1,34 @@
++from __future__ import annotations
++
++from typing import Final
++
++from tuntun_core.services.owner_search import (
++    CANONICAL_OWNER_SEARCH_ROUTE_LABELS,
++    OwnerSearchCatalog,
++    OwnerSearchProviderLabel,
++    OwnerSearchRouteLabel,
++)
++from tuntun_core.services.providers.defaults import ProviderDefaultsDocumentV1
++
++_PHASE1_ROUTES: Final = tuple(
++    OwnerSearchRouteLabel(route_id, english_label, hindi_label)
++    for route_id, english_label, hindi_label in CANONICAL_OWNER_SEARCH_ROUTE_LABELS
++)
++
++
++def build_owner_search_catalog(
++    provider_defaults: ProviderDefaultsDocumentV1,
++) -> OwnerSearchCatalog:
++    if type(provider_defaults) is not ProviderDefaultsDocumentV1:
++        raise TypeError("owner search provider defaults must have the exact type")
++    validated = ProviderDefaultsDocumentV1.model_validate(
++        provider_defaults.model_dump(mode="python"),
++        strict=True,
++    )
++    providers = [OwnerSearchProviderLabel("openai", "OpenAI")]
++    if validated.providers.qwen is not None:
++        providers.append(OwnerSearchProviderLabel("qwen", "Qwen"))
++    return OwnerSearchCatalog(
++        routes=_PHASE1_ROUTES,
++        providers=tuple(providers),
++    )
+
+--- /dev/null
++++ tests/unit/api/test_owner_search_projection.py
+@@ -0,0 +1,487 @@
++from __future__ import annotations
++
++import inspect
++from dataclasses import FrozenInstanceError, fields, replace
++from typing import cast
++from uuid import UUID
++
++import pytest
++from tuntun_core.api.owner_admin_dtos import (
++    OwnerSearchFilter,
++    OwnerSearchResultView,
++    OwnerSearchView,
++)
++from tuntun_core.services.owner_search import (
++    OwnerSearchBackupLabel,
++    OwnerSearchCatalog,
++    OwnerSearchProfileLabel,
++    OwnerSearchProviderLabel,
++    OwnerSearchRouteLabel,
++    project_owner_search,
++)
++
++BACKUP_HANDLE = "backh_v1_J4X2Q7M5N3K6R2VTW7C5P2H6Y4D3S7LAF2N6U4R7K3M5Q2ZEV5B3X7J2T6P4D5NWQ3L7C2RY"
++
++
++def _routes() -> tuple[OwnerSearchRouteLabel, ...]:
++    return (
++        OwnerSearchRouteLabel("home", "Home", "होम"),
++        OwnerSearchRouteLabel("family", "Family + memory", "परिवार और स्मृति"),
++        OwnerSearchRouteLabel("approvals", "Approvals", "अनुमोदन"),
++        OwnerSearchRouteLabel("people-identity", "People & identity", "लोग और पहचान"),
++        OwnerSearchRouteLabel("memory", "Memory", "स्मृति"),
++        OwnerSearchRouteLabel("ai-budget", "AI & budget", "एआई और बजट"),
++        OwnerSearchRouteLabel("reachy-offline", "Reachy & offline", "रीची और ऑफलाइन"),
++        OwnerSearchRouteLabel("privacy", "Privacy", "गोपनीयता"),
++        OwnerSearchRouteLabel("privacy-access", "Privacy & access", "गोपनीयता और पहुंच"),
++        OwnerSearchRouteLabel("backups", "Backups", "बैकअप"),
++        OwnerSearchRouteLabel("audit", "Audit", "ऑडिट"),
++        OwnerSearchRouteLabel("system", "System", "सिस्टम"),
++    )
++
++
++def _catalog(*, include_qwen: bool = True) -> OwnerSearchCatalog:
++    providers = (OwnerSearchProviderLabel("openai", "OpenAI"),)
++    if include_qwen:
++        providers = (*providers, OwnerSearchProviderLabel("qwen", "Qwen"))
++    return OwnerSearchCatalog(routes=_routes(), providers=providers)
++
++
++def _profile(identifier: int, label: str) -> OwnerSearchProfileLabel:
++    return OwnerSearchProfileLabel(UUID(int=identifier), label)
++
++
++def _backup(
++    identifier: int,
++    label: str,
++    *,
++    handle: str = BACKUP_HANDLE,
++) -> OwnerSearchBackupLabel:
++    return OwnerSearchBackupLabel(UUID(int=identifier), handle, label)
++
++
++def _result(
++    result_id: str,
++    kind: str,
++    label: str,
++    target_route: str,
++) -> OwnerSearchResultView:
++    validated = OwnerSearchResultView.model_validate(
++        {
++            "result_id": result_id,
++            "kind": kind,
++            "label": label,
++            "target_route": target_route,
++            "description": None,
++        },
++        strict=True,
++    )
++    return validated.model_copy(update={"label": label})
++
++
++def _view(
++    query: str,
++    *results: OwnerSearchResultView,
++    truncated: bool = False,
++) -> OwnerSearchView:
++    return OwnerSearchView(query=query, results=results, truncated=truncated)
++
++
++def _project(
++    query: str,
++    *,
++    limit: int = 8,
++    catalog: OwnerSearchCatalog | None = None,
++    profiles: tuple[OwnerSearchProfileLabel, ...] = (),
++    backups: tuple[OwnerSearchBackupLabel, ...] = (),
++) -> OwnerSearchView:
++    return project_owner_search(
++        OwnerSearchFilter(query=query, limit=limit),
++        catalog or _catalog(),
++        profiles,
++        backups,
++    )
++
++
++@pytest.mark.parametrize(
++    "query",
++    (
++        "Privacy & access",
++        "गोपनीयता और पहुंच",
++        "privacy-access",
++        "privacy access",
++    ),
++)
++def test_english_hindi_and_route_id_terms_map_to_one_route_result(query: str) -> None:
++    assert _project(query) == _view(
++        query,
++        _result("route:privacy-access", "route", "Privacy & access", "privacy-access"),
++    )
++
++
++def test_nfc_casefold_and_unicode_whitespace_match_without_rewriting_label() -> None:
++    original_label = "Shalini e\u0301 🌻"
++    query = "\u2003SHALINI\u00a0É\u2009"
++    profile = _profile(11, original_label)
++
++    observed = _project(query, profiles=(profile,))
++
++    assert observed == _view(
++        query,
++        _result(
++            f"owner_record:profile:{profile.profile_id}",
++            "owner_record",
++            original_label,
++            "people-identity",
++        ),
++    )
++    assert observed.results[0].label == "Shalini e\u0301 🌻"
++    assert observed.results[0].label != "Shalini é 🌻"
++
++
++def test_exact_prefix_token_prefix_and_substring_match_tiers_are_ordered() -> None:
++    exact = _profile(21, "mem")
++    token_prefix = _profile(22, "Family memory")
++    substring = _backup(31, "backup-commemorative-copy")
++
++    assert _project(
++        "mem",
++        profiles=(token_prefix, exact),
++        backups=(substring,),
++    ) == _view(
++        "mem",
++        _result(
++            f"owner_record:profile:{exact.profile_id}",
++            "owner_record",
++            "mem",
++            "people-identity",
++        ),
++        _result("route:family", "route", "Family + memory", "family"),
++        _result("route:memory", "route", "Memory", "memory"),
++        _result(
++            f"owner_record:profile:{token_prefix.profile_id}",
++            "owner_record",
++            "Family memory",
++            "people-identity",
++        ),
++        _result(
++            f"owner_record:backup:{BACKUP_HANDLE}",
++            "owner_record",
++            "backup-commemorative-copy",
++            "backups",
++        ),
++    )
++
++
++def test_unknown_term_and_normalized_empty_query_return_empty_without_truncation() -> None:
++    profile = _profile(41, "Household adult")
++    backup = _backup(42, "backup-nightly-confirmation")
++    populated_four_source_corpus = {
++        "catalog": _catalog(),
++        "profiles": (profile,),
++        "backups": (backup,),
++    }
++
++    assert _project("zzzz-no-owner-result", **populated_four_source_corpus) == _view(
++        "zzzz-no-owner-result"
++    )
++
++    whitespace_only = "\u2003\u00a0\u202f"
++    assert _project(whitespace_only, **populated_four_source_corpus) == _view(whitespace_only)
++
++
++def test_nonmatching_candidates_do_not_contribute_to_limit_or_truncated() -> None:
++    match = _profile(51, "Needle")
++    nonmatches = tuple(
++        _backup(
++            60 + index,
++            f"backup-unrelated-confirmation-{index}",
++            handle=BACKUP_HANDLE[:-1] + chr(65 + index),
++        )
++        for index in range(4)
++    )
++
++    assert _project(
++        "Needle",
++        limit=1,
++        profiles=(match,),
++        backups=nonmatches,
++    ) == _view(
++        "Needle",
++        _result(
++            f"owner_record:profile:{match.profile_id}",
++            "owner_record",
++            "Needle",
++            "people-identity",
++        ),
++        truncated=False,
++    )
++
++
++def test_source_label_identity_order_and_duplicate_label_preservation_are_exact() -> None:
++    first = _profile(71, "Home")
++    second = _profile(72, "Home")
++    home_backup = _backup(73, "backup-Home")
++
++    assert _project(
++        "Home",
++        profiles=(second, first),
++        backups=(home_backup,),
++    ) == _view(
++        "Home",
++        _result("route:home", "route", "Home", "home"),
++        _result(
++            f"owner_record:profile:{first.profile_id}",
++            "owner_record",
++            "Home",
++            "people-identity",
++        ),
++        _result(
++            f"owner_record:profile:{second.profile_id}",
++            "owner_record",
++            "Home",
++            "people-identity",
++        ),
++        _result(
++            f"owner_record:backup:{BACKUP_HANDLE}",
++            "owner_record",
++            "backup-Home",
++            "backups",
++        ),
++    )
++
++    openai_profile = _profile(74, "OpenAI")
++    openai_backup = _backup(75, "backup-OpenAI")
++    assert _project(
++        "OpenAI",
++        profiles=(openai_profile,),
++        backups=(openai_backup,),
++    ) == _view(
++        "OpenAI",
++        _result(
++            f"owner_record:profile:{openai_profile.profile_id}",
++            "owner_record",
++            "OpenAI",
++            "people-identity",
++        ),
++        _result("owner_record:provider:openai", "owner_record", "OpenAI", "ai-budget"),
++        _result(
++            f"owner_record:backup:{BACKUP_HANDLE}",
++            "owner_record",
++            "backup-OpenAI",
++            "backups",
++        ),
++    )
++
++
++@pytest.mark.parametrize("limit", (1, 8, 20))
++def test_limits_one_eight_twenty_and_truncated_use_complete_authorized_corpus(
++    limit: int,
++) -> None:
++    profiles = tuple(_profile(100 + index, f"Needle profile {index:02d}") for index in range(16))
++    backups = tuple(
++        _backup(
++            200 + index,
++            f"backup-needle-{index:02d}",
++            handle=BACKUP_HANDLE[:-1] + chr(65 + index),
++        )
++        for index in range(8)
++    )
++    full_results = tuple(
++        _result(
++            f"owner_record:profile:{profile.profile_id}",
++            "owner_record",
++            profile.label,
++            "people-identity",
++        )
++        for profile in profiles
++    ) + tuple(
++        _result(
++            f"owner_record:backup:{backup.backup_handle}",
++            "owner_record",
++            backup.label,
++            "backups",
++        )
++        for backup in backups
++    )
++
++    observed = _project(
++        "Needle",
++        limit=limit,
++        profiles=tuple(reversed(profiles)),
++        backups=tuple(reversed(backups)),
++    )
++
++    assert observed == _view("Needle", *full_results[:limit], truncated=True)
++
++
++def test_provider_membership_is_openai_plus_optional_qwen_only() -> None:
++    assert _project("OpenAI", catalog=_catalog(include_qwen=False)) == _view(
++        "OpenAI",
++        _result("owner_record:provider:openai", "owner_record", "OpenAI", "ai-budget"),
++    )
++    assert _project("Qwen", catalog=_catalog(include_qwen=False)) == _view("Qwen")
++    assert _project("Qwen", catalog=_catalog(include_qwen=True)) == _view(
++        "Qwen",
++        _result("owner_record:provider:qwen", "owner_record", "Qwen", "ai-budget"),
++    )
++
++
++def test_result_ids_targets_and_null_descriptions_are_exact() -> None:
++    profile = _profile(301, "AI")
++    backup = _backup(302, "backup-AI")
++
++    observed = _project("AI", profiles=(profile,), backups=(backup,))
++
++    assert observed == _view(
++        "AI",
++        _result(
++            f"owner_record:profile:{profile.profile_id}",
++            "owner_record",
++            "AI",
++            "people-identity",
++        ),
++        _result("route:ai-budget", "route", "AI & budget", "ai-budget"),
++        _result("owner_record:provider:openai", "owner_record", "OpenAI", "ai-budget"),
++        _result(
++            f"owner_record:backup:{BACKUP_HANDLE}",
++            "owner_record",
++            "backup-AI",
++            "backups",
++        ),
++    )
++    assert tuple(result.description for result in observed.results) == (None, None, None, None)
++    assert str(backup.backup_id) not in observed.results[3].result_id
++    assert observed.results[3].result_id == f"owner_record:backup:{BACKUP_HANDLE}"
++    assert len(observed.results[3].result_id) == 101
++
++
++def test_duplicate_logical_identity_or_invalid_catalog_fails_closed() -> None:
++    profile = _profile(401, "Owner alpha")
++    duplicate_profile = _profile(401, "Owner beta")
++    backup = _backup(
++        402,
++        "backup-Owner-alpha",
++        handle=BACKUP_HANDLE[:-1] + "A",
++    )
++    duplicate_backup = _backup(
++        402,
++        "backup-Owner-beta",
++        handle=BACKUP_HANDLE[:-1] + "B",
++    )
++
++    with pytest.raises(ValueError):
++        _project("Owner", profiles=(profile, duplicate_profile))
++    with pytest.raises(ValueError):
++        _project("Owner", backups=(backup, duplicate_backup))
++    with pytest.raises(ValueError):
++        OwnerSearchCatalog(
++            routes=tuple(reversed(_routes())),
++            providers=(OwnerSearchProviderLabel("openai", "OpenAI"),),
++        )
++    with pytest.raises(ValueError):
++        OwnerSearchCatalog(
++            routes=_routes(),
++            providers=(
++                OwnerSearchProviderLabel("openai", "OpenAI"),
++                OwnerSearchProviderLabel("openai", "OpenAI"),
++            ),
++        )
++
++    routes = _routes()
++    with pytest.raises(ValueError):
++        OwnerSearchCatalog(
++            routes=(replace(routes[0], english_label="Start"), *routes[1:]),
++            providers=(OwnerSearchProviderLabel("openai", "OpenAI"),),
++        )
++    with pytest.raises(ValueError):
++        OwnerSearchCatalog(
++            routes=(replace(routes[0], hindi_label="आरंभ"), *routes[1:]),
++            providers=(OwnerSearchProviderLabel("openai", "OpenAI"),),
++        )
++    with pytest.raises(ValueError):
++        OwnerSearchCatalog(
++            routes=routes,
++            providers=(OwnerSearchProviderLabel("openai", "Open AI"),),
++        )
++    with pytest.raises(ValueError):
++        OwnerSearchCatalog(
++            routes=routes,
++            providers=(
++                OwnerSearchProviderLabel("openai", "OpenAI"),
++                OwnerSearchProviderLabel("qwen", "QWEN"),
++            ),
++        )
++
++
++def test_projection_interface_has_no_body_summary_provenance_or_device_input() -> None:
++    assert tuple(inspect.signature(project_owner_search).parameters) == (
++        "filters",
++        "catalog",
++        "profiles",
++        "backups",
++    )
++    assert tuple(field.name for field in fields(OwnerSearchRouteLabel)) == (
++        "route_id",
++        "english_label",
++        "hindi_label",
++    )
++    assert tuple(field.name for field in fields(OwnerSearchProviderLabel)) == (
++        "provider",
++        "label",
++    )
++    assert tuple(field.name for field in fields(OwnerSearchCatalog)) == ("routes", "providers")
++    assert tuple(field.name for field in fields(OwnerSearchProfileLabel)) == (
++        "profile_id",
++        "label",
++    )
++    assert tuple(field.name for field in fields(OwnerSearchBackupLabel)) == (
++        "backup_id",
++        "backup_handle",
++        "label",
++    )
++    forbidden = {"body", "summary", "provenance", "device", "devices"}
++    all_record_fields = {
++        field.name
++        for record in (
++            OwnerSearchRouteLabel,
++            OwnerSearchProviderLabel,
++            OwnerSearchCatalog,
++            OwnerSearchProfileLabel,
++            OwnerSearchBackupLabel,
++        )
++        for field in fields(record)
++    }
++    assert forbidden.isdisjoint(all_record_fields)
++
++    route = _routes()[0]
++    assert not hasattr(route, "__dict__")
++    with pytest.raises(FrozenInstanceError):
++        route.english_label = "Changed"
++
++    filters = OwnerSearchFilter(query="Owner", limit=8)
++    with pytest.raises(TypeError):
++        project_owner_search(filters, _catalog(), cast(tuple[OwnerSearchProfileLabel, ...], []), ())
++    with pytest.raises(TypeError):
++        OwnerSearchProfileLabel(cast(UUID, "not-a-uuid"), "Owner")
++    with pytest.raises(TypeError):
++        OwnerSearchProfileLabel(UUID(int=501), cast(str, b"Owner"))
++    with pytest.raises(TypeError):
++        OwnerSearchRouteLabel(cast(str, b"home"), "Home", "होम")
++    with pytest.raises(TypeError):
++        OwnerSearchBackupLabel(UUID(int=502), cast(str, b"backh_v1_invalid"), "backup-Owner")
++    with pytest.raises(TypeError):
++        OwnerSearchCatalog(
++            routes=cast(tuple[OwnerSearchRouteLabel, ...], list(_routes())),
++            providers=(OwnerSearchProviderLabel("openai", "OpenAI"),),
++        )
++    with pytest.raises(TypeError):
++        project_owner_search(cast(OwnerSearchFilter, object()), _catalog(), (), ())
++    with pytest.raises(TypeError):
++        project_owner_search(
++            filters,
++            _catalog(),
++            (),
++            (),
++            devices=(),
++        )
+
+--- /dev/null
++++ tests/contract/test_owner_search_catalog.py
+@@ -0,0 +1,161 @@
++from __future__ import annotations
++
++from pathlib import Path
++from typing import cast
++
++import pytest
++from tuntun_core.bootstrap.owner_search_catalog import build_owner_search_catalog
++from tuntun_core.services.owner_search import (
++    OwnerSearchCatalog,
++    OwnerSearchProviderLabel,
++    OwnerSearchRouteLabel,
++)
++from tuntun_core.services.providers.defaults import ProviderDefaultsDocumentV1
++
++PROJECT_ROOT = Path(__file__).resolve().parents[2]
++ROUTES = (
++    ("home", "route.home", "Home", "होम"),
++    ("family", "route.family", "Family + memory", "परिवार और स्मृति"),
++    ("approvals", "route.approvals", "Approvals", "अनुमोदन"),
++    ("people-identity", "route.peopleIdentity", "People & identity", "लोग और पहचान"),
++    ("memory", "route.memory", "Memory", "स्मृति"),
++    ("ai-budget", "route.aiBudget", "AI & budget", "एआई और बजट"),
++    ("reachy-offline", "route.reachyOffline", "Reachy & offline", "रीची और ऑफलाइन"),
++    ("privacy", "route.privacy", "Privacy", "गोपनीयता"),
++    ("privacy-access", "route.privacyAccess", "Privacy & access", "गोपनीयता और पहुंच"),
++    ("backups", "route.backups", "Backups", "बैकअप"),
++    ("audit", "route.audit", "Audit", "ऑडिट"),
++    ("system", "route.system", "System", "सिस्टम"),
++)
++
++
++def _provider_defaults_payload(*, qwen_enabled: bool | None) -> dict[str, object]:
++    providers: dict[str, object] = {
++        "openai": {
++            "sdk_retries": 0,
++            "telemetry_enabled": False,
++            "dedicated_project_required": True,
++            "provider_hard_limit": {
++                "currency": "USD",
++                "interval": "provider_month",
++                "maximum_threshold_micros_usd": 100_000_000,
++                "enforcement_status": "enforcing",
++                "runtime_admin_key_forbidden": True,
++            },
++        },
++        "qwen": None,
++    }
++    if qwen_enabled is not None:
++        providers["qwen"] = {
++            "enabled": qwen_enabled,
++            "live_shadow": False,
++            "region": "ap-southeast-1",
++            "endpoint_authority_receipt_id": None,
++            "sdk_retries": 0,
++            "runtime_models": ("qwen3.7-plus",),
++            "benchmark_only_models": ("qwen3.7-max",),
++            "maximum_sensitivity": "household",
++        }
++    return {
++        "schema_version": "tuntun.provider-defaults.v1",
++        "budget": {
++            "timezone": "Asia/Singapore",
++            "soft_limit_micros_sgd": 100_000_000,
++            "hard_limit_micros_sgd": 150_000_000,
++            "reservation_expiry_seconds": 900,
++        },
++        "providers": providers,
++    }
++
++
++def _provider_defaults(*, qwen_enabled: bool | None) -> ProviderDefaultsDocumentV1:
++    return ProviderDefaultsDocumentV1.model_validate(
++        _provider_defaults_payload(qwen_enabled=qwen_enabled),
++        strict=True,
++    )
++
++
++def test_catalog_has_all_twelve_routes_in_exact_server_order_with_exact_labels() -> None:
++    catalog = build_owner_search_catalog(_provider_defaults(qwen_enabled=None))
++
++    assert type(catalog) is OwnerSearchCatalog
++    assert catalog.routes == tuple(
++        OwnerSearchRouteLabel(route_id, english, hindi)
++        for route_id, _label_key, english, hindi in ROUTES
++    )
++    assert tuple(route.route_id for route in catalog.routes) == tuple(row[0] for row in ROUTES)
++    assert len(catalog.routes) == len(set(route.route_id for route in catalog.routes)) == 12
++
++
++def test_i18n_has_each_exact_english_and_hindi_route_entry_once_per_locale() -> None:
++    source = (PROJECT_ROOT / "apps/admin/src/i18n.ts").read_text(encoding="utf-8")
++    english_source = source.split("const englishMessages = {", 1)[1].split(
++        "} as const;\n\nexport type MessageKey",
++        1,
++    )[0]
++    hindi_source = source.split(
++        "const hindiMessages: Record<MessageKey, string> = {",
++        1,
++    )[1].split("\n};\n\nexport const messages", 1)[0]
++
++    for _route_id, label_key, english, hindi in ROUTES:
++        assert english_source.count(f'  "{label_key}": "{english}",') == 1
++        assert hindi_source.count(f'  "{label_key}": "{hindi}",') == 1
++
++
++def test_app_registers_each_exact_route_id_and_label_key_pair_once() -> None:
++    source = (PROJECT_ROOT / "apps/admin/src/app.tsx").read_text(encoding="utf-8")
++    route_source = source.split(
++        "const routes: Array<{id: RouteId; labelKey: MessageKey}> = [",
++        1,
++    )[1].split("\n];", 1)[0]
++
++    assert route_source.count("{id:") == 12
++    for route_id, label_key, _english, _hindi in ROUTES:
++        assert route_source.count(f'  {{id: "{route_id}", labelKey: "{label_key}"}},') == 1
++
++
++def test_catalog_construction_rejects_non_exact_provider_defaults_object() -> None:
++    faithful_but_non_model_payload = _provider_defaults_payload(qwen_enabled=False)
++
++    class ProviderDefaultsDocumentV1Subclass(ProviderDefaultsDocumentV1):
++        pass
++
++    faithful_but_non_exact_model = ProviderDefaultsDocumentV1Subclass.model_validate(
++        faithful_but_non_model_payload,
++        strict=True,
++    )
++
++    with pytest.raises(TypeError):
++        build_owner_search_catalog(cast(ProviderDefaultsDocumentV1, faithful_but_non_model_payload))
++    with pytest.raises(TypeError):
++        build_owner_search_catalog(faithful_but_non_exact_model)
++
++
++@pytest.mark.parametrize(
++    ("qwen_enabled", "expected"),
++    (
++        (None, (OwnerSearchProviderLabel("openai", "OpenAI"),)),
++        (
++            False,
++            (
++                OwnerSearchProviderLabel("openai", "OpenAI"),
++                OwnerSearchProviderLabel("qwen", "Qwen"),
++            ),
++        ),
++        (
++            True,
++            (
++                OwnerSearchProviderLabel("openai", "OpenAI"),
++                OwnerSearchProviderLabel("qwen", "Qwen"),
++            ),
++        ),
++    ),
++)
++def test_catalog_provider_order_depends_only_on_optional_qwen_presence(
++    qwen_enabled: bool | None,
++    expected: tuple[OwnerSearchProviderLabel, ...],
++) -> None:
++    catalog = build_owner_search_catalog(_provider_defaults(qwen_enabled=qwen_enabled))
++
++    assert catalog.providers == expected

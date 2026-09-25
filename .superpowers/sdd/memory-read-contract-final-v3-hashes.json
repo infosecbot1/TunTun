@@ -1,0 +1,78 @@
+[
+  {
+    "path": "apps/admin/src/api/client.ts",
+    "sha256": "25968ddd803c68619dadc20fb57d6533040f2fcce4db0ebf8d155a691ac4f56a"
+  },
+  {
+    "path": "apps/admin/src/api/generated/admin-v1.ts",
+    "sha256": "f6c22c2cce4aee1dc22c766ef9d2288c5e8da1db881bc60643df509721b210cc"
+  },
+  {
+    "path": "apps/admin/src/api/owner-console-client.test.ts",
+    "sha256": "0e4b64b78f9562198a767743cf896837d64e11244b633427bfba199314645668"
+  },
+  {
+    "path": "apps/admin/src/api/owner-console-client.ts",
+    "sha256": "641d349e1bf010d321a0b7c931b2d417e27b52f0cc35a55ebf5b319564ecc38b"
+  },
+  {
+    "path": "apps/admin/src/app.test.tsx",
+    "sha256": "4cdd3239a32bede1dd64c9ad7b631e4b0d741cee592ab1dbcf55d1c980fd5702"
+  },
+  {
+    "path": "apps/admin/src/app.tsx",
+    "sha256": "eaf237b1a6f9da5c3058355f610bcc8089213876b51187811dbde1cc89d1fd7e"
+  },
+  {
+    "path": "apps/admin/src/i18n.ts",
+    "sha256": "2762d93118a856b6ac37bdb142631fc701bfb1e615f759ac6a8254c3c9309fcc"
+  },
+  {
+    "path": "apps/admin/src/i18n.test.ts",
+    "sha256": "ce90c7312e57170bb8b60fac0f0ba19eed30e52221f513c36b1a26fb8b9efd89"
+  },
+  {
+    "path": "apps/core/src/tuntun_core/api/routes/owner_reads.py",
+    "sha256": "acb89fce4c553f7c9227fc0238d68b853d18c62312e51e3cef6777c227c27159"
+  },
+  {
+    "path": "apps/core/src/tuntun_core/api/identity_memory_dtos.py",
+    "sha256": "a21f2891ef2bd39956a5906653385d53ee699a6b0d0825362d3a8efb1580e8e2"
+  },
+  {
+    "path": "packages/contracts/openapi/admin-v1.yaml",
+    "sha256": "dc208104d18440bd80f5466db54995efc59ae160e15c8e4e242700e83b863218"
+  },
+  {
+    "path": "tests/contract/test_owner_api_openapi.py",
+    "sha256": "b79b811f471359c9947b7a640d9c0715819a676fab4d38c99f92248555211706"
+  },
+  {
+    "path": "tests/contract/test_owner_api_identity_memory_dtos.py",
+    "sha256": "d0bf8c595e1bbb53dbf66a182528783c3c943e071214aae90de0a52ea7c2e2f2"
+  },
+  {
+    "path": "tests/integration/api/test_owner_app_composition.py",
+    "sha256": "9b8e6fdc3ab1fbd95dd319c2736a9f653f4a6ccc0c7a170a2284e05ef72651b9"
+  },
+  {
+    "path": "tests/unit/admin/client-types.ts",
+    "sha256": "e51acd98fadc2fa9ca27dddd10e134193e38d3ccf8a1e5bda0b87df3885f2514"
+  },
+  {
+    "path": "tests/unit/admin/client.test.ts",
+    "sha256": "9d1e9eda43b9a14a090063c0adac3c11ed4d5086b3d5136bab2e60aeeb7bc287"
+  },
+  {
+    "path": "tests/e2e/memory.spec.ts",
+    "sha256": "c04b07c1b1fde16953e53661f48c2b1843838ed9de1dd96366d21f5b88add1b0"
+  },
+  {
+    "path": "docs/superpowers/plans/2026-09-20-memory-read-contract.md",
+    "sha256": "76ffb39e66e559371c1b000951cb0657e130f93bbd803003e4da1f2e113bbed9"
+  },
+  {
+    "path": "docs/superpowers/specs/2026-09-20-memory-read-contract-design.md",
+    "sha256": "84534fb5205d97f3426e15bd8f62649ef71cc101dd3840fc9a7427435be04515"
+  }
+]

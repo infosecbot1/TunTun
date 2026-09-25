@@ -1,0 +1,20 @@
+{
+  "command": "PYTHONDONTWRITEBYTECODE=1 .venv/bin/python -B '/private/tmp/tuntun-event-storage-final.cAuKKW/model-cancellation.py'",
+  "terminal": {
+    "chunk_id": "ff3d58",
+    "wall_time_seconds": 0.561028916,
+    "exit_code": 0,
+    "original_token_count": 260,
+    "output": "PASS happy cancellation ['entered', 'settle', 'gather']\nPASS entered timeout ['entered', 'settle', 'gather']\nPASS entered cancellation ['entered', 'settle', 'gather']\nPASS controller plus operation plus release ['entered', 'settle', 'gather']\nPASS operation alone ['entered', 'settle', 'gather']\nPASS operation plus release ['entered', 'settle', 'gather']\nPASS cancellation plus release ['entered', 'settle', 'gather']\nPASS unresolved timeout ['entered', 'settle']\nPASS unresolved settlement interruption ['entered', 'settle']\nPASS normal operation return ['entered', 'settle', 'gather']\nPASS gather preserves controller ['entered', 'settle', 'gather']\nPASS gather preserves operation ['entered', 'settle', 'gather']\nPASS gather preserves settlement ['entered', 'settle', 'gather']\nPASS gather preserves assertion ['entered', 'settle', 'gather']\nPASS gather first failure ['entered', 'settle', 'gather']\nPASS outer timeout keeps inner diagnostic ['entered', 'settle', 'gather']\nPASS: 16 deterministic models cover all 12 design matrix rows\n"
+  },
+  "earlier_extraction_error": {
+    "chunk_id": "b5fb63",
+    "wall_time_seconds": 0.216123,
+    "exit_code": 1,
+    "original_token_count": 58,
+    "output": "  File \"/private/tmp/tuntun-event-storage-final.cAuKKW/model-cancellation.py\", line 15\n    source = DESIGN.read_text().split(\"\n                                      ^\nSyntaxError: unterminated string literal (detected at line 15)\n"
+  },
+  "model_proposal_hash": "bc1b65ee6ff6d1d8b2c76653cf06f9e5f2fb73461badc84b2a087047a62a58e3",
+  "design_hash": "67ae20b60497096fef67dde345bf03e62a830aed7770edfb5da6e3025dbde947",
+  "scope": "16 controller-only deterministic models, not native custody/drain/rollback or real outer canonical timing. Initial extraction error corrected by line-anchored Markdown fence extraction; model code unchanged."
+}

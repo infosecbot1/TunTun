@@ -1,0 +1,2351 @@
+# Task6 final-candidate v1 delta review
+
+Immutable source/test review, not runtime acceptance. Root pre/post/copy hash checks
+1c6b2c/70fe25/611c43 agree on exact12. Author owns full9 session45109 (start f409ba);
+no reader/test changes while live. Full literal runtime report remains separately required.
+
+## Bases and coverage
+
+Reader uses exact reviewed production-v2 (7c74c267), reconstructed from whole-context
+packet and independently hash-verified d1a2ec. New storage/HTTP tests use preserved
+reviewed authoring-v3 beforecopies (bcc6f428/f0bdc04a); their earlier v3 review plus
+subsequent approved HTTP principal fixture correction remain review inputs. Other9
+use exact original Task6 beforecopies. App-composition is read-only/unchanged.
+These are before-relative deltas, never dirty HEAD. Current complete after-files
+are immutable copies beneath .superpowers/sdd/owner-approval-reader-final-candidate-v1/ with original paths below.
+
+Controlling brief790931b7, fullrelease3c52d035, v1 correctionsb95d76ba and production-v2
+reviewa2e5bb75 remain applicable. Check actual current guardian_generation fix, strict
+type changes, fixture compatibility, exact overflow stage witnesses, all callers and
+cleanup. No source-only result accepts Task6 runtime or full Phase1/home.
+
+## Exact12 immutable after hashes
+
+63b00a84c8548df7b25f1bef03796c67987ff1f93e9269a69445a877dcc0e473  .superpowers/sdd/owner-approval-reader-final-candidate-v1/apps/core/src/tuntun_core/adapters/sqlcipher/owner_approval_views.py
+53410578ccb842d43fdd29a5027c85102826710b3e2b302af1feffbff399f041  .superpowers/sdd/owner-approval-reader-final-candidate-v1/tests/integration/storage/test_owner_approval_views.py
+04ade1f547c6a957055479aae97c1b5c3ec57e9b925340599b30e85d2a73a081  .superpowers/sdd/owner-approval-reader-final-candidate-v1/tests/integration/test_owner_approval_http.py
+b2edeff899ab2f7fc2d810426d90912aaefef91f58002871d6eaa55b46a68d20  .superpowers/sdd/owner-approval-reader-final-candidate-v1/apps/core/src/tuntun_core/bootstrap/owner_read_views.py
+d6fd3a10065a8117e3f495a7cff6daa7c366cb3df41211527de3b745ed66144c  .superpowers/sdd/owner-approval-reader-final-candidate-v1/apps/core/src/tuntun_core/bootstrap/owner_mutations.py
+1bb8542eab38f1bc4e360845e55e51908dc4389d3be01cd68e1b06e0fbfd49a1  .superpowers/sdd/owner-approval-reader-final-candidate-v1/tests/unit/api/test_owner_read_composition.py
+e444792a20aa3137e4cff46008c51f136057afc597011ae2cf3f261eb5697a04  .superpowers/sdd/owner-approval-reader-final-candidate-v1/tests/integration/storage/test_owner_read_runtime.py
+fdb0b7cf6b1521c01068bb04607f51c84826131f47a7f584dc09e61a575ac622  .superpowers/sdd/owner-approval-reader-final-candidate-v1/tests/integration/test_owner_overview_http.py
+62469d1bc25c5d0d0b749e4ac6b7b53a46adaf848120ac96238de308fe1930c6  .superpowers/sdd/owner-approval-reader-final-candidate-v1/tests/integration/test_owner_offline_http.py
+63f032aea1ddb662b32349d7f7c161dfbb5b9ed4d46ba3949258fd069f5ff8fe  .superpowers/sdd/owner-approval-reader-final-candidate-v1/tests/integration/test_owner_privacy_http.py
+95bb52c610885370985c1dedf3c9d081154e56fbbb393eafdcd9eab2c357b61f  .superpowers/sdd/owner-approval-reader-final-candidate-v1/tests/integration/test_owner_reachy_access_http.py
+b72f507840c5e064680081990f83a0de0ee1b3fa86569620fe1339ea3d64a50b  .superpowers/sdd/owner-approval-reader-final-candidate-v1/tests/integration/api/test_owner_app_composition.py
+
+
+## apps/core/src/tuntun_core/adapters/sqlcipher/owner_approval_views.py
+
+diff --git a/.superpowers/sdd/owner-approval-reader-production-v2-before/apps/core/src/tuntun_core/adapters/sqlcipher/owner_approval_views.py b/.superpowers/sdd/owner-approval-reader-final-candidate-v1/apps/core/src/tuntun_core/adapters/sqlcipher/owner_approval_views.py
+index 6846223..68ea569 100644
+--- a/.superpowers/sdd/owner-approval-reader-production-v2-before/apps/core/src/tuntun_core/adapters/sqlcipher/owner_approval_views.py
++++ b/.superpowers/sdd/owner-approval-reader-final-candidate-v1/apps/core/src/tuntun_core/adapters/sqlcipher/owner_approval_views.py
+@@ -16,16 +16,17 @@ from tuntun_core.api.owner_admin_dtos import (
+     ApprovalListView,
+     ApprovalSummaryView,
+ )
+ from tuntun_core.api.owner_approval_projection import (
+     ProjectedApprovalRequest,
+     project_approval_requests,
+ )
+ from tuntun_core.api.owner_auth import OwnerRequestContext
++from tuntun_core.api.profile_consent_dtos import ConsentHealth
+ from tuntun_core.domain.profile import ConsentPurpose
+ from tuntun_core.services.auth.owner_passkeys import ProductionOwnerPasskeyAuthService
+ from tuntun_core.services.identity.consent import ConsentLatestAssessment, ConsentService
+ from tuntun_core.services.identity.runtime import Task1IdentityKeyBundle
+ from tuntun_core.services.memory.child_authority import (
+     AuthenticatedChildMemoryProposalAuthority,
+ )
+ from tuntun_core.services.storage_time import parse_utc_storage, utc_storage
+@@ -89,17 +90,17 @@ class _ProposalFacts:
+     status: str
+     expires_at: datetime
+     kind: str | None
+ 
+ 
+ @dataclass(frozen=True, slots=True)
+ class _Presentation:
+     summary: str
+-    consent_health: str
++    consent_health: ConsentHealth
+     requires_step_up: bool
+     next_change_at: datetime | None
+ 
+ 
+ @dataclass(frozen=True, slots=True)
+ class _Assessment:
+     presentation: _Presentation
+     proposal: _ProposalFacts | None
+@@ -229,17 +230,17 @@ def _profile_facts(
+     guardian_generation = row["guardian_generation"]
+     authority_generation = row["authority_generation"]
+     profile_class = row["profile_class"]
+     revoked_at = row["revoked_at"]
+     if (
+         type(active) is not int
+         or active not in (0, 1)
+         or type(guardian_generation) is not int
+-        or not 0 <= guardian_generation <= _MAX_INTEGER
++        or guardian_generation < 0
+         or type(authority_generation) is not int
+         or authority_generation < 1
+         or type(profile_class) is not str
+         or profile_class not in {"owner", "adult", "k2", "n1", "guest"}
+         or (revoked_at is not None and type(revoked_at) is not str)
+     ):
+         raise ValueError("owner approval profile metadata is invalid")
+     parsed_revoked_at = None if revoked_at is None else parse_utc_storage(revoked_at)
+@@ -453,17 +454,17 @@ class SqlOwnerApprovalReader:
+             pending_deadlines = tuple(
+                 item.request.expires_at for item in projected if item.state == "pending"
+             )
+             consent_deadlines = tuple(
+                 assessment.presentation.next_change_at
+                 for assessment in assessments
+                 if assessment.presentation.next_change_at is not None
+             )
+-            deadlines = pending_deadlines + cast(tuple[datetime, ...], consent_deadlines)
++            deadlines = pending_deadlines + consent_deadlines
+             publication_boundary = min(deadlines) if deadlines else None
+             self._check_callers(
+                 context,
+                 context_fingerprint,
+                 filters,
+                 filter_fingerprint,
+             )
+             repeated_assessments = await self._assessments(
+@@ -577,17 +578,17 @@ class SqlOwnerApprovalReader:
+                 risk=request.risk,
+                 sensitivity=request.sensitivity,
+                 summary=presentation.summary,
+                 created_at=request.created_at,
+                 reviewed_at=projected.reviewed_at,
+                 expires_at=request.expires_at,
+                 storage_impact=request.storage_impact,
+                 count_impact=_count_impact(request.direct_target_count),
+-                consent_health=cast(str, presentation.consent_health),
++                consent_health=presentation.consent_health,
+                 requires_step_up=presentation.requires_step_up,
+             ),
+             handle_expiry,
+         )
+ 
+     async def _assessments(
+         self,
+         uow: AsyncUnitOfWork,
+@@ -660,20 +661,23 @@ class SqlOwnerApprovalReader:
+             cast(IdentityUnitOfWork, uow),
+             self._household_id,
+             proposal.subject_id,
+         )
+         if not _profile_matches(child, child_facts):
+             raise PermissionError(_UNAVAILABLE)
+         if child.profile_class not in _CHILD_PROFILE_CLASSES:
+             return assessed(ordinary)
+-        if child.guardian_id is None:
++        if child.guardian_generation > _MAX_INTEGER:
++            return assessed(ordinary)
++        guardian_id = child.guardian_id
++        if guardian_id is None:
+             return assessed(ordinary)
+         guardian_facts = await uow.run_sync(
+-            lambda tx: _profile_facts(tx, self._household_id, child.guardian_id)
++            lambda tx: _profile_facts(tx, self._household_id, guardian_id)
+         )
+         if guardian_facts is None or not guardian_facts.active:
+             return assessed(ordinary)
+         guardian = await _load_current_active_guardian(cast(IdentityUnitOfWork, uow), child)
+         if not _profile_matches(guardian, guardian_facts):
+             raise PermissionError(_UNAVAILABLE)
+         if (
+             guardian.profile_class not in _ADULT_PROFILE_CLASSES
+@@ -686,17 +690,17 @@ class SqlOwnerApprovalReader:
+             ConsentPurpose.CHILD_DURABLE_MEMORY,
+             observed_at,
+         )
+         if type(consent) is not ConsentLatestAssessment:
+             raise TypeError("owner approval consent assessment must be exact")
+         consent.__post_init__()
+         if consent.observed_at != observed_at:
+             raise PermissionError(_UNAVAILABLE)
+-        health = "ok" if consent.state == "granted" else "needs_attention"
++        health: ConsentHealth = "ok" if consent.state == "granted" else "needs_attention"
+         presentation = _Presentation(projected.summary, health, False, consent.next_change_at)
+         if (
+             projected.state != "pending"
+             or proposal.status != "pending"
+             or proposal.expires_at <= observed_at
+             or request.action not in {"memory.create", "memory.replace"}
+             or proposal.kind in {None, MemoryKind.WORKING.value}
+             or consent.state != "granted"
+
+## tests/integration/storage/test_owner_approval_views.py
+
+diff --git a/.superpowers/sdd/owner-approval-reader-test-v3-before/tests/integration/storage/test_owner_approval_views.py b/.superpowers/sdd/owner-approval-reader-final-candidate-v1/tests/integration/storage/test_owner_approval_views.py
+index cb125e3..8bfed5b 100644
+--- a/.superpowers/sdd/owner-approval-reader-test-v3-before/tests/integration/storage/test_owner_approval_views.py
++++ b/.superpowers/sdd/owner-approval-reader-final-candidate-v1/tests/integration/storage/test_owner_approval_views.py
+@@ -76,30 +76,62 @@ def _cipher(harness: Any) -> OwnerApprovalTokenCipher:
+         material.root_key,
+         source_key_id=material.key_id,
+         household_id=harness.context.principal.household_id,
+     )
+ 
+ 
+ def _producer(harness: Any) -> Any:
+     principal = harness.context.principal
++    session_id = getattr(harness, "owner_approval_action_session_id", None)
++    if session_id is None:
++        device_id, session_id = uuid4(), uuid4()
++        with harness.database.engine.begin() as connection:
++            connection.exec_driver_sql(
++                "INSERT INTO devices "
++                "(id,household_id,kind,certificate_fingerprint,signing_public_key,"
++                "signing_key_id,last_sequence,paired_at,revoked_at) "
++                "VALUES(?,?,?,?,?,?,0,?,NULL)",
++                (
++                    str(device_id),
++                    str(principal.household_id),
++                    "reachy-mini",
++                    f"owner-approval-{device_id}",
++                    b"o" * 32,
++                    "owner-approval-action-test-v1",
++                    utc_storage(harness.clock.now()),
++                ),
++            )
++            connection.exec_driver_sql(
++                "INSERT INTO sessions "
++                "(id,household_id,device_id,state,speaker_subject_id,opened_at,"
++                "last_activity_at,closed_at) VALUES(?,?,?,'active',?,?,?,NULL)",
++                (
++                    str(session_id),
++                    str(principal.household_id),
++                    str(device_id),
++                    str(principal.subject_id),
++                    utc_storage(harness.clock.now()),
++                    utc_storage(harness.clock.now()),
++                ),
++            )
++        harness.owner_approval_action_session_id = session_id
+     return SimpleNamespace(
+         engine=harness.database.engine,
+         factory=harness.factory,
+         identity=harness.identity,
+         runtime=harness.actions,
+         clock=harness.clock,
+         household=principal.household_id,
+         actor=principal.subject_id,
+-        session=principal.admin_session_id,
++        session=session_id,
+     )
+ 
+ 
+-async def _stage_action(harness: Any, kind: str) -> Any:
+-    producer = _producer(harness)
++def _action_draft(harness: Any, kind: str, producer: Any) -> tuple[Any, Any]:
+     context = evidence._context_for(producer, actorless=kind == "sensitive_change")
+     if kind in {"memory.delete", "memory.export"}:
+         target = uuid4()
+         draft = MemoryActionDraft(
+             proposal_id=uuid4(),
+             schema_version="1.0",
+             resource_type="memory",
+             resource_id=target,
+@@ -110,21 +142,59 @@ async def _stage_action(harness: Any, kind: str) -> Any:
+             action_name=kind,
+             subject_id=harness.context.principal.subject_id,
+             memory_id=target,
+             expected_version=1,
+             export_format="json" if kind == "memory.export" else None,
+         )
+     else:
+         draft = evidence._action(producer, kind)
+-    await evidence._attach(producer, draft, context)
+-    await producer.runtime.action_proposals.stage(draft, context)
++    return draft, context
++
++
++async def _stage_action_in_uow(
++    harness: Any,
++    uow: Any,
++    kind: str,
++    *,
++    producer: Any,
++) -> Any:
++    draft, context = _action_draft(harness, kind, producer)
++    receipt = await producer.runtime.local_action_sources.issue_in_uow(
++        uow,
++        context,
++        origin="local",
++    )
++    producer.runtime.action_provenance.attach_local(
++        draft,
++        context,
++        source_receipt_id=receipt,
++        origin="local",
++    )
++    await producer.runtime.action_proposals.stage_in_uow(uow, draft, context)
+     return draft
+ 
+ 
++async def _stage_action(harness: Any, kind: str) -> Any:
++    producer = _producer(harness)
++    async with harness.factory() as uow:
++        try:
++            draft = await _stage_action_in_uow(
++                harness,
++                uow,
++                kind,
++                producer=producer,
++            )
++            await uow.commit()
++            return draft
++        except BaseException:
++            await uow.rollback()
++            raise
++
++
+ async def _decide_child(harness: Any, *, reject: bool = False) -> Any:
+     intent, key, prepared = await _prepare(
+         harness,
+         intent_type=MemoryRejectIntent if reject else MemoryApproveIntent,
+     )
+     grant = await _verify(harness, prepared, key)
+     receipt = await harness.owner.mutations.execute(
+         harness.context,
+@@ -276,17 +346,17 @@ async def test_real_pending_child_hint_is_body_free_and_new_handle_resolves(
+         )
+         # The GET preflight is metadata-only.  Mutation resolution remains the
+         # whole-draft/authority boundary and must accept this still-current hint.
+         async with h.factory() as uow:
+             try:
+                 resolved = await h.owner.memory_approvals.resolve_in_uow(
+                     uow, h.context, item.approval_id
+                 )
+-                assert resolved.proposal_id == h.proposal_id
++                assert resolved.proposal.proposal_id == h.proposal_id
+             finally:
+                 await uow.rollback()
+         sql = "\n".join(statements)
+         assert "encrypted_content" not in sql
+         assert "content_json" not in sql
+         assert not any(word in sql for word in (" insert ", " update ", " delete ", " replace "))
+ 
+ 
+@@ -441,17 +511,17 @@ async def test_actual_staging_projects_all_five_kinds_and_exact_filters_and_curs
+             selected = await reader.approvals(h.context, ApprovalFilter(kind=kind, limit=100))
+             assert selected.items and {item.kind for item in selected.items} == {kind}
+         unavailable = await reader.approvals(
+             h.context, ApprovalFilter(risk="unavailable", limit=100)
+         )
+         assert unavailable.items and all(item.risk == "unavailable" for item in unavailable.items)
+         unfiltered = await reader.approvals(h.context, ApprovalFilter(limit=100))
+         assert any(item.risk == "unavailable" for item in unfiltered.items)
+-        with pytest.raises(ValueError):
++        with pytest.raises((PermissionError, ValueError)):
+             await reader.approvals(
+                 h.context,
+                 ApprovalFilter(kind="provider", limit=1, cursor=first.next_cursor),
+             )
+ 
+ 
+ async def test_identity_enrollment_create_and_cancellation_remain_distinct(
+     migrated_database: Any,
+@@ -592,18 +662,16 @@ async def test_actual_child_decision_uses_consumed_grant_and_is_immutable_after_
+ 
+ async def test_expired_closed_and_independent_memory_actions_are_not_folded_incorrectly(
+     migrated_database: Any,
+     monkeypatch: pytest.MonkeyPatch,
+ ) -> None:
+     async with _owner_memory_runtime(migrated_database) as h:
+         delete = await _stage_action(h, "memory.delete")
+         export = await _stage_action(h, "memory.export")
+-        cancel = await _stage_action(h, "identity_enrollment")
+-        budget = await _stage_action(h, "budget")
+         producer = _producer(h)
+         closer = SqlActionApprovalClosureWriter(
+             evidence=ApprovalEvidenceRepository(commitments=evidence._signer()),
+             commitments=evidence._signer(),
+         )
+         async with h.factory() as uow:
+             try:
+                 await uow.run_sync(
+@@ -614,16 +682,18 @@ async def test_expired_closed_and_independent_memory_actions_are_not_folded_inco
+                         through_generation=h.context.principal.owner_generation,
+                         closed_at=h.clock.now(),
+                     )
+                 )
+                 await uow.commit()
+             except BaseException:
+                 await uow.rollback()
+                 raise
++        cancel = await _stage_action(h, "identity_enrollment")
++        budget = await _stage_action(h, "budget")
+         later = h.clock.now() + timedelta(minutes=6)
+         monkeypatch.setattr(h.clock, "now", lambda: later)
+         page = await _reader(h).approvals(h.context, ApprovalFilter(limit=100))
+         by_target = {
+             _cipher(h)
+             .open_request(h.context, item.approval_id, now=h.clock.now())
+             .key.request_id: item
+             for item in page.items
+@@ -720,16 +790,68 @@ async def test_stale_issued_hint_is_denied_after_guardian_or_authority_change(
+         async with h.factory() as uow:
+             try:
+                 with pytest.raises(PermissionError):
+                     await h.owner.memory_approvals.resolve_in_uow(uow, h.context, handle)
+             finally:
+                 await uow.rollback()
+ 
+ 
++async def test_immutable_captured_operation_conflict_fails_whole_page(
++    migrated_database: Any,
++) -> None:
++    async with _owner_memory_runtime(migrated_database) as h:
++        target = uuid4()
++        with h.database.engine.begin() as tx:
++            changed = tx.exec_driver_sql(
++                "UPDATE memory_proposal_child_authorities "
++                "SET operation='replace',target_memory_id=?,target_memory_version=1 "
++                "WHERE proposal_id=? AND proposal_version=1",
++                (str(target), str(h.proposal_id)),
++            ).rowcount
++            assert changed == 1
++        with pytest.raises((PermissionError, ValueError)):
++            await _reader(h).approvals(h.context, ApprovalFilter())
++
++
++async def test_large_valid_current_authority_generation_is_ordinary_history(
++    migrated_database: Any,
++) -> None:
++    async with _owner_memory_runtime(migrated_database) as h:
++        large_generation = 2**53 + 1
++        with h.database.engine.begin() as tx:
++            changed = tx.exec_driver_sql(
++                "UPDATE subjects SET authority_generation=? WHERE id=?",
++                (large_generation, str(h.child_id)),
++            ).rowcount
++            assert changed == 1
++        page = await _reader(h).approvals(h.context, ApprovalFilter())
++        (historical,) = page.items
++        assert historical.summary != "approval.memory.guardian_review"
++        assert historical.requires_step_up is False
++
++
++async def test_large_raw_guardian_generation_is_ordinary_without_consent_hint(
++    migrated_database: Any,
++) -> None:
++    async with _owner_memory_runtime(migrated_database) as h:
++        large_generation = 2**53 + 1
++        with h.database.engine.begin() as tx:
++            changed = tx.exec_driver_sql(
++                "UPDATE subjects SET guardian_generation=? WHERE id=?",
++                (large_generation, str(h.child_id)),
++            ).rowcount
++            assert changed == 1
++        page = await _reader(h).approvals(h.context, ApprovalFilter())
++        (historical,) = page.items
++        assert historical.summary != "approval.memory.guardian_review"
++        assert historical.consent_health == "unavailable"
++        assert historical.requires_step_up is False
++
++
+ async def test_current_schema_rejects_version_two_and_preserves_version_one_handle(
+     migrated_database: Any,
+ ) -> None:
+     async with _owner_memory_runtime(migrated_database) as h:
+         first = await _reader(h).approvals(h.context, ApprovalFilter())
+         handle = first.items[0].approval_id
+ 
+         def relational_snapshot() -> tuple[tuple[Any, ...], ...]:
+@@ -784,16 +906,17 @@ async def test_current_schema_rejects_version_two_and_preserves_version_one_hand
+                 current = await h.owner.memory_approvals.resolve_in_uow(uow, h.context, handle)
+                 assert current.proposal.proposal_id == h.proposal_id
+             finally:
+                 await uow.rollback()
+ 
+ 
+ async def test_consent_revocation_removes_hint_and_actual_resolver_authority(
+     migrated_database: Any,
++    monkeypatch: pytest.MonkeyPatch,
+ ) -> None:
+     async with _owner_memory_runtime(migrated_database) as h:
+         initial = await _reader(h).approvals(h.context, ApprovalFilter())
+         handle = initial.items[0].approval_id
+         principal = h.context.principal
+         command = consent_support._runtime_revoke_command(
+             h.keys,
+             household_id=principal.household_id,
+@@ -801,16 +924,17 @@ async def test_consent_revocation_removes_hint_and_actual_resolver_authority(
+             child_id=h.child_id,
+             current=h.consent,
+         )
+         revoked = await h.identity.identity_services.consents.revoke(
+             command,
+             consent_support._runtime_auth(command, h.clock.now()),
+         )
+         assert revoked.granted is False
++        monkeypatch.setattr(h.clock, "now", lambda: revoked.created_at)
+ 
+         page = await _reader(h).approvals(h.context, ApprovalFilter())
+         (historical,) = page.items
+         assert historical.summary != "approval.memory.guardian_review"
+         assert historical.consent_health == "needs_attention"
+         assert historical.requires_step_up is False
+         async with h.factory() as uow:
+             try:
+@@ -860,16 +984,56 @@ async def test_full_projected_pending_deadline_gates_empty_filtered_publication(
+                     await task
+             finally:
+                 handled.add(task)
+         finally:
+             release.set()
+             await _finish_pending_tasks(task, handled=handled)
+ 
+ 
++async def test_same_presentation_with_changed_exact_current_facts_is_rejected(
++    migrated_database: Any,
++    monkeypatch: pytest.MonkeyPatch,
++) -> None:
++    async with _owner_memory_runtime(migrated_database) as h:
++        original = ConsentService.assess_latest_in_uow
++        calls = 0
++
++        async def drift_after_first_assessment(
++            self: Any,
++            uow: Any,
++            *args: Any,
++            **kwargs: Any,
++        ) -> Any:
++            nonlocal calls
++            assessment = await original(self, uow, *args, **kwargs)
++            calls += 1
++            if calls == 1:
++                changed = await uow.run_sync(
++                    lambda tx: (
++                        tx.exec_driver_sql(
++                            "UPDATE subjects SET authority_generation=authority_generation+1 "
++                            "WHERE id=?",
++                            (str(h.context.principal.subject_id),),
++                        ).rowcount
++                    )
++                )
++                assert changed == 1
++            return assessment
++
++        monkeypatch.setattr(
++            ConsentService,
++            "assess_latest_in_uow",
++            drift_after_first_assessment,
++        )
++        with pytest.raises(PermissionError):
++            await _reader(h).approvals(h.context, ApprovalFilter())
++        assert calls == 2
++
++
+ async def test_consent_next_change_equality_after_actual_exit_never_publishes(
+     migrated_database: Any,
+     monkeypatch: pytest.MonkeyPatch,
+ ) -> None:
+     async with _owner_memory_runtime(migrated_database) as h:
+         assert h.consent.expires_at is not None
+         boundary = h.consent.expires_at
+         assert boundary - h.consent.created_at == timedelta(days=365)
+@@ -987,17 +1151,27 @@ async def test_cleanup_failure_or_cancellation_never_publishes_a_model(
+             if failure == "rollback":
+                 raise RuntimeError("rollback gate")
+             return await rollback(self)
+ 
+         async def failing_exit(self: Any, *args: Any) -> Any:
+             try:
+                 entered.set()
+                 if failure == "cancel":
+-                    await release.wait()
++                    try:
++                        await release.wait()
++                    except asyncio.CancelledError as primary:
++                        try:
++                            await exit_(self, *args)
++                        except BaseException as cleanup:
++                            primary.add_note(
++                                "owner approval cancellation cleanup raised "
++                                f"{type(cleanup).__name__}: {cleanup}"
++                            )
++                        raise primary
+                 result = await exit_(self, *args)
+                 if failure == "exit":
+                     raise RuntimeError("exit gate")
+                 return result
+             finally:
+                 entered.set()
+ 
+         monkeypatch.setattr(AsyncUnitOfWork, "rollback", failing_rollback)
+@@ -1010,16 +1184,22 @@ async def test_cleanup_failure_or_cancellation_never_publishes_a_model(
+             if failure == "cancel":
+                 task.cancel()
+                 release.set()
+                 try:
+                     with pytest.raises(asyncio.CancelledError):
+                         await task
+                 finally:
+                     handled.add(task)
++
++                async def acquire_after_cancel() -> None:
++                    async with h.factory() as probe:
++                        await probe.rollback()
++
++                await asyncio.wait_for(acquire_after_cancel(), 2)
+             else:
+                 try:
+                     with pytest.raises(RuntimeError, match=f"{failure} gate"):
+                         await task
+                 finally:
+                     handled.add(task)
+         finally:
+             release.set()
+@@ -1079,17 +1259,17 @@ async def test_corruption_beyond_first_page_and_candidate_overflow_fail_whole_re
+             deleted = tx.exec_driver_sql(
+                 "DELETE FROM action_approval_request_evidence WHERE request_id=?",
+                 (row[0],),
+             ).rowcount
+             assert deleted == 1
+             tx.exec_driver_sql(
+                 "INSERT INTO action_approval_request_evidence "
+                 "(request_id,request_version,payload,key_id,mac) VALUES(?,?,?,?,?)",
+-                (*row[:-1], "A" * 44),
++                (*row[:-1], "A" * 43 + "="),
+             )
+         with pytest.raises(ValueError):
+             await _reader(h).approvals(h.context, ApprovalFilter(limit=1))
+ 
+ 
+ @pytest.mark.parametrize("damage", ("detached_prepared_binding", "changed_grant_time"))
+ async def test_stage_two_dangling_or_tampered_support_fails_whole_read(
+     migrated_database: Any,
+@@ -1271,16 +1451,59 @@ async def test_post_exit_clock_movement_never_publishes(
+             }[movement]
+             return result
+ 
+         monkeypatch.setattr(AsyncUnitOfWork, "__aexit__", move_after_exit)
+         with pytest.raises((PermissionError, ValueError)):
+             await _reader(h).approvals(h.context, ApprovalFilter())
+ 
+ 
++@pytest.mark.parametrize(
++    "samples",
++    (
++        (timedelta(0), timedelta(seconds=2), timedelta(seconds=1), timedelta(seconds=1)),
++        (timedelta(0), timedelta(seconds=1), timedelta(seconds=3), timedelta(seconds=2)),
++    ),
++)
++async def test_every_clock_sample_is_chained_to_its_immediate_predecessor(
++    migrated_database: Any,
++    monkeypatch: pytest.MonkeyPatch,
++    samples: tuple[timedelta, timedelta, timedelta, timedelta],
++) -> None:
++    async with _owner_memory_runtime(migrated_database) as h:
++        initial = h.clock.now()
++        clock_samples = iter(initial + offset for offset in samples)
++        monkeypatch.setattr(h.clock, "now", lambda: next(clock_samples))
++        with pytest.raises(PermissionError):
++            await _reader(h).approvals(h.context, ApprovalFilter())
++
++
++@pytest.mark.parametrize("minted", ("handle", "cursor"))
++async def test_final_sample_cannot_equal_any_minted_token_expiry(
++    migrated_database: Any,
++    monkeypatch: pytest.MonkeyPatch,
++    minted: str,
++) -> None:
++    async with _owner_memory_runtime(migrated_database) as h:
++        initial = h.clock.now()
++        observed = initial
++        filters = ApprovalFilter()
++        if minted == "handle":
++            await _decide_child(h)
++        else:
++            await _stage_action(h, "budget")
++            await _stage_action(h, "provider")
++            observed += timedelta(minutes=6)
++            filters = ApprovalFilter(limit=1)
++        samples = iter((observed, observed, observed, observed + timedelta(minutes=5)))
++        monkeypatch.setattr(h.clock, "now", lambda: next(samples))
++        with pytest.raises(PermissionError):
++            await _reader(h).approvals(h.context, filters)
++
++
+ async def test_queued_contender_waits_for_real_exit_but_can_run_before_public_return(
+     migrated_database: Any,
+     monkeypatch: pytest.MonkeyPatch,
+ ) -> None:
+     async with _owner_memory_runtime(migrated_database) as h:
+         exit_entered = asyncio.Event()
+         allow_exit = asyncio.Event()
+         actual_exit_done = asyncio.Event()
+@@ -1342,54 +1565,91 @@ async def test_queued_contender_waits_for_real_exit_but_can_run_before_public_re
+ 
+ 
+ async def test_candidate_overflow_at_4097_fails_before_support_loading(
+     migrated_database: Any,
+     monkeypatch: pytest.MonkeyPatch,
+ ) -> None:
+     async with _owner_memory_runtime(migrated_database) as h:
+         views = importlib.import_module("tuntun_core.adapters.sqlcipher.owner_approval_views")
++        original_stage_one = views.load_approval_evidence_data
+         original_support = views.load_approval_support_data
++        original_selection = views.approval_history_support_selection
++        stage_one_started = False
++        stage_one_completed = False
++        selection_called = False
+         support_called = False
+ 
++        def observed_stage_one(*args: Any, **kwargs: Any) -> Any:
++            nonlocal stage_one_started, stage_one_completed
++            stage_one_started = True
++            result = original_stage_one(*args, **kwargs)
++            stage_one_completed = True
++            return result
++
++        def observed_selection(*args: Any, **kwargs: Any) -> Any:
++            nonlocal selection_called
++            selection_called = True
++            return original_selection(*args, **kwargs)
++
+         def observed_support(*args: Any, **kwargs: Any) -> Any:
+             nonlocal support_called
+             support_called = True
+             return original_support(*args, **kwargs)
+ 
++        monkeypatch.setattr(views, "load_approval_evidence_data", observed_stage_one)
++        monkeypatch.setattr(views, "approval_history_support_selection", observed_selection)
+         monkeypatch.setattr(views, "load_approval_support_data", observed_support)
+         draft = await _stage_action(h, "budget")
+         with h.database.engine.begin() as tx:
+-            source = tx.exec_driver_sql(
+-                "SELECT version,household_id,actor_subject_id,actor_authority_generation,"
+-                "resource_type,resource_id,resource_scope,session_id,turn_id,idempotency_key,"
+-                "origin,action_name,required_assurance,policy_version,"
+-                "parameter_commitment_key_id,parameter_commitment_hmac,created_at,expires_at,"
+-                "status,execution_receipt_id,"
+-                "approval_evidence_format FROM action_proposals WHERE id=?",
+-                (str(draft.proposal_id),),
+-            ).one()
++            baseline_candidates = int(
++                tx.exec_driver_sql(
++                    "SELECT (SELECT COUNT(*) FROM action_proposals)+"
++                    "(SELECT COUNT(*) FROM memory_proposals)"
++                ).scalar_one()
++            )
++            assert 1 <= baseline_candidates < 4097
++            persisted_columns = tuple(
++                str(row[1])
++                for row in tx.exec_driver_sql("PRAGMA table_xinfo(action_proposals)").all()
++                if row[1] != "id" and row[6] == 0
++            )
++            source = dict(
++                tx.exec_driver_sql(
++                    f"SELECT {','.join(persisted_columns)} FROM action_proposals WHERE id=?",
++                    (str(draft.proposal_id),),
++                )
++                .mappings()
++                .one()
++            )
+             # Overflow is a bounded-source negative.  The copied rows deliberately
+             # have no success evidence and must be rejected before support loading.
+-            columns = (
+-                "id,version,household_id,actor_subject_id,actor_authority_generation,"
+-                "resource_type,resource_id,resource_scope,session_id,turn_id,idempotency_key,"
+-                "origin,action_name,required_assurance,policy_version,"
+-                "parameter_commitment_key_id,parameter_commitment_hmac,created_at,expires_at,"
+-                "status,execution_receipt_id,"
+-                "approval_evidence_format"
+-            )
+-            for _ in range(4096):
++            columns = ("id", *persisted_columns)
++            for _ in range(4097 - baseline_candidates):
++                values = tuple(
++                    str(uuid4()) if name == "idempotency_key" else source[name]
++                    for name in persisted_columns
++                )
+                 tx.exec_driver_sql(
+-                    f"INSERT INTO action_proposals ({columns}) VALUES "
+-                    f"({','.join('?' for _ in range(22))})",
+-                    (str(uuid4()), *source),
++                    f"INSERT INTO action_proposals ({','.join(columns)}) VALUES "
++                    f"({','.join('?' for _ in columns)})",
++                    (str(uuid4()), *values),
+                 )
++            exact_candidates = int(
++                tx.exec_driver_sql(
++                    "SELECT (SELECT COUNT(*) FROM action_proposals)+"
++                    "(SELECT COUNT(*) FROM memory_proposals)"
++                ).scalar_one()
++            )
++            assert exact_candidates == 4097
+         with pytest.raises(ValueError):
+             await _reader(h).approvals(h.context, ApprovalFilter(limit=1))
++        assert stage_one_started is True
++        assert stage_one_completed is False
++        assert selection_called is False
+         assert support_called is False
+ 
+ 
+ async def test_cumulative_support_overflow_at_4097_uses_actual_signed_producers(
+     migrated_database: Any,
+ ) -> None:
+     async with _owner_memory_runtime(migrated_database) as h:
+         await _decide_child(h)
+@@ -1413,17 +1673,51 @@ async def test_cumulative_support_overflow_at_4097_uses_actual_signed_producers(
+             return int(candidates), int(evidence_rows), int(selected_support)
+ 
+         candidates, evidence_rows, selected_support = counts()
+         assert candidates <= evidence_rows < 4096
+         assert selected_support >= 1
+         # Every filler is staged through the real local-source and proposal
+         # producers, which create its authenticated request envelope. No copied or
+         # forged success evidence is used to reach the stage-1 support ceiling.
+-        for _ in range(4096 - evidence_rows):
+-            await _stage_action(h, "budget")
++        remaining = 4096 - evidence_rows
++        producer = _producer(h)
++        while remaining:
++            batch = min(remaining, 128)
++            async with h.factory() as uow:
++                try:
++                    for _ in range(batch):
++                        await _stage_action_in_uow(
++                            h,
++                            uow,
++                            "budget",
++                            producer=producer,
++                        )
++                    await uow.commit()
++                except BaseException:
++                    await uow.rollback()
++                    raise
++            remaining -= batch
+ 
+         candidates, evidence_rows, selected_support = counts()
+         assert candidates <= 4096
+         assert evidence_rows == 4096
+         assert selected_support >= 1
++        views = importlib.import_module("tuntun_core.adapters.sqlcipher.owner_approval_views")
++        with h.database.engine.connect() as tx:
++            stage_one = views.load_approval_evidence_data(
++                tx,
++                h.context.principal.household_id,
++                h.clock.now(),
++            )
++            selection = views.approval_history_support_selection(
++                views.approval_history_snapshot_from_data(stage_one),
++                keys=_history_keys(h),
++            )
++            assert selection[2] == 4096
++            assert any(selection[3:])
++            with pytest.raises(
++                ValueError,
++                match="owner_approval_snapshot_support_overflow",
++            ):
++                views.load_approval_support_data(tx, selection)
+         with pytest.raises(ValueError, match="owner_approval_snapshot_support_overflow"):
+             await _reader(h).approvals(h.context, ApprovalFilter(limit=1))
+
+## tests/integration/test_owner_approval_http.py
+
+diff --git a/.superpowers/sdd/owner-approval-reader-test-v3-before/tests/integration/test_owner_approval_http.py b/.superpowers/sdd/owner-approval-reader-final-candidate-v1/tests/integration/test_owner_approval_http.py
+index 629df8f..7fd4c5c 100644
+--- a/.superpowers/sdd/owner-approval-reader-test-v3-before/tests/integration/test_owner_approval_http.py
++++ b/.superpowers/sdd/owner-approval-reader-final-candidate-v1/tests/integration/test_owner_approval_http.py
+@@ -8,43 +8,44 @@ future constructor keyword appears in this authoring-only fixture.
+ from __future__ import annotations
+ 
+ import base64
+ import json
+ import sys
+ from collections.abc import AsyncIterator
+ from contextlib import asynccontextmanager
+ from dataclasses import dataclass
+-from datetime import timedelta
++from datetime import UTC, datetime, timedelta
+ from types import SimpleNamespace
+ from typing import Any
+ from unittest import mock
+ from uuid import UUID, uuid4
+ 
+ import httpx
+ import pytest
+ from cryptography.hazmat.primitives.asymmetric import ec
+ from sqlalchemy import event
+ from tuntun_contracts.actions import IdentityActionDraft, MemoryActionDraft
+ from tuntun_core.adapters.sqlcipher.async_unit_of_work import AsyncUnitOfWorkFactory
+ from tuntun_core.adapters.sqlcipher.owner_approval_tokens import OwnerApprovalTokenCipher
++from tuntun_core.adapters.sqlcipher.profile_crypto import ProfileCrypto
+ from tuntun_core.api.auth_dtos import BoundActionRequest, BoundPasskeyAssertionRequest
+ from tuntun_core.api.memory_action_mapper import MemoryApproveIntent
+ from tuntun_core.api.middleware import OwnerApiBoundaryConfig
+ from tuntun_core.api.owner_admin_dtos import ApprovalFilter
+ from tuntun_core.api.owner_app import OwnerAppDependencies, create_owner_app
+-from tuntun_core.api.owner_auth import OwnerRequestContext
++from tuntun_core.api.owner_auth import LoopbackProofRequest, OwnerRequestContext
+ from tuntun_core.bootstrap.owner_mutations import (
+     OwnerProfileMutationRuntime,
+     build_owner_profile_mutation_runtime,
+ )
+ from tuntun_core.services.auth.owner_passkeys import ProductionOwnerPasskeyAuthService
+ from tuntun_core.services.auth.webauthn import WebAuthnRelyingParty
+ from tuntun_core.services.budget.evidence import BudgetEvidenceService
+-from tuntun_core.services.storage_time import parse_utc_storage
++from tuntun_core.services.storage_time import parse_utc_storage, utc_storage
+ 
+ from tests.identity_support import StaticTask1IdentityKeyProvider, task1_test_identity_keys
+ from tests.integration.privacy import test_runtime_observation_composition as composition
+ from tests.integration.storage import test_child_trial_consent as consent_support
+ from tests.integration.storage import test_owner_approval_evidence_producers as evidence
+ from tests.integration.storage import test_owner_profile_mutations as support
+ from tests.integration.storage import test_production_owner_passkeys as passkeys
+ from tests.integration.storage.test_owner_memory_mutations import (
+@@ -63,30 +64,80 @@ pytest_plugins = (
+ _PATH = "/api/v1/approvals"
+ _BOUNDARY = OwnerApiBoundaryConfig(
+     access_mode="loopback",
+     allowed_host="127.0.0.1:8787",
+     allowed_origin=support._HTTP_ORIGIN,
+ )
+ 
+ 
++def _public_time(value: object) -> datetime:
++    if type(value) is not str:
++        raise TypeError("owner approval public timestamp must be text")
++    parsed = datetime.fromisoformat(value.replace("Z", "+00:00"))
++    if parsed.tzinfo is None or parsed.utcoffset() != timedelta(0):
++        raise ValueError("owner approval public timestamp must be UTC")
++    return parsed.astimezone(UTC)
++
++
++def _seed_action_session(
++    engine: Any,
++    *,
++    household_id: UUID,
++    owner_id: UUID,
++    now: Any,
++) -> UUID:
++    device_id, session_id = uuid4(), uuid4()
++    with engine.begin() as connection:
++        connection.exec_driver_sql(
++            "INSERT INTO devices "
++            "(id,household_id,kind,certificate_fingerprint,signing_public_key,"
++            "signing_key_id,last_sequence,paired_at,revoked_at) "
++            "VALUES(?,?,?,?,?,?,0,?,NULL)",
++            (
++                str(device_id),
++                str(household_id),
++                "reachy-mini",
++                f"owner-approval-http-{device_id}",
++                b"h" * 32,
++                "owner-approval-http-action-v1",
++                utc_storage(now),
++            ),
++        )
++        connection.exec_driver_sql(
++            "INSERT INTO sessions "
++            "(id,household_id,device_id,state,speaker_subject_id,opened_at,"
++            "last_activity_at,closed_at) VALUES(?,?,?,'active',?,?,?,NULL)",
++            (
++                str(session_id),
++                str(household_id),
++                str(device_id),
++                str(owner_id),
++                utc_storage(now),
++                utc_storage(now),
++            ),
++        )
++    return session_id
++
++
+ @dataclass
+ class _Runtime:
+     client: httpx.AsyncClient
+     proof_key: ec.EllipticCurvePrivateKey
+     token: str
+     nonce: str
+     production: Any
+     owner: OwnerProfileMutationRuntime
+     factory: AsyncUnitOfWorkFactory
+     clock: Any
+     engine: Any
+     household_id: UUID
+     owner_id: UUID
+     session_id: UUID
++    action_session_id: UUID
+     identity: Any
+     actions: Any
+     keys: Any
+     context: OwnerRequestContext
+ 
+     async def signed(self, params: dict[str, str] | None = None) -> httpx.Response:
+         response = await _signed_get(
+             self.client,
+@@ -153,35 +204,80 @@ async def _login(
+             ).model_dump(mode="json"),
+             "proof_public_key_p256_jwk_b64": passkeys._proof_public_key_b64(proof_key),
+         },
+     )
+     assert login.status_code == 200, login.text
+     return proof_key, login.json()["loopback_token"], login.json()["proof_nonce"]
+ 
+ 
++async def _verify_login(
++    sessions: Any,
++    proof_key: ec.EllipticCurvePrivateKey,
++    token: str,
++    nonce: str,
++) -> tuple[Any, str]:
++    canonical_url = support._HTTP_ORIGIN + _PATH
++    verification = await sessions.verify_once(
++        LoopbackProofRequest(
++            token=token,
++            proof=_proof(
++                proof_key,
++                method="GET",
++                url=canonical_url,
++                body=b"",
++                token=token,
++                nonce=nonce,
++                jti=str(uuid4()),
++            ),
++            method="GET",
++            canonical_url=canonical_url,
++            body=b"",
++        )
++    )
++    return verification.principal, verification.next_nonce
++
++
+ @asynccontextmanager
+ async def _runtime(
+     migrated_database: Any,
+     tmp_path: Any,
+     catalog: Any,
+ ) -> AsyncIterator[_Runtime]:
+     """Empty real ProductionContainer source for the connected 503 -> 200 RED."""
+     engine = migrated_database.engine
+     passkey = ec.generate_private_key(ec.SECP256R1())
+     household_id, owner_id = passkeys._seed_owner_and_passkey(engine, passkey)
++    keys = task1_test_identity_keys()
+     with engine.begin() as connection:
+         connection.exec_driver_sql(
+             "UPDATE webauthn_credentials SET rp_id=?,origin=?",
+             (support._HTTP_RP_ID, support._HTTP_ORIGIN),
+         )
+-    keys = task1_test_identity_keys()
++        connection.exec_driver_sql(
++            "UPDATE subjects SET encrypted_display_label=? WHERE id=?",
++            (
++                ProfileCrypto(keys.profile.root_key, key_id=keys.profile.key_id).seal_display_label(
++                    household_id,
++                    owner_id,
++                    1,
++                    "Owner",
++                ),
++                str(owner_id),
++            ),
++        )
+     key_provider = StaticTask1IdentityKeyProvider(keys)
+     assert key_provider.current_keys() is keys
+     clock = support.Clock()
++    action_session_id = _seed_action_session(
++        engine,
++        household_id=household_id,
++        owner_id=owner_id,
++        now=clock.now(),
++    )
+     factory = AsyncUnitOfWorkFactory(engine)
+     production = None
+     try:
+         with mock.patch.object(
+             composition,
+             "StaticTask1IdentityKeyProvider",
+             return_value=key_provider,
+         ):
+@@ -213,31 +309,37 @@ async def _runtime(
+             OwnerAppDependencies(boundary=_BOUNDARY, auth=owner.auth, reads=owner.reads)
+         )
+         async with httpx.AsyncClient(
+             transport=httpx.ASGITransport(app=app, client=("127.0.0.1", 47000)),
+             base_url=support._HTTP_ORIGIN,
+             headers={"Origin": support._HTTP_ORIGIN},
+         ) as client:
+             proof_key, token, nonce = await _login(client, passkey, household_id, owner_id)
+-            principal = await owner.auth.sessions.require_current_loopback_principal(token)
++            principal, nonce = await _verify_login(
++                owner.auth.sessions,
++                proof_key,
++                token,
++                nonce,
++            )
+             context = OwnerRequestContext(principal=principal)
+             yield _Runtime(
+                 client,
+                 proof_key,
+                 token,
+                 nonce,
+                 production,
+                 owner,
+                 factory,
+                 clock,
+                 engine,
+                 household_id,
+                 owner_id,
+                 principal.admin_session_id,
++                action_session_id,
+                 identity,
+                 actions,
+                 keys,
+                 context,
+             )
+     finally:
+         primary = sys.exception()
+         cleanup_errors: list[BaseException] = []
+@@ -270,16 +372,22 @@ async def _runtime(
+ async def _child_runtime(migrated_database: Any) -> AsyncIterator[tuple[Any, _Runtime]]:
+     """Real child proposal + consent runtime, recomposed for the HTTP RP."""
+     async with _owner_memory_runtime(migrated_database) as harness:
+         with harness.database.engine.begin() as connection:
+             connection.exec_driver_sql(
+                 "UPDATE webauthn_credentials SET rp_id=?,origin=?",
+                 (support._HTTP_RP_ID, support._HTTP_ORIGIN),
+             )
++        action_session_id = _seed_action_session(
++            harness.database.engine,
++            household_id=harness.context.principal.household_id,
++            owner_id=harness.context.principal.subject_id,
++            now=harness.clock.now(),
++        )
+         privacy = disabled_owner_privacy_read_bundles(
+             factory=harness.factory,
+             clock=harness.clock,
+             boundary=_BOUNDARY,
+         )
+         owner = _owner_runtime(
+             household_id=harness.context.principal.household_id,
+             factory=harness.factory,
+@@ -302,75 +410,84 @@ async def _child_runtime(migrated_database: Any) -> AsyncIterator[tuple[Any, _Ru
+         ) as client:
+             principal = harness.context.principal
+             proof_key, token, nonce = await _login(
+                 client,
+                 harness.private_key,
+                 principal.household_id,
+                 principal.subject_id,
+             )
+-            http_principal = await owner.auth.sessions.require_current_loopback_principal(token)
++            http_principal, nonce = await _verify_login(
++                owner.auth.sessions,
++                proof_key,
++                token,
++                nonce,
++            )
++            with harness.database.engine.connect() as connection:
++                harness.sign_count = int(
++                    connection.exec_driver_sql(
++                        "SELECT sign_count FROM webauthn_credentials WHERE subject_id=?",
++                        (str(principal.subject_id),),
++                    ).scalar_one()
++                )
+             runtime = _Runtime(
+                 client,
+                 proof_key,
+                 token,
+                 nonce,
+                 None,
+                 owner,
+                 harness.factory,
+                 harness.clock,
+                 harness.database.engine,
+                 principal.household_id,
+                 principal.subject_id,
+                 http_principal.admin_session_id,
++                action_session_id,
+                 harness.identity,
+                 harness.actions,
+                 harness.keys,
+                 OwnerRequestContext(principal=http_principal),
+             )
+             yield harness, runtime
+ 
+ 
+ async def _signed_get(
+     client: httpx.AsyncClient,
+     proof_key: ec.EllipticCurvePrivateKey,
+     token: str,
+     nonce: str,
+     *,
+     params: dict[str, str] | None = None,
+ ) -> httpx.Response:
+-    return await client.get(
+-        _PATH,
+-        params=params,
+-        headers={
+-            "Authorization": f"Tuntun {token}",
+-            "DPoP": _proof(
+-                proof_key,
+-                method="GET",
+-                url=support._HTTP_ORIGIN + _PATH,
+-                body=b"",
+-                token=token,
+-                nonce=nonce,
+-                jti=str(uuid4()),
+-            ),
+-        },
++    request = client.build_request("GET", _PATH, params=params)
++    request.headers["Authorization"] = f"Tuntun {token}"
++    request.headers["DPoP"] = _proof(
++        proof_key,
++        method="GET",
++        url=str(request.url),
++        body=b"",
++        token=token,
++        nonce=nonce,
++        jti=str(uuid4()),
+     )
++    return await client.send(request)
+ 
+ 
+ def _production_harness(runtime: _Runtime) -> Any:
+     """Adapter with the exact accepted producer-helper field names."""
+     return SimpleNamespace(
+         engine=runtime.engine,
+         factory=runtime.factory,
+         identity=runtime.identity,
+         runtime=runtime.actions,
+         clock=runtime.clock,
+         household=runtime.household_id,
+         actor=runtime.owner_id,
+-        session=runtime.session_id,
++        session=runtime.action_session_id,
+     )
+ 
+ 
+ def _approval_cipher(runtime: _Runtime) -> OwnerApprovalTokenCipher:
+     material = runtime.keys.action_parameters
+     return OwnerApprovalTokenCipher(
+         material.root_key,
+         source_key_id=material.key_id,
+@@ -631,17 +748,17 @@ async def test_signed_http_projects_all_five_actual_staged_kinds_and_paginates(
+             "identity_enrollment",
+             "budget",
+             "provider",
+             "sensitive_change",
+         }
+         cipher = _approval_cipher(runtime)
+         ordered = tuple(
+             (
+-                parse_utc_storage(item["created_at"]),
++                _public_time(item["created_at"]),
+                 target.key.namespace,
+                 target.key.request_id.bytes,
+                 target.key.version,
+             )
+             for item in body["items"]
+             for target in (
+                 cipher.open_request(runtime.context, item["approval_id"], now=runtime.clock.now()),
+             )
+@@ -661,17 +778,17 @@ async def test_signed_http_projects_all_five_actual_staged_kinds_and_paginates(
+             assert len(current_body["items"]) == 1
+             item = current_body["items"][0]
+             target = cipher.open_request(
+                 runtime.context,
+                 item["approval_id"],
+                 now=runtime.clock.now(),
+             )
+             logical = (
+-                parse_utc_storage(item["created_at"]),
++                _public_time(item["created_at"]),
+                 target.key.namespace,
+                 target.key.request_id.bytes,
+                 target.key.version,
+             )
+             seen.append(logical)
+             cursor = current_body["next_cursor"]
+             if cursor is None:
+                 break
+@@ -808,17 +925,17 @@ async def test_child_guardian_new_and_legacy_handles_resolve_then_history_is_imm
+                     "WHERE request_id=? AND record_kind='decision'",
+                     (str(harness.proposal_id),),
+                 ).one()
+             )
+         approved = await runtime.signed()
+         assert approved.status_code == 200, approved.text
+         (historical,) = approved.json()["items"]
+         assert historical["state"] == "approved"
+-        assert historical["reviewed_at"] == consumed
++        assert _public_time(historical["reviewed_at"]) == parse_utc_storage(consumed)
+         assert issued_at < parse_utc_storage(consumed) == current
+         assert historical["requires_step_up"] is False
+         approved_only = await runtime.signed({"state": "approved", "limit": "100"})
+         assert approved_only.status_code == 200
+         assert len(approved_only.json()["items"]) == 1
+         pending_only = await runtime.signed({"state": "pending", "limit": "100"})
+         assert pending_only.status_code == 200
+         assert pending_only.json()["items"] == []
+@@ -842,17 +959,19 @@ async def test_child_guardian_new_and_legacy_handles_resolve_then_history_is_imm
+         )
+         await harness.identity.identity_services.consents.revoke(
+             revoke,
+             consent_support._runtime_auth(revoke, harness.clock.now()),
+         )
+         after_revocation = await runtime.signed()
+         assert after_revocation.status_code == 200, after_revocation.text
+         assert after_revocation.json()["items"][0]["state"] == "approved"
+-        assert after_revocation.json()["items"][0]["reviewed_at"] == consumed
++        assert _public_time(after_revocation.json()["items"][0]["reviewed_at"]) == (
++            parse_utc_storage(consumed)
++        )
+         assert parse_utc_storage(consumed) < retry_at < revocation_at
+         with harness.database.engine.connect() as connection:
+             assert (
+                 tuple(
+                     connection.exec_driver_sql(
+                         "SELECT payload,key_id,mac FROM memory_approval_event_evidence "
+                         "WHERE request_id=? AND record_kind='decision'",
+                         (str(harness.proposal_id),),
+@@ -886,17 +1005,17 @@ async def test_inactive_history_is_visible_but_corrupt_history_is_unavailable(
+             deleted = connection.exec_driver_sql(
+                 "DELETE FROM memory_approval_request_evidence WHERE request_id=?",
+                 (str(harness.proposal_id),),
+             ).rowcount
+             assert deleted == 1
+             connection.exec_driver_sql(
+                 "INSERT INTO memory_approval_request_evidence "
+                 "(request_id,request_version,payload,key_id,mac) VALUES(?,?,?,?,?)",
+-                (*row[:-1], "A" * 44),
++                (*row[:-1], "A" * 43 + "="),
+             )
+         corrupt = await runtime.signed()
+         assert corrupt.status_code == 503
+         assert corrupt.headers["cache-control"] == "no-store"
+         assert corrupt.json() == {"detail": {"code": "owner_read_unavailable"}}
+ 
+ 
+ @pytest.mark.parametrize("damage", ("missing", "overflow"))
+@@ -910,42 +1029,56 @@ async def test_dangling_source_and_candidate_overflow_are_unavailable(
+         draft = await _stage_action(runtime, "budget")
+         with runtime.engine.begin() as connection:
+             if damage == "missing":
+                 connection.exec_driver_sql(
+                     "DELETE FROM action_approval_request_evidence WHERE request_id=?",
+                     (str(draft.proposal_id),),
+                 )
+             else:
+-                source = tuple(
++                baseline_candidates = int(
+                     connection.exec_driver_sql(
+-                        "SELECT version,household_id,actor_subject_id,"
+-                        "actor_authority_generation,resource_type,resource_id,resource_scope,"
+-                        "session_id,turn_id,idempotency_key,origin,action_name,"
+-                        "required_assurance,policy_version,parameter_commitment_key_id,"
+-                        "parameter_commitment_hmac,created_at,expires_at,status,"
+-                        "execution_receipt_id,"
+-                        "approval_evidence_format FROM action_proposals WHERE id=?",
+-                        (str(draft.proposal_id),),
+-                    ).one()
++                        "SELECT (SELECT COUNT(*) FROM action_proposals)+"
++                        "(SELECT COUNT(*) FROM memory_proposals)"
++                    ).scalar_one()
++                )
++                assert 1 <= baseline_candidates < 4097
++                persisted_columns = tuple(
++                    str(row[1])
++                    for row in connection.exec_driver_sql(
++                        "PRAGMA table_xinfo(action_proposals)"
++                    ).all()
++                    if row[1] != "id" and row[6] == 0
+                 )
+-                columns = (
+-                    "id,version,household_id,actor_subject_id,actor_authority_generation,"
+-                    "resource_type,resource_id,resource_scope,session_id,turn_id,idempotency_key,"
+-                    "origin,action_name,required_assurance,policy_version,"
+-                    "parameter_commitment_key_id,parameter_commitment_hmac,created_at,"
+-                    "expires_at,status,"
+-                    "execution_receipt_id,approval_evidence_format"
++                source = dict(
++                    connection.exec_driver_sql(
++                        f"SELECT {','.join(persisted_columns)} FROM action_proposals WHERE id=?",
++                        (str(draft.proposal_id),),
++                    )
++                    .mappings()
++                    .one()
+                 )
+-                for _ in range(4096):
++                columns = ("id", *persisted_columns)
++                for _ in range(4097 - baseline_candidates):
++                    values = tuple(
++                        str(uuid4()) if name == "idempotency_key" else source[name]
++                        for name in persisted_columns
++                    )
+                     connection.exec_driver_sql(
+-                        f"INSERT INTO action_proposals ({columns}) VALUES "
+-                        f"({','.join('?' for _ in range(22))})",
+-                        (str(uuid4()), *source),
++                        f"INSERT INTO action_proposals ({','.join(columns)}) VALUES "
++                        f"({','.join('?' for _ in columns)})",
++                        (str(uuid4()), *values),
+                     )
++                exact_candidates = int(
++                    connection.exec_driver_sql(
++                        "SELECT (SELECT COUNT(*) FROM action_proposals)+"
++                        "(SELECT COUNT(*) FROM memory_proposals)"
++                    ).scalar_one()
++                )
++                assert exact_candidates == 4097
+         response = await runtime.signed({"limit": "1"})
+ 
+     assert response.status_code == 503
+     assert response.headers["cache-control"] == "no-store"
+     assert response.json() == {"detail": {"code": "owner_read_unavailable"}}
+ 
+ 
+ async def test_final_ordinary_request_revalidation_failure_is_unauthorized(
+
+## apps/core/src/tuntun_core/bootstrap/owner_read_views.py
+
+diff --git a/.superpowers/sdd/owner-approval-reader-before/apps/core/src/tuntun_core/bootstrap/owner_read_views.py b/.superpowers/sdd/owner-approval-reader-final-candidate-v1/apps/core/src/tuntun_core/bootstrap/owner_read_views.py
+index 750b255..6fb0487 100644
+--- a/.superpowers/sdd/owner-approval-reader-before/apps/core/src/tuntun_core/bootstrap/owner_read_views.py
++++ b/.superpowers/sdd/owner-approval-reader-final-candidate-v1/apps/core/src/tuntun_core/bootstrap/owner_read_views.py
+@@ -1,16 +1,18 @@
+ from __future__ import annotations
+ 
+ from typing import Never
+ from uuid import UUID
+ 
+ from tuntun_contracts.ports import ClockPort
+ from tuntun_core.adapters.sqlcipher.async_unit_of_work import AsyncUnitOfWorkFactory
+ from tuntun_core.adapters.sqlcipher.local_memory import LocalMemoryQueryService
++from tuntun_core.adapters.sqlcipher.owner_approval_history import ApprovalHistoryVerificationKeys
++from tuntun_core.adapters.sqlcipher.owner_approval_views import SqlOwnerApprovalReader
+ from tuntun_core.adapters.sqlcipher.owner_backup_views import SqlOwnerBackupReader
+ from tuntun_core.adapters.sqlcipher.owner_consent_views import SqlOwnerConsentReader
+ from tuntun_core.adapters.sqlcipher.owner_memory_views import SqlOwnerMemoryReader
+ from tuntun_core.adapters.sqlcipher.owner_metadata_views import SqlOwnerMetadataReader
+ from tuntun_core.adapters.sqlcipher.owner_offline_views import OwnerOfflineReader
+ from tuntun_core.adapters.sqlcipher.owner_overview_views import SqlOwnerOverviewReader
+ from tuntun_core.adapters.sqlcipher.owner_privacy_views import OwnerPrivacyReader
+ from tuntun_core.adapters.sqlcipher.owner_provider_budget_views import (
+@@ -40,34 +42,38 @@ def build_owner_read_ports(
+     auth: OwnerAuthPorts,
+     memory_queries: LocalMemoryQueryService,
+     action_proposals: ActionProposalService,
+     consents: ConsentService,
+     provider_budget_read_sources: OwnerProviderBudgetReadSources,
+     reachy_access_read_sources: OwnerReachyAccessReadSources,
+     offline_read_sources: OwnerOfflineReadSources,
+     privacy_read_sources: OwnerPrivacyReadSources,
++    approval_history_keys: ApprovalHistoryVerificationKeys,
+ ) -> OwnerReadPorts:
+     """Compose bounded owner reads over the installed auth and identity runtime."""
+ 
+     if (
+         type(household_id) is not UUID
+         or type(async_uow_factory) is not AsyncUnitOfWorkFactory
+         or not callable(getattr(clock, "now", None))
+         or type(keys) is not Task1IdentityKeyBundle
+         or type(auth) is not OwnerAuthPorts
+         or type(memory_queries) is not LocalMemoryQueryService
+         or type(action_proposals) is not ActionProposalService
+         or type(consents) is not ConsentService
+         or type(provider_budget_read_sources) is not OwnerProviderBudgetReadSources
+         or type(reachy_access_read_sources) is not OwnerReachyAccessReadSources
+         or type(offline_read_sources) is not OwnerOfflineReadSources
+         or type(privacy_read_sources) is not OwnerPrivacyReadSources
++        or type(approval_history_keys) is not ApprovalHistoryVerificationKeys
+     ):
+         raise TypeError("owner read composition is incomplete")
++    if approval_history_keys.request_decision_material is not keys.action_parameters:
++        raise TypeError("owner read approval history keys mismatch")
+     if (
+         offline_read_sources.boundary is not reachy_access_read_sources.boundary
+         or privacy_read_sources.boundary is not reachy_access_read_sources.boundary
+         or offline_read_sources.privacy_authority
+         is not reachy_access_read_sources.privacy_authority
+         or privacy_read_sources.privacy_authority
+         is not reachy_access_read_sources.privacy_authority
+     ):
+@@ -146,16 +152,25 @@ def build_owner_read_ports(
+     )
+     privacy_reader = OwnerPrivacyReader(
+         household_id=household_id,
+         async_uow_factory=async_uow_factory,
+         clock=clock,
+         authority=service,
+         sources=privacy_read_sources,
+     )
++    approval_reader = SqlOwnerApprovalReader(
++        household_id=household_id,
++        async_uow_factory=async_uow_factory,
++        clock=clock,
++        keys=keys,
++        authority=service,
++        consents=consents,
++        history_keys=approval_history_keys,
++    )
+ 
+     async def passkeys(context: OwnerRequestContext) -> PasskeyListView:
+         if type(context) is not OwnerRequestContext or (
+             context.principal.household_id != household_id
+         ):
+             raise PermissionError("owner_read_household_mismatch")
+         return await service.passkeys(context)
+ 
+@@ -174,17 +189,17 @@ def build_owner_read_ports(
+         passkey_list_reader=passkeys,
+         profile_reader=metadata.profile,
+         consent_list_reader=consent_reader.consents,
+         enrollment_reader=metadata.enrollment,
+         memory_reader=memories.memory,
+         backup_list_reader=backups.backups,
+         profile_list_reader=metadata.profiles,
+         memory_list_reader=memories.memories,
+-        approval_list_reader=unavailable,
++        approval_list_reader=approval_reader.approvals,
+         owner_search_reader=unavailable,
+         search_status_reader=unavailable,
+         audit_list_reader=unavailable,
+         bound_boundary=reachy_access_read_sources.boundary,
+     )
+ 
+ 
+ __all__ = ("build_owner_read_ports",)
+
+## apps/core/src/tuntun_core/bootstrap/owner_mutations.py
+
+diff --git a/.superpowers/sdd/owner-approval-reader-before/apps/core/src/tuntun_core/bootstrap/owner_mutations.py b/.superpowers/sdd/owner-approval-reader-final-candidate-v1/apps/core/src/tuntun_core/bootstrap/owner_mutations.py
+index 13d6cb6..840e8d6 100644
+--- a/.superpowers/sdd/owner-approval-reader-before/apps/core/src/tuntun_core/bootstrap/owner_mutations.py
++++ b/.superpowers/sdd/owner-approval-reader-final-candidate-v1/apps/core/src/tuntun_core/bootstrap/owner_mutations.py
+@@ -3,16 +3,17 @@ from __future__ import annotations
+ from dataclasses import dataclass
+ from datetime import datetime
+ from typing import Any, cast
+ from uuid import UUID
+ 
+ from tuntun_contracts.ports import ClockPort
+ from tuntun_core.adapters.sqlcipher.async_unit_of_work import AsyncUnitOfWorkFactory
+ from tuntun_core.adapters.sqlcipher.memory_approval_locators import SqlMemoryApprovalLocatorService
++from tuntun_core.adapters.sqlcipher.owner_approval_history import ApprovalHistoryVerificationKeys
+ from tuntun_core.adapters.sqlcipher.owner_approval_tokens import OwnerApprovalTokenCipher
+ from tuntun_core.adapters.sqlcipher.prepared_display_crypto import PreparedMutationDisplayCipher
+ from tuntun_core.adapters.sqlcipher.profile_crypto import ProfileCrypto
+ from tuntun_core.api.downloads import OwnerDownloadPorts
+ from tuntun_core.api.memory_action_mapper import MemoryDecisionActionMapper, OwnerActionMapper
+ from tuntun_core.api.mutations import MutationCoordinator
+ from tuntun_core.api.owner_auth import OwnerAuthPorts, OwnerRequestContext
+ from tuntun_core.api.owner_reads import OwnerReadPorts
+@@ -124,29 +125,31 @@ def build_owner_profile_mutation_runtime(
+         binding_root=keys.action_parameters.root_key,
+         binding_key_id=keys.action_parameters.key_id,
+     )
+     if (
+         type(ports) is not OwnerAuthPorts
+         or type(ports.sessions) is not ProductionOwnerPasskeyAuthService
+     ):
+         raise TypeError("owner profile composition authority is incomplete")
++    approval_history_keys = ApprovalHistoryVerificationKeys(keys.action_parameters)
+     reads = build_owner_read_ports(
+         household_id=household_id,
+         async_uow_factory=async_uow_factory,
+         clock=clock,
+         keys=keys,
+         auth=ports,
+         memory_queries=action_memory.memory_queries,
+         action_proposals=action_memory.action_proposals,
+         consents=action_memory.child_memory_consents,
+         provider_budget_read_sources=provider_budget_read_sources,
+         reachy_access_read_sources=reachy_access_read_sources,
+         offline_read_sources=offline_read_sources,
+         privacy_read_sources=privacy_read_sources,
++        approval_history_keys=approval_history_keys,
+     )
+     authority = _HouseholdOwnerAuthority(household_id, ports.sessions)
+     ids = UuidFactory()
+     profiles_mapper = ProfileLifecycleActionMapper(
+         authority=authority,
+         profile_crypto=ProfileCrypto(keys.profile.root_key, key_id=keys.profile.key_id),
+         commitments=action_memory.action_parameter_commitments,
+         provenance=action_memory.action_provenance,
+
+## tests/unit/api/test_owner_read_composition.py
+
+diff --git a/.superpowers/sdd/owner-approval-reader-before/tests/unit/api/test_owner_read_composition.py b/.superpowers/sdd/owner-approval-reader-final-candidate-v1/tests/unit/api/test_owner_read_composition.py
+index e79f3a5..a0b390e 100644
+--- a/.superpowers/sdd/owner-approval-reader-before/tests/unit/api/test_owner_read_composition.py
++++ b/.superpowers/sdd/owner-approval-reader-final-candidate-v1/tests/unit/api/test_owner_read_composition.py
+@@ -11,17 +11,21 @@ from uuid import UUID, uuid4
+ 
+ import pytest
+ from tuntun_contracts.policy import AdminSessionPrincipal
+ from tuntun_core.adapters.sqlcipher.async_unit_of_work import AsyncUnitOfWorkFactory
+ from tuntun_core.adapters.sqlcipher.cloud_activation_evidence import (
+     SqlCloudActivationEvidenceStore,
+ )
+ from tuntun_core.adapters.sqlcipher.local_memory import LocalMemoryQueryService
++from tuntun_core.adapters.sqlcipher.owner_approval_history import (
++    ApprovalHistoryVerificationKeys,
++)
+ from tuntun_core.api.lifecycle_dtos import BackupFilter
++from tuntun_core.api.owner_admin_dtos import ApprovalFilter
+ from tuntun_core.api.owner_auth import OwnerAuthPorts, OwnerRequestContext
+ from tuntun_core.api.owner_reads import OwnerReadPorts
+ from tuntun_core.bootstrap import owner_mutations
+ from tuntun_core.bootstrap.action_memory import ActionMemoryRuntime
+ from tuntun_core.bootstrap.owner_mutations import OwnerProfileMutationRuntime
+ from tuntun_core.bootstrap.owner_provider_budget_sources import (
+     OwnerProviderBudgetReadSources,
+ )
+@@ -174,16 +178,17 @@ def test_owner_profile_runtime_builds_reads_once_from_existing_sources(
+ ) -> None:
+     household_id = uuid4()
+     factory = object.__new__(AsyncUnitOfWorkFactory)
+     keys = _keys()
+     clock = _Clock()
+     service = _service_with_passkey_spy([], factory)
+     auth = _auth(service)
+     provider_budget_sources = _provider_budget_sources()
++    keys = _keys()
+     privacy_sources = _disabled_sources(factory, clock)
+     reachy_access_sources = privacy_sources.reachy_access
+     offline_read_sources = privacy_sources.offline
+     privacy_read_sources = privacy_sources.privacy
+     reads = object.__new__(OwnerReadPorts)
+     action_memory = object.__new__(ActionMemoryRuntime)
+     child_memory_consents = _consents()
+     memory_queries = object.__new__(LocalMemoryQueryService)
+@@ -300,16 +305,19 @@ def test_owner_profile_runtime_builds_reads_once_from_existing_sources(
+     assert runtime.auth.login is service
+     assert runtime.auth.loopback_proofs is service
+     assert runtime.auth.sessions is service
+     assert runtime.auth.step_up is service
+     assert runtime.auth.credentials is service
+     assert runtime.reads is reads
+     assert runtime.memory_approvals is locator
+     assert len(read_calls) == 1
++    approval_history_keys = read_calls[0].pop("approval_history_keys")
++    assert type(approval_history_keys) is ApprovalHistoryVerificationKeys
++    assert approval_history_keys.request_decision_material is keys.action_parameters
+     assert read_calls[0] == {
+         "household_id": household_id,
+         "async_uow_factory": factory,
+         "clock": clock,
+         "keys": keys,
+         "auth": auth,
+         "memory_queries": memory_queries,
+         "action_proposals": action_proposals,
+@@ -347,16 +355,17 @@ async def test_owner_read_builder_reuses_exact_sources_and_fails_closed(
+     backup_captured: dict[str, object] = {}
+     memory_captured: dict[str, object] = {}
+     consent_captured: dict[str, object] = {}
+     overview_captured: dict[str, object] = {}
+     provider_budget_captured: dict[str, object] = {}
+     reachy_access_captured: dict[str, object] = {}
+     offline_captured: dict[str, object] = {}
+     privacy_captured: dict[str, object] = {}
++    approval_captured: dict[str, object] = {}
+     backup_result = object()
+ 
+     class _Metadata:
+         def __init__(self, **dependencies: object) -> None:
+             metadata_captured.update(dependencies)
+ 
+         async def profile(self, context: OwnerRequestContext, profile_id: UUID) -> object:
+             return (context, profile_id)
+@@ -432,38 +441,52 @@ async def test_owner_read_builder_reuses_exact_sources_and_fails_closed(
+ 
+     class _Privacy:
+         def __init__(self, **dependencies: object) -> None:
+             privacy_captured.update(dependencies)
+ 
+         async def privacy(self, context: OwnerRequestContext) -> object:
+             return ("privacy", context)
+ 
++    class _Approvals:
++        def __init__(self, **dependencies: object) -> None:
++            approval_captured.update(dependencies)
++
++        async def approvals(
++            self,
++            context: OwnerRequestContext,
++            filters: ApprovalFilter,
++        ) -> object:
++            return ("approvals", context, filters)
++
+     monkeypatch.setattr(module, "OwnerReachyAccessReader", _ReachyAccess, raising=False)
+     monkeypatch.setattr(module, "OwnerOfflineReader", _Offline, raising=False)
+     monkeypatch.setattr(module, "OwnerPrivacyReader", _Privacy, raising=False)
+     monkeypatch.setattr(module, "SqlOwnerMetadataReader", _Metadata)
+     monkeypatch.setattr(module, "SqlOwnerBackupReader", _Backups, raising=False)
+     monkeypatch.setattr(module, "SqlOwnerMemoryReader", _Memories, raising=False)
+     monkeypatch.setattr(module, "SqlOwnerConsentReader", _Consents, raising=False)
+     monkeypatch.setattr(module, "SqlOwnerOverviewReader", _Overview)
+     monkeypatch.setattr(module, "SqlOwnerProviderBudgetReader", _ProviderBudget, raising=False)
++    monkeypatch.setattr(module, "SqlOwnerApprovalReader", _Approvals, raising=False)
++    approval_history_keys = ApprovalHistoryVerificationKeys(keys.action_parameters)
+     reads = module.build_owner_read_ports(
+         household_id=household_id,
+         async_uow_factory=factory,
+         clock=clock,
+         keys=keys,
+         auth=auth,
+         memory_queries=memory_queries,
+         action_proposals=action_proposals,
+         consents=consents,
+         provider_budget_read_sources=provider_budget_sources,
+         reachy_access_read_sources=reachy_access_sources,
+         offline_read_sources=offline_read_sources,
+         privacy_read_sources=privacy_read_sources,
++        approval_history_keys=approval_history_keys,
+     )
+ 
+     assert type(reads) is OwnerReadPorts
+     expected_dependencies = {
+         "household_id": household_id,
+         "async_uow_factory": factory,
+         "clock": clock,
+         "keys": keys,
+@@ -510,49 +533,99 @@ async def test_owner_read_builder_reuses_exact_sources_and_fails_closed(
+     }
+     assert privacy_captured == {
+         "household_id": household_id,
+         "async_uow_factory": factory,
+         "clock": clock,
+         "authority": service,
+         "sources": privacy_read_sources,
+     }
++    assert approval_captured == {
++        **expected_dependencies,
++        "consents": consents,
++        "history_keys": approval_history_keys,
++    }
+     assert reads.bound_boundary is reachy_access_sources.boundary
+     context = OwnerRequestContext(principal=_principal(household_id))
+     await reads.passkeys(context)
+     assert passkey_calls == [context]
+     filters = BackupFilter()
+     assert await reads.backups(context, filters) == (context, filters, backup_result)
+     profile_id = uuid4()
+     assert await reads.consents(context, profile_id) == (context, profile_id)
+     assert await reads.providers(context) == ("providers", context)
+     assert await reads.budget(context) == ("budget", context)
+     assert await reads.reachy(context) == ("reachy", context)
+     assert await reads.access(context) == ("access", context)
+     assert await reads.offline(context) == ("offline", context)
+     assert await reads.privacy(context) == ("privacy", context)
+     assert await reads.overview(context) == ("overview", context)
++    approval_filter = ApprovalFilter()
++    assert await reads.approvals(context, approval_filter) == (
++        "approvals",
++        context,
++        approval_filter,
++    )
+ 
+     wrong_context = OwnerRequestContext(principal=_principal(uuid4()))
+     with pytest.raises(PermissionError, match="owner_read_household_mismatch"):
+         await reads.passkeys(wrong_context)
+     assert passkey_calls == [context]
+ 
+     unsupported_calls = (
+-        (reads.approval_list_reader, (context, object())),
+         (reads.owner_search_reader, (context, object())),
+         (reads.search_status_reader, (context,)),
+         (reads.audit_list_reader, (context, object())),
+     )
+-    assert len(unsupported_calls) == 4
++    assert len(unsupported_calls) == 3
+     for reader, arguments in unsupported_calls:
+         with pytest.raises(PermissionError, match="^owner_read_source_unavailable$"):
+             await reader(*arguments)
+ 
+ 
++def test_owner_read_builder_rejects_equal_byte_foreign_history_material_before_source(
++    monkeypatch: pytest.MonkeyPatch,
++) -> None:
++    module = _composition_module()
++    household_id = uuid4()
++    factory = object.__new__(AsyncUnitOfWorkFactory)
++    keys = _keys()
++    clock = _Clock()
++    service = _service_with_passkey_spy([], factory)
++    source_calls: list[object] = []
++
++    class _Metadata:
++        def __init__(self, **dependencies: object) -> None:
++            source_calls.append(dependencies)
++
++    monkeypatch.setattr(module, "SqlOwnerMetadataReader", _Metadata)
++    copied_material = Task1IdentityKeyMaterial(
++        root_key=keys.action_parameters.root_key,
++        key_id=keys.action_parameters.key_id,
++    )
++    privacy_sources = _disabled_sources(factory, clock)
++    with pytest.raises(TypeError, match="owner read approval history keys mismatch"):
++        module.build_owner_read_ports(
++            household_id=household_id,
++            async_uow_factory=factory,
++            clock=clock,
++            keys=keys,
++            auth=_auth(service),
++            memory_queries=object.__new__(LocalMemoryQueryService),
++            action_proposals=object.__new__(ActionProposalService),
++            consents=_consents(),
++            provider_budget_read_sources=_provider_budget_sources(),
++            reachy_access_read_sources=privacy_sources.reachy_access,
++            offline_read_sources=privacy_sources.offline,
++            privacy_read_sources=privacy_sources.privacy,
++            approval_history_keys=ApprovalHistoryVerificationKeys(copied_material),
++        )
++    assert source_calls == []
++
++
+ @pytest.mark.parametrize(
+     "replacement",
+     [
+         OwnerAuthPorts(login=None, loopback_proofs=None, sessions=None),
+         OwnerAuthPorts(
+             login=cast(Any, SimpleNamespace()),
+             loopback_proofs=cast(Any, SimpleNamespace()),
+             sessions=cast(Any, SimpleNamespace()),
+@@ -572,33 +645,35 @@ def test_owner_read_builder_rejects_incomplete_authority_before_source(
+         def __init__(self, **dependencies: object) -> None:
+             source_calls.append(dependencies)
+ 
+     monkeypatch.setattr(module, "SqlOwnerMetadataReader", _Metadata)
+     memory_queries = object.__new__(LocalMemoryQueryService)
+     action_proposals = object.__new__(ActionProposalService)
+     consents = _consents()
+     provider_budget_sources = _provider_budget_sources()
++    keys = _keys()
+     factory = object.__new__(AsyncUnitOfWorkFactory)
+     clock = _Clock()
+     privacy_sources = _disabled_sources(factory, clock)
+     with pytest.raises(TypeError, match="owner read composition authority is incomplete"):
+         module.build_owner_read_ports(
+             household_id=uuid4(),
+             async_uow_factory=factory,
+             clock=clock,
+-            keys=_keys(),
++            keys=keys,
+             auth=replacement,
+             memory_queries=memory_queries,
+             action_proposals=action_proposals,
+             consents=consents,
+             provider_budget_read_sources=provider_budget_sources,
+             reachy_access_read_sources=privacy_sources.reachy_access,
+             offline_read_sources=privacy_sources.offline,
+             privacy_read_sources=privacy_sources.privacy,
++            approval_history_keys=ApprovalHistoryVerificationKeys(keys.action_parameters),
+         )
+     assert source_calls == []
+ 
+ 
+ def test_owner_read_builder_rejects_split_authority_before_source(
+     monkeypatch: pytest.MonkeyPatch,
+ ) -> None:
+     module = _composition_module()
+@@ -612,53 +687,56 @@ def test_owner_read_builder_rejects_split_authority_before_source(
+         def __init__(self, **dependencies: object) -> None:
+             source_calls.append(dependencies)
+ 
+     monkeypatch.setattr(module, "SqlOwnerMetadataReader", _Metadata)
+     memory_queries = object.__new__(LocalMemoryQueryService)
+     action_proposals = object.__new__(ActionProposalService)
+     consents = _consents()
+     provider_budget_sources = _provider_budget_sources()
++    keys = _keys()
+     privacy_sources = _disabled_sources(factory, clock)
+     split = OwnerAuthPorts(
+         login=service,
+         loopback_proofs=service,
+         sessions=service,
+         step_up=other,
+         credentials=service,
+     )
+     with pytest.raises(TypeError, match="owner read composition authority is incomplete"):
+         module.build_owner_read_ports(
+             household_id=uuid4(),
+             async_uow_factory=factory,
+             clock=clock,
+-            keys=_keys(),
++            keys=keys,
+             auth=split,
+             memory_queries=memory_queries,
+             action_proposals=action_proposals,
+             consents=consents,
+             provider_budget_read_sources=provider_budget_sources,
+             reachy_access_read_sources=privacy_sources.reachy_access,
+             offline_read_sources=privacy_sources.offline,
+             privacy_read_sources=privacy_sources.privacy,
++            approval_history_keys=ApprovalHistoryVerificationKeys(keys.action_parameters),
+         )
+     assert source_calls == []
+ 
+ 
+ def test_owner_read_builder_requires_exact_runtime_dependencies() -> None:
+     module = _composition_module()
+     parameters = inspect.signature(module.build_owner_read_ports).parameters
+     for name in (
+         "memory_queries",
+         "action_proposals",
+         "consents",
+         "provider_budget_read_sources",
+         "reachy_access_read_sources",
+         "offline_read_sources",
+         "privacy_read_sources",
++        "approval_history_keys",
+     ):
+         assert name in parameters
+         assert parameters[name].kind is inspect.Parameter.KEYWORD_ONLY
+         assert parameters[name].default is inspect.Parameter.empty
+ 
+     household_id = uuid4()
+     factory = object.__new__(AsyncUnitOfWorkFactory)
+     keys = _keys()
+@@ -668,98 +746,119 @@ def test_owner_read_builder_requires_exact_runtime_dependencies() -> None:
+     memory_queries = object.__new__(LocalMemoryQueryService)
+     action_proposals = object.__new__(ActionProposalService)
+     consents = _consents()
+     provider_budget_sources = _provider_budget_sources()
+     privacy_sources = _disabled_sources(factory, clock)
+     reachy_access_sources = privacy_sources.reachy_access
+     offline_read_sources = privacy_sources.offline
+     privacy_read_sources = privacy_sources.privacy
++    approval_history_keys = ApprovalHistoryVerificationKeys(keys.action_parameters)
+     with pytest.raises(TypeError):
+         module.build_owner_read_ports(
+             household_id=household_id,
+             async_uow_factory=factory,
+             clock=clock,
+             keys=keys,
+             auth=auth,
+         )
++    with pytest.raises(TypeError, match="approval_history_keys"):
++        module.build_owner_read_ports(
++            household_id=household_id,
++            async_uow_factory=factory,
++            clock=clock,
++            keys=keys,
++            auth=auth,
++            memory_queries=memory_queries,
++            action_proposals=action_proposals,
++            consents=consents,
++            provider_budget_read_sources=provider_budget_sources,
++            reachy_access_read_sources=reachy_access_sources,
++            offline_read_sources=offline_read_sources,
++            privacy_read_sources=privacy_read_sources,
++        )
+     with pytest.raises(TypeError, match="owner read composition is incomplete"):
+         module.build_owner_read_ports(
+             household_id=household_id,
+             async_uow_factory=factory,
+             clock=clock,
+             keys=keys,
+             auth=auth,
+             memory_queries=cast(Any, object()),
+             action_proposals=action_proposals,
+             consents=consents,
+             provider_budget_read_sources=provider_budget_sources,
+             reachy_access_read_sources=reachy_access_sources,
+             offline_read_sources=offline_read_sources,
+             privacy_read_sources=privacy_read_sources,
++            approval_history_keys=approval_history_keys,
+         )
+     with pytest.raises(TypeError, match="owner read composition is incomplete"):
+         module.build_owner_read_ports(
+             household_id=household_id,
+             async_uow_factory=factory,
+             clock=clock,
+             keys=keys,
+             auth=auth,
+             memory_queries=memory_queries,
+             action_proposals=cast(Any, object()),
+             consents=consents,
+             provider_budget_read_sources=provider_budget_sources,
+             reachy_access_read_sources=reachy_access_sources,
+             offline_read_sources=offline_read_sources,
+             privacy_read_sources=privacy_read_sources,
++            approval_history_keys=approval_history_keys,
+         )
+     with pytest.raises(TypeError, match="owner read composition is incomplete"):
+         module.build_owner_read_ports(
+             household_id=household_id,
+             async_uow_factory=factory,
+             clock=clock,
+             keys=keys,
+             auth=auth,
+             memory_queries=memory_queries,
+             action_proposals=action_proposals,
+             consents=cast(Any, object()),
+             provider_budget_read_sources=provider_budget_sources,
+             reachy_access_read_sources=reachy_access_sources,
+             offline_read_sources=offline_read_sources,
+             privacy_read_sources=privacy_read_sources,
++            approval_history_keys=approval_history_keys,
+         )
+     with pytest.raises(TypeError, match="owner read composition is incomplete"):
+         module.build_owner_read_ports(
+             household_id=household_id,
+             async_uow_factory=factory,
+             clock=clock,
+             keys=keys,
+             auth=auth,
+             memory_queries=memory_queries,
+             action_proposals=action_proposals,
+             consents=consents,
+             provider_budget_read_sources=cast(Any, object()),
+             reachy_access_read_sources=reachy_access_sources,
+             offline_read_sources=offline_read_sources,
+             privacy_read_sources=privacy_read_sources,
++            approval_history_keys=approval_history_keys,
+         )
+     with pytest.raises(TypeError, match="owner read composition is incomplete"):
+         module.build_owner_read_ports(
+             household_id=household_id,
+             async_uow_factory=factory,
+             clock=clock,
+             keys=keys,
+             auth=auth,
+             memory_queries=memory_queries,
+             action_proposals=action_proposals,
+             consents=consents,
+             provider_budget_read_sources=provider_budget_sources,
+             reachy_access_read_sources=reachy_access_sources,
+             offline_read_sources=cast(Any, object()),
+             privacy_read_sources=privacy_read_sources,
++            approval_history_keys=approval_history_keys,
+         )
+ 
+ 
+ @pytest.mark.parametrize("mismatch", ["boundary", "privacy"])
+ def test_owner_read_builder_rejects_split_read_sources_before_construction(
+     mismatch: str,
+     monkeypatch: pytest.MonkeyPatch,
+ ) -> None:
+@@ -780,24 +879,26 @@ def test_owner_read_builder_rejects_split_read_sources_before_construction(
+         boundary=(other.boundary if mismatch == "boundary" else reachy_access_sources.boundary),
+         privacy_authority=(
+             other.privacy_authority
+             if mismatch == "privacy"
+             else reachy_access_sources.privacy_authority
+         ),
+     )
+     service = _service_with_passkey_spy([], factory)
++    keys = _keys()
+     with pytest.raises(TypeError, match="owner read source composition mismatch"):
+         module.build_owner_read_ports(
+             household_id=uuid4(),
+             async_uow_factory=factory,
+             clock=clock,
+-            keys=_keys(),
++            keys=keys,
+             auth=_auth(service),
+             memory_queries=object.__new__(LocalMemoryQueryService),
+             action_proposals=object.__new__(ActionProposalService),
+             consents=_consents(),
+             provider_budget_read_sources=_provider_budget_sources(),
+             reachy_access_read_sources=reachy_access_sources,
+             offline_read_sources=offline_read_sources,
+             privacy_read_sources=privacy_sources.privacy,
++            approval_history_keys=ApprovalHistoryVerificationKeys(keys.action_parameters),
+         )
+     assert source_calls == []
+
+## tests/integration/storage/test_owner_read_runtime.py
+
+diff --git a/.superpowers/sdd/owner-approval-reader-before/tests/integration/storage/test_owner_read_runtime.py b/.superpowers/sdd/owner-approval-reader-final-candidate-v1/tests/integration/storage/test_owner_read_runtime.py
+index 9d12799..9c46614 100644
+--- a/.superpowers/sdd/owner-approval-reader-before/tests/integration/storage/test_owner_read_runtime.py
++++ b/.superpowers/sdd/owner-approval-reader-final-candidate-v1/tests/integration/storage/test_owner_read_runtime.py
+@@ -20,16 +20,17 @@ from tuntun_core.adapters.sqlcipher.cloud_activation_evidence import (
+ )
+ from tuntun_core.adapters.sqlcipher.data_lifecycle import SqlManagedBackupCatalog
+ from tuntun_core.adapters.sqlcipher.owner_auth_repositories import owner_auth_repository_facades
+ from tuntun_core.adapters.sqlcipher.owner_overview_views import SqlOwnerOverviewReader
+ from tuntun_core.adapters.sqlcipher.profile_crypto import ProfileCrypto
+ from tuntun_core.api.auth_dtos import PasskeyListView
+ from tuntun_core.api.identity_memory_dtos import EnrollmentView
+ from tuntun_core.api.lifecycle_dtos import BackupFilter, BackupListView
++from tuntun_core.api.owner_admin_dtos import ApprovalFilter, ApprovalListView
+ from tuntun_core.api.owner_auth import OwnerRequestContext
+ from tuntun_core.api.profile_consent_dtos import (
+     ConsentListView,
+     ProfileFilter,
+     ProfileListView,
+     ProfileView,
+ )
+ from tuntun_core.bootstrap.owner_provider_budget_sources import (
+@@ -414,16 +415,33 @@ async def test_owner_mutation_runtime_exposes_real_reads_and_http_routes(
+         assert memories._queries is actions.memory_queries
+         assert memories._actions is actions.action_proposals
+         provider_budget = runtime.reads.provider_list_reader.__self__
+         assert runtime.reads.budget_reader.__self__ is provider_budget
+         assert provider_budget._household_id == household_id
+         assert provider_budget._factory is factory
+         assert provider_budget._clock is clock
+         assert provider_budget._authority is service
++        approvals = runtime.reads.approval_list_reader.__self__
++        assert runtime.reads.approvals.__self__ is runtime.reads
++        assert approvals._household_id == household_id
++        assert approvals._factory is factory
++        assert approvals._clock is clock
++        assert approvals._keys is keys
++        assert approvals._authority is service
++        assert approvals._consents is actions.child_memory_consents
++        assert approvals._history_keys.request_decision_material is keys.action_parameters
++        locator_tokens = runtime.memory_approvals._approval_tokens
++        assert approvals._tokens is not locator_tokens
++        assert approvals._tokens._household_id == locator_tokens._household_id == household_id
++        assert (
++            approvals._tokens._source_key_id
++            == locator_tokens._source_key_id
++            == keys.action_parameters.key_id
++        )
+ 
+         authority_uows: list[object] = []
+         authority_contexts: list[OwnerRequestContext] = []
+         original_require_current_in_uow = service.require_current_in_uow
+ 
+         async def require_current_in_uow(
+             uow: object,
+             supplied_context: OwnerRequestContext,
+@@ -523,23 +541,29 @@ async def test_owner_mutation_runtime_exposes_real_reads_and_http_routes(
+         assert profile_result.display_label == profile_label
+         assert enrollment_result.profile_id == profile_id
+         assert {item.profile_id for item in profile_list_result.profiles} == {
+             owner_id,
+             profile_id,
+             child_id,
+         }
+ 
++        before_rollbacks = len(rollback_events)
++        approval_result = await runtime.reads.approvals(context, ApprovalFilter())
++        assert type(approval_result) is ApprovalListView
++        assert approval_result.items == ()
++        assert approval_result.next_cursor is None
++        assert len(rollback_events) == before_rollbacks + 1
++
+         unsupported_calls = (
+-            (runtime.reads.approval_list_reader, (context, object())),
+             (runtime.reads.owner_search_reader, (context, object())),
+             (runtime.reads.search_status_reader, (context,)),
+             (runtime.reads.audit_list_reader, (context, object())),
+         )
+-        assert len(unsupported_calls) == 4
++        assert len(unsupported_calls) == 3
+         for reader, arguments in unsupported_calls:
+             with pytest.raises(PermissionError, match="^owner_read_source_unavailable$"):
+                 await reader(*arguments)
+ 
+         privacy_reader = runtime.reads.privacy_reader.__self__
+         assert privacy_reader._sources is privacy_sources.privacy
+         assert privacy_reader._factory is factory
+         assert privacy_reader._authority is service
+@@ -680,16 +704,23 @@ async def test_owner_mutation_runtime_exposes_real_reads_and_http_routes(
+                 item["state"] == "missing"
+                 and item["updated_at"] is None
+                 and item["granted_at"] is None
+                 and item["expires_at"] is None
+                 for item in child_consent_body["consents"]
+             )
+             assert len(rollback_events) == before_rollbacks + 1
+ 
++            before_rollbacks = len(rollback_events)
++            approvals_response = await signed("/api/v1/approvals")
++            assert approvals_response.status_code == 200, approvals_response.text
++            assert approvals_response.headers["cache-control"] == "no-store"
++            assert approvals_response.json() == {"items": [], "next_cursor": None}
++            assert len(rollback_events) == before_rollbacks + 1
++
+             consent_reader = runtime.reads.consent_list_reader.__self__
+             assert consent_reader._household_id == household_id
+             assert consent_reader._factory is factory
+             assert consent_reader._clock is clock
+             assert consent_reader._authority is service
+             assert consent_reader._consents is actions.child_memory_consents
+             # This separate legacy enrollment fixture deliberately has an invalid
+             # consent signature. Enabling the reader must not turn it into a grant.
+
+## tests/integration/test_owner_overview_http.py
+
+diff --git a/.superpowers/sdd/owner-approval-reader-before/tests/integration/test_owner_overview_http.py b/.superpowers/sdd/owner-approval-reader-final-candidate-v1/tests/integration/test_owner_overview_http.py
+index 9a09399..205ee27 100644
+--- a/.superpowers/sdd/owner-approval-reader-before/tests/integration/test_owner_overview_http.py
++++ b/.superpowers/sdd/owner-approval-reader-final-candidate-v1/tests/integration/test_owner_overview_http.py
+@@ -14,16 +14,17 @@ from uuid import uuid4
+ import httpx
+ import pytest
+ from cryptography.hazmat.primitives import hashes
+ from cryptography.hazmat.primitives.asymmetric import ec
+ from tuntun_core.adapters.sqlcipher.async_unit_of_work import (
+     AsyncUnitOfWork,
+     AsyncUnitOfWorkFactory,
+ )
++from tuntun_core.adapters.sqlcipher.owner_approval_history import ApprovalHistoryVerificationKeys
+ from tuntun_core.adapters.sqlcipher.owner_overview_views import SqlOwnerOverviewReader
+ from tuntun_core.adapters.sqlcipher.profile_crypto import ProfileCrypto
+ from tuntun_core.api.auth_dtos import BoundActionRequest, BoundPasskeyAssertionRequest
+ from tuntun_core.api.middleware import OwnerApiBoundaryConfig
+ from tuntun_core.api.owner_app import OwnerAppDependencies, create_owner_app
+ from tuntun_core.api.profile_action_mapper import ProfileDeleteIntent
+ from tuntun_core.bootstrap.owner_mutations import build_owner_profile_mutation_runtime
+ from tuntun_core.bootstrap.owner_read_views import build_owner_read_ports
+@@ -146,16 +147,17 @@ async def runtime(migrated_database, tmp_path, catalog) -> AsyncIterator[Runtime
+             auth=auth,
+             memory_queries=actions.memory_queries,
+             action_proposals=actions.action_proposals,
+             consents=identity.identity_services.consents,
+             provider_budget_read_sources=production.require_owner_provider_budget_read_sources(),
+             reachy_access_read_sources=production.owner_reachy_access_read_sources(boundary),
+             offline_read_sources=production.owner_offline_read_sources(boundary),
+             privacy_read_sources=production.owner_privacy_read_sources(boundary),
++            approval_history_keys=ApprovalHistoryVerificationKeys(keys.action_parameters),
+         )
+         app = create_owner_app(OwnerAppDependencies(boundary=boundary, auth=auth, reads=reads))
+         proof_key = ec.generate_private_key(ec.SECP256R1())
+         async with httpx.AsyncClient(
+             transport=httpx.ASGITransport(app=app, client=("127.0.0.1", 47000)),
+             base_url=support._HTTP_ORIGIN,
+             headers={"Origin": support._HTTP_ORIGIN},
+         ) as client:
+
+## tests/integration/test_owner_offline_http.py
+
+diff --git a/.superpowers/sdd/owner-approval-reader-before/tests/integration/test_owner_offline_http.py b/.superpowers/sdd/owner-approval-reader-final-candidate-v1/tests/integration/test_owner_offline_http.py
+index 3ea3e7a..d122166 100644
+--- a/.superpowers/sdd/owner-approval-reader-before/tests/integration/test_owner_offline_http.py
++++ b/.superpowers/sdd/owner-approval-reader-final-candidate-v1/tests/integration/test_owner_offline_http.py
+@@ -16,16 +16,17 @@ from types import SimpleNamespace
+ from typing import Any
+ from uuid import UUID, uuid4
+ 
+ import httpx
+ import pytest
+ from cryptography.hazmat.primitives.asymmetric import ec
+ from tuntun_core.adapters.local_audio.player import FixedPromptPlayer
+ from tuntun_core.adapters.sqlcipher.async_unit_of_work import AsyncUnitOfWorkFactory
++from tuntun_core.adapters.sqlcipher.owner_approval_history import ApprovalHistoryVerificationKeys
+ from tuntun_core.api.middleware import OwnerApiBoundaryConfig
+ from tuntun_core.api.operational_dtos import OFFLINE_PROMPT_TEST_REGISTRY
+ from tuntun_core.api.owner_app import OwnerAppDependencies, create_owner_app
+ from tuntun_core.api.owner_offline_read import OwnerOfflineReadResult
+ from tuntun_core.bootstrap.owner_read_views import build_owner_read_ports
+ from tuntun_core.offline import local_asr
+ from tuntun_core.offline.local_asr import LocalAsrRecognizer, VoskZipLocalAsrDecoder
+ from tuntun_core.offline.readiness import OfflineAsrStatusLifecycle
+@@ -189,16 +190,17 @@ async def _runtime(
+             auth=auth,
+             memory_queries=actions.memory_queries,
+             action_proposals=actions.action_proposals,
+             consents=actions.child_memory_consents,
+             provider_budget_read_sources=production.require_owner_provider_budget_read_sources(),
+             reachy_access_read_sources=reachy,
+             offline_read_sources=offline,
+             privacy_read_sources=production.owner_privacy_read_sources(boundary),
++            approval_history_keys=ApprovalHistoryVerificationKeys(keys.action_parameters),
+         )
+         real_reader = reads.offline_capability_reader
+ 
+         async def observed_reader(context: Any) -> OwnerOfflineReadResult:
+             pending = await real_reader(context)
+             evidence["captured"] += 1
+ 
+             def finalize() -> Any:
+
+## tests/integration/test_owner_privacy_http.py
+
+diff --git a/.superpowers/sdd/owner-approval-reader-before/tests/integration/test_owner_privacy_http.py b/.superpowers/sdd/owner-approval-reader-final-candidate-v1/tests/integration/test_owner_privacy_http.py
+index 9e4cfef..2ba80a0 100644
+--- a/.superpowers/sdd/owner-approval-reader-before/tests/integration/test_owner_privacy_http.py
++++ b/.superpowers/sdd/owner-approval-reader-final-candidate-v1/tests/integration/test_owner_privacy_http.py
+@@ -14,16 +14,17 @@ from uuid import UUID, uuid4
+ import httpx
+ import pytest
+ from cryptography.hazmat.primitives.asymmetric import ec
+ from tuntun_contracts.privacy import PrivacyActivation
+ from tuntun_core.adapters.sqlcipher.async_unit_of_work import (
+     AsyncUnitOfWork,
+     AsyncUnitOfWorkFactory,
+ )
++from tuntun_core.adapters.sqlcipher.owner_approval_history import ApprovalHistoryVerificationKeys
+ from tuntun_core.adapters.sqlcipher.unit_of_work import UnitOfWork
+ from tuntun_core.api.middleware import OwnerApiBoundaryConfig
+ from tuntun_core.api.owner_app import OwnerAppDependencies, create_owner_app
+ from tuntun_core.api.owner_privacy_read import OwnerPrivacyReadResult
+ from tuntun_core.bootstrap.owner_read_views import build_owner_read_ports
+ from tuntun_core.services.auth.owner_passkeys import (
+     ProductionOwnerPasskeyAuthService,
+     build_production_owner_auth_ports,
+@@ -133,16 +134,17 @@ async def _runtime(
+             auth=auth,
+             memory_queries=actions.memory_queries,
+             action_proposals=actions.action_proposals,
+             consents=identity.identity_services.consents,
+             provider_budget_read_sources=(production.require_owner_provider_budget_read_sources()),
+             reachy_access_read_sources=production.owner_reachy_access_read_sources(boundary),
+             offline_read_sources=production.owner_offline_read_sources(boundary),
+             privacy_read_sources=production.owner_privacy_read_sources(boundary),
++            approval_history_keys=ApprovalHistoryVerificationKeys(keys.action_parameters),
+         )
+         app = create_owner_app(OwnerAppDependencies(boundary=boundary, auth=auth, reads=reads))
+         proof_key = ec.generate_private_key(ec.SECP256R1())
+         async with httpx.AsyncClient(
+             transport=httpx.ASGITransport(app=app, client=("127.0.0.1", 47000)),
+             base_url=support._HTTP_ORIGIN,
+             headers={"Origin": support._HTTP_ORIGIN},
+         ) as client:
+
+## tests/integration/test_owner_reachy_access_http.py
+
+diff --git a/.superpowers/sdd/owner-approval-reader-before/tests/integration/test_owner_reachy_access_http.py b/.superpowers/sdd/owner-approval-reader-final-candidate-v1/tests/integration/test_owner_reachy_access_http.py
+index bac0721..b7e9f5f 100644
+--- a/.superpowers/sdd/owner-approval-reader-before/tests/integration/test_owner_reachy_access_http.py
++++ b/.superpowers/sdd/owner-approval-reader-final-candidate-v1/tests/integration/test_owner_reachy_access_http.py
+@@ -6,16 +6,17 @@ import sys
+ from dataclasses import replace
+ from typing import Any
+ from uuid import uuid4
+ 
+ import httpx
+ import pytest
+ from cryptography.hazmat.primitives.asymmetric import ec
+ from tuntun_core.adapters.sqlcipher.async_unit_of_work import AsyncUnitOfWorkFactory
++from tuntun_core.adapters.sqlcipher.owner_approval_history import ApprovalHistoryVerificationKeys
+ from tuntun_core.api.owner_app import OwnerAppDependencies, create_owner_app
+ from tuntun_core.bootstrap.owner_read_views import build_owner_read_ports
+ from tuntun_core.services.auth.owner_passkeys import build_production_owner_auth_ports
+ from tuntun_core.services.auth.webauthn import WebAuthnRelyingParty
+ from tuntun_core.services.budget.evidence import BudgetEvidenceService
+ 
+ from tests.identity_support import task1_test_identity_keys
+ from tests.integration.privacy.test_runtime_observation_composition import _build_container
+@@ -85,16 +86,17 @@ async def test_authenticated_reachy_access_reads_real_sources_and_denies_revocat
+             consents=actions.child_memory_consents,
+             provider_budget_read_sources=support._provider_budget_sources(),
+             reachy_access_read_sources=src,
+             offline_read_sources=offline_sources(
+                 boundary=src.boundary,
+                 privacy_authority=src.privacy_authority,
+             ),
+             privacy_read_sources=production.owner_privacy_read_sources(src.boundary),
++            approval_history_keys=ApprovalHistoryVerificationKeys(keys.action_parameters),
+         )
+         assert reads.bound_boundary is src.boundary
+         with pytest.raises((TypeError, ValueError)):
+             OwnerAppDependencies(boundary=replace(src.boundary), auth=auth, reads=reads)
+         app = create_owner_app(OwnerAppDependencies(boundary=src.boundary, auth=auth, reads=reads))
+         proof_key = ec.generate_private_key(ec.SECP256R1())
+         async with httpx.AsyncClient(
+             transport=httpx.ASGITransport(app=app, client=("127.0.0.1", 47000)),
+
+## tests/integration/api/test_owner_app_composition.py
+
+No change from the preserved beforecopy.

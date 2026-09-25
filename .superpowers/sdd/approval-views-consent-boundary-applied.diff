@@ -1,0 +1,131 @@
+--- /private/tmp/tuntun-views-concurrency.dzudZp/consent-before.py	2026-09-25 10:52:24
++++ tests/integration/storage/test_owner_approval_views.py	2026-09-25 11:03:07
+@@ -79,7 +79,6 @@
+     _owner_memory_runtime,
+     _prepare,
+     _provider_budget_sources,
+-    _stage_preference,
+     _verify,
+ )
+ from tests.owner_privacy_read_support import disabled_owner_privacy_read_bundles
+@@ -1714,11 +1713,19 @@
+     require_owner_observation(case.custody)
+ 
+ 
++@pytest.mark.parametrize(
++    "lockout_case",
++    ["guest_identity_services_only_inputs"],
++    indirect=True,
++)
+ async def test_consent_next_change_equality_after_actual_exit_never_publishes(
+-    migrated_database: Any,
++    lockout_case: Any,
+     monkeypatch: pytest.MonkeyPatch,
+ ) -> None:
+-    async with _owner_memory_runtime(migrated_database) as h:
++    case = lockout_case
++
++    async def exercise() -> None:
++        h = await _accepted_owner_memory_harness(case)
+         assert h.consent.expires_at is not None
+         boundary = h.consent.expires_at
+         assert boundary - h.consent.created_at == timedelta(days=365)
+@@ -1731,7 +1738,7 @@
+                 "absolute_expires_at": current + timedelta(hours=8),
+             }
+         )
+-        with h.database.engine.begin() as tx:
++        with owner_sync_connection(h.custody, commit=True) as tx:
+             credential_id, credential_version = tx.exec_driver_sql(
+                 "SELECT id,credential_version FROM webauthn_credentials "
+                 "WHERE household_id=? AND subject_id=? AND revoked_at IS NULL",
+@@ -1769,8 +1776,8 @@
+             )
+         h.context = type(h.context)(principal=principal)
+         monkeypatch.setattr(h.clock, "now", lambda: current)
+-        h.proposal_id = await _stage_preference(h)
+-        with h.database.engine.connect() as tx:
++        h.proposal_id = await _accepted_stage_preference(h)
++        with owner_sync_connection(h.custody) as tx:
+             fresh_deadline = parse_utc_storage(
+                 tx.exec_driver_sql(
+                     "SELECT expires_at FROM memory_proposals WHERE proposal_id=?",
+@@ -1804,22 +1811,70 @@
+ 
+         monkeypatch.setattr(AsyncUnitOfWork, "__aexit__", gated_exit)
+         task: asyncio.Task[Any] | None = None
+-        handled: set[asyncio.Task[Any]] = set()
++        controller_error: BaseException | None = None
++        operation_error: BaseException | None = None
++        settlement_error: BaseException | None = None
+         try:
+-            task = asyncio.create_task(_reader(h).approvals(h.context, ApprovalFilter()))
++            task = lockout_support._tracked_worker(
++                h.factory,
++                _reader(h).approvals(h.context, ApprovalFilter()),
++            )
+             await asyncio.wait_for(entered.wait(), 2)
+             monkeypatch.setattr(h.clock, "now", lambda: boundary)
+             release.set()
+-            try:
+-                with pytest.raises(PermissionError):
+-                    await task
+-            finally:
+-                handled.add(task)
++            # Observe completion without cancelling the reader on controller
++            # interruption. The outer canonical wait retains its ten-second bound.
++            await asyncio.wait((task,))
++        except BaseException as error:
++            controller_error = error
+         finally:
+             release.set()
+-            await _finish_pending_tasks(task, handled=handled)
++            if task is not None:
++                try:
++                    await lockout_support._settle_worker(
++                        h.factory,
++                        task,
++                        release,
++                        controller_error,
++                    )
++                except BaseException as error:
++                    settlement_error = error
++                if task.done():
++                    try:
++                        task.result()
++                    except BaseException as error:
++                        operation_error = error
+ 
++        primary = controller_error
++        for phase, error in (
++            ("controller", controller_error),
++            ("operation", operation_error),
++            ("settlement", settlement_error),
++        ):
++            if error is None:
++                continue
++            case.custody["diagnostics"].append(error)
++            if phase == "operation" and isinstance(error, PermissionError):
++                continue
++            if primary is None:
++                primary = error
++            elif error is not primary:
++                lockout_support._cleanup_note(
++                    primary,
++                    f"consent_boundary_{phase}_secondary:{type(error).__name__}",
++                )
++        if primary is not None:
++            raise primary.with_traceback(primary.__traceback__)
+ 
++        assert task is not None and task.done()
++        with pytest.raises(PermissionError):
++            if operation_error is not None:
++                raise operation_error.with_traceback(operation_error.__traceback__)
++
++    await lockout_support._canonical_await(case.factory, exercise())
++    require_owner_observation(case.custody)
++
++
+ @pytest.mark.parametrize("failure", ("rollback", "exit", "cancel"))
+ async def test_cleanup_failure_or_cancellation_never_publishes_a_model(
+     migrated_database: Any,

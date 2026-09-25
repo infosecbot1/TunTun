@@ -1,0 +1,58 @@
+[
+  {
+    "path": "apps/core/src/tuntun_core/api/provider_budget_read_dtos.py",
+    "sha256": "09e324cc88516c0be7e10d1c28d34e4fd9ad98e2b7665e1609f790d3078292af"
+  },
+  {
+    "path": "apps/core/src/tuntun_core/api/route_contract.py",
+    "sha256": "51b0c074caee92048b3a8fa80d934ecfe8ca561565ea1ddb9d39d9038fa08056"
+  },
+  {
+    "path": "apps/core/src/tuntun_core/api/owner_dto_registry.py",
+    "sha256": "7c34cd402c255f00173fc8230a327f251774ce249631d0f523d21df3ada80caf"
+  },
+  {
+    "path": "apps/core/src/tuntun_core/api/owner_reads.py",
+    "sha256": "8ccbf4865771b69ea0812766556b8b8334840caf9d898e2368e8f30100fd009c"
+  },
+  {
+    "path": "apps/core/src/tuntun_core/api/routes/owner_reads.py",
+    "sha256": "06b5a69ac93d5d3354679aa924ee8de30a6f8ee88734a043cc1b73b2b3dc729d"
+  },
+  {
+    "path": "packages/contracts/openapi/admin-v1.yaml",
+    "sha256": "383785652b139587e077b53b7987db56bcbd8d65647cc203910deab052b7483c"
+  },
+  {
+    "path": "apps/admin/src/api/generated/admin-v1.ts",
+    "sha256": "e6e3aea56a655f505e977d987a959e77f2736f2b2ea0ab7317d53e5d166e9477"
+  },
+  {
+    "path": "apps/admin/src/api/owner-console-client.ts",
+    "sha256": "132ec43e27c812bbb09054c16f34f8cd21969a8dc0b5d51d5fd08894ecca8dc1"
+  },
+  {
+    "path": "apps/admin/src/api/owner-console-client.test.ts",
+    "sha256": "737e537484e27bb0d43a027c22b7cbbbd3ac74bc48b896e72bb2f6baedd1138d"
+  },
+  {
+    "path": "tests/contract/test_owner_provider_budget_read_dtos.py",
+    "sha256": "43a15df3bef78d8d66f84bcd8631fc8184e1ae644e8a2213642a8bae6e3c63e6"
+  },
+  {
+    "path": "tests/contract/test_owner_api_contract.py",
+    "sha256": "ef89cff101ee720f860c5c1a2a3c14b869672e1b144f27deaf003fa92c1e298f"
+  },
+  {
+    "path": "tests/contract/test_owner_admin_dtos.py",
+    "sha256": "76743990c80712885bf65ddd2e3c66d7fac89a9078c009fb735e18442e62a579"
+  },
+  {
+    "path": "tests/unit/admin/client-types.ts",
+    "sha256": "ba20d0960932c473a764340b6ebbda3fb5e31974651673c40f75bde0a693f7a2"
+  },
+  {
+    "path": "tests/unit/admin/owner-console-client-types.ts",
+    "sha256": "38f8ba5d555de715d10982e3855a5c07677ef6b5d6a134f794bf3faf64d7ecce"
+  }
+]

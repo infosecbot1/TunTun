@@ -1,0 +1,180 @@
+--- .superpowers/sdd/verified-installer-readback-fix-before/apps/core/src/tuntun_core/deploy/installation_ownership.py	2026-09-24 01:27:44
++++ apps/core/src/tuntun_core/deploy/installation_ownership.py	2026-09-24 01:28:49
+@@ -12,6 +12,7 @@
+ from sqlalchemy import Engine
+ from tuntun_contracts.base import canonical_mapping_bytes, parse_bounded_json_value
+ 
++from tuntun_core.adapters.sqlcipher.connection import SQLCipherCleanupError
+ from tuntun_core.adapters.sqlcipher.engine import create_sqlcipher_engine
+ from tuntun_core.adapters.sqlcipher.installation_ownership import (
+     require_exact_genesis_in_tx,
+@@ -57,6 +58,7 @@
+         self._pending_native: NativeTerminal | None = None
+         self._pending_uow: UnitOfWork | None = None
+         self._pending_engine: Engine | None = None
++        self._pending_initialization: SQLCipherCleanupError | None = None
+         self._denied = False
+ 
+     @property
+@@ -355,6 +357,16 @@
+             require_exact_genesis_in_tx(original, intent)
+     except BaseException as error:
+         primary = error
++        if (
++            isinstance(error, SQLCipherCleanupError)
++            and original._native_terminal.native is not error.connection
++        ):
++            # A prebind failure can own a live native and a separate guard even
++            # when the empty capture terminal reports complete. Retain the exact
++            # exception before allocation; it is not authority to retry or adopt
++            # that uncaptured native on this worker.
++            lease._pending_initialization = error
++            lease._denied = True
+     for _ in range(3):
+         if original.closed and original._native_terminal.complete:
+             break
+@@ -362,14 +374,31 @@
+             original.close()
+         except BaseException as error:
+             primary = preserve(primary, error)
+-    if not original.closed or not original._native_terminal.complete:
++    if (
++        lease._pending_initialization is not None
++        or not original.closed
++        or not original._native_terminal.complete
++    ):
+         # Assignment precedes allocation or callback execution.
+         lease._pending_native = original._native_terminal
+         lease._pending_uow = original
+         lease._pending_engine = engine
+         lease._denied = True
+         try:
+-            lease.retain_unreleased((original, original._native_terminal, engine))
++            initialization = lease._pending_initialization
++            if initialization is not None:
++                lease.retain_unreleased(
++                    (
++                        original,
++                        original._native_terminal,
++                        engine,
++                        initialization,
++                        initialization.connection,
++                        initialization.guard,
++                    )
++                )
++            else:
++                lease.retain_unreleased((original, original._native_terminal, engine))
+         except BaseException as error:
+             primary = preserve(primary, error)
+         primary = preserve(primary, RuntimeError("ownership_original_cleanup_incomplete"))
+--- .superpowers/sdd/verified-installer-readback-fix-before/tests/integration/deploy/test_installation_ownership_lifecycle.py	2026-09-24 01:27:44
++++ tests/integration/deploy/test_installation_ownership_lifecycle.py	2026-09-24 01:29:23
+@@ -13,6 +13,7 @@
+ import pytest
+ from sqlalchemy import text
+ from tuntun_contracts.base import canonical_mapping_bytes
++from tuntun_core.adapters.sqlcipher import connection as connection_module
+ from tuntun_core.adapters.sqlcipher.connection import QualifiedSQLCipherConnection
+ from tuntun_core.adapters.sqlcipher.engine import create_sqlcipher_engine
+ from tuntun_core.adapters.sqlcipher.migrations import upgrade_encrypted
+@@ -708,8 +709,100 @@
+             assert lease.quarantined
+         if not ownership_module._POSITIVE_QUARANTINE[before:] and state["native"] is not None:
+             state["native"].close()
++
++
++@pytest.mark.parametrize("merge_fails", [False, True])
++def test_readback_retains_uncaptured_prebind_error_before_parent_recovery(
++    issued_install, monkeypatch, merge_fails
++):
++    _, record, _ = _prepare(issued_install)
++    assert _dispatch(issued_install).exit_code == 0
++    layout = issued_install.layout
++    real_bind = QualifiedSQLCipherConnection._bind_path_guard
++    real_close = QualifiedSQLCipherConnection._close_sqlcipher_base
++    before = len(ownership_module._POSITIVE_QUARANTINE)
++    natives = []
++    guards = []
++    attempts = []
++    primary = RuntimeError("private synthetic prebind failure")
++    cleanup = RuntimeError("private synthetic prebind close failure")
++    removed = []
++    real_unlink = lifecycle_module._unlink_if_exists
++
++    def bind(native, guard):
++        natives.append(native)
++        guards.append(guard)
++        raise primary
+ 
++    def close(native):
++        attempts.append(native)
++        raise cleanup
+ 
++    def fail_merge(self, originals):
++        raise MemoryError("private synthetic retention allocation")
++
++    def observe_unlink(path):
++        if path == layout.database:
++            removed.append(path)
++        real_unlink(path)
++
++    monkeypatch.setattr(QualifiedSQLCipherConnection, "_bind_path_guard", bind)
++    monkeypatch.setattr(QualifiedSQLCipherConnection, "_close_sqlcipher_base", close)
++    monkeypatch.setattr(lifecycle_module, "_unlink_if_exists", observe_unlink)
++    if merge_fails:
++        monkeypatch.setattr(ownership_module._PositiveLease, "_merge_originals", fail_merge)
++    try:
++        with pytest.raises(connection_module.SQLCipherCleanupError) as caught:
++            ownership_module.require_installed_ownership_ready(layout, KEY)
++        error = caught.value
++        assert error.initialization_error is primary
++        assert error.close_error is cleanup and error.__cause__ is cleanup
++        assert error.connection is natives[0] and error.guard is guards[0]
++        assert natives[0]._path_guard is None
++        assert attempts == [natives[0]], "uncaptured native has no outer cleanup authority"
++        retained = ownership_module._POSITIVE_QUARANTINE[before:]
++        assert len(retained) == 1, "uncaptured prebind resources must retain installation admission"
++        lease = retained[0]
++        assert lease._pending_initialization is error
++        assert lease.quarantined and lease._pending_uow is not None
++        assert lease._pending_native is lease._pending_uow._native_terminal
++        assert lease._pending_native.native is None
++        assert lease._pending_engine is not None
++        originals = lease._pending_originals if merge_fails else lease._retained
++        assert originals is not None
++        for expected in (error, natives[0], guards[0], lease._pending_uow, lease._pending_engine):
++            assert any(item is expected for item in originals)
++        assert "private synthetic" not in " ".join(getattr(error, "__notes__", ()))
++        assert not guards[0].reservation.released and not guards[0]._closed
++        with pytest.raises(PermissionError, match="ownership_busy"):
++            fence_installation(layout.database, "failed_install", uuid4())
++        # Parent recovery must retain the database when its own ready readback
++        # has unresolved resources, even though the initializer already ended.
++        with pytest.raises(lifecycle_module.InstallationError, match="needs owner recovery"):
++            lifecycle_module.RecoveryCoordinator(layout, FakeOps()).resume(record.record_id)
++        saved = LifecycleJournal(layout).load(record.record_id)
++        assert lifecycle_module._recovery_failed(saved)
++        assert removed == [] and layout.database.exists()
++        assert not (layout.data / "ownership-continuity/closed.json").exists()
++        assert attempts == [natives[0]]
++    finally:
++        monkeypatch.setattr(QualifiedSQLCipherConnection, "_bind_path_guard", real_bind)
++        monkeypatch.setattr(QualifiedSQLCipherConnection, "_close_sqlcipher_base", real_close)
++        # Only this creation seam knows the original's owner; production cannot
++        # infer that owner from the cleanup exception or promote it to captured.
++        for native in natives:
++            native.close()
++        for guard in guards:
++            with connection_module._hold_open_lock():
++                guard.rollback_connect_failure_locked()
++        for lease in ownership_module._POSITIVE_QUARANTINE[before:]:
++            if lease._pending_engine is not None:
++                lease._pending_engine.dispose()
++            lease._context.__exit__(None, None, None)
++            assert lease.quarantined
++    assert connection_module._registry_snapshot(layout.database) is None
++
++
+ @pytest.mark.parametrize("failure", [RuntimeError("prelaunch"), KeyboardInterrupt()])
+ def test_parent_without_reaped_ack_never_positive_reconciles(issued_install, monkeypatch, failure):
+     _, _, intent = _prepare(issued_install)

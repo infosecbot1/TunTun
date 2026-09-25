@@ -1,0 +1,217 @@
+--- /private/tmp/tuntun-overview-subject-snapshot.f6t6kt/before.py	2026-09-25 05:34:34
++++ tests/integration/storage/test_owner_overview_snapshots.py	2026-09-25 05:35:20
+@@ -46,6 +46,7 @@
+ from tuntun_core.services.storage_time import parse_utc_storage, utc_storage
+ from tuntun_core.services.transactions.mutation_scope import AtomicMutationScope
+ 
++from tests.fixtures.owner_lockout_custody import owner_original
+ from tests.integration.actions import test_external_execution as external_support
+ from tests.integration.actions.test_action_repository import (
+     _claim_factory,
+@@ -61,8 +62,11 @@
+     _RecordingAudit,
+ )
+ from tests.integration.storage import test_owner_metadata_views as support
++from tests.owner_lockout_support import _canonical_await, _canonical_sql
+ 
++pytest_plugins = ("tests.owner_lockout_support",)
+ metadata_runtime = support.runtime
++persona_metadata_runtime = support.persona_metadata_runtime
+ pytestmark = pytest.mark.asyncio
+ 
+ 
+@@ -218,39 +222,50 @@
+     return proposal, prepared
+ 
+ 
+-async def test_real_household_totals_do_not_decrypt(metadata_runtime, monkeypatch) -> None:
+-    rt = metadata_runtime
+-    support._profile(rt, active=0, revoked=rt.clock.now())
++@pytest.mark.parametrize("lockout_case", ["identity_base"], indirect=True)
++async def test_real_household_totals_do_not_decrypt(
++    persona_metadata_runtime: Any, monkeypatch: Any
++) -> None:
++    rt = persona_metadata_runtime
++    await _canonical_await(
++        rt.factory,
++        support._accepted_profile(rt, active=0, revoked=rt.clock.now()),
++    )
+ 
+-    def forbidden(*args, **kwargs):
+-        raise AssertionError("overview must not decrypt profile labels")
++    async def exercise() -> None:
++        def forbidden(*args, **kwargs):
++            raise AssertionError("overview must not decrypt profile labels")
+ 
+-    monkeypatch.setattr(ProfileCrypto, "open_display_label", forbidden)
+-    rt.statements.clear()
+-    async with rt.factory() as uow:
+-        data = await uow.run_sync(
+-            lambda tx: select_owner_overview(tx, rt.household, rt.clock.now())
+-        )
+-        await uow.rollback()
+-    result = overview_snapshot_from_data(data)
+-    assert len(result.subjects) == 2
+-    assert sum(row.active for row in result.subjects) == 1
+-    assert result.pending_operation_count == 0
+-    assert result.next_operation_change_at is None
+-    selected = "\n".join(rt.statements).lower()
+-    assert "encrypted_display_label" not in selected
+-    assert "draft_ciphertext" not in selected
+-    assert "wrapped_dek" not in selected
++        monkeypatch.setattr(ProfileCrypto, "open_display_label", forbidden)
++        rt.statements.clear()
++        async with owner_original(rt.factory) as uow:
++            data = await uow.run_sync(
++                lambda tx: select_owner_overview(tx, rt.household, rt.clock.now())
++            )
++            await uow.rollback()
++        result = overview_snapshot_from_data(data)
++        assert len(result.subjects) == 2
++        assert sum(row.active for row in result.subjects) == 1
++        assert result.pending_operation_count == 0
++        assert result.next_operation_change_at is None
++        selected = "\n".join(rt.statements).lower()
++        assert "encrypted_display_label" not in selected
++        assert "draft_ciphertext" not in selected
++        assert "wrapped_dek" not in selected
+ 
++    await _canonical_await(rt.factory, exercise())
+ 
++
++@pytest.mark.parametrize("lockout_case", ["identity_base"], indirect=True)
+ async def test_foreign_subjects_are_excluded_and_zero_uuid_is_canonical(
+-    metadata_runtime,
++    persona_metadata_runtime: Any,
+ ) -> None:
+-    rt = metadata_runtime
++    rt = persona_metadata_runtime
+     zero = UUID(int=0)
+-    support._profile(rt, subject=zero)
++    await _canonical_await(rt.factory, support._accepted_profile(rt, subject=zero))
+     foreign_household = uuid4()
+-    with rt.engine.begin() as connection:
++
++    def insert_household(connection: Any) -> None:
+         connection.exec_driver_sql(
+             "INSERT INTO households "
+             "(id,display_label_ciphertext,timezone,created_at) VALUES (?,?,?,?)",
+@@ -261,16 +276,22 @@
+                 utc_storage(rt.clock.now()),
+             ),
+         )
+-    support._profile(rt, household=foreign_household)
+-    async with rt.factory() as uow:
+-        data = await uow.run_sync(
+-            lambda tx: select_owner_overview(tx, rt.household, rt.clock.now())
+-        )
+-        await uow.rollback()
+-    result = overview_snapshot_from_data(data)
+-    assert {subject.subject_id for subject in result.subjects} == {rt.owner, zero}
+ 
++    await _canonical_await(rt.factory, _canonical_sql(rt.factory, insert_household, commit=True))
++    await _canonical_await(rt.factory, support._accepted_profile(rt, household=foreign_household))
+ 
++    async def exercise() -> None:
++        async with owner_original(rt.factory) as uow:
++            data = await uow.run_sync(
++                lambda tx: select_owner_overview(tx, rt.household, rt.clock.now())
++            )
++            await uow.rollback()
++        result = overview_snapshot_from_data(data)
++        assert {subject.subject_id for subject in result.subjects} == {rt.owner, zero}
++
++    await _canonical_await(rt.factory, exercise())
++
++
+ async def test_zero_subject_scope_is_successful_empty_snapshot(migrated_database) -> None:
+     household_id = uuid4()
+     with migrated_database.engine.connect() as connection:
+@@ -605,41 +626,61 @@
+             await environment.factory.aclose()
+ 
+ 
+-async def test_selector_returns_exact_detached_snapshot(metadata_runtime) -> None:
+-    rt = metadata_runtime
+-    with rt.engine.connect() as tx:
+-        result = overview_snapshot_from_data(
+-            select_owner_overview(tx, rt.household, rt.clock.now())
++@pytest.mark.parametrize("lockout_case", ["identity_base"], indirect=True)
++async def test_selector_returns_exact_detached_snapshot(
++    persona_metadata_runtime: Any,
++) -> None:
++    rt = persona_metadata_runtime
++
++    async def exercise() -> None:
++        data = await _canonical_sql(
++            rt.factory,
++            lambda tx: select_owner_overview(tx, rt.household, rt.clock.now()),
+         )
+-    assert type(result.subjects) is tuple
+-    assert len(result.subjects) == 1
+-    assert result.subjects[0].subject_id == rt.owner
++        result = overview_snapshot_from_data(data)
++        assert type(result.subjects) is tuple
++        assert len(result.subjects) == 1
++        assert result.subjects[0].subject_id == rt.owner
+ 
++    await _canonical_await(rt.factory, exercise())
+ 
++
++@pytest.mark.parametrize("lockout_case", ["identity_base"], indirect=True)
+ @pytest.mark.parametrize("extra_subjects", [0, 15])
+-async def test_subject_boundaries(metadata_runtime, extra_subjects: int) -> None:
+-    rt = metadata_runtime
+-    for _ in range(extra_subjects):
+-        support._profile(rt)
+-    async with rt.factory() as uow:
+-        data = await uow.run_sync(
+-            lambda tx: select_owner_overview(tx, rt.household, rt.clock.now())
+-        )
+-        await uow.rollback()
+-    result = overview_snapshot_from_data(data)
+-    assert len(result.subjects) == extra_subjects + 1
++async def test_subject_boundaries(persona_metadata_runtime: Any, extra_subjects: int) -> None:
++    rt = persona_metadata_runtime
++    for _ in range(extra_subjects):
++        await _canonical_await(rt.factory, support._accepted_profile(rt))
+ 
++    async def exercise() -> None:
++        async with owner_original(rt.factory) as uow:
++            data = await uow.run_sync(
++                lambda tx: select_owner_overview(tx, rt.household, rt.clock.now())
++            )
++            await uow.rollback()
++        result = overview_snapshot_from_data(data)
++        assert len(result.subjects) == extra_subjects + 1
+ 
+-async def test_seventeen_subjects_fail_closed(metadata_runtime) -> None:
+-    rt = metadata_runtime
++    await _canonical_await(rt.factory, exercise())
++
++
++@pytest.mark.parametrize("lockout_case", ["identity_base"], indirect=True)
++async def test_seventeen_subjects_fail_closed(persona_metadata_runtime: Any) -> None:
++    rt = persona_metadata_runtime
+     for _ in range(16):
+-        support._profile(rt)
+-    async with rt.factory() as uow:
+-        with pytest.raises(ValueError, match="subject_limit"):
+-            await uow.run_sync(lambda tx: select_owner_overview(tx, rt.household, rt.clock.now()))
+-        await uow.rollback()
++        await _canonical_await(rt.factory, support._accepted_profile(rt))
++
++    async def exercise() -> None:
++        async with owner_original(rt.factory) as uow:
++            with pytest.raises(ValueError, match="subject_limit"):
++                await uow.run_sync(
++                    lambda tx: select_owner_overview(tx, rt.household, rt.clock.now())
++                )
++            await uow.rollback()
+ 
++    await _canonical_await(rt.factory, exercise())
+ 
++
+ async def test_open_preparation_counts_until_exact_expiry(metadata_runtime) -> None:
+     rt = metadata_runtime
+     rt.factory.register_repository_facades(action_repository_facades())

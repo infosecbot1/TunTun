@@ -1,0 +1,15 @@
+{
+  "apps/core/src/tuntun_core/services/identity/consent.py": "4f70cc7d34031d2df6ee6c0574a2da971961a42e4a4749b3000b31eef28e8786",
+  "apps/core/src/tuntun_core/bootstrap/action_memory.py": "a39aa75c91df1ac856701c1e26d6d056e877cd9647088464e5db9bba7fbaeb8d",
+  "scripts/security_gate.py": "30a53e9b555381081fdb4437b7200733eddd266ae408a02f1b57c5784e59e7cd",
+  "tests/owner_lockout_support.py": "5082fdbce85dfb900dc4fc678ae77ea630c071b892ec0b431e8b82d6da944c73",
+  "tests/unit/identity/test_consent_read_service.py": "e384b556ef7c6228d87fcfcc48061d50599fd1f842b1036e3696416c25159e2f",
+  "tests/unit/actions/test_action_evidence_composition.py": "b3575927a9a6f1051be4c7f9d868c16c166e50d701d42093a956163353bcf451",
+  "tests/integration/actions/test_action_evidence_accepted.py": "496b2aa70d3fe6d8c351ced7699db9c6f78ffb2b13111e460e0f7e70f424f31f",
+  "tests/integration/storage/test_consent_read_service_accepted.py": "ad89b72e334a064ae06f13c39cb9dfd65591fbd58e141dcb45b2362216efa996",
+  "tests/unit/test_security_capability_composition.py": "3c09e8c1c8d20cce71dd68f7cf6a8075f6331e755c4448f1917b1fb6a179e98f",
+  "scripts/release_ceremony_composition.py": "dd112f58fee8c114eb0333d292e74d3aec32d965ba88eb100bf25955381ce239",
+  "tests/unit/test_release_capability_composition.py": "6ef2012cb7bdfddbe2b968275e1fb0cd9d6a8c793cb95761d063d265a832ff3a",
+  "tests/integration/storage/test_release_partial_runtime_lifetime.py": "92f18b2fc15f8c481016c714efdfb55fc17fa212a44f73160399b2f48b82d2d8",
+  "tests/integration/storage/test_release_evidence_async_lifetime.py": "2588f6b57c59413605852109724bf15bd5e42646353a4b1c68faa970db11468c"
+}

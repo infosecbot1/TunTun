@@ -1,0 +1,66 @@
+{
+  "initial": [
+    {
+      "cmd": "PYTHONDONTWRITEBYTECODE=1 .venv/bin/python -B /private/tmp/tuntun-direct-composition.SPfLAR/verify-snapshot.py",
+      "result": {
+        "chunk_id": "b376ce",
+        "wall_time_seconds": 0.202772959,
+        "exit_code": 0,
+        "original_token_count": 57,
+        "output": "{\"assertions\": [5, 15], \"original_bodies_normalized_exact\": true, \"reader_callbacks_and_finally_exact\": true, \"unchanged_nonimport_nodes\": 38, \"target_sha256\": \"951be8ee2b231674db5b10ef061f4dab0514ce89f6c2ddfa70e5acbbdac73fc6\"}\n"
+      }
+    },
+    {
+      "cmd": "PYTHONDONTWRITEBYTECODE=1 .venv/bin/ruff check --no-cache tests/integration/storage/test_owner_approval_snapshots.py",
+      "result": {
+        "chunk_id": "3ab340",
+        "wall_time_seconds": 0.148461083,
+        "exit_code": 0,
+        "original_token_count": 5,
+        "output": "All checks passed!\n"
+      }
+    },
+    {
+      "cmd": "PYTHONDONTWRITEBYTECODE=1 .venv/bin/ruff format --check --no-cache tests/integration/storage/test_owner_approval_snapshots.py",
+      "result": {
+        "chunk_id": "ee3ab0",
+        "wall_time_seconds": 0.140387417,
+        "exit_code": 1,
+        "original_token_count": 62,
+        "output": "unformatted: File would be reformatted\n   --> tests/integration/storage/test_owner_approval_snapshots.py:112:1\n    |\n111 |\n    -\n112 | async def _accepted_snapshot_read(runtime, *, observed_at=None, verify=True):\n    |\n\n1 file would be reformatted\n"
+      }
+    }
+  ],
+  "final": [
+    {
+      "cmd": "PYTHONDONTWRITEBYTECODE=1 .venv/bin/python -B /private/tmp/tuntun-direct-composition.SPfLAR/verify-snapshot.py",
+      "result": {
+        "chunk_id": "24113f",
+        "wall_time_seconds": 0.222147375,
+        "exit_code": 0,
+        "original_token_count": 57,
+        "output": "{\"assertions\": [5, 15], \"original_bodies_normalized_exact\": true, \"reader_callbacks_and_finally_exact\": true, \"unchanged_nonimport_nodes\": 38, \"target_sha256\": \"c6bd6da06cd46ba55f0b34bf0be2ceabb3224419bf1b742e28400fb0c022a493\"}\n"
+      }
+    },
+    {
+      "cmd": "PYTHONDONTWRITEBYTECODE=1 .venv/bin/ruff check --no-cache tests/integration/storage/test_owner_approval_snapshots.py",
+      "result": {
+        "chunk_id": "466b4e",
+        "wall_time_seconds": 0.15620825,
+        "exit_code": 0,
+        "original_token_count": 5,
+        "output": "All checks passed!\n"
+      }
+    },
+    {
+      "cmd": "PYTHONDONTWRITEBYTECODE=1 .venv/bin/ruff format --check --no-cache tests/integration/storage/test_owner_approval_snapshots.py",
+      "result": {
+        "chunk_id": "efbc18",
+        "wall_time_seconds": 0.144291125,
+        "exit_code": 0,
+        "original_token_count": 7,
+        "output": "1 file already formatted\n"
+      }
+    }
+  ]
+}

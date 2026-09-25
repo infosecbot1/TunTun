@@ -1,0 +1,4 @@
+{
+  "tests/integration/identity/test_local_authentication.py": "a1e2064a22b989ed2a4bf80d79a98a4b73772200661fe7f04f0483d35be2ffc2",
+  "tests/integration/identity/test_profile_consent_migration.py": "075834d5b76b145d3dfeff3119cabf84b3835c14dee86e8888dbbf9149dd12d0"
+}

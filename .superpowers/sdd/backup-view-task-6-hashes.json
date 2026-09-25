@@ -1,0 +1,14 @@
+[
+  {
+    "path": "apps/core/src/tuntun_core/bootstrap/owner_read_views.py",
+    "sha256": "57bbd63230bcdb1366ad0d7afdc50c4335b5c4f63d39d46d800fee0037bf3339"
+  },
+  {
+    "path": "tests/unit/api/test_owner_read_composition.py",
+    "sha256": "48951244898f54b06a31eba52c61454e7871f9cac66c35cad444859879b32f54"
+  },
+  {
+    "path": "tests/integration/storage/test_owner_read_runtime.py",
+    "sha256": "381cfb971d821b429bc5dadb05c9605b5f9f7e43f55d8f41ee7289caf2273e40"
+  }
+]

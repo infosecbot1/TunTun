@@ -1,0 +1,22 @@
+[
+  {
+    "path": "apps/core/src/tuntun_core/services/providers/privacy_admission.py",
+    "sha256": "37198e80f21137f3c6a6e4f1e69c690bb6b8f27ee8b12a4a340b3d988151f966"
+  },
+  {
+    "path": "apps/core/src/tuntun_core/services/providers/route_authorization.py",
+    "sha256": "e335d940c1ccec9ac23f176ea080b742743deb621aa5265824bcbf13ee0bb7f3"
+  },
+  {
+    "path": "apps/core/src/tuntun_core/services/providers/gateway.py",
+    "sha256": "0bcbe6df44bfe95b9f2cecbb393f30c9f61dd27f438e54a294bfff6dca45a17c"
+  },
+  {
+    "path": "tests/integration/providers/test_native_privacy_routes.py",
+    "sha256": "748de28e35cdcb59e56ba2c18ef497d6e7190bd0d4bd294e9b5292139153ce46"
+  },
+  {
+    "path": "tests/unit/providers/test_native_privacy_gateway.py",
+    "sha256": "088ccf09bbc5e60d6a334278ae20b0a9873274be1ee2790c22f328a9d3328b26"
+  }
+]

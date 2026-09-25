@@ -1,0 +1,122 @@
+[
+  {
+    "path": "apps/core/src/tuntun_core/services/identity/consent.py",
+    "sha256": "253910309db7b3caf22471219865b04dc5bf3efc671671d3d6eedab121dcfc17"
+  },
+  {
+    "path": "tests/unit/identity/test_consent_latest_assessment.py",
+    "sha256": "5b8ce7f6d92211ffa95c787759ad39e4d05bffebec6e3870014ba6160ded2453"
+  },
+  {
+    "path": "apps/core/src/tuntun_core/api/profile_consent_dtos.py",
+    "sha256": "1d61ab6490bd8be5fd900a5191bf8a36bac4a24998096ecad8cb328885320cb6"
+  },
+  {
+    "path": "tests/contract/test_owner_profile_consent_dtos.py",
+    "sha256": "05032af64eee66cda261344706ff925091b2da4233a520ed9781b02368e85752"
+  },
+  {
+    "path": "tests/contract/test_owner_api_openapi.py",
+    "sha256": "587ab28f10c93845602ed18de39f2e7bdaf3a1dd41ef7252483f1d16e5a430e6"
+  },
+  {
+    "path": "packages/contracts/openapi/admin-v1.yaml",
+    "sha256": "5bdd181e08ae3252a7c01a5ef6e032b572c63d64cd1a0141384c2117d09a84ae"
+  },
+  {
+    "path": "apps/admin/src/api/generated/admin-v1.ts",
+    "sha256": "83e5ee295ff9f4f1212cacd2caf1871f496bf18823888639ba32b682449ec036"
+  },
+  {
+    "path": "apps/admin/src/api/consent-contract.ts",
+    "sha256": "26fe3201b526670fe81bc05b1b0dfc6e7a4fa08962c997b402616ef648ab2d66"
+  },
+  {
+    "path": "apps/admin/src/api/consent-contract.test.ts",
+    "sha256": "c67fd8fa37d5f0e25c75fd3ecaf8ec2404c94bce27c1f24f7d6f988bc6dfb44b"
+  },
+  {
+    "path": "apps/admin/src/api/owner-console-client.ts",
+    "sha256": "e96bd278d00a7f395dfa7e1511f584572163d153ff24d277855d69702e8b8c7b"
+  },
+  {
+    "path": "apps/admin/src/api/owner-console-client.test.ts",
+    "sha256": "58e9361326b0eb197f7b9a4572f0947d89fb4c20c8fa644daaa783ab7dfd6f78"
+  },
+  {
+    "path": "tests/unit/admin/owner-console-client-types.ts",
+    "sha256": "2838aa6018310813e39d6ded414c80825a15e809ec91e2288ee1f26bd9f49431"
+  },
+  {
+    "path": "apps/core/src/tuntun_core/adapters/sqlcipher/owner_consent_views.py",
+    "sha256": "9e763281457f02e9850bbf17c9ee8014d1ee0bd78dfec6ed7b5e257e68cac97d"
+  },
+  {
+    "path": "apps/core/src/tuntun_core/bootstrap/owner_read_views.py",
+    "sha256": "1410092d74b5f4f2b88ab351830966a67b5a56bc1d33652596efffdf17901441"
+  },
+  {
+    "path": "apps/core/src/tuntun_core/bootstrap/owner_mutations.py",
+    "sha256": "ae55851d18d244da4148b5ede1319d43cff2a70996113e607f3bcf9c49f24434"
+  },
+  {
+    "path": "apps/core/src/tuntun_core/api/owner_reads.py",
+    "sha256": "7c099d286285fdca3748b715518124e1f3a6cc48960a7805da1121f172ecb168"
+  },
+  {
+    "path": "apps/core/src/tuntun_core/api/routes/owner_reads.py",
+    "sha256": "fd4540d2e65a7c1bbe0c54d6081596f40bc2d20f3d513d8f86f87e26099ecefc"
+  },
+  {
+    "path": "tests/integration/storage/test_owner_consent_views.py",
+    "sha256": "f8fded859033af0c7d3c0afedda6aa85a71ffbe63aa71ad61a0b258d495a3b17"
+  },
+  {
+    "path": "tests/unit/api/test_owner_read_composition.py",
+    "sha256": "06f49867fe5749a3233a86eb74670c6666b85f32c725432ea40c8437ee77d156"
+  },
+  {
+    "path": "tests/integration/storage/test_owner_read_runtime.py",
+    "sha256": "ce815fb05017b67036cceac5fb3e5b16ffe28668a09467cd3666ca452f1ad2fc"
+  },
+  {
+    "path": "tests/integration/api/test_owner_app_composition.py",
+    "sha256": "2c083635bd0cb9af4d6965420c7d2007d4ffe80bf5336abf3d8eb01842e64a70"
+  },
+  {
+    "path": "apps/admin/src/profile-consents.tsx",
+    "sha256": "9d7ae0523434198766e7411511c766339c8cf9ec994d2a7e48598813ee50038e"
+  },
+  {
+    "path": "apps/admin/src/profile-consents.test.tsx",
+    "sha256": "8ee5858844f2f9db47cadf5576726d7b6a04355ef9ec6106766222edf260817d"
+  },
+  {
+    "path": "apps/admin/src/app.tsx",
+    "sha256": "8c100925a834b6ec57fb00928c43f0d71e5773cf8590810b68bc023525714e44"
+  },
+  {
+    "path": "apps/admin/src/app.test.tsx",
+    "sha256": "e1f5277f0736b7715a358cc44d3569751fa52f7a0c9d99a2563f188090dd81f8"
+  },
+  {
+    "path": "apps/admin/src/i18n.ts",
+    "sha256": "b9730247bfaaa9cb8158a78d962d9a755c117db5b155d084bcb2e87e337721b1"
+  },
+  {
+    "path": "apps/admin/src/i18n.test.ts",
+    "sha256": "29c78b98d8dbad2fafed4516338468093dc9c5c13f74bb1f9be042ed6ddd73c4"
+  },
+  {
+    "path": "apps/admin/src/styles/global.css",
+    "sha256": "12e35a49097e4bc7e152694962256e2c030a73baad2263217dc9d2714ff93de6"
+  },
+  {
+    "path": "docs/superpowers/specs/2026-09-21-owner-consent-reader-design.md",
+    "sha256": "6fefffedc0b6793d40ada29126612c9eec131616d7a7e75287f26b77fd644238"
+  },
+  {
+    "path": "docs/superpowers/plans/2026-09-21-owner-consent-reader.md",
+    "sha256": "d8b901f29f29ffe5d1a30db124391b9ca7d2ca4dd5f309d2eeb0dcc4553c1661"
+  }
+]

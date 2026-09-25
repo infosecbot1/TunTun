@@ -1,0 +1,110 @@
+diff --git a/.superpowers/sdd/owner-approval-action-event-task2-before/tests/integration/identity/test_production_container_wiring.py b/tests/integration/identity/test_production_container_wiring.py
+index 65806c0..94e2257 100644
+--- a/.superpowers/sdd/owner-approval-action-event-task2-before/tests/integration/identity/test_production_container_wiring.py
++++ b/tests/integration/identity/test_production_container_wiring.py
+@@ -43,30 +43,31 @@ from tuntun_core.bootstrap.container import (
+ from tuntun_core.bootstrap.timers import (
+     TimerRuntime,
+     TimerRuntimeSupervisor,
+ )
+ from tuntun_core.config.paths import ApplicationPaths
+ from tuntun_core.domain.profile import RequestEnrollment
+ from tuntun_core.offline.actions import (
+     OfflineActionRouter,
+     OfflineTurnRequestContextFactory,
+     SqlLiveConsentChallengeSource,
+ )
+ from tuntun_core.offline.local_asr import LocalAsrRecognizer
+ from tuntun_core.offline.readiness import OfflineAsrStatusLifecycle
+ from tuntun_core.services.actions.evidence import ActionSourceEvidenceService
+ from tuntun_core.services.actions.provider_registry import ActionProviderRegistry
++from tuntun_core.services.actions.providers.identity import IdentityLocalActionProvider
+ from tuntun_core.services.actions.providers.memory import MemoryLocalActionProvider
+ from tuntun_core.services.actions.providers.timer import TimerLocalActionProvider
+ from tuntun_core.services.auth.local import ActionAuthoritySubjectRevocationHandler
+ from tuntun_core.services.auth.local_presence import LocalPresenceService
+ from tuntun_core.services.budget.catalog import FxRecord, PriceCatalog, PriceRecord
+ from tuntun_core.services.budget.evidence import BudgetEvidenceService
+ from tuntun_core.services.budget.privacy_reconciliation import (
+     PrivacyBudgetReconciliationAdapter,
+ )
+ from tuntun_core.services.budget.reconciler import ExpiredBudgetReconciler
+ from tuntun_core.services.data_lifecycle.backup import BackupExternalActionProvider, BackupService
+ from tuntun_core.services.data_lifecycle.export import (
+     ActionResult,
+     LifecycleExternalActionProvider,
+ )
+@@ -126,30 +127,32 @@ from tests.integration.api.test_guest_bootstrap import _HeadTransport, _Identity
+ from tests.integration.providers.test_attempt_runner import _reasoning_template
+ from tests.integration.storage.test_migrations import (
+     PROVIDER_CALL_SQL,
+     RESERVATION_SQL,
+     _valid_call,
+     _valid_reservation,
+ )
+ 
+ PROJECT_ROOT = Path(__file__).parents[3]
+ PRODUCTION_ACTION_PROVIDER_NAMES = frozenset(
+     {
+         "backup.create",
+         "backup.recovery_key.create",
+         "backup.restore",
+         "backup.verify",
++        "identity.enroll",
++        "identity.enrollment.cancel",
+         "memory.approve",
+         "memory.edit_approve",
+         "memory.export",
+         "memory.reject",
+         "profile.delete",
+         "profile.export",
+         "timer.cancel",
+         "timer.create",
+     }
+ )
+ MEMORY_ACTION_NAMES = frozenset({"memory.approve", "memory.edit_approve", "memory.reject"})
+ BACKUP_ACTION_NAMES = frozenset(
+     {
+         "backup.create",
+         "backup.recovery_key.create",
+@@ -1482,30 +1485,40 @@ async def test_production_container_exposes_action_memory_runtime_and_facades(
+             is production.task1_identity.identity_services.consents
+         )
+         assert (
+             production.action_memory.memory_proposals._child_memory_consents
+             is production.task1_identity.identity_services.consents
+         )
+         assert (
+             production.action_memory.memory_proposals._child_authority_commitments._commitments.key_id
+             == keys.action_parameters.key_id
+         )
+         for action_name in MEMORY_ACTION_NAMES:
+             provider = production.action_memory.action_provider_registry.get(action_name).provider
+             assert type(provider) is MemoryLocalActionProvider
+             assert provider._decisions is production.action_memory.memory_proposals
+             assert provider._receipts is production.action_memory.action_receipts
++        for action_name in ("identity.enroll", "identity.enrollment.cancel"):
++            registration = production.action_memory.action_provider_registry.get(action_name)
++            assert registration.effect_kind == "database_local"
++            assert registration.replay_policy == "not_applicable"
++            assert type(registration.provider) is IdentityLocalActionProvider
++            assert (
++                registration.provider._enrollments
++                is production.task1_identity.identity_services.enrollments
++            )
++            assert registration.provider._receipts is production.action_memory.action_receipts
+         for action_name in LIFECYCLE_ACTION_NAMES:
+             provider = production.action_memory.action_provider_registry.get(action_name).provider
+             assert type(provider) is LifecycleExternalActionProvider
+             assert not hasattr(provider._memory_exports, "_action_results")
+             assert not hasattr(provider._profile_exports, "_action_results")
+             assert startup_lifecycle._profile_deletions is provider.profile_deletions
+         for action_name in BACKUP_ACTION_NAMES:
+             provider = production.action_memory.action_provider_registry.get(action_name).provider
+             assert type(provider) is BackupExternalActionProvider
+         async with async_uow_factory() as uow:
+             for facade_name in (
+                 "action_proposals",
+                 "action_execution_claims",
+                 "action_receipts",
+                 "action_results",

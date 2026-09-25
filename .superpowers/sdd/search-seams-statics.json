@@ -1,0 +1,62 @@
+{
+  "ruff": {
+    "command": "PYTHONDONTWRITEBYTECODE=1 .venv/bin/python -c '\nimport os, signal, subprocess, sys\ndisk = os.statvfs(\".\")\nif disk.f_bavail * disk.f_frsize < 512 * 1024 * 1024:\n    raise SystemExit(\"insufficient scratch space: test not launched\")\ndef interrupted(signum, frame):\n    raise KeyboardInterrupt\nsignal.signal(signal.SIGTERM, interrupted)\nchild_env = dict(os.environ, TMPDIR=\"/private/tmp\", PYTHONDONTWRITEBYTECODE=\"1\")\nchild = subprocess.Popen(sys.argv[1:], start_new_session=True, env=child_env)\ntry:\n    result = child.wait(timeout=180)\nexcept BaseException:\n    try:\n        os.killpg(child.pid, signal.SIGKILL)\n    except ProcessLookupError:\n        pass\n    child.wait(timeout=10)\n    raise\nraise SystemExit(result)\n' .venv/bin/python -B -m ruff check --no-cache tests/fixtures/search_subject_capture.py tests/unit/test_search_existing_capture_seams.py",
+    "result": {
+      "chunk_id": "e80eec",
+      "wall_time_seconds": 0.573488333,
+      "exit_code": 1,
+      "original_token_count": 994,
+      "output": "B004 Using `hasattr(x, \"__call__\")` to test if x is callable is unreliable. Use `callable(x)` for consistent results.\n   --> tests/fixtures/search_subject_capture.py:428:39\n    |\n426 |         if not callable(on_capture):\n427 |             raise TypeError(\"search_capture_observer_callable_required\")\n428 |         observer_forms = (on_capture, getattr(type(on_capture), \"__call__\", None))\n    |                                       ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^\n429 |         if any(\n430 |             inspect.iscoroutinefunction(value) or inspect.isasyncgenfunction(value)\n    |\nhelp: Replace with `callable()`\n\nSIM300 [*] Yoda condition detected\n   --> tests/unit/test_search_existing_capture_seams.py:116:16\n    |\n114 |     def observe(capture):\n115 |         model.events.append(\"capture.observe\")\n116 |         assert captures._CAPTURE_FIXTURE_CUSTODY == [capture]\n    |                ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^\n117 |         assert capture.database is model.database\n118 |         assert capture.clock is model.values[\"clock\"]\n    |\nhelp: Rewrite as `[capture] == captures._CAPTURE_FIXTURE_CUSTODY`\n    |\n115 |         model.events.append(\"capture.observe\")\n    -         assert captures._CAPTURE_FIXTURE_CUSTODY == [capture]\n116 +         assert [capture] == captures._CAPTURE_FIXTURE_CUSTODY\n117 |         assert capture.database is model.database\n    |\n\nSIM300 [*] Yoda condition detected\n   --> tests/unit/test_search_existing_capture_seams.py:168:16\n    |\n167 |     def fail(capture):\n168 |         assert captures._CAPTURE_FIXTURE_CUSTODY == [capture]\n    |                ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^\n169 |         observed.append(capture)\n170 |         raise primary\n    |\nhelp: Rewrite as `[capture] == captures._CAPTURE_FIXTURE_CUSTODY`\n    |\n167 |     def fail(capture):\n    -         assert captures._CAPTURE_FIXTURE_CUSTODY == [capture]\n168 +         assert [capture] == captures._CAPTURE_FIXTURE_CUSTODY\n169 |         observed.append(capture)\n    |\n\nSIM300 [*] Yoda condition detected\n   --> tests/unit/test_search_existing_capture_seams.py:177:12\n    |\n175 |         )\n176 |     assert raised.value is primary\n177 |     assert captures._CAPTURE_FIXTURE_CUSTODY == observed\n    |            ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^\n178 |     assert len(observed) == 1\n179 |     capture = observed[0]\n    |\nhelp: Rewrite as `observed == captures._CAPTURE_FIXTURE_CUSTODY`\n    |\n176 |     assert raised.value is primary\n    -     assert captures._CAPTURE_FIXTURE_CUSTODY == observed\n177 +     assert observed == captures._CAPTURE_FIXTURE_CUSTODY\n178 |     assert len(observed) == 1\n    |\n\nSIM300 [*] Yoda condition detected\n   --> tests/unit/test_search_existing_capture_seams.py:266:16\n    |\n265 |     def returning_coroutine(capture):\n266 |         assert captures._CAPTURE_FIXTURE_CUSTODY == [capture]\n    |                ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^\n267 |         value = unused_body()\n268 |         assert type(value) is CoroutineType\n    |\nhelp: Rewrite as `[capture] == captures._CAPTURE_FIXTURE_CUSTODY`\n    |\n265 |     def returning_coroutine(capture):\n    -         assert captures._CAPTURE_FIXTURE_CUSTODY == [capture]\n266 +         assert [capture] == captures._CAPTURE_FIXTURE_CUSTODY\n267 |         value = unused_body()\n    |\n\nE501 Line too long (102 > 100)\n   --> tests/unit/test_search_existing_capture_seams.py:281:101\n    |\n279 |         with monkeypatch.context() as patch:\n280 |             patch.setattr(captures.asyncio, \"create_task\", reject_scheduling)\n281 |             with pytest.raises(TypeError, match=\"search_capture_observer_must_return_none\") as raised:\n    |                                                                                                     ^^\n282 |                 await captures.prepare_existing_search_subject_capture(\n283 |                     **model.values,\n    |\n\nFound 6 errors.\n[*] 4 fixable with the `--fix` option.\n"
+    }
+  },
+  "format": {
+    "command": "PYTHONDONTWRITEBYTECODE=1 .venv/bin/python -c '\nimport os, signal, subprocess, sys\ndisk = os.statvfs(\".\")\nif disk.f_bavail * disk.f_frsize < 512 * 1024 * 1024:\n    raise SystemExit(\"insufficient scratch space: test not launched\")\ndef interrupted(signum, frame):\n    raise KeyboardInterrupt\nsignal.signal(signal.SIGTERM, interrupted)\nchild_env = dict(os.environ, TMPDIR=\"/private/tmp\", PYTHONDONTWRITEBYTECODE=\"1\")\nchild = subprocess.Popen(sys.argv[1:], start_new_session=True, env=child_env)\ntry:\n    result = child.wait(timeout=180)\nexcept BaseException:\n    try:\n        os.killpg(child.pid, signal.SIGKILL)\n    except ProcessLookupError:\n        pass\n    child.wait(timeout=10)\n    raise\nraise SystemExit(result)\n' .venv/bin/python -B -m ruff format --check --no-cache tests/fixtures/search_subject_capture.py tests/unit/test_search_existing_capture_seams.py",
+    "result": {
+      "chunk_id": "2f8522",
+      "wall_time_seconds": 0.308596208,
+      "exit_code": 1,
+      "original_token_count": 245,
+      "output": "unformatted: File would be reformatted\n   --> tests/unit/test_search_existing_capture_seams.py:281:32\n    |\n280 |             patch.setattr(captures.asyncio, \"create_task\", reject_scheduling)\n    -             with pytest.raises(TypeError, match=\"search_capture_observer_must_return_none\") as raised:\n281 +             with pytest.raises(\n282 +                 TypeError, match=\"search_capture_observer_must_return_none\"\n283 +             ) as raised:\n284 |                 await captures.prepare_existing_search_subject_capture(\n--------------------------------------------------------------------------------\n293 |         assert not any(\n    -             issubclass(item.category, RuntimeWarning)\n    -             and \"was never awaited\" in str(item.message)\n294 +             issubclass(item.category, RuntimeWarning) and \"was never awaited\" in str(item.message)\n295 |             for item in observed_warnings\n    |\n\n1 file would be reformatted, 1 file already formatted\n"
+    }
+  },
+  "ast": {
+    "command": "PYTHONDONTWRITEBYTECODE=1 .venv/bin/python -c '\nimport os, signal, subprocess, sys\ndisk = os.statvfs(\".\")\nif disk.f_bavail * disk.f_frsize < 512 * 1024 * 1024:\n    raise SystemExit(\"insufficient scratch space: test not launched\")\ndef interrupted(signum, frame):\n    raise KeyboardInterrupt\nsignal.signal(signal.SIGTERM, interrupted)\nchild_env = dict(os.environ, TMPDIR=\"/private/tmp\", PYTHONDONTWRITEBYTECODE=\"1\")\nchild = subprocess.Popen(sys.argv[1:], start_new_session=True, env=child_env)\ntry:\n    result = child.wait(timeout=180)\nexcept BaseException:\n    try:\n        os.killpg(child.pid, signal.SIGKILL)\n    except ProcessLookupError:\n        pass\n    child.wait(timeout=10)\n    raise\nraise SystemExit(result)\n' .venv/bin/python -B /private/tmp/tuntun-search-seams.UBAOt9/preservation_check.py",
+    "result": {
+      "chunk_id": "4daeef",
+      "wall_time_seconds": 0.296983208,
+      "exit_code": 0,
+      "original_token_count": 26,
+      "output": "PASS: 24 neighboring declarations unchanged; exact additive normalization restores entire original AST.\n"
+    }
+  },
+  "ruffFinal": {
+    "command": "PYTHONDONTWRITEBYTECODE=1 .venv/bin/python -c '\nimport os, signal, subprocess, sys\ndisk = os.statvfs(\".\")\nif disk.f_bavail * disk.f_frsize < 512 * 1024 * 1024:\n    raise SystemExit(\"insufficient scratch space: test not launched\")\ndef interrupted(signum, frame):\n    raise KeyboardInterrupt\nsignal.signal(signal.SIGTERM, interrupted)\nchild_env = dict(os.environ, TMPDIR=\"/private/tmp\", PYTHONDONTWRITEBYTECODE=\"1\")\nchild = subprocess.Popen(sys.argv[1:], start_new_session=True, env=child_env)\ntry:\n    result = child.wait(timeout=180)\nexcept BaseException:\n    try:\n        os.killpg(child.pid, signal.SIGKILL)\n    except ProcessLookupError:\n        pass\n    child.wait(timeout=10)\n    raise\nraise SystemExit(result)\n' .venv/bin/python -B -m ruff check --no-cache tests/fixtures/search_subject_capture.py tests/unit/test_search_existing_capture_seams.py",
+    "result": {
+      "chunk_id": "6ddc09",
+      "wall_time_seconds": 0.457016833,
+      "exit_code": 0,
+      "original_token_count": 5,
+      "output": "All checks passed!\n"
+    }
+  },
+  "formatFinal": {
+    "command": "PYTHONDONTWRITEBYTECODE=1 .venv/bin/python -c '\nimport os, signal, subprocess, sys\ndisk = os.statvfs(\".\")\nif disk.f_bavail * disk.f_frsize < 512 * 1024 * 1024:\n    raise SystemExit(\"insufficient scratch space: test not launched\")\ndef interrupted(signum, frame):\n    raise KeyboardInterrupt\nsignal.signal(signal.SIGTERM, interrupted)\nchild_env = dict(os.environ, TMPDIR=\"/private/tmp\", PYTHONDONTWRITEBYTECODE=\"1\")\nchild = subprocess.Popen(sys.argv[1:], start_new_session=True, env=child_env)\ntry:\n    result = child.wait(timeout=180)\nexcept BaseException:\n    try:\n        os.killpg(child.pid, signal.SIGKILL)\n    except ProcessLookupError:\n        pass\n    child.wait(timeout=10)\n    raise\nraise SystemExit(result)\n' .venv/bin/python -B -m ruff format --check --no-cache tests/fixtures/search_subject_capture.py tests/unit/test_search_existing_capture_seams.py",
+    "result": {
+      "chunk_id": "928ac9",
+      "wall_time_seconds": 0.290441375,
+      "exit_code": 0,
+      "original_token_count": 7,
+      "output": "2 files already formatted\n"
+    }
+  },
+  "astFinal": {
+    "command": "PYTHONDONTWRITEBYTECODE=1 .venv/bin/python -c '\nimport os, signal, subprocess, sys\ndisk = os.statvfs(\".\")\nif disk.f_bavail * disk.f_frsize < 512 * 1024 * 1024:\n    raise SystemExit(\"insufficient scratch space: test not launched\")\ndef interrupted(signum, frame):\n    raise KeyboardInterrupt\nsignal.signal(signal.SIGTERM, interrupted)\nchild_env = dict(os.environ, TMPDIR=\"/private/tmp\", PYTHONDONTWRITEBYTECODE=\"1\")\nchild = subprocess.Popen(sys.argv[1:], start_new_session=True, env=child_env)\ntry:\n    result = child.wait(timeout=180)\nexcept BaseException:\n    try:\n        os.killpg(child.pid, signal.SIGKILL)\n    except ProcessLookupError:\n        pass\n    child.wait(timeout=10)\n    raise\nraise SystemExit(result)\n' .venv/bin/python -B /private/tmp/tuntun-search-seams.UBAOt9/preservation_check.py",
+    "result": {
+      "chunk_id": "74391d",
+      "wall_time_seconds": 0.308488458,
+      "exit_code": 0,
+      "original_token_count": 26,
+      "output": "PASS: 24 neighboring declarations unchanged; exact additive normalization restores entire original AST.\n"
+    }
+  }
+}

@@ -1,0 +1,16 @@
+{
+  "red": {
+    "chunk_id": "c5a62d",
+    "wall_time_seconds": 0.185988375,
+    "exit_code": 1,
+    "original_token_count": 77,
+    "output": "Traceback (most recent call last):\n  File \"/private/tmp/tuntun-views-concurrency.dzudZp/verify-pre-exit.py\", line 10, in <module>\n    assert new.args.args[0].arg==\"lockout_case\",\"legacy unowned fixture remains\"\n           ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^\nAssertionError: legacy unowned fixture remains\n"
+  },
+  "green": {
+    "chunk_id": "bf8bfb",
+    "wall_time_seconds": 0.463515541,
+    "exit_code": 0,
+    "original_token_count": 85,
+    "output": "PASS: exact preexit3 proposal, literal original wrappers/rescue/matrix/namedcancel/oracles, owned probe with2s bound, two exactly-once settlements, all neighbors unchanged\nAll checks passed!\n1 file already formatted\nee697c28598768d7895392f995a81a2505595b914204c7d8a1b5b04a3bcaadf6  tests/integration/storage/test_owner_approval_views.py\n"
+  }
+}

@@ -1,0 +1,38 @@
+[
+  {
+    "path": "apps/core/src/tuntun_core/services/providers/privacy_admission.py",
+    "sha256": "37198e80f21137f3c6a6e4f1e69c690bb6b8f27ee8b12a4a340b3d988151f966"
+  },
+  {
+    "path": "apps/core/src/tuntun_core/services/providers/route_authorization.py",
+    "sha256": "e335d940c1ccec9ac23f176ea080b742743deb621aa5265824bcbf13ee0bb7f3"
+  },
+  {
+    "path": "apps/core/src/tuntun_core/services/providers/gateway.py",
+    "sha256": "0bcbe6df44bfe95b9f2cecbb393f30c9f61dd27f438e54a294bfff6dca45a17c"
+  },
+  {
+    "path": "apps/core/src/tuntun_core/bootstrap/container.py",
+    "sha256": "2bd836b28961948dbd15e730b01c061e37a412ec1e1a89a78a80e48311cf4aab"
+  },
+  {
+    "path": "tests/integration/providers/test_native_privacy_routes.py",
+    "sha256": "748de28e35cdcb59e56ba2c18ef497d6e7190bd0d4bd294e9b5292139153ce46"
+  },
+  {
+    "path": "tests/unit/providers/test_native_privacy_gateway.py",
+    "sha256": "088ccf09bbc5e60d6a334278ae20b0a9873274be1ee2790c22f328a9d3328b26"
+  },
+  {
+    "path": "tests/integration/providers/test_gateway_runtime_wiring.py",
+    "sha256": "f273bafdfeca7f71688507dec30d7728b126ab7866afe3aec81e44c2168f978a"
+  },
+  {
+    "path": "docs/superpowers/specs/2026-09-21-provider-native-privacy-admission-design.md",
+    "sha256": "230c93c4ce0d9ce09be383bfa29912cfd00b299da1660378671225b8adefaed2"
+  },
+  {
+    "path": "docs/superpowers/plans/2026-09-21-provider-native-privacy-admission.md",
+    "sha256": "7eaaaaa18bcc1990db8c3cb87d48d3d659498fed7edc7bd012e0fec29e553dc0"
+  }
+]

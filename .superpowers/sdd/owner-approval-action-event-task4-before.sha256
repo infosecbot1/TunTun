@@ -1,0 +1,6 @@
+1b16bbcc3784041f1c5b0642071a8782f552ed6e57a6f4ea2fb9c02e48cc66bc  .superpowers/sdd/owner-approval-action-event-task4-before/apps/core/src/tuntun_core/services/auth/local.py
+d38f48e4b38f1fe022f0b458fb1e27dabe38c70fcb2e66df67472b8aea567057  .superpowers/sdd/owner-approval-action-event-task4-before/apps/core/src/tuntun_core/bootstrap/container.py
+cbc08f5bfbf96314749de7787880c5eb87b21a20119008da035287e5b83b6ae6  .superpowers/sdd/owner-approval-action-event-task4-before/tests/unit/identity/test_subject_revocation.py
+56e1a6a5ae6e5bc1a1e932387bb7df1806eb1bd99678d42be5b12a8bcd42bb36  .superpowers/sdd/owner-approval-action-event-task4-before/tests/integration/storage/test_production_owner_passkeys.py
+fb09c3d7fa792d96f3c455a59974d77794017af7e4128aa901017db6ac9753b2  .superpowers/sdd/owner-approval-action-event-task4-before/tests/integration/storage/test_owner_approval_evidence_producers.py
+5ec3292c01ea147ee7f77f03b28967cb8354a9bc1b699ae37568be0035c612eb  .superpowers/sdd/owner-approval-action-event-task4-before/tests/integration/identity/test_subject_revocation_handlers.py

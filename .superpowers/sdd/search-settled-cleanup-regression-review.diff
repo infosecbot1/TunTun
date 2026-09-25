@@ -1,0 +1,158 @@
+--- a/tests/integration/search/test_search_receipts.py
++++ b/tests/integration/search/test_search_receipts.py
+@@ -19,6 +19,7 @@
+     SearchAnswer,
+     SearchRouteAuthorization,
+ )
++from tuntun_core.adapters.sqlcipher.identity_repositories import SqlProviderCallsRevocationPort
+ from tuntun_core.services.budget.guard import BudgetGuard
+ from tuntun_core.services.budget.month import singapore_month_key
+ from tuntun_core.services.providers.call_repository import ProviderCallRepository
+@@ -28,7 +29,14 @@
+     SearchReceiptConflict,
+     SearchReceiptDraft,
+ )
+-from tuntun_core.services.search.route_authorization import SqlSearchRouteAuthorizations
++from tuntun_core.services.search.route_authorization import (
++    SearchActiveTaskRegistry,
++    SearchRouteRevocationEffects,
++    SearchRouteRevocationOutbox,
++    SearchRouteRevocationWorker,
++    SearchRouteTurnLifecycle,
++    SqlSearchRouteAuthorizations,
++)
+ 
+ from tests.integration.search.test_search_route_persistence import route as route_fixture
+ 
+@@ -218,6 +226,45 @@
+     )
+ 
+ 
++async def _accounting_snapshot(
++    *,
++    async_uow_factory,
++    route: SearchRouteAuthorization,
++) -> dict[str, dict[str, object]]:
++    async with async_uow_factory() as uow:
++        snapshot = await uow.run_sync(
++            lambda db: {
++                "budget_reservation": dict(
++                    db.exec_driver_sql(
++                        "SELECT * FROM budget_reservations WHERE id=? AND attempt_id=?",
++                        (str(route.budget_reservation_id), str(route.attempt_id)),
++                    )
++                    .mappings()
++                    .one()
++                ),
++                "provider_call": dict(
++                    db.exec_driver_sql(
++                        "SELECT * FROM provider_calls "
++                        "WHERE budget_reservation_id=? AND attempt_id=?",
++                        (str(route.budget_reservation_id), str(route.attempt_id)),
++                    )
++                    .mappings()
++                    .one()
++                ),
++                "cost_ledger": dict(
++                    db.exec_driver_sql(
++                        "SELECT * FROM cost_ledger WHERE reservation_id=?",
++                        (str(route.budget_reservation_id),),
++                    )
++                    .mappings()
++                    .one()
++                ),
++            }
++        )
++        await uow.rollback()
++    return snapshot
++
++
+ @pytest.mark.asyncio
+ async def test_receipt_reopens_real_settlement_and_persists_only_commitments(
+     async_uow_factory,
+@@ -301,8 +348,85 @@
+     )
+     with pytest.raises(SearchReceiptConflict, match="search_receipt_conflict"):
+         await store.record(changed_first_pass)
++
++
++@pytest.mark.asyncio
++@pytest.mark.parametrize(
++    "decision_code",
++    ("answered_with_citations", "no_accepted_public_sources"),
++)
++async def test_completed_receipt_survives_ordinary_turn_close(
++    decision_code,
++    async_uow_factory,
++    route_clock,
++    catalog,
++    provider_reviews,
++    budget_evidence,
++) -> None:
++    outbox = SearchRouteRevocationOutbox(async_uow_factory)
++    effects = SearchRouteRevocationEffects(outbox)
++    worker = SearchRouteRevocationWorker(
++        outbox,
++        SearchActiveTaskRegistry(),
++        SqlProviderCallsRevocationPort(async_uow_factory, route_clock.now),
++        route_clock,
++    )
++    async_uow_factory.register_commit_signal("search_route_revocation", worker)
++    route, ledger = await _settled_route(
++        async_uow_factory=async_uow_factory,
++        route_clock=route_clock,
++        catalog=catalog,
++        provider_reviews=provider_reviews,
++        budget_evidence=budget_evidence,
++    )
++    assert ledger is not None
++    draft = _draft(route)
++    if decision_code == "no_accepted_public_sources":
++        draft = replace(
++            draft,
++            excerpts=(),
++            answer=SearchAnswer(
++                schema_version="1.0",
++                answer_text="No accepted public sources were available.",
++                citation_ids=(),
++            ),
++            decision_code=decision_code,
++        )
++    routes = SqlSearchRouteAuthorizations()
++    store = _store(async_uow_factory, route_clock, budget_evidence)
++    receipt = await store.record(draft)
+ 
++    async with async_uow_factory() as uow:
++        assert await routes.require_issued_in_uow(uow, route.route_authorization_id) == route
++        await uow.rollback()
++    accounting_before = await _accounting_snapshot(
++        async_uow_factory=async_uow_factory,
++        route=route,
++    )
++    assert accounting_before["cost_ledger"]["id"] == str(ledger.id)
++    assert accounting_before["cost_ledger"]["charged_micros_sgd"] == ledger.charged_micros_sgd
++    assert await store.load_for_turn(route.turn_id) == receipt
+ 
++    lifecycle = SearchRouteTurnLifecycle(
++        uow_factory=async_uow_factory,
++        revocation_effects=effects,
++        clock=route_clock.now,
++        event_id_factory=lambda: UUID(int=8675309),
++    )
++    await lifecycle.close_turn(turn_id=route.turn_id, reason="cancel")
++
++    assert await store.load_for_turn(route.turn_id) == receipt
++    accounting_after = await _accounting_snapshot(
++        async_uow_factory=async_uow_factory,
++        route=route,
++    )
++    assert accounting_after == accounting_before
++    async with async_uow_factory() as uow:
++        assert await routes.require_issued_in_uow(uow, route.route_authorization_id) == route
++        await uow.rollback()
++    assert await store.record(draft) == receipt
++
++
+ @pytest.mark.asyncio
+ async def test_receipt_rejects_forged_unknown_and_unsettled_routes(
+     async_uow_factory,

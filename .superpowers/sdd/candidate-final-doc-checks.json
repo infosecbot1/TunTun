@@ -1,0 +1,17 @@
+{
+  "diff_check": {
+    "chunk_id": "4bed55",
+    "wall_time_seconds": 0.477092167,
+    "exit_code": 0,
+    "original_token_count": 0,
+    "output": ""
+  },
+  "pins_recheck": {
+    "chunk_id": "19b4b9",
+    "wall_time_seconds": 0.150658375,
+    "exit_code": 0,
+    "original_token_count": 321,
+    "output": "0ca14ed11d64ae19c42ecc9dc5e1dd18ccd4eb18d4d5460b83a158758d25ccd3  apps/core/src/tuntun_core/services/auth/owner_lockout_candidate_proof.py\ne276f64209583142849db9bbe1840908c70836125fa60f799f99277f48c25e5f  apps/core/src/tuntun_core/services/auth/owner_lockout_candidate.py\n0517a196b62c2d672eb2ca3e4ad9735614c043b264bce20ef8cd6573a2cc3cbc  apps/core/src/tuntun_core/services/auth/owner_lockout_ports.py\n7ff1f91e83b9fbdadfdee9a2ebd8b43642fe6458485a59630292202292e7bd15  apps/core/src/tuntun_core/adapters/sqlcipher/owner_lockout_repositories.py\n55ece1029d7356272380aae16fd9dc18100db6404def6d9b498717f7995034a6  tests/owner_lockout_support.py\n2bda7b9a18d9f51c08013241ee9488da5c68da8c313fa7055b528c3c0836a65b  tests/unit/auth/test_owner_lockout_candidate_proof.py\n136dc86d7624680b51fba0fdc8cba1dea77e75cd16947bf00c737f331a5f21ce  tests/integration/storage/test_owner_lockout_candidate.py\n2ac6fb24cbea11a3b4f0a23bfbee8d12cc40b22baf7d138e08dd64065394157a  tests/integration/storage/test_owner_lockout_candidate_writer.py\nf9b5cd4deea89c775c3334f05e8c3afe6422aff63edecccd044b86b6590f5a93  tests/integration/storage/test_owner_lockout_candidate_boundaries.py\n2995e331cad66a1d1eae317ff0ebc68276adb39df83a3b90d2b9296f6127052e  tests/integration/storage/test_owner_lockout_candidate_connected.py\n"
+  },
+  "pins_match": true
+}

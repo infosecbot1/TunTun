@@ -1,0 +1,50 @@
+[
+  {
+    "label": "prior9modules",
+    "chunk_id": "d4fcd1",
+    "wall_time_seconds": 1.001341292,
+    "session_id": 24045,
+    "original_token_count": 0,
+    "output": ""
+  },
+  {
+    "label": "prior9modules",
+    "chunk_id": "eeff97",
+    "wall_time_seconds": 5.00174175,
+    "session_id": 24045,
+    "original_token_count": 5,
+    "output": ".................."
+  },
+  {
+    "label": "prior9modules",
+    "chunk_id": "d885ed",
+    "wall_time_seconds": 10.001174917,
+    "session_id": 24045,
+    "original_token_count": 18,
+    "output": "...................................................... [ 36%]\n......."
+  },
+  {
+    "label": "prior9modules",
+    "chunk_id": "858f73",
+    "wall_time_seconds": 10.000971458,
+    "session_id": 24045,
+    "original_token_count": 25,
+    "output": "................................................................. [ 73%]\n........................"
+  },
+  {
+    "label": "prior9modules",
+    "chunk_id": "b84314",
+    "wall_time_seconds": 10.001592833,
+    "session_id": 24045,
+    "original_token_count": 6,
+    "output": "......................."
+  },
+  {
+    "label": "prior9modules",
+    "chunk_id": "e43b36",
+    "wall_time_seconds": 15.196098,
+    "exit_code": 0,
+    "original_token_count": 197,
+    "output": ".....                     [100%]\n=============================== warnings summary ===============================\n.venv/lib/python3.12/site-packages/langgraph/checkpoint/base/__init__.py:17\n  /Users/smishra9/Applications/funProj/Projec_TunTun/Project_TunTun/.worktrees/live-cloud-production-composition/.venv/lib/python3.12/site-packages/langgraph/checkpoint/base/__init__.py:17: LangChainPendingDeprecationWarning: The default value of `allowed_objects` will change in a future version. Pass an explicit value (e.g., allowed_objects='messages' or allowed_objects='core') to suppress this warning.\n    from langgraph.checkpoint.serde.jsonplus import JsonPlusSerializer\n\n-- Docs: https://docs.pytest.org/en/stable/how-to/capture-warnings.html\n196 passed, 1 warning in 141.69s (0:02:21)\n"
+  }
+]

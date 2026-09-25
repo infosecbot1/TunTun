@@ -1,0 +1,46 @@
+[
+  {
+    "path": "apps/core/src/tuntun_core/services/search/workflow.py",
+    "sha256": "805083a59856bc32f66a6cd3365541b6e53b43a483d1af40b2a0d0e51c72ee8f"
+  },
+  {
+    "path": "apps/core/src/tuntun_core/services/search/operation_handoff.py",
+    "sha256": "e6907c696612d41dc72df0ee2b5b4b28f0f37fc9bb47998af89f260e9af9f0d3"
+  },
+  {
+    "path": "apps/core/src/tuntun_core/bootstrap/container.py",
+    "sha256": "a41f66841aeeaf7797e0b4f1d7df3ccd0f797a2cb6b12eda6c4d013239ff253c"
+  },
+  {
+    "path": "apps/core/src/tuntun_core/workflows/langgraph_adapter.py",
+    "sha256": "3a2a3ecd01cd2d9db878c4062301f24707fcfd0cb2a5daa9917c13f7dd74676e"
+  },
+  {
+    "path": "tests/integration/search/test_controlled_search_workflow_composition.py",
+    "sha256": "9abf2a06b78de5a672bed0f5e0e4f2e9f63ab4c7412019028de05a20e1d45768"
+  },
+  {
+    "path": "tests/integration/search/test_search_operation_handoff.py",
+    "sha256": "ea06d4f98218938476f59ae28944ed5d960e3ae7c3e3c0cddd5756084608f0e8"
+  },
+  {
+    "path": "tests/integration/api/test_guest_bootstrap.py",
+    "sha256": "57548274efc254863dc10bdddaa5294dd56427d9635cb78ca432f9da4f31772d"
+  },
+  {
+    "path": "tests/integration/search/test_search_operation_engine_handoff.py",
+    "sha256": "b8fe301deabe09f545f2f2f3a63f563c066e1727cefafa01efc8b9372ffbcc82"
+  },
+  {
+    "path": "tests/integration/search/test_search_operation_budget_drain.py",
+    "sha256": "bef330977e57e29c8cbd558f8bcfc70eb0d53e5f23e5623737c8ef14fc61eb92"
+  },
+  {
+    "path": "docs/superpowers/plans/2026-09-21-search-operation-handoff.md",
+    "sha256": "54aba4e8343ecfd9d8e90ae5cb1c07c1a331fef7e43e49704fe125fcf2ee0d6c"
+  },
+  {
+    "path": "docs/superpowers/specs/2026-09-21-search-operation-handoff-design.md",
+    "sha256": "ec22a6d3f40cdc41c6e1636307ada910a6f3bbf22d9d9ef8ff49cb2f8a0146a6"
+  }
+]

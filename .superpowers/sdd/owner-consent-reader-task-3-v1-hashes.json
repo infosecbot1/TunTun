@@ -1,0 +1,38 @@
+[
+  {
+    "path": "apps/core/src/tuntun_core/adapters/sqlcipher/owner_consent_views.py",
+    "sha256": "9e763281457f02e9850bbf17c9ee8014d1ee0bd78dfec6ed7b5e257e68cac97d"
+  },
+  {
+    "path": "apps/core/src/tuntun_core/bootstrap/owner_read_views.py",
+    "sha256": "1410092d74b5f4f2b88ab351830966a67b5a56bc1d33652596efffdf17901441"
+  },
+  {
+    "path": "apps/core/src/tuntun_core/bootstrap/owner_mutations.py",
+    "sha256": "ae55851d18d244da4148b5ede1319d43cff2a70996113e607f3bcf9c49f24434"
+  },
+  {
+    "path": "apps/core/src/tuntun_core/api/owner_reads.py",
+    "sha256": "7c099d286285fdca3748b715518124e1f3a6cc48960a7805da1121f172ecb168"
+  },
+  {
+    "path": "apps/core/src/tuntun_core/api/routes/owner_reads.py",
+    "sha256": "fd4540d2e65a7c1bbe0c54d6081596f40bc2d20f3d513d8f86f87e26099ecefc"
+  },
+  {
+    "path": "tests/integration/storage/test_owner_consent_views.py",
+    "sha256": "f8fded859033af0c7d3c0afedda6aa85a71ffbe63aa71ad61a0b258d495a3b17"
+  },
+  {
+    "path": "tests/unit/api/test_owner_read_composition.py",
+    "sha256": "06f49867fe5749a3233a86eb74670c6666b85f32c725432ea40c8437ee77d156"
+  },
+  {
+    "path": "tests/integration/storage/test_owner_read_runtime.py",
+    "sha256": "ce815fb05017b67036cceac5fb3e5b16ffe28668a09467cd3666ca452f1ad2fc"
+  },
+  {
+    "path": "tests/integration/api/test_owner_app_composition.py",
+    "sha256": "2c083635bd0cb9af4d6965420c7d2007d4ffe80bf5336abf3d8eb01842e64a70"
+  }
+]

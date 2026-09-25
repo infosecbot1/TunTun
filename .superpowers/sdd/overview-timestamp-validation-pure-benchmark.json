@@ -1,0 +1,17 @@
+{
+  "cmd": "PYTHONDONTWRITEBYTECODE=1 .venv/bin/python -c '\nimport os, signal, subprocess, sys\ndisk = os.statvfs(\".\")\nif disk.f_bavail * disk.f_frsize < 512 * 1024 * 1024:\n    raise SystemExit(\"insufficient scratch space: test not launched\")\ndef interrupted(signum, frame):\n    raise KeyboardInterrupt\nsignal.signal(signal.SIGTERM, interrupted)\nchild_env = dict(os.environ, TMPDIR=\"/private/tmp\", PYTHONDONTWRITEBYTECODE=\"1\")\nchild = subprocess.Popen(sys.argv[1:], start_new_session=True, env=child_env)\ntry:\n    result = child.wait(timeout=180)\nexcept BaseException:\n    try:\n        os.killpg(child.pid, signal.SIGKILL)\n    except ProcessLookupError:\n        pass\n    child.wait(timeout=10)\n    raise\nraise SystemExit(result)\n' .venv/bin/python -B -c 'from time import perf_counter\nfrom tuntun_core.services.storage_time import parse_utc_storage, utc_storage\nfrom uuid import UUID\nvalue=\"2026-09-05T12:00:00.000000Z\"\nstart=perf_counter()\nfor _ in range(16384):\n    parsed=parse_utc_storage(value)\n    assert utc_storage(parsed)==value\nprint(\"16384 strict timestamp roundtrips seconds:\",perf_counter()-start)\nstart=perf_counter()\nfor _ in range(53248):\n    value_uuid=UUID(\"00000000-0000-4000-8000-000000000001\")\n    assert str(value_uuid)==\"00000000-0000-4000-8000-000000000001\"\nprint(\"53248 UUID roundtrips seconds:\",perf_counter()-start)\n'",
+  "initial": {
+    "chunk_id": "609d51",
+    "wall_time_seconds": 1.001727125,
+    "session_id": 16750,
+    "original_token_count": 0,
+    "output": ""
+  },
+  "terminal": {
+    "chunk_id": "e70706",
+    "wall_time_seconds": 0.874757958,
+    "exit_code": 0,
+    "original_token_count": 29,
+    "output": "16384 strict timestamp roundtrips seconds: 13.551287458016304\n53248 UUID roundtrips seconds: 0.05371774997911416\n"
+  }
+}

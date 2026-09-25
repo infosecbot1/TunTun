@@ -1,0 +1,218 @@
+*** Begin Patch
+*** Update File: tests/integration/storage/test_migrations.py
+@@
+     "managed_backup_profile_index",
+     "backup_recovery_recipients",
+ }
++SEARCH_STATUS_TABLES = {
++    "search_status_coverage",
++    "search_status_household",
++    "search_status_current",
++    "search_status_route_index",
++}
+ EXPECTED_HEAD_TABLES = (
+     EXPECTED_TABLES
+     | TASK1_TABLES
+@@
+     | WEBAUTHN_TABLES
+     | LOCAL_PRESENCE_TABLES
+     | BACKUP_TABLES
++    | SEARCH_STATUS_TABLES
+ )
+ MAX_QUOTE_MICROS_SGD = 1_000_000_000_000
+ 
+ assert len(EXPECTED_TABLES) == 17
+-assert len(EXPECTED_HEAD_TABLES) == 60
++assert len(EXPECTED_HEAD_TABLES) == 64
+ 
+ PRIVACY_ACK_NAMES = {
+     "reachy",
+@@
+     return config
+ 
+ 
+-def test_release_migration_graph_has_single_owner_approval_evidence_head(
++def test_release_migration_graph_has_single_search_status_lifecycle_head(
+     tmp_path: Path,
+ ) -> None:
+     config = _config(_private_path(tmp_path, "single-head.db"))
+     script = ScriptDirectory.from_config(config)
+ 
+-    assert script.get_heads() == ["0022_owner_approval_evidence"]
++    assert script.get_heads() == ["0023_search_status_lifecycle"]
++    assert script.get_revision("0023_search_status_lifecycle").down_revision == (
++        "0022_owner_approval_evidence"
++    )
+     assert script.get_revision("0022_owner_approval_evidence").down_revision == (
+         "0021_child_memory_locators"
+     )
+@@
+             (_owner_auth_uuid(9702),),
+         ).fetchone() == ("restore",)
+         assert db.execute("SELECT version_num FROM alembic_version").fetchall() == [
+-            ("0022_owner_approval_evidence",)
++            ("0023_search_status_lifecycle",)
+         ]
+     finally:
+         db.close()
+@@
+     db = open_sqlcipher(path, KEY)
+     try:
+         assert db.execute("SELECT version_num FROM alembic_version").fetchall() == [
+-            ("0022_owner_approval_evidence",)
++            ("0023_search_status_lifecycle",)
+         ]
+         assert db.execute(
+             "SELECT verifier_scheme,verifier_salt,verifier_hmac FROM auth_credentials WHERE id=?",
+@@
+     db = open_sqlcipher(path, KEY)
+     try:
+         assert db.execute("SELECT version_num FROM alembic_version").fetchall() == [
+-            ("0022_owner_approval_evidence",)
++            ("0023_search_status_lifecycle",)
+         ]
+         assert db.execute(
+             "SELECT verifier_scheme FROM auth_credentials WHERE id=?",
+@@
+     assert storage_commands._verify_installed_migration_state(
+         path,
+         KEY,
+-        "0022_owner_approval_evidence",
++        "0023_search_status_lifecycle",
+     ) == {
+-        "database_head": "0022_owner_approval_evidence",
++        "database_head": "0023_search_status_lifecycle",
+         "search_feature": "absent",
+     }
+ 
+@@
+         storage_commands._verify_installed_migration_state(
+             path,
+             KEY,
+-            "0022_owner_approval_evidence",
++            "0023_search_status_lifecycle",
+         )
+ 
+ 
+@@
+         storage_commands._verify_installed_migration_state(
+             path,
+             KEY,
+-            "0022_owner_approval_evidence",
++            "0023_search_status_lifecycle",
+         )
+ 
+ 
+@@
+         storage_commands._verify_installed_migration_state(
+             path,
+             KEY,
+-            "0022_owner_approval_evidence",
++            "0023_search_status_lifecycle",
+         )
+ 
+ 
+@@
+     assert storage_commands._verify_installed_migration_state(
+         path,
+         KEY,
+-        "0022_owner_approval_evidence",
++        "0023_search_status_lifecycle",
+     ) == {
+-        "database_head": "0022_owner_approval_evidence",
++        "database_head": "0023_search_status_lifecycle",
+         "search_feature": "present",
+     }
+ 
+@@
+         storage_commands._verify_installed_migration_state(
+             path,
+             KEY,
+-            "0022_owner_approval_evidence",
++            "0023_search_status_lifecycle",
+         )
+ 
+ 
+@@
+         storage_commands._verify_installed_migration_state(
+             path,
+             KEY,
+-            "0022_owner_approval_evidence",
++            "0023_search_status_lifecycle",
+         )
+ 
+ 
+@@
+         storage_commands._verify_installed_migration_state(
+             path,
+             KEY,
+-            "0022_owner_approval_evidence",
++            "0023_search_status_lifecycle",
+         )
+ 
+ 
+@@
+     assert _non_sqlite_tables(db) == EXPECTED_HEAD_TABLES
+     assert _triggers(db) == EXPECTED_HEAD_TRIGGERS
+     assert db.execute("SELECT version_num FROM alembic_version").fetchall() == [
+-        ("0022_owner_approval_evidence",)
++        ("0023_search_status_lifecycle",)
+     ]
+     db.close()
+ 
+@@
+     assert "enrollment_session_id" in reupgraded_template_columns
+     assert "synthetic_template_id" in reupgraded_enrollment_columns
+     assert db.execute("SELECT version_num FROM alembic_version").fetchall() == [
+-        ("0022_owner_approval_evidence",)
++        ("0023_search_status_lifecycle",)
+     ]
+     db.close()
+ 
+*** Update File: tests/integration/storage/test_owner_approval_evidence_migration.py
+@@
+ @pytest.fixture
+ def db(tmp_path: Path) -> Iterator[sqlcipher3.Connection]:
+     path = _previous_database(tmp_path)
+-    command.upgrade(_config(path), "head")
++    command.upgrade(_config(path), _HEAD)
+     connection = open_sqlcipher(path, _KEY)
+     try:
+         yield connection
+@@
+         parents, artifacts = _parents(connection), _other_artifacts(connection)
+     finally:
+         connection.close()
+-    command.upgrade(_config(path), "head")
++    command.upgrade(_config(path), _HEAD)
+     connection = open_sqlcipher(path, _KEY)
+     try:
+         assert connection.execute("SELECT version_num FROM alembic_version").fetchone() == (_HEAD,)
+@@
+         assert not names.intersection(f"{table}_no_update" for table in _TABLES)
+     finally:
+         connection.close()
+-    command.upgrade(_config(path), "head")
++    command.upgrade(_config(path), _HEAD)
+     connection = open_sqlcipher(path, _KEY)
+     try:
+         for source, row in _parents(connection).items():
+@@
+ ) -> None:
+     path = _previous_database(tmp_path)
+     if direction == "downgrade":
+-        command.upgrade(_config(path), "head")
++        command.upgrade(_config(path), _HEAD)
+     connection = open_sqlcipher(path, _KEY)
+     try:
+         if direction == "downgrade":
+@@
+         patch.setattr(Operations, method, change_then_fail)
+         with pytest.raises(RuntimeError, match="injected evidence revision failure"):
+             if direction == "upgrade":
+-                command.upgrade(_config(path), "head")
++                command.upgrade(_config(path), _HEAD)
+             else:
+                 command.downgrade(_config(path), _PREVIOUS)
+     connection = open_sqlcipher(path, _KEY)
+*** End Patch

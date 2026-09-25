@@ -1,0 +1,17 @@
+{
+  "launch": {
+    "cmd": "env MYPYPATH=apps/core/src:apps/edge/src:packages/contracts/src:packages/privacy_atomic/src:packages/testing/src .venv/bin/python -m mypy --no-incremental --cache-dir=/dev/null scripts/evidence.py scripts/run_release_ceremony.py scripts/collect_target_runtime.py",
+    "chunk_id": "1f91ff",
+    "wall_time_seconds": 1.002158167,
+    "session_id": 13241,
+    "original_token_count": 0,
+    "output": ""
+  },
+  "terminal": {
+    "chunk_id": "65eb29",
+    "wall_time_seconds": 0.000007208,
+    "exit_code": 0,
+    "original_token_count": 35,
+    "output": "pyproject.toml: note: unused section(s): module = ['LocalAuthentication', 'Quartz', 'Security']\nSuccess: no issues found in 3 source files\n"
+  }
+}

@@ -1,0 +1,35 @@
+{
+  "model": "/private/tmp/tuntun-views-concurrency.dzudZp/model-pre-exit.py",
+  "modelSHA256": "c8544dfe73cd6e6ceaacefca2e8c71cc256d1f5c924cbb48383ebe4416727f8c",
+  "proposalSHA256": "3d29d282ba40ada4482d298f86bbf9cfa73c8b1bd30132ceed1264d166e81d2c",
+  "initial": {
+    "chunk_id": "0656b0",
+    "wall_time_seconds": 1.000940417,
+    "session_id": 96625,
+    "original_token_count": 0,
+    "output": ""
+  },
+  "initialTerminal": {
+    "chunk_id": "6df47b",
+    "wall_time_seconds": 0.000009,
+    "exit_code": 1,
+    "original_token_count": 540,
+    "output": "PASS normal deadline\nPASS normal contender\nPASS normal cleanup note\nPASS wrong cancellation message\nPASS absent cancellation\nPASS reader returns after cancel\nPASS unexpected reader outcome\nPASS controller before cancel\nPASS controller after cancel\nPASS external completion cancellation nonpropagation\nPASS reader failure before entered\nPASS reader construction\nPASS reader proof failure\nPASS operation plus reader proof\nPASS controller plus reader proof\nPASS controller operation and reader proof\nPASS pre-retention reader lookup\nPASS controller operation lookup\nPASS reader settlement interruption\nPASS controller settlement interruption\nPASS unresolved reader retained\nPASS genuine original exit failure\nPASS rescue proves regression still fails\nPASS probe operation\nPASS probe cancellation\nPASS actual two-second probe timeout\nPASS probe proof\nPASS probe operation plus proof\nPASS probe construction\nTraceback (most recent call last):\n  File \"/private/tmp/tuntun-views-concurrency.dzudZp/model-pre-exit.py\", line 347, in <module>\n    asyncio.run(main())\n  File \"/Users/smishra9/.local/share/uv/python/cpython-3.12.14-macos-aarch64-none/lib/python3.12/asyncio/runners.py\", line 195, in run\n    return runner.run(main)\n           ^^^^^^^^^^^^^^^^\n  File \"/Users/smishra9/.local/share/uv/python/cpython-3.12.14-macos-aarch64-none/lib/python3.12/asyncio/runners.py\", line 118, in run\n    return self._loop.run_until_complete(task)\n           ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^\n  File \"/Users/smishra9/.local/share/uv/python/cpython-3.12.14-macos-aarch64-none/lib/python3.12/asyncio/base_events.py\", line 691, in run_until_complete\n    return future.result()\n           ^^^^^^^^^^^^^^^\n  File \"/private/tmp/tuntun-views-concurrency.dzudZp/model-pre-exit.py\", line 344, in main\n    await model.run()\n  File \"/private/tmp/tuntun-views-concurrency.dzudZp/model-pre-exit.py\", line 291, in run\n    assert any(\"owner_lockout_worker_cleanup_unresolved:\" in n for n in primary.__notes__)\n                                                                        ^^^^^^^^^^^^^^^^^\nAttributeError: 'LookupError' object has no attribute '__notes__'. Did you mean: '__ne__'?\n"
+  },
+  "correction": "Model bookkeeping assertion selected P for triple C+P+S despite earlier caught-C identity check passing. Select C when probe_controller is present; source/proposal unchanged.",
+  "greenInitial": {
+    "chunk_id": "fae46d",
+    "wall_time_seconds": 1.001070541,
+    "session_id": 55601,
+    "original_token_count": 0,
+    "output": ""
+  },
+  "greenTerminal": {
+    "chunk_id": "60d020",
+    "wall_time_seconds": 0.000008166,
+    "exit_code": 0,
+    "original_token_count": 279,
+    "output": "PASS normal deadline\nPASS normal contender\nPASS normal cleanup note\nPASS wrong cancellation message\nPASS absent cancellation\nPASS reader returns after cancel\nPASS unexpected reader outcome\nPASS controller before cancel\nPASS controller after cancel\nPASS external completion cancellation nonpropagation\nPASS reader failure before entered\nPASS reader construction\nPASS reader proof failure\nPASS operation plus reader proof\nPASS controller plus reader proof\nPASS controller operation and reader proof\nPASS pre-retention reader lookup\nPASS controller operation lookup\nPASS reader settlement interruption\nPASS controller settlement interruption\nPASS unresolved reader retained\nPASS genuine original exit failure\nPASS rescue proves regression still fails\nPASS probe operation\nPASS probe cancellation\nPASS actual two-second probe timeout\nPASS probe proof\nPASS probe operation plus proof\nPASS probe construction\nPASS probe controller operation proof\nPASS probe pre-retention lookup\nPASS probe settlement interruption\nPASS: 32 whole-exercise real-asyncio models; fake UoW/reader/proof, no native or outer-canonical coverage\n"
+  },
+  "scope": "32 whole-exercise source-extracted real-asyncio models, actual gate/workerhelpers; fake harness/UoW/reader/proof; injected faults except true2sprobe timeout and realexternalcontroller cancel; no native/outercanonical proof"
+}

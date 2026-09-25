@@ -1,0 +1,36 @@
+<?xml version="1.0" encoding="utf-8"?><testsuites name="pytest tests"><testsuite name="pytest" errors="0" failures="1" skipped="0" tests="1" time="6.576" timestamp="2026-09-21T10:54:49.776223+08:00" hostname="SGWL-OLM-057969"><testcase classname="tests.integration.test_installed_guest_ptt_offline" name="test_installed_eof_cleanup_survives_supervisor_reader_cancellation" time="5.919"><failure message="tuntun_core.adapters.reachy.production_ptt.ReachyTalkError: reachy-talk-rejected&#10;additional live PTT safety release failure&#10;managed live cloud cleanup failed: RuntimeError&#10;{'offline_ptt_lifecycle': [(0.0, 'container_start'), (0.304102, 'container_started'), (0.923802, 'factory_build'), (0.924447, 'factory_built'), (1.029686, 'voice_open'), (1.125735, 'voice_open_returned')], 'offline_ptt_controls': [(1.129439, 'core', 'session_open', None), (1.132323, 'edge', 'session_ready', None), (1.155721, 'core', 'ptt_start', None), (1.1608, 'edge', 'capture_start', None), (1.168942, 'core', 'ptt_submit', None), (1.17152, 'edge', 'capture_end', None), (2.129021, 'core', 'heartbeat', None), (3.144816, 'core', 'heartbeat', None), (3.921622, 'core', 'playback_start', None), (3.932054, 'core', 'playback_end', None), (3.934356, 'edge', 'safety_receipt', None), (3.94092, 'core', 'safety_ack', None)], 'offline_ptt_edge_outcomes': [], 'offline_ptt_owner_states': [{'state': 'safety_blocked', 'restart_required': False, 'safety_failures': ('reachy:error:ReachyLivePttSafetyError:1', 'reachy:error:ReachyLivePttSafetyError:2', 'reachy:error:ReachyLivePttSafetyError:3'), 'operation_fault': None, 'operation_count': 0}], 'offline_ptt_bridge_states': [{'closed': True, 'outcome': 'cleanup_incomplete', 'receipt_complete': True}], 'offline_ptt_edge_task_states': [{'done': True, 'cancelled': True, 'cancelling': 1}]}">tests/integration/test_installed_guest_ptt_offline.py:732: in test_installed_eof_cleanup_survives_supervisor_reader_cancellation
+    outcomes = _rehearse_installed_guest_turn(state)
+               ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+tests/integration/test_installed_guest_ptt_offline.py:883: in _rehearse_installed_guest_turn
+    return asyncio.run(rehearse())
+           ^^^^^^^^^^^^^^^^^^^^^^^
+/Users/smishra9/.local/share/uv/python/cpython-3.12.14-macos-aarch64-none/lib/python3.12/asyncio/runners.py:195: in run
+    return runner.run(main)
+           ^^^^^^^^^^^^^^^^
+/Users/smishra9/.local/share/uv/python/cpython-3.12.14-macos-aarch64-none/lib/python3.12/asyncio/runners.py:118: in run
+    return self._loop.run_until_complete(task)
+           ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+/Users/smishra9/.local/share/uv/python/cpython-3.12.14-macos-aarch64-none/lib/python3.12/asyncio/base_events.py:691: in run_until_complete
+    return future.result()
+           ^^^^^^^^^^^^^^^
+tests/integration/test_installed_guest_ptt_offline.py:761: in rehearse
+    outcomes = await run_live_cloud_reachy_managed(
+apps/core/src/tuntun_core/bootstrap/live_cloud_poc.py:182: in run_live_cloud_reachy_managed
+    return await run_managed_live_cloud(
+apps/core/src/tuntun_core/bootstrap/managed_live_cloud.py:194: in run_managed_live_cloud
+    raise primary
+apps/core/src/tuntun_core/bootstrap/managed_live_cloud.py:175: in run_managed_live_cloud
+    result = await operation(guarded_factory)
+             ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+apps/core/src/tuntun_core/bootstrap/live_cloud_poc.py:178: in operation
+    outcome = await runtime.run_live_cloud_turn(factory)
+              ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+apps/core/src/tuntun_core/adapters/reachy/production_ptt.py:357: in run_live_cloud_turn
+    return await self._run_turn(live_factory=factory)
+           ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+apps/core/src/tuntun_core/adapters/reachy/production_ptt.py:471: in _run_turn
+    raise failure from None
+E   tuntun_core.adapters.reachy.production_ptt.ReachyTalkError: reachy-talk-rejected
+E   additional live PTT safety release failure
+E   managed live cloud cleanup failed: RuntimeError
+E   {'offline_ptt_lifecycle': [(0.0, 'container_start'), (0.304102, 'container_started'), (0.923802, 'factory_build'), (0.924447, 'factory_built'), (1.029686, 'voice_open'), (1.125735, 'voice_open_returned')], 'offline_ptt_controls': [(1.129439, 'core', 'session_open', None), (1.132323, 'edge', 'session_ready', None), (1.155721, 'core', 'ptt_start', None), (1.1608, 'edge', 'capture_start', None), (1.168942, 'core', 'ptt_submit', None), (1.17152, 'edge', 'capture_end', None), (2.129021, 'core', 'heartbeat', None), (3.144816, 'core', 'heartbeat', None), (3.921622, 'core', 'playback_start', None), (3.932054, 'core', 'playback_end', None), (3.934356, 'edge', 'safety_receipt', None), (3.94092, 'core', 'safety_ack', None)], 'offline_ptt_edge_outcomes': [], 'offline_ptt_owner_states': [{'state': 'safety_blocked', 'restart_required': False, 'safety_failures': ('reachy:error:ReachyLivePttSafetyError:1', 'reachy:error:ReachyLivePttSafetyError:2', 'reachy:error:ReachyLivePttSafetyError:3'), 'operation_fault': None, 'operation_count': 0}], 'offline_ptt_bridge_states': [{'closed': True, 'outcome': 'cleanup_incomplete', 'receipt_complete': True}], 'offline_ptt_edge_task_states': [{'done': True, 'cancelled': True, 'cancelling': 1}]}</failure></testcase></testsuite></testsuites>

@@ -1,0 +1,95 @@
+diff --git a/apps/core/src/tuntun_core/services/identity/face_liveness.py b/apps/core/src/tuntun_core/services/identity/face_liveness.py
+index 4b3e989..0603c1b 100644
+--- a/apps/core/src/tuntun_core/services/identity/face_liveness.py
++++ b/apps/core/src/tuntun_core/services/identity/face_liveness.py
+@@ -213,12 +213,13 @@ class FaceLivenessService:
+         async with self._uow_factory() as read_uow:
+             read_challenges = _require_challenge_repository(read_uow)
+             snapshot = await read_challenges.get_open_snapshot(challenge_id, read_now)
+-            if snapshot.binding != binding:
+-                await self._consume_failed(challenge_id, "face_challenge_binding")
+-                raise PermissionError("face_challenge_binding")
+-            if read_now >= snapshot.expires_at:
+-                await self._consume_failed(challenge_id, "face_challenge_expired")
+-                raise PermissionError("face_challenge_expired")
++
++        if snapshot.binding != binding:
++            await self._consume_failed(challenge_id, "face_challenge_binding")
++            raise PermissionError("face_challenge_binding")
++        if read_now >= snapshot.expires_at:
++            await self._consume_failed(challenge_id, "face_challenge_expired")
++            raise PermissionError("face_challenge_expired")
+ 
+         bounded_observations = _canonical_liveness_observations(observations)
+         observed = self._landmarks.classify_ordered_steps(bounded_observations)
+diff --git a/tests/unit/identity/test_face_liveness.py b/tests/unit/identity/test_face_liveness.py
+index 2838ae8..51d9170 100644
+--- a/tests/unit/identity/test_face_liveness.py
++++ b/tests/unit/identity/test_face_liveness.py
+@@ -3,7 +3,8 @@ from __future__ import annotations
+ 
+ import asyncio
+ import hashlib
+-from collections.abc import Sequence
++from collections.abc import AsyncIterator, Sequence
++from contextlib import asynccontextmanager
+ from datetime import UTC, datetime, timedelta
+ from typing import cast
+ from uuid import UUID, uuid4
+@@ -253,6 +254,55 @@ async def test_stale_reordered_replay_and_binding_mismatch_fail_closed() -> None
+     assert repository.failures[mismatched.id] == "face_challenge_binding"
+ 
+ 
++@pytest.mark.asyncio
++@pytest.mark.parametrize("reason", ["face_challenge_binding", "face_challenge_expired"])
++async def test_early_denial_closes_read_transaction_before_consuming_failure(reason: str) -> None:
++    repository = ChallengeRepository()
++    landmarks = Landmarks()
++    active = False
++    transactions: list[ChallengeUow] = []
++
++    @asynccontextmanager
++    async def exclusive_uow() -> AsyncIterator[ChallengeUow]:
++        nonlocal active
++        # Model the shared production transaction lease without waiting on a
++        # nested acquisition: a sequencing regression must fail, not hang.
++        assert not active, "face liveness attempted a nested transaction"
++        active = True
++        try:
++            async with ChallengeUow(repository) as uow:
++                transactions.append(uow)
++                yield uow
++        finally:
++            active = False
++
++    read_at = NOW + timedelta(seconds=10 if reason == "face_challenge_expired" else 2)
++    consumed_at = NOW + timedelta(seconds=11)
++    live = FaceLivenessService(
++        exclusive_uow,
++        landmarks,
++        SequenceSteps(),
++        Clock(NOW, read_at, consumed_at),
++    )
++    challenge = await live.start(binding(), now=NOW)
++    supplied_binding = (
++        binding(session_id=UUID("77777777-7777-4777-8777-777777777777"))
++        if reason == "face_challenge_binding"
++        else challenge.binding
++    )
++
++    with pytest.raises(PermissionError, match=f"^{reason}$"):
++        await live.verify(challenge.id, supplied_binding, ("blink", "left"), NOW)
++
++    assert not active
++    assert [uow.commits for uow in transactions] == [1, 0, 1]
++    assert repository.failures == {challenge.id: reason}
++    assert repository.challenges[challenge.id].state == "failed"
++    assert repository.challenges[challenge.id].consumed_at == consumed_at
++    assert repository.successes == 0
++    assert landmarks.calls == 0
++
++
+ @pytest.mark.asyncio
+ async def test_invalid_generator_cannot_create_replayable_challenge() -> None:
+     with pytest.raises(ValueError, match="face_challenge_steps_distinct"):
+

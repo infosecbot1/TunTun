@@ -1,0 +1,52 @@
+{
+  "statics": [
+    {
+      "cmd": ".venv/bin/ruff check packages/contracts/src/tuntun_contracts/reachy_commissioning.py apps/edge/src/tuntun_edge/transport/commissioning.py tests/contract/reachy/test_commissioning_public_contracts.py",
+      "chunk_id": "a45220",
+      "wall_time_seconds": 0.157780916,
+      "exit_code": 0,
+      "original_token_count": 5,
+      "output": "All checks passed!\n"
+    },
+    {
+      "cmd": ".venv/bin/ruff format --check packages/contracts/src/tuntun_contracts/reachy_commissioning.py apps/edge/src/tuntun_edge/transport/commissioning.py tests/contract/reachy/test_commissioning_public_contracts.py",
+      "chunk_id": "af2b68",
+      "wall_time_seconds": 0.113198542,
+      "exit_code": 0,
+      "original_token_count": 7,
+      "output": "3 files already formatted\n"
+    },
+    {
+      "cmd": "env MYPYPATH=apps/core/src:apps/edge/src:packages/contracts/src:packages/privacy_atomic/src:packages/testing/src .venv/bin/mypy --strict --follow-imports=silent packages/contracts/src/tuntun_contracts/reachy_commissioning.py apps/edge/src/tuntun_edge/transport/commissioning.py tests/contract/reachy/test_commissioning_public_contracts.py",
+      "chunk_id": "8e6703",
+      "wall_time_seconds": 0.398557375,
+      "exit_code": 0,
+      "original_token_count": 35,
+      "output": "pyproject.toml: note: unused section(s): module = ['LocalAuthentication', 'Quartz', 'Security']\nSuccess: no issues found in 3 source files\n"
+    },
+    {
+      "cmd": ".venv/bin/ruff check --target-version py311 packages/contracts/src/tuntun_contracts/reachy_commissioning.py",
+      "chunk_id": "5691de",
+      "wall_time_seconds": 0.125197666,
+      "exit_code": 0,
+      "original_token_count": 5,
+      "output": "All checks passed!\n"
+    },
+    {
+      "cmd": "env MYPYPATH=apps/core/src:apps/edge/src:packages/contracts/src:packages/privacy_atomic/src:packages/testing/src .venv/bin/mypy --strict --python-version 3.11 --follow-imports=silent packages/contracts/src/tuntun_contracts/reachy_commissioning.py",
+      "chunk_id": "b9db95",
+      "wall_time_seconds": 0.28222675,
+      "exit_code": 0,
+      "original_token_count": 35,
+      "output": "pyproject.toml: note: unused section(s): module = ['LocalAuthentication', 'Quartz', 'Security']\nSuccess: no issues found in 1 source file\n"
+    }
+  ],
+  "ast": {
+    "cmd": ".venv/bin/python - <<'PY'\nimport ast\nfrom pathlib import Path\n\nbefore = ast.parse(Path('.superpowers/sdd/shared-commissioning-before.py').read_text())\nedge = ast.parse(Path('apps/edge/src/tuntun_edge/transport/commissioning.py').read_text())\nshared = ast.parse(Path('packages/contracts/src/tuntun_contracts/reachy_commissioning.py').read_text())\n\ndef definitions(tree):\n    return {n.name: ast.dump(n, include_attributes=False) for n in tree.body if isinstance(n, (ast.ClassDef, ast.FunctionDef, ast.AsyncFunctionDef))}\n\ndef assignments(tree):\n    result = {}\n    for n in tree.body:\n        if isinstance(n, ast.Assign):\n            result[tuple(ast.dump(t) for t in n.targets)] = ast.dump(n, include_attributes=False)\n        elif isinstance(n, ast.AnnAssign):\n            result[(ast.dump(n.target),)] = ast.dump(n, include_attributes=False)\n    return result\n\nb, e, s = definitions(before), definitions(edge), definitions(shared)\nexpected = {'ReachyCommissioningRequestV1', 'ReachyCoreEndpointV1', 'GeneratedReachyMaterialV1', 'CorePublicCommissioningMaterialV1', 'IssuedClientMaterialV1', '_canonical_rfc1918_ipv4', '_canonical_unicast_mac', '_endpoint_key_ids'}\nassert set(s) == expected\nassert set(e) == set(b) - expected\nassert all(s[k] == b[k] for k in s)\nassert all(e[k] == b[k] for k in e)\nba, ea, sa = assignments(before), assignments(edge), assignments(shared)\nassert set(ea) == set(ba) - set(sa)\nassert all(sa[k] == ba[k] for k in sa)\nassert all(ea[k] == ba[k] for k in ea)\nprint(f'Exact AST preservation: {len(s)} moved definitions, {len(e)} retained definitions, {len(sa)} moved assignments, {len(ea)} retained assignments')\nPY",
+    "chunk_id": "c027bb",
+    "wall_time_seconds": 0.195857667,
+    "exit_code": 0,
+    "original_token_count": 29,
+    "output": "Exact AST preservation: 8 moved definitions, 50 retained definitions, 11 moved assignments, 9 retained assignments\n"
+  }
+}

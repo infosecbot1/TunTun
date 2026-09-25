@@ -1,0 +1,1047 @@
+# Task3 corrective review v2
+
+Three test-only files compared against exact reviewed v1 bytes. Production and other Task3/Task1/Task2/Task4 code unchanged. No commits or Git writes. Findings I1/I2/I3/M1 in task-3-review-v1.md.
+
+diff --git a/tests/integration/test_owner_privacy_http.py b/tests/integration/test_owner_privacy_http.py
+index 58429d0..9e4cfef 100644
+--- a/tests/integration/test_owner_privacy_http.py
++++ b/tests/integration/test_owner_privacy_http.py
+@@ -1,45 +1,48 @@
+ from __future__ import annotations
+ 
+ import asyncio
+ import base64
+ import json
+ import sys
++import threading
+ from collections.abc import AsyncIterator
+ from contextlib import asynccontextmanager
+-from dataclasses import dataclass, replace
++from dataclasses import dataclass, field, replace
+ from typing import Any
+ from uuid import UUID, uuid4
+ 
+ import httpx
+ import pytest
+ from cryptography.hazmat.primitives.asymmetric import ec
+ from tuntun_contracts.privacy import PrivacyActivation
+ from tuntun_core.adapters.sqlcipher.async_unit_of_work import (
+     AsyncUnitOfWork,
+     AsyncUnitOfWorkFactory,
+ )
++from tuntun_core.adapters.sqlcipher.unit_of_work import UnitOfWork
+ from tuntun_core.api.middleware import OwnerApiBoundaryConfig
+ from tuntun_core.api.owner_app import OwnerAppDependencies, create_owner_app
+ from tuntun_core.api.owner_privacy_read import OwnerPrivacyReadResult
+ from tuntun_core.bootstrap.owner_read_views import build_owner_read_ports
+ from tuntun_core.services.auth.owner_passkeys import (
+     ProductionOwnerPasskeyAuthService,
+     build_production_owner_auth_ports,
+ )
+ from tuntun_core.services.auth.webauthn import WebAuthnRelyingParty
+ from tuntun_core.services.budget.evidence import BudgetEvidenceService
++from tuntun_core.services.privacy.observations import PrivacyObservationStore
+ from tuntun_core.services.storage_time import utc_storage
+ 
+ from tests.identity_support import task1_test_identity_keys
+ from tests.integration.privacy.test_runtime_observation_composition import _build_container
+ from tests.integration.storage import test_owner_profile_mutations as support
+ from tests.integration.storage import test_production_owner_passkeys as passkeys
+ from tests.security.test_loopback_dpop import _proof
+ 
+ pytestmark = pytest.mark.asyncio
+ pytest_plugins = (
+     "tests.integration.storage.conftest",
+     "tests.fixtures.budget",
+ )
+ 
+ _PATH = "/api/v1/privacy"
+@@ -370,31 +373,31 @@ async def test_verified_reopen_projects_inactive_with_empty_registry(
+     assert payload["privacy_effects"] == []
+ 
+ 
+ async def test_disabled_privacy_source_is_unavailable(
+     migrated_database: Any,
+     tmp_path: Any,
+     catalog: Any,
+ ) -> None:
+     async with _runtime(migrated_database, tmp_path, catalog, enabled=False) as runtime:
+         response = await runtime.signed()
+ 
+     assert response.status_code == 503
+     assert response.json() == {"detail": {"code": "owner_read_unavailable"}}
+ 
+ 
+-async def test_enabled_observation_construction_failure_is_unavailable(
++async def test_enabled_observation_snapshot_failure_is_unavailable(
+     migrated_database: Any,
+     tmp_path: Any,
+     catalog: Any,
+     monkeypatch: pytest.MonkeyPatch,
+ ) -> None:
+     async with _runtime(migrated_database, tmp_path, catalog) as runtime:
+         privacy = runtime.production.privacy_post_response
+         assert privacy is not None
+ 
+         def unavailable() -> Any:
+             raise RuntimeError("private synthetic observation failure")
+ 
+         monkeypatch.setattr(privacy.authority.observations, "snapshot", unavailable)
+         response = await runtime.signed()
+ 
+@@ -407,240 +410,395 @@ async def test_owner_revoked_before_ordinary_auth_returns_unauthorized(
+     migrated_database: Any,
+     tmp_path: Any,
+     catalog: Any,
+ ) -> None:
+     async with _runtime(migrated_database, tmp_path, catalog) as runtime:
+         with runtime.engine.begin() as connection:
+             connection.exec_driver_sql(
+                 "UPDATE current_owner_authority SET owner_generation=2 WHERE household_id=?",
+                 (str(runtime.household_id),),
+             )
+         response = await runtime.signed()
+ 
+     assert response.status_code == 401
+ 
+ 
+-async def test_owner_revoked_between_initial_and_final_authorization_is_unavailable(
++@dataclass
++class _ReadStages:
++    prepared: bool = False
++    reader_uows: list[AsyncUnitOfWork] = field(default_factory=list)
++    reader_syncs: list[UnitOfWork] = field(default_factory=list)
++    authorization_errors: list[BaseException] = field(default_factory=list)
++    reader_commits: list[AsyncUnitOfWork] = field(default_factory=list)
++    reader_rollbacks: list[AsyncUnitOfWork] = field(default_factory=list)
++    finalize_calls: int = 0
++    events: list[str] = field(default_factory=list)
++
++    @property
++    def final_uow(self) -> AsyncUnitOfWork | None:
++        return self.reader_uows[1] if len(self.reader_uows) == 2 else None
++
++    def require_closed_readers(self) -> None:
++        assert len(self.reader_uows) == 2
++        assert self.reader_uows[0] is not self.reader_uows[1]
++        assert self.reader_commits == []
++        assert all(sync.closed and not sync.active for sync in self.reader_syncs)
++        assert all(uow._sync is None for uow in self.reader_uows)
++
++
++@asynccontextmanager
++async def _observed_client(
++    runtime: _Runtime, monkeypatch: pytest.MonkeyPatch, stages: _ReadStages
++) -> AsyncIterator[httpx.AsyncClient]:
++    """Observe real auth/reader calls without replacing their decisions."""
++    real_reader = runtime.reads.privacy_reader
++    real_combined = ProductionOwnerPasskeyAuthService.require_sole_current_owner_in_uow
++    real_commit = AsyncUnitOfWork.commit
++    real_rollback = AsyncUnitOfWork.rollback
++
++    async def combined(self: Any, uow: AsyncUnitOfWork, context: Any, now: Any) -> Any:
++        assert self is runtime.auth_service
++        stages.reader_uows.append(uow)
++        assert uow._sync is not None
++        stages.reader_syncs.append(uow._sync)
++        stages.events.append(f"reader_auth_{len(stages.reader_uows)}")
++        try:
++            return await real_combined(self, uow, context, now)
++        except BaseException as error:
++            stages.authorization_errors.append(error)
++            raise
++
++    async def commit(self: AsyncUnitOfWork) -> None:
++        if self in stages.reader_uows:
++            stages.reader_commits.append(self)
++        await real_commit(self)
++
++    async def rollback(self: AsyncUnitOfWork) -> None:
++        if self in stages.reader_uows:
++            stages.reader_rollbacks.append(self)
++        await real_rollback(self)
++
++    async def observed(context: Any) -> OwnerPrivacyReadResult:
++        pending = await real_reader(context)
++        stages.prepared = True
++        stages.events.append("prepared")
++
++        def finalize() -> Any:
++            stages.finalize_calls += 1
++            stages.require_closed_readers()
++            assert runtime.auth_service._uow_factory._active_owner is None
++            assert not runtime.auth_service._uow_factory._transaction_lock.locked()
++            stages.events.append("finalize")
++            return pending.finalize()
++
++        return OwnerPrivacyReadResult(revalidate=pending.revalidate, finalize=finalize)
++
++    monkeypatch.setattr(
++        ProductionOwnerPasskeyAuthService, "require_sole_current_owner_in_uow", combined
++    )
++    monkeypatch.setattr(AsyncUnitOfWork, "commit", commit)
++    monkeypatch.setattr(AsyncUnitOfWork, "rollback", rollback)
++    app = create_owner_app(
++        OwnerAppDependencies(
++            boundary=runtime.boundary,
++            auth=runtime.auth,
++            reads=replace(runtime.reads, privacy_reader=observed),
++        )
++    )
++    async with httpx.AsyncClient(
++        transport=httpx.ASGITransport(app=app, client=("127.0.0.1", 47001)),
++        base_url=support._HTTP_ORIGIN,
++        headers={"Origin": support._HTTP_ORIGIN},
++    ) as client:
++        yield client
++
++
++def _insert_second_owner(runtime: _Runtime) -> None:
++    second_household, second_owner = UUID(int=9501), UUID(int=9502)
++    now_text = utc_storage(runtime.production.core.clock.now())
++    with runtime.engine.begin() as connection:
++        connection.exec_driver_sql(
++            "INSERT INTO households "
++            "(id,display_label_ciphertext,timezone,created_at) VALUES (?,?,?,?)",
++            (str(second_household), b"second-owner-household", "Asia/Singapore", now_text),
++        )
++        connection.exec_driver_sql(
++            "INSERT INTO subjects "
++            "(id,household_id,guardian_id,guardian_generation,profile_class,"
++            "encrypted_display_label,encrypted_persona_traits,"
++            "current_consent_receipt_ids,active,authority_generation,version,"
++            "next_reenrollment_reminder_at,created_at,updated_at,revoked_at) "
++            "VALUES (?,?,NULL,0,'owner',?,NULL,?,1,1,1,NULL,?,?,NULL)",
++            (str(second_owner), str(second_household), b"second-owner", b"[]", now_text, now_text),
++        )
++        connection.exec_driver_sql(
++            "INSERT INTO current_owner_authority "
++            "(household_id,subject_id,owner_generation,changed_at) VALUES (?,?,1,?)",
++            (str(second_household), str(second_owner), now_text),
++        )
++
++
++@pytest.mark.parametrize("change", ("owner_generation", "second_eligible_owner"))
++async def test_owner_change_after_terminal_ordinary_auth_is_rejected_by_final_reader(
+     migrated_database: Any,
+     tmp_path: Any,
+     catalog: Any,
+     monkeypatch: pytest.MonkeyPatch,
++    change: str,
+ ) -> None:
+     async with _runtime(migrated_database, tmp_path, catalog) as runtime:
+-        original = ProductionOwnerPasskeyAuthService.require_sole_current_owner_in_uow
+-        calls = 0
+-
+-        async def checked(
+-            self: ProductionOwnerPasskeyAuthService,
+-            uow: Any,
+-            context: Any,
+-            now: Any,
+-        ) -> Any:
+-            nonlocal calls
+-            calls += 1
+-            if calls == 2:
+-                await uow.run_sync(
+-                    lambda transaction: transaction.exec_driver_sql(
+-                        "UPDATE current_owner_authority SET owner_generation=2 "
+-                        "WHERE household_id=?",
+-                        (str(runtime.household_id),),
+-                    )
+-                )
+-                await uow.commit()
+-            return await original(self, uow, context, now)
++        stages = _ReadStages()
++        original = ProductionOwnerPasskeyAuthService.require_current_loopback_principal
++        ordinary_calls = 0
++
++        async def checked(self: Any, principal: Any) -> Any:
++            nonlocal ordinary_calls
++            current = await original(self, principal)
++            ordinary_calls += 1
++            if stages.prepared:
++                assert ordinary_calls == 2
++                assert len(stages.reader_uows) == 1
++                assert stages.final_uow is None
++                assert stages.reader_syncs[0].closed
++                assert self._uow_factory._active_owner is None
++                stages.events.append("terminal_ordinary_auth")
++                # Separate synthetic connection commits only after successful terminal
++                # ordinary auth has fully exited, before final reader entry.
++                if change == "owner_generation":
++                    with runtime.engine.begin() as connection:
++                        connection.exec_driver_sql(
++                            "UPDATE current_owner_authority SET owner_generation=2 "
++                            "WHERE household_id=?",
++                            (str(runtime.household_id),),
++                        )
++                else:
++                    _insert_second_owner(runtime)
++                stages.events.append("external_commit")
++            else:
++                assert ordinary_calls == 1
++                assert stages.reader_uows == []
++            return current
+ 
+         monkeypatch.setattr(
+-            ProductionOwnerPasskeyAuthService,
+-            "require_sole_current_owner_in_uow",
+-            checked,
++            ProductionOwnerPasskeyAuthService, "require_current_loopback_principal", checked
+         )
+-        response = await runtime.signed()
++        async with _observed_client(runtime, monkeypatch, stages) as client:
++            response = await _signed_get(client, runtime.proof_key, runtime.token, runtime.nonce)
++
++        assert ordinary_calls == 2
++        assert stages.events == [
++            "reader_auth_1",
++            "prepared",
++            "terminal_ordinary_auth",
++            "external_commit",
++            "reader_auth_2",
++        ]
++        assert len(stages.authorization_errors) == 1
++        assert type(stages.authorization_errors[0]) is PermissionError
++        assert stages.finalize_calls == 0
++        stages.require_closed_readers()
++        assert stages.reader_rollbacks == [stages.reader_uows[0]]
++        assert runtime.auth_service._uow_factory._active_owner is None
+ 
+-    assert calls == 2
+     assert response.status_code == 503
+     assert response.json() == {"detail": {"code": "owner_read_unavailable"}}
+ 
+ 
+-@pytest.mark.parametrize("change", ("native_version", "process_epoch"))
+-async def test_source_change_during_final_authorization_exit_is_unavailable(
++@dataclass
++class _FinalWorkerExit:
++    entered: asyncio.Event = field(default_factory=asyncio.Event)
++    release: threading.Event = field(default_factory=threading.Event)
++    completed: bool = False
++
++    def install(self, monkeypatch: pytest.MonkeyPatch, stages: _ReadStages) -> None:
++        loop = asyncio.get_running_loop()
++        original = UnitOfWork.__exit__
++
++        def worker_exit(sync: UnitOfWork, *args: Any) -> Any:
++            if stages.final_uow is None or sync is not stages.reader_syncs[1]:
++                return original(sync, *args)
++            # Rollback already completed but the real worker cleanup still owns SQL
++            # and the factory. Gate this exact sync object, not an engine-wide exit.
++            try:
++                assert not sync.active and not sync.closed
++                loop.call_soon_threadsafe(self.entered.set)
++                assert self.release.wait(5), "final worker exit gate not released"
++            finally:
++                result = original(sync, *args)
++                self.completed = True
++            return result
++
++        monkeypatch.setattr(UnitOfWork, "__exit__", worker_exit)
++
++
++@pytest.mark.parametrize("change", ("native_version", "observation_revision", "graph_identity"))
++async def test_source_change_during_actual_final_worker_exit_is_unavailable(
+     migrated_database: Any,
+     tmp_path: Any,
+     catalog: Any,
+     monkeypatch: pytest.MonkeyPatch,
+     change: str,
+ ) -> None:
+     async with _runtime(migrated_database, tmp_path, catalog) as runtime:
+         privacy = runtime.production.privacy_post_response
+         assert privacy is not None
+-        original = ProductionOwnerPasskeyAuthService.require_sole_current_owner_in_uow
+-        calls = 0
+-
+-        async def checked(
+-            self: ProductionOwnerPasskeyAuthService,
+-            uow: Any,
+-            context: Any,
+-            now: Any,
+-        ) -> Any:
+-            nonlocal calls
+-            calls += 1
+-            current = await original(self, uow, context, now)
+-            if calls == 2:
++        stages, gate = _ReadStages(), _FinalWorkerExit()
++        task: asyncio.Task[httpx.Response] | None = None
++        async with _observed_client(runtime, monkeypatch, stages) as client:
++            gate.install(monkeypatch, stages)
++            try:
++                task = asyncio.create_task(
++                    _signed_get(client, runtime.proof_key, runtime.token, runtime.nonce)
++                )
++                await asyncio.wait_for(gate.entered.wait(), 3)
++                assert stages.prepared and len(stages.reader_uows) == 2
++                assert stages.authorization_errors == []
++                assert stages.reader_rollbacks == stages.reader_uows
++                assert not task.done()
++                assert runtime.auth_service._uow_factory._active_owner is task
++                before = privacy.authority.state_snapshot()
+                 if change == "native_version":
+                     privacy.authority.reopen_after_verified_owner(
+                         privacy.authority.observe_closed_for_verified_owner()
+                     )
+                     privacy.authority.close_and_capture()
++                    assert privacy.authority.state_snapshot() != before
++                elif change == "observation_revision":
++                    store = privacy.authority.observations
++                    assert store is not None
++                    snapshot = store.snapshot()
++                    store.record_authority("initial_closed", before)
++                    assert privacy.authority.state_snapshot() == before
++                    assert store.snapshot().revision > snapshot.revision
+                 else:
+-                    privacy.authority._process_epoch = uuid4()
+-            return current
+-
+-        monkeypatch.setattr(
+-            ProductionOwnerPasskeyAuthService,
+-            "require_sole_current_owner_in_uow",
+-            checked,
+-        )
+-        response = await runtime.signed()
++                    monkeypatch.setattr(privacy.supervisor, "_components", object())
++                gate.release.set()
++                response = await task
++                assert gate.completed
++                assert stages.finalize_calls == 0
++                stages.require_closed_readers()
++                assert runtime.auth_service._uow_factory._active_owner is None
++            finally:
++                gate.release.set()
++                if task is not None:
++                    if not task.done():
++                        task.cancel()
++                    await asyncio.gather(task, return_exceptions=True)
+ 
+-    assert calls == 2
+     assert response.status_code == 503
+     assert response.json() == {"detail": {"code": "owner_read_unavailable"}}
+ 
+ 
+-async def test_second_eligible_owner_committed_after_ordinary_auth_is_unavailable(
++async def test_finalization_follows_final_cleanup_before_queued_factory_contender(
+     migrated_database: Any,
+     tmp_path: Any,
+     catalog: Any,
+     monkeypatch: pytest.MonkeyPatch,
+ ) -> None:
+     async with _runtime(migrated_database, tmp_path, catalog) as runtime:
+-        original = ProductionOwnerPasskeyAuthService.require_current_loopback_principal
+-        second_household = UUID(int=9501)
+-        second_owner = UUID(int=9502)
++        stages, gate = _ReadStages(), _FinalWorkerExit()
++        factory = runtime.auth_service._uow_factory
++        contender_attempted = asyncio.Event()
++        request_task: asyncio.Task[httpx.Response] | None = None
++        contender_task: asyncio.Task[None] | None = None
++        original_exit = AsyncUnitOfWork.__aexit__
+ 
+-        async def checked(
+-            self: ProductionOwnerPasskeyAuthService,
+-            principal: Any,
+-        ) -> Any:
+-            current = await original(self, principal)
+-            now_text = utc_storage(support.Clock().now())
+-            with runtime.engine.begin() as connection:
+-                connection.exec_driver_sql(
+-                    "INSERT INTO households "
+-                    "(id,display_label_ciphertext,timezone,created_at) VALUES (?,?,?,?)",
+-                    (
+-                        str(second_household),
+-                        b"second-owner-household",
+-                        "Asia/Singapore",
+-                        now_text,
+-                    ),
+-                )
+-                connection.exec_driver_sql(
+-                    "INSERT INTO subjects "
+-                    "(id,household_id,guardian_id,guardian_generation,profile_class,"
+-                    "encrypted_display_label,encrypted_persona_traits,"
+-                    "current_consent_receipt_ids,active,authority_generation,version,"
+-                    "next_reenrollment_reminder_at,created_at,updated_at,revoked_at) "
+-                    "VALUES (?,?,NULL,0,'owner',?,NULL,?,1,1,1,NULL,?,?,NULL)",
+-                    (
+-                        str(second_owner),
+-                        str(second_household),
+-                        b"second-owner",
+-                        b"[]",
+-                        now_text,
+-                        now_text,
+-                    ),
+-                )
+-                connection.exec_driver_sql(
+-                    "INSERT INTO current_owner_authority "
+-                    "(household_id,subject_id,owner_generation,changed_at) "
+-                    "VALUES (?,?,1,?)",
+-                    (str(second_household), str(second_owner), now_text),
+-                )
+-            return current
++        async def watched_exit(self: AsyncUnitOfWork, *args: Any) -> bool:
++            result = await original_exit(self, *args)
++            if self is stages.final_uow:
++                assert gate.completed
++                assert self._sync is None
++                assert factory._active_owner is None
++                assert stages.reader_syncs[1].closed
++                stages.events.append("cleanup_complete")
++            return result
+ 
+-        monkeypatch.setattr(
+-            ProductionOwnerPasskeyAuthService,
+-            "require_current_loopback_principal",
+-            checked,
+-        )
+-        response = await runtime.signed()
++        async def contend() -> None:
++            # Event.set does not yield: this coroutine reaches the locked factory
++            # acquisition before its observer can resume from Event.wait.
++            assert factory._transaction_lock.locked()
++            assert factory._active_owner is request_task
++            contender_attempted.set()
++            async with factory() as uow:
++                stages.events.append("contender_resumed")
++                await uow.rollback()
+ 
+-    assert response.status_code == 503
+-    assert response.json() == {"detail": {"code": "owner_read_unavailable"}}
++        async with _observed_client(runtime, monkeypatch, stages) as client:
++            gate.install(monkeypatch, stages)
++            monkeypatch.setattr(AsyncUnitOfWork, "__aexit__", watched_exit)
++            try:
++                request_task = asyncio.create_task(
++                    _signed_get(client, runtime.proof_key, runtime.token, runtime.nonce)
++                )
++                await asyncio.wait_for(gate.entered.wait(), 3)
++                assert stages.final_uow is not None
++                assert stages.reader_rollbacks == stages.reader_uows
++                contender_task = asyncio.create_task(contend())
++                await asyncio.wait_for(contender_attempted.wait(), 3)
++                assert not contender_task.done()
++                assert factory._active_owner is request_task
++                assert factory._transaction_lock.locked()
++                stages.events.append("contender_queued")
++                gate.release.set()
++                response = await request_task
++                await contender_task
++                assert stages.authorization_errors == []
++                assert stages.finalize_calls == 1
++                stages.require_closed_readers()
++            finally:
++                gate.release.set()
++                owned = [task for task in (request_task, contender_task) if task is not None]
++                for task in owned:
++                    if not task.done():
++                        task.cancel()
++                await asyncio.gather(*owned, return_exceptions=True)
++
++    assert response.status_code == 200, response.text
++    assert stages.events == [
++        "reader_auth_1",
++        "prepared",
++        "reader_auth_2",
++        "contender_queued",
++        "cleanup_complete",
++        "finalize",
++        "contender_resumed",
++    ]
+ 
+ 
+-async def test_finalization_follows_cleanup_before_same_factory_contender_resumes(
++async def test_enabled_observation_construction_failure_is_unavailable(
+     migrated_database: Any,
+     tmp_path: Any,
+     catalog: Any,
+     monkeypatch: pytest.MonkeyPatch,
+ ) -> None:
+-    async with _runtime(migrated_database, tmp_path, catalog) as runtime:
+-        events: list[str] = []
+-        capture_started = False
+-        contender: asyncio.Task[None] | None = None
+-        cleanup_complete = asyncio.Event()
+-        real_reader = runtime.reads.privacy_reader
+-        original_exit = AsyncUnitOfWork.__aexit__
+-
+-        async def contend() -> None:
+-            await cleanup_complete.wait()
+-            async with runtime.auth_service._uow_factory() as uow:
+-                events.append("contender_resumed")
+-                await uow.rollback()
+-
+-        async def observed(context: Any) -> OwnerPrivacyReadResult:
+-            nonlocal capture_started
+-            pending = await real_reader(context)
+-            capture_started = True
+-
+-            def finalize() -> Any:
+-                assert runtime.auth_service._uow_factory._active_owner is None
+-                events.append("finalize")
+-                return pending.finalize()
++    constructions = 0
+ 
+-            return OwnerPrivacyReadResult(
+-                revalidate=pending.revalidate,
+-                finalize=finalize,
+-            )
++    def construction_fault(self: Any, *args: Any, **kwargs: Any) -> None:
++        nonlocal constructions
++        constructions += 1
++        raise RuntimeError("private synthetic observer construction failure")
+ 
+-        async def watched_exit(
+-            self: AsyncUnitOfWork,
+-            exc_type: Any,
+-            exc: Any,
+-            traceback: Any,
+-        ) -> bool:
+-            nonlocal contender, capture_started
+-            final_exit = capture_started and contender is None
+-            if final_exit:
+-                contender = asyncio.create_task(contend())
+-                await asyncio.sleep(0)
+-            result = await original_exit(self, exc_type, exc, traceback)
+-            if final_exit:
+-                events.append("cleanup_complete")
+-                cleanup_complete.set()
+-            return result
+-
+-        monkeypatch.setattr(AsyncUnitOfWork, "__aexit__", watched_exit)
+-        app = create_owner_app(
+-            OwnerAppDependencies(
+-                boundary=runtime.boundary,
+-                auth=runtime.auth,
+-                reads=replace(runtime.reads, privacy_reader=observed),
+-            )
++    monkeypatch.setattr(PrivacyObservationStore, "__init__", construction_fault)
++    async with _runtime(migrated_database, tmp_path, catalog) as runtime:
++        privacy = runtime.production.privacy_post_response
++        assert privacy is not None
++        assert constructions == 1
++        assert privacy.authority.is_closed
++        assert privacy.authority.observations is None
++        assert privacy.worker._observation_store is None
++        assert privacy.supervisor._observation_store is None
++        assert privacy.component_reconciler._observations is None
++        source = runtime.production.owner_privacy_read_sources(runtime.boundary)
++        source.require_binding(
++            factory=runtime.production.core.sqlcipher_uow_factory,
++            clock=runtime.production.core.clock,
++            boundary=runtime.boundary,
+         )
+-        async with httpx.AsyncClient(
+-            transport=httpx.ASGITransport(app=app, client=("127.0.0.1", 47001)),
+-            base_url=support._HTTP_ORIGIN,
+-            headers={"Origin": support._HTTP_ORIGIN},
+-        ) as client:
+-            response = await _signed_get(
+-                client,
+-                runtime.proof_key,
+-                runtime.token,
+-                runtime.nonce,
+-            )
+-        assert contender is not None
+-        await contender
++        assert source.privacy_authority is privacy.authority
++        response = await runtime.signed()
++        assert constructions == 1
++        assert privacy.authority.is_closed
++        assert privacy.authority.observations is None
+ 
+-    assert response.status_code == 200, response.text
+-    assert events == ["cleanup_complete", "finalize", "contender_resumed"]
++    assert response.status_code == 503
++    assert response.json() == {"detail": {"code": "owner_read_unavailable"}}
++    assert "private synthetic" not in response.text
+diff --git a/tests/integration/test_owner_offline_http.py b/tests/integration/test_owner_offline_http.py
+index de45dcc..3ea3e7a 100644
+--- a/tests/integration/test_owner_offline_http.py
++++ b/tests/integration/test_owner_offline_http.py
+@@ -1,23 +1,24 @@
+ from __future__ import annotations
+ 
+ import asyncio
+ import base64
+ import builtins
+ import importlib
+ import json
+ import socket
++import sys
+ import urllib.request
+ from collections.abc import AsyncIterator, Awaitable, Callable
+ from contextlib import asynccontextmanager
+ from dataclasses import dataclass, replace
+ from datetime import datetime, timedelta
+ from types import SimpleNamespace
+ from typing import Any
+ from uuid import UUID, uuid4
+ 
+ import httpx
+ import pytest
+ from cryptography.hazmat.primitives.asymmetric import ec
+ from tuntun_core.adapters.local_audio.player import FixedPromptPlayer
+ from tuntun_core.adapters.sqlcipher.async_unit_of_work import AsyncUnitOfWorkFactory
+ from tuntun_core.api.middleware import OwnerApiBoundaryConfig
+@@ -60,30 +61,32 @@ class _Clock:
+         return self.tick
+ 
+ 
+ @dataclass
+ class _Runtime:
+     client: httpx.AsyncClient
+     proof_key: ec.EllipticCurvePrivateKey
+     token: str
+     nonce: str
+     engine: Any
+     household: UUID
+     clock: _Clock
+     lifecycle: OfflineAsrStatusLifecycle
+     privacy: Any | None
+     evidence: dict[str, int]
++    production: Any
++    factory: AsyncUnitOfWorkFactory
+ 
+     async def signed(self) -> httpx.Response:
+         response = await self.client.get(
+             _PATH,
+             headers={
+                 "Authorization": f"Tuntun {self.token}",
+                 "DPoP": _proof(
+                     self.proof_key,
+                     method="GET",
+                     url=support._HTTP_ORIGIN + _PATH,
+                     body=b"",
+                     token=self.token,
+                     nonce=self.nonce,
+                     jti=str(uuid4()),
+                 ),
+@@ -108,57 +111,59 @@ async def _runtime(
+     tmp_path: Any,
+     catalog: Any,
+     *,
+     privacy_closed: bool | None = False,
+ ) -> AsyncIterator[_Runtime]:
+     engine = migrated_database.engine
+     passkey = ec.generate_private_key(ec.SECP256R1())
+     household, owner = passkeys._seed_owner_and_passkey(engine, passkey)
+     with engine.begin() as connection:
+         connection.exec_driver_sql(
+             "UPDATE webauthn_credentials SET rp_id=?,origin=?",
+             (support._HTTP_RP_ID, support._HTTP_ORIGIN),
+         )
+     keys, clock = task1_test_identity_keys(), _Clock()
+     factory = AsyncUnitOfWorkFactory(engine)
+-    production, _ports = _build_container(
+-        tmp_path,
+-        factory,
+-        clock,
+-        catalog,
+-        BudgetEvidenceService(bytes(range(32)), "synthetic-budget", clock),
+-        enabled=privacy_closed is not None,
+-    )
+-    lifecycle = production.offline_asr_lifecycle
+-    evidence = {"inspections": 0, "captured": 0, "finalized": 0, "terminal": 0}
+-
+-    def inspect(_recognizer: LocalAsrRecognizer) -> bool:
+-        with pytest.raises(RuntimeError):
+-            asyncio.get_running_loop()
+-        evidence["inspections"] += 1
+-        return True
+-
+-    def no_audio_or_models(*args: Any, **kwargs: Any) -> Any:
+-        raise AssertionError("synthetic HTTP readiness must not use audio or model assets")
+-
+-    monkeypatch.setattr(LocalAsrRecognizer, "inspect_readiness", inspect)
+-    lifecycle.bind(
+-        LocalAsrRecognizer(
+-            SimpleNamespace(require_activated=no_audio_or_models), no_audio_or_models
+-        )
+-    )
++    production = None
++    lifecycle = None
+     try:
++        production, _ports = _build_container(
++            tmp_path,
++            factory,
++            clock,
++            catalog,
++            BudgetEvidenceService(bytes(range(32)), "synthetic-budget", clock),
++            enabled=privacy_closed is not None,
++        )
++        lifecycle = production.offline_asr_lifecycle
++        evidence = {"inspections": 0, "captured": 0, "finalized": 0, "terminal": 0}
++
++        def inspect(_recognizer: LocalAsrRecognizer) -> bool:
++            with pytest.raises(RuntimeError):
++                asyncio.get_running_loop()
++            evidence["inspections"] += 1
++            return True
++
++        def no_audio_or_models(*args: Any, **kwargs: Any) -> Any:
++            raise AssertionError("synthetic HTTP readiness must not use audio or model assets")
++
++        monkeypatch.setattr(LocalAsrRecognizer, "inspect_readiness", inspect)
++        lifecycle.bind(
++            LocalAsrRecognizer(
++                SimpleNamespace(require_activated=no_audio_or_models), no_audio_or_models
++            )
++        )
+         await lifecycle.start()
+         async with asyncio.timeout(_WAIT_SECONDS):
+             while lifecycle.snapshot().state != "ready":
+                 await asyncio.sleep(0)
+         identity = production.task1_identity
+         actions = production.action_memory
+         assert identity is not None
+         assert actions is not None
+         auth = build_production_owner_auth_ports(
+             uow_factory=factory,
+             clock=clock,
+             relying_party=WebAuthnRelyingParty(
+                 rp_id=support._HTTP_RP_ID, origin=support._HTTP_ORIGIN, rp_name="Tuntun"
+             ),
+             local_authentication=identity.identity_services.authentication,
+@@ -231,35 +236,64 @@ async def _runtime(
+                     "proof_public_key_p256_jwk_b64": passkeys._proof_public_key_b64(proof_key),
+                 },
+             )
+             assert login.status_code == 200, login.text
+             yield _Runtime(
+                 client,
+                 proof_key,
+                 login.json()["loopback_token"],
+                 login.json()["proof_nonce"],
+                 engine,
+                 household,
+                 clock,
+                 lifecycle,
+                 privacy,
+                 evidence,
++                production,
++                factory,
+             )
+     finally:
+-        await asyncio.wait_for(lifecycle.stop(), timeout=_WAIT_SECONDS)
+-        production.core_process_lease.release_after_shutdown()
+-        await factory.aclose()
++        primary = sys.exception()
++        cleanup_errors: list[BaseException] = []
++        if lifecycle is not None:
++            try:
++                await asyncio.wait_for(lifecycle.stop(), timeout=_WAIT_SECONDS)
++            except BaseException as error:
++                cleanup_errors.append(error)
++        if production is not None:
++            try:
++                production.core_process_lease.release_after_shutdown()
++            except BaseException as error:
++                cleanup_errors.append(error)
++        try:
++            await factory.aclose()
++        except BaseException as error:
++            cleanup_errors.append(error)
++        if cleanup_errors:
++            if primary is not None:
++                for error in cleanup_errors:
++                    primary.add_note(
++                        f"owner offline HTTP fixture cleanup raised {type(error).__name__}: {error}"
++                    )
++            else:
++                first, *rest = cleanup_errors
++                for error in rest:
++                    first.add_note(
++                        "additional owner offline HTTP fixture cleanup raised "
++                        f"{type(error).__name__}: {error}"
++                    )
++                raise first
+ 
+ 
+ def _terminal_auth_hook(
+     runtime: _Runtime,
+     monkeypatch: pytest.MonkeyPatch,
+     effect: Callable[[], Awaitable[None]],
+     *,
+     before_authorize: bool = False,
+ ) -> None:
+     original = ProductionOwnerPasskeyAuthService.require_current_loopback_principal
+ 
+     async def checked(self: Any, principal: Any) -> Any:
+         terminal = runtime.evidence["captured"] > runtime.evidence["terminal"]
+         if terminal and before_authorize:
+             await effect()
+@@ -465,15 +499,55 @@ async def test_get_never_initializes_recognizes_plays_downloads_or_starts_listen
+             (socket.socket, "listen"),
+         ):
+             monkeypatch.setattr(target, name, forbidden)
+         monkeypatch.setattr(importlib, "import_module", guarded_import)
+         monkeypatch.setattr(builtins, "__import__", guarded_builtin_import)
+         source_token = runtime.lifecycle.snapshot()
+         owned_task = runtime.lifecycle._task
+         response = await runtime.signed()
+         assert response.status_code == 200, response.text
+         assert response.json()["initialization_state"] == "ready"
+         assert effects == []
+         assert runtime.evidence["inspections"] == 1
+         assert runtime.lifecycle.snapshot() is source_token
+         assert runtime.lifecycle._task is owned_task
+         assert runtime.lifecycle._probe_future is None
++
++
++async def test_runtime_cleanup_attempts_every_owned_resource_after_failures(
++    migrated_database: Any,
++    monkeypatch: pytest.MonkeyPatch,
++    tmp_path: Any,
++    catalog: Any,
++) -> None:
++    events: list[str] = []
++    original_stop = OfflineAsrStatusLifecycle.stop
++    original_close = AsyncUnitOfWorkFactory.aclose
++
++    with pytest.raises(RuntimeError, match="synthetic lifecycle cleanup failure") as caught:
++        async with _runtime(migrated_database, monkeypatch, tmp_path, catalog) as runtime:
++            lease_type = type(runtime.production.core_process_lease)
++            original_release = lease_type.release_after_shutdown
++
++            async def failing_stop(self: OfflineAsrStatusLifecycle) -> None:
++                events.append("lifecycle_stop")
++                await original_stop(self)
++                raise RuntimeError("synthetic lifecycle cleanup failure")
++
++            def failing_release(self: Any) -> None:
++                events.append("lease_release")
++                original_release(self)
++                raise RuntimeError("synthetic lease cleanup failure")
++
++            async def failing_close(self: AsyncUnitOfWorkFactory) -> None:
++                events.append("factory_close")
++                await original_close(self)
++                raise RuntimeError("synthetic factory cleanup failure")
++
++            monkeypatch.setattr(OfflineAsrStatusLifecycle, "stop", failing_stop)
++            monkeypatch.setattr(lease_type, "release_after_shutdown", failing_release)
++            monkeypatch.setattr(AsyncUnitOfWorkFactory, "aclose", failing_close)
++
++    assert events == ["lifecycle_stop", "lease_release", "factory_close"]
++    notes = tuple(getattr(caught.value, "__notes__", ()))
++    assert any("synthetic lease cleanup failure" in note for note in notes)
++    assert any("synthetic factory cleanup failure" in note for note in notes)
+diff --git a/tests/integration/test_owner_reachy_access_http.py b/tests/integration/test_owner_reachy_access_http.py
+index 381966b..bac0721 100644
+--- a/tests/integration/test_owner_reachy_access_http.py
++++ b/tests/integration/test_owner_reachy_access_http.py
+@@ -1,19 +1,20 @@
+ from __future__ import annotations
+ 
+ import base64
+ import json
++import sys
+ from dataclasses import replace
+ from typing import Any
+ from uuid import uuid4
+ 
+ import httpx
+ import pytest
+ from cryptography.hazmat.primitives.asymmetric import ec
+ from tuntun_core.adapters.sqlcipher.async_unit_of_work import AsyncUnitOfWorkFactory
+ from tuntun_core.api.owner_app import OwnerAppDependencies, create_owner_app
+ from tuntun_core.bootstrap.owner_read_views import build_owner_read_ports
+ from tuntun_core.services.auth.owner_passkeys import build_production_owner_auth_ports
+ from tuntun_core.services.auth.webauthn import WebAuthnRelyingParty
+ from tuntun_core.services.budget.evidence import BudgetEvidenceService
+ 
+ from tests.identity_support import task1_test_identity_keys
+@@ -31,39 +32,40 @@ pytest_plugins = ("tests.integration.storage.conftest", "tests.fixtures.budget")
+ async def test_authenticated_reachy_access_reads_real_sources_and_denies_revocation(
+     migrated_database: Any,
+     tmp_path: Any,
+     catalog: Any,
+ ) -> None:
+     engine = migrated_database.engine
+     passkey = ec.generate_private_key(ec.SECP256R1())
+     household, owner = passkeys._seed_owner_and_passkey(engine, passkey)
+     with engine.begin() as connection:
+         connection.exec_driver_sql(
+             "UPDATE webauthn_credentials SET rp_id=?,origin=?",
+             (support._HTTP_RP_ID, support._HTTP_ORIGIN),
+         )
+     keys, clock = task1_test_identity_keys(), support.Clock()
+     factory = AsyncUnitOfWorkFactory(engine)
+-    production, _ports = _build_container(
+-        tmp_path,
+-        factory,
+-        clock,
+-        catalog,
+-        BudgetEvidenceService(bytes(range(32)), "synthetic-budget", clock),
+-        enabled=True,
+-    )
++    production = None
+     try:
++        production, _ports = _build_container(
++            tmp_path,
++            factory,
++            clock,
++            catalog,
++            BudgetEvidenceService(bytes(range(32)), "synthetic-budget", clock),
++            enabled=True,
++        )
+         identity = production.task1_identity
+         actions = production.action_memory
+         runtime = production.privacy_post_response
+         assert identity is not None
+         assert actions is not None
+         assert runtime is not None
+         auth = build_production_owner_auth_ports(
+             uow_factory=factory,
+             clock=clock,
+             relying_party=WebAuthnRelyingParty(
+                 rp_id=support._HTTP_RP_ID, origin=support._HTTP_ORIGIN, rp_name="Tuntun"
+             ),
+             local_authentication=identity.identity_services.authentication,
+             binding_root=keys.action_parameters.root_key,
+             binding_key_id=keys.action_parameters.key_id,
+@@ -152,17 +154,40 @@ async def test_authenticated_reachy_access_reads_real_sources_and_denies_revocat
+             access = await signed("/api/v1/access")
+             assert access.status_code == 200, access.text
+             assert access.json() == {
+                 "access_mode": "loopback",
+                 "lan_https": None,
+                 "observed_at": body["observed_at"],
+             }
+             with engine.begin() as connection:
+                 connection.exec_driver_sql(
+                     "UPDATE current_owner_authority SET owner_generation=2 WHERE household_id=?",
+                     (str(household),),
+                 )
+             assert (await signed("/api/v1/reachy")).status_code == 401
+             assert (await signed("/api/v1/access")).status_code == 401
+     finally:
+-        production.core_process_lease.release_after_shutdown()
+-        await factory.aclose()
++        primary = sys.exception()
++        cleanup_errors: list[BaseException] = []
++        if production is not None:
++            try:
++                production.core_process_lease.release_after_shutdown()
++            except BaseException as error:
++                cleanup_errors.append(error)
++        try:
++            await factory.aclose()
++        except BaseException as error:
++            cleanup_errors.append(error)
++        if cleanup_errors:
++            if primary is not None:
++                for error in cleanup_errors:
++                    primary.add_note(
++                        f"owner Reachy HTTP fixture cleanup raised {type(error).__name__}: {error}"
++                    )
++            else:
++                first, *rest = cleanup_errors
++                for error in rest:
++                    first.add_note(
++                        "additional owner Reachy HTTP fixture cleanup raised "
++                        f"{type(error).__name__}: {error}"
++                    )
++                raise first

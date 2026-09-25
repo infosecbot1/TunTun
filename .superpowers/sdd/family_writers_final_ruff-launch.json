@@ -1,0 +1,10 @@
+{
+  "cmd": "PYTHONDONTWRITEBYTECODE=1 .venv/bin/python -c '\nimport os, signal, subprocess, sys\ndisk = os.statvfs(\".\")\nif disk.f_bavail * disk.f_frsize < 512 * 1024 * 1024:\n    raise SystemExit(\"insufficient scratch space: test not launched\")\ndef interrupted(signum, frame):\n    raise KeyboardInterrupt\nsignal.signal(signal.SIGTERM, interrupted)\nchild_env = dict(os.environ, TMPDIR=\"/private/tmp\", PYTHONDONTWRITEBYTECODE=\"1\")\nchild = subprocess.Popen(sys.argv[1:], start_new_session=True, env=child_env)\ntry:\n    result = child.wait(timeout=180)\nexcept BaseException:\n    try:\n        os.killpg(child.pid, signal.SIGKILL)\n    except ProcessLookupError:\n        pass\n    child.wait(timeout=10)\n    raise\nraise SystemExit(result)\n' .venv/bin/ruff check --no-cache apps/core/src/tuntun_core/services/identity/profiles.py apps/core/src/tuntun_core/services/identity/enrollment.py apps/core/src/tuntun_core/bootstrap/container.py apps/core/src/tuntun_core/bootstrap/action_memory.py tests/identity_support.py tests/e2e/test_privacy_interrupt.py tests/owner_lockout_support.py tests/unit/identity/test_family_guard_required.py tests/integration/storage/test_owner_lockout_family_composition.py tests/integration/storage/test_owner_lockout_family_builder.py tests/integration/storage/test_owner_lockout_dpop.py tests/fixtures/owner_lockout_family.py tests/integration/storage/test_owner_lockout_family_profile.py tests/integration/storage/test_owner_lockout_family_enrollment.py tests/integration/storage/test_owner_lockout_family_writer_boundaries.py tests/integration/identity/test_local_authentication.py tests/security/test_recovery.py tests/integration/actions/test_action_repository.py tests/unit/auth/test_local_authentication_composition.py",
+  "result": {
+    "chunk_id": "e7473d",
+    "wall_time_seconds": 0.438330625,
+    "exit_code": 0,
+    "original_token_count": 5,
+    "output": "All checks passed!\n"
+  }
+}

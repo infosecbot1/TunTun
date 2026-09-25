@@ -1,0 +1,600 @@
+{
+  "scope": "Bounded receipt-only async completion and adjacent reuse; not full product",
+  "collected": 138,
+  "distinctPassed": 138,
+  "targetedFeature": 107,
+  "regression": 31,
+  "groups": [
+    {
+      "name": "normal5",
+      "storeKey": "receiptGreenPositive5",
+      "nodes": [
+        "tests/integration/search/test_search_receipts.py::test_completed_receipt_survives_ordinary_turn_close[answered_with_citations]",
+        "tests/integration/search/test_search_receipts.py::test_completed_receipt_survives_ordinary_turn_close[no_accepted_public_sources]",
+        "tests/integration/search/test_search_status_answer_path.py::test_all_actual_two_pass_branches_forward_owned_receipt[answer]",
+        "tests/integration/search/test_search_status_answer_path.py::test_all_actual_two_pass_branches_forward_owned_receipt[no_sources]",
+        "tests/integration/search/test_search_status_answer_path.py::test_all_actual_two_pass_branches_forward_owned_receipt[bad_citation]"
+      ],
+      "evidence": {
+        "command": "tuntun_positive5_tmp=$(mktemp -d /private/tmp/tuntun-receipt-positive5.XXXXXX) && PYTHONDONTWRITEBYTECODE=1 .venv/bin/python -c '\nimport os, signal, subprocess, sys\ndisk = os.statvfs(\".\")\nif disk.f_bavail * disk.f_frsize < 512 * 1024 * 1024:\n    raise SystemExit(\"insufficient scratch space: test not launched\")\ndef interrupted(signum, frame):\n    raise KeyboardInterrupt\nsignal.signal(signal.SIGTERM, interrupted)\nchild_env = dict(os.environ, TMPDIR=\"/private/tmp\", PYTHONDONTWRITEBYTECODE=\"1\")\nchild = subprocess.Popen(sys.argv[1:], start_new_session=True, env=child_env)\ntry:\n    result = child.wait(timeout=180)\nexcept BaseException:\n    try:\n        os.killpg(child.pid, signal.SIGKILL)\n    except ProcessLookupError:\n        pass\n    child.wait(timeout=10)\n    raise\nraise SystemExit(result)\n'  .venv/bin/python -B -m pytest -q --tb=short -p no:cacheprovider --basetemp=\"$tuntun_positive5_tmp\" 'tests/integration/search/test_search_receipts.py::test_completed_receipt_survives_ordinary_turn_close' 'tests/integration/search/test_search_status_answer_path.py::test_all_actual_two_pass_branches_forward_owned_receipt'",
+        "raw": [
+          {
+            "chunk_id": "095a5a",
+            "wall_time_seconds": 1.002535833,
+            "session_id": 20259,
+            "original_token_count": 0,
+            "output": ""
+          },
+          {
+            "chunk_id": "551691",
+            "wall_time_seconds": 5.10789,
+            "session_id": 20259,
+            "original_token_count": 1,
+            "output": ".."
+          },
+          {
+            "chunk_id": "de7522",
+            "wall_time_seconds": 0.0000105,
+            "exit_code": 0,
+            "original_token_count": 305,
+            "output": "...                                                                    [100%]\n=============================== warnings summary ===============================\n.venv/lib/python3.12/site-packages/langgraph/checkpoint/base/__init__.py:17\n  /Users/smishra9/Applications/funProj/Projec_TunTun/Project_TunTun/.worktrees/live-cloud-production-composition/.venv/lib/python3.12/site-packages/langgraph/checkpoint/base/__init__.py:17: LangChainPendingDeprecationWarning: The default value of `allowed_objects` will change in a future version. Pass an explicit value (e.g., allowed_objects='messages' or allowed_objects='core') to suppress this warning.\n    from langgraph.checkpoint.serde.jsonplus import JsonPlusSerializer\n\n.venv/lib/python3.12/site-packages/_pytest/config/__init__.py:833\n  /Users/smishra9/Applications/funProj/Projec_TunTun/Project_TunTun/.worktrees/live-cloud-production-composition/.venv/lib/python3.12/site-packages/_pytest/config/__init__.py:833: PytestAssertRewriteWarning: Module already imported so cannot be rewritten; tests.fixtures.provider_routes\n    self.import_plugin(import_spec)\n\n-- Docs: https://docs.pytest.org/en/stable/how-to/capture-warnings.html\n5 passed, 2 warnings in 76.54s (0:01:16)\n"
+          }
+        ],
+        "session": null
+      }
+    },
+    {
+      "name": "witness15",
+      "storeKey": "receiptGreenWitness15",
+      "nodes": [
+        "tests/integration/search/test_search_status_receipt_witness.py::test_witness_origin_promotion_and_retention[answered_with_citations]",
+        "tests/integration/search/test_search_status_receipt_witness.py::test_witness_origin_promotion_and_retention[no_accepted_public_sources]",
+        "tests/integration/search/test_search_status_receipt_witness.py::test_real_receipt_rollback_does_not_promote_and_exact_retry_can_produce[answered_with_citations]",
+        "tests/integration/search/test_search_status_receipt_witness.py::test_real_receipt_rollback_does_not_promote_and_exact_retry_can_produce[no_accepted_public_sources]",
+        "tests/integration/search/test_search_status_receipt_witness.py::test_unresolved_receipt_witness_is_held_until_child_exit[unknown]",
+        "tests/integration/search/test_search_status_receipt_witness.py::test_unresolved_receipt_witness_is_held_until_child_exit[missing_hook]",
+        "tests/integration/search/test_search_status_receipt_witness.py::test_completion_rejects_changed_receipt_without_repair[source_set_hmac-answered_with_citations]",
+        "tests/integration/search/test_search_status_receipt_witness.py::test_completion_rejects_changed_receipt_without_repair[source_set_hmac-no_accepted_public_sources]",
+        "tests/integration/search/test_search_status_receipt_witness.py::test_completion_rejects_changed_receipt_without_repair[result_hmac-answered_with_citations]",
+        "tests/integration/search/test_search_status_receipt_witness.py::test_completion_rejects_changed_receipt_without_repair[result_hmac-no_accepted_public_sources]",
+        "tests/integration/search/test_search_status_receipt_witness.py::test_completion_rejects_changed_receipt_without_repair[missing_receipt-answered_with_citations]",
+        "tests/integration/search/test_search_status_receipt_witness.py::test_completion_rejects_changed_receipt_without_repair[missing_receipt-no_accepted_public_sources]",
+        "tests/integration/search/test_search_status_receipt_witness.py::test_foreign_finisher_cannot_use_genuine_witness",
+        "tests/integration/search/test_search_status_receipt_witness.py::test_completion_rollback_keeps_exact_witness_for_same_finisher_retry[answered_with_citations]",
+        "tests/integration/search/test_search_status_receipt_witness.py::test_completion_rollback_keeps_exact_witness_for_same_finisher_retry[no_accepted_public_sources]"
+      ],
+      "evidence": {
+        "command": "tuntun_witness_green_tmp=$(mktemp -d /private/tmp/tuntun-receipt-witness-green.XXXXXX) && PYTHONDONTWRITEBYTECODE=1 .venv/bin/python -c '\nimport os, signal, subprocess, sys\ndisk = os.statvfs(\".\")\nif disk.f_bavail * disk.f_frsize < 512 * 1024 * 1024:\n    raise SystemExit(\"insufficient scratch space: test not launched\")\ndef interrupted(signum, frame):\n    raise KeyboardInterrupt\nsignal.signal(signal.SIGTERM, interrupted)\nchild_env = dict(os.environ, TMPDIR=\"/private/tmp\", PYTHONDONTWRITEBYTECODE=\"1\")\nchild = subprocess.Popen(sys.argv[1:], start_new_session=True, env=child_env)\ntry:\n    result = child.wait(timeout=180)\nexcept BaseException:\n    try:\n        os.killpg(child.pid, signal.SIGKILL)\n    except ProcessLookupError:\n        pass\n    child.wait(timeout=10)\n    raise\nraise SystemExit(result)\n'  .venv/bin/python -B -m pytest -q --tb=short -p no:cacheprovider --basetemp=\"$tuntun_witness_green_tmp\" tests/integration/search/test_search_status_receipt_witness.py",
+        "raw": [
+          {
+            "chunk_id": "dc5b75",
+            "wall_time_seconds": 1.1712548329999999,
+            "session_id": 24078,
+            "original_token_count": 0,
+            "output": ""
+          },
+          {
+            "chunk_id": "42813e",
+            "wall_time_seconds": 5.002181208,
+            "session_id": 24078,
+            "original_token_count": 2,
+            "output": "....."
+          },
+          {
+            "chunk_id": "543246",
+            "wall_time_seconds": 0.000021875,
+            "exit_code": 0,
+            "original_token_count": 207,
+            "output": "..........                                                          [100%]\n=============================== warnings summary ===============================\n.venv/lib/python3.12/site-packages/langgraph/checkpoint/base/__init__.py:17\n  /Users/smishra9/Applications/funProj/Projec_TunTun/Project_TunTun/.worktrees/live-cloud-production-composition/.venv/lib/python3.12/site-packages/langgraph/checkpoint/base/__init__.py:17: LangChainPendingDeprecationWarning: The default value of `allowed_objects` will change in a future version. Pass an explicit value (e.g., allowed_objects='messages' or allowed_objects='core') to suppress this warning.\n    from langgraph.checkpoint.serde.jsonplus import JsonPlusSerializer\n\n-- Docs: https://docs.pytest.org/en/stable/how-to/capture-warnings.html\n15 passed, 1 warning in 77.65s (0:01:17)\n"
+          }
+        ],
+        "session": null
+      }
+    },
+    {
+      "name": "reuse29",
+      "storeKey": "receiptGreenReuse29",
+      "nodes": [
+        "tests/integration/search/test_search_status_receipt_reuse.py::test_adjacent_start_preserves_all_a_evidence",
+        "tests/integration/search/test_search_status_receipt_reuse.py::test_same_graph_a_and_b_each_finish_real_receipt",
+        "tests/integration/search/test_search_status_receipt_reuse.py::test_start_rollback_retries_exact_token_and_predecessor[delete_current]",
+        "tests/integration/search/test_search_status_receipt_reuse.py::test_start_rollback_retries_exact_token_and_predecessor[insert_subject]",
+        "tests/integration/search/test_search_status_receipt_reuse.py::test_start_rollback_retries_exact_token_and_predecessor[insert_current]",
+        "tests/integration/search/test_search_status_receipt_reuse.py::test_start_rollback_retries_exact_token_and_predecessor[update_pointer]",
+        "tests/integration/search/test_search_status_receipt_reuse.py::test_start_rollback_retries_exact_token_and_predecessor[delivery]",
+        "tests/integration/search/test_search_status_receipt_reuse.py::test_start_rejects_canonical_changed_receipt[source_set_commitment]",
+        "tests/integration/search/test_search_status_receipt_reuse.py::test_start_rejects_canonical_changed_receipt[result_commitment]",
+        "tests/integration/search/test_search_status_receipt_reuse.py::test_start_rejects_changed_predecessor_proofs[missing_current]",
+        "tests/integration/search/test_search_status_receipt_reuse.py::test_start_rejects_changed_predecessor_proofs[current_revision]",
+        "tests/integration/search/test_search_status_receipt_reuse.py::test_start_rejects_changed_predecessor_proofs[missing_index]",
+        "tests/integration/search/test_search_status_receipt_reuse.py::test_start_rejects_changed_predecessor_proofs[index_revision]",
+        "tests/integration/search/test_search_status_receipt_reuse.py::test_start_rejects_changed_predecessor_proofs[pointer_absent]",
+        "tests/integration/search/test_search_status_receipt_reuse.py::test_start_rejects_changed_predecessor_proofs[pointer_changed]",
+        "tests/integration/search/test_search_status_receipt_reuse.py::test_start_rejects_changed_predecessor_proofs[watermark_ahead]",
+        "tests/integration/search/test_search_status_receipt_reuse.py::test_start_rejects_changed_predecessor_proofs[missing_receipt]",
+        "tests/integration/search/test_search_status_receipt_reuse.py::test_start_rejects_changed_predecessor_proofs[missing_route]",
+        "tests/integration/search/test_search_status_receipt_reuse.py::test_start_rejects_changed_predecessor_proofs[subject_missing]",
+        "tests/integration/search/test_search_status_receipt_reuse.py::test_start_rejects_changed_predecessor_proofs[subject_mac]",
+        "tests/integration/search/test_search_status_receipt_reuse.py::test_start_rejects_changed_predecessor_proofs[phase_mismatch]",
+        "tests/integration/search/test_search_status_receipt_reuse.py::test_start_rejects_changed_predecessor_proofs[session_mismatch]",
+        "tests/integration/search/test_search_status_receipt_reuse.py::test_start_rejects_changed_predecessor_proofs[transition_future]",
+        "tests/integration/search/test_search_status_receipt_reuse.py::test_schema_blocks_impossible_predecessor_corruption[terminal_session]",
+        "tests/integration/search/test_search_status_receipt_reuse.py::test_schema_blocks_impossible_predecessor_corruption[terminal_validation]",
+        "tests/integration/search/test_search_status_receipt_reuse.py::test_schema_blocks_impossible_predecessor_corruption[watermark_delete]",
+        "tests/integration/search/test_search_status_receipt_reuse.py::test_interleaved_households_do_not_reconstruct_discarded_a_proof",
+        "tests/integration/search/test_search_status_receipt_reuse.py::test_fresh_graph_same_epoch_has_no_live_predecessor",
+        "tests/integration/search/test_search_status_receipt_reuse.py::test_unknown_b_start_holds_exact_pin_until_child_exit"
+      ],
+      "evidence": {
+        "command": "tuntun_reuse29_tmp=$(mktemp -d /private/tmp/tuntun-reuse29-green.XXXXXX) && PYTHONDONTWRITEBYTECODE=1 .venv/bin/python -c '\nimport os, signal, subprocess, sys\ndisk = os.statvfs(\".\")\nif disk.f_bavail * disk.f_frsize < 512 * 1024 * 1024:\n    raise SystemExit(\"insufficient scratch space: test not launched\")\ndef interrupted(signum, frame):\n    raise KeyboardInterrupt\nsignal.signal(signal.SIGTERM, interrupted)\nchild_env = dict(os.environ, TMPDIR=\"/private/tmp\", PYTHONDONTWRITEBYTECODE=\"1\")\nchild = subprocess.Popen(sys.argv[1:], start_new_session=True, env=child_env)\ntry:\n    result = child.wait(timeout=180)\nexcept BaseException:\n    try:\n        os.killpg(child.pid, signal.SIGKILL)\n    except ProcessLookupError:\n        pass\n    child.wait(timeout=10)\n    raise\nraise SystemExit(result)\n'  .venv/bin/python -B -m pytest -q --tb=short -p no:cacheprovider --basetemp=\"$tuntun_reuse29_tmp\" tests/integration/search/test_search_status_receipt_reuse.py",
+        "raw": [
+          {
+            "chunk_id": "d72aed",
+            "wall_time_seconds": 1.001595042,
+            "session_id": 8739,
+            "original_token_count": 0,
+            "output": ""
+          },
+          {
+            "chunk_id": "fcee54",
+            "wall_time_seconds": 5.000689167,
+            "session_id": 8739,
+            "original_token_count": 6,
+            "output": "....................."
+          },
+          {
+            "chunk_id": "037c48",
+            "wall_time_seconds": 0.000056458,
+            "exit_code": 0,
+            "original_token_count": 203,
+            "output": "........                                            [100%]\n=============================== warnings summary ===============================\n.venv/lib/python3.12/site-packages/langgraph/checkpoint/base/__init__.py:17\n  /Users/smishra9/Applications/funProj/Projec_TunTun/Project_TunTun/.worktrees/live-cloud-production-composition/.venv/lib/python3.12/site-packages/langgraph/checkpoint/base/__init__.py:17: LangChainPendingDeprecationWarning: The default value of `allowed_objects` will change in a future version. Pass an explicit value (e.g., allowed_objects='messages' or allowed_objects='core') to suppress this warning.\n    from langgraph.checkpoint.serde.jsonplus import JsonPlusSerializer\n\n-- Docs: https://docs.pytest.org/en/stable/how-to/capture-warnings.html\n29 passed, 1 warning in 86.59s (0:01:26)\n"
+          }
+        ],
+        "session": null
+      }
+    },
+    {
+      "name": "faults1",
+      "storeKey": "receiptFinal_faults1",
+      "nodes": [
+        "tests/integration/search/test_search_status_completion_native.py::test_native_shell_fault_child[close-factory]",
+        "tests/integration/search/test_search_status_completion_native.py::test_native_shell_fault_child[close-connect]",
+        "tests/integration/search/test_search_status_completion_native.py::test_native_shell_fault_child[close-entry_after]",
+        "tests/integration/search/test_search_status_completion_native.py::test_native_shell_fault_child[close-bind_before]",
+        "tests/integration/search/test_search_status_completion_native.py::test_native_shell_fault_child[close-worker_before]",
+        "tests/integration/search/test_search_status_completion_native.py::test_native_shell_fault_child[close-cancel_before_claim]",
+        "tests/integration/search/test_search_status_completion_native.py::test_native_shell_fault_child[close-worker_after]",
+        "tests/integration/search/test_search_status_completion_native.py::test_native_shell_fault_child[close-cas_current]"
+      ],
+      "evidence": {
+        "command": "tuntun_task_tmp=$(mktemp -d /private/tmp/tuntun-final-faults1.XXXXXX) && PYTHONDONTWRITEBYTECODE=1 .venv/bin/python -c '\nimport os, signal, subprocess, sys\ndisk = os.statvfs(\".\")\nif disk.f_bavail * disk.f_frsize < 512 * 1024 * 1024:\n    raise SystemExit(\"insufficient scratch space: test not launched\")\ndef interrupted(signum, frame):\n    raise KeyboardInterrupt\nsignal.signal(signal.SIGTERM, interrupted)\nchild_env = dict(os.environ, TMPDIR=\"/private/tmp\", PYTHONDONTWRITEBYTECODE=\"1\")\nchild = subprocess.Popen(sys.argv[1:], start_new_session=True, env=child_env)\ntry:\n    result = child.wait(timeout=180)\nexcept BaseException:\n    try:\n        os.killpg(child.pid, signal.SIGKILL)\n    except ProcessLookupError:\n        pass\n    child.wait(timeout=10)\n    raise\nraise SystemExit(result)\n' .venv/bin/python -B -m pytest -q --tb=short -p no:cacheprovider --basetemp=\"$tuntun_task_tmp\" 'tests/integration/search/test_search_status_completion_native.py::test_native_shell_fault_child[close-factory]' 'tests/integration/search/test_search_status_completion_native.py::test_native_shell_fault_child[close-connect]' 'tests/integration/search/test_search_status_completion_native.py::test_native_shell_fault_child[close-entry_after]' 'tests/integration/search/test_search_status_completion_native.py::test_native_shell_fault_child[close-bind_before]' 'tests/integration/search/test_search_status_completion_native.py::test_native_shell_fault_child[close-worker_before]' 'tests/integration/search/test_search_status_completion_native.py::test_native_shell_fault_child[close-cancel_before_claim]' 'tests/integration/search/test_search_status_completion_native.py::test_native_shell_fault_child[close-worker_after]' 'tests/integration/search/test_search_status_completion_native.py::test_native_shell_fault_child[close-cas_current]'",
+        "nodes": [
+          "tests/integration/search/test_search_status_completion_native.py::test_native_shell_fault_child[close-factory]",
+          "tests/integration/search/test_search_status_completion_native.py::test_native_shell_fault_child[close-connect]",
+          "tests/integration/search/test_search_status_completion_native.py::test_native_shell_fault_child[close-entry_after]",
+          "tests/integration/search/test_search_status_completion_native.py::test_native_shell_fault_child[close-bind_before]",
+          "tests/integration/search/test_search_status_completion_native.py::test_native_shell_fault_child[close-worker_before]",
+          "tests/integration/search/test_search_status_completion_native.py::test_native_shell_fault_child[close-cancel_before_claim]",
+          "tests/integration/search/test_search_status_completion_native.py::test_native_shell_fault_child[close-worker_after]",
+          "tests/integration/search/test_search_status_completion_native.py::test_native_shell_fault_child[close-cas_current]"
+        ],
+        "raw": [
+          {
+            "chunk_id": "f53c5b",
+            "wall_time_seconds": 1.00208,
+            "session_id": 79279,
+            "original_token_count": 0,
+            "output": ""
+          },
+          {
+            "chunk_id": "2e5e1a",
+            "wall_time_seconds": 5.001125792,
+            "session_id": 79279,
+            "original_token_count": 2,
+            "output": "....."
+          },
+          {
+            "chunk_id": "3be799",
+            "wall_time_seconds": 0.703349167,
+            "exit_code": 0,
+            "original_token_count": 204,
+            "output": "...                                                                 [100%]\n=============================== warnings summary ===============================\n.venv/lib/python3.12/site-packages/langgraph/checkpoint/base/__init__.py:17\n  /Users/smishra9/Applications/funProj/Projec_TunTun/Project_TunTun/.worktrees/live-cloud-production-composition/.venv/lib/python3.12/site-packages/langgraph/checkpoint/base/__init__.py:17: LangChainPendingDeprecationWarning: The default value of `allowed_objects` will change in a future version. Pass an explicit value (e.g., allowed_objects='messages' or allowed_objects='core') to suppress this warning.\n    from langgraph.checkpoint.serde.jsonplus import JsonPlusSerializer\n\n-- Docs: https://docs.pytest.org/en/stable/how-to/capture-warnings.html\n8 passed, 1 warning in 52.49s\n"
+          }
+        ],
+        "session": null
+      }
+    },
+    {
+      "name": "faults2",
+      "storeKey": "receiptFinal_faults2",
+      "nodes": [
+        "tests/integration/search/test_search_status_completion_native.py::test_native_shell_fault_child[close-cas_index]",
+        "tests/integration/search/test_search_status_completion_native.py::test_native_shell_fault_child[close-commit_before]",
+        "tests/integration/search/test_search_status_completion_native.py::test_native_shell_fault_child[close-commit_after]",
+        "tests/integration/search/test_search_status_completion_native.py::test_native_shell_fault_child[close-cancel_after_commit]",
+        "tests/integration/search/test_search_status_completion_native.py::test_native_shell_fault_child[close-exit_after]",
+        "tests/integration/search/test_search_status_completion_native.py::test_native_shell_fault_child[close-exit_recovered]",
+        "tests/integration/search/test_search_status_completion_native.py::test_native_shell_fault_child[close-ack_before]",
+        "tests/integration/search/test_search_status_completion_native.py::test_native_shell_fault_child[close-ack_after]"
+      ],
+      "evidence": {
+        "command": "tuntun_task_tmp=$(mktemp -d /private/tmp/tuntun-final-faults2.XXXXXX) && PYTHONDONTWRITEBYTECODE=1 .venv/bin/python -c '\nimport os, signal, subprocess, sys\ndisk = os.statvfs(\".\")\nif disk.f_bavail * disk.f_frsize < 512 * 1024 * 1024:\n    raise SystemExit(\"insufficient scratch space: test not launched\")\ndef interrupted(signum, frame):\n    raise KeyboardInterrupt\nsignal.signal(signal.SIGTERM, interrupted)\nchild_env = dict(os.environ, TMPDIR=\"/private/tmp\", PYTHONDONTWRITEBYTECODE=\"1\")\nchild = subprocess.Popen(sys.argv[1:], start_new_session=True, env=child_env)\ntry:\n    result = child.wait(timeout=180)\nexcept BaseException:\n    try:\n        os.killpg(child.pid, signal.SIGKILL)\n    except ProcessLookupError:\n        pass\n    child.wait(timeout=10)\n    raise\nraise SystemExit(result)\n' .venv/bin/python -B -m pytest -q --tb=short -p no:cacheprovider --basetemp=\"$tuntun_task_tmp\" 'tests/integration/search/test_search_status_completion_native.py::test_native_shell_fault_child[close-cas_index]' 'tests/integration/search/test_search_status_completion_native.py::test_native_shell_fault_child[close-commit_before]' 'tests/integration/search/test_search_status_completion_native.py::test_native_shell_fault_child[close-commit_after]' 'tests/integration/search/test_search_status_completion_native.py::test_native_shell_fault_child[close-cancel_after_commit]' 'tests/integration/search/test_search_status_completion_native.py::test_native_shell_fault_child[close-exit_after]' 'tests/integration/search/test_search_status_completion_native.py::test_native_shell_fault_child[close-exit_recovered]' 'tests/integration/search/test_search_status_completion_native.py::test_native_shell_fault_child[close-ack_before]' 'tests/integration/search/test_search_status_completion_native.py::test_native_shell_fault_child[close-ack_after]'",
+        "nodes": [
+          "tests/integration/search/test_search_status_completion_native.py::test_native_shell_fault_child[close-cas_index]",
+          "tests/integration/search/test_search_status_completion_native.py::test_native_shell_fault_child[close-commit_before]",
+          "tests/integration/search/test_search_status_completion_native.py::test_native_shell_fault_child[close-commit_after]",
+          "tests/integration/search/test_search_status_completion_native.py::test_native_shell_fault_child[close-cancel_after_commit]",
+          "tests/integration/search/test_search_status_completion_native.py::test_native_shell_fault_child[close-exit_after]",
+          "tests/integration/search/test_search_status_completion_native.py::test_native_shell_fault_child[close-exit_recovered]",
+          "tests/integration/search/test_search_status_completion_native.py::test_native_shell_fault_child[close-ack_before]",
+          "tests/integration/search/test_search_status_completion_native.py::test_native_shell_fault_child[close-ack_after]"
+        ],
+        "raw": [
+          {
+            "chunk_id": "1e1267",
+            "wall_time_seconds": 1.000482417,
+            "session_id": 74531,
+            "original_token_count": 0,
+            "output": ""
+          },
+          {
+            "chunk_id": "818e4b",
+            "wall_time_seconds": 5.071088458,
+            "session_id": 74531,
+            "original_token_count": 2,
+            "output": "....."
+          },
+          {
+            "chunk_id": "5f3d91",
+            "wall_time_seconds": 1.268413125,
+            "exit_code": 0,
+            "original_token_count": 204,
+            "output": "...                                                                 [100%]\n=============================== warnings summary ===============================\n.venv/lib/python3.12/site-packages/langgraph/checkpoint/base/__init__.py:17\n  /Users/smishra9/Applications/funProj/Projec_TunTun/Project_TunTun/.worktrees/live-cloud-production-composition/.venv/lib/python3.12/site-packages/langgraph/checkpoint/base/__init__.py:17: LangChainPendingDeprecationWarning: The default value of `allowed_objects` will change in a future version. Pass an explicit value (e.g., allowed_objects='messages' or allowed_objects='core') to suppress this warning.\n    from langgraph.checkpoint.serde.jsonplus import JsonPlusSerializer\n\n-- Docs: https://docs.pytest.org/en/stable/how-to/capture-warnings.html\n8 passed, 1 warning in 53.60s\n"
+          }
+        ],
+        "session": null
+      }
+    },
+    {
+      "name": "faults3",
+      "storeKey": "receiptFinal_faults3",
+      "nodes": [
+        "tests/integration/search/test_search_status_completion_native.py::test_native_shell_fault_child[close-unknown]",
+        "tests/integration/search/test_search_status_completion_native.py::test_native_shell_fault_child[close-rollback_unknown]",
+        "tests/integration/search/test_search_status_completion_native.py::test_native_shell_fault_child[close-incomplete]",
+        "tests/integration/search/test_search_status_completion_native.py::test_native_shell_fault_child[close-secondary_exit]",
+        "tests/integration/search/test_search_status_completion_native.py::test_native_shell_fault_child[close-secondary_recovery]",
+        "tests/integration/search/test_search_status_completion_native.py::test_native_shell_fault_child[close-secondary_ack]",
+        "tests/integration/search/test_search_status_completion_native.py::test_native_shell_fault_child[completion-factory]",
+        "tests/integration/search/test_search_status_completion_native.py::test_native_shell_fault_child[completion-connect]"
+      ],
+      "evidence": {
+        "command": "tuntun_task_tmp=$(mktemp -d /private/tmp/tuntun-receiptFinal_faults3.XXXXXX) && PYTHONDONTWRITEBYTECODE=1 .venv/bin/python -c '\nimport os, signal, subprocess, sys\ndisk = os.statvfs(\".\")\nif disk.f_bavail * disk.f_frsize < 512 * 1024 * 1024:\n    raise SystemExit(\"insufficient scratch space: test not launched\")\ndef interrupted(signum, frame):\n    raise KeyboardInterrupt\nsignal.signal(signal.SIGTERM, interrupted)\nchild_env = dict(os.environ, TMPDIR=\"/private/tmp\", PYTHONDONTWRITEBYTECODE=\"1\")\nchild = subprocess.Popen(sys.argv[1:], start_new_session=True, env=child_env)\ntry:\n    result = child.wait(timeout=180)\nexcept BaseException:\n    try:\n        os.killpg(child.pid, signal.SIGKILL)\n    except ProcessLookupError:\n        pass\n    child.wait(timeout=10)\n    raise\nraise SystemExit(result)\n' .venv/bin/python -B -m pytest -q --tb=short -p no:cacheprovider --basetemp=\"$tuntun_task_tmp\" 'tests/integration/search/test_search_status_completion_native.py::test_native_shell_fault_child[close-unknown]' 'tests/integration/search/test_search_status_completion_native.py::test_native_shell_fault_child[close-rollback_unknown]' 'tests/integration/search/test_search_status_completion_native.py::test_native_shell_fault_child[close-incomplete]' 'tests/integration/search/test_search_status_completion_native.py::test_native_shell_fault_child[close-secondary_exit]' 'tests/integration/search/test_search_status_completion_native.py::test_native_shell_fault_child[close-secondary_recovery]' 'tests/integration/search/test_search_status_completion_native.py::test_native_shell_fault_child[close-secondary_ack]' 'tests/integration/search/test_search_status_completion_native.py::test_native_shell_fault_child[completion-factory]' 'tests/integration/search/test_search_status_completion_native.py::test_native_shell_fault_child[completion-connect]'",
+        "nodes": [
+          "tests/integration/search/test_search_status_completion_native.py::test_native_shell_fault_child[close-unknown]",
+          "tests/integration/search/test_search_status_completion_native.py::test_native_shell_fault_child[close-rollback_unknown]",
+          "tests/integration/search/test_search_status_completion_native.py::test_native_shell_fault_child[close-incomplete]",
+          "tests/integration/search/test_search_status_completion_native.py::test_native_shell_fault_child[close-secondary_exit]",
+          "tests/integration/search/test_search_status_completion_native.py::test_native_shell_fault_child[close-secondary_recovery]",
+          "tests/integration/search/test_search_status_completion_native.py::test_native_shell_fault_child[close-secondary_ack]",
+          "tests/integration/search/test_search_status_completion_native.py::test_native_shell_fault_child[completion-factory]",
+          "tests/integration/search/test_search_status_completion_native.py::test_native_shell_fault_child[completion-connect]"
+        ],
+        "raw": [
+          {
+            "chunk_id": "1343ff",
+            "wall_time_seconds": 1.002265584,
+            "session_id": 59358,
+            "original_token_count": 0,
+            "output": ""
+          },
+          {
+            "chunk_id": "779697",
+            "wall_time_seconds": 5.002108209,
+            "session_id": 59358,
+            "original_token_count": 1,
+            "output": ".."
+          },
+          {
+            "chunk_id": "7b8576",
+            "wall_time_seconds": 0.58380475,
+            "exit_code": 0,
+            "original_token_count": 207,
+            "output": "......                                                                 [100%]\n=============================== warnings summary ===============================\n.venv/lib/python3.12/site-packages/langgraph/checkpoint/base/__init__.py:17\n  /Users/smishra9/Applications/funProj/Projec_TunTun/Project_TunTun/.worktrees/live-cloud-production-composition/.venv/lib/python3.12/site-packages/langgraph/checkpoint/base/__init__.py:17: LangChainPendingDeprecationWarning: The default value of `allowed_objects` will change in a future version. Pass an explicit value (e.g., allowed_objects='messages' or allowed_objects='core') to suppress this warning.\n    from langgraph.checkpoint.serde.jsonplus import JsonPlusSerializer\n\n-- Docs: https://docs.pytest.org/en/stable/how-to/capture-warnings.html\n8 passed, 1 warning in 69.54s (0:01:09)\n"
+          }
+        ],
+        "session": null
+      }
+    },
+    {
+      "name": "faults4",
+      "storeKey": "receiptFinal_faults4",
+      "nodes": [
+        "tests/integration/search/test_search_status_completion_native.py::test_native_shell_fault_child[completion-entry_after]",
+        "tests/integration/search/test_search_status_completion_native.py::test_native_shell_fault_child[completion-bind_before]",
+        "tests/integration/search/test_search_status_completion_native.py::test_native_shell_fault_child[completion-worker_before]",
+        "tests/integration/search/test_search_status_completion_native.py::test_native_shell_fault_child[completion-cancel_before_claim]",
+        "tests/integration/search/test_search_status_completion_native.py::test_native_shell_fault_child[completion-worker_after]",
+        "tests/integration/search/test_search_status_completion_native.py::test_native_shell_fault_child[completion-cas_current]",
+        "tests/integration/search/test_search_status_completion_native.py::test_native_shell_fault_child[completion-cas_index]",
+        "tests/integration/search/test_search_status_completion_native.py::test_native_shell_fault_child[completion-commit_before]"
+      ],
+      "evidence": {
+        "command": "tuntun_task_tmp=$(mktemp -d /private/tmp/tuntun-final-faults4.XXXXXX) && PYTHONDONTWRITEBYTECODE=1 .venv/bin/python -c '\nimport os, signal, subprocess, sys\ndisk = os.statvfs(\".\")\nif disk.f_bavail * disk.f_frsize < 512 * 1024 * 1024:\n    raise SystemExit(\"insufficient scratch space: test not launched\")\ndef interrupted(signum, frame):\n    raise KeyboardInterrupt\nsignal.signal(signal.SIGTERM, interrupted)\nchild_env = dict(os.environ, TMPDIR=\"/private/tmp\", PYTHONDONTWRITEBYTECODE=\"1\")\nchild = subprocess.Popen(sys.argv[1:], start_new_session=True, env=child_env)\ntry:\n    result = child.wait(timeout=180)\nexcept BaseException:\n    try:\n        os.killpg(child.pid, signal.SIGKILL)\n    except ProcessLookupError:\n        pass\n    child.wait(timeout=10)\n    raise\nraise SystemExit(result)\n' .venv/bin/python -B -m pytest -q --tb=short -p no:cacheprovider --basetemp=\"$tuntun_task_tmp\" 'tests/integration/search/test_search_status_completion_native.py::test_native_shell_fault_child[completion-entry_after]' 'tests/integration/search/test_search_status_completion_native.py::test_native_shell_fault_child[completion-bind_before]' 'tests/integration/search/test_search_status_completion_native.py::test_native_shell_fault_child[completion-worker_before]' 'tests/integration/search/test_search_status_completion_native.py::test_native_shell_fault_child[completion-cancel_before_claim]' 'tests/integration/search/test_search_status_completion_native.py::test_native_shell_fault_child[completion-worker_after]' 'tests/integration/search/test_search_status_completion_native.py::test_native_shell_fault_child[completion-cas_current]' 'tests/integration/search/test_search_status_completion_native.py::test_native_shell_fault_child[completion-cas_index]' 'tests/integration/search/test_search_status_completion_native.py::test_native_shell_fault_child[completion-commit_before]'",
+        "nodes": [
+          "tests/integration/search/test_search_status_completion_native.py::test_native_shell_fault_child[completion-entry_after]",
+          "tests/integration/search/test_search_status_completion_native.py::test_native_shell_fault_child[completion-bind_before]",
+          "tests/integration/search/test_search_status_completion_native.py::test_native_shell_fault_child[completion-worker_before]",
+          "tests/integration/search/test_search_status_completion_native.py::test_native_shell_fault_child[completion-cancel_before_claim]",
+          "tests/integration/search/test_search_status_completion_native.py::test_native_shell_fault_child[completion-worker_after]",
+          "tests/integration/search/test_search_status_completion_native.py::test_native_shell_fault_child[completion-cas_current]",
+          "tests/integration/search/test_search_status_completion_native.py::test_native_shell_fault_child[completion-cas_index]",
+          "tests/integration/search/test_search_status_completion_native.py::test_native_shell_fault_child[completion-commit_before]"
+        ],
+        "raw": [
+          {
+            "chunk_id": "736154",
+            "wall_time_seconds": 1.001462917,
+            "session_id": 86462,
+            "original_token_count": 0,
+            "output": ""
+          },
+          {
+            "chunk_id": "1fe00e",
+            "wall_time_seconds": 5.001736542,
+            "session_id": 86462,
+            "original_token_count": 1,
+            "output": "..."
+          },
+          {
+            "chunk_id": "0723d6",
+            "wall_time_seconds": 5.000873042,
+            "session_id": 86462,
+            "original_token_count": 207,
+            "output": ".....                                                                 [100%]\n=============================== warnings summary ===============================\n.venv/lib/python3.12/site-packages/langgraph/checkpoint/base/__init__.py:17\n  /Users/smishra9/Applications/funProj/Projec_TunTun/Project_TunTun/.worktrees/live-cloud-production-composition/.venv/lib/python3.12/site-packages/langgraph/checkpoint/base/__init__.py:17: LangChainPendingDeprecationWarning: The default value of `allowed_objects` will change in a future version. Pass an explicit value (e.g., allowed_objects='messages' or allowed_objects='core') to suppress this warning.\n    from langgraph.checkpoint.serde.jsonplus import JsonPlusSerializer\n\n-- Docs: https://docs.pytest.org/en/stable/how-to/capture-warnings.html\n8 passed, 1 warning in 75.84s (0:01:15)\n"
+          },
+          {
+            "chunk_id": "d3e446",
+            "wall_time_seconds": 0.000007917,
+            "exit_code": 0,
+            "original_token_count": 0,
+            "output": ""
+          }
+        ],
+        "session": null
+      }
+    },
+    {
+      "name": "faults5",
+      "storeKey": "receiptFinal_faults5",
+      "nodes": [
+        "tests/integration/search/test_search_status_completion_native.py::test_native_shell_fault_child[completion-commit_after]",
+        "tests/integration/search/test_search_status_completion_native.py::test_native_shell_fault_child[completion-cancel_after_commit]",
+        "tests/integration/search/test_search_status_completion_native.py::test_native_shell_fault_child[completion-exit_after]",
+        "tests/integration/search/test_search_status_completion_native.py::test_native_shell_fault_child[completion-exit_recovered]",
+        "tests/integration/search/test_search_status_completion_native.py::test_native_shell_fault_child[completion-ack_before]",
+        "tests/integration/search/test_search_status_completion_native.py::test_native_shell_fault_child[completion-ack_after]",
+        "tests/integration/search/test_search_status_completion_native.py::test_native_shell_fault_child[completion-unknown]",
+        "tests/integration/search/test_search_status_completion_native.py::test_native_shell_fault_child[completion-rollback_unknown]"
+      ],
+      "evidence": {
+        "command": "tuntun_task_tmp=$(mktemp -d /private/tmp/tuntun-final-faults5.XXXXXX) && PYTHONDONTWRITEBYTECODE=1 .venv/bin/python -c '\nimport os, signal, subprocess, sys\ndisk = os.statvfs(\".\")\nif disk.f_bavail * disk.f_frsize < 512 * 1024 * 1024:\n    raise SystemExit(\"insufficient scratch space: test not launched\")\ndef interrupted(signum, frame):\n    raise KeyboardInterrupt\nsignal.signal(signal.SIGTERM, interrupted)\nchild_env = dict(os.environ, TMPDIR=\"/private/tmp\", PYTHONDONTWRITEBYTECODE=\"1\")\nchild = subprocess.Popen(sys.argv[1:], start_new_session=True, env=child_env)\ntry:\n    result = child.wait(timeout=180)\nexcept BaseException:\n    try:\n        os.killpg(child.pid, signal.SIGKILL)\n    except ProcessLookupError:\n        pass\n    child.wait(timeout=10)\n    raise\nraise SystemExit(result)\n' .venv/bin/python -B -m pytest -q --tb=short -p no:cacheprovider --basetemp=\"$tuntun_task_tmp\" 'tests/integration/search/test_search_status_completion_native.py::test_native_shell_fault_child[completion-commit_after]' 'tests/integration/search/test_search_status_completion_native.py::test_native_shell_fault_child[completion-cancel_after_commit]' 'tests/integration/search/test_search_status_completion_native.py::test_native_shell_fault_child[completion-exit_after]' 'tests/integration/search/test_search_status_completion_native.py::test_native_shell_fault_child[completion-exit_recovered]' 'tests/integration/search/test_search_status_completion_native.py::test_native_shell_fault_child[completion-ack_before]' 'tests/integration/search/test_search_status_completion_native.py::test_native_shell_fault_child[completion-ack_after]' 'tests/integration/search/test_search_status_completion_native.py::test_native_shell_fault_child[completion-unknown]' 'tests/integration/search/test_search_status_completion_native.py::test_native_shell_fault_child[completion-rollback_unknown]'",
+        "nodes": [
+          "tests/integration/search/test_search_status_completion_native.py::test_native_shell_fault_child[completion-commit_after]",
+          "tests/integration/search/test_search_status_completion_native.py::test_native_shell_fault_child[completion-cancel_after_commit]",
+          "tests/integration/search/test_search_status_completion_native.py::test_native_shell_fault_child[completion-exit_after]",
+          "tests/integration/search/test_search_status_completion_native.py::test_native_shell_fault_child[completion-exit_recovered]",
+          "tests/integration/search/test_search_status_completion_native.py::test_native_shell_fault_child[completion-ack_before]",
+          "tests/integration/search/test_search_status_completion_native.py::test_native_shell_fault_child[completion-ack_after]",
+          "tests/integration/search/test_search_status_completion_native.py::test_native_shell_fault_child[completion-unknown]",
+          "tests/integration/search/test_search_status_completion_native.py::test_native_shell_fault_child[completion-rollback_unknown]"
+        ],
+        "raw": [
+          {
+            "chunk_id": "0dab0f",
+            "wall_time_seconds": 1.001961334,
+            "session_id": 72765,
+            "original_token_count": 0,
+            "output": ""
+          },
+          {
+            "chunk_id": "6f66e4",
+            "wall_time_seconds": 5.001098792,
+            "session_id": 72765,
+            "original_token_count": 1,
+            "output": "...."
+          },
+          {
+            "chunk_id": "7a381d",
+            "wall_time_seconds": 0.000006958,
+            "exit_code": 0,
+            "original_token_count": 207,
+            "output": "....                                                                 [100%]\n=============================== warnings summary ===============================\n.venv/lib/python3.12/site-packages/langgraph/checkpoint/base/__init__.py:17\n  /Users/smishra9/Applications/funProj/Projec_TunTun/Project_TunTun/.worktrees/live-cloud-production-composition/.venv/lib/python3.12/site-packages/langgraph/checkpoint/base/__init__.py:17: LangChainPendingDeprecationWarning: The default value of `allowed_objects` will change in a future version. Pass an explicit value (e.g., allowed_objects='messages' or allowed_objects='core') to suppress this warning.\n    from langgraph.checkpoint.serde.jsonplus import JsonPlusSerializer\n\n-- Docs: https://docs.pytest.org/en/stable/how-to/capture-warnings.html\n8 passed, 1 warning in 63.40s (0:01:03)\n"
+          }
+        ],
+        "session": null
+      }
+    },
+    {
+      "name": "faults6",
+      "storeKey": "receiptFinal_faults6",
+      "nodes": [
+        "tests/integration/search/test_search_status_completion_native.py::test_native_shell_fault_child[completion-incomplete]",
+        "tests/integration/search/test_search_status_completion_native.py::test_native_shell_fault_child[completion-secondary_exit]",
+        "tests/integration/search/test_search_status_completion_native.py::test_native_shell_fault_child[completion-secondary_recovery]",
+        "tests/integration/search/test_search_status_completion_native.py::test_native_shell_fault_child[completion-secondary_ack]",
+        "tests/integration/search/test_search_status_completion_native.py::test_native_shell_fault_child[close-factory_newcause]",
+        "tests/integration/search/test_search_status_completion_native.py::test_native_shell_fault_child[close-entry_after_newcause]",
+        "tests/integration/search/test_search_status_completion_native.py::test_native_shell_fault_child[close-ack_before_newcause]"
+      ],
+      "evidence": {
+        "command": "tuntun_task_tmp=$(mktemp -d /private/tmp/tuntun-final-faults6.XXXXXX) && PYTHONDONTWRITEBYTECODE=1 .venv/bin/python -c '\nimport os, signal, subprocess, sys\ndisk = os.statvfs(\".\")\nif disk.f_bavail * disk.f_frsize < 512 * 1024 * 1024:\n    raise SystemExit(\"insufficient scratch space: test not launched\")\ndef interrupted(signum, frame):\n    raise KeyboardInterrupt\nsignal.signal(signal.SIGTERM, interrupted)\nchild_env = dict(os.environ, TMPDIR=\"/private/tmp\", PYTHONDONTWRITEBYTECODE=\"1\")\nchild = subprocess.Popen(sys.argv[1:], start_new_session=True, env=child_env)\ntry:\n    result = child.wait(timeout=180)\nexcept BaseException:\n    try:\n        os.killpg(child.pid, signal.SIGKILL)\n    except ProcessLookupError:\n        pass\n    child.wait(timeout=10)\n    raise\nraise SystemExit(result)\n' .venv/bin/python -B -m pytest -q --tb=short -p no:cacheprovider --basetemp=\"$tuntun_task_tmp\" 'tests/integration/search/test_search_status_completion_native.py::test_native_shell_fault_child[completion-incomplete]' 'tests/integration/search/test_search_status_completion_native.py::test_native_shell_fault_child[completion-secondary_exit]' 'tests/integration/search/test_search_status_completion_native.py::test_native_shell_fault_child[completion-secondary_recovery]' 'tests/integration/search/test_search_status_completion_native.py::test_native_shell_fault_child[completion-secondary_ack]' 'tests/integration/search/test_search_status_completion_native.py::test_native_shell_fault_child[close-factory_newcause]' 'tests/integration/search/test_search_status_completion_native.py::test_native_shell_fault_child[close-entry_after_newcause]' 'tests/integration/search/test_search_status_completion_native.py::test_native_shell_fault_child[close-ack_before_newcause]'",
+        "nodes": [
+          "tests/integration/search/test_search_status_completion_native.py::test_native_shell_fault_child[completion-incomplete]",
+          "tests/integration/search/test_search_status_completion_native.py::test_native_shell_fault_child[completion-secondary_exit]",
+          "tests/integration/search/test_search_status_completion_native.py::test_native_shell_fault_child[completion-secondary_recovery]",
+          "tests/integration/search/test_search_status_completion_native.py::test_native_shell_fault_child[completion-secondary_ack]",
+          "tests/integration/search/test_search_status_completion_native.py::test_native_shell_fault_child[close-factory_newcause]",
+          "tests/integration/search/test_search_status_completion_native.py::test_native_shell_fault_child[close-entry_after_newcause]",
+          "tests/integration/search/test_search_status_completion_native.py::test_native_shell_fault_child[close-ack_before_newcause]"
+        ],
+        "raw": [
+          {
+            "chunk_id": "4eae84",
+            "wall_time_seconds": 1.002494583,
+            "session_id": 56067,
+            "original_token_count": 0,
+            "output": ""
+          },
+          {
+            "chunk_id": "39172f",
+            "wall_time_seconds": 5.001952,
+            "session_id": 56067,
+            "original_token_count": 2,
+            "output": "......"
+          },
+          {
+            "chunk_id": "dc19a0",
+            "wall_time_seconds": 0.000007333,
+            "exit_code": 0,
+            "original_token_count": 204,
+            "output": ".                                                                  [100%]\n=============================== warnings summary ===============================\n.venv/lib/python3.12/site-packages/langgraph/checkpoint/base/__init__.py:17\n  /Users/smishra9/Applications/funProj/Projec_TunTun/Project_TunTun/.worktrees/live-cloud-production-composition/.venv/lib/python3.12/site-packages/langgraph/checkpoint/base/__init__.py:17: LangChainPendingDeprecationWarning: The default value of `allowed_objects` will change in a future version. Pass an explicit value (e.g., allowed_objects='messages' or allowed_objects='core') to suppress this warning.\n    from langgraph.checkpoint.serde.jsonplus import JsonPlusSerializer\n\n-- Docs: https://docs.pytest.org/en/stable/how-to/capture-warnings.html\n7 passed, 1 warning in 41.31s\n"
+          }
+        ],
+        "session": null
+      }
+    },
+    {
+      "name": "nativeOwners11",
+      "storeKey": "receiptFinal_owners",
+      "nodes": [
+        "tests/integration/search/test_search_status_completion_native.py::test_actual_close_generations_and_resource_scopes[prebind]",
+        "tests/integration/search/test_search_status_completion_native.py::test_actual_close_generations_and_resource_scopes[bound_preclaim]",
+        "tests/integration/search/test_search_status_completion_native.py::test_actual_close_generations_and_resource_scopes[postclaim]",
+        "tests/integration/search/test_search_status_completion_native.py::test_actual_close_generations_and_resource_scopes[route_same]",
+        "tests/integration/search/test_search_status_completion_native.py::test_actual_close_generations_and_resource_scopes[citation_same]",
+        "tests/integration/search/test_search_status_completion_native.py::test_actual_close_generations_and_resource_scopes[route_wide]",
+        "tests/integration/search/test_search_status_completion_native.py::test_actual_close_generations_and_resource_scopes[citation_wide]",
+        "tests/integration/search/test_search_status_completion_native.py::test_actual_close_generations_and_resource_scopes[duplicate]",
+        "tests/integration/search/test_search_status_completion_native.py::test_completion_explicit_same_owner_rollback_retry",
+        "tests/integration/search/test_search_status_completion_native.py::test_wrong_finishing_task_rejects_before_original",
+        "tests/integration/search/test_search_status_completion_native.py::test_dead_finishing_task_cannot_be_adopted"
+      ],
+      "evidence": {
+        "command": "tuntun_task_tmp=$(mktemp -d /private/tmp/tuntun-final-native-owners.XXXXXX) && PYTHONDONTWRITEBYTECODE=1 .venv/bin/python -c '\nimport os, signal, subprocess, sys\ndisk = os.statvfs(\".\")\nif disk.f_bavail * disk.f_frsize < 512 * 1024 * 1024:\n    raise SystemExit(\"insufficient scratch space: test not launched\")\ndef interrupted(signum, frame):\n    raise KeyboardInterrupt\nsignal.signal(signal.SIGTERM, interrupted)\nchild_env = dict(os.environ, TMPDIR=\"/private/tmp\", PYTHONDONTWRITEBYTECODE=\"1\")\nchild = subprocess.Popen(sys.argv[1:], start_new_session=True, env=child_env)\ntry:\n    result = child.wait(timeout=180)\nexcept BaseException:\n    try:\n        os.killpg(child.pid, signal.SIGKILL)\n    except ProcessLookupError:\n        pass\n    child.wait(timeout=10)\n    raise\nraise SystemExit(result)\n' .venv/bin/python -B -m pytest -q --tb=short -p no:cacheprovider --basetemp=\"$tuntun_task_tmp\" tests/integration/search/test_search_status_completion_native.py -k 'not test_native_shell_fault_child'",
+        "raw": [
+          {
+            "chunk_id": "998a1e",
+            "wall_time_seconds": 1.015878542,
+            "session_id": 39894,
+            "original_token_count": 0,
+            "output": ""
+          },
+          {
+            "chunk_id": "44d803",
+            "wall_time_seconds": 5.001332125,
+            "session_id": 39894,
+            "original_token_count": 2,
+            "output": "........"
+          },
+          {
+            "chunk_id": "131cde",
+            "wall_time_seconds": 0.000004958,
+            "exit_code": 0,
+            "original_token_count": 207,
+            "output": "...                                                              [100%]\n=============================== warnings summary ===============================\n.venv/lib/python3.12/site-packages/langgraph/checkpoint/base/__init__.py:17\n  /Users/smishra9/Applications/funProj/Projec_TunTun/Project_TunTun/.worktrees/live-cloud-production-composition/.venv/lib/python3.12/site-packages/langgraph/checkpoint/base/__init__.py:17: LangChainPendingDeprecationWarning: The default value of `allowed_objects` will change in a future version. Pass an explicit value (e.g., allowed_objects='messages' or allowed_objects='core') to suppress this warning.\n    from langgraph.checkpoint.serde.jsonplus import JsonPlusSerializer\n\n-- Docs: https://docs.pytest.org/en/stable/how-to/capture-warnings.html\n11 passed, 47 deselected, 1 warning in 32.75s\n"
+          }
+        ],
+        "session": null
+      }
+    },
+    {
+      "name": "regressions31",
+      "storeKey": "receiptFinal_regressions",
+      "nodes": [
+        "tests/integration/search/test_search_status_answer_path.py::test_actual_dispatch_requires_acknowledged_first_pass",
+        "tests/integration/search/test_search_status_answer_path.py::test_actual_source_validation_requires_settled_committed_ack",
+        "tests/integration/search/test_search_status_answer_path.py::test_close_after_validation_commit_prevents_first_resolution",
+        "tests/integration/search/test_search_status_answer_path.py::test_close_during_rejected_source_prevents_next_resolution",
+        "tests/integration/search/test_search_status_answer_components.py::test_actual_factory_preserves_shared_status_receipt_and_attempt_graph",
+        "tests/integration/search/test_search_status_answer_components.py::test_unregistered_real_registry_stops_actual_factory_before_reasoning",
+        "tests/integration/search/test_search_status_bridge_transactions.py::test_real_finish_seals_one_completion_permit_and_acknowledgment_gates_replacement",
+        "tests/integration/search/test_search_status_bridge_transactions.py::test_receipt_preserved_and_late_close_generation_needs_own_ack[before]",
+        "tests/integration/search/test_search_status_bridge_transactions.py::test_receipt_preserved_and_late_close_generation_needs_own_ack[after]",
+        "tests/integration/search/test_search_status_bridge_transactions.py::test_finish_without_all_scopes_or_cause_ack_keeps_pending[scope]",
+        "tests/integration/search/test_search_status_bridge_transactions.py::test_finish_without_all_scopes_or_cause_ack_keeps_pending[generation]",
+        "tests/integration/search/test_search_status_bridge_transactions.py::test_bounded_turnover_clears_retired_slot_and_never_revives_stale_permits",
+        "tests/integration/search/test_search_status_bridge_transactions.py::test_dead_weak_finish_owner_cannot_be_replaced_or_taken_over",
+        "tests/integration/search/test_search_status_bridge_transactions.py::test_real_finish_failure_never_seals_completion",
+        "tests/integration/search/test_search_status_validation_transitions.py::test_genuine_consumed_first_pass_then_settled_validation_is_atomic",
+        "tests/integration/search/test_search_status_receipt_signing.py::test_initial_other_root_rejects_then_same_token_original_root_succeeds[A-answered_with_citations]",
+        "tests/integration/search/test_search_status_receipt_signing.py::test_initial_other_root_rejects_then_same_token_original_root_succeeds[A-no_accepted_public_sources]",
+        "tests/integration/search/test_search_status_receipt_signing.py::test_initial_other_root_rejects_then_same_token_original_root_succeeds[A2-answered_with_citations]",
+        "tests/integration/search/test_search_status_receipt_signing.py::test_initial_other_root_rejects_then_same_token_original_root_succeeds[A2-no_accepted_public_sources]",
+        "tests/unit/search/test_status_writes.py::test_permits_are_opaque_frozen_slotted_identity_values[SearchStatusStartPermit]",
+        "tests/unit/search/test_status_writes.py::test_permits_are_opaque_frozen_slotted_identity_values[SearchStatusMutationPermit]",
+        "tests/unit/search/test_status_writes.py::test_private_records_have_only_the_accepted_fields",
+        "tests/unit/search/test_status_writes.py::test_real_begin_captures_one_start_identity_and_trusted_time",
+        "tests/unit/search/test_status_writes.py::test_record_possession_in_another_task_is_not_body_ownership",
+        "tests/unit/search/test_status_writes.py::test_equal_copied_record_is_not_the_current_owner",
+        "tests/unit/search/test_status_writes.py::test_unbound_ack_is_unclaimed_and_cannot_supply_an_outcome",
+        "tests/unit/search/test_status_writes.py::test_private_disposition_cannot_supply_terminal_source_proof",
+        "tests/unit/search/test_status_writes.py::test_failed_slot_initialization_unwinds_new_privacy_lease",
+        "tests/unit/search/test_status_writes.py::test_worker_facet_exposes_only_ordinary_and_route_repository_operations",
+        "tests/unit/search/test_status_writes.py::test_actual_request_keeps_six_causes_and_only_two_resource_buckets",
+        "tests/unit/search/test_status_writes.py::test_unknown_close_cause_rejects_before_fencing_or_cleanup_creation"
+      ],
+      "evidence": {
+        "command": "tuntun_task_tmp=$(mktemp -d /private/tmp/tuntun-receiptFinal_regressions.XXXXXX) && PYTHONDONTWRITEBYTECODE=1 .venv/bin/python -c '\nimport os, signal, subprocess, sys\ndisk = os.statvfs(\".\")\nif disk.f_bavail * disk.f_frsize < 512 * 1024 * 1024:\n    raise SystemExit(\"insufficient scratch space: test not launched\")\ndef interrupted(signum, frame):\n    raise KeyboardInterrupt\nsignal.signal(signal.SIGTERM, interrupted)\nchild_env = dict(os.environ, TMPDIR=\"/private/tmp\", PYTHONDONTWRITEBYTECODE=\"1\")\nchild = subprocess.Popen(sys.argv[1:], start_new_session=True, env=child_env)\ntry:\n    result = child.wait(timeout=180)\nexcept BaseException:\n    try:\n        os.killpg(child.pid, signal.SIGKILL)\n    except ProcessLookupError:\n        pass\n    child.wait(timeout=10)\n    raise\nraise SystemExit(result)\n' .venv/bin/python -B -m pytest -q --tb=short -p no:cacheprovider --basetemp=\"$tuntun_task_tmp\" 'tests/integration/search/test_search_status_answer_path.py::test_actual_dispatch_requires_acknowledged_first_pass' 'tests/integration/search/test_search_status_answer_path.py::test_actual_source_validation_requires_settled_committed_ack' 'tests/integration/search/test_search_status_answer_path.py::test_close_after_validation_commit_prevents_first_resolution' 'tests/integration/search/test_search_status_answer_path.py::test_close_during_rejected_source_prevents_next_resolution' 'tests/integration/search/test_search_status_answer_components.py::test_actual_factory_preserves_shared_status_receipt_and_attempt_graph' 'tests/integration/search/test_search_status_answer_components.py::test_unregistered_real_registry_stops_actual_factory_before_reasoning' 'tests/integration/search/test_search_status_bridge_transactions.py::test_real_finish_seals_one_completion_permit_and_acknowledgment_gates_replacement' 'tests/integration/search/test_search_status_bridge_transactions.py::test_receipt_preserved_and_late_close_generation_needs_own_ack' 'tests/integration/search/test_search_status_bridge_transactions.py::test_finish_without_all_scopes_or_cause_ack_keeps_pending' 'tests/integration/search/test_search_status_bridge_transactions.py::test_bounded_turnover_clears_retired_slot_and_never_revives_stale_permits' 'tests/integration/search/test_search_status_bridge_transactions.py::test_dead_weak_finish_owner_cannot_be_replaced_or_taken_over' 'tests/integration/search/test_search_status_bridge_transactions.py::test_real_finish_failure_never_seals_completion' 'tests/integration/search/test_search_status_validation_transitions.py::test_genuine_consumed_first_pass_then_settled_validation_is_atomic' 'tests/integration/search/test_search_status_receipt_signing.py::test_initial_other_root_rejects_then_same_token_original_root_succeeds' 'tests/unit/search/test_status_writes.py'",
+        "nodes": [
+          "tests/integration/search/test_search_status_answer_path.py::test_actual_dispatch_requires_acknowledged_first_pass",
+          "tests/integration/search/test_search_status_answer_path.py::test_actual_source_validation_requires_settled_committed_ack",
+          "tests/integration/search/test_search_status_answer_path.py::test_close_after_validation_commit_prevents_first_resolution",
+          "tests/integration/search/test_search_status_answer_path.py::test_close_during_rejected_source_prevents_next_resolution",
+          "tests/integration/search/test_search_status_answer_components.py::test_actual_factory_preserves_shared_status_receipt_and_attempt_graph",
+          "tests/integration/search/test_search_status_answer_components.py::test_unregistered_real_registry_stops_actual_factory_before_reasoning",
+          "tests/integration/search/test_search_status_bridge_transactions.py::test_real_finish_seals_one_completion_permit_and_acknowledgment_gates_replacement",
+          "tests/integration/search/test_search_status_bridge_transactions.py::test_receipt_preserved_and_late_close_generation_needs_own_ack",
+          "tests/integration/search/test_search_status_bridge_transactions.py::test_finish_without_all_scopes_or_cause_ack_keeps_pending",
+          "tests/integration/search/test_search_status_bridge_transactions.py::test_bounded_turnover_clears_retired_slot_and_never_revives_stale_permits",
+          "tests/integration/search/test_search_status_bridge_transactions.py::test_dead_weak_finish_owner_cannot_be_replaced_or_taken_over",
+          "tests/integration/search/test_search_status_bridge_transactions.py::test_real_finish_failure_never_seals_completion",
+          "tests/integration/search/test_search_status_validation_transitions.py::test_genuine_consumed_first_pass_then_settled_validation_is_atomic",
+          "tests/integration/search/test_search_status_receipt_signing.py::test_initial_other_root_rejects_then_same_token_original_root_succeeds",
+          "tests/unit/search/test_status_writes.py"
+        ],
+        "raw": [
+          {
+            "chunk_id": "012fe3",
+            "wall_time_seconds": 1.003409792,
+            "session_id": 36404,
+            "original_token_count": 0,
+            "output": ""
+          },
+          {
+            "chunk_id": "9e27c2",
+            "wall_time_seconds": 5.000827209,
+            "session_id": 36404,
+            "original_token_count": 1,
+            "output": "..."
+          },
+          {
+            "chunk_id": "f1bc0d",
+            "wall_time_seconds": 5.000915208,
+            "session_id": 36404,
+            "original_token_count": 3,
+            "output": ".........."
+          },
+          {
+            "chunk_id": "6102e8",
+            "wall_time_seconds": 0.000015375,
+            "exit_code": 0,
+            "original_token_count": 205,
+            "output": "..................                                          [100%]\n=============================== warnings summary ===============================\n.venv/lib/python3.12/site-packages/langgraph/checkpoint/base/__init__.py:17\n  /Users/smishra9/Applications/funProj/Projec_TunTun/Project_TunTun/.worktrees/live-cloud-production-composition/.venv/lib/python3.12/site-packages/langgraph/checkpoint/base/__init__.py:17: LangChainPendingDeprecationWarning: The default value of `allowed_objects` will change in a future version. Pass an explicit value (e.g., allowed_objects='messages' or allowed_objects='core') to suppress this warning.\n    from langgraph.checkpoint.serde.jsonplus import JsonPlusSerializer\n\n-- Docs: https://docs.pytest.org/en/stable/how-to/capture-warnings.html\n31 passed, 1 warning in 88.47s (0:01:28)\n"
+          }
+        ],
+        "session": null
+      }
+    }
+  ]
+}

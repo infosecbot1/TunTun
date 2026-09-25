@@ -1,0 +1,132 @@
+[
+  {
+    "name": "runtime",
+    "expectedChanged": false,
+    "exactOriginalBodyPresent": true
+  },
+  {
+    "name": "_profile",
+    "expectedChanged": false,
+    "exactOriginalBodyPresent": true
+  },
+  {
+    "name": "_enrollment",
+    "expectedChanged": false,
+    "exactOriginalBodyPresent": true
+  },
+  {
+    "name": "_metadata_sql",
+    "expectedChanged": false,
+    "exactOriginalBodyPresent": true
+  },
+  {
+    "name": "test_reader_feature_exists",
+    "expectedChanged": false,
+    "exactOriginalBodyPresent": true
+  },
+  {
+    "name": "test_detail_exact_unicode_times_and_no_writes",
+    "expectedChanged": false,
+    "exactOriginalBodyPresent": true
+  },
+  {
+    "name": "test_every_stored_class",
+    "expectedChanged": false,
+    "exactOriginalBodyPresent": true
+  },
+  {
+    "name": "test_unreadable_detail_is_unavailable",
+    "expectedChanged": false,
+    "exactOriginalBodyPresent": true
+  },
+  {
+    "name": "test_inactive_detail_and_page_lookahead_fail_before_decode",
+    "expectedChanged": false,
+    "exactOriginalBodyPresent": true
+  },
+  {
+    "name": "test_equal_time_keyset_traversal_and_no_lookahead_decode",
+    "expectedChanged": false,
+    "exactOriginalBodyPresent": true
+  },
+  {
+    "name": "test_current_authority_before_metadata",
+    "expectedChanged": false,
+    "exactOriginalBodyPresent": true
+  },
+  {
+    "name": "test_invalid_cursor_precedes_profile_query",
+    "expectedChanged": false,
+    "exactOriginalBodyPresent": true
+  },
+  {
+    "name": "test_enrollment_states_and_historical_schedule",
+    "expectedChanged": false,
+    "exactOriginalBodyPresent": true
+  },
+  {
+    "name": "test_corrupt_approved_enrollment_unavailable",
+    "expectedChanged": false,
+    "exactOriginalBodyPresent": true
+  },
+  {
+    "name": "test_revoked_template_suppresses_both_schedule_fields",
+    "expectedChanged": false,
+    "exactOriginalBodyPresent": true
+  },
+  {
+    "name": "test_exact_decomposed_unicode_label_is_preserved",
+    "expectedChanged": false,
+    "exactOriginalBodyPresent": true
+  },
+  {
+    "name": "test_genuine_persona_replace_and_clear_preserve_current_version_label",
+    "expectedChanged": true,
+    "exactOriginalBodyPresent": false
+  },
+  {
+    "name": "test_real_child_approvals_keep_independent_schedules_then_real_expiry",
+    "expectedChanged": false,
+    "exactOriginalBodyPresent": true
+  },
+  {
+    "name": "test_wrong_household_and_exact_input_fail_before_source",
+    "expectedChanged": false,
+    "exactOriginalBodyPresent": true
+  },
+  {
+    "name": "test_scoped_cross_household_rows_are_unavailable",
+    "expectedChanged": false,
+    "exactOriginalBodyPresent": true
+  },
+  {
+    "name": "test_clock_after_entry_exact_authority_and_exception_rollback",
+    "expectedChanged": false,
+    "exactOriginalBodyPresent": true
+  },
+  {
+    "name": "test_enrollment_invalid_stored_times_and_uuid",
+    "expectedChanged": false,
+    "exactOriginalBodyPresent": true
+  },
+  {
+    "name": "test_enrollment_extra_backlink_and_bad_revocation_fail",
+    "expectedChanged": false,
+    "exactOriginalBodyPresent": true
+  },
+  {
+    "name": "test_enrollment_never_calls_payload_decoders_and_preserves_all_rows",
+    "expectedChanged": false,
+    "exactOriginalBodyPresent": true
+  },
+  {
+    "name": "test_invalid_lookahead_shape_precedes_every_label_decode",
+    "expectedChanged": false,
+    "exactOriginalBodyPresent": true
+  },
+  {
+    "name": "test_unexpected_adult_expiry_and_template_creation_after_approval_fail",
+    "expectedChanged": false,
+    "exactOriginalBodyPresent": true
+  }
+]

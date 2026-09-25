@@ -1,0 +1,1531 @@
+# Memory closure — three draft-only test increments
+
+Base: exact preserved beforecopies, not HEAD. These are unexecuted test drafts; production and original live tests are unchanged. Review current-interface callable setup and plan coverage; runtime RED/GREEN follows later release.
+
+diff --git a/.superpowers/sdd/owner-approval-memory-closure-before/tests/integration/memory/test_child_memory_consent_revocation.py b/.superpowers/sdd/owner-approval-memory-closure-test-drafts/tests/integration/memory/test_child_memory_consent_revocation.py
+index 2f80191..da3cf8f 100644
+--- a/.superpowers/sdd/owner-approval-memory-closure-before/tests/integration/memory/test_child_memory_consent_revocation.py
++++ b/.superpowers/sdd/owner-approval-memory-closure-test-drafts/tests/integration/memory/test_child_memory_consent_revocation.py
+@@ -1,37 +1,133 @@
+ from __future__ import annotations
+ 
+ # ruff: noqa: F811
++import asyncio
++from contextlib import suppress
++from dataclasses import replace
+ from datetime import timedelta
+ from typing import cast
+-from uuid import uuid4
++from uuid import UUID, uuid4
+ 
+ import pytest
+ from sqlalchemy import event
+ from tuntun_contracts.actions import ActionBinding
+ from tuntun_contracts.base import canonical_mapping_bytes
+ from tuntun_contracts.commitments import commit_private
+ from tuntun_contracts.policy import AssuranceLevel, AuthContext
++from tuntun_core.adapters.sqlcipher.approval_evidence import ApprovalEvidenceRepository
++from tuntun_core.adapters.sqlcipher.async_unit_of_work import AsyncUnitOfWork
+ from tuntun_core.domain.profile import ConsentPurpose, GrantConsent, RevokeConsent
++from tuntun_core.services.actions.approval_evidence import (
++    ApprovalClosureEvidence,
++    ApprovalEvidenceCommitments,
++    ApprovalRequestEvidence,
++    ApprovalRequestKey,
++    CommitmentValue,
++    SealedApprovalEvidence,
++)
+ from tuntun_core.services.actions.parameter_binding import consent_parameters
+ from tuntun_core.services.identity.consent import ConsentDenied
+ from tuntun_core.services.identity.revocation_handlers import ChildMemoryConsentRevocationHandler
++from tuntun_core.services.identity.runtime import PrivateCommitmentService
+ from tuntun_core.services.storage_time import utc_storage
+ 
+ from tests.identity_support import task1_test_identity_keys
++from tests.integration.memory.test_child_memory_decisions import _prepare
+ from tests.integration.memory.test_child_memory_proposal_authority import (
+     _actual_provider_output,
+     _Harness,
+     child_runtime,  # noqa: F401
+ )
+ 
+ 
++def _approval_signer() -> ApprovalEvidenceCommitments:
++    return ApprovalEvidenceCommitments(
++        PrivateCommitmentService(task1_test_identity_keys().action_parameters)
++    )
++
++
++def _approval_request(
++    harness: _Harness,
++    namespace: str,
++    request_id: UUID,
++) -> ApprovalRequestEvidence:
++    with harness.engine.connect() as connection:
++        payload, key_id, mac = connection.exec_driver_sql(
++            f"SELECT payload,key_id,mac FROM {namespace}_approval_request_evidence "
++            "WHERE request_id=? AND request_version=1",
++            (str(request_id),),
++        ).one()
++    request = _approval_signer().open_request(
++        SealedApprovalEvidence(
++            payload,
++            CommitmentValue("HMAC-SHA-256", key_id, mac),
++        )
++    )
++    assert request.key == ApprovalRequestKey(namespace, request_id, 1)
++    return request
++
++
++def _approval_event_rows(harness: _Harness, namespace: str, request_id: UUID):
++    with harness.engine.connect() as connection:
++        return tuple(
++            tuple(row)
++            for row in connection.exec_driver_sql(
++                f"SELECT request_id,request_version,record_kind,payload,key_id,mac "
++                f"FROM {namespace}_approval_event_evidence WHERE request_id=? "
++                "ORDER BY record_kind",
++                (str(request_id),),
++            )
++        )
++
++
++def _open_closure(namespace: str, request_id: UUID, row) -> ApprovalClosureEvidence:
++    raw_id, version, kind, payload, key_id, mac = row
++    assert (raw_id, version, kind) == (str(request_id), 1, "closure")
++    closure = _approval_signer().open_closure(
++        SealedApprovalEvidence(
++            payload,
++            CommitmentValue("HMAC-SHA-256", key_id, mac),
++        )
++    )
++    assert closure.key == ApprovalRequestKey(namespace, request_id, 1)
++    return closure
++
++
++_CONSENT_ROLLBACK_TABLES = (
++    "consent_receipts",
++    "subjects",
++    "action_proposals",
++    "prepared_mutations",
++    "memory_proposals",
++    "action_approval_request_evidence",
++    "action_approval_event_evidence",
++    "memory_approval_request_evidence",
++    "memory_approval_event_evidence",
++    "audit_receipts",
++    "audit_segments",
++)
++
++
++def _consent_rollback_snapshot(harness: _Harness):
++    with harness.engine.connect() as connection:
++        return {
++            table: tuple(
++                sorted(
++                    (tuple(row) for row in connection.exec_driver_sql(f"SELECT * FROM {table}")),
++                    key=repr,
++                )
++            )
++            for table in _CONSENT_ROLLBACK_TABLES
++        }
++
++
+ def _insert_household_and_adult(harness: _Harness, *, household_id, subject_id) -> None:
+     with harness.engine.begin() as connection:
+         connection.exec_driver_sql(
+             "INSERT INTO households(id,display_label_ciphertext,timezone,created_at) "
+             "VALUES(?,?,?,?)",
+             (
+                 str(household_id),
+                 b"isolated-household",
+                 "Asia/Singapore",
+                 utc_storage(harness.clock.now()),
+@@ -528,21 +624,21 @@ async def test_revoke_expires_only_exact_pending_memory_decision_actions_and_ope
+     )
+     terminal_prepared = _seed_action_prepared(
+         child_runtime,
+         memory_proposal_id=memory_proposal_id,
+         action_name="memory.approve",
+         prepared_state="expired",
+     )
+     before_actions, before_prepared = _action_prepared_rows(child_runtime)
+     child_runtime.clock.current += timedelta(minutes=1)
+ 
+-    await _revoke_child_memory_consent(child_runtime)
++    revoked = await _revoke_child_memory_consent(child_runtime)
+ 
+     after_actions, after_prepared = _action_prepared_rows(child_runtime)
+     for action_id, prepared_id in exact:
+         assert after_actions[str(action_id)][0] == "expired"
+         assert after_prepared[str(prepared_id)][0] == "expired"
+     for action_id, prepared_id in wrong:
+         assert after_actions[str(action_id)] == before_actions[str(action_id)]
+         assert after_prepared[str(prepared_id)] == before_prepared[str(prepared_id)]
+     for action_id, prepared_id in relationship_protected:
+         assert after_actions[str(action_id)][0] == "expired"
+@@ -550,20 +646,32 @@ async def test_revoke_expires_only_exact_pending_memory_decision_actions_and_ope
+     for action_id, prepared_id in (external_pending, executed, terminal_action):
+         assert after_actions[str(action_id)] == before_actions[str(action_id)]
+         assert after_prepared[str(prepared_id)] == before_prepared[str(prepared_id)]
+     terminal_action_id, terminal_prepared_id = terminal_prepared
+     assert after_actions[str(terminal_action_id)][0] == "expired"
+     assert after_prepared[str(terminal_prepared_id)] == before_prepared[str(terminal_prepared_id)]
+     for row_id, before in before_actions.items():
+         assert after_actions[row_id][1:] == before[1:]
+     for row_id, before in before_prepared.items():
+         assert after_prepared[row_id][1:] == before[1:]
++    for action_id, _prepared_id in (
++        exact
++        | wrong
++        | relationship_protected
++        | {external_pending, executed, terminal_action, terminal_prepared}
++    ):
++        assert _approval_event_rows(child_runtime, "action", action_id) == ()
++    (memory_row,) = _approval_event_rows(child_runtime, "memory", memory_proposal_id)
++    memory_closure = _open_closure("memory", memory_proposal_id, memory_row)
++    assert memory_closure.cause == "consent_revoked"
++    assert memory_closure.actor_subject_id == revoked.actor_id
++    assert memory_closure.closed_at == revoked.created_at
+ 
+ 
+ @pytest.mark.asyncio
+ async def test_revoke_selects_exact_old_receipt_household_child_and_guardian_only(
+     child_runtime: _Harness,
+ ) -> None:
+     output, context = await _actual_provider_output(child_runtime)
+     staged = await child_runtime.runtime.proposal_stager.stage(output, context)
+     (target_id,) = staged.memory_proposal_ids
+     other_child_id = uuid4()
+@@ -760,20 +868,153 @@ async def test_real_child_consent_revoke_expires_proposal_captured_by_exact_old_
+             "SELECT child_consent_receipt_id FROM memory_proposal_child_authorities "
+             "WHERE proposal_id=?",
+             (str(proposal_id),),
+         ).scalar_one()
+         memory_count = connection.exec_driver_sql(
+             "SELECT count(*) FROM memory_records"
+         ).scalar_one()
+     assert tuple(proposal) == ("expired", str(child_runtime.guardian_id), None)
+     assert authority_receipt_id == str(child_runtime.current_consent_id)
+     assert memory_count == 0
++    request = _approval_request(child_runtime, "memory", proposal_id)
++    (row,) = _approval_event_rows(child_runtime, "memory", proposal_id)
++    closure = _open_closure("memory", proposal_id, row)
++    assert closure.household_id == child_runtime.household_id
++    assert closure.request_commitment == _approval_signer().seal_request(request).commitment
++    assert closure.cause == "consent_revoked"
++    assert closure.actor_subject_id == revoked.actor_id == child_runtime.guardian_id
++    assert closure.closed_at == revoked.created_at
++
++
++@pytest.mark.asyncio
++async def test_real_child_consent_revoke_closes_pending_action_and_underlying_memory(
++    child_runtime: _Harness,
++) -> None:
++    staged_action, _grant_id, _result_id, memory = await _prepare(child_runtime)
++    action_request = _approval_request(child_runtime, "action", staged_action.proposal_id)
++    memory_request = _approval_request(child_runtime, "memory", memory.proposal_id)
++    assert action_request.key.request_id != memory_request.key.request_id
++    child_runtime.clock.current += timedelta(minutes=1)
++
++    revoked = await _revoke_child_memory_consent(child_runtime)
++
++    (action_row,) = _approval_event_rows(
++        child_runtime,
++        "action",
++        staged_action.proposal_id,
++    )
++    (memory_row,) = _approval_event_rows(child_runtime, "memory", memory.proposal_id)
++    action_closure = _open_closure("action", staged_action.proposal_id, action_row)
++    memory_closure = _open_closure("memory", memory.proposal_id, memory_row)
++    assert (
++        action_closure.request_commitment
++        == _approval_signer().seal_request(action_request).commitment
++    )
++    assert (
++        memory_closure.request_commitment
++        == _approval_signer().seal_request(memory_request).commitment
++    )
++    assert action_closure.request_commitment != memory_closure.request_commitment
++    for closure in (action_closure, memory_closure):
++        assert closure.cause == "consent_revoked"
++        assert closure.actor_subject_id == revoked.actor_id == child_runtime.guardian_id
++        assert closure.closed_at == revoked.created_at
++    with child_runtime.engine.connect() as connection:
++        action_status = connection.exec_driver_sql(
++            "SELECT status FROM action_proposals WHERE id=?",
++            (str(staged_action.proposal_id),),
++        ).scalar_one()
++        memory_status = connection.exec_driver_sql(
++            "SELECT status FROM memory_proposals WHERE proposal_id=?",
++            (str(memory.proposal_id),),
++        ).scalar_one()
++    assert (action_status, memory_status) == ("expired", "expired")
++
++
++@pytest.mark.asyncio
++async def test_consent_revoke_preserves_first_closure_bytes_and_rejects_earlier_replay(
++    child_runtime: _Harness,
++) -> None:
++    output, context = await _actual_provider_output(child_runtime)
++    result = await child_runtime.runtime.proposal_stager.stage(output, context)
++    (proposal_id,) = result.memory_proposal_ids
++    request = _approval_request(child_runtime, "memory", proposal_id)
++    signer = _approval_signer()
++    first = ApprovalClosureEvidence(
++        key=request.key,
++        household_id=request.household_id,
++        request_commitment=signer.seal_request(request).commitment,
++        cause="profile_deleted",
++        actor_subject_id=child_runtime.guardian_id,
++        closed_at=child_runtime.clock.now(),
++    )
++    repository = ApprovalEvidenceRepository(commitments=signer)
++    async with child_runtime.factory() as uow:
++        await repository.put_closure_in_uow(uow, first)
++        await uow.commit()
++    first_rows = _approval_event_rows(child_runtime, "memory", proposal_id)
++    child_runtime.clock.current += timedelta(minutes=1)
++
++    await _revoke_child_memory_consent(child_runtime)
++
++    assert _approval_event_rows(child_runtime, "memory", proposal_id) == first_rows
++    (row,) = first_rows
++    assert _open_closure("memory", proposal_id, row) == first
++    with child_runtime.engine.connect() as connection:
++        assert (
++            connection.exec_driver_sql(
++                "SELECT status FROM memory_proposals WHERE proposal_id=?",
++                (str(proposal_id),),
++            ).scalar_one()
++            == "expired"
++        )
++    async with child_runtime.factory() as uow:
++        with pytest.raises(ValueError, match="^invalid approval request storage$"):
++            await repository.put_closure_in_uow(
++                uow,
++                replace(first, closed_at=first.closed_at - timedelta(seconds=1)),
++            )
++        await uow.rollback()
++
++
++@pytest.mark.asyncio
++@pytest.mark.parametrize("decision", ("approve", "reject"))
++async def test_consent_revoke_excludes_terminal_memory_and_retains_real_decisions(
++    child_runtime: _Harness,
++    decision: str,
++) -> None:
++    staged_action, grant_id, _result_id, memory = await _prepare(
++        child_runtime,
++        decision=decision,
++    )
++    await child_runtime.runtime.action_mutations.execute(staged_action.proposal_id, grant_id)
++    action_before = _approval_event_rows(child_runtime, "action", staged_action.proposal_id)
++    memory_before = _approval_event_rows(child_runtime, "memory", memory.proposal_id)
++    assert len(action_before) == len(memory_before) == 1
++    child_runtime.clock.current += timedelta(minutes=1)
++
++    await _revoke_child_memory_consent(child_runtime)
++
++    assert _approval_event_rows(child_runtime, "action", staged_action.proposal_id) == action_before
++    assert _approval_event_rows(child_runtime, "memory", memory.proposal_id) == memory_before
++    with child_runtime.engine.connect() as connection:
++        statuses = (
++            connection.exec_driver_sql(
++                "SELECT status FROM action_proposals WHERE id=?",
++                (str(staged_action.proposal_id),),
++            ).scalar_one(),
++            connection.exec_driver_sql(
++                "SELECT status FROM memory_proposals WHERE proposal_id=?",
++                (str(memory.proposal_id),),
++            ).scalar_one(),
++        )
++    assert statuses == ("executed", "approved" if decision == "approve" else "rejected")
+ 
+ 
+ @pytest.mark.asyncio
+ @pytest.mark.parametrize(
+     "invalid_input",
+     ("purpose", "granted", "new_receipt", "not_uuid", "wrong_actor"),
+ )
+ async def test_child_memory_handler_rejects_invalid_input_before_any_mutation(
+     child_runtime: _Harness,
+     invalid_input: str,
+@@ -844,32 +1085,149 @@ async def test_child_memory_handler_rejects_invalid_input_before_any_mutation(
+                 child_runtime.clock.now(),
+                 replaced_receipt_id=replaced_receipt_id,  # type: ignore[arg-type]
+             )
+         await uow.rollback()
+ 
+     with child_runtime.engine.connect() as connection:
+         after = tuple(connection.exec_driver_sql("SELECT * FROM memory_proposals").one())
+     assert after == before
+ 
+ 
++@pytest.mark.asyncio
++async def test_selected_damaged_memory_request_rolls_back_consent_and_all_captured_work(
++    child_runtime: _Harness,
++) -> None:
++    staged_action, _grant_id, _result_id, memory = await _prepare(child_runtime)
++    with child_runtime.engine.begin() as connection:
++        payload, key_id, _mac = connection.exec_driver_sql(
++            "SELECT payload,key_id,mac FROM memory_approval_request_evidence "
++            "WHERE request_id=? AND request_version=1",
++            (str(memory.proposal_id),),
++        ).one()
++        connection.exec_driver_sql(
++            "DELETE FROM memory_approval_request_evidence WHERE request_id=? AND request_version=1",
++            (str(memory.proposal_id),),
++        )
++        connection.exec_driver_sql(
++            "INSERT INTO memory_approval_request_evidence "
++            "(request_id,request_version,payload,key_id,mac) VALUES (?,1,?,?,?)",
++            (str(memory.proposal_id), payload, key_id, "A" * 43 + "="),
++        )
++    baseline = _consent_rollback_snapshot(child_runtime)
++    witnessed_statuses: list[tuple[str, str]] = []
++
++    def witness_memory_update(
++        connection,
++        _cursor,
++        statement,
++        _parameters,
++        _context,
++        _executemany,
++    ) -> None:
++        if not statement.startswith("UPDATE memory_proposals SET status='expired'"):
++            return
++        memory_status = connection.exec_driver_sql(
++            "SELECT status FROM memory_proposals WHERE proposal_id=?",
++            (str(memory.proposal_id),),
++        ).scalar_one()
++        action_status = connection.exec_driver_sql(
++            "SELECT status FROM action_proposals WHERE id=?",
++            (str(staged_action.proposal_id),),
++        ).scalar_one()
++        witnessed_statuses.append((action_status, memory_status))
++
++    event.listen(child_runtime.engine, "after_cursor_execute", witness_memory_update)
++    child_runtime.clock.current += timedelta(minutes=1)
++    try:
++        with pytest.raises(ValueError, match="^invalid approval request storage$"):
++            await _revoke_child_memory_consent(child_runtime)
++    finally:
++        event.remove(child_runtime.engine, "after_cursor_execute", witness_memory_update)
++
++    assert witnessed_statuses == [("expired", "expired")]
++    assert _consent_rollback_snapshot(child_runtime) == baseline
++
++
++@pytest.mark.asyncio
++async def test_consent_revoke_cancellation_after_closure_callback_commits_nothing(
++    child_runtime: _Harness,
++    monkeypatch,
++) -> None:
++    staged_action, _grant_id, _result_id, memory = await _prepare(child_runtime)
++    baseline = _consent_rollback_snapshot(child_runtime)
++    callback_returned = asyncio.Event()
++    release = asyncio.Event()
++    observed: list[tuple[str, str, int, int]] = []
++    original_run_sync = AsyncUnitOfWork.run_sync
++
++    async def pause_after_closure_callback(self, operation):
++        result = await original_run_sync(self, operation)
++        if operation.__name__ == "expire_captured_work":
++            observed.append(
++                await original_run_sync(
++                    self,
++                    lambda tx: (
++                        tx.exec_driver_sql(
++                            "SELECT status FROM action_proposals WHERE id=?",
++                            (str(staged_action.proposal_id),),
++                        ).scalar_one(),
++                        tx.exec_driver_sql(
++                            "SELECT status FROM memory_proposals WHERE proposal_id=?",
++                            (str(memory.proposal_id),),
++                        ).scalar_one(),
++                        tx.exec_driver_sql(
++                            "SELECT count(*) FROM action_approval_event_evidence "
++                            "WHERE request_id=? AND record_kind='closure'",
++                            (str(staged_action.proposal_id),),
++                        ).scalar_one(),
++                        tx.exec_driver_sql(
++                            "SELECT count(*) FROM memory_approval_event_evidence "
++                            "WHERE request_id=? AND record_kind='closure'",
++                            (str(memory.proposal_id),),
++                        ).scalar_one(),
++                    ),
++                )
++            )
++            callback_returned.set()
++            await release.wait()
++        return result
++
++    monkeypatch.setattr(AsyncUnitOfWork, "run_sync", pause_after_closure_callback)
++    task = asyncio.create_task(_revoke_child_memory_consent(child_runtime))
++    try:
++        await asyncio.wait_for(callback_returned.wait(), timeout=5)
++        assert observed == [("expired", "expired", 1, 1)]
++        task.cancel()
++    finally:
++        release.set()
++        if not task.done():
++            task.cancel()
++        with suppress(asyncio.CancelledError):
++            await task
++
++    assert task.cancelled()
++    assert _consent_rollback_snapshot(child_runtime) == baseline
++
++
+ @pytest.mark.asyncio
+ async def test_revoke_audit_failure_rolls_back_receipt_and_memory_cancellation(
+     child_runtime: _Harness,
+ ) -> None:
+     output, context = await _actual_provider_output(child_runtime)
+     staged = await child_runtime.runtime.proposal_stager.stage(output, context)
+     (memory_proposal_id,) = staged.memory_proposal_ids
+     action_id, prepared_id = _seed_action_prepared(
+         child_runtime,
+         memory_proposal_id=memory_proposal_id,
+         action_name="memory.approve",
+     )
++    before = _consent_rollback_snapshot(child_runtime)
+ 
+     def fail_audit(_conn, _cursor, statement, _parameters, _context, _executemany):
+         if statement.startswith("INSERT INTO audit_receipts"):
+             raise RuntimeError("injected_consent_audit_failure")
+ 
+     event.listen(child_runtime.engine, "before_cursor_execute", fail_audit)
+     child_runtime.clock.current += timedelta(minutes=1)
+     try:
+         with pytest.raises(RuntimeError, match="^injected_consent_audit_failure$"):
+             await _revoke_child_memory_consent(child_runtime)
+@@ -892,20 +1250,21 @@ async def test_revoke_audit_failure_rolls_back_receipt_and_memory_cancellation(
+         action_status = connection.exec_driver_sql(
+             "SELECT status FROM action_proposals WHERE id=?",
+             (str(action_id),),
+         ).scalar_one()
+         prepared_state = connection.exec_driver_sql(
+             "SELECT state FROM prepared_mutations WHERE id=?",
+             (str(prepared_id),),
+         ).scalar_one()
+     assert statuses == ("pending",)
+     assert (action_status, prepared_state) == ("pending", "open")
++    assert _consent_rollback_snapshot(child_runtime) == before
+ 
+ 
+ @pytest.mark.asyncio
+ async def test_later_real_consent_grant_does_not_reactivate_cancelled_proposal(
+     child_runtime: _Harness,
+ ) -> None:
+     output, context = await _actual_provider_output(child_runtime)
+     await child_runtime.runtime.proposal_stager.stage(output, context)
+     child_runtime.clock.current += timedelta(minutes=1)
+     revoked = await _revoke_child_memory_consent(child_runtime)
+
+diff --git a/.superpowers/sdd/owner-approval-memory-closure-before/tests/integration/data_lifecycle/test_export_delete.py b/.superpowers/sdd/owner-approval-memory-closure-test-drafts/tests/integration/data_lifecycle/test_export_delete.py
+index c04a044..d0e07eb 100644
+--- a/.superpowers/sdd/owner-approval-memory-closure-before/tests/integration/data_lifecycle/test_export_delete.py
++++ b/.superpowers/sdd/owner-approval-memory-closure-test-drafts/tests/integration/data_lifecycle/test_export_delete.py
+@@ -1,59 +1,62 @@
+ from __future__ import annotations
+ 
+ import asyncio
+ import base64
+ import hashlib
+ import inspect
+ import json
+ from collections.abc import Callable, Iterator, Mapping, Sequence
++from contextlib import suppress
+ from dataclasses import dataclass, replace
+ from datetime import UTC, datetime, timedelta
+ from pathlib import Path
+ from typing import Any, Literal
+ from uuid import UUID, uuid4
+ 
+ import pytest
+ from alembic import command
+ from alembic.config import Config
+ from cryptography.hazmat.primitives import serialization
+ from cryptography.hazmat.primitives.asymmetric import x25519
+-from sqlalchemy import Engine
++from sqlalchemy import Engine, event
+ from tuntun_contracts.actions import (
+     ActionBinding,
+     ActionReceipt,
+     MemoryActionDraft,
+     ProfileActionDraft,
+     ValidatedActionProposal,
+ )
+ from tuntun_contracts.base import Commitment, Sensitivity, canonical_bytes, canonical_mapping_bytes
+ from tuntun_contracts.commitments import commit_private
+ from tuntun_contracts.identity import PersonaTraits
+ from tuntun_contracts.memory import (
+     ApprovedMemory,
+     MemoryAudience,
+     MemoryKind,
++    MemoryProposalDraft,
+     MemoryReadContext,
+     MemoryRecord,
+     PolicyContent,
+     PreferenceContent,
+     ProposalContext,
+ )
+ from tuntun_contracts.policy import (
+     AssuranceLevel,
+     AuthContext,
+     AuthenticationRequest,
+     AuthenticationResponse,
+ )
+ from tuntun_contracts.provider import RouteAuthorization
+ from tuntun_contracts.search import SearchRouteAuthorization
+ from tuntun_core.adapters.keychain.provider import SECRET_IDS, InMemorySecretProvider
++from tuntun_core.adapters.sqlcipher.approval_evidence import ApprovalEvidenceRepository
+ from tuntun_core.adapters.sqlcipher.async_unit_of_work import (
+     AsyncUnitOfWork,
+     AsyncUnitOfWorkFactory,
+ )
+ from tuntun_core.adapters.sqlcipher.connection import open_sqlcipher
+ from tuntun_core.adapters.sqlcipher.data_lifecycle import (
+     SqlCipherBackupContentIndexer,
+     SqlDatabaseMaintenance,
+     SqlManagedBackupCatalog,
+     SqlMemoryExportProjector,
+@@ -74,20 +77,30 @@ from tuntun_core.bootstrap.action_memory import (
+     build_sqlcipher_action_memory_runtime,
+     build_sqlcipher_lifecycle_external_action_provider,
+     install_lifecycle_external_action_provider,
+     require_lifecycle_external_action_provider_ready,
+ )
+ from tuntun_core.bootstrap.container import (
+     build_task1_identity_container,
+     build_task1_sqlcipher_uow_factory,
+ )
+ from tuntun_core.domain.profile import ConsentPurpose
++from tuntun_core.services.actions.approval_evidence import (
++    ApprovalClosureEvidence,
++    ApprovalDecisionEvidence,
++    ApprovalEvidenceCommitments,
++    ApprovalRequestEvidence,
++    ApprovalRequestKey,
++    CommitmentValue,
++    SealedApprovalEvidence,
++)
++from tuntun_core.services.actions.approval_history import AcceptedActionApprovalHistory
+ from tuntun_core.services.actions.executor import (
+     ExternalActionCompletion,
+     PreparedExternalExecution,
+ )
+ from tuntun_core.services.actions.parameter_binding import (
+     ActionBindingVerifier,
+     ActionParameterBindingVerifier,
+ )
+ from tuntun_core.services.actions.proposals import StagedActionProposal
+ from tuntun_core.services.actions.provider_registry import ActionProviderRegistry
+@@ -129,20 +142,21 @@ from tuntun_core.services.data_lifecycle.export import (
+     ProfileExportArchiveWriterPort,
+     ProfileExportArtifact,
+     ProfileExportService,
+     ProfileExportTtbkVerifier,
+     ProfileExportTtbkWriter,
+     memory_export_parameters,
+     profile_delete_parameters,
+     profile_export_parameters,
+ )
+ from tuntun_core.services.identity.runtime import (
++    PrivateCommitmentService,
+     Task1IdentityKeyBundle,
+     Task1IdentityKeyMaterial,
+ )
+ from tuntun_core.services.providers.route_authorization import RouteAuthorizationEnvelopeV1
+ from tuntun_core.services.storage_time import utc_storage
+ from tuntun_core.services.transactions.identity_uow import IdentityUnitOfWork
+ 
+ NOW = datetime(2026, 9, 5, 9, 15, tzinfo=UTC)
+ PARAMETER_ROOT = b"P" * 32
+ PARAMETER_KEY_ID = "params-v1"
+@@ -1934,38 +1948,39 @@ async def _stage_runtime_profile_delete(
+ 
+ 
+ async def _stage_runtime_profile_export(
+     *,
+     runtime: object,
+     factory: AsyncUnitOfWorkFactory,
+     keys: Task1IdentityKeyBundle,
+     household_id: UUID,
+     profile_id: UUID,
+     session_id: UUID,
++    expires_at: datetime = NOW + timedelta(minutes=10),
+ ) -> StagedActionProposal:
+     turn_id = uuid4()
+     proposal_id = uuid4()
+     idempotency_key = uuid4()
+     parameters = profile_export_parameters(profile_id=profile_id, expected_version=3)
+     draft = ProfileActionDraft(
+         proposal_id=proposal_id,
+         schema_version="1.0",
+         action_name="profile.export",
+         resource_type="profile",
+         resource_id=profile_id,
+         parameters_commitment=_commit_with(
+             parameters,
+             root=keys.action_parameters.root_key,
+             key_id=keys.action_parameters.key_id,
+         ),
+         uncertainty_micros=0,
+-        expires_at=NOW + timedelta(minutes=10),
++        expires_at=expires_at,
+         idempotency_key=idempotency_key,
+         subject_id=profile_id,
+         expected_version=3,
+     )
+     context = ProposalContext(
+         household_id=household_id,
+         subject_id=profile_id,
+         actor_subject_id=profile_id,
+         session_id=session_id,
+         turn_id=turn_id,
+@@ -1986,20 +2001,266 @@ async def _stage_runtime_profile_export(
+         await uow.commit()
+     runtime.action_provenance.attach_local(  # type: ignore[attr-defined]
+         draft,
+         context,
+         source_receipt_id=source_receipt_id,
+         origin="local",
+     )
+     return await runtime.action_proposals.stage(draft, context)  # type: ignore[attr-defined]
+ 
+ 
++def _profile_approval_signer(keys: Task1IdentityKeyBundle) -> ApprovalEvidenceCommitments:
++    return ApprovalEvidenceCommitments(PrivateCommitmentService(keys.action_parameters))
++
++
++def _profile_approval_request(
++    database: _LifecycleDatabase,
++    keys: Task1IdentityKeyBundle,
++    namespace: str,
++    request_id: UUID,
++) -> ApprovalRequestEvidence:
++    with database.engine.connect() as connection:
++        payload, key_id, mac = connection.exec_driver_sql(
++            f"SELECT payload,key_id,mac FROM {namespace}_approval_request_evidence "
++            "WHERE request_id=? AND request_version=1",
++            (str(request_id),),
++        ).one()
++    request = _profile_approval_signer(keys).open_request(
++        SealedApprovalEvidence(
++            payload,
++            CommitmentValue("HMAC-SHA-256", key_id, mac),
++        )
++    )
++    assert request.key == ApprovalRequestKey(namespace, request_id, 1)
++    return request
++
++
++def _profile_approval_event_rows(
++    database: _LifecycleDatabase,
++    namespace: str,
++    request_id: UUID,
++):
++    with database.engine.connect() as connection:
++        return tuple(
++            tuple(row)
++            for row in connection.exec_driver_sql(
++                f"SELECT request_id,request_version,record_kind,payload,key_id,mac "
++                f"FROM {namespace}_approval_event_evidence WHERE request_id=? "
++                "ORDER BY record_kind",
++                (str(request_id),),
++            )
++        )
++
++
++def _open_profile_event(
++    keys: Task1IdentityKeyBundle,
++    namespace: str,
++    request_id: UUID,
++    row,
++) -> ApprovalClosureEvidence | ApprovalDecisionEvidence:
++    raw_id, version, kind, payload, key_id, mac = row
++    assert raw_id == str(request_id) and version == 1
++    sealed = SealedApprovalEvidence(
++        payload,
++        CommitmentValue("HMAC-SHA-256", key_id, mac),
++    )
++    signer = _profile_approval_signer(keys)
++    value = signer.open_closure(sealed) if kind == "closure" else signer.open_decision(sealed)
++    assert value.key == ApprovalRequestKey(namespace, request_id, 1)
++    return value
++
++
++async def _stage_runtime_profile_memory(
++    *,
++    runtime: object,
++    keys: Task1IdentityKeyBundle,
++    household_id: UUID,
++    profile_id: UUID,
++    session_id: UUID,
++    expires_at: datetime = NOW + timedelta(minutes=10),
++):
++    draft = MemoryProposalDraft(
++        proposal_id=uuid4(),
++        schema_version="1.0",
++        operation="create",
++        household_id=household_id,
++        subject_id=profile_id,
++        session_id=session_id,
++        turn_id=uuid4(),
++        idempotency_key=uuid4(),
++        content=PreferenceContent(category="voice", key="detail", value="brief"),
++        audience=MemoryAudience.SUBJECT_PRIVATE,
++        target_memory_id=None,
++        expected_version=None,
++        sensitivity=Sensitivity.PERSONAL,
++        confidence_micros=900_000,
++        reason="pending profile-deletion inventory",
++        claim_commitment=_commit_with(
++            {"profile_memory": str(profile_id)},
++            root=keys.action_parameters.root_key,
++            key_id=keys.action_parameters.key_id,
++        ),
++        source_receipt_ids=(uuid4(),),
++        expires_at=expires_at,
++    )
++    context = ProposalContext(
++        household_id=household_id,
++        subject_id=profile_id,
++        actor_subject_id=profile_id,
++        session_id=session_id,
++        turn_id=draft.turn_id,
++    )
++    return await runtime.memory_proposals.stage(draft, context)  # type: ignore[attr-defined]
++
++
++async def _record_accepted_profile_action(
++    *,
++    factory: AsyncUnitOfWorkFactory,
++    authentication: object,
++    keys: Task1IdentityKeyBundle,
++    staged: StagedActionProposal,
++) -> UUID:
++    grant_id = await _passkey_grant_for_action(
++        authentication=authentication,
++        staged=staged,
++        subject_id=staged.validated.binding.subject_id,
++    )
++    claim_id = uuid4()
++    signer = _profile_approval_signer(keys)
++    history = AcceptedActionApprovalHistory(
++        evidence=ApprovalEvidenceRepository(commitments=signer),
++        commitments=signer,
++    )
++    async with factory() as uow:
++        auth = await authentication.consume_in_uow(
++            uow,
++            grant_id,
++            staged.validated.binding,
++        )
++        await history.record_accepted_action_in_uow(
++            uow,
++            proposal=staged,
++            auth=auth,
++            claim_id=claim_id,
++            receipt_id=None,
++            enrollment_id=None,
++        )
++        await uow.commit()
++    return claim_id
++
++
++_PROFILE_CLOSURE_ROLLBACK_TABLES = (
++    "subjects",
++    "sessions",
++    "consent_receipts",
++    "enrollment_sessions",
++    "biometric_templates",
++    "auth_credentials",
++    "authentication_challenges",
++    "authentication_grants",
++    "admin_sessions",
++    "idempotency_receipts",
++    "action_proposals",
++    "action_execution_claims",
++    "action_receipts",
++    "action_approval_request_evidence",
++    "action_approval_event_evidence",
++    "memory_records",
++    "memory_proposals",
++    "memory_approval_request_evidence",
++    "memory_approval_event_evidence",
++    "timers",
++    "runtime_settings",
++    "budget_reservations",
++    "audit_receipts",
++    "audit_segments",
++)
++
++
++def _profile_closure_snapshot(database: _LifecycleDatabase):
++    with database.engine.connect() as connection:
++        return {
++            table: tuple(
++                sorted(
++                    (tuple(row) for row in connection.exec_driver_sql(f"SELECT * FROM {table}")),
++                    key=repr,
++                )
++            )
++            for table in _PROFILE_CLOSURE_ROLLBACK_TABLES
++        }
++
++
++async def _profile_closure_scenario(database: _LifecycleDatabase):
++    household_id, profile_id, session_id = uuid4(), uuid4(), uuid4()
++    _seed_deletion_inventory(
++        database,
++        household_id=household_id,
++        profile_id=profile_id,
++        actor_id=profile_id,
++        session_id=session_id,
++        profile_class="owner",
++        include_announcing_timer=True,
++    )
++    keys = _task1_test_keys()
++    clock = _MutableClock(NOW)
++    factory = build_task1_sqlcipher_uow_factory(database.engine, clock, keys)
++    identity = build_task1_identity_container(
++        factory,
++        clock,
++        keys,
++        action_authorities_installed=True,
++    )
++    runtime = build_sqlcipher_action_memory_runtime(
++        factory,
++        clock,
++        keys,
++        identity_services=identity.identity_services,
++        budget_evidence=BudgetEvidenceService(
++            bytes(range(32)),
++            "budget-evidence-v1",
++            clock,
++        ),
++    )
++    deletion = await _stage_runtime_profile_delete(
++        runtime=runtime,
++        factory=factory,
++        keys=keys,
++        household_id=household_id,
++        profile_id=profile_id,
++        session_id=session_id,
++    )
++    action = await _stage_runtime_profile_export(
++        runtime=runtime,
++        factory=factory,
++        keys=keys,
++        household_id=household_id,
++        profile_id=profile_id,
++        session_id=session_id,
++    )
++    memory = await _stage_runtime_profile_memory(
++        runtime=runtime,
++        keys=keys,
++        household_id=household_id,
++        profile_id=profile_id,
++        session_id=session_id,
++    )
++    command = LifecycleActionCommandMapper(
++        ActionParameterBindingVerifier(
++            keys.action_parameters.root_key,
++            key_id=keys.action_parameters.key_id,
++        )
++    ).profile_delete(deletion.validated.draft, deletion.validated.binding)
++    auth = _auth(deletion.validated.binding)
++    await SqlProfileDeletionJobRepository(factory, clock).begin_or_resume(command, auth)
++    return factory, clock, profile_id, deletion, action, memory, auth
++
++
+ async def _passkey_grant_for_action(
+     *,
+     authentication: object,
+     staged: StagedActionProposal,
+     subject_id: UUID,
+ ) -> UUID:
+     challenge = await authentication.start(
+         AuthenticationRequest(
+             subject_id=subject_id,
+             binding=staged.validated.binding,
+@@ -5414,20 +5675,370 @@ async def test_sql_profile_deletion_cascade_closes_seeded_inventory_without_resu
+ 
+     assert outcome.state == "complete"
+     assert all(count == 0 for count in after.values()), after
+     assert budget_after[0:3] == ("released", "finished", None)
+     assert budget_after[3] is not None
+     assert replay_budget_after == budget_after
+     assert replay == outcome
+     assert replay_after == after
+ 
+ 
++@pytest.mark.asyncio
++@pytest.mark.parametrize("closure_offset", (-1, 0, 1))
++async def test_profile_destroyer_closes_real_pending_requests_at_every_deadline_boundary(
++    lifecycle_database: _LifecycleDatabase,
++    closure_offset: int,
++) -> None:
++    household_id, profile_id, session_id = uuid4(), uuid4(), uuid4()
++    _seed_deletion_inventory(
++        lifecycle_database,
++        household_id=household_id,
++        profile_id=profile_id,
++        actor_id=profile_id,
++        session_id=session_id,
++        profile_class="owner",
++    )
++    keys = _task1_test_keys()
++    clock = _MutableClock(NOW)
++    factory = build_task1_sqlcipher_uow_factory(lifecycle_database.engine, clock, keys)
++    try:
++        identity = build_task1_identity_container(
++            factory,
++            clock,
++            keys,
++            action_authorities_installed=True,
++        )
++        runtime = build_sqlcipher_action_memory_runtime(
++            factory,
++            clock,
++            keys,
++            identity_services=identity.identity_services,
++            budget_evidence=BudgetEvidenceService(
++                bytes(range(32)),
++                "budget-evidence-v1",
++                clock,
++            ),
++        )
++        await LocalCredentialBootstrapService(
++            identity.identity_services.authentication
++        ).provision_credential(
++            household_id=household_id,
++            subject_id=profile_id,
++            factor="passkey",
++            capability="owner_admin",
++            secret=OWNER_PASSKEY_SECRET,
++        )
++        deadline = NOW + timedelta(minutes=5)
++        deletion = await _stage_runtime_profile_delete(
++            runtime=runtime,
++            factory=factory,
++            keys=keys,
++            household_id=household_id,
++            profile_id=profile_id,
++            session_id=session_id,
++        )
++        inventory_action = await _stage_runtime_profile_export(
++            runtime=runtime,
++            factory=factory,
++            keys=keys,
++            household_id=household_id,
++            profile_id=profile_id,
++            session_id=session_id,
++            expires_at=deadline,
++        )
++        memory = await _stage_runtime_profile_memory(
++            runtime=runtime,
++            keys=keys,
++            household_id=household_id,
++            profile_id=profile_id,
++            session_id=session_id,
++            expires_at=deadline,
++        )
++        await _record_accepted_profile_action(
++            factory=factory,
++            authentication=identity.identity_services.authentication,
++            keys=keys,
++            staged=inventory_action,
++        )
++        decision_rows = _profile_approval_event_rows(
++            lifecycle_database,
++            "action",
++            inventory_action.proposal_id,
++        )
++        assert len(decision_rows) == 1
++        decision = _open_profile_event(
++            keys,
++            "action",
++            inventory_action.proposal_id,
++            decision_rows[0],
++        )
++        assert type(decision) is ApprovalDecisionEvidence
++        assert decision.cause == "accepted_action"
++        clock.current = deadline + timedelta(seconds=closure_offset)
++        command = LifecycleActionCommandMapper(
++            ActionParameterBindingVerifier(
++                keys.action_parameters.root_key,
++                key_id=keys.action_parameters.key_id,
++            )
++        ).profile_delete(deletion.validated.draft, deletion.validated.binding)
++        auth = _auth(deletion.validated.binding)
++        await SqlProfileDeletionJobRepository(factory, clock).begin_or_resume(command, auth)
++        destroyer = SqlProfileDataDestroyer(factory, clock)
++
++        first = await destroyer.destroy_profile_data(profile_id, 3, auth)
++        action_rows = _profile_approval_event_rows(
++            lifecycle_database,
++            "action",
++            inventory_action.proposal_id,
++        )
++        memory_rows = _profile_approval_event_rows(
++            lifecycle_database,
++            "memory",
++            memory.proposal_id,
++        )
++        replay = await destroyer.destroy_profile_data(profile_id, 3, auth)
++    finally:
++        await factory.aclose()
++
++    assert replay == first
++    assert (
++        _profile_approval_event_rows(
++            lifecycle_database,
++            "action",
++            inventory_action.proposal_id,
++        )
++        == action_rows
++    )
++    assert (
++        _profile_approval_event_rows(
++            lifecycle_database,
++            "memory",
++            memory.proposal_id,
++        )
++        == memory_rows
++    )
++    assert (
++        _profile_approval_event_rows(
++            lifecycle_database,
++            "action",
++            deletion.proposal_id,
++        )
++        == ()
++    )
++    assert len(action_rows) == 2
++    opened_action = tuple(
++        _open_profile_event(keys, "action", inventory_action.proposal_id, row)
++        for row in action_rows
++    )
++    retained_decision = next(row for row in opened_action if type(row) is ApprovalDecisionEvidence)
++    action_closure = next(row for row in opened_action if type(row) is ApprovalClosureEvidence)
++    assert retained_decision == decision
++    assert len(memory_rows) == 1
++    memory_closure = _open_profile_event(keys, "memory", memory.proposal_id, memory_rows[0])
++    assert type(memory_closure) is ApprovalClosureEvidence
++    for request_id, namespace, closure in (
++        (inventory_action.proposal_id, "action", action_closure),
++        (memory.proposal_id, "memory", memory_closure),
++    ):
++        request = _profile_approval_request(lifecycle_database, keys, namespace, request_id)
++        assert (
++            closure.request_commitment
++            == _profile_approval_signer(keys).seal_request(request).commitment
++        )
++        assert closure.cause == "profile_deleted"
++        assert closure.actor_subject_id == profile_id
++        assert closure.closed_at == clock.now()
++    with lifecycle_database.engine.connect() as connection:
++        statuses = (
++            connection.exec_driver_sql(
++                "SELECT status FROM action_proposals WHERE id=?",
++                (str(inventory_action.proposal_id),),
++            ).scalar_one(),
++            connection.exec_driver_sql(
++                "SELECT status FROM memory_proposals WHERE proposal_id=?",
++                (str(memory.proposal_id),),
++            ).scalar_one(),
++        )
++        legacy_events = connection.exec_driver_sql(
++            "SELECT count(*) FROM action_approval_event_evidence AS event "
++            "JOIN action_proposals AS proposal ON proposal.id=event.request_id "
++            "WHERE proposal.approval_evidence_format=0"
++        ).scalar_one()
++    assert statuses == ("expired", "expired")
++    assert legacy_events == 0
++
++
++@pytest.mark.asyncio
++async def test_profile_destroyer_damaged_selected_request_rolls_back_every_inventory_effect(
++    lifecycle_database: _LifecycleDatabase,
++) -> None:
++    (
++        factory,
++        clock,
++        profile_id,
++        _deletion,
++        action,
++        memory,
++        auth,
++    ) = await _profile_closure_scenario(lifecycle_database)
++    try:
++        with lifecycle_database.engine.begin() as connection:
++            payload, key_id, _mac = connection.exec_driver_sql(
++                "SELECT payload,key_id,mac FROM memory_approval_request_evidence "
++                "WHERE request_id=? AND request_version=1",
++                (str(memory.proposal_id),),
++            ).one()
++            connection.exec_driver_sql(
++                "DELETE FROM memory_approval_request_evidence "
++                "WHERE request_id=? AND request_version=1",
++                (str(memory.proposal_id),),
++            )
++            connection.exec_driver_sql(
++                "INSERT INTO memory_approval_request_evidence "
++                "(request_id,request_version,payload,key_id,mac) VALUES (?,1,?,?,?)",
++                (str(memory.proposal_id), payload, key_id, "A" * 43 + "="),
++            )
++        baseline = _profile_closure_snapshot(lifecycle_database)
++        witnessed: list[tuple[str, str, int, str]] = []
++
++        def witness_inventory_update(
++            connection,
++            _cursor,
++            statement,
++            _parameters,
++            _context,
++            _executemany,
++        ) -> None:
++            if not statement.startswith("UPDATE memory_proposals SET status='expired'"):
++                return
++            witnessed.append(
++                (
++                    connection.exec_driver_sql(
++                        "SELECT status FROM action_proposals WHERE id=?",
++                        (str(action.proposal_id),),
++                    ).scalar_one(),
++                    connection.exec_driver_sql(
++                        "SELECT status FROM memory_proposals WHERE proposal_id=?",
++                        (str(memory.proposal_id),),
++                    ).scalar_one(),
++                    connection.exec_driver_sql(
++                        "SELECT active FROM subjects WHERE id=?",
++                        (str(profile_id),),
++                    ).scalar_one(),
++                    connection.exec_driver_sql(
++                        "SELECT state FROM timers WHERE subject_id=? ORDER BY timer_id LIMIT 1",
++                        (str(profile_id),),
++                    ).scalar_one(),
++                )
++            )
++
++        event.listen(lifecycle_database.engine, "after_cursor_execute", witness_inventory_update)
++        try:
++            with pytest.raises(ValueError, match="^invalid approval request storage$"):
++                await SqlProfileDataDestroyer(factory, clock).destroy_profile_data(
++                    profile_id,
++                    3,
++                    auth,
++                )
++        finally:
++            event.remove(
++                lifecycle_database.engine,
++                "after_cursor_execute",
++                witness_inventory_update,
++            )
++
++        assert witnessed == [("expired", "expired", 1, "cancelled")]
++        assert _profile_closure_snapshot(lifecycle_database) == baseline
++    finally:
++        await factory.aclose()
++
++
++@pytest.mark.asyncio
++async def test_profile_destroyer_cancellation_after_closure_callback_commits_nothing(
++    lifecycle_database: _LifecycleDatabase,
++    monkeypatch,
++) -> None:
++    (
++        factory,
++        clock,
++        profile_id,
++        _deletion,
++        action,
++        memory,
++        auth,
++    ) = await _profile_closure_scenario(lifecycle_database)
++    baseline = _profile_closure_snapshot(lifecycle_database)
++    callback_returned = asyncio.Event()
++    release = asyncio.Event()
++    observed: list[tuple[int, str, str, int, int]] = []
++    original_run_sync = AsyncUnitOfWork.run_sync
++
++    async def pause_after_destroy_callback(self, operation):
++        result = await original_run_sync(self, operation)
++        if operation.__name__ == "destroy_in_tx":
++            observed.append(
++                await original_run_sync(
++                    self,
++                    lambda tx: (
++                        tx.exec_driver_sql(
++                            "SELECT active FROM subjects WHERE id=?",
++                            (str(profile_id),),
++                        ).scalar_one(),
++                        tx.exec_driver_sql(
++                            "SELECT status FROM action_proposals WHERE id=?",
++                            (str(action.proposal_id),),
++                        ).scalar_one(),
++                        tx.exec_driver_sql(
++                            "SELECT status FROM memory_proposals WHERE proposal_id=?",
++                            (str(memory.proposal_id),),
++                        ).scalar_one(),
++                        tx.exec_driver_sql(
++                            "SELECT count(*) FROM action_approval_event_evidence "
++                            "WHERE request_id=? AND record_kind='closure'",
++                            (str(action.proposal_id),),
++                        ).scalar_one(),
++                        tx.exec_driver_sql(
++                            "SELECT count(*) FROM memory_approval_event_evidence "
++                            "WHERE request_id=? AND record_kind='closure'",
++                            (str(memory.proposal_id),),
++                        ).scalar_one(),
++                    ),
++                )
++            )
++            callback_returned.set()
++            await release.wait()
++        return result
++
++    monkeypatch.setattr(AsyncUnitOfWork, "run_sync", pause_after_destroy_callback)
++    task = asyncio.create_task(
++        SqlProfileDataDestroyer(factory, clock).destroy_profile_data(
++            profile_id,
++            3,
++            auth,
++        )
++    )
++    try:
++        await asyncio.wait_for(callback_returned.wait(), timeout=5)
++        assert observed == [(0, "expired", "expired", 1, 1)]
++        task.cancel()
++    finally:
++        release.set()
++        if not task.done():
++            task.cancel()
++        with suppress(asyncio.CancelledError):
++            await task
++        await factory.aclose()
++
++    assert task.cancelled()
++    assert _profile_closure_snapshot(lifecycle_database) == baseline
++
++
+ @pytest.mark.asyncio
+ async def test_self_profile_delete_finalizes_and_cancels_announcing_timer(
+     lifecycle_database: _LifecycleDatabase,
+ ) -> None:
+     household_id = uuid4()
+     profile_id = uuid4()
+     session_id = uuid4()
+     _seed_deletion_inventory(
+         lifecycle_database,
+         household_id=household_id,
+@@ -5492,20 +6103,41 @@ async def test_self_profile_delete_finalizes_and_cancels_announcing_timer(
+             secret=OWNER_PASSKEY_SECRET,
+         )
+         staged = await _stage_runtime_profile_delete(
+             runtime=runtime,
+             factory=factory,
+             keys=keys,
+             household_id=household_id,
+             profile_id=profile_id,
+             session_id=session_id,
+         )
++        inventory_action = await _stage_runtime_profile_export(
++            runtime=runtime,
++            factory=factory,
++            keys=keys,
++            household_id=household_id,
++            profile_id=profile_id,
++            session_id=session_id,
++        )
++        inventory_memory = await _stage_runtime_profile_memory(
++            runtime=runtime,
++            keys=keys,
++            household_id=household_id,
++            profile_id=profile_id,
++            session_id=session_id,
++        )
++        await _record_accepted_profile_action(
++            factory=factory,
++            authentication=identity.identity_services.authentication,
++            keys=keys,
++            staged=inventory_action,
++        )
+         grant_id = await _passkey_grant_for_action(
+             authentication=identity.identity_services.authentication,
+             staged=staged,
+             subject_id=profile_id,
+         )
+ 
+         receipt = await runtime.action_mutations.execute(staged.proposal_id, grant_id)
+ 
+         async with factory() as uow:
+             reloaded = await runtime.action_proposals.reload_validated_in_uow(
+@@ -5540,20 +6172,55 @@ async def test_self_profile_delete_finalizes_and_cancels_announcing_timer(
+             "SELECT count(*) FROM action_proposals "
+             "WHERE subject_id=? AND id<>? AND status='pending'",
+             (str(profile_id), str(staged.proposal_id)),
+         ).scalar_one()
+     assert len(timers) == 2
+     assert unrelated_proposals == 0
+     assert all(row["state"] == "cancelled" for row in timers)
+     assert all(row["claim_id"] is None and row["claimed_at"] is None for row in timers)
+     assert all(row["terminal_at"] is not None for row in timers)
+     assert all(row["cancel_idempotency_key"] is not None for row in timers)
++    action_events = _profile_approval_event_rows(
++        lifecycle_database,
++        "action",
++        inventory_action.proposal_id,
++    )
++    memory_events = _profile_approval_event_rows(
++        lifecycle_database,
++        "memory",
++        inventory_memory.proposal_id,
++    )
++    deletion_events = _profile_approval_event_rows(
++        lifecycle_database,
++        "action",
++        staged.proposal_id,
++    )
++    assert len(action_events) == 2
++    assert len(memory_events) == 1
++    assert len(deletion_events) == 2
++    for namespace, request_id, rows in (
++        ("action", inventory_action.proposal_id, action_events),
++        ("memory", inventory_memory.proposal_id, memory_events),
++        ("action", staged.proposal_id, deletion_events),
++    ):
++        closure = next(
++            _open_profile_event(keys, namespace, request_id, row)
++            for row in rows
++            if row[2] == "closure"
++        )
++        assert type(closure) is ApprovalClosureEvidence
++        assert closure.cause == "subject_revoked"
++        assert closure.actor_subject_id is None
++        assert closure.closed_at == NOW
++    # The deletion proposal is excluded by the profile inventory selector; its
++    # closure comes only from the earlier subject-authority cascade.
++    assert next(row for row in deletion_events if row[2] == "closure")
+ 
+ 
+ @pytest.mark.asyncio
+ async def test_self_profile_delete_replay_finalizes_after_post_provider_crash(
+     lifecycle_database: _LifecycleDatabase,
+ ) -> None:
+     household_id = uuid4()
+     profile_id = uuid4()
+     session_id = uuid4()
+     _seed_deletion_inventory(
+@@ -5643,20 +6310,34 @@ async def test_self_profile_delete_replay_finalizes_after_post_provider_crash(
+             grant_id=grant_id,
+         )
+         async with factory() as uow:
+             sent = await uow.action_execution_claims.mark_sent(prepared.claim_id, clock.now())
+             await uow.commit()
+         assert sent.state == "sent"
+ 
+         first_receipt = await provider.execute(staged.validated, auth)
+         assert type(first_receipt) is ActionReceipt
+         assert first_receipt.action_name == "profile.delete"
++        first_evidence_rows = _profile_approval_event_rows(
++            lifecycle_database,
++            "action",
++            staged.proposal_id,
++        )
++        assert len(first_evidence_rows) == 2
++        first_closure = next(
++            _open_profile_event(keys, "action", staged.proposal_id, row)
++            for row in first_evidence_rows
++            if row[2] == "closure"
++        )
++        assert type(first_closure) is ApprovalClosureEvidence
++        assert first_closure.cause == "subject_revoked"
++        assert first_closure.actor_subject_id is None
+     finally:
+         await factory.aclose()
+ 
+     with lifecycle_database.engine.connect() as connection:
+         crash_window = (
+             connection.exec_driver_sql(
+                 "SELECT proposal.status AS proposal_status,claim.state AS claim_state,"
+                 "subjects.active AS active,subjects.revoked_at AS revoked_at,"
+                 "job.state AS deletion_state,"
+                 "(SELECT count(*) FROM action_receipts WHERE proposal_id=proposal.id) "
+@@ -5747,20 +6428,28 @@ async def test_self_profile_delete_replay_finalizes_after_post_provider_crash(
+     assert replay_receipt.idempotency_key == first_receipt.idempotency_key
+     assert replay_receipt.outcome == first_receipt.outcome
+     assert replay_receipt.reason_code == first_receipt.reason_code
+     assert replay_receipt.occurred_at == clock.current
+     assert replay_receipt.occurred_at > staged.expires_at
+     assert reloaded.status == "executed"
+     assert reloaded.execution_receipt_id == replay_receipt.receipt_id
+     assert claim is not None
+     assert claim.state == "succeeded"
+     assert claim.receipt_id == replay_receipt.receipt_id
++    assert (
++        _profile_approval_event_rows(
++            lifecycle_database,
++            "action",
++            staged.proposal_id,
++        )
++        == first_evidence_rows
++    )
+ 
+ 
+ @pytest.mark.asyncio
+ async def test_expired_self_profile_delete_replay_without_completed_outcome_fails_closed(
+     lifecycle_database: _LifecycleDatabase,
+ ) -> None:
+     household_id = uuid4()
+     profile_id = uuid4()
+     session_id = uuid4()
+     _seed_deletion_inventory(
+
+diff --git a/.superpowers/sdd/owner-approval-memory-closure-before/tests/integration/storage/test_owner_overview_snapshots.py b/.superpowers/sdd/owner-approval-memory-closure-test-drafts/tests/integration/storage/test_owner_overview_snapshots.py
+index 04f3ddd..8aa1d6c 100644
+--- a/.superpowers/sdd/owner-approval-memory-closure-before/tests/integration/storage/test_owner_overview_snapshots.py
++++ b/.superpowers/sdd/owner-approval-memory-closure-test-drafts/tests/integration/storage/test_owner_overview_snapshots.py
+@@ -799,20 +799,38 @@ async def test_external_pending_is_retained_after_preparation_expiry(
+                             tx,
+                             household_id=rt.household,
+                             profile_id=rt.owner,
+                             actor_id=rt.owner,
+                             proposal_id=uuid4(),
+                             idempotency_key=uuid4(),
+                             now_text=utc_storage(rt.clock.now() + timedelta(seconds=1)),
+                         )
+                     )
+                 await uow.commit()
++            if terminal_graph.endswith("expired"):
++                with rt.engine.connect() as connection:
++                    expired_status = connection.exec_driver_sql(
++                        "SELECT status FROM action_proposals WHERE id=?",
++                        (str(proposal.proposal_id),),
++                    ).scalar_one()
++                    legacy_event_rows = tuple(
++                        connection.exec_driver_sql(
++                            "SELECT record_kind,payload,key_id,mac "
++                            "FROM action_approval_event_evidence WHERE request_id=?",
++                            (str(proposal.proposal_id),),
++                        )
++                    )
++                assert expired_status == "expired"
++                # `_prepared_pair` is intentionally a canonical format-0 fixture. The profile
++                # selector still expires its externally claimed action, while closure history
++                # must not fabricate a request or backfill an event for it.
++                assert legacy_event_rows == ()
+             async with factory() as uow:
+                 revoked_data = await uow.run_sync(
+                     lambda tx: select_owner_overview(tx, rt.household, observed)
+                 )
+                 await uow.rollback()
+             revoked = overview_snapshot_from_data(revoked_data)
+             assert revoked.pending_operation_count == 1
+             assert revoked.next_operation_change_at is None
+             return

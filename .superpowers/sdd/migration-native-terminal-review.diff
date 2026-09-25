@@ -1,0 +1,282 @@
+--- .superpowers/sdd/migration-native-terminal-before/connection.py	2026-09-24 01:00:16
++++ apps/core/src/tuntun_core/adapters/sqlcipher/connection.py	2026-09-24 01:01:01
+@@ -547,6 +547,7 @@
+                         close_error,
+                         connection._path_guard
+                         if isinstance(connection, QualifiedSQLCipherConnection)
++                        and connection._path_guard is not None
+                         else guard,
+                     ) from close_error
+             if guard is not None:
+
+--- .superpowers/sdd/migration-native-terminal-before/migrations.py	2026-09-24 00:58:52
++++ apps/core/src/tuntun_core/adapters/sqlcipher/migrations.py	2026-09-24 01:01:01
+@@ -17,8 +17,14 @@
+     open_owned_directory,
+ )
+ 
+-from .connection import FileIdentity, SQLCipherCleanupError, open_sqlcipher
++from .connection import (
++    FileIdentity,
++    QualifiedSQLCipherConnection,
++    SQLCipherCleanupError,
++    open_sqlcipher,
++)
+ from .engine import create_sqlcipher_engine
++from .native_terminal import NativeTerminal
+ 
+ _CREATE_FLAGS = os.O_RDWR | os.O_CREAT | os.O_EXCL | os.O_CLOEXEC | os.O_NONBLOCK | os.O_NOFOLLOW
+ _OPEN_FLAGS = os.O_RDONLY | os.O_CLOEXEC | os.O_NONBLOCK | os.O_NOFOLLOW
+@@ -498,11 +504,19 @@
+     cleanup_identities_bound = True
+     initialization_guard_retained = False
+     error: BaseException | None = None
+-    connection_released = True
++    original = NativeTerminal()
+     try:
+         engine = create_sqlcipher_engine(existing_path, key)
+-        connection = engine.connect()
+-        guard = cast(_GuardedConnection, connection.connection.driver_connection)
++        with original.capture():
++            connection = engine.connect()
++            original.attach(connection)
++        returned_native = connection.connection.driver_connection
++        if isinstance(returned_native, QualifiedSQLCipherConnection) and (
++            original.native is not returned_native
++        ):
++            original.retain_rejected(returned_native)
++            raise RuntimeError("original_qualified_capture_required")
++        guard = cast(_GuardedConnection, returned_native)
+         if _connection_identity(guard) != expected_identity:
+             raise PermissionError("unsafe database path")
+         if fresh is not None:
+@@ -556,38 +570,33 @@
+                     fresh.bind(initialization_connection)
+                 except BaseException:
+                     cleanup_identities_bound = False
+-                    caught.add_note(_CLEANUP_NOTE)
++                    BaseException.add_note(caught, _CLEANUP_NOTE)
+ 
+     if transaction is not None and transaction.is_active:
+         try:
+             transaction.rollback()
+         except BaseException:
+             assert error is not None
+-            error.add_note(_CLEANUP_NOTE)
++            BaseException.add_note(error, _CLEANUP_NOTE)
+ 
+-    if connection is not None:
+-        try:
+-            connection.close()
+-        except BaseException as close_error:
+-            if error is None:
+-                error = close_error
+-            else:
+-                error.add_note(_CLEANUP_NOTE)
+-            connection_released = False
+-            if guard is not None:
+-                try:
+-                    guard.storage_identities()
+-                except PermissionError:
+-                    connection_released = True
+-                except BaseException:
+-                    pass
++    try:
++        original.close_once()
++    except BaseException as close_error:
++        if error is None:
++            error = close_error
++        else:
++            BaseException.add_note(error, _CLEANUP_NOTE)
++    connection_released = original.complete
+ 
+     if initialization_connection is not None:
+-        error, initialization_released = _close_connection(initialization_connection, error)
++        if initialization_connection is original.native:
++            initialization_released = original.complete
++        else:
++            error, initialization_released = _close_connection(initialization_connection, error)
+         if initialization_guard_retained:
+             initialization_released = False
+             assert error is not None
+-            error.add_note(_QUARANTINE_NOTE)
++            BaseException.add_note(error, _QUARANTINE_NOTE)
+         connection_released = connection_released and initialization_released
+ 
+     if engine is not None:
+@@ -597,7 +606,7 @@
+             if error is None:
+                 error = dispose_error
+             else:
+-                error.add_note(_CLEANUP_NOTE)
++                BaseException.add_note(error, _CLEANUP_NOTE)
+ 
+     if fresh is not None:
+         if error is None:
+@@ -608,9 +617,13 @@
+         if error is not None and connection_released and cleanup_identities_bound:
+             fresh.remove(error)
+         elif error is not None and not initialization_guard_retained and not connection_released:
+-            error.add_note("fresh database retained because migration connection close failed")
++            BaseException.add_note(
++                error, "fresh database retained because migration connection close failed"
++            )
+         elif error is not None and not initialization_guard_retained:
+-            error.add_note("fresh database retained because cleanup identities were unavailable")
++            BaseException.add_note(
++                error, "fresh database retained because cleanup identities were unavailable"
++            )
+         error = fresh.close(error)
+ 
+     if error is not None:
+
+--- /dev/null	2026-09-24 01:01:34
++++ tests/integration/storage/test_migration_native_terminal.py	2026-09-24 01:00:15
+@@ -0,0 +1,147 @@
++from __future__ import annotations
++
++from pathlib import Path
++
++import pytest
++from alembic.config import Config
++from tuntun_core.adapters.sqlcipher import connection as connection_module
++from tuntun_core.adapters.sqlcipher import migrations
++from tuntun_core.adapters.sqlcipher.connection import QualifiedSQLCipherConnection
++from tuntun_core.adapters.sqlcipher.engine import create_sqlcipher_engine
++
++KEY = bytes(range(32))
++
++
++class OpaqueMigrationError(RuntimeError):
++    def add_note(self, note: str) -> None:
++        raise AssertionError("cleanup must not invoke the primary's note hook")
++
++
++@pytest.mark.parametrize("body_fails", [False, True])
++def test_migration_never_acknowledges_or_removes_a_live_original(
++    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, body_fails: bool
++) -> None:
++    path = tmp_path.resolve() / "original.db"
++    real_upgrade = migrations.command.upgrade
++    real_close = QualifiedSQLCipherConnection._close_sqlcipher_base
++    originals = []
++    wrappers = []
++    guards = []
++    attempts = []
++    primary = OpaqueMigrationError("synthetic migration failure")
++    cause = ValueError("synthetic migration cause")
++    cleanup = RuntimeError("synthetic original close failure")
++
++    def upgrade(config: Config, revision: str) -> None:
++        wrapper = config.attributes["sqlalchemy_connection"]
++        native = wrapper.connection.driver_connection
++        originals.append(native)
++        wrappers.append(wrapper)
++        guards.append(native._path_guard)
++        real_upgrade(config, revision)
++        if body_fails:
++            raise primary from cause
++
++    def close(native):
++        if originals and native is originals[0]:
++            attempts.append(native)
++            raise cleanup
++        real_close(native)
++
++    monkeypatch.setattr(migrations.command, "upgrade", upgrade)
++    monkeypatch.setattr(QualifiedSQLCipherConnection, "_close_sqlcipher_base", close)
++    try:
++        with pytest.raises(RuntimeError) as caught:
++            migrations.upgrade_encrypted(path, KEY, None)
++        assert caught.value is (primary if body_fails else cleanup)
++        if body_fails:
++            assert caught.value.__cause__ is cause
++        assert wrappers[0].closed  # NullPool swallowed the original native failure.
++        assert originals[0]._path_guard is guards[0]
++        assert not guards[0].reservation.released
++        assert not guards[0]._closed
++        assert path.exists(), "a live original must never lose its database pathname"
++        value = path.stat()
++        assert (value.st_dev, value.st_ino) == (
++            guards[0].main_identity.device,
++            guards[0].main_identity.inode,
++        )
++        state = connection_module._registry_snapshot(path)
++        assert state is not None and state.failed_closes == 1
++        assert attempts and all(item is originals[0] for item in attempts)
++    finally:
++        monkeypatch.setattr(QualifiedSQLCipherConnection, "_close_sqlcipher_base", real_close)
++        # Close only this fixture's exact original, including when RED exposed
++        # premature file removal. Never open a replacement for cleanup evidence.
++        for native in originals:
++            if native._path_guard is not None:
++                native.close()
++    assert connection_module._registry_snapshot(path) is None
++
++
++def test_migration_rejects_an_uncaptured_native_without_closing_unknown_owner(
++    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
++) -> None:
++    path = tmp_path.resolve() / "uncaptured.db"
++    wrappers = []
++    natives = []
++    engines = []
++    close_attempts = []
++    real_close = QualifiedSQLCipherConnection._close_sqlcipher_base
++
++    def preopened_engine(candidate: Path, key: bytes):
++        engine = create_sqlcipher_engine(candidate, key)
++        wrapper = engine.connect()
++        engines.append(engine)
++        wrappers.append(wrapper)
++        natives.append(wrapper.connection.driver_connection)
++        monkeypatch.setattr(engine, "connect", lambda: wrapper)
++        return engine
++
++    def close(native):
++        if natives and native is natives[0]:
++            close_attempts.append(native)
++        real_close(native)
++
++    monkeypatch.setattr(migrations, "create_sqlcipher_engine", preopened_engine)
++    monkeypatch.setattr(QualifiedSQLCipherConnection, "_close_sqlcipher_base", close)
++    try:
++        with pytest.raises(RuntimeError, match="original_qualified_capture_required"):
++            migrations.upgrade_encrypted(path, KEY, None)
++        assert close_attempts == []
++        assert not wrappers[0].closed
++        assert natives[0]._path_guard is not None
++        assert path.exists()
++    finally:
++        # This fixture, unlike the migration, is the actual original opener.
++        for wrapper in wrappers:
++            wrapper.close()
++        for native in natives:
++            if native._path_guard is not None:
++                native.close()
++        for engine in engines:
++            engine.dispose()
++    assert connection_module._registry_snapshot(path) is None
++
++
++def test_successful_migration_releases_its_exact_original(
++    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
++) -> None:
++    path = tmp_path.resolve() / "released.db"
++    real_upgrade = migrations.command.upgrade
++    originals = []
++    guards = []
++
++    def upgrade(config: Config, revision: str) -> None:
++        native = config.attributes["sqlalchemy_connection"].connection.driver_connection
++        originals.append(native)
++        guards.append(native._path_guard)
++        real_upgrade(config, revision)
++
++    monkeypatch.setattr(migrations.command, "upgrade", upgrade)
++    migrations.upgrade_encrypted(path, KEY, None)
++    assert path.exists()
++    assert len(originals) == 1 and originals[0]._path_guard is None
++    assert guards[0].reservation.released and guards[0]._registry_released
++    assert guards[0]._closed
++    assert connection_module._registry_snapshot(path) is None

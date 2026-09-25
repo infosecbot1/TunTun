@@ -1,0 +1,1354 @@
+# Owner profile preparation review
+Base f779ee8; unstaged/new edits. Integration test currently red pending schema repair.
+
+diff --git a/apps/core/src/tuntun_core/services/auth/owner_passkeys.py b/apps/core/src/tuntun_core/services/auth/owner_passkeys.py
+index 3b16c73..5cdef25 100644
+--- a/apps/core/src/tuntun_core/services/auth/owner_passkeys.py
++++ b/apps/core/src/tuntun_core/services/auth/owner_passkeys.py
+@@ -1,21 +1,21 @@
+ from __future__ import annotations
+ 
+ import base64
+ import binascii
+ import hashlib
+ import hmac
+ import json
+ import secrets
+ from collections.abc import Mapping
+ from dataclasses import dataclass, replace
+-from datetime import datetime, timedelta
++from datetime import UTC, datetime, timedelta
+ from typing import Any, Protocol, cast
+ from uuid import UUID, uuid4
+ 
+ from sqlalchemy.exc import IntegrityError
+ from tuntun_contracts.actions import ActionBinding
+ from tuntun_contracts.base import (
+     Commitment,
+     canonical_bytes,
+     canonical_mapping_bytes,
+     parse_contract_json,
+@@ -332,36 +332,54 @@ class ProductionOwnerPasskeyAuthService:
+                     now=now,
+                 )
+             )
+             await uow.commit()
+         return LoopbackProofVerification(principal=principal, next_nonce=next_nonce)
+ 
+     async def require_current_loopback_principal(
+         self,
+         principal: AdminSessionPrincipal,
+     ) -> AdminSessionPrincipal:
+-        now = _aware_now(self._clock)
++        now = _aware_now(self._clock).astimezone(UTC)
+         async with self._uow_factory() as uow:
+-            current = cast(
+-                AdminSessionPrincipal,
+-                await uow.admin_sessions.require_principal_in_uow(principal, now),
+-            )
+-            await uow.run_sync(
+-                lambda tx: _require_webauthn_session_authority(
+-                    tx,
+-                    principal=current,
+-                    relying_party=self._rp,
+-                    now=now,
+-                )
++            context = OwnerRequestContext(principal=principal)
++            current = await self.require_current_in_uow(
++                uow,
++                context,
++                now,
+             )
+             await uow.commit()
+-            return current
++            return current.principal
++
++    async def require_current_in_uow(
++        self,
++        uow: object,
++        context: OwnerRequestContext,
++        now: datetime,
++    ) -> OwnerRequestContext:
++        _require_context(context)
++        now = _require_utc_time(now)
++        current = await cast(Any, uow).admin_sessions.require_principal_in_uow(
++            context.principal,
++            now,
++        )
++        if type(current) is not AdminSessionPrincipal or current != context.principal:
++            raise PermissionError("owner_mutation_authority_mismatch")
++        await cast(Any, uow).run_sync(
++            lambda tx: _require_webauthn_session_authority(
++                tx,
++                principal=current,
++                relying_party=self._rp,
++                now=now,
++            )
++        )
++        return context
+ 
+     async def revoke_loopback_token(self, token: str) -> None:
+         now = _aware_now(self._clock)
+         token_hash = hashlib.sha256(token.encode("ascii")).digest()
+         async with self._uow_factory() as uow:
+             admin_session_id = await uow.run_sync(
+                 lambda tx: _revoke_loopback_proof(tx, token_hash, now)
+             )
+             await uow.admin_sessions.revoke_in_uow(admin_session_id, now)
+             await uow.commit()
+@@ -2210,14 +2228,23 @@ def _aware_now(clock: _Clock) -> datetime:
+     if type(now) is not datetime or now.tzinfo is None:
+         raise RuntimeError("auth clock must return an aware datetime")
+     return now
+ 
+ 
+ def _require_context(context: OwnerRequestContext) -> None:
+     if type(context) is not OwnerRequestContext:
+         raise TypeError("owner request context must be exact")
+ 
+ 
++def _require_utc_time(value: object) -> datetime:
++    if type(value) is not datetime or value.tzinfo is None:
++        raise TypeError("owner authority time must be an aware UTC datetime")
++    offset = value.utcoffset()
++    if offset is None or offset.total_seconds() != 0:
++        raise TypeError("owner authority time must be an aware UTC datetime")
++    return value
++
++
+ __all__ = (
+     "ProductionOwnerPasskeyAuthService",
+     "build_production_owner_auth_ports",
+ )
+diff --git a/tests/integration/storage/test_production_owner_passkeys.py b/tests/integration/storage/test_production_owner_passkeys.py
+index edec123..57590a5 100644
+--- a/tests/integration/storage/test_production_owner_passkeys.py
++++ b/tests/integration/storage/test_production_owner_passkeys.py
+@@ -1,18 +1,18 @@
+ from __future__ import annotations
+ 
+ import asyncio
+ import base64
+ import hashlib
+ import hmac
+ import json
+-from datetime import UTC, datetime, timedelta
++from datetime import UTC, datetime, timedelta, timezone
+ from typing import Any, cast
+ from uuid import UUID
+ 
+ import cbor2
+ import pytest
+ import rfc8785
+ import sqlalchemy as sa
+ from cryptography.hazmat.primitives import hashes
+ from cryptography.hazmat.primitives.asymmetric import ec
+ from tuntun_contracts.actions import ActionBinding
+@@ -423,20 +423,240 @@ def _seed_admin_session(engine: sa.Engine, principal: AdminSessionPrincipal) ->
+                 principal.profile_version,
+                 principal.session_version,
+                 principal.access_mode,
+                 now_text,
+                 utc_storage(principal.idle_expires_at),
+                 utc_storage(principal.absolute_expires_at),
+             ),
+         )
+ 
+ 
++def _seed_webauthn_session_authority(
++    engine: sa.Engine,
++    principal: AdminSessionPrincipal,
++) -> None:
++    with engine.begin() as connection:
++        connection.exec_driver_sql(
++            "INSERT INTO webauthn_session_authorities "
++            "(admin_session_id,credential_id,credential_version,created_at) VALUES (?,?,1,?)",
++            (str(principal.admin_session_id), str(_uuid(9403)), utc_storage(_NOW)),
++        )
++
++
++async def test_owner_mutation_authority_uses_caller_uow_and_leaves_rollback_available(
++    migrated_database: Any,
++) -> None:
++    private_key = ec.generate_private_key(ec.SECP256R1())
++    household_id, subject_id = _seed_owner_and_passkey(
++        migrated_database.engine,
++        private_key,
++    )
++    principal = _principal(household_id, subject_id)
++    context = OwnerRequestContext(principal=principal)
++    _seed_admin_session(migrated_database.engine, principal)
++    _seed_webauthn_session_authority(migrated_database.engine, principal)
++    factory = AsyncUnitOfWorkFactory(
++        migrated_database.engine,
++        owner_auth_repository_facades(),
++    )
++    service = _owner_service(factory, None)
++    try:
++        async with factory() as uow:
++            current = await service.require_current_in_uow(uow, context, _NOW)
++            await uow.run_sync(
++                lambda tx: (
++                    tx.exec_driver_sql(
++                        "UPDATE admin_sessions SET revoked_at=? WHERE id=?",
++                        (utc_storage(_NOW), str(principal.admin_session_id)),
++                    ).rowcount
++                )
++            )
++            await uow.rollback()
++
++        assert current is context
++        with migrated_database.engine.connect() as connection:
++            assert (
++                connection.exec_driver_sql(
++                    "SELECT revoked_at FROM admin_sessions WHERE id=?",
++                    (str(principal.admin_session_id),),
++                ).scalar_one()
++                is None
++            )
++    finally:
++        await factory.aclose()
++
++
++@pytest.mark.parametrize(
++    "mutation",
++    (
++        "owner_epoch",
++        "profile_epoch",
++        "session_epoch",
++        "credential_revoked",
++        "credential_rp",
++        "credential_origin",
++    ),
++)
++async def test_owner_mutation_authority_fails_closed_when_backing_authority_is_stale(
++    migrated_database: Any,
++    mutation: str,
++) -> None:
++    private_key = ec.generate_private_key(ec.SECP256R1())
++    household_id, subject_id = _seed_owner_and_passkey(
++        migrated_database.engine,
++        private_key,
++    )
++    principal = _principal(household_id, subject_id)
++    context = OwnerRequestContext(principal=principal)
++    _seed_admin_session(migrated_database.engine, principal)
++    _seed_webauthn_session_authority(migrated_database.engine, principal)
++    statements = {
++        "owner_epoch": (
++            "UPDATE current_owner_authority SET owner_generation=2 WHERE household_id=?",
++            (str(household_id),),
++        ),
++        "profile_epoch": (
++            "UPDATE subjects SET version=2 WHERE id=?",
++            (str(subject_id),),
++        ),
++        "session_epoch": (
++            "UPDATE admin_sessions SET session_version=2 WHERE id=?",
++            (str(principal.admin_session_id),),
++        ),
++        "credential_revoked": (
++            "UPDATE webauthn_credentials SET revoked_at=? WHERE id=?",
++            (utc_storage(_NOW), str(_uuid(9403))),
++        ),
++        "credential_rp": (
++            "UPDATE webauthn_credentials SET rp_id=? WHERE id=?",
++            (_CHANGED_RP_ID, str(_uuid(9403))),
++        ),
++        "credential_origin": (
++            "UPDATE webauthn_credentials SET origin=? WHERE id=?",
++            (_CHANGED_ORIGIN, str(_uuid(9403))),
++        ),
++    }
++    with migrated_database.engine.begin() as connection:
++        statement, parameters = statements[mutation]
++        connection.exec_driver_sql(statement, parameters)
++    factory = AsyncUnitOfWorkFactory(
++        migrated_database.engine,
++        owner_auth_repository_facades(),
++    )
++    service = _owner_service(factory, None)
++    try:
++        async with factory() as uow:
++            with pytest.raises(PermissionError):
++                await service.require_current_in_uow(uow, context, _NOW)
++            await uow.rollback()
++    finally:
++        await factory.aclose()
++
++
++async def test_owner_mutation_authority_rejects_context_substitution(
++    migrated_database: Any,
++) -> None:
++    private_key = ec.generate_private_key(ec.SECP256R1())
++    household_id, subject_id = _seed_owner_and_passkey(
++        migrated_database.engine,
++        private_key,
++    )
++    principal = _principal(household_id, subject_id)
++    _seed_admin_session(migrated_database.engine, principal)
++    _seed_webauthn_session_authority(migrated_database.engine, principal)
++    substituted = cast(
++        AdminSessionPrincipal,
++        principal.model_copy(update={"admin_session_id": _uuid(9499)}),
++    )
++    factory = AsyncUnitOfWorkFactory(
++        migrated_database.engine,
++        owner_auth_repository_facades(),
++    )
++    service = _owner_service(factory, None)
++    try:
++        async with factory() as uow:
++            with pytest.raises(PermissionError):
++                await service.require_current_in_uow(
++                    uow,
++                    OwnerRequestContext(principal=substituted),
++                    _NOW,
++                )
++            await uow.rollback()
++    finally:
++        await factory.aclose()
++
++
++class _OwnerRequestContextSubclass(OwnerRequestContext):
++    pass
++
++
++@pytest.mark.parametrize(
++    "now",
++    (
++        datetime(2026, 9, 5, 12, 0),
++        datetime(2026, 9, 5, 20, 0, tzinfo=timezone(timedelta(hours=8))),
++    ),
++)
++async def test_owner_mutation_authority_requires_exact_context_and_utc_time(
++    now: datetime,
++) -> None:
++    service = _owner_service(cast(Any, lambda: None), None)
++    principal = _principal(_uuid(9401), _uuid(9402))
++    with pytest.raises(TypeError, match="owner request context must be exact"):
++        await service.require_current_in_uow(
++            object(),
++            _OwnerRequestContextSubclass(principal=principal),
++            _NOW,
++        )
++    with pytest.raises(TypeError, match="owner authority time must be an aware UTC datetime"):
++        await service.require_current_in_uow(
++            object(),
++            OwnerRequestContext(principal=principal),
++            now,
++        )
++
++
++class _SubstitutingAdminSessions:
++    def __init__(self, current: AdminSessionPrincipal) -> None:
++        self.current = current
++
++    async def require_principal_in_uow(
++        self,
++        principal: AdminSessionPrincipal,
++        now: datetime,
++    ) -> AdminSessionPrincipal:
++        return self.current
++
++
++class _SubstitutingUow:
++    def __init__(self, current: AdminSessionPrincipal) -> None:
++        self.admin_sessions = _SubstitutingAdminSessions(current)
++
++    async def run_sync(self, operation: object) -> None:
++        raise AssertionError("credential authority must not run after principal substitution")
++
++
++async def test_owner_mutation_authority_rejects_repository_current_substitution() -> None:
++    service = _owner_service(cast(Any, lambda: None), None)
++    principal = _principal(_uuid(9401), _uuid(9402))
++    substituted = cast(
++        AdminSessionPrincipal,
++        principal.model_copy(update={"session_version": 2}),
++    )
++    with pytest.raises(PermissionError, match="owner_mutation_authority_mismatch"):
++        await service.require_current_in_uow(
++            _SubstitutingUow(substituted),
++            OwnerRequestContext(principal=principal),
++            _NOW,
++        )
++
++
+ async def test_subject_revocation_closes_webauthn_credentials_challenges_and_proofs(
+     migrated_database: Any,
+ ) -> None:
+     private_key = ec.generate_private_key(ec.SECP256R1())
+     household_id, subject_id = _seed_owner_and_passkey(
+         migrated_database.engine,
+         private_key,
+     )
+     principal = _principal(household_id, subject_id)
+     grant_id = _uuid(9691)
+
+diff --git a/apps/core/src/tuntun_core/api/profile_action_mapper.py b/apps/core/src/tuntun_core/api/profile_action_mapper.py
+new file mode 100644
+index 0000000..c02f59e
+--- /dev/null
++++ b/apps/core/src/tuntun_core/api/profile_action_mapper.py
+@@ -0,0 +1,274 @@
++from __future__ import annotations
++
++import hmac
++from datetime import datetime, timedelta
++from typing import Annotated, Literal, Protocol, cast
++from uuid import UUID
++
++from pydantic import Field, ValidationError, field_validator
++from tuntun_contracts.actions import ProfileActionDraft
++from tuntun_contracts.base import Commitment, ContractModel, canonical_mapping_bytes
++from tuntun_contracts.memory import ProposalContext
++from tuntun_contracts.policy import AdminSessionPrincipal
++from tuntun_core.api.mutations import MappedOwnerMutation
++from tuntun_core.api.owner_auth import OwnerRequestContext
++from tuntun_core.domain.profile import Profile
++from tuntun_core.services.actions.parameter_binding import ActionResourceScopeBuilder
++from tuntun_core.services.actions.provenance import ActionProposalProvenance
++from tuntun_core.services.data_lifecycle.export import (
++    profile_delete_parameters,
++    profile_export_parameters,
++)
++from tuntun_core.services.transactions.protocols import AsyncUnitOfWorkProtocol
++
++
++class _ProfileIntent(ContractModel):
++    profile_id: UUID
++    exact_label: Annotated[str, Field(min_length=1, max_length=128)]
++
++    @field_validator("exact_label")
++    @classmethod
++    def usable_label(cls, value: str) -> str:
++        if any(ord(char) < 32 or 127 <= ord(char) <= 159 for char in value):
++            raise ValueError("profile confirmation label is invalid")
++        try:
++            value.encode("utf-8")
++        except UnicodeEncodeError:
++            raise ValueError("profile confirmation label is invalid") from None
++        return value
++
++
++class ProfileExportIntent(_ProfileIntent):
++    action_name: Literal["profile.export"] = "profile.export"
++    format: Literal["ttbk"] = "ttbk"
++    scope: Literal["whole_profile"] = "whole_profile"
++
++
++class ProfileDeleteIntent(_ProfileIntent):
++    action_name: Literal["profile.delete"] = "profile.delete"
++
++
++type ProfileLifecycleIntent = ProfileExportIntent | ProfileDeleteIntent
++
++
++class _Authority(Protocol):
++    async def require_current_in_uow(
++        self, uow: object, context: OwnerRequestContext, now: datetime
++    ) -> OwnerRequestContext: ...
++
++
++class _ProfileCrypto(Protocol):
++    def open_display_label(
++        self,
++        household_id: UUID,
++        subject_id: UUID,
++        profile_version: int,
++        encrypted_display_label: bytes,
++    ) -> str: ...
++
++
++class _Commitments(Protocol):
++    def commit_private(self, purpose: str, payload: bytes) -> Commitment: ...
++
++
++class _Sources(Protocol):
++    async def issue_in_uow(
++        self,
++        uow: AsyncUnitOfWorkProtocol,
++        context: ProposalContext,
++        *,
++        origin: Literal["admin", "local"],
++    ) -> UUID: ...
++
++
++class _Profiles(Protocol):
++    async def get_scoped(self, household_id: UUID, subject_id: UUID) -> Profile: ...
++
++
++class _ProfileUow(AsyncUnitOfWorkProtocol, Protocol):
++    profiles: _Profiles
++
++
++class _Clock(Protocol):
++    def now(self) -> datetime: ...
++
++
++class _Ids(Protocol):
++    def uuid4(self) -> UUID: ...
++
++
++class ProfileLifecycleActionMapper:
++    """Server-authoritative profile intents for the existing owner coordinator.
++
++    The actor is the current owner; the draft subject is the selected profile.
++    Label confirmation is committed in the prepared intent, while the frozen
++    action binds the server-loaded target version through the canonical builder.
++    All reads and source auditing use the caller's transaction.
++    """
++
++    def __init__(
++        self,
++        *,
++        authority: _Authority,
++        profile_crypto: _ProfileCrypto,
++        commitments: _Commitments,
++        provenance: ActionProposalProvenance,
++        sources: _Sources,
++        clock: _Clock,
++        ids: _Ids,
++    ) -> None:
++        self._authority = authority
++        self._crypto = profile_crypto
++        self._commitments = commitments
++        self._provenance = provenance
++        self._sources = sources
++        self._clock = clock
++        self._ids = ids
++        self._scopes = ActionResourceScopeBuilder()
++
++    def intent_commitment(
++        self,
++        context: OwnerRequestContext,
++        idempotency_key: UUID,
++        intent: object,
++    ) -> Commitment:
++        closed = _require_intent(intent)
++        _require_context(context, idempotency_key)
++        return self._commitments.commit_private(
++            "owner.profile-lifecycle.intent.v1",
++            canonical_mapping_bytes(
++                {
++                    "principal": context.principal.model_dump(mode="json"),
++                    "lan_origin_generation": context.lan_origin_generation,
++                    "idempotency_key": idempotency_key,
++                    "intent": closed.model_dump(mode="json"),
++                }
++            ),
++        )
++
++    async def map_in_uow(
++        self,
++        uow: object,
++        context: OwnerRequestContext,
++        intent: object,
++        idempotency_key: UUID,
++    ) -> MappedOwnerMutation:
++        closed = _require_intent(intent)
++        commitment = self.intent_commitment(context, idempotency_key, closed)
++        now = self._clock.now()
++        if type(now) is not datetime or now.utcoffset() != timedelta(0):
++            raise PermissionError("owner_mutation_clock_invalid")
++        current = await self._authority.require_current_in_uow(uow, context, now)
++        if type(current) is not OwnerRequestContext or current != context:
++            raise PermissionError("owner_mutation_authority_mismatch")
++        principal = context.principal
++        if (
++            not principal.authenticated_at
++            <= now
++            < min(principal.idle_expires_at, principal.absolute_expires_at)
++        ):
++            raise PermissionError("owner_mutation_session_expired")
++        transaction = cast(_ProfileUow, uow)
++        try:
++            profile = await transaction.profiles.get_scoped(
++                principal.household_id, closed.profile_id
++            )
++            if type(profile) is not Profile:
++                raise ValueError("invalid profile projection")
++            profile = Profile.model_validate(profile.model_dump(mode="python"))
++        except (KeyError, TypeError, ValueError):
++            raise PermissionError("profile_mutation_target_unavailable") from None
++        if (
++            profile.id != closed.profile_id
++            or profile.household_id != principal.household_id
++            or not profile.active
++            or profile.revoked_at is not None
++        ):
++            raise PermissionError("profile_mutation_target_unavailable")
++        try:
++            label = self._crypto.open_display_label(
++                profile.household_id,
++                profile.id,
++                profile.version,
++                profile.encrypted_display_label,
++            )
++            label = _ProfileIntent(profile_id=profile.id, exact_label=label).exact_label
++        except (PermissionError, TypeError, ValueError):
++            raise PermissionError("profile_mutation_target_unavailable") from None
++        if not hmac.compare_digest(label.encode("utf-8"), closed.exact_label.encode("utf-8")):
++            raise PermissionError("profile_confirmation_label_mismatch")
++        parameters = (
++            profile_export_parameters
++            if type(closed) is ProfileExportIntent
++            else profile_delete_parameters
++        )(profile_id=profile.id, expected_version=profile.version)
++        draft = ProfileActionDraft(
++            proposal_id=self._ids.uuid4(),
++            schema_version="1.0",
++            action_name=closed.action_name,
++            resource_type="profile",
++            resource_id=profile.id,
++            subject_id=profile.id,
++            expected_version=profile.version,
++            parameters_commitment=self._commitments.commit_private(
++                "action.parameters",
++                canonical_mapping_bytes(parameters),
++            ),
++            uncertainty_micros=0,
++            expires_at=min(
++                now + timedelta(minutes=5), principal.idle_expires_at, principal.absolute_expires_at
++            ),
++            idempotency_key=idempotency_key,
++        )
++        proposal_context = ProposalContext(
++            household_id=principal.household_id,
++            subject_id=principal.subject_id,
++            actor_subject_id=principal.subject_id,
++            session_id=principal.admin_session_id,
++            turn_id=self._ids.uuid4(),
++        )
++        source_id = await self._sources.issue_in_uow(transaction, proposal_context, origin="admin")
++        self._provenance.attach_local(
++            draft, proposal_context, source_receipt_id=source_id, origin="admin"
++        )
++        display = (
++            f"Export {label}. Exported copies cannot be remotely revoked."
++            if type(closed) is ProfileExportIntent
++            else f"Delete {label} and its managed data."
++        )
++        return MappedOwnerMutation(
++            draft=draft,
++            context=proposal_context,
++            resource_scope=self._scopes.build(draft),
++            intent_commitment=commitment,
++            display_text=display,
++        )
++
++
++def _require_intent(intent: object) -> ProfileLifecycleIntent:
++    if type(intent) not in {ProfileExportIntent, ProfileDeleteIntent}:
++        raise PermissionError("profile_mutation_intent_invalid")
++    typed = cast(ProfileLifecycleIntent, intent)
++    try:
++        closed = type(typed).model_validate(typed.model_dump(mode="python", warnings=False))
++    except (TypeError, ValueError):
++        raise PermissionError("profile_mutation_intent_invalid") from None
++    if closed != typed or set(vars(typed)) != set(type(typed).model_fields):
++        raise PermissionError("profile_mutation_intent_invalid")
++    return closed
++
++
++def _require_context(context: OwnerRequestContext, idempotency_key: UUID) -> None:
++    if type(context) is not OwnerRequestContext or type(idempotency_key) is not UUID:
++        raise PermissionError("owner_request_context_required")
++    if (
++        type(context.principal) is not AdminSessionPrincipal
++        or context.lan_origin_generation is not None
++    ):
++        raise PermissionError("owner_request_context_required")
++    try:
++        current = AdminSessionPrincipal.model_validate(context.principal.model_dump(mode="python"))
++    except ValidationError:
++        raise PermissionError("owner_request_context_required") from None
++    if current != context.principal or current.access_mode != "loopback":
++        raise PermissionError("owner_request_context_required")
+
+diff --git a/apps/core/src/tuntun_core/bootstrap/owner_mutations.py b/apps/core/src/tuntun_core/bootstrap/owner_mutations.py
+new file mode 100644
+index 0000000..1bd2f61
+--- /dev/null
++++ b/apps/core/src/tuntun_core/bootstrap/owner_mutations.py
+@@ -0,0 +1,122 @@
++from __future__ import annotations
++
++from dataclasses import dataclass
++from datetime import datetime
++from typing import Any, cast
++from uuid import UUID
++
++from tuntun_contracts.ports import ClockPort
++from tuntun_core.adapters.sqlcipher.async_unit_of_work import AsyncUnitOfWorkFactory
++from tuntun_core.adapters.sqlcipher.prepared_display_crypto import PreparedMutationDisplayCipher
++from tuntun_core.adapters.sqlcipher.profile_crypto import ProfileCrypto
++from tuntun_core.api.mutations import MutationCoordinator
++from tuntun_core.api.owner_auth import OwnerAuthPorts, OwnerRequestContext
++from tuntun_core.api.profile_action_mapper import ProfileLifecycleActionMapper
++from tuntun_core.bootstrap.action_memory import (
++    ActionMemoryRuntime,
++    UuidFactory,
++    require_lifecycle_external_action_provider_ready,
++)
++from tuntun_core.services.actions.executor import ActionMutationCoordinatorPort
++from tuntun_core.services.auth.local import LocalAuthenticationService
++from tuntun_core.services.auth.owner_passkeys import (
++    ProductionOwnerPasskeyAuthService,
++    build_production_owner_auth_ports,
++)
++from tuntun_core.services.auth.webauthn import WebAuthnRelyingParty
++from tuntun_core.services.identity.runtime import Task1IdentityKeyBundle
++from tuntun_core.services.transactions.mutation_scope import AtomicMutationScope
++
++
++@dataclass(frozen=True, slots=True)
++class OwnerProfileMutationRuntime:
++    auth: OwnerAuthPorts
++    mutations: MutationCoordinator
++
++
++class _HouseholdOwnerAuthority:
++    def __init__(self, household_id: UUID, service: ProductionOwnerPasskeyAuthService) -> None:
++        self._household_id = household_id
++        self._service = service
++
++    async def require_current_in_uow(
++        self,
++        uow: object,
++        context: OwnerRequestContext,
++        now: datetime,
++    ) -> OwnerRequestContext:
++        if type(context) is not OwnerRequestContext or (
++            context.principal.household_id != self._household_id
++        ):
++            raise PermissionError("owner_mutation_household_mismatch")
++        return await self._service.require_current_in_uow(uow, context, now)
++
++
++def build_owner_profile_mutation_runtime(
++    *,
++    household_id: UUID,
++    async_uow_factory: AsyncUnitOfWorkFactory,
++    clock: ClockPort,
++    keys: Task1IdentityKeyBundle,
++    action_memory: ActionMemoryRuntime,
++    authentication: LocalAuthenticationService,
++    relying_party: WebAuthnRelyingParty,
++) -> OwnerProfileMutationRuntime:
++    """Compose the existing authenticated action path; never accept an AuthContext.
++
++    The caller supplies the already-installed action/lifecycle and identity runtime.
++    This builder performs no provider, Keychain, listener, or hardware operations.
++    Auth ports and mutation revalidation share one production WebAuthn service;
++    issued grants use the same key material as the identity/action runtime.
++    """
++    if (
++        type(household_id) is not UUID
++        or type(async_uow_factory) is not AsyncUnitOfWorkFactory
++        or type(keys) is not Task1IdentityKeyBundle
++        or type(action_memory) is not ActionMemoryRuntime
++        or type(authentication) is not LocalAuthenticationService
++        or type(relying_party) is not WebAuthnRelyingParty
++    ):
++        raise TypeError("owner profile composition is incomplete")
++    require_lifecycle_external_action_provider_ready(action_memory.action_provider_registry)
++    ports = build_production_owner_auth_ports(
++        uow_factory=async_uow_factory,
++        clock=clock,
++        relying_party=relying_party,
++        local_authentication=authentication,
++        binding_root=keys.action_parameters.root_key,
++        binding_key_id=keys.action_parameters.key_id,
++    )
++    if (
++        type(ports) is not OwnerAuthPorts
++        or type(ports.sessions) is not ProductionOwnerPasskeyAuthService
++    ):
++        raise TypeError("owner profile composition authority is incomplete")
++    authority = _HouseholdOwnerAuthority(household_id, ports.sessions)
++    ids = UuidFactory()
++    mapper = ProfileLifecycleActionMapper(
++        authority=authority,
++        profile_crypto=ProfileCrypto(keys.profile.root_key, key_id=keys.profile.key_id),
++        commitments=action_memory.action_parameter_commitments,
++        provenance=action_memory.action_provenance,
++        sources=action_memory.local_action_sources,
++        clock=clock,
++        ids=ids,
++    )
++    coordinator = MutationCoordinator(
++        # The SQLCipher factory has registered the concrete repositories for these
++        # narrower structural UoW protocols in the existing identity/action builders.
++        proposals=cast(Any, action_memory.action_proposals),
++        prepared_display=PreparedMutationDisplayCipher(
++            keys.profile.root_key,
++            source_key_id=keys.profile.key_id,
++            household_id=household_id,
++        ),
++        mapper=mapper,
++        authority=authority,
++        clock=clock,
++        ids=ids,
++        uow_factory=cast(Any, AtomicMutationScope(async_uow_factory)),
++        actions=cast(ActionMutationCoordinatorPort, action_memory.action_mutations),
++    )
++    return OwnerProfileMutationRuntime(auth=ports, mutations=coordinator)
+
+diff --git a/tests/unit/api/test_profile_action_mapper.py b/tests/unit/api/test_profile_action_mapper.py
+new file mode 100644
+index 0000000..0c80699
+--- /dev/null
++++ b/tests/unit/api/test_profile_action_mapper.py
+@@ -0,0 +1,308 @@
++from __future__ import annotations
++
++from dataclasses import replace
++from datetime import UTC, datetime, timedelta
++from types import SimpleNamespace
++from uuid import UUID, uuid4
++
++import pytest
++from pydantic import ValidationError
++from tuntun_contracts.base import canonical_mapping_bytes
++from tuntun_contracts.policy import AdminSessionPrincipal
++from tuntun_core.adapters.sqlcipher.profile_crypto import ProfileCrypto
++from tuntun_core.api.owner_auth import OwnerRequestContext
++from tuntun_core.api.profile_action_mapper import (
++    ProfileDeleteIntent,
++    ProfileExportIntent,
++    ProfileLifecycleActionMapper,
++)
++from tuntun_core.domain.profile import Profile, ProfileClass
++from tuntun_core.services.actions.parameter_binding import (
++    ActionParameterBindingVerifier,
++    ActionResourceScopeBuilder,
++)
++from tuntun_core.services.actions.provenance import ActionProposalProvenance
++from tuntun_core.services.actions.validator import ActionValidator
++from tuntun_core.services.data_lifecycle.export import (
++    LifecycleActionCommandMapper,
++    profile_delete_parameters,
++    profile_export_parameters,
++)
++from tuntun_core.services.identity.runtime import PrivateCommitmentService, Task1IdentityKeyMaterial
++from tuntun_core.services.policy.action_registry import ActionRegistry
++
++NOW = datetime(2026, 9, 20, 12, tzinfo=UTC)
++ROOT = bytes(range(32))
++KEY_ID = "owner-profile-parameters-v1"
++LABEL = "अनन्या 🪷"
++
++
++class Clock:
++    def now(self) -> datetime:
++        return NOW
++
++
++class Ids:
++    def uuid4(self) -> UUID:
++        return uuid4()
++
++
++class Authority:
++    def __init__(self) -> None:
++        self.calls = 0
++        self.reject = False
++
++    async def require_current_in_uow(self, uow, context, now):
++        self.calls += 1
++        assert now == NOW
++        if self.reject:
++            raise PermissionError("current_owner_authority_required")
++        return context
++
++
++class Profiles:
++    def __init__(self, profile: Profile) -> None:
++        self.profile = profile
++        self.calls = 0
++
++    async def get_scoped(self, household_id, profile_id):
++        self.calls += 1
++        return self.profile
++
++
++class ObservedProfileCrypto(ProfileCrypto):
++    def __init__(self):
++        super().__init__(ROOT)
++        self.opens = 0
++
++    def open_display_label(self, *args, **kwargs):
++        self.opens += 1
++        return super().open_display_label(*args, **kwargs)
++
++
++class Sources:
++    def __init__(self) -> None:
++        self.calls = []
++
++    async def issue_in_uow(self, uow, context, *, origin):
++        self.calls.append((uow, context, origin))
++        return uuid4()
++
++
++@pytest.fixture
++def fixture():
++    principal = AdminSessionPrincipal(
++        admin_session_id=uuid4(),
++        household_id=uuid4(),
++        subject_id=uuid4(),
++        owner_generation=2,
++        profile_version=3,
++        session_version=4,
++        access_mode="loopback",
++        authenticated_at=NOW - timedelta(minutes=1),
++        idle_expires_at=NOW + timedelta(minutes=15),
++        absolute_expires_at=NOW + timedelta(hours=1),
++    )
++    context = OwnerRequestContext(principal=principal)
++    crypto = ObservedProfileCrypto()
++    target_id = uuid4()
++    profile = Profile(
++        id=target_id,
++        household_id=principal.household_id,
++        guardian_id=None,
++        guardian_generation=0,
++        profile_class=ProfileClass.ADULT,
++        encrypted_display_label=crypto.seal_display_label(
++            principal.household_id, target_id, 7, LABEL
++        ),
++        active=True,
++        authority_generation=1,
++        version=7,
++        next_reenrollment_reminder_at=None,
++        created_at=NOW,
++        updated_at=NOW,
++    )
++    profiles = Profiles(profile)
++    authority, sources = Authority(), Sources()
++    commitments = PrivateCommitmentService(Task1IdentityKeyMaterial(ROOT, KEY_ID))
++    provenance = ActionProposalProvenance(ROOT, key_id=KEY_ID)
++    mapper = ProfileLifecycleActionMapper(
++        authority=authority,
++        profile_crypto=crypto,
++        commitments=commitments,
++        provenance=provenance,
++        sources=sources,
++        clock=Clock(),
++        ids=Ids(),
++    )
++    return SimpleNamespace(
++        mapper=mapper,
++        context=context,
++        profiles=profiles,
++        authority=authority,
++        sources=sources,
++        provenance=provenance,
++        commitments=commitments,
++        uow=SimpleNamespace(profiles=profiles),
++        idempotency_key=uuid4(),
++        crypto=crypto,
++    )
++
++
++@pytest.mark.asyncio
++@pytest.mark.parametrize("intent_type", [ProfileExportIntent, ProfileDeleteIntent])
++async def test_maps_target_separately_from_owner_with_canonical_binding(fixture, intent_type):
++    f = fixture
++    intent = intent_type(profile_id=f.profiles.profile.id, exact_label=LABEL)
++    mapped = await f.mapper.map_in_uow(f.uow, f.context, intent, f.idempotency_key)
++    draft = mapped.draft
++    assert draft.subject_id == f.profiles.profile.id != f.context.principal.subject_id
++    assert draft.expected_version == 7
++    assert draft.resource_id == f.profiles.profile.id
++    assert (
++        mapped.context.subject_id
++        == mapped.context.actor_subject_id
++        == f.context.principal.subject_id
++    )
++    assert mapped.context.session_id == f.context.principal.admin_session_id
++    assert draft.expires_at == NOW + timedelta(minutes=5)
++    assert draft.idempotency_key == f.idempotency_key
++    parameters = (
++        profile_export_parameters
++        if intent_type is ProfileExportIntent
++        else profile_delete_parameters
++    )(
++        profile_id=f.profiles.profile.id,
++        expected_version=7,
++    )
++    assert draft.parameters_commitment == f.commitments.commit_private(
++        "action.parameters", canonical_mapping_bytes(parameters)
++    )
++    assert mapped.intent_commitment == f.mapper.intent_commitment(
++        f.context, f.idempotency_key, intent
++    )
++    assert LABEL in mapped.display_text
++    assert len(mapped.display_text) <= 256
++    assert f.authority.calls >= 1
++    assert f.sources.calls == [(f.uow, mapped.context, "admin")]
++    assert f.provenance.require_exact_draft(draft, mapped.context).origin == "admin"
++    validated = ActionValidator(
++        ActionRegistry.default(), ActionResourceScopeBuilder(), Clock()
++    ).validate(draft, mapped.context)
++    assert validated.required_assurance == "passkey_verified"
++    command = LifecycleActionCommandMapper(
++        ActionParameterBindingVerifier(ROOT, key_id=KEY_ID)
++    ).lifecycle(draft, validated.binding)
++    assert command.profile_id == f.profiles.profile.id
++
++
++@pytest.mark.asyncio
++@pytest.mark.parametrize("change", ["id", "household_id", "active", "revoked_at", "version"])
++async def test_rejects_wrong_or_inactive_target_before_label_decryption(fixture, change):
++    f = fixture
++    intent = ProfileDeleteIntent(profile_id=f.profiles.profile.id, exact_label=LABEL)
++    value = {
++        "id": uuid4(),
++        "household_id": uuid4(),
++        "active": False,
++        "revoked_at": NOW,
++        "version": True,
++    }[change]
++    f.profiles.profile = f.profiles.profile.model_copy(update={change: value})
++    with pytest.raises(PermissionError):
++        await f.mapper.map_in_uow(f.uow, f.context, intent, f.idempotency_key)
++    assert not f.sources.calls
++    assert f.crypto.opens == 0
++
++
++@pytest.mark.asyncio
++async def test_owner_revalidation_precedes_target_read(fixture):
++    f = fixture
++    f.authority.reject = True
++    with pytest.raises(PermissionError, match="current_owner_authority_required"):
++        await f.mapper.map_in_uow(
++            f.uow,
++            f.context,
++            ProfileDeleteIntent(profile_id=f.profiles.profile.id, exact_label=LABEL),
++            f.idempotency_key,
++        )
++    assert f.profiles.calls == 0
++    assert not f.sources.calls
++    assert f.crypto.opens == 0
++
++
++@pytest.mark.asyncio
++@pytest.mark.parametrize("label", ["Ananya", LABEL + " ", LABEL.lower() + "x"])
++async def test_exact_label_does_not_normalize_or_echo_input(fixture, label):
++    f = fixture
++    with pytest.raises(PermissionError, match="^profile_confirmation_label_mismatch$"):
++        await f.mapper.map_in_uow(
++            f.uow,
++            f.context,
++            ProfileDeleteIntent(profile_id=f.profiles.profile.id, exact_label=label),
++            f.idempotency_key,
++        )
++    assert not f.sources.calls
++
++
++@pytest.mark.asyncio
++@pytest.mark.parametrize(
++    "field,value",
++    [
++        ("expected_version", 7),
++        ("action_name", "profile.revoke"),
++        ("exact_label", ""),
++        ("profile_id", "bad"),
++    ],
++)
++async def test_factory_bypassed_intent_is_rejected_before_authority_or_reads(fixture, field, value):
++    f = fixture
++    forged = ProfileDeleteIntent(profile_id=f.profiles.profile.id, exact_label=LABEL).model_copy(
++        update={field: value}
++    )
++    with pytest.raises((PermissionError, ValueError)):
++        await f.mapper.map_in_uow(f.uow, f.context, forged, f.idempotency_key)
++    assert f.profiles.calls == f.authority.calls == 0
++
++
++@pytest.mark.parametrize("label", ["", "a" * 129, "a\n", "a\x7f", "\ud800"])
++def test_closed_intents_reject_unusable_labels(label):
++    with pytest.raises((ValidationError, ValueError)):
++        ProfileDeleteIntent(profile_id=uuid4(), exact_label=label)
++
++
++def test_intent_commitment_binds_every_owner_epoch_and_desired_field(fixture):
++    f = fixture
++    intent = ProfileDeleteIntent(profile_id=f.profiles.profile.id, exact_label=LABEL)
++    original = f.mapper.intent_commitment(f.context, f.idempotency_key, intent)
++    for field in AdminSessionPrincipal.model_fields:
++        value = getattr(f.context.principal, field)
++        if field == "access_mode":
++            continue
++        changed = (
++            uuid4()
++            if type(value) is UUID
++            else value + 1
++            if type(value) is int
++            else value + timedelta(seconds=1)
++        )
++        context = replace(
++            f.context, principal=f.context.principal.model_copy(update={field: changed})
++        )
++        assert f.mapper.intent_commitment(context, f.idempotency_key, intent) != original
++    assert f.mapper.intent_commitment(f.context, uuid4(), intent) != original
++    assert (
++        f.mapper.intent_commitment(
++            f.context,
++            f.idempotency_key,
++            ProfileExportIntent(profile_id=intent.profile_id, exact_label=LABEL),
++        )
++        != original
++    )
++    for field, value in (("profile_id", uuid4()), ("exact_label", "changed")):
++        assert (
++            f.mapper.intent_commitment(
++                f.context, f.idempotency_key, intent.model_copy(update={field: value})
++            )
++            != original
++        )
+
+diff --git a/tests/unit/api/test_owner_profile_composition.py b/tests/unit/api/test_owner_profile_composition.py
+new file mode 100644
+index 0000000..74b5454
+--- /dev/null
++++ b/tests/unit/api/test_owner_profile_composition.py
+@@ -0,0 +1,34 @@
++from __future__ import annotations
++
++from types import SimpleNamespace
++from uuid import uuid4
++
++import pytest
++from tuntun_core.bootstrap.owner_mutations import build_owner_profile_mutation_runtime
++
++
++@pytest.mark.parametrize("bad_household", [None, "household", 1])
++def test_owner_profile_composition_requires_exact_household(bad_household):
++    with pytest.raises(TypeError, match="owner profile composition"):
++        build_owner_profile_mutation_runtime(
++            household_id=bad_household,
++            async_uow_factory=SimpleNamespace(),
++            clock=SimpleNamespace(),
++            keys=SimpleNamespace(),
++            action_memory=SimpleNamespace(),
++            authentication=SimpleNamespace(),
++            relying_party=SimpleNamespace(),
++        )
++
++
++def test_owner_profile_composition_rejects_incomplete_runtime():
++    with pytest.raises(TypeError, match="owner profile composition"):
++        build_owner_profile_mutation_runtime(
++            household_id=uuid4(),
++            async_uow_factory=SimpleNamespace(),
++            clock=SimpleNamespace(),
++            keys=SimpleNamespace(),
++            action_memory=SimpleNamespace(),
++            authentication=SimpleNamespace(),
++            relying_party=SimpleNamespace(),
++        )
+
+diff --git a/tests/integration/storage/test_owner_profile_mutations.py b/tests/integration/storage/test_owner_profile_mutations.py
+new file mode 100644
+index 0000000..07ed037
+--- /dev/null
++++ b/tests/integration/storage/test_owner_profile_mutations.py
+@@ -0,0 +1,193 @@
++from __future__ import annotations
++
++import base64
++import json
++from typing import Any
++from uuid import uuid4
++
++import pytest
++from cryptography.hazmat.primitives.asymmetric import ec
++from tuntun_core.adapters.sqlcipher.profile_crypto import ProfileCrypto
++from tuntun_core.api.auth_dtos import BoundActionRequest, BoundPasskeyAssertionRequest
++from tuntun_core.api.owner_auth import OwnerRequestContext
++from tuntun_core.api.profile_action_mapper import ProfileDeleteIntent, ProfileExportIntent
++from tuntun_core.bootstrap.action_memory import (
++    build_sqlcipher_action_memory_runtime,
++    build_sqlcipher_lifecycle_external_action_provider,
++    install_lifecycle_external_action_provider,
++)
++from tuntun_core.bootstrap.container import (
++    build_task1_identity_container,
++    build_task1_sqlcipher_uow_factory,
++)
++from tuntun_core.bootstrap.owner_mutations import build_owner_profile_mutation_runtime
++from tuntun_core.services.auth.webauthn import WebAuthnRelyingParty
++from tuntun_core.services.budget.evidence import BudgetEvidenceService
++
++from tests.integration.data_lifecycle.test_export_delete import (
++    _CompletingManagedBackupCatalog,
++    _insert_lifecycle_subject,
++    _profile_export_verifier,
++    _profile_export_writer,
++    _task1_test_keys,
++)
++from tests.integration.storage import test_production_owner_passkeys as passkeys
++
++
++class Clock(passkeys._Clock):
++    def monotonic(self) -> float:
++        return self.now().timestamp()
++
++
++@pytest.mark.asyncio
++@pytest.mark.parametrize("intent_type", [ProfileExportIntent, ProfileDeleteIntent])
++async def test_owner_profile_lifecycle_uses_real_admin_session_without_conversation_alias(
++    migrated_database: Any,
++    intent_type: type[ProfileExportIntent] | type[ProfileDeleteIntent],
++) -> None:
++    private_key = ec.generate_private_key(ec.SECP256R1())
++    household_id, owner_id = passkeys._seed_owner_and_passkey(migrated_database.engine, private_key)
++    principal = passkeys._principal(household_id, owner_id)
++    context = OwnerRequestContext(principal=principal)
++    passkeys._seed_admin_session(migrated_database.engine, principal)
++    passkeys._seed_webauthn_session_authority(migrated_database.engine, principal)
++    profile_id = uuid4()
++    keys, clock = _task1_test_keys(), Clock()
++    with migrated_database.engine.begin() as connection:
++        _insert_lifecycle_subject(connection, household_id=household_id, subject_id=profile_id)
++        connection.exec_driver_sql(
++            "UPDATE subjects SET encrypted_display_label=? WHERE id=?",
++            (
++                ProfileCrypto(keys.profile.root_key, key_id=keys.profile.key_id).seal_display_label(
++                    household_id,
++                    owner_id,
++                    1,
++                    "Owner",
++                ),
++                str(owner_id),
++            ),
++        )
++        assert connection.exec_driver_sql("SELECT count(*) FROM sessions").scalar_one() == 0
++    factory = build_task1_sqlcipher_uow_factory(migrated_database.engine, clock, keys)
++    try:
++        identity = build_task1_identity_container(
++            factory, clock, keys, action_authorities_installed=True
++        )
++        actions = build_sqlcipher_action_memory_runtime(
++            factory,
++            clock,
++            keys,
++            identity_services=identity.identity_services,
++            budget_evidence=BudgetEvidenceService(bytes(range(32)), "budget-evidence-v1", clock),
++        )
++        provider = build_sqlcipher_lifecycle_external_action_provider(
++            factory,
++            clock,
++            keys,
++            receipts=actions.action_receipts,
++            action_results=actions.action_results,
++            memory_queries=actions.memory_queries,
++            subject_revocations=identity.subject_revocation_cascade,
++            backups=_CompletingManagedBackupCatalog(),
++            profile_export_verifier=_profile_export_verifier(),
++            profile_export_writer=_profile_export_writer(migrated_database.path.parent),
++        )
++        install_lifecycle_external_action_provider(actions.action_provider_registry, provider)
++        owner = build_owner_profile_mutation_runtime(
++            household_id=household_id,
++            async_uow_factory=factory,
++            clock=clock,
++            keys=keys,
++            action_memory=actions,
++            authentication=identity.identity_services.authentication,
++            relying_party=WebAuthnRelyingParty(
++                rp_id=passkeys._RP_ID, origin=passkeys._ORIGIN, rp_name="Tuntun"
++            ),
++        )
++        authentication = owner.auth.step_up
++        assert authentication is not None
++        coordinator = owner.mutations
++        intent = intent_type(profile_id=profile_id, exact_label="Shalini")
++        idempotency_key = uuid4()
++        with pytest.raises(PermissionError, match="profile_confirmation_label_mismatch"):
++            await coordinator.prepare(
++                context, intent.model_copy(update={"exact_label": "wrong"}), idempotency_key
++            )
++        with migrated_database.engine.connect() as connection:
++            assert (
++                connection.exec_driver_sql("SELECT count(*) FROM prepared_mutations").scalar_one()
++                == 0
++            )
++        prepared = await coordinator.prepare(context, intent, idempotency_key)
++        repeated = await coordinator.prepare(context, intent, idempotency_key)
++        assert repeated == prepared
++        with pytest.raises(PermissionError, match="prepared_mutation_intent_mismatch"):
++            await coordinator.prepare(
++                context, intent.model_copy(update={"exact_label": "changed"}), idempotency_key
++            )
++        assert prepared.binding.subject_id == owner_id != profile_id
++        assert prepared.binding.session_id == principal.admin_session_id
++        assert prepared.binding.resource_id == profile_id
++        assert prepared.proposal.required_assurance == "passkey_verified"
++        with migrated_database.engine.connect() as connection:
++            assert connection.exec_driver_sql("SELECT count(*) FROM sessions").scalar_one() == 0
++            assert (
++                connection.exec_driver_sql("SELECT count(*) FROM action_proposals").scalar_one()
++                == 1
++            )
++            assert (
++                connection.exec_driver_sql("SELECT count(*) FROM prepared_mutations").scalar_one()
++                == 1
++            )
++            encrypted = connection.exec_driver_sql(
++                "SELECT display_ciphertext FROM prepared_mutations"
++            ).scalar_one()
++            assert b"Shalini" not in encrypted
++        options = await authentication.create_passkey_options(
++            BoundActionRequest(prepared_mutation_id=prepared.id, idempotency_key=idempotency_key),
++            context,
++        )
++        payload = json.loads(base64.b64decode(options.public_key_options_json_b64))
++        grant = await authentication.verify_passkey_assertion(
++            BoundPasskeyAssertionRequest(
++                prepared_mutation_id=prepared.id,
++                idempotency_key=idempotency_key,
++                assertion=passkeys._assertion(
++                    private_key=private_key,
++                    challenge=passkeys._unb64url(payload["challenge"]),
++                    user_handle=passkeys._user_handle(household_id, owner_id),
++                ),
++            ),
++            context,
++        )
++        with pytest.raises((PermissionError, KeyError)):
++            await coordinator.execute(context, intent, idempotency_key, uuid4())
++        receipt = await coordinator.execute(
++            context, intent, idempotency_key, grant.step_up_grant_id
++        )
++        assert receipt.action_name == intent.action_name
++        assert receipt.resource_id == profile_id
++        assert receipt.outcome == "executed"
++        assert (
++            await coordinator.execute(context, intent, idempotency_key, grant.step_up_grant_id)
++            == receipt
++        )
++        with migrated_database.engine.connect() as connection:
++            assert (
++                connection.exec_driver_sql("SELECT state FROM prepared_mutations").scalar_one()
++                == "executed"
++            )
++            result_count = connection.exec_driver_sql(
++                "SELECT count(*) FROM action_results"
++            ).scalar_one()
++            assert result_count == (1 if intent_type is ProfileExportIntent else 0)
++            if intent_type is ProfileDeleteIntent:
++                assert (
++                    connection.exec_driver_sql(
++                        "SELECT count(*) FROM subjects WHERE id=? AND active=1", (str(profile_id),)
++                    ).scalar_one()
++                    == 0
++                )
++            assert connection.exec_driver_sql("PRAGMA foreign_key_check").fetchall() == []
++    finally:
++        await factory.aclose()
+

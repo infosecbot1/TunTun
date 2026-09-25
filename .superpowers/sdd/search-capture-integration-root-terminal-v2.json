@@ -1,0 +1,250 @@
+{
+  "sharedBaseline": {
+    "cmd": "PYTHONDONTWRITEBYTECODE=1 .venv/bin/python -c '\nimport os, signal, subprocess, sys\ndisk = os.statvfs(\".\")\nif disk.f_bavail * disk.f_frsize < 512 * 1024 * 1024:\n    raise SystemExit(\"insufficient scratch space: test not launched\")\ndef interrupted(signum, frame):\n    raise KeyboardInterrupt\nsignal.signal(signal.SIGTERM, interrupted)\nchild_env = dict(os.environ, TMPDIR=\"/private/tmp\", PYTHONDONTWRITEBYTECODE=\"1\")\nchild = subprocess.Popen(sys.argv[1:], start_new_session=True, env=child_env)\ntry:\n    result = child.wait(timeout=180)\nexcept BaseException:\n    try:\n        os.killpg(child.pid, signal.SIGKILL)\n    except ProcessLookupError:\n        pass\n    child.wait(timeout=10)\n    raise\nraise SystemExit(result)\n' .venv/bin/pytest -p no:cacheprovider -q -x --tb=short tests/integration/search/test_search_status_budget_writes.py::test_malformed_actual_ownership_rejects_before_any_source_insert",
+    "result": {
+      "chunk_id": "16989d",
+      "wall_time_seconds": 1.001026292,
+      "session_id": 66077,
+      "original_token_count": 0,
+      "output": ""
+    },
+    "terminal": {
+      "chunk_id": "f8ddf9",
+      "wall_time_seconds": 0.000009084,
+      "exit_code": 1,
+      "original_token_count": 731,
+      "output": "F\n=================================== FAILURES ===================================\n_ test_malformed_actual_ownership_rejects_before_any_source_insert[copied_permit] _\ntests/integration/search/test_search_status_budget_writes.py:837: in test_malformed_actual_ownership_rejects_before_any_source_insert\n    await _ready(database, owner)\ntests/integration/search/test_search_status_budget_writes.py:193: in _ready\n    await start_deciding(database, owner)\ntests/fixtures/search_status_owned.py:244: in start_deciding\n    await _commit_status(database, owner, start, begin)\ntests/fixtures/search_status_owned.py:213: in _commit_status\n    await original.run_sync(write)\napps/core/src/tuntun_core/adapters/sqlcipher/async_unit_of_work.py:386: in run_sync\n    return cast(ResultT, await self._terminal_call(invoke))\n                         ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^\napps/core/src/tuntun_core/adapters/sqlcipher/async_unit_of_work.py:179: in _terminal_call\n    result = worker_call.result()\n             ^^^^^^^^^^^^^^^^^^^^\napps/core/src/tuntun_core/adapters/sqlcipher/async_unit_of_work.py:144: in _call\n    return await loop.run_in_executor(self._executor, operation)\n           ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^\n/Users/smishra9/.local/share/uv/python/cpython-3.12.14-macos-aarch64-none/lib/python3.12/concurrent/futures/thread.py:59: in run\n    result = self.fn(*self.args, **self.kwargs)\n             ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^\napps/core/src/tuntun_core/adapters/sqlcipher/async_unit_of_work.py:381: in invoke\n    operation(sync),\n    ^^^^^^^^^^^^^^^\ntests/fixtures/search_status_owned.py:234: in begin\n    repository.start_in_uow(\napps/core/src/tuntun_core/adapters/sqlcipher/search_status_repository.py:413: in start_in_uow\n    raise PermissionError(\"search_subject_binding_required\")\nE   PermissionError: search_subject_binding_required\n=============================== warnings summary ===============================\n.venv/lib/python3.12/site-packages/langgraph/checkpoint/base/__init__.py:17\n  /Users/smishra9/Applications/funProj/Projec_TunTun/Project_TunTun/.worktrees/live-cloud-production-composition/.venv/lib/python3.12/site-packages/langgraph/checkpoint/base/__init__.py:17: LangChainPendingDeprecationWarning: The default value of `allowed_objects` will change in a future version. Pass an explicit value (e.g., allowed_objects='messages' or allowed_objects='core') to suppress this warning.\n    from langgraph.checkpoint.serde.jsonplus import JsonPlusSerializer\n\n-- Docs: https://docs.pytest.org/en/stable/how-to/capture-warnings.html\n=========================== short test summary info ============================\nFAILED tests/integration/search/test_search_status_budget_writes.py::test_malformed_actual_ownership_rejects_before_any_source_insert[copied_permit]\n!!!!!!!!!!!!!!!!!!!!!!!!!! stopping after 1 failures !!!!!!!!!!!!!!!!!!!!!!!!!!!\n1 failed, 1 warning in 0.98s\n"
+    }
+  },
+  "localBaseline": {
+    "cmd": "PYTHONDONTWRITEBYTECODE=1 .venv/bin/python -c '\nimport os, signal, subprocess, sys\ndisk = os.statvfs(\".\")\nif disk.f_bavail * disk.f_frsize < 512 * 1024 * 1024:\n    raise SystemExit(\"insufficient scratch space: test not launched\")\ndef interrupted(signum, frame):\n    raise KeyboardInterrupt\nsignal.signal(signal.SIGTERM, interrupted)\nchild_env = dict(os.environ, TMPDIR=\"/private/tmp\", PYTHONDONTWRITEBYTECODE=\"1\")\nchild = subprocess.Popen(sys.argv[1:], start_new_session=True, env=child_env)\ntry:\n    result = child.wait(timeout=180)\nexcept BaseException:\n    try:\n        os.killpg(child.pid, signal.SIGKILL)\n    except ProcessLookupError:\n        pass\n    child.wait(timeout=10)\n    raise\nraise SystemExit(result)\n' .venv/bin/pytest -p no:cacheprovider -q -x --tb=short tests/integration/search/test_search_status_mutations.py::test_real_admitted_start_allocates_once_and_selection_is_read_only",
+    "result": {
+      "chunk_id": "7ce5a3",
+      "wall_time_seconds": 1.026257334,
+      "session_id": 13749,
+      "original_token_count": 0,
+      "output": ""
+    },
+    "terminal": {
+      "chunk_id": "23314e",
+      "wall_time_seconds": 0.0000085,
+      "exit_code": 1,
+      "original_token_count": 841,
+      "output": "F\n=================================== FAILURES ===================================\n______ test_real_admitted_start_allocates_once_and_selection_is_read_only ______\ntests/integration/search/test_search_status_mutations.py:408: in test_real_admitted_start_allocates_once_and_selection_is_read_only\n    key = await _start(database, owner)\n          ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^\ntests/integration/search/test_search_status_mutations.py:274: in _start\n    primitive_key = await _commit(database, owner, owner.start, lambda tx: _start_write(tx, owner))\n                    ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^\ntests/integration/search/test_search_status_mutations.py:261: in _commit\n    result = await original.run_sync(write)\n             ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^\napps/core/src/tuntun_core/adapters/sqlcipher/async_unit_of_work.py:386: in run_sync\n    return cast(ResultT, await self._terminal_call(invoke))\n                         ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^\napps/core/src/tuntun_core/adapters/sqlcipher/async_unit_of_work.py:179: in _terminal_call\n    result = worker_call.result()\n             ^^^^^^^^^^^^^^^^^^^^\napps/core/src/tuntun_core/adapters/sqlcipher/async_unit_of_work.py:144: in _call\n    return await loop.run_in_executor(self._executor, operation)\n           ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^\n/Users/smishra9/.local/share/uv/python/cpython-3.12.14-macos-aarch64-none/lib/python3.12/concurrent/futures/thread.py:59: in run\n    result = self.fn(*self.args, **self.kwargs)\n             ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^\napps/core/src/tuntun_core/adapters/sqlcipher/async_unit_of_work.py:381: in invoke\n    operation(sync),\n    ^^^^^^^^^^^^^^^\ntests/integration/search/test_search_status_mutations.py:274: in <lambda>\n    primitive_key = await _commit(database, owner, owner.start, lambda tx: _start_write(tx, owner))\n                                                                           ^^^^^^^^^^^^^^^^^^^^^^^\ntests/integration/search/test_search_status_mutations.py:199: in _start_write\n    key = owner.repository.start_in_uow(\napps/core/src/tuntun_core/adapters/sqlcipher/search_status_repository.py:413: in start_in_uow\n    raise PermissionError(\"search_subject_binding_required\")\nE   PermissionError: search_subject_binding_required\n=============================== warnings summary ===============================\n.venv/lib/python3.12/site-packages/langgraph/checkpoint/base/__init__.py:17\n  /Users/smishra9/Applications/funProj/Projec_TunTun/Project_TunTun/.worktrees/live-cloud-production-composition/.venv/lib/python3.12/site-packages/langgraph/checkpoint/base/__init__.py:17: LangChainPendingDeprecationWarning: The default value of `allowed_objects` will change in a future version. Pass an explicit value (e.g., allowed_objects='messages' or allowed_objects='core') to suppress this warning.\n    from langgraph.checkpoint.serde.jsonplus import JsonPlusSerializer\n\n-- Docs: https://docs.pytest.org/en/stable/how-to/capture-warnings.html\n=========================== short test summary info ============================\nFAILED tests/integration/search/test_search_status_mutations.py::test_real_admitted_start_allocates_once_and_selection_is_read_only\n!!!!!!!!!!!!!!!!!!!!!!!!!! stopping after 1 failures !!!!!!!!!!!!!!!!!!!!!!!!!!!\n1 failed, 1 warning in 0.67s\n"
+    }
+  },
+  "projectionStatics": [
+    {
+      "cmd": "PYTHONDONTWRITEBYTECODE=1 .venv/bin/python -c '\nimport os, signal, subprocess, sys\ndisk = os.statvfs(\".\")\nif disk.f_bavail * disk.f_frsize < 512 * 1024 * 1024:\n    raise SystemExit(\"insufficient scratch space: test not launched\")\ndef interrupted(signum, frame):\n    raise KeyboardInterrupt\nsignal.signal(signal.SIGTERM, interrupted)\nchild_env = dict(os.environ, TMPDIR=\"/private/tmp\", PYTHONDONTWRITEBYTECODE=\"1\")\nchild = subprocess.Popen(sys.argv[1:], start_new_session=True, env=child_env)\ntry:\n    result = child.wait(timeout=180)\nexcept BaseException:\n    try:\n        os.killpg(child.pid, signal.SIGKILL)\n    except ProcessLookupError:\n        pass\n    child.wait(timeout=10)\n    raise\nraise SystemExit(result)\n' .venv/bin/ruff format --no-cache tests/integration/search/test_search_durable_subject_projections.py",
+      "result": {
+        "chunk_id": "e81727",
+        "wall_time_seconds": 0.409355209,
+        "exit_code": 0,
+        "original_token_count": 5,
+        "output": "1 file reformatted\n"
+      }
+    },
+    {
+      "cmd": "PYTHONDONTWRITEBYTECODE=1 .venv/bin/python -c '\nimport os, signal, subprocess, sys\ndisk = os.statvfs(\".\")\nif disk.f_bavail * disk.f_frsize < 512 * 1024 * 1024:\n    raise SystemExit(\"insufficient scratch space: test not launched\")\ndef interrupted(signum, frame):\n    raise KeyboardInterrupt\nsignal.signal(signal.SIGTERM, interrupted)\nchild_env = dict(os.environ, TMPDIR=\"/private/tmp\", PYTHONDONTWRITEBYTECODE=\"1\")\nchild = subprocess.Popen(sys.argv[1:], start_new_session=True, env=child_env)\ntry:\n    result = child.wait(timeout=180)\nexcept BaseException:\n    try:\n        os.killpg(child.pid, signal.SIGKILL)\n    except ProcessLookupError:\n        pass\n    child.wait(timeout=10)\n    raise\nraise SystemExit(result)\n' .venv/bin/ruff check --no-cache tests/integration/search/test_search_durable_subject_projections.py",
+      "result": {
+        "chunk_id": "408bd5",
+        "wall_time_seconds": 0.429277208,
+        "exit_code": 1,
+        "original_token_count": 323,
+        "output": "SIM117 [*] Use a single `with` statement with multiple contexts instead of nested `with` statements\n   --> tests/integration/search/test_search_durable_subject_projections.py:112:9\n    |\n110 |       owner.originals.append(original)\n111 |       async with original:\n112 | /         with _sql_reads(database) as statements:\n113 | |             with pytest.raises(\n114 | |                 PermissionError, match=\"^search_operation_subject_unavailable$\"\n115 | |             ) as denied:\n    | |________________________^\n116 |                   await original.run_sync(callback)\n117 |           await original.rollback()\n    |\nhelp: Combine `with` statements\n    |\n111 |     async with original:\n    -         with _sql_reads(database) as statements:\n    -             with pytest.raises(\n    -                 PermissionError, match=\"^search_operation_subject_unavailable$\"\n    -             ) as denied:\n    -                 await original.run_sync(callback)\n112 +         with _sql_reads(database) as statements, pytest.raises(\n113 +             PermissionError, match=\"^search_operation_subject_unavailable$\"\n114 +         ) as denied:\n115 +             await original.run_sync(callback)\n116 |         await original.rollback()\n    |\n\nFound 1 error.\n[*] 1 fixable with the `--fix` option.\n"
+      }
+    },
+    {
+      "cmd": "PYTHONDONTWRITEBYTECODE=1 .venv/bin/python -c '\nimport os, signal, subprocess, sys\ndisk = os.statvfs(\".\")\nif disk.f_bavail * disk.f_frsize < 512 * 1024 * 1024:\n    raise SystemExit(\"insufficient scratch space: test not launched\")\ndef interrupted(signum, frame):\n    raise KeyboardInterrupt\nsignal.signal(signal.SIGTERM, interrupted)\nchild_env = dict(os.environ, TMPDIR=\"/private/tmp\", PYTHONDONTWRITEBYTECODE=\"1\")\nchild = subprocess.Popen(sys.argv[1:], start_new_session=True, env=child_env)\ntry:\n    result = child.wait(timeout=180)\nexcept BaseException:\n    try:\n        os.killpg(child.pid, signal.SIGKILL)\n    except ProcessLookupError:\n        pass\n    child.wait(timeout=10)\n    raise\nraise SystemExit(result)\n' .venv/bin/ruff check --no-cache tests/integration/search/test_search_durable_subject_projections.py",
+      "result": {
+        "chunk_id": "371c6a",
+        "wall_time_seconds": 0.263918041,
+        "exit_code": 0,
+        "original_token_count": 5,
+        "output": "All checks passed!\n"
+      }
+    },
+    {
+      "cmd": "PYTHONDONTWRITEBYTECODE=1 .venv/bin/python -c '\nimport os, signal, subprocess, sys\ndisk = os.statvfs(\".\")\nif disk.f_bavail * disk.f_frsize < 512 * 1024 * 1024:\n    raise SystemExit(\"insufficient scratch space: test not launched\")\ndef interrupted(signum, frame):\n    raise KeyboardInterrupt\nsignal.signal(signal.SIGTERM, interrupted)\nchild_env = dict(os.environ, TMPDIR=\"/private/tmp\", PYTHONDONTWRITEBYTECODE=\"1\")\nchild = subprocess.Popen(sys.argv[1:], start_new_session=True, env=child_env)\ntry:\n    result = child.wait(timeout=180)\nexcept BaseException:\n    try:\n        os.killpg(child.pid, signal.SIGKILL)\n    except ProcessLookupError:\n        pass\n    child.wait(timeout=10)\n    raise\nraise SystemExit(result)\n' .venv/bin/ruff format --check --no-cache tests/integration/search/test_search_durable_subject_projections.py",
+      "result": {
+        "chunk_id": "faa088",
+        "wall_time_seconds": 0.165207208,
+        "exit_code": 0,
+        "original_token_count": 7,
+        "output": "1 file already formatted\n"
+      }
+    },
+    {
+      "cmd": "PYTHONDONTWRITEBYTECODE=1 .venv/bin/python -c '\nimport os, signal, subprocess, sys\ndisk = os.statvfs(\".\")\nif disk.f_bavail * disk.f_frsize < 512 * 1024 * 1024:\n    raise SystemExit(\"insufficient scratch space: test not launched\")\ndef interrupted(signum, frame):\n    raise KeyboardInterrupt\nsignal.signal(signal.SIGTERM, interrupted)\nchild_env = dict(os.environ, TMPDIR=\"/private/tmp\", PYTHONDONTWRITEBYTECODE=\"1\")\nchild = subprocess.Popen(sys.argv[1:], start_new_session=True, env=child_env)\ntry:\n    result = child.wait(timeout=180)\nexcept BaseException:\n    try:\n        os.killpg(child.pid, signal.SIGKILL)\n    except ProcessLookupError:\n        pass\n    child.wait(timeout=10)\n    raise\nraise SystemExit(result)\n' .venv/bin/ruff format --no-cache tests/integration/search/test_search_durable_subject_routes.py",
+      "result": {
+        "chunk_id": "382321",
+        "wall_time_seconds": 0.686273833,
+        "exit_code": 0,
+        "original_token_count": 5,
+        "output": "1 file reformatted\n"
+      }
+    },
+    {
+      "cmd": "PYTHONDONTWRITEBYTECODE=1 .venv/bin/python -c '\nimport os, signal, subprocess, sys\ndisk = os.statvfs(\".\")\nif disk.f_bavail * disk.f_frsize < 512 * 1024 * 1024:\n    raise SystemExit(\"insufficient scratch space: test not launched\")\ndef interrupted(signum, frame):\n    raise KeyboardInterrupt\nsignal.signal(signal.SIGTERM, interrupted)\nchild_env = dict(os.environ, TMPDIR=\"/private/tmp\", PYTHONDONTWRITEBYTECODE=\"1\")\nchild = subprocess.Popen(sys.argv[1:], start_new_session=True, env=child_env)\ntry:\n    result = child.wait(timeout=180)\nexcept BaseException:\n    try:\n        os.killpg(child.pid, signal.SIGKILL)\n    except ProcessLookupError:\n        pass\n    child.wait(timeout=10)\n    raise\nraise SystemExit(result)\n' .venv/bin/ruff check --no-cache tests/integration/search/test_search_durable_subject_routes.py",
+      "result": {
+        "chunk_id": "822f49",
+        "wall_time_seconds": 0.386575917,
+        "exit_code": 0,
+        "original_token_count": 5,
+        "output": "All checks passed!\n"
+      }
+    }
+  ],
+  "integration": [
+    {
+      "cmd": "PYTHONDONTWRITEBYTECODE=1 .venv/bin/python -c '\nimport os, signal, subprocess, sys\ndisk = os.statvfs(\".\")\nif disk.f_bavail * disk.f_frsize < 512 * 1024 * 1024:\n    raise SystemExit(\"insufficient scratch space: test not launched\")\ndef interrupted(signum, frame):\n    raise KeyboardInterrupt\nsignal.signal(signal.SIGTERM, interrupted)\nchild_env = dict(os.environ, TMPDIR=\"/private/tmp\", PYTHONDONTWRITEBYTECODE=\"1\")\nchild = subprocess.Popen(sys.argv[1:], start_new_session=True, env=child_env)\ntry:\n    result = child.wait(timeout=180)\nexcept BaseException:\n    try:\n        os.killpg(child.pid, signal.SIGKILL)\n    except ProcessLookupError:\n        pass\n    child.wait(timeout=10)\n    raise\nraise SystemExit(result)\n' .venv/bin/ruff format --no-cache tests/fixtures/search_status_owned.py tests/integration/search/test_search_status_budget_writes.py tests/integration/search/test_search_status_budget_shell.py tests/integration/search/test_search_status_route_writes.py tests/integration/search/test_search_status_route_shell.py tests/integration/search/test_search_status_route_policy.py tests/integration/search/test_search_status_validation_transitions.py tests/integration/search/test_search_status_start_replay.py tests/integration/search/test_search_route_persistence.py tests/integration/search/test_search_owned_route_empty_released.py tests/integration/search/test_search_owned_route_entry_faults.py tests/integration/search/test_search_accounting_verification.py tests/integration/search/test_search_budget.py tests/unit/budget/test_boundaries.py tests/integration/search/test_search_status_mutations.py tests/integration/search/test_search_durable_subject_projections.py tests/integration/search/test_search_durable_subject_routes.py",
+      "result": {
+        "chunk_id": "658206",
+        "wall_time_seconds": 0.360488209,
+        "exit_code": 0,
+        "original_token_count": 12,
+        "output": "3 files reformatted, 14 files left unchanged\n"
+      }
+    },
+    {
+      "cmd": "PYTHONDONTWRITEBYTECODE=1 .venv/bin/python -c '\nimport os, signal, subprocess, sys\ndisk = os.statvfs(\".\")\nif disk.f_bavail * disk.f_frsize < 512 * 1024 * 1024:\n    raise SystemExit(\"insufficient scratch space: test not launched\")\ndef interrupted(signum, frame):\n    raise KeyboardInterrupt\nsignal.signal(signal.SIGTERM, interrupted)\nchild_env = dict(os.environ, TMPDIR=\"/private/tmp\", PYTHONDONTWRITEBYTECODE=\"1\")\nchild = subprocess.Popen(sys.argv[1:], start_new_session=True, env=child_env)\ntry:\n    result = child.wait(timeout=180)\nexcept BaseException:\n    try:\n        os.killpg(child.pid, signal.SIGKILL)\n    except ProcessLookupError:\n        pass\n    child.wait(timeout=10)\n    raise\nraise SystemExit(result)\n' .venv/bin/ruff check --no-cache tests/fixtures/search_status_owned.py tests/integration/search/test_search_status_budget_writes.py tests/integration/search/test_search_status_budget_shell.py tests/integration/search/test_search_status_route_writes.py tests/integration/search/test_search_status_route_shell.py tests/integration/search/test_search_status_route_policy.py tests/integration/search/test_search_status_validation_transitions.py tests/integration/search/test_search_status_start_replay.py tests/integration/search/test_search_route_persistence.py tests/integration/search/test_search_owned_route_empty_released.py tests/integration/search/test_search_owned_route_entry_faults.py tests/integration/search/test_search_accounting_verification.py tests/integration/search/test_search_budget.py tests/unit/budget/test_boundaries.py tests/integration/search/test_search_status_mutations.py tests/integration/search/test_search_durable_subject_projections.py tests/integration/search/test_search_durable_subject_routes.py",
+      "result": {
+        "chunk_id": "b98f91",
+        "wall_time_seconds": 0.212338958,
+        "exit_code": 1,
+        "original_token_count": 782,
+        "output": "I001 [*] Import block is un-sorted or un-formatted\n  --> tests/integration/search/test_search_status_mutations.py:3:1\n   |\n 1 |   \"\"\"Real admitted source-less mutations in the bound original SQLCipher UoW.\"\"\"\n 2 |\n 3 | / from __future__ import annotations\n 4 | |\n 5 | | import asyncio\n 6 | | import os\n 7 | | from collections.abc import AsyncIterator, Callable\n 8 | | from contextlib import asynccontextmanager\n 9 | | from copy import copy\n10 | | from dataclasses import dataclass, fields, replace\n11 | | from datetime import UTC, datetime, timedelta, timezone\n12 | | from pathlib import Path\n13 | | from typing import Any\n14 | | from uuid import UUID, uuid4\n15 | |\n16 | | import pytest\n17 | | import pytest_asyncio\n18 | | from sqlalchemy import event\n19 | | from tuntun_core.adapters.sqlcipher.async_unit_of_work import AsyncUnitOfWork\n20 | | from tuntun_core.adapters.sqlcipher.search_status_repository import (\n21 | |     SearchStatusEvidence,\n22 | |     SearchStatusSourceUnavailable,\n23 | |     SearchStatusWriteConflict,\n24 | |     SqlSearchStatusRepository,\n25 | | )\n26 | | from tuntun_core.bootstrap.search_process_binding import _SearchProcessBinding\n27 | | from tuntun_core.services.budget.evidence import BudgetEvidenceService\n28 | | from tuntun_core.services.privacy.operation_lifetime import PrivacyOperationTracker\n29 | | from tuntun_core.services.search.operation_handoff import _Cleanup, _OperationHandoff, _Record\n30 | | from tuntun_core.services.search.subject_binding import SearchSubjectSnapshot\n31 | | from tuntun_core.services.search.status_lifecycle import SearchOperationKey\n32 | | from tuntun_core.services.search.status_writes import (\n33 | |     SearchStatusMutationPermit,\n34 | |     SearchStatusStartPermit,\n35 | |     _SearchStatusBridge,\n36 | |     _SourceIds,\n37 | | )\n38 | | from tuntun_core.services.sessions.manager import SessionAdmission\n39 | | from tuntun_core.services.storage_time import utc_storage\n40 | | from tuntun_core.services.transactions.protocols import UnitOfWorkProtocol\n41 | | from tuntun_core.workflows.conversation import SearchCloseReason\n42 | | from tuntun_testing.fake_clock import FakeClock  # type: ignore[import-untyped]\n43 | |\n44 | | from tests.fixtures.search_subject_capture import search_subject_capture\n45 | | from tests.integration.search.test_search_status_budget_writes import _Database, _database_at\n   | |_____________________________________________________________________________________________^\n46 |\n47 |   pytest_plugins = (\"tests.fixtures.budget\",)\n   |\nhelp: Organize imports\n   |\n29 | from tuntun_core.services.search.operation_handoff import _Cleanup, _OperationHandoff, _Record\n   - from tuntun_core.services.search.subject_binding import SearchSubjectSnapshot\n30 | from tuntun_core.services.search.status_lifecycle import SearchOperationKey\n--------------------------------------------------------------------------------\n36 | )\n37 + from tuntun_core.services.search.subject_binding import SearchSubjectSnapshot\n38 | from tuntun_core.services.sessions.manager import SessionAdmission\n   |\n\nFound 1 error.\n[*] 1 fixable with the `--fix` option.\n"
+      }
+    },
+    {
+      "cmd": "PYTHONDONTWRITEBYTECODE=1 .venv/bin/python -c '\nimport os, signal, subprocess, sys\ndisk = os.statvfs(\".\")\nif disk.f_bavail * disk.f_frsize < 512 * 1024 * 1024:\n    raise SystemExit(\"insufficient scratch space: test not launched\")\ndef interrupted(signum, frame):\n    raise KeyboardInterrupt\nsignal.signal(signal.SIGTERM, interrupted)\nchild_env = dict(os.environ, TMPDIR=\"/private/tmp\", PYTHONDONTWRITEBYTECODE=\"1\")\nchild = subprocess.Popen(sys.argv[1:], start_new_session=True, env=child_env)\ntry:\n    result = child.wait(timeout=180)\nexcept BaseException:\n    try:\n        os.killpg(child.pid, signal.SIGKILL)\n    except ProcessLookupError:\n        pass\n    child.wait(timeout=10)\n    raise\nraise SystemExit(result)\n' .venv/bin/pytest -p no:cacheprovider -q -x --tb=short tests/unit/budget/test_boundaries.py::test_web_search_budget_requires_exact_current_provider_review_purpose tests/unit/budget/test_boundaries.py::test_web_search_budget_uses_real_provider_review_price_and_inserts_reservation tests/integration/search/test_search_budget.py::test_search_call_count_is_server_issued_and_exactly_one tests/integration/search/test_search_status_budget_writes.py::test_malformed_actual_ownership_rejects_before_any_source_insert tests/integration/search/test_search_status_route_writes.py::test_wrong_authentic_owner_or_forged_capability_rejects_without_source_write tests/integration/search/test_search_status_start_replay.py::test_exact_record_and_start_identity_rejects_without_read tests/integration/search/test_search_accounting_verification.py::test_real_success_reopens_in_caller_uow_without_writes tests/integration/search/test_search_owned_route_entry_faults.py::test_unowned_mixed_selected_set_rejects_before_first_financial_mutation tests/integration/search/test_search_status_mutations.py tests/integration/search/test_search_durable_subject_projections.py tests/integration/search/test_search_durable_subject_routes.py",
+      "result": {
+        "chunk_id": "99f07e",
+        "wall_time_seconds": 1.000497,
+        "session_id": 70481,
+        "original_token_count": 0,
+        "output": ""
+      }
+    },
+    {
+      "cmd": "PYTHONDONTWRITEBYTECODE=1 .venv/bin/python -c '\nimport os, signal, subprocess, sys\ndisk = os.statvfs(\".\")\nif disk.f_bavail * disk.f_frsize < 512 * 1024 * 1024:\n    raise SystemExit(\"insufficient scratch space: test not launched\")\ndef interrupted(signum, frame):\n    raise KeyboardInterrupt\nsignal.signal(signal.SIGTERM, interrupted)\nchild_env = dict(os.environ, TMPDIR=\"/private/tmp\", PYTHONDONTWRITEBYTECODE=\"1\")\nchild = subprocess.Popen(sys.argv[1:], start_new_session=True, env=child_env)\ntry:\n    result = child.wait(timeout=180)\nexcept BaseException:\n    try:\n        os.killpg(child.pid, signal.SIGKILL)\n    except ProcessLookupError:\n        pass\n    child.wait(timeout=10)\n    raise\nraise SystemExit(result)\n' .venv/bin/ruff check --no-cache tests/fixtures/search_status_owned.py tests/integration/search/test_search_status_budget_writes.py tests/integration/search/test_search_status_budget_shell.py tests/integration/search/test_search_status_route_writes.py tests/integration/search/test_search_status_route_shell.py tests/integration/search/test_search_status_route_policy.py tests/integration/search/test_search_status_validation_transitions.py tests/integration/search/test_search_status_start_replay.py tests/integration/search/test_search_route_persistence.py tests/integration/search/test_search_owned_route_empty_released.py tests/integration/search/test_search_owned_route_entry_faults.py tests/integration/search/test_search_accounting_verification.py tests/integration/search/test_search_budget.py tests/unit/budget/test_boundaries.py tests/integration/search/test_search_status_mutations.py tests/integration/search/test_search_durable_subject_projections.py tests/integration/search/test_search_durable_subject_routes.py",
+      "result": {
+        "chunk_id": "f12a6f",
+        "wall_time_seconds": 0.485707667,
+        "exit_code": 0,
+        "original_token_count": 5,
+        "output": "All checks passed!\n"
+      }
+    },
+    {
+      "cmd": "PYTHONDONTWRITEBYTECODE=1 .venv/bin/python -c '\nimport os, signal, subprocess, sys\ndisk = os.statvfs(\".\")\nif disk.f_bavail * disk.f_frsize < 512 * 1024 * 1024:\n    raise SystemExit(\"insufficient scratch space: test not launched\")\ndef interrupted(signum, frame):\n    raise KeyboardInterrupt\nsignal.signal(signal.SIGTERM, interrupted)\nchild_env = dict(os.environ, TMPDIR=\"/private/tmp\", PYTHONDONTWRITEBYTECODE=\"1\")\nchild = subprocess.Popen(sys.argv[1:], start_new_session=True, env=child_env)\ntry:\n    result = child.wait(timeout=180)\nexcept BaseException:\n    try:\n        os.killpg(child.pid, signal.SIGKILL)\n    except ProcessLookupError:\n        pass\n    child.wait(timeout=10)\n    raise\nraise SystemExit(result)\n' .venv/bin/ruff format --check --no-cache tests/fixtures/search_status_owned.py tests/integration/search/test_search_status_budget_writes.py tests/integration/search/test_search_status_budget_shell.py tests/integration/search/test_search_status_route_writes.py tests/integration/search/test_search_status_route_shell.py tests/integration/search/test_search_status_route_policy.py tests/integration/search/test_search_status_validation_transitions.py tests/integration/search/test_search_status_start_replay.py tests/integration/search/test_search_route_persistence.py tests/integration/search/test_search_owned_route_empty_released.py tests/integration/search/test_search_owned_route_entry_faults.py tests/integration/search/test_search_accounting_verification.py tests/integration/search/test_search_budget.py tests/unit/budget/test_boundaries.py tests/integration/search/test_search_status_mutations.py tests/integration/search/test_search_durable_subject_projections.py tests/integration/search/test_search_durable_subject_routes.py",
+      "result": {
+        "chunk_id": "21b6af",
+        "wall_time_seconds": 0.31037875,
+        "exit_code": 0,
+        "original_token_count": 7,
+        "output": "17 files already formatted\n"
+      }
+    },
+    {
+      "poll": "combined",
+      "result": {
+        "chunk_id": "67514c",
+        "wall_time_seconds": 3.094934875,
+        "exit_code": 1,
+        "original_token_count": 1022,
+        "output": "........................................................................ [ 64%]\n...................F\n=================================== FAILURES ===================================\n______ test_start_rejects_retained_new_index_without_valid_owner[absent] _______\ntests/integration/search/test_search_status_mutations.py:1210: in test_start_rejects_retained_new_index_without_valid_owner\n    await _reject(database, owner, owner.start, rejected_start, SearchStatusSourceUnavailable)\ntests/integration/search/test_search_status_mutations.py:328: in _reject\n    await original.run_sync(reject_in_worker)\napps/core/src/tuntun_core/adapters/sqlcipher/async_unit_of_work.py:386: in run_sync\n    return cast(ResultT, await self._terminal_call(invoke))\n                         ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^\napps/core/src/tuntun_core/adapters/sqlcipher/async_unit_of_work.py:179: in _terminal_call\n    result = worker_call.result()\n             ^^^^^^^^^^^^^^^^^^^^\napps/core/src/tuntun_core/adapters/sqlcipher/async_unit_of_work.py:144: in _call\n    return await loop.run_in_executor(self._executor, operation)\n           ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^\n/Users/smishra9/.local/share/uv/python/cpython-3.12.14-macos-aarch64-none/lib/python3.12/concurrent/futures/thread.py:59: in run\n    result = self.fn(*self.args, **self.kwargs)\n             ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^\napps/core/src/tuntun_core/adapters/sqlcipher/async_unit_of_work.py:381: in invoke\n    operation(sync),\n    ^^^^^^^^^^^^^^^\ntests/integration/search/test_search_status_mutations.py:320: in reject_in_worker\n    write(tx)\ntests/integration/search/test_search_status_mutations.py:1204: in rejected_start\n    return _start_write(tx, owner)\n           ^^^^^^^^^^^^^^^^^^^^^^^\ntests/integration/search/test_search_status_mutations.py:228: in _start_write\n    key = owner.repository.start_in_uow(\napps/core/src/tuntun_core/adapters/sqlcipher/search_status_repository.py:462: in start_in_uow\n    self._validate_index_owner(uow, retained, now)\napps/core/src/tuntun_core/adapters/sqlcipher/search_status_repository.py:1565: in _validate_index_owner\n    self._require_subject_binding(uow, row)\napps/core/src/tuntun_core/adapters/sqlcipher/search_status_repository.py:370: in _require_subject_binding\n    self._subject_bindings.require(\napps/core/src/tuntun_core/adapters/sqlcipher/search_subject_bindings.py:143: in require\n    _require(raw is not None)\napps/core/src/tuntun_core/adapters/sqlcipher/search_subject_bindings.py:40: in _require\n    raise PermissionError(\"search_operation_subject_unavailable\")\nE   PermissionError: search_operation_subject_unavailable\n=============================== warnings summary ===============================\n.venv/lib/python3.12/site-packages/langgraph/checkpoint/base/__init__.py:17\n  /Users/smishra9/Applications/funProj/Projec_TunTun/Project_TunTun/.worktrees/live-cloud-production-composition/.venv/lib/python3.12/site-packages/langgraph/checkpoint/base/__init__.py:17: LangChainPendingDeprecationWarning: The default value of `allowed_objects` will change in a future version. Pass an explicit value (e.g., allowed_objects='messages' or allowed_objects='core') to suppress this warning.\n    from langgraph.checkpoint.serde.jsonplus import JsonPlusSerializer\n\n.venv/lib/python3.12/site-packages/_pytest/config/__init__.py:833\n  /Users/smishra9/Applications/funProj/Projec_TunTun/Project_TunTun/.worktrees/live-cloud-production-composition/.venv/lib/python3.12/site-packages/_pytest/config/__init__.py:833: PytestAssertRewriteWarning: Module already imported so cannot be rewritten; tests.fixtures.provider_routes\n    self.import_plugin(import_spec)\n\n-- Docs: https://docs.pytest.org/en/stable/how-to/capture-warnings.html\n=========================== short test summary info ============================\nFAILED tests/integration/search/test_search_status_mutations.py::test_start_rejects_retained_new_index_without_valid_owner[absent]\n!!!!!!!!!!!!!!!!!!!!!!!!!! stopping after 1 failures !!!!!!!!!!!!!!!!!!!!!!!!!!!\n1 failed, 91 passed, 2 warnings in 42.23s\n"
+      }
+    },
+    {
+      "cmd": "PYTHONDONTWRITEBYTECODE=1 .venv/bin/python -c '\nimport os, signal, subprocess, sys\ndisk = os.statvfs(\".\")\nif disk.f_bavail * disk.f_frsize < 512 * 1024 * 1024:\n    raise SystemExit(\"insufficient scratch space: test not launched\")\ndef interrupted(signum, frame):\n    raise KeyboardInterrupt\nsignal.signal(signal.SIGTERM, interrupted)\nchild_env = dict(os.environ, TMPDIR=\"/private/tmp\", PYTHONDONTWRITEBYTECODE=\"1\")\nchild = subprocess.Popen(sys.argv[1:], start_new_session=True, env=child_env)\ntry:\n    result = child.wait(timeout=180)\nexcept BaseException:\n    try:\n        os.killpg(child.pid, signal.SIGKILL)\n    except ProcessLookupError:\n        pass\n    child.wait(timeout=10)\n    raise\nraise SystemExit(result)\n' .venv/bin/pytest -p no:cacheprovider -q --tb=short tests/unit/budget/test_boundaries.py::test_web_search_budget_requires_exact_current_provider_review_purpose tests/unit/budget/test_boundaries.py::test_web_search_budget_uses_real_provider_review_price_and_inserts_reservation tests/integration/search/test_search_budget.py::test_search_call_count_is_server_issued_and_exactly_one tests/integration/search/test_search_status_budget_writes.py::test_malformed_actual_ownership_rejects_before_any_source_insert tests/integration/search/test_search_status_route_writes.py::test_wrong_authentic_owner_or_forged_capability_rejects_without_source_write tests/integration/search/test_search_status_start_replay.py::test_exact_record_and_start_identity_rejects_without_read tests/integration/search/test_search_accounting_verification.py::test_real_success_reopens_in_caller_uow_without_writes tests/integration/search/test_search_owned_route_entry_faults.py::test_unowned_mixed_selected_set_rejects_before_first_financial_mutation tests/integration/search/test_search_durable_subject_projections.py tests/integration/search/test_search_durable_subject_routes.py",
+      "result": {
+        "chunk_id": "129454",
+        "wall_time_seconds": 1.001720834,
+        "session_id": 82627,
+        "original_token_count": 0,
+        "output": ""
+      }
+    },
+    {
+      "poll": "shared-and-new-projections",
+      "result": {
+        "chunk_id": "6aeb7f",
+        "wall_time_seconds": 0.000010208,
+        "exit_code": 0,
+        "original_token_count": 303,
+        "output": ".....................................                                    [100%]\n=============================== warnings summary ===============================\n.venv/lib/python3.12/site-packages/langgraph/checkpoint/base/__init__.py:17\n  /Users/smishra9/Applications/funProj/Projec_TunTun/Project_TunTun/.worktrees/live-cloud-production-composition/.venv/lib/python3.12/site-packages/langgraph/checkpoint/base/__init__.py:17: LangChainPendingDeprecationWarning: The default value of `allowed_objects` will change in a future version. Pass an explicit value (e.g., allowed_objects='messages' or allowed_objects='core') to suppress this warning.\n    from langgraph.checkpoint.serde.jsonplus import JsonPlusSerializer\n\n.venv/lib/python3.12/site-packages/_pytest/config/__init__.py:833\n  /Users/smishra9/Applications/funProj/Projec_TunTun/Project_TunTun/.worktrees/live-cloud-production-composition/.venv/lib/python3.12/site-packages/_pytest/config/__init__.py:833: PytestAssertRewriteWarning: Module already imported so cannot be rewritten; tests.fixtures.provider_routes\n    self.import_plugin(import_spec)\n\n-- Docs: https://docs.pytest.org/en/stable/how-to/capture-warnings.html\n37 passed, 2 warnings in 19.86s\n"
+      }
+    },
+    {
+      "cmd": "PYTHONDONTWRITEBYTECODE=1 .venv/bin/python -c '\nimport os, signal, subprocess, sys\ndisk = os.statvfs(\".\")\nif disk.f_bavail * disk.f_frsize < 512 * 1024 * 1024:\n    raise SystemExit(\"insufficient scratch space: test not launched\")\ndef interrupted(signum, frame):\n    raise KeyboardInterrupt\nsignal.signal(signal.SIGTERM, interrupted)\nchild_env = dict(os.environ, TMPDIR=\"/private/tmp\", PYTHONDONTWRITEBYTECODE=\"1\")\nchild = subprocess.Popen(sys.argv[1:], start_new_session=True, env=child_env)\ntry:\n    result = child.wait(timeout=180)\nexcept BaseException:\n    try:\n        os.killpg(child.pid, signal.SIGKILL)\n    except ProcessLookupError:\n        pass\n    child.wait(timeout=10)\n    raise\nraise SystemExit(result)\n' .venv/bin/ruff format --no-cache tests/fixtures/search_status_owned.py tests/integration/search/test_search_status_budget_writes.py tests/integration/search/test_search_status_budget_shell.py tests/integration/search/test_search_status_route_writes.py tests/integration/search/test_search_status_route_shell.py tests/integration/search/test_search_status_route_policy.py tests/integration/search/test_search_status_validation_transitions.py tests/integration/search/test_search_status_start_replay.py tests/integration/search/test_search_route_persistence.py tests/integration/search/test_search_owned_route_empty_released.py tests/integration/search/test_search_owned_route_entry_faults.py tests/integration/search/test_search_accounting_verification.py tests/integration/search/test_search_budget.py tests/unit/budget/test_boundaries.py tests/integration/search/test_search_status_mutations.py tests/integration/search/test_search_durable_subject_projections.py tests/integration/search/test_search_durable_subject_routes.py",
+      "result": {
+        "chunk_id": "ba1247",
+        "wall_time_seconds": 0.304079,
+        "exit_code": 0,
+        "original_token_count": 11,
+        "output": "1 file reformatted, 16 files left unchanged\n"
+      }
+    },
+    {
+      "cmd": "PYTHONDONTWRITEBYTECODE=1 .venv/bin/python -c '\nimport os, signal, subprocess, sys\ndisk = os.statvfs(\".\")\nif disk.f_bavail * disk.f_frsize < 512 * 1024 * 1024:\n    raise SystemExit(\"insufficient scratch space: test not launched\")\ndef interrupted(signum, frame):\n    raise KeyboardInterrupt\nsignal.signal(signal.SIGTERM, interrupted)\nchild_env = dict(os.environ, TMPDIR=\"/private/tmp\", PYTHONDONTWRITEBYTECODE=\"1\")\nchild = subprocess.Popen(sys.argv[1:], start_new_session=True, env=child_env)\ntry:\n    result = child.wait(timeout=180)\nexcept BaseException:\n    try:\n        os.killpg(child.pid, signal.SIGKILL)\n    except ProcessLookupError:\n        pass\n    child.wait(timeout=10)\n    raise\nraise SystemExit(result)\n' .venv/bin/ruff check --no-cache tests/fixtures/search_status_owned.py tests/integration/search/test_search_status_budget_writes.py tests/integration/search/test_search_status_budget_shell.py tests/integration/search/test_search_status_route_writes.py tests/integration/search/test_search_status_route_shell.py tests/integration/search/test_search_status_route_policy.py tests/integration/search/test_search_status_validation_transitions.py tests/integration/search/test_search_status_start_replay.py tests/integration/search/test_search_route_persistence.py tests/integration/search/test_search_owned_route_empty_released.py tests/integration/search/test_search_owned_route_entry_faults.py tests/integration/search/test_search_accounting_verification.py tests/integration/search/test_search_budget.py tests/unit/budget/test_boundaries.py tests/integration/search/test_search_status_mutations.py tests/integration/search/test_search_durable_subject_projections.py tests/integration/search/test_search_durable_subject_routes.py",
+      "result": {
+        "chunk_id": "ff57af",
+        "wall_time_seconds": 0.190600541,
+        "exit_code": 0,
+        "original_token_count": 5,
+        "output": "All checks passed!\n"
+      }
+    },
+    {
+      "cmd": "PYTHONDONTWRITEBYTECODE=1 .venv/bin/python -c '\nimport os, signal, subprocess, sys\ndisk = os.statvfs(\".\")\nif disk.f_bavail * disk.f_frsize < 512 * 1024 * 1024:\n    raise SystemExit(\"insufficient scratch space: test not launched\")\ndef interrupted(signum, frame):\n    raise KeyboardInterrupt\nsignal.signal(signal.SIGTERM, interrupted)\nchild_env = dict(os.environ, TMPDIR=\"/private/tmp\", PYTHONDONTWRITEBYTECODE=\"1\")\nchild = subprocess.Popen(sys.argv[1:], start_new_session=True, env=child_env)\ntry:\n    result = child.wait(timeout=180)\nexcept BaseException:\n    try:\n        os.killpg(child.pid, signal.SIGKILL)\n    except ProcessLookupError:\n        pass\n    child.wait(timeout=10)\n    raise\nraise SystemExit(result)\n' .venv/bin/pytest -p no:cacheprovider -q --tb=short tests/integration/search/test_search_durable_subject_binding_baseline.py tests/integration/search/test_search_durable_subject_binding.py tests/integration/search/test_search_subject_binding_migration.py tests/integration/search/test_search_status_schema.py tests/integration/search/test_search_process_binding_baseline.py tests/integration/search/test_search_subject_binding.py tests/integration/search/test_search_subject_capture_fixture.py tests/unit/budget/test_boundaries.py::test_web_search_budget_requires_exact_current_provider_review_purpose tests/unit/budget/test_boundaries.py::test_web_search_budget_uses_real_provider_review_price_and_inserts_reservation tests/integration/search/test_search_budget.py::test_search_call_count_is_server_issued_and_exactly_one tests/integration/search/test_search_status_budget_writes.py::test_malformed_actual_ownership_rejects_before_any_source_insert tests/integration/search/test_search_status_route_writes.py::test_wrong_authentic_owner_or_forged_capability_rejects_without_source_write tests/integration/search/test_search_status_start_replay.py::test_exact_record_and_start_identity_rejects_without_read tests/integration/search/test_search_accounting_verification.py::test_real_success_reopens_in_caller_uow_without_writes tests/integration/search/test_search_owned_route_entry_faults.py::test_unowned_mixed_selected_set_rejects_before_first_financial_mutation tests/integration/search/test_search_status_mutations.py tests/integration/search/test_search_durable_subject_projections.py tests/integration/search/test_search_durable_subject_routes.py",
+      "result": {
+        "chunk_id": "781148",
+        "wall_time_seconds": 1.000539916,
+        "session_id": 23691,
+        "original_token_count": 0,
+        "output": ""
+      }
+    },
+    {
+      "cmd": "PYTHONDONTWRITEBYTECODE=1 .venv/bin/python -c '\nimport os, signal, subprocess, sys\ndisk = os.statvfs(\".\")\nif disk.f_bavail * disk.f_frsize < 512 * 1024 * 1024:\n    raise SystemExit(\"insufficient scratch space: test not launched\")\ndef interrupted(signum, frame):\n    raise KeyboardInterrupt\nsignal.signal(signal.SIGTERM, interrupted)\nchild_env = dict(os.environ, TMPDIR=\"/private/tmp\", PYTHONDONTWRITEBYTECODE=\"1\")\nchild = subprocess.Popen(sys.argv[1:], start_new_session=True, env=child_env)\ntry:\n    result = child.wait(timeout=180)\nexcept BaseException:\n    try:\n        os.killpg(child.pid, signal.SIGKILL)\n    except ProcessLookupError:\n        pass\n    child.wait(timeout=10)\n    raise\nraise SystemExit(result)\n' .venv/bin/ruff format --check --no-cache tests/fixtures/search_status_owned.py tests/integration/search/test_search_status_budget_writes.py tests/integration/search/test_search_status_budget_shell.py tests/integration/search/test_search_status_route_writes.py tests/integration/search/test_search_status_route_shell.py tests/integration/search/test_search_status_route_policy.py tests/integration/search/test_search_status_validation_transitions.py tests/integration/search/test_search_status_start_replay.py tests/integration/search/test_search_route_persistence.py tests/integration/search/test_search_owned_route_empty_released.py tests/integration/search/test_search_owned_route_entry_faults.py tests/integration/search/test_search_accounting_verification.py tests/integration/search/test_search_budget.py tests/unit/budget/test_boundaries.py tests/integration/search/test_search_status_mutations.py tests/integration/search/test_search_durable_subject_projections.py tests/integration/search/test_search_durable_subject_routes.py",
+      "result": {
+        "chunk_id": "117d90",
+        "wall_time_seconds": 0.273133042,
+        "exit_code": 0,
+        "original_token_count": 7,
+        "output": "17 files already formatted\n"
+      }
+    },
+    {
+      "poll": "final465",
+      "result": {
+        "chunk_id": "fddc12",
+        "wall_time_seconds": 5.004412458,
+        "session_id": 23691,
+        "original_token_count": 104,
+        "output": "........................................................................ [ 15%]\n........................................................................ [ 31%]\n........................................................................ [ 46%]\n........................................................................ [ 62%]\n........................................................................ [ 77%]\n..............."
+      }
+    },
+    {
+      "poll": "final",
+      "result": {
+        "chunk_id": "4109ec",
+        "wall_time_seconds": 5.00122575,
+        "session_id": 23691,
+        "original_token_count": 13,
+        "output": "................................................."
+      }
+    },
+    {
+      "poll": "final-terminal",
+      "result": {
+        "chunk_id": "fa6c82",
+        "wall_time_seconds": 0.0000085,
+        "exit_code": 0,
+        "original_token_count": 310,
+        "output": "........ [ 93%]\n................................                                         [100%]\n=============================== warnings summary ===============================\n.venv/lib/python3.12/site-packages/langgraph/checkpoint/base/__init__.py:17\n  /Users/smishra9/Applications/funProj/Projec_TunTun/Project_TunTun/.worktrees/live-cloud-production-composition/.venv/lib/python3.12/site-packages/langgraph/checkpoint/base/__init__.py:17: LangChainPendingDeprecationWarning: The default value of `allowed_objects` will change in a future version. Pass an explicit value (e.g., allowed_objects='messages' or allowed_objects='core') to suppress this warning.\n    from langgraph.checkpoint.serde.jsonplus import JsonPlusSerializer\n\n.venv/lib/python3.12/site-packages/_pytest/config/__init__.py:833\n  /Users/smishra9/Applications/funProj/Projec_TunTun/Project_TunTun/.worktrees/live-cloud-production-composition/.venv/lib/python3.12/site-packages/_pytest/config/__init__.py:833: PytestAssertRewriteWarning: Module already imported so cannot be rewritten; tests.fixtures.provider_routes\n    self.import_plugin(import_spec)\n\n-- Docs: https://docs.pytest.org/en/stable/how-to/capture-warnings.html\n464 passed, 2 warnings in 87.42s (0:01:27)\n"
+      }
+    }
+  ]
+}

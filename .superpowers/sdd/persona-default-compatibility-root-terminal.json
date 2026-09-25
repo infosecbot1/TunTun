@@ -1,0 +1,147 @@
+[
+  {
+    "kind": "exec_command",
+    "args": {
+      "cmd": "bounded() {\n  .venv/bin/python -c '\nimport os, signal, subprocess, sys\ndef interrupted(signum, frame):\n    raise KeyboardInterrupt\nsignal.signal(signal.SIGTERM, interrupted)\nchild_env = dict(os.environ, TMPDIR=\"/private/tmp\", PYTHONDONTWRITEBYTECODE=\"1\")\nchild = subprocess.Popen(sys.argv[1:], start_new_session=True, env=child_env)\ntry:\n    result = child.wait(timeout=180)\nexcept BaseException:\n    try:\n        os.killpg(child.pid, signal.SIGKILL)\n    except ProcessLookupError:\n        pass\n    child.wait(timeout=10)\n    raise\nraise SystemExit(result)\n' \"$@\"\n}\n\nbounded .venv/bin/pytest -p no:cacheprovider -q tests/unit/persona/test_profile_default_context.py",
+      "workdir": "/Users/smishra9/Applications/funProj/Projec_TunTun/Project_TunTun/.worktrees/live-cloud-production-composition",
+      "max_output_tokens": 7000,
+      "yield_time_ms": 1000
+    },
+    "result": {
+      "chunk_id": "1af215",
+      "wall_time_seconds": 1.021524042,
+      "session_id": 24379,
+      "original_token_count": 0,
+      "output": ""
+    }
+  },
+  {
+    "kind": "write_stdin",
+    "args": {
+      "session_id": 24379,
+      "chars": "",
+      "yield_time_ms": 1000,
+      "max_output_tokens": 6500
+    },
+    "result": {
+      "chunk_id": "09191f",
+      "wall_time_seconds": 0.000017917,
+      "exit_code": 1,
+      "original_token_count": 1484,
+      "output": "FF                                                                       [100%]\n=================================== FAILURES ===================================\n_________ test_canonical_profile_default_builds_bounded_context[owner] _________\n\nprofile_service = <tuntun_core.services.identity.profiles.ProfileService object at 0x10ffd1280>\nprofile_factory = <tests.identity_support.ProfileFactory object at 0x10ffd13a0>\nnow = datetime.datetime(2026, 8, 27, 8, 0, tzinfo=datetime.timezone.utc)\nprofile_class = <ProfileClass.OWNER: 'owner'>\n\n    @pytest.mark.asyncio\n    @pytest.mark.parametrize(\"profile_class\", (ProfileClass.OWNER, ProfileClass.ADULT))\n    async def test_canonical_profile_default_builds_bounded_context(\n        profile_service, profile_factory, now, profile_class\n    ) -> None:\n        profile = profile_factory(profile_class, name=\"private-default-profile-sentinel\")\n        projection = await profile_service.get_persona_projection(\n            profile.household_id, profile.id, now\n        )\n        assert projection.model_dump() == {\n            \"role\": profile_class.value,\n            \"context\": \"general\",\n            \"tone\": \"neutral\",\n            \"depth\": \"standard\",\n            \"learning_level\": \"none\",\n        }\n        builder = ContextBuilder(PersonaBuilder.from_directory(Path(\"prompts\")))\n>       messages = builder.messages(projection, \"en\", \"Hello\")\n                   ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^\n\ntests/unit/persona/test_profile_default_context.py:28: \n_ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ \napps/core/src/tuntun_core/services/context_builder.py:36: in messages\n    system = self._prompts.build(persona, language)\n             ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^\napps/core/src/tuntun_core/services/persona_builder.py:249: in build\n    _require_safe_projection(persona)\n_ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ \n\npersona = PersonaProjection(role='owner', context='general', tone='neutral', depth='standard', learning_level='none')\n\n    def _require_safe_projection(persona: PersonaProjection) -> None:\n        if (\n            persona.role,\n            persona.context,\n            persona.tone,\n            persona.depth,\n            persona.learning_level,\n        ) not in _SAFE_PROJECTION_MATRIX:\n>           raise ValueError(\"unsafe persona projection\")\nE           ValueError: unsafe persona projection\n\napps/core/src/tuntun_core/services/persona_builder.py:285: ValueError\n_________ test_canonical_profile_default_builds_bounded_context[adult] _________\n\nprofile_service = <tuntun_core.services.identity.profiles.ProfileService object at 0x1100288c0>\nprofile_factory = <tests.identity_support.ProfileFactory object at 0x1100292b0>\nnow = datetime.datetime(2026, 8, 27, 8, 0, tzinfo=datetime.timezone.utc)\nprofile_class = <ProfileClass.ADULT: 'adult'>\n\n    @pytest.mark.asyncio\n    @pytest.mark.parametrize(\"profile_class\", (ProfileClass.OWNER, ProfileClass.ADULT))\n    async def test_canonical_profile_default_builds_bounded_context(\n        profile_service, profile_factory, now, profile_class\n    ) -> None:\n        profile = profile_factory(profile_class, name=\"private-default-profile-sentinel\")\n        projection = await profile_service.get_persona_projection(\n            profile.household_id, profile.id, now\n        )\n        assert projection.model_dump() == {\n            \"role\": profile_class.value,\n            \"context\": \"general\",\n            \"tone\": \"neutral\",\n            \"depth\": \"standard\",\n            \"learning_level\": \"none\",\n        }\n        builder = ContextBuilder(PersonaBuilder.from_directory(Path(\"prompts\")))\n>       messages = builder.messages(projection, \"en\", \"Hello\")\n                   ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^\n\ntests/unit/persona/test_profile_default_context.py:28: \n_ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ \napps/core/src/tuntun_core/services/context_builder.py:36: in messages\n    system = self._prompts.build(persona, language)\n             ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^\napps/core/src/tuntun_core/services/persona_builder.py:249: in build\n    _require_safe_projection(persona)\n_ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ \n\npersona = PersonaProjection(role='adult', context='general', tone='neutral', depth='standard', learning_level='none')\n\n    def _require_safe_projection(persona: PersonaProjection) -> None:\n        if (\n            persona.role,\n            persona.context,\n            persona.tone,\n            persona.depth,\n            persona.learning_level,\n        ) not in _SAFE_PROJECTION_MATRIX:\n>           raise ValueError(\"unsafe persona projection\")\nE           ValueError: unsafe persona projection\n\napps/core/src/tuntun_core/services/persona_builder.py:285: ValueError\n=============================== warnings summary ===============================\n.venv/lib/python3.12/site-packages/langgraph/checkpoint/base/__init__.py:17\n  /Users/smishra9/Applications/funProj/Projec_TunTun/Project_TunTun/.worktrees/live-cloud-production-composition/.venv/lib/python3.12/site-packages/langgraph/checkpoint/base/__init__.py:17: LangChainPendingDeprecationWarning: The default value of `allowed_objects` will change in a future version. Pass an explicit value (e.g., allowed_objects='messages' or allowed_objects='core') to suppress this warning.\n    from langgraph.checkpoint.serde.jsonplus import JsonPlusSerializer\n\n-- Docs: https://docs.pytest.org/en/stable/how-to/capture-warnings.html\n=========================== short test summary info ============================\nFAILED tests/unit/persona/test_profile_default_context.py::test_canonical_profile_default_builds_bounded_context[owner]\nFAILED tests/unit/persona/test_profile_default_context.py::test_canonical_profile_default_builds_bounded_context[adult]\n2 failed, 1 warning in 0.26s\n"
+    }
+  },
+  {
+    "kind": "exec_command",
+    "args": {
+      "cmd": "bounded() {\n  .venv/bin/python -c '\nimport os, signal, subprocess, sys\ndef interrupted(signum, frame):\n    raise KeyboardInterrupt\nsignal.signal(signal.SIGTERM, interrupted)\nchild_env = dict(os.environ, TMPDIR=\"/private/tmp\", PYTHONDONTWRITEBYTECODE=\"1\")\nchild = subprocess.Popen(sys.argv[1:], start_new_session=True, env=child_env)\ntry:\n    result = child.wait(timeout=180)\nexcept BaseException:\n    try:\n        os.killpg(child.pid, signal.SIGKILL)\n    except ProcessLookupError:\n        pass\n    child.wait(timeout=10)\n    raise\nraise SystemExit(result)\n' \"$@\"\n}\n\nbounded .venv/bin/pytest -p no:cacheprovider -q tests/unit/persona/test_profile_default_context.py tests/unit/persona/test_persona_builder.py tests/unit/identity/test_profiles.py::test_missing_personalization_uses_neutral_adult_defaults_not_guest",
+      "workdir": "/Users/smishra9/Applications/funProj/Projec_TunTun/Project_TunTun/.worktrees/live-cloud-production-composition",
+      "max_output_tokens": 5000,
+      "yield_time_ms": 1000
+    },
+    "result": {
+      "chunk_id": "f8f16c",
+      "wall_time_seconds": 1.001141958,
+      "session_id": 97369,
+      "original_token_count": 0,
+      "output": ""
+    }
+  },
+  {
+    "kind": "write_stdin",
+    "args": {
+      "session_id": 97369,
+      "chars": "",
+      "yield_time_ms": 1000,
+      "max_output_tokens": 5000
+    },
+    "result": {
+      "chunk_id": "9d72ae",
+      "wall_time_seconds": 0.000005792,
+      "exit_code": 0,
+      "original_token_count": 205,
+      "output": ".....................                                                    [100%]\n=============================== warnings summary ===============================\n.venv/lib/python3.12/site-packages/langgraph/checkpoint/base/__init__.py:17\n  /Users/smishra9/Applications/funProj/Projec_TunTun/Project_TunTun/.worktrees/live-cloud-production-composition/.venv/lib/python3.12/site-packages/langgraph/checkpoint/base/__init__.py:17: LangChainPendingDeprecationWarning: The default value of `allowed_objects` will change in a future version. Pass an explicit value (e.g., allowed_objects='messages' or allowed_objects='core') to suppress this warning.\n    from langgraph.checkpoint.serde.jsonplus import JsonPlusSerializer\n\n-- Docs: https://docs.pytest.org/en/stable/how-to/capture-warnings.html\n21 passed, 1 warning in 0.40s\n"
+    }
+  },
+  {
+    "kind": "exec_command",
+    "args": {
+      "cmd": "bounded() {\n  .venv/bin/python -c '\nimport os, signal, subprocess, sys\ndef interrupted(signum, frame):\n    raise KeyboardInterrupt\nsignal.signal(signal.SIGTERM, interrupted)\nchild_env = dict(os.environ, TMPDIR=\"/private/tmp\", PYTHONDONTWRITEBYTECODE=\"1\")\nchild = subprocess.Popen(sys.argv[1:], start_new_session=True, env=child_env)\ntry:\n    result = child.wait(timeout=180)\nexcept BaseException:\n    try:\n        os.killpg(child.pid, signal.SIGKILL)\n    except ProcessLookupError:\n        pass\n    child.wait(timeout=10)\n    raise\nraise SystemExit(result)\n' \"$@\"\n}\n\nbounded .venv/bin/ruff check apps/core/src/tuntun_core/services/persona_builder.py tests/unit/persona/test_profile_default_context.py\nbounded .venv/bin/ruff format --check apps/core/src/tuntun_core/services/persona_builder.py tests/unit/persona/test_profile_default_context.py",
+      "workdir": "/Users/smishra9/Applications/funProj/Projec_TunTun/Project_TunTun/.worktrees/live-cloud-production-composition",
+      "max_output_tokens": 5000,
+      "yield_time_ms": 1000
+    },
+    "result": {
+      "chunk_id": "27b59a",
+      "wall_time_seconds": 0.483899125,
+      "exit_code": 1,
+      "original_token_count": 140,
+      "output": "All checks passed!\nunformatted: File would be reformatted\n  --> tests/unit/persona/test_profile_default_context.py:17:63\n   |\n16 |     profile = profile_factory(profile_class, name=\"private-default-profile-sentinel\")\n   -     projection = await profile_service.get_persona_projection(\n   -         profile.household_id, profile.id, now\n   -     )\n17 +     projection = await profile_service.get_persona_projection(profile.household_id, profile.id, now)\n18 |     assert projection.model_dump() == {\n   |\n\n1 file would be reformatted, 1 file already formatted\n"
+    }
+  },
+  {
+    "kind": "exec_command",
+    "args": {
+      "cmd": "bounded() {\n  .venv/bin/python -c '\nimport os, signal, subprocess, sys\ndef interrupted(signum, frame):\n    raise KeyboardInterrupt\nsignal.signal(signal.SIGTERM, interrupted)\nchild_env = dict(os.environ, TMPDIR=\"/private/tmp\", PYTHONDONTWRITEBYTECODE=\"1\")\nchild = subprocess.Popen(sys.argv[1:], start_new_session=True, env=child_env)\ntry:\n    result = child.wait(timeout=180)\nexcept BaseException:\n    try:\n        os.killpg(child.pid, signal.SIGKILL)\n    except ProcessLookupError:\n        pass\n    child.wait(timeout=10)\n    raise\nraise SystemExit(result)\n' \"$@\"\n}\n\nbounded .venv/bin/pytest -p no:cacheprovider -q tests/unit/persona/test_profile_default_context.py tests/unit/persona/test_persona_builder.py tests/unit/identity/test_profiles.py::test_missing_personalization_uses_neutral_adult_defaults_not_guest\nbounded .venv/bin/ruff check apps/core/src/tuntun_core/services/persona_builder.py tests/unit/persona/test_profile_default_context.py\nbounded .venv/bin/ruff format --check apps/core/src/tuntun_core/services/persona_builder.py tests/unit/persona/test_profile_default_context.py",
+      "workdir": "/Users/smishra9/Applications/funProj/Projec_TunTun/Project_TunTun/.worktrees/live-cloud-production-composition",
+      "max_output_tokens": 5500,
+      "yield_time_ms": 1000
+    },
+    "result": {
+      "chunk_id": "71769d",
+      "wall_time_seconds": 1.002026333,
+      "session_id": 62124,
+      "original_token_count": 0,
+      "output": ""
+    }
+  },
+  {
+    "kind": "write_stdin",
+    "args": {
+      "session_id": 62124,
+      "chars": "",
+      "yield_time_ms": 1000,
+      "max_output_tokens": 5000
+    },
+    "result": {
+      "chunk_id": "a4ee8d",
+      "wall_time_seconds": 0.00000775,
+      "exit_code": 0,
+      "original_token_count": 216,
+      "output": ".....................                                                    [100%]\n=============================== warnings summary ===============================\n.venv/lib/python3.12/site-packages/langgraph/checkpoint/base/__init__.py:17\n  /Users/smishra9/Applications/funProj/Projec_TunTun/Project_TunTun/.worktrees/live-cloud-production-composition/.venv/lib/python3.12/site-packages/langgraph/checkpoint/base/__init__.py:17: LangChainPendingDeprecationWarning: The default value of `allowed_objects` will change in a future version. Pass an explicit value (e.g., allowed_objects='messages' or allowed_objects='core') to suppress this warning.\n    from langgraph.checkpoint.serde.jsonplus import JsonPlusSerializer\n\n-- Docs: https://docs.pytest.org/en/stable/how-to/capture-warnings.html\n21 passed, 1 warning in 0.41s\nAll checks passed!\n2 files already formatted\n"
+    }
+  },
+  {
+    "kind": "exec_command",
+    "args": {
+      "cmd": "bounded() {\n  .venv/bin/python -c '\nimport os, signal, subprocess, sys\ndef interrupted(signum, frame):\n    raise KeyboardInterrupt\nsignal.signal(signal.SIGTERM, interrupted)\nchild_env = dict(os.environ, TMPDIR=\"/private/tmp\", PYTHONDONTWRITEBYTECODE=\"1\")\nchild = subprocess.Popen(sys.argv[1:], start_new_session=True, env=child_env)\ntry:\n    result = child.wait(timeout=180)\nexcept BaseException:\n    try:\n        os.killpg(child.pid, signal.SIGKILL)\n    except ProcessLookupError:\n        pass\n    child.wait(timeout=10)\n    raise\nraise SystemExit(result)\n' \"$@\"\n}\n\nbounded .venv/bin/mypy --strict --no-incremental --cache-dir=/dev/null apps/core/src/tuntun_core/services/persona_builder.py",
+      "workdir": "/Users/smishra9/Applications/funProj/Projec_TunTun/Project_TunTun/.worktrees/live-cloud-production-composition",
+      "max_output_tokens": 4000,
+      "yield_time_ms": 1000
+    },
+    "result": {
+      "chunk_id": "dc63b9",
+      "wall_time_seconds": 1.001658209,
+      "session_id": 67607,
+      "original_token_count": 0,
+      "output": ""
+    }
+  },
+  {
+    "kind": "write_stdin",
+    "args": {
+      "session_id": 67607,
+      "chars": "",
+      "yield_time_ms": 1000,
+      "max_output_tokens": 4000
+    },
+    "result": {
+      "chunk_id": "f7c6f2",
+      "wall_time_seconds": 0.000012084,
+      "exit_code": 0,
+      "original_token_count": 35,
+      "output": "pyproject.toml: note: unused section(s): module = ['LocalAuthentication', 'Quartz', 'Security']\nSuccess: no issues found in 1 source file\n"
+    }
+  }
+]
+

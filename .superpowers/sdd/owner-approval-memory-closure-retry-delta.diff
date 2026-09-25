@@ -1,0 +1,108 @@
+--- .superpowers/sdd/owner-approval-memory-closure-retry-before/tests/integration/data_lifecycle/test_export_delete.py	2026-09-22 03:59:07
++++ tests/integration/data_lifecycle/test_export_delete.py	2026-09-22 03:54:14
+@@ -2274,7 +2274,7 @@
+         ).profile_delete(deletion.validated.draft, deletion.validated.binding)
+         auth = _auth(deletion.validated.binding)
+         await SqlProfileDeletionJobRepository(factory, clock).begin_or_resume(command, auth)
+-        return factory, clock, profile_id, deletion, action, memory, auth
++        return factory, clock, profile_id, deletion, action, memory, auth, identity
+     except BaseException as error:
+         try:
+             await factory.aclose()
+@@ -5906,8 +5906,80 @@
+         ).scalar_one()
+     assert statuses == ("expired", "expired")
+     assert legacy_events == 0
++
++
++@pytest.mark.asyncio
++async def test_profile_destroyer_cascade_retry_preserves_first_closure_bytes(
++    lifecycle_database: _LifecycleDatabase,
++) -> None:
++    (
++        factory,
++        clock,
++        profile_id,
++        deletion,
++        action,
++        memory,
++        auth,
++        identity,
++    ) = await _profile_closure_scenario(lifecycle_database)
++    try:
++        keys = _task1_test_keys()
++        destroyer = SqlProfileDataDestroyer(
++            factory,
++            clock,
++            closures=_profile_approval_closures(keys),
++            subject_revocations=identity.subject_revocation_cascade,
++        )
++
++        first_receipt = await destroyer.destroy_profile_data(profile_id, 3, auth)
++        first_rows = {
++            ("action", action.proposal_id): _profile_approval_event_rows(
++                lifecycle_database,
++                "action",
++                action.proposal_id,
++            ),
++            ("memory", memory.draft.proposal_id): _profile_approval_event_rows(
++                lifecycle_database,
++                "memory",
++                memory.draft.proposal_id,
++            ),
++            ("action", deletion.proposal_id): _profile_approval_event_rows(
++                lifecycle_database,
++                "action",
++                deletion.proposal_id,
++            ),
++        }
++        with lifecycle_database.engine.connect() as connection:
++            revoked_state = connection.exec_driver_sql(
++                "SELECT active,version,revoked_at FROM subjects WHERE id=?",
++                (str(profile_id),),
++            ).one()
++        assert revoked_state == (0, 4, utc_storage(clock.now()))
+ 
++        for (namespace, request_id), rows in first_rows.items():
++            assert len(rows) == 1
++            closure = _open_profile_event(keys, namespace, request_id, rows[0])
++            assert type(closure) is ApprovalClosureEvidence
++            assert closure.cause == "subject_revoked"
++            assert closure.actor_subject_id is None
++            assert closure.closed_at == clock.now()
+ 
++        replay_receipt = await destroyer.destroy_profile_data(profile_id, 3, auth)
++        replay_rows = {
++            key: _profile_approval_event_rows(
++                lifecycle_database,
++                key[0],
++                key[1],
++            )
++            for key in first_rows
++        }
++    finally:
++        await factory.aclose()
++
++    assert replay_receipt == first_receipt
++    assert replay_rows == first_rows
++
++
+ @pytest.mark.asyncio
+ async def test_profile_destroyer_damaged_selected_request_rolls_back_every_inventory_effect(
+     lifecycle_database: _LifecycleDatabase,
+@@ -5920,6 +5992,7 @@
+         action,
+         memory,
+         auth,
++        _identity,
+     ) = await _profile_closure_scenario(lifecycle_database)
+     try:
+         with lifecycle_database.engine.begin() as connection:
+@@ -6015,6 +6088,7 @@
+         action,
+         memory,
+         auth,
++        _identity,
+     ) = await _profile_closure_scenario(lifecycle_database)
+     task: asyncio.Task[object] | None = None
+     waiter: asyncio.Task[bool] | None = None

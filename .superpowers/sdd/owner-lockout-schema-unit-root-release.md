@@ -1,0 +1,9 @@
+# ROOT bounded schema-unit implementation release
+
+2026-09-24. ROOT fully read readiness inventoryec2e4210 and adopts its bounded staging order: remaining original terminal/readback/scope test bodies are required for joint Tasks1–3 acceptance, not a reason to block independently reviewed0026 implementation. Task4 is not an added prerequisite.
+
+ROOT releases the existing finite `tests/integration/storage/test_owner_lockout_migration.py` module for a full preimplementation RED under corrected/independently accepted e476889a custody, unique scratch, current180-second process group and512MiB free-space guard. No source edits during that group. Expected missing0026/sourcepackage failures must be distinguished from native/fixture defects. Existing single native selector already reached missing0026 after real prior schema/seed and normal guarded teardown.
+
+After terminal RED, ROOT may stage the frozen main's exact migration constants/additive helpers, schema builder, immutable triggers and canonical challenge rebuild/entrypoints, plus the reviewed package/Makefile head mapping assertions. Preserve0025/historical revisions and all unrelated dirty state. This is implementation of the bounded schema unit only, not connected recovery acceptance or exposure. Normal current-head WebAuthn options gates require the already-reviewed challenge-retention correction/cases; no installed database, package build/install, public route/container composition or native authentication is authorized. Existing partial identity fixture migration is a separately scoped follow-on, not silently included.
+
+ROOT owns Python edits/runtime. Agents remain source-only. No Git writes, manual cleanup, environment modifications, dependency installs, network/robot/VPN operations, authority fabrication or hold clearing.

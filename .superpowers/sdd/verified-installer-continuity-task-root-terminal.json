@@ -1,0 +1,59 @@
+{
+  "installer-root-gate": [
+    {
+      "chunk_id": "8c6712",
+      "wall_time_seconds": 1.001159625,
+      "session_id": 89284,
+      "original_token_count": 0,
+      "output": ""
+    },
+    {
+      "chunk_id": "ada924",
+      "wall_time_seconds": 0.000006667,
+      "exit_code": 0,
+      "original_token_count": 268,
+      "output": "........................................................................ [ 26%]\n........................................................................ [ 52%]\n........................................................................ [ 78%]\n...........................................................              [100%]\n=============================== warnings summary ===============================\n.venv/lib/python3.12/site-packages/langgraph/checkpoint/base/__init__.py:17\n  /Users/smishra9/Applications/funProj/Projec_TunTun/Project_TunTun/.worktrees/live-cloud-production-composition/.venv/lib/python3.12/site-packages/langgraph/checkpoint/base/__init__.py:17: LangChainPendingDeprecationWarning: The default value of `allowed_objects` will change in a future version. Pass an explicit value (e.g., allowed_objects='messages' or allowed_objects='core') to suppress this warning.\n    from langgraph.checkpoint.serde.jsonplus import JsonPlusSerializer\n\n-- Docs: https://docs.pytest.org/en/stable/how-to/capture-warnings.html\n275 passed, 1 warning in 74.57s (0:01:14)\n"
+    }
+  ],
+  "installer-root-ruff": [
+    {
+      "chunk_id": "7aa57a",
+      "wall_time_seconds": 0.979805708,
+      "exit_code": 0,
+      "original_token_count": 5,
+      "output": "All checks passed!\n"
+    }
+  ],
+  "installer-root-format": [
+    {
+      "chunk_id": "ed1823",
+      "wall_time_seconds": 1.002618625,
+      "session_id": 83794,
+      "original_token_count": 0,
+      "output": ""
+    },
+    {
+      "chunk_id": "9c1b7d",
+      "wall_time_seconds": 0.000005583,
+      "exit_code": 0,
+      "original_token_count": 7,
+      "output": "7 files already formatted\n"
+    }
+  ],
+  "installer-root-mypy": [
+    {
+      "chunk_id": "f74ed7",
+      "wall_time_seconds": 1.001397541,
+      "session_id": 21243,
+      "original_token_count": 0,
+      "output": ""
+    },
+    {
+      "chunk_id": "38dd86",
+      "wall_time_seconds": 0.000005042,
+      "exit_code": 0,
+      "original_token_count": 35,
+      "output": "pyproject.toml: note: unused section(s): module = ['LocalAuthentication', 'Quartz', 'Security']\nSuccess: no issues found in 5 source files\n"
+    }
+  ]
+}

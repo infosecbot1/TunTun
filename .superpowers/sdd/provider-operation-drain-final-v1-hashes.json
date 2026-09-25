@@ -1,0 +1,70 @@
+[
+  {
+    "path": "apps/core/src/tuntun_core/services/privacy/operation_lifetime.py",
+    "sha256": "5497ff5119fdac94744292ec649399876d97d43ad5e64005ac28b02f89d9c74d"
+  },
+  {
+    "path": "tests/unit/privacy/test_operation_lifetime.py",
+    "sha256": "5a6a0889197ad908fa0cfbf15ef4279c48e4a606eeba7990443da70715f4c26f"
+  },
+  {
+    "path": "apps/core/src/tuntun_core/services/providers/attempts.py",
+    "sha256": "223a1704cdc0994f6dec382ecae17817a36274371a8f3832f788e6c20efedd6c"
+  },
+  {
+    "path": "tests/integration/providers/test_attempt_operation_lifetime.py",
+    "sha256": "09d488f5591b627f81caf4d3d8f42cd049a0e0dabf7319b25719849b79552096"
+  },
+  {
+    "path": "apps/core/src/tuntun_core/services/sessions/turn_coordinator.py",
+    "sha256": "7f59af8ea3326315b74159560d782f61d84404bf7f37c64ae4894e8acc8bcac0"
+  },
+  {
+    "path": "apps/core/src/tuntun_core/services/sessions/manager.py",
+    "sha256": "227a516ad788653f46d31e12a558614ed0742ca455bf0580dd91ded5c773da82"
+  },
+  {
+    "path": "tests/integration/test_provider_operation_drain.py",
+    "sha256": "84c6c9a7619e10be19934e6b4705dc57912d2b388564e4dbc567f703e53b45b1"
+  },
+  {
+    "path": "tests/integration/budget/test_provider_operation_budget_drain.py",
+    "sha256": "1acfa153dd12d6e6e707476461be4528b4fe1bb1c353ce792413364adf3584f2"
+  },
+  {
+    "path": "apps/core/src/tuntun_core/bootstrap/container.py",
+    "sha256": "8acd11396243c91d16007c84ab943a2d25df696a190f59824396041a51ea34e7"
+  },
+  {
+    "path": "apps/core/src/tuntun_core/bootstrap/installed_live_cloud_production.py",
+    "sha256": "4728c122079186ab0b44ca1b29b899541206c4c123786f150d9f4ca1f79b99f4"
+  },
+  {
+    "path": "apps/core/src/tuntun_core/adapters/openai/poc_voice.py",
+    "sha256": "b107f8396331c760ed70cf75b52376e69e6381c7d8f64b043823d509db58bca9"
+  },
+  {
+    "path": "tests/integration/identity/test_production_container_wiring.py",
+    "sha256": "9ff5b2a22c4173a71e64d2e911c486ea769b401e7ac4e05795ccb38cf1381dde"
+  },
+  {
+    "path": "tests/unit/poc/test_openai_poc_voice.py",
+    "sha256": "6b9896c949392829d2c3bf8c2e1c152c74f608cf8f94e987f9a4bfbde8362333"
+  },
+  {
+    "path": "tests/integration/test_installed_guest_ptt_offline.py",
+    "sha256": "8dc4c0d900c7e07e2266cc560c3b50f45c3a0acb3b7ff198b44156ba65e79c6b"
+  },
+  {
+    "path": "tests/integration/api/test_guest_bootstrap.py",
+    "sha256": "8f1c0475e8d85aa8c8b7976490d6333c7aba5d24eeec3e5ef40b39e9f3aae568"
+  },
+  {
+    "path": "docs/superpowers/specs/2026-09-21-provider-operation-drain-design.md",
+    "sha256": "30ddcbced75da8a5ce2422c06715e964b5d29a56ea965a22f8442ef1d546358d"
+  },
+  {
+    "path": "docs/superpowers/plans/2026-09-21-provider-operation-drain.md",
+    "sha256": "03437ca9dc4225d8e7cf5256df6d7b981452f34b6c941214acefa7924babf980"
+  }
+]

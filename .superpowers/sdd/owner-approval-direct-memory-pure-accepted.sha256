@@ -1,0 +1,2 @@
+e055b1cffe28937215853ca94e7b0b855a36a4101fe64e8d90c1773cfe3d1dcc  apps/core/src/tuntun_core/services/memory/direct_approval_history.py
+25d04479e0361f203a7f33aacb062310cbc31406e4c698676f415eae8ead15d7  tests/unit/memory/test_direct_approval_history.py

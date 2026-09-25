@@ -1,0 +1,19 @@
+{
+  "node": "tests/integration/search/test_search_borrowed_subject_capture_fixture.py::test_borrowed_capture_keeps_exact_native_roots[one_turn]",
+  "chunks": [
+    {
+      "chunk_id": "b1e907",
+      "wall_time_seconds": 1.001871709,
+      "session_id": 54629,
+      "original_token_count": 0,
+      "output": ""
+    },
+    {
+      "chunk_id": "17f7f7",
+      "wall_time_seconds": 0.000009959,
+      "exit_code": 1,
+      "original_token_count": 441,
+      "output": "F                                                                        [100%]\n=================================== FAILURES ===================================\n___________ test_borrowed_capture_keeps_exact_native_roots[one_turn] ___________\ntests/integration/search/test_search_borrowed_subject_capture_fixture.py:252: in test_borrowed_capture_keeps_exact_native_roots\n    _require_api()\ntests/integration/search/test_search_borrowed_subject_capture_fixture.py:45: in _require_api\n    assert callable(getattr(support, name, None)), f\"missing borrowed capture API: {name}\"\nE   AssertionError: missing borrowed capture API: prepare_borrowed_search_subject_capture\nE   assert False\nE    +  where False = callable(None)\nE    +    where None = getattr(support, 'prepare_borrowed_search_subject_capture', None)\n=============================== warnings summary ===============================\n.venv/lib/python3.12/site-packages/langgraph/checkpoint/base/__init__.py:17\n  /Users/smishra9/Applications/funProj/Projec_TunTun/Project_TunTun/.worktrees/live-cloud-production-composition/.venv/lib/python3.12/site-packages/langgraph/checkpoint/base/__init__.py:17: LangChainPendingDeprecationWarning: The default value of `allowed_objects` will change in a future version. Pass an explicit value (e.g., allowed_objects='messages' or allowed_objects='core') to suppress this warning.\n    from langgraph.checkpoint.serde.jsonplus import JsonPlusSerializer\n\n-- Docs: https://docs.pytest.org/en/stable/how-to/capture-warnings.html\n=========================== short test summary info ============================\nFAILED tests/integration/search/test_search_borrowed_subject_capture_fixture.py::test_borrowed_capture_keeps_exact_native_roots[one_turn]\n1 failed, 1 warning in 0.66s\n"
+    }
+  ]
+}

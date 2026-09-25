@@ -1,0 +1,64 @@
+{
+  "prebind-root-gate": {
+    "command": "env TMPDIR=/private/tmp .venv/bin/python -m pytest -p no:cacheprovider -q tests/integration/storage/test_prebind_native_terminal.py tests/integration/storage/test_native_terminal_lifetime.py tests/integration/storage/test_transactions.py tests/integration/storage/test_transaction_outcomes.py tests/integration/storage/test_migrations.py tests/integration/storage/test_migration_native_terminal.py tests/integration/deploy/test_installation_ownership_lifecycle.py --tb=short",
+    "results": [
+      {
+        "chunk_id": "9948f8",
+        "wall_time_seconds": 1.001504709,
+        "session_id": 53630,
+        "original_token_count": 0,
+        "output": ""
+      },
+      {
+        "chunk_id": "8c19c6",
+        "wall_time_seconds": 0.000022583,
+        "exit_code": 0,
+        "original_token_count": 266,
+        "output": "........................................................................ [ 30%]\n........................................................................ [ 61%]\n........................................................................ [ 92%]\n..................                                                       [100%]\n=============================== warnings summary ===============================\n.venv/lib/python3.12/site-packages/langgraph/checkpoint/base/__init__.py:17\n  /Users/smishra9/Applications/funProj/Projec_TunTun/Project_TunTun/.worktrees/live-cloud-production-composition/.venv/lib/python3.12/site-packages/langgraph/checkpoint/base/__init__.py:17: LangChainPendingDeprecationWarning: The default value of `allowed_objects` will change in a future version. Pass an explicit value (e.g., allowed_objects='messages' or allowed_objects='core') to suppress this warning.\n    from langgraph.checkpoint.serde.jsonplus import JsonPlusSerializer\n\n-- Docs: https://docs.pytest.org/en/stable/how-to/capture-warnings.html\n234 passed, 1 warning in 33.97s\n"
+      }
+    ]
+  },
+  "prebind-root-ruff": {
+    "command": ".venv/bin/ruff check apps/core/src/tuntun_core/adapters/sqlcipher/native_terminal.py apps/core/src/tuntun_core/adapters/sqlcipher/unit_of_work.py tests/integration/storage/test_prebind_native_terminal.py",
+    "results": [
+      {
+        "chunk_id": "d84b9d",
+        "wall_time_seconds": 0.5475325,
+        "exit_code": 0,
+        "original_token_count": 5,
+        "output": "All checks passed!\n"
+      }
+    ]
+  },
+  "prebind-root-format": {
+    "command": ".venv/bin/ruff format --check apps/core/src/tuntun_core/adapters/sqlcipher/native_terminal.py apps/core/src/tuntun_core/adapters/sqlcipher/unit_of_work.py tests/integration/storage/test_prebind_native_terminal.py",
+    "results": [
+      {
+        "chunk_id": "738fb1",
+        "wall_time_seconds": 0.271920667,
+        "exit_code": 0,
+        "original_token_count": 7,
+        "output": "3 files already formatted\n"
+      }
+    ]
+  },
+  "prebind-root-mypy": {
+    "command": "env TMPDIR=/private/tmp MYPYPATH=apps/core/src:apps/edge/src:packages/contracts/src:packages/privacy_atomic/src:packages/testing/src .venv/bin/python -m mypy --strict --no-incremental --cache-dir=/dev/null apps/core/src/tuntun_core/adapters/sqlcipher/native_terminal.py apps/core/src/tuntun_core/adapters/sqlcipher/unit_of_work.py",
+    "results": [
+      {
+        "chunk_id": "f57341",
+        "wall_time_seconds": 1.0012185,
+        "session_id": 14465,
+        "original_token_count": 0,
+        "output": ""
+      },
+      {
+        "chunk_id": "87e1b9",
+        "wall_time_seconds": 0.00000725,
+        "exit_code": 0,
+        "original_token_count": 35,
+        "output": "pyproject.toml: note: unused section(s): module = ['LocalAuthentication', 'Quartz', 'Security']\nSuccess: no issues found in 2 source files\n"
+      }
+    ]
+  }
+}

@@ -1,0 +1,1691 @@
+--- .superpowers/sdd/owner-approval-final-corrections-before/apps/core/src/tuntun_core/services/identity/enrollment.py	2026-09-22 18:58:24
++++ apps/core/src/tuntun_core/services/identity/enrollment.py	2026-09-22 19:05:49
+@@ -1,9 +1,8 @@
+ from __future__ import annotations
+ 
+-from collections.abc import Awaitable, Callable
+ from contextlib import AbstractAsyncContextManager
+ from datetime import datetime, timedelta
+-from typing import Protocol, TypeVar
++from typing import Protocol
+ from uuid import UUID, uuid4
+ 
+ from tuntun_contracts.actions import ActionBinding
+@@ -33,7 +32,6 @@
+ _ENROLLMENT_SESSION_TTL = timedelta(minutes=30)
+ _CHILD_BIOMETRIC_HARD_EXPIRY = timedelta(days=365)
+ _CHILD_PROFILE_CLASSES = frozenset({ProfileClass.K2, ProfileClass.N1})
+-ResultT = TypeVar("ResultT", bound=EnrollmentSession)
+ 
+ 
+ class EnrollmentDenied(RuntimeError):
+@@ -77,6 +75,14 @@
+     ) -> AuthContext: ...
+ 
+ 
++class EnrollmentActionOwnershipPort(Protocol):
++    async def require_unstaged_in_uow(
++        self,
++        uow: IdentityUnitOfWork,
++        binding: ActionBinding,
++    ) -> None: ...
++
++
+ class EnrollmentService:
+     def __init__(
+         self,
+@@ -87,6 +93,7 @@
+         action_binding_verifier: ActionBindingVerifier,
+         audit_ledger: AuditLedgerPort,
+         clock: ClockPort,
++        action_ownership: EnrollmentActionOwnershipPort,
+         privacy_authority: PrivacyAuthorityPort | None = None,
+     ) -> None:
+         self._uow_factory = uow_factory
+@@ -96,6 +103,7 @@
+         self._bindings = action_binding_verifier
+         self._audit = audit_ledger
+         self._clock = clock
++        self._action_ownership = action_ownership
+         if privacy_authority is not None and not callable(
+             getattr(privacy_authority, "require_open", None)
+         ):
+@@ -107,11 +115,22 @@
+         self._require_request_authorization(command, auth)
+         uow = self._active_uow_or_none()
+         if uow is not None:
++            await self.require_direct_entry_in_uow(uow, command.action_binding)
+             return await self._request_in_active_uow(uow, command, auth)
+         async with self._scope.open() as opened_uow:
++            await self.require_direct_entry_in_uow(opened_uow, command.action_binding)
+             session = await self._request_in_active_uow(opened_uow, command, auth)
+             await opened_uow.commit()
+             return session
++
++    async def require_direct_entry_in_uow(
++        self,
++        uow: IdentityUnitOfWork,
++        binding: ActionBinding,
++    ) -> None:
++        if self._scope.require_active_uow() is not uow:
++            raise RuntimeError("enrollment_uow_scope_mismatch")
++        await self._action_ownership.require_unstaged_in_uow(uow, binding)
+ 
+     async def request_in_uow(
+         self,
+@@ -409,24 +428,17 @@
+         return self._scope
+ 
+     async def request(self, command: RequestEnrollment, grant_id: UUID) -> EnrollmentSession:
+-        return await self._run(command.action_binding, grant_id, self._enrollments.request, command)
+-
+-    async def cancel(self, command: CancelEnrollment, grant_id: UUID) -> EnrollmentSession:
+         async with self._scope.open() as uow:
++            await self._enrollments.require_direct_entry_in_uow(uow, command.action_binding)
+             auth = await self._auth.consume_in_uow(uow, grant_id, command.action_binding)
+-            result = await self._enrollments.cancel_in_uow(uow, command, auth)
++            result = await self._enrollments.request(command, auth)
+             await uow.commit()
+             return result
+ 
+-    async def _run(
+-        self,
+-        binding: ActionBinding,
+-        grant_id: UUID,
+-        operation: Callable[[RequestEnrollment, AuthContext], Awaitable[ResultT]],
+-        command: RequestEnrollment,
+-    ) -> ResultT:
++    async def cancel(self, command: CancelEnrollment, grant_id: UUID) -> EnrollmentSession:
+         async with self._scope.open() as uow:
+-            auth = await self._auth.consume_in_uow(uow, grant_id, binding)
+-            result = await operation(command, auth)
++            await self._enrollments.require_direct_entry_in_uow(uow, command.action_binding)
++            auth = await self._auth.consume_in_uow(uow, grant_id, command.action_binding)
++            result = await self._enrollments.cancel_in_uow(uow, command, auth)
+             await uow.commit()
+             return result
+
+--- .superpowers/sdd/owner-approval-final-corrections-before/apps/core/src/tuntun_core/adapters/sqlcipher/action_repositories.py	2026-09-22 18:58:25
++++ apps/core/src/tuntun_core/adapters/sqlcipher/action_repositories.py	2026-09-22 19:13:24
+@@ -8,7 +8,7 @@
+ from typing import Literal, cast
+ from uuid import UUID
+ 
+-from tuntun_contracts.actions import ActionReceipt
++from tuntun_contracts.actions import ActionBinding, ActionReceipt
+ from tuntun_contracts.base import Commitment, canonical_bytes
+ from tuntun_core.services.actions.proposals import (
+     ActionIdempotencyScope,
+@@ -49,6 +49,33 @@
+     }
+ 
+ 
++class SqlEnrollmentActionOwnershipBoundary:
++    async def require_unstaged_in_uow(
++        self,
++        uow: AsyncUnitOfWorkProtocol,
++        binding: ActionBinding,
++    ) -> None:
++        if type(binding) is not ActionBinding or type(binding.proposal_id) is not UUID:
++            raise TypeError("exact enrollment action binding required")
++
++        def action_owned(tx: UnitOfWorkProtocol) -> bool:
++            installed = tx.exec_driver_sql(
++                "SELECT 1 FROM sqlite_master WHERE type='table' AND name='action_proposals'"
++            ).first()
++            if installed is None:
++                raise PermissionError("action_ownership_store_unavailable")
++            return (
++                tx.exec_driver_sql(
++                    "SELECT 1 FROM action_proposals WHERE id=?",
++                    (str(binding.proposal_id),),
++                ).first()
++                is not None
++            )
++
++        if await uow.run_sync(action_owned):
++            raise PermissionError("staged_action_requires_action_coordinator")
++
++
+ def action_receipt_repository_facades(
+     authenticator: ActionReceiptAuthenticator,
+ ) -> Mapping[str, _FacadeFactory]:
+
+--- .superpowers/sdd/owner-approval-final-corrections-before/apps/core/src/tuntun_core/bootstrap/container.py	2026-09-22 18:58:31
++++ apps/core/src/tuntun_core/bootstrap/container.py	2026-09-22 19:26:55
+@@ -73,6 +73,9 @@
+ )
+ from tuntun_core.adapters.reachy.wss_server import (
+     TimeIssuer as ReachyTimeIssuer,
++)
++from tuntun_core.adapters.sqlcipher.action_repositories import (
++    SqlEnrollmentActionOwnershipBoundary,
+ )
+ from tuntun_core.adapters.sqlcipher.approval_action_history import (
+     SqlActionApprovalClosureWriter,
+@@ -3807,6 +3810,7 @@
+         binding_verifier,
+         identity_audit_ledger,
+         clock,
++        SqlEnrollmentActionOwnershipBoundary(),
+         privacy_authority=privacy_authority,
+     )
+     profiles = ProfileService(
+
+--- .superpowers/sdd/owner-approval-final-corrections-before/apps/core/src/tuntun_core/services/actions/approval_history.py	2026-09-22 18:58:32
++++ apps/core/src/tuntun_core/services/actions/approval_history.py	2026-09-22 19:08:34
+@@ -46,6 +46,7 @@
+         proposal: StagedActionProposal,
+         claim_id: UUID | None,
+         receipt_id: UUID | None,
++        grant_id: UUID | None = None,
+     ) -> None: ...
+ 
+ 
+@@ -142,8 +143,11 @@
+         proposal: StagedActionProposal,
+         claim_id: UUID | None,
+         receipt_id: UUID | None,
++        grant_id: UUID | None = None,
+     ) -> None:
+         self._require_staged(proposal)
++        if grant_id is not None and type(grant_id) is not UUID:
++            raise TypeError("exact approval grant identifier required")
+         pair = await self._evidence.require_existing_decision_in_uow(
+             uow,
+             key=ApprovalRequestKey("action", proposal.proposal_id, 1),
+@@ -166,6 +170,7 @@
+             or decision.decision != "approved"
+             or decision.decision_action_id != proposal.proposal_id
+             or decision.actor_subject_id != request.actor_subject_id
++            or (grant_id is not None and decision.grant_id != grant_id)
+             or decision.claim_id != claim_id
+             or decision.receipt_id != receipt_id
+             or not request.created_at <= decision.reviewed_at < request.expires_at
+
+--- .superpowers/sdd/owner-approval-final-corrections-before/apps/core/src/tuntun_core/services/actions/executor.py	2026-09-22 18:58:34
++++ apps/core/src/tuntun_core/services/actions/executor.py	2026-09-22 19:27:00
+@@ -335,7 +335,18 @@
+ 
+     async def complete_post_commit(self, claim_id: UUID) -> ActionReceipt: ...
+ 
++    async def require_durable_acceptance_in_uow(
++        self,
++        uow: AsyncUnitOfWorkProtocol,
++        *,
++        proposal_id: UUID,
++        grant_id: UUID,
++        claim_id: UUID | None,
++        provider_name: str | None,
++        receipt: ActionReceipt,
++    ) -> None: ...
+ 
++
+ class ActionExecutor:
+     def __init__(
+         self,
+@@ -604,6 +615,73 @@
+         if type(result) is not PreparedExternalExecution:
+             raise PermissionError("action_execution_result_invalid")
+         return await self.complete_post_commit(result.claim_id)
++
++    async def require_durable_acceptance_in_uow(
++        self,
++        uow: _ActionUnitOfWorkPort,
++        *,
++        proposal_id: UUID,
++        grant_id: UUID,
++        claim_id: UUID | None,
++        provider_name: str | None,
++        receipt: ActionReceipt,
++    ) -> None:
++        if (
++            type(proposal_id) is not UUID
++            or type(grant_id) is not UUID
++            or (claim_id is not None and type(claim_id) is not UUID)
++            or (provider_name is not None and (type(provider_name) is not str or not provider_name))
++            or ((claim_id is None) != (provider_name is None))
++            or type(receipt) is not ActionReceipt
++        ):
++            raise TypeError("exact durable action acceptance required")
++        proposal = await self._require_exact_proposal_in_uow(uow, proposal_id)
++        durable = self._executor.require_exact_receipt(
++            proposal.validated,
++            await uow.action_receipts.get_by_proposal(proposal_id),
++        )
++        if (
++            durable != receipt
++            or proposal.status != "executed"
++            or proposal.execution_receipt_id != durable.receipt_id
++        ):
++            raise PermissionError("action_proposal_receipt_mismatch")
++
++        claims = getattr(uow, "action_execution_claims", None)
++        if claim_id is None:
++            if (
++                claims is not None
++                and await cast(
++                    _ActionExecutionClaimRepositoryPort,
++                    claims,
++                ).get_by_proposal(proposal_id)
++                is not None
++            ):
++                raise PermissionError("action_execution_claim_receipt_mismatch")
++            history_receipt_id = durable.receipt_id
++        else:
++            if claims is None:
++                raise PermissionError("action_execution_claim_repository_required")
++            claim = self._require_exact_claim(
++                await cast(
++                    _ActionExecutionClaimRepositoryPort,
++                    claims,
++                ).get_by_proposal(proposal_id),
++                claim_id=claim_id,
++                proposal_id=proposal_id,
++                provider_name=provider_name,
++                grant_id=grant_id,
++            )
++            if claim.state != "succeeded" or claim.receipt_id != durable.receipt_id:
++                raise PermissionError("action_execution_claim_receipt_mismatch")
++            history_receipt_id = None
++        await self._history.require_accepted_action_in_uow(
++            uow,
++            proposal=proposal,
++            grant_id=grant_id,
++            claim_id=claim_id,
++            receipt_id=history_receipt_id,
++        )
+ 
+     async def complete_post_commit(self, claim_id: UUID) -> ActionReceipt:
+         if type(claim_id) is not UUID:
+
+--- .superpowers/sdd/owner-approval-final-corrections-before/apps/core/src/tuntun_core/api/mutations.py	2026-09-22 18:58:35
++++ apps/core/src/tuntun_core/api/mutations.py	2026-09-22 19:19:38
+@@ -406,6 +406,14 @@
+                     or receipt.occurred_at != stored.executed_at
+                 ):
+                     raise PermissionError("prepared_mutation_replay_mismatch")
++                await self._actions.require_durable_acceptance_in_uow(
++                    uow,
++                    proposal_id=stored.proposal_id,
++                    grant_id=step_up_grant_id,
++                    claim_id=stored.claim_id,
++                    provider_name=stored.provider_name,
++                    receipt=receipt,
++                )
+                 return receipt
+             if stored.state == "external_pending":
+                 if (
+@@ -431,6 +439,14 @@
+                         stored,
+                         observed_at,
+                         require_active_observation=False,
++                    )
++                    await self._actions.require_durable_acceptance_in_uow(
++                        uow,
++                        proposal_id=stored.proposal_id,
++                        grant_id=step_up_grant_id,
++                        claim_id=stored.claim_id,
++                        provider_name=stored.provider_name,
++                        receipt=receipt,
+                     )
+                     await self._mark_executed(
+                         uow,
+@@ -562,6 +578,14 @@
+                 observed_at,
+                 require_active_observation=False,
+             )
++            await self._actions.require_durable_acceptance_in_uow(
++                uow,
++                proposal_id=stored.proposal_id,
++                grant_id=step_up_grant_id,
++                claim_id=stored.claim_id,
++                provider_name=stored.provider_name,
++                receipt=receipt,
++            )
+             if stored.state == "executed":
+                 if (
+                     stored.receipt_id != receipt.receipt_id
+
+--- .superpowers/sdd/owner-approval-final-corrections-before/tests/identity_support.py	2026-09-22 18:58:41
++++ tests/identity_support.py	2026-09-22 19:05:45
+@@ -462,6 +462,7 @@
+             self.binding_verifier,
+             self.audit,
+             self.clock,
++            FakeEnrollmentActionOwnership(),
+         )
+         self.subject_revocation_cascade = SubjectAuthorityRevocationCascade(
+             {
+@@ -755,6 +756,15 @@
+         auth = self.grants[grant_id]
+         self.binding_verifier.require_exact(auth.binding, cast(ActionBinding, binding))
+         return auth
++
++
++class FakeEnrollmentActionOwnership:
++    async def require_unstaged_in_uow(
++        self,
++        uow: IdentityUnitOfWork,
++        binding: ActionBinding,
++    ) -> None:
++        del uow, binding
+ 
+ 
+ class FakeAuditLedger:
+
+
+--- .superpowers/sdd/owner-approval-final-corrections-before/tests/unit/api/test_owner_mutation_coordinator.py	2026-09-22 18:58:45
++++ tests/unit/api/test_owner_mutation_coordinator.py	2026-09-22 19:27:00
+@@ -433,6 +433,9 @@
+         self.events = events
+         self.execute_calls: list[tuple[object, UUID, UUID]] = []
+         self.complete_calls: list[UUID] = []
++        self.require_calls: list[
++            tuple[object, UUID, UUID, UUID | None, str | None, ActionReceipt]
++        ] = []
+ 
+     async def execute_in_uow(
+         self,
+@@ -452,6 +455,18 @@
+         if self.complete_result is None:
+             raise AssertionError(claim_id)
+         return self.complete_result
++
++    async def require_durable_acceptance_in_uow(
++        self,
++        uow: object,
++        *,
++        proposal_id: UUID,
++        grant_id: UUID,
++        claim_id: UUID | None,
++        provider_name: str | None,
++        receipt: ActionReceipt,
++    ) -> None:
++        self.require_calls.append((uow, proposal_id, grant_id, claim_id, provider_name, receipt))
+ 
+ 
+ class _Receipts:
+@@ -842,6 +857,16 @@
+     assert events == ["commit:prepare", "complete", "commit:finalize"]
+     assert actions.execute_calls == [(first_uow, staged.proposal_id, grant_id)]
+     assert actions.complete_calls == [claim_id]
++    assert actions.require_calls == [
++        (
++            finalize_uow,
++            staged.proposal_id,
++            grant_id,
++            claim_id,
++            "phase1-external",
++            receipt,
++        )
++    ]
+     assert prepared_store.external_pending == [
+         (existing.id, grant_id, claim_id, "phase1-external", _NOW)
+     ]
+@@ -948,6 +973,16 @@
+     assert result == receipt
+     assert actions.execute_calls == []
+     assert actions.complete_calls == [claim_id]
++    assert actions.require_calls == [
++        (
++            finalize_uow,
++            staged.proposal_id,
++            grant_id,
++            claim_id,
++            "phase1-external",
++            receipt,
++        )
++    ]
+     assert events == ["complete", "commit:finalize"]
+     assert inspect_uow.commit_count == 0
+     assert finalize_uow.commit_count == 1
+@@ -996,6 +1031,7 @@
+     assert result == receipt
+     assert actions.execute_calls == []
+     assert actions.complete_calls == []
++    assert actions.require_calls == [(uow, staged.proposal_id, grant_id, None, None, receipt)]
+     assert receipts.calls == [staged.proposal_id]
+     assert prepared_store.executed == []
+     assert authority.calls == []
+@@ -1043,6 +1079,7 @@
+     assert result == receipt
+     assert actions.execute_calls == []
+     assert actions.complete_calls == []
++    assert actions.require_calls == [(uow, staged.proposal_id, grant_id, None, None, receipt)]
+     assert authority.calls == []
+     assert prepared_store.lock_calls == [
+         (context.principal.admin_session_id, idempotency_key, observed_at)
+@@ -1094,6 +1131,9 @@
+     assert result == receipt
+     assert actions.execute_calls == []
+     assert actions.complete_calls == []
++    assert actions.require_calls == [
++        (uow, staged.proposal_id, grant_id, claim_id, "phase1-external", receipt)
++    ]
+     assert authority.calls == []
+     assert prepared_store.executed == [
+         (existing.id, grant_id, receipt.receipt_id, receipt.occurred_at, observed_at)
+
+--- .superpowers/sdd/owner-approval-final-corrections-before/tests/unit/actions/test_coordinator.py	2026-09-22 18:58:47
++++ tests/unit/actions/test_coordinator.py	2026-09-22 19:10:13
+@@ -202,7 +202,10 @@
+             assert (proposal.proposal_id, receipt_id) in uow.action_proposals.executed
+         self.calls.append(("record", claim_id, receipt_id, auth.grant_id, auth.consumed_at))
+ 
+-    async def require_accepted_action_in_uow(self, uow, *, proposal, claim_id, receipt_id):
++    async def require_accepted_action_in_uow(
++        self, uow, *, proposal, claim_id, receipt_id, grant_id=None
++    ):
++        del grant_id
+         self._check(uow, proposal)
+         assert (claim_id is None) != (receipt_id is None)
+         if receipt_id is not None:
+
+--- .superpowers/sdd/owner-approval-final-corrections-before/tests/unit/actions/test_external_coordinator.py	2026-09-22 18:58:49
++++ tests/unit/actions/test_external_coordinator.py	2026-09-22 19:10:13
+@@ -261,7 +261,10 @@
+     async def record_accepted_action_in_uow(self, uow, **kwargs):
+         raise AssertionError("retained external claim must never replace its original event")
+ 
+-    async def require_accepted_action_in_uow(self, uow, *, proposal, claim_id, receipt_id):
++    async def require_accepted_action_in_uow(
++        self, uow, *, proposal, claim_id, receipt_id, grant_id=None
++    ):
++        del grant_id
+         assert type(proposal) is StagedActionProposal
+         assert proposal.validated == self.state.proposal.validated
+         assert claim_id == self.state.claim.claim_id and receipt_id is None
+
+--- .superpowers/sdd/owner-approval-final-corrections-before/tests/unit/actions/test_approval_history_coordinator.py	2026-09-22 18:58:50
++++ tests/unit/actions/test_approval_history_coordinator.py	2026-09-22 19:10:14
+@@ -226,7 +226,9 @@
+         proposal: StagedActionProposal,
+         claim_id: UUID | None,
+         receipt_id: UUID | None,
++        grant_id: UUID | None = None,
+     ) -> None:
++        del grant_id
+         self._called("require", uow, proposal)
+         assert (claim_id, receipt_id) == (self.claim_id, self.receipt_id)
+ 
+
+--- .superpowers/sdd/owner-approval-final-corrections-before/tests/unit/actions/test_approval_history.py	2026-09-22 18:58:51
++++ tests/unit/actions/test_approval_history.py	2026-09-22 19:20:09
+@@ -145,7 +145,11 @@
+         )
+     else:
+         await service.require_accepted_action_in_uow(
+-            uow, proposal=proposal, claim_id=None, receipt_id=uuid4()
++            uow,
++            proposal=proposal,
++            claim_id=None,
++            receipt_id=uuid4(),
++            grant_id=uuid4(),
+         )
+     assert storage.calls == ["pair" if operation == "replay" else "initial"]
+     assert storage.writes == []
+@@ -269,10 +273,19 @@
+         proposal=_proposal(),
+         claim_id=original.claim_id,
+         receipt_id=original.receipt_id,
++        grant_id=original.grant_id,
+     )
+     assert storage.calls == ["pair"]
+     assert storage.original is original
+     assert storage.writes == []
++    with pytest.raises(PermissionError, match="approval_original_decision_mismatch"):
++        await service.require_accepted_action_in_uow(
++            uow,
++            proposal=_proposal(),
++            claim_id=original.claim_id,
++            receipt_id=original.receipt_id,
++            grant_id=uuid4(),
++        )
+     with pytest.raises(TypeError):
+         await service.require_accepted_action_in_uow(
+             uow,
+
+--- .superpowers/sdd/owner-approval-final-corrections-before/tests/integration/actions/test_owner_approval_final_boundaries.py	2026-09-22 18:58:52
++++ tests/integration/actions/test_owner_approval_final_boundaries.py	2026-09-22 19:27:00
+@@ -2,34 +2,47 @@
+ 
+ from __future__ import annotations
+ 
++from dataclasses import replace
++from uuid import uuid4
++
+ import pytest
+-from tuntun_core.domain.profile import Modality, RequestEnrollment
++from tuntun_core.domain.profile import CancelEnrollment, Modality, RequestEnrollment
+ 
+ from tests.integration.actions.test_owner_approval_identity_history import (
+     _coordinator,
+     _decision,
+     _events,
++    _face_consent,
+     _prepare,
+     _rollback_state,
+ )
++from tests.integration.identity.test_enrollment_sql import (
++    _enrollment_request,
++    _owner_passkey_auth,
++)
+ from tests.integration.storage.conftest import migrated_database as migrated_database
++from tests.integration.storage.test_owner_approval_evidence_producers import _signer
+ from tests.integration.storage.test_owner_memory_mutations import _owner_memory_runtime
+ 
+ 
++def _request_command(prepared):
++    draft = prepared.proposal.draft
++    return RequestEnrollment(
++        subject_id=draft.subject_id,
++        modality=Modality(draft.modality),
++        expected_profile_version=draft.expected_profile_version,
++        expected_consent_receipt_id=draft.expected_consent_receipt_id,
++        action_binding=prepared.binding,
++        reenrollment_days=draft.reenrollment_days,
++    )
++
++
+ @pytest.mark.asyncio
+ async def test_direct_enrollment_cannot_leave_a_real_staged_approval_pending(migrated_database):
+     async with _owner_memory_runtime(migrated_database) as h:
+         coordinator = _coordinator(h)
+         intent, key, prepared, grant = await _prepare(h, coordinator)
+-        draft = prepared.proposal.draft
+-        command = RequestEnrollment(
+-            subject_id=draft.subject_id,
+-            modality=Modality(draft.modality),
+-            expected_profile_version=draft.expected_profile_version,
+-            expected_consent_receipt_id=draft.expected_consent_receipt_id,
+-            action_binding=prepared.binding,
+-            reenrollment_days=draft.reenrollment_days,
+-        )
++        command = _request_command(prepared)
+         proposal_id = prepared.binding.proposal_id
+         with h.database.engine.connect() as tx:
+             before = _rollback_state(tx, proposal_id, grant, h.child_id)
+@@ -53,14 +66,161 @@
+                 assert _events(tx, proposal_id), "enrollment committed without approval evidence"
+                 decision = _decision(tx, proposal_id)
+                 assert decision.enrollment_id == session.id
+-                assert tx.exec_driver_sql(
+-                    "SELECT status FROM action_proposals WHERE id=?", (str(proposal_id),)
+-                ).scalar_one() == "executed"
++                assert (
++                    tx.exec_driver_sql(
++                        "SELECT status FROM action_proposals WHERE id=?", (str(proposal_id),)
++                    ).scalar_one()
++                    == "executed"
++                )
+         assert decision.grant_id == grant
+         assert decision.decision_action_id == proposal_id
+ 
+ 
+ @pytest.mark.asyncio
++async def test_direct_cancellation_cannot_bypass_a_real_staged_approval(migrated_database):
++    async with _owner_memory_runtime(migrated_database) as h:
++        consent = _face_consent(h)
++        create = _coordinator(h, consent=consent)
++        create_intent, create_key, create_prepared, create_grant = await _prepare(h, create)
++        await create.execute(h.context, create_intent, create_key, create_grant)
++        with h.database.engine.connect() as tx:
++            enrollment_id = _decision(tx, create_prepared.binding.proposal_id).enrollment_id
++        assert enrollment_id is not None
++
++        coordinator = _coordinator(h, enrollment_id=enrollment_id, consent=consent)
++        intent, key, prepared, grant = await _prepare(h, coordinator, enrollment_id=enrollment_id)
++        command = CancelEnrollment(
++            subject_id=prepared.proposal.draft.subject_id,
++            enrollment_id=enrollment_id,
++            action_binding=prepared.binding,
++        )
++        proposal_id = prepared.binding.proposal_id
++        with h.database.engine.connect() as tx:
++            before = _rollback_state(tx, proposal_id, grant, h.child_id)
++        with pytest.raises(PermissionError):
++            await h.identity.identity_services.enrollment_mutations.cancel(command, grant)
++        with h.database.engine.connect() as tx:
++            assert _rollback_state(tx, proposal_id, grant, h.child_id) == before
++
++        receipt = await coordinator.execute(h.context, intent, key, grant)
++        with h.database.engine.connect() as tx:
++            decision = _decision(tx, proposal_id)
++            assert decision.receipt_id == receipt.receipt_id
++            assert decision.grant_id == grant
++            assert decision.enrollment_id is None
++            assert (
++                tx.exec_driver_sql(
++                    "SELECT state FROM enrollment_sessions WHERE id=?", (str(enrollment_id),)
++                ).scalar_one()
++                == "cancelled"
++            )
++
++
++@pytest.mark.asyncio
++@pytest.mark.parametrize("scope_kind", ("active", "owned"))
++async def test_public_enrollment_request_rejects_real_consumed_context_for_staged_action(
++    migrated_database, scope_kind
++):
++    async with _owner_memory_runtime(migrated_database) as h:
++        coordinator = _coordinator(h)
++        _, _, prepared, grant = await _prepare(h, coordinator)
++        command = _request_command(prepared)
++        proposal_id = prepared.binding.proposal_id
++        scope = h.identity.identity_services.enrollment_mutations.mutation_scope
++
++        if scope_kind == "active":
++            with h.database.engine.connect() as tx:
++                before = _rollback_state(tx, proposal_id, grant, h.child_id)
++            async with scope.open() as uow:
++                try:
++                    auth = await h.identity.identity_services.authentication.consume_in_uow(
++                        uow, grant, prepared.binding
++                    )
++                    with pytest.raises(PermissionError):
++                        await h.identity.identity_services.enrollments.request(command, auth)
++                finally:
++                    await uow.rollback()
++        else:
++            async with scope.open() as uow:
++                auth = await h.identity.identity_services.authentication.consume_in_uow(
++                    uow, grant, prepared.binding
++                )
++                await uow.commit()
++            with h.database.engine.connect() as tx:
++                before = _rollback_state(tx, proposal_id, grant, h.child_id)
++            with pytest.raises(PermissionError):
++                await h.identity.identity_services.enrollments.request(command, auth)
++
++        with h.database.engine.connect() as tx:
++            assert _rollback_state(tx, proposal_id, grant, h.child_id) == before
++
++
++@pytest.mark.asyncio
++async def test_direct_enrollment_fails_closed_when_modern_action_table_is_missing(
++    migrated_database,
++):
++    async with _owner_memory_runtime(migrated_database) as h:
++        coordinator = _coordinator(h)
++        _, _, prepared, grant = await _prepare(h, coordinator)
++        command = _request_command(prepared)
++        proposal_id = prepared.binding.proposal_id
++        with h.database.engine.connect() as tx:
++            before = _rollback_state(tx, proposal_id, grant, h.child_id)
++        with h.database.engine.begin() as tx:
++            tx.exec_driver_sql("ALTER TABLE action_proposals RENAME TO damaged_action_proposals")
++        try:
++            with pytest.raises(PermissionError):
++                await h.identity.identity_services.enrollment_mutations.request(command, grant)
++        finally:
++            with h.database.engine.begin() as tx:
++                tx.exec_driver_sql(
++                    "ALTER TABLE damaged_action_proposals RENAME TO action_proposals"
++                )
++        with h.database.engine.connect() as tx:
++            assert _rollback_state(tx, proposal_id, grant, h.child_id) == before
++
++
++@pytest.mark.asyncio
++async def test_public_enrollment_preserves_real_sql_unstaged_row_absence(migrated_database):
++    async with _owner_memory_runtime(migrated_database) as h:
++        consent = _face_consent(h)
++        command = _enrollment_request(
++            h.keys,
++            h.context.principal.household_id,
++            h.context.principal.subject_id,
++            h.child_id,
++            consent.id,
++        )
++        proposal_id = command.action_binding.proposal_id
++        with h.database.engine.connect() as tx:
++            assert (
++                tx.exec_driver_sql(
++                    "SELECT 1 FROM action_proposals WHERE id=?", (str(proposal_id),)
++                ).first()
++                is None
++            )
++
++        session = await h.identity.identity_services.enrollments.request(
++            command,
++            _owner_passkey_auth(
++                h.context.principal.subject_id,
++                command.action_binding,
++                h.clock.now(),
++            ),
++        )
++
++        assert session.subject_id == h.child_id
++        assert session.state == "requested"
++        with h.database.engine.connect() as tx:
++            assert (
++                tx.exec_driver_sql(
++                    "SELECT 1 FROM action_proposals WHERE id=?", (str(proposal_id),)
++                ).first()
++                is None
++            )
++
++
++@pytest.mark.asyncio
+ @pytest.mark.parametrize("damage", ("missing", "bad"))
+ async def test_real_prepared_replay_rejects_missing_or_bad_original_decision(
+     migrated_database, damage
+@@ -69,8 +229,12 @@
+         coordinator = _coordinator(h)
+         intent, key, prepared, grant = await _prepare(h, coordinator)
+         receipt = await coordinator.execute(h.context, intent, key, grant)
+-        assert await coordinator.execute(h.context, intent, key, grant) == receipt
+         proposal_id = prepared.binding.proposal_id
++        with h.database.engine.connect() as tx:
++            before_replay = _events(tx, proposal_id)
++        assert await coordinator.execute(h.context, intent, key, grant) == receipt
++        with h.database.engine.connect() as tx:
++            assert _events(tx, proposal_id) == before_replay
+         with h.database.engine.begin() as tx:
+             original = _events(tx, proposal_id)
+             assert len(original) == 1 and original[0][0] == "decision"
+@@ -91,3 +255,84 @@
+             await coordinator.execute(h.context, intent, key, grant)
+         with h.database.engine.connect() as tx:
+             assert _rollback_state(tx, proposal_id, grant, h.child_id) == damaged
++
++
++@pytest.mark.asyncio
++async def test_real_prepared_replay_rejects_validly_signed_wrong_original_grant(
++    migrated_database,
++):
++    async with _owner_memory_runtime(migrated_database) as h:
++        coordinator = _coordinator(h)
++        intent, key, prepared, grant = await _prepare(h, coordinator)
++        await coordinator.execute(h.context, intent, key, grant)
++        proposal_id = prepared.binding.proposal_id
++        with h.database.engine.begin() as tx:
++            decision = _decision(tx, proposal_id)
++            wrong = replace(decision, grant_id=uuid4())
++            sealed = _signer().seal_decision(wrong)
++            deleted = tx.exec_driver_sql(
++                "DELETE FROM action_approval_event_evidence WHERE request_id=?",
++                (str(proposal_id),),
++            ).rowcount
++            inserted = tx.exec_driver_sql(
++                "INSERT INTO action_approval_event_evidence "
++                "(request_id,request_version,record_kind,payload,key_id,mac) "
++                "VALUES (?,1,'decision',?,?,?)",
++                (
++                    str(proposal_id),
++                    sealed.payload,
++                    sealed.commitment.key_id,
++                    sealed.commitment.value_b64,
++                ),
++            ).rowcount
++            assert deleted == inserted == 1
++            damaged = _rollback_state(tx, proposal_id, grant, h.child_id)
++        with pytest.raises(PermissionError):
++            await coordinator.execute(h.context, intent, key, grant)
++        with h.database.engine.connect() as tx:
++            assert _rollback_state(tx, proposal_id, grant, h.child_id) == damaged
++
++
++@pytest.mark.asyncio
++async def test_real_prepared_replay_preserves_authenticated_marker_zero_legacy(
++    migrated_database,
++):
++    async with _owner_memory_runtime(migrated_database) as h:
++        coordinator = _coordinator(h)
++        intent, key, prepared, grant = await _prepare(h, coordinator)
++        proposal_id = prepared.binding.proposal_id
++        with h.database.engine.begin() as tx:
++            deleted = tx.exec_driver_sql(
++                "DELETE FROM action_approval_request_evidence WHERE request_id=?",
++                (str(proposal_id),),
++            ).rowcount
++            changed = tx.exec_driver_sql(
++                "UPDATE action_proposals SET approval_evidence_format=0 WHERE id=?",
++                (str(proposal_id),),
++            ).rowcount
++        assert deleted == changed == 1
++
++        receipt = await coordinator.execute(h.context, intent, key, grant)
++        with h.database.engine.connect() as tx:
++            before_replay = _rollback_state(tx, proposal_id, grant, h.child_id)
++            assert (
++                tx.exec_driver_sql(
++                    "SELECT count(*) FROM action_approval_request_evidence WHERE request_id=?",
++                    (str(proposal_id),),
++                ).scalar_one()
++                == 0
++            )
++            assert _events(tx, proposal_id) == ()
++
++        assert await coordinator.execute(h.context, intent, key, grant) == receipt
++
++        with h.database.engine.connect() as tx:
++            assert _rollback_state(tx, proposal_id, grant, h.child_id) == before_replay
++            assert (
++                tx.exec_driver_sql(
++                    "SELECT count(*) FROM action_approval_request_evidence WHERE request_id=?",
++                    (str(proposal_id),),
++                ).scalar_one()
++                == 0
++            )
++            assert _events(tx, proposal_id) == ()
+
+
+--- .superpowers/sdd/owner-approval-final-corrections-before/tests/integration/actions/test_owner_approval_identity_history.py	2026-09-22 18:58:55
++++ tests/integration/actions/test_owner_approval_identity_history.py	2026-09-22 19:27:00
+@@ -36,6 +36,7 @@
+ from tuntun_core.services.actions.approval_evidence import CommitmentValue, SealedApprovalEvidence
+ from tuntun_core.services.actions.parameter_binding import (
+     ActionResourceScopeBuilder,
++    enrollment_cancel_parameters,
+     enrollment_request_parameters,
+ )
+ from tuntun_core.services.storage_time import parse_utc_storage
+@@ -50,18 +51,28 @@
+ class _IdentityMapper:
+     """Only adapts an explicit test intent; never authorizes or fabricates results."""
+ 
+-    def __init__(self, harness, consent):
++    def __init__(self, harness, consent, *, enrollment_id: UUID | None = None):
+         self.h = harness
+         self.consent = consent
++        self.enrollment_id = enrollment_id
+ 
++    @property
++    def intent(self):
++        return (
++            "request-child-face-enrollment"
++            if self.enrollment_id is None
++            else "cancel-child-face-enrollment"
++        )
++
+     def intent_commitment(self, context, idempotency_key, intent):
+-        assert intent == "request-child-face-enrollment"
++        assert intent == self.intent
+         return self.h.actions.action_parameter_commitments.commit_private(
+             "test.owner.identity.intent.v1",
+             canonical_mapping_bytes(
+                 {
+                     "subject": self.h.child_id,
+                     "consent": self.consent.id,
++                    "enrollment": self.enrollment_id,
+                     "session": context.principal.admin_session_id,
+                     "idempotency_key": idempotency_key,
+                 }
+@@ -78,28 +89,11 @@
+             uow, h.child_id, ConsentPurpose.FACE, h.clock.now()
+         )
+         assert consent == self.consent and profile.active
+-        parameters = SimpleNamespace(
+-            subject_id=profile.id,
+-            modality="face",
+-            expected_profile_version=profile.version,
+-            expected_consent_receipt_id=consent.id,
+-            reenrollment_days=180,
+-        )
+-        draft = IdentityActionDraft(
++        common = dict(
+             proposal_id=uuid4(),
+             schema_version="1.0",
+-            action_name="identity.enroll",
+             resource_type="identity",
+-            resource_id=profile.id,
+             subject_id=profile.id,
+-            modality="face",
+-            expected_profile_version=profile.version,
+-            expected_consent_receipt_id=consent.id,
+-            reenrollment_days=180,
+-            parameters_commitment=h.actions.action_parameter_commitments.commit_private(
+-                "action.parameters",
+-                canonical_mapping_bytes(enrollment_request_parameters(parameters)),
+-            ),
+             uncertainty_micros=0,
+             expires_at=min(
+                 h.clock.now() + timedelta(minutes=5),
+@@ -108,6 +102,45 @@
+             ),
+             idempotency_key=idempotency_key,
+         )
++        if self.enrollment_id is None:
++            parameters = SimpleNamespace(
++                subject_id=profile.id,
++                modality="face",
++                expected_profile_version=profile.version,
++                expected_consent_receipt_id=consent.id,
++                reenrollment_days=180,
++            )
++            draft = IdentityActionDraft(
++                **common,
++                action_name="identity.enroll",
++                resource_id=profile.id,
++                modality="face",
++                expected_profile_version=profile.version,
++                expected_consent_receipt_id=consent.id,
++                reenrollment_days=180,
++                parameters_commitment=h.actions.action_parameter_commitments.commit_private(
++                    "action.parameters",
++                    canonical_mapping_bytes(enrollment_request_parameters(parameters)),
++                ),
++            )
++            display_text = "Request child face enrollment"
++        else:
++            parameters = SimpleNamespace(
++                subject_id=profile.id,
++                enrollment_id=self.enrollment_id,
++            )
++            draft = IdentityActionDraft(
++                **common,
++                action_name="identity.enrollment.cancel",
++                resource_id=self.enrollment_id,
++                modality=None,
++                enrollment_id=self.enrollment_id,
++                parameters_commitment=h.actions.action_parameter_commitments.commit_private(
++                    "action.parameters",
++                    canonical_mapping_bytes(enrollment_cancel_parameters(parameters)),
++                ),
++            )
++            display_text = "Cancel child face enrollment"
+         proposal_context = ProposalContext(
+             household_id=context.principal.household_id,
+             subject_id=context.principal.subject_id,
+@@ -126,18 +159,18 @@
+             context=proposal_context,
+             resource_scope=ActionResourceScopeBuilder().build(draft),
+             intent_commitment=self.intent_commitment(context, idempotency_key, intent),
+-            display_text="Request child face enrollment",
++            display_text=display_text,
+         )
+ 
+     async def review_in_uow(self, uow, context, intent, proposal):
+-        assert intent == "request-child-face-enrollment"
++        assert intent == self.intent
+         assert proposal.draft.subject_id == self.h.child_id
+         return None
+ 
+ 
+-def _coordinator(h):
++def _face_consent(h):
+     # Seed a genuinely signed current consent, not a successful auth mock.
+-    consent = _receipt(
++    return _receipt(
+         SimpleNamespace(
+             engine=h.database.engine,
+             household=h.context.principal.household_id,
+@@ -148,6 +181,10 @@
+         h.child_id,
+         child=True,
+     )
++
++
++def _coordinator(h, *, enrollment_id: UUID | None = None, consent=None):
++    consent = _face_consent(h) if consent is None else consent
+     return MutationCoordinator(
+         proposals=h.actions.action_proposals,
+         prepared_display=PreparedMutationDisplayCipher(
+@@ -155,7 +192,7 @@
+             source_key_id=h.keys.profile.key_id,
+             household_id=h.context.principal.household_id,
+         ),
+-        mapper=_IdentityMapper(h, consent),
++        mapper=_IdentityMapper(h, consent, enrollment_id=enrollment_id),
+         authority=h.owner.auth.sessions,
+         clock=h.clock,
+         ids=UuidFactory(),
+@@ -164,10 +201,13 @@
+     )
+ 
+ 
+-async def _prepare(h, coordinator):
+-    intent, key = "request-child-face-enrollment", uuid4()
++async def _prepare(h, coordinator, *, enrollment_id: UUID | None = None):
++    intent = (
++        "request-child-face-enrollment" if enrollment_id is None else "cancel-child-face-enrollment"
++    )
++    key = uuid4()
+     prepared = await coordinator.prepare(h.context, intent, key)
+-    assert prepared.proposal.draft.enrollment_id is None
++    assert prepared.proposal.draft.enrollment_id == enrollment_id
+     assert prepared.proposal.required_assurance == "passkey_verified"
+     grant = await _verify(h, prepared, key)
+     return intent, key, prepared, grant.step_up_grant_id
+
+--- .superpowers/sdd/owner-approval-final-corrections-before/tests/integration/storage/test_owner_overview_snapshots.py	2026-09-22 18:58:57
++++ tests/integration/storage/test_owner_overview_snapshots.py	2026-09-22 19:27:00
+@@ -1,6 +1,7 @@
+ from __future__ import annotations
+ 
+ import asyncio
++import base64
+ from dataclasses import replace
+ from datetime import timedelta
+ from types import SimpleNamespace
+@@ -55,6 +56,7 @@
+ )
+ from tests.integration.actions.test_external_execution import (
+     _build_environment,
++    _claim_authenticator,
+     _ProposalAuditMapper,
+     _RecordingAudit,
+ )
+@@ -128,6 +130,9 @@
+         self.completed.set()
+         await self.release.wait()
+         return receipt
++
++    async def require_durable_acceptance_in_uow(self, uow: object, **kwargs: Any) -> None:
++        await self.delegate.require_durable_acceptance_in_uow(uow, **kwargs)
+ 
+ 
+ async def _prepared_pair(
+@@ -390,9 +395,14 @@
+         assert connection.exec_driver_sql("PRAGMA foreign_keys").scalar_one() == 1
+ 
+ 
++@pytest.mark.parametrize(
++    "completion_path",
++    ("healthy", "finalize_damaged", "resume_damaged", "replay_provider_mismatch"),
++)
+ async def test_actual_external_dispatch_counts_before_owner_finalization(
+     metadata_runtime,
+     monkeypatch,
++    completion_path: str,
+ ) -> None:
+     rt = metadata_runtime
+     monkeypatch.setattr(
+@@ -513,10 +523,73 @@
+         assert durable_state[:3] == ("external_pending", "executed", "succeeded")
+         assert durable_state[3] == durable_state[4]
+ 
+-        paused_actions.release.set()
+-        receipt = await asyncio.wait_for(task, timeout=5)
+-        task = None
+-        assert receipt.proposal_id == prepared.proposal.draft.proposal_id
++        if completion_path in {"healthy", "replay_provider_mismatch"}:
++            paused_actions.release.set()
++            receipt = await asyncio.wait_for(task, timeout=5)
++            task = None
++            assert receipt.proposal_id == prepared.proposal.draft.proposal_id
++            if completion_path == "replay_provider_mismatch":
++                async with environment.factory() as uow:
++                    claim = await uow.action_execution_claims.get_by_proposal(
++                        prepared.proposal.draft.proposal_id
++                    )
++                    await uow.rollback()
++                assert claim is not None
++                mismatched = replace(claim, provider_name="substituted")
++                sealed = _claim_authenticator().seal(mismatched)
++                with rt.engine.begin() as connection:
++                    updated = connection.exec_driver_sql(
++                        "UPDATE action_execution_claims SET provider_name=?,"
++                        "claim_hmac_key_id=?,claim_hmac=? WHERE id=?",
++                        (
++                            mismatched.provider_name,
++                            sealed.commitment.key_id,
++                            base64.b64decode(sealed.commitment.value_b64, validate=True),
++                            str(mismatched.claim_id),
++                        ),
++                    ).rowcount
++                assert updated == 1
++                with pytest.raises(PermissionError, match="action_execution_claim_state_invalid"):
++                    await coordinator.execute(
++                        rt.context,
++                        object(),
++                        idempotency_key,
++                        grant.grant_id,
++                    )
++                assert len(environment.provider.calls) == 1
++        else:
++            with rt.engine.begin() as connection:
++                deleted = connection.exec_driver_sql(
++                    "DELETE FROM action_approval_event_evidence WHERE request_id=?",
++                    (str(prepared.proposal.draft.proposal_id),),
++                ).rowcount
++            assert deleted == 1
++            if completion_path == "finalize_damaged":
++                paused_actions.release.set()
++                with pytest.raises((PermissionError, ValueError)):
++                    await asyncio.wait_for(task, timeout=5)
++                task = None
++            else:
++                task.cancel()
++                with pytest.raises(asyncio.CancelledError):
++                    await task
++                task = None
++                with pytest.raises((PermissionError, ValueError)):
++                    await coordinator.execute(
++                        rt.context,
++                        object(),
++                        idempotency_key,
++                        grant.grant_id,
++                    )
++            with rt.engine.connect() as connection:
++                assert (
++                    connection.exec_driver_sql(
++                        "SELECT state FROM prepared_mutations WHERE id=?",
++                        (str(prepared.id),),
++                    ).scalar_one()
++                    == "external_pending"
++                )
++            assert len(environment.provider.calls) == 1
+     finally:
+         paused_actions.release.set()
+         try:
+
+--- .superpowers/sdd/owner-approval-final-corrections-before/tests/integration/storage/test_owner_approval_views.py	2026-09-22 18:58:59
++++ tests/integration/storage/test_owner_approval_views.py	2026-09-22 19:27:00
+@@ -236,8 +236,132 @@
+             f"additional owner approval task cleanup raised {type(failure).__name__}: {failure}"
+         )
+     raise first
++
++
++async def _exit_after_gate(
++    real_exit: Any,
++    uow: Any,
++    args: tuple[Any, ...],
++    gate: asyncio.Event,
++    *,
++    entered: asyncio.Event | None = None,
++    exit_attempted: asyncio.Event | None = None,
++    exit_done: asyncio.Event | None = None,
++    after_exit: asyncio.Event | None = None,
++) -> Any:
++    if entered is not None:
++        entered.set()
++    try:
++        await gate.wait()
++    except BaseException as primary:
++        if exit_attempted is not None:
++            exit_attempted.set()
++        try:
++            await real_exit(uow, *args)
++        except BaseException as cleanup:
++            primary.add_note(f"exit cleanup raised {type(cleanup).__name__}: {cleanup}")
++        finally:
++            if exit_done is not None:
++                exit_done.set()
++        raise
++    if exit_attempted is not None:
++        exit_attempted.set()
++    try:
++        result = await real_exit(uow, *args)
++    finally:
++        if exit_done is not None:
++            exit_done.set()
++    if after_exit is not None:
++        await after_exit.wait()
++    return result
+ 
+ 
++@pytest.mark.parametrize("wrapper_shape", ("deadline", "contender", "cleanup_error"))
++async def test_pre_exit_gate_cancellation_always_delegates_real_exit_in_owner_task(
++    migrated_database: Any,
++    monkeypatch: pytest.MonkeyPatch,
++    wrapper_shape: str,
++) -> None:
++    async with _owner_memory_runtime(migrated_database) as h:
++        gate = asyncio.Event()
++        entered = asyncio.Event()
++        exit_attempted = asyncio.Event()
++        exit_done = asyncio.Event()
++        publication = asyncio.Event()
++        original_exit = AsyncUnitOfWork.__aexit__
++        skipped_before_rescue = False
++        reader_uow: AsyncUnitOfWork | None = None
++
++        async def delegated_exit(self: Any, *args: Any) -> Any:
++            result = await original_exit(self, *args)
++            if wrapper_shape == "cleanup_error":
++                raise RuntimeError("forced real-exit cleanup error")
++            return result
++
++        async def gated_exit(self: Any, *args: Any) -> Any:
++            nonlocal reader_uow, skipped_before_rescue
++            if reader_uow is None:
++                reader_uow = self
++            if self is not reader_uow:
++                return await original_exit(self, *args)
++            try:
++                return await _exit_after_gate(
++                    delegated_exit,
++                    self,
++                    args,
++                    gate,
++                    entered=entered,
++                    exit_attempted=exit_attempted,
++                    exit_done=exit_done,
++                    after_exit=publication if wrapper_shape == "contender" else None,
++                )
++            finally:
++                if not exit_attempted.is_set():
++                    skipped_before_rescue = True
++                    exit_attempted.set()
++                    primary = sys.exception()
++                    try:
++                        await delegated_exit(self, *args)
++                    except BaseException as cleanup:
++                        if primary is None:
++                            raise
++                        primary.add_note(f"exit cleanup raised {type(cleanup).__name__}: {cleanup}")
++                    finally:
++                        exit_done.set()
++
++        monkeypatch.setattr(AsyncUnitOfWork, "__aexit__", gated_exit)
++        task = asyncio.create_task(_reader(h).approvals(h.context, ApprovalFilter()))
++        handled: set[asyncio.Task[Any]] = set()
++        try:
++            await asyncio.wait_for(entered.wait(), 2)
++            task.cancel("forced approval pre-exit cancellation")
++            try:
++                with pytest.raises(asyncio.CancelledError) as caught:
++                    await task
++            finally:
++                handled.add(task)
++            assert caught.value.args == ("forced approval pre-exit cancellation",)
++            if wrapper_shape == "cleanup_error":
++                assert any(
++                    "exit cleanup raised RuntimeError: forced real-exit cleanup error" in note
++                    for note in getattr(caught.value, "__notes__", ())
++                )
++            assert exit_done.is_set()
++            gate.set()
++            publication.set()
++
++            async def acquire_after_cancel() -> None:
++                async with h.factory() as probe:
++                    await probe.rollback()
++
++            await asyncio.wait_for(acquire_after_cancel(), 2)
++            assert not skipped_before_rescue
++        finally:
++            gate.set()
++            publication.set()
++            await _finish_pending_tasks(task, handled=handled)
++
++
+ async def test_finish_pending_tasks_observes_done_and_secondary_failures() -> None:
+     async def fail(message: str) -> None:
+         raise RuntimeError(message)
+@@ -954,9 +1078,13 @@
+         original_exit = AsyncUnitOfWork.__aexit__
+ 
+         async def gated_exit(self: Any, *args: Any) -> Any:
+-            entered.set()
+-            await release.wait()
+-            return await original_exit(self, *args)
++            return await _exit_after_gate(
++                original_exit,
++                self,
++                args,
++                release,
++                entered=entered,
++            )
+ 
+         monkeypatch.setattr(AsyncUnitOfWork, "__aexit__", gated_exit)
+         task: asyncio.Task[Any] | None = None
+@@ -1519,12 +1647,15 @@
+                 reader_uow = self
+             if self is not reader_uow:
+                 return await original_exit(self, *args)
+-            exit_entered.set()
+-            await allow_exit.wait()
+-            result = await original_exit(self, *args)
+-            actual_exit_done.set()
+-            await allow_publication.wait()
+-            return result
++            return await _exit_after_gate(
++                original_exit,
++                self,
++                args,
++                allow_exit,
++                entered=exit_entered,
++                exit_done=actual_exit_done,
++                after_exit=allow_publication,
++            )
+ 
+         monkeypatch.setattr(AsyncUnitOfWork, "__aexit__", gated_exit)
+         reader_task: asyncio.Task[Any] | None = None
+
+# Full newly added original-scope boundary regression (baseline /dev/null)
+--- /dev/null	2026-09-22 19:31:39
++++ tests/integration/actions/test_owner_approval_final_boundaries.py	2026-09-22 19:27:00
+@@ -0,0 +1,338 @@
++"""Connected regressions for final-review approval producer/replay boundaries."""
++
++from __future__ import annotations
++
++from dataclasses import replace
++from uuid import uuid4
++
++import pytest
++from tuntun_core.domain.profile import CancelEnrollment, Modality, RequestEnrollment
++
++from tests.integration.actions.test_owner_approval_identity_history import (
++    _coordinator,
++    _decision,
++    _events,
++    _face_consent,
++    _prepare,
++    _rollback_state,
++)
++from tests.integration.identity.test_enrollment_sql import (
++    _enrollment_request,
++    _owner_passkey_auth,
++)
++from tests.integration.storage.conftest import migrated_database as migrated_database
++from tests.integration.storage.test_owner_approval_evidence_producers import _signer
++from tests.integration.storage.test_owner_memory_mutations import _owner_memory_runtime
++
++
++def _request_command(prepared):
++    draft = prepared.proposal.draft
++    return RequestEnrollment(
++        subject_id=draft.subject_id,
++        modality=Modality(draft.modality),
++        expected_profile_version=draft.expected_profile_version,
++        expected_consent_receipt_id=draft.expected_consent_receipt_id,
++        action_binding=prepared.binding,
++        reenrollment_days=draft.reenrollment_days,
++    )
++
++
++@pytest.mark.asyncio
++async def test_direct_enrollment_cannot_leave_a_real_staged_approval_pending(migrated_database):
++    async with _owner_memory_runtime(migrated_database) as h:
++        coordinator = _coordinator(h)
++        intent, key, prepared, grant = await _prepare(h, coordinator)
++        command = _request_command(prepared)
++        proposal_id = prepared.binding.proposal_id
++        with h.database.engine.connect() as tx:
++            before = _rollback_state(tx, proposal_id, grant, h.child_id)
++        try:
++            session = await h.identity.identity_services.enrollment_mutations.request(
++                command, grant
++            )
++        except PermissionError:
++            # Rejecting the alternate entry must not spend the grant or mutate
++            # enrollment/history; the real prepared-action path must still work.
++            with h.database.engine.connect() as tx:
++                assert _rollback_state(tx, proposal_id, grant, h.child_id) == before
++            receipt = await coordinator.execute(h.context, intent, key, grant)
++            with h.database.engine.connect() as tx:
++                decision = _decision(tx, proposal_id)
++                assert decision.receipt_id == receipt.receipt_id
++        else:
++            # A successful alternative must supply the same authentic decision
++            # and durable action result, not silently leave the request pending.
++            with h.database.engine.connect() as tx:
++                assert _events(tx, proposal_id), "enrollment committed without approval evidence"
++                decision = _decision(tx, proposal_id)
++                assert decision.enrollment_id == session.id
++                assert (
++                    tx.exec_driver_sql(
++                        "SELECT status FROM action_proposals WHERE id=?", (str(proposal_id),)
++                    ).scalar_one()
++                    == "executed"
++                )
++        assert decision.grant_id == grant
++        assert decision.decision_action_id == proposal_id
++
++
++@pytest.mark.asyncio
++async def test_direct_cancellation_cannot_bypass_a_real_staged_approval(migrated_database):
++    async with _owner_memory_runtime(migrated_database) as h:
++        consent = _face_consent(h)
++        create = _coordinator(h, consent=consent)
++        create_intent, create_key, create_prepared, create_grant = await _prepare(h, create)
++        await create.execute(h.context, create_intent, create_key, create_grant)
++        with h.database.engine.connect() as tx:
++            enrollment_id = _decision(tx, create_prepared.binding.proposal_id).enrollment_id
++        assert enrollment_id is not None
++
++        coordinator = _coordinator(h, enrollment_id=enrollment_id, consent=consent)
++        intent, key, prepared, grant = await _prepare(h, coordinator, enrollment_id=enrollment_id)
++        command = CancelEnrollment(
++            subject_id=prepared.proposal.draft.subject_id,
++            enrollment_id=enrollment_id,
++            action_binding=prepared.binding,
++        )
++        proposal_id = prepared.binding.proposal_id
++        with h.database.engine.connect() as tx:
++            before = _rollback_state(tx, proposal_id, grant, h.child_id)
++        with pytest.raises(PermissionError):
++            await h.identity.identity_services.enrollment_mutations.cancel(command, grant)
++        with h.database.engine.connect() as tx:
++            assert _rollback_state(tx, proposal_id, grant, h.child_id) == before
++
++        receipt = await coordinator.execute(h.context, intent, key, grant)
++        with h.database.engine.connect() as tx:
++            decision = _decision(tx, proposal_id)
++            assert decision.receipt_id == receipt.receipt_id
++            assert decision.grant_id == grant
++            assert decision.enrollment_id is None
++            assert (
++                tx.exec_driver_sql(
++                    "SELECT state FROM enrollment_sessions WHERE id=?", (str(enrollment_id),)
++                ).scalar_one()
++                == "cancelled"
++            )
++
++
++@pytest.mark.asyncio
++@pytest.mark.parametrize("scope_kind", ("active", "owned"))
++async def test_public_enrollment_request_rejects_real_consumed_context_for_staged_action(
++    migrated_database, scope_kind
++):
++    async with _owner_memory_runtime(migrated_database) as h:
++        coordinator = _coordinator(h)
++        _, _, prepared, grant = await _prepare(h, coordinator)
++        command = _request_command(prepared)
++        proposal_id = prepared.binding.proposal_id
++        scope = h.identity.identity_services.enrollment_mutations.mutation_scope
++
++        if scope_kind == "active":
++            with h.database.engine.connect() as tx:
++                before = _rollback_state(tx, proposal_id, grant, h.child_id)
++            async with scope.open() as uow:
++                try:
++                    auth = await h.identity.identity_services.authentication.consume_in_uow(
++                        uow, grant, prepared.binding
++                    )
++                    with pytest.raises(PermissionError):
++                        await h.identity.identity_services.enrollments.request(command, auth)
++                finally:
++                    await uow.rollback()
++        else:
++            async with scope.open() as uow:
++                auth = await h.identity.identity_services.authentication.consume_in_uow(
++                    uow, grant, prepared.binding
++                )
++                await uow.commit()
++            with h.database.engine.connect() as tx:
++                before = _rollback_state(tx, proposal_id, grant, h.child_id)
++            with pytest.raises(PermissionError):
++                await h.identity.identity_services.enrollments.request(command, auth)
++
++        with h.database.engine.connect() as tx:
++            assert _rollback_state(tx, proposal_id, grant, h.child_id) == before
++
++
++@pytest.mark.asyncio
++async def test_direct_enrollment_fails_closed_when_modern_action_table_is_missing(
++    migrated_database,
++):
++    async with _owner_memory_runtime(migrated_database) as h:
++        coordinator = _coordinator(h)
++        _, _, prepared, grant = await _prepare(h, coordinator)
++        command = _request_command(prepared)
++        proposal_id = prepared.binding.proposal_id
++        with h.database.engine.connect() as tx:
++            before = _rollback_state(tx, proposal_id, grant, h.child_id)
++        with h.database.engine.begin() as tx:
++            tx.exec_driver_sql("ALTER TABLE action_proposals RENAME TO damaged_action_proposals")
++        try:
++            with pytest.raises(PermissionError):
++                await h.identity.identity_services.enrollment_mutations.request(command, grant)
++        finally:
++            with h.database.engine.begin() as tx:
++                tx.exec_driver_sql(
++                    "ALTER TABLE damaged_action_proposals RENAME TO action_proposals"
++                )
++        with h.database.engine.connect() as tx:
++            assert _rollback_state(tx, proposal_id, grant, h.child_id) == before
++
++
++@pytest.mark.asyncio
++async def test_public_enrollment_preserves_real_sql_unstaged_row_absence(migrated_database):
++    async with _owner_memory_runtime(migrated_database) as h:
++        consent = _face_consent(h)
++        command = _enrollment_request(
++            h.keys,
++            h.context.principal.household_id,
++            h.context.principal.subject_id,
++            h.child_id,
++            consent.id,
++        )
++        proposal_id = command.action_binding.proposal_id
++        with h.database.engine.connect() as tx:
++            assert (
++                tx.exec_driver_sql(
++                    "SELECT 1 FROM action_proposals WHERE id=?", (str(proposal_id),)
++                ).first()
++                is None
++            )
++
++        session = await h.identity.identity_services.enrollments.request(
++            command,
++            _owner_passkey_auth(
++                h.context.principal.subject_id,
++                command.action_binding,
++                h.clock.now(),
++            ),
++        )
++
++        assert session.subject_id == h.child_id
++        assert session.state == "requested"
++        with h.database.engine.connect() as tx:
++            assert (
++                tx.exec_driver_sql(
++                    "SELECT 1 FROM action_proposals WHERE id=?", (str(proposal_id),)
++                ).first()
++                is None
++            )
++
++
++@pytest.mark.asyncio
++@pytest.mark.parametrize("damage", ("missing", "bad"))
++async def test_real_prepared_replay_rejects_missing_or_bad_original_decision(
++    migrated_database, damage
++):
++    async with _owner_memory_runtime(migrated_database) as h:
++        coordinator = _coordinator(h)
++        intent, key, prepared, grant = await _prepare(h, coordinator)
++        receipt = await coordinator.execute(h.context, intent, key, grant)
++        proposal_id = prepared.binding.proposal_id
++        with h.database.engine.connect() as tx:
++            before_replay = _events(tx, proposal_id)
++        assert await coordinator.execute(h.context, intent, key, grant) == receipt
++        with h.database.engine.connect() as tx:
++            assert _events(tx, proposal_id) == before_replay
++        with h.database.engine.begin() as tx:
++            original = _events(tx, proposal_id)
++            assert len(original) == 1 and original[0][0] == "decision"
++            tx.exec_driver_sql(
++                "DELETE FROM action_approval_event_evidence WHERE request_id=?",
++                (str(proposal_id),),
++            )
++            if damage == "bad":
++                kind, payload, key_id, _ = original[0]
++                tx.exec_driver_sql(
++                    "INSERT INTO action_approval_event_evidence "
++                    "(request_id,request_version,record_kind,payload,key_id,mac) "
++                    "VALUES (?,1,?,?,?,?)",
++                    (str(proposal_id), kind, payload, key_id, "A" * 43 + "="),
++                )
++            damaged = _rollback_state(tx, proposal_id, grant, h.child_id)
++        with pytest.raises((ValueError, PermissionError)):
++            await coordinator.execute(h.context, intent, key, grant)
++        with h.database.engine.connect() as tx:
++            assert _rollback_state(tx, proposal_id, grant, h.child_id) == damaged
++
++
++@pytest.mark.asyncio
++async def test_real_prepared_replay_rejects_validly_signed_wrong_original_grant(
++    migrated_database,
++):
++    async with _owner_memory_runtime(migrated_database) as h:
++        coordinator = _coordinator(h)
++        intent, key, prepared, grant = await _prepare(h, coordinator)
++        await coordinator.execute(h.context, intent, key, grant)
++        proposal_id = prepared.binding.proposal_id
++        with h.database.engine.begin() as tx:
++            decision = _decision(tx, proposal_id)
++            wrong = replace(decision, grant_id=uuid4())
++            sealed = _signer().seal_decision(wrong)
++            deleted = tx.exec_driver_sql(
++                "DELETE FROM action_approval_event_evidence WHERE request_id=?",
++                (str(proposal_id),),
++            ).rowcount
++            inserted = tx.exec_driver_sql(
++                "INSERT INTO action_approval_event_evidence "
++                "(request_id,request_version,record_kind,payload,key_id,mac) "
++                "VALUES (?,1,'decision',?,?,?)",
++                (
++                    str(proposal_id),
++                    sealed.payload,
++                    sealed.commitment.key_id,
++                    sealed.commitment.value_b64,
++                ),
++            ).rowcount
++            assert deleted == inserted == 1
++            damaged = _rollback_state(tx, proposal_id, grant, h.child_id)
++        with pytest.raises(PermissionError):
++            await coordinator.execute(h.context, intent, key, grant)
++        with h.database.engine.connect() as tx:
++            assert _rollback_state(tx, proposal_id, grant, h.child_id) == damaged
++
++
++@pytest.mark.asyncio
++async def test_real_prepared_replay_preserves_authenticated_marker_zero_legacy(
++    migrated_database,
++):
++    async with _owner_memory_runtime(migrated_database) as h:
++        coordinator = _coordinator(h)
++        intent, key, prepared, grant = await _prepare(h, coordinator)
++        proposal_id = prepared.binding.proposal_id
++        with h.database.engine.begin() as tx:
++            deleted = tx.exec_driver_sql(
++                "DELETE FROM action_approval_request_evidence WHERE request_id=?",
++                (str(proposal_id),),
++            ).rowcount
++            changed = tx.exec_driver_sql(
++                "UPDATE action_proposals SET approval_evidence_format=0 WHERE id=?",
++                (str(proposal_id),),
++            ).rowcount
++        assert deleted == changed == 1
++
++        receipt = await coordinator.execute(h.context, intent, key, grant)
++        with h.database.engine.connect() as tx:
++            before_replay = _rollback_state(tx, proposal_id, grant, h.child_id)
++            assert (
++                tx.exec_driver_sql(
++                    "SELECT count(*) FROM action_approval_request_evidence WHERE request_id=?",
++                    (str(proposal_id),),
++                ).scalar_one()
++                == 0
++            )
++            assert _events(tx, proposal_id) == ()
++
++        assert await coordinator.execute(h.context, intent, key, grant) == receipt
++
++        with h.database.engine.connect() as tx:
++            assert _rollback_state(tx, proposal_id, grant, h.child_id) == before_replay
++            assert (
++                tx.exec_driver_sql(
++                    "SELECT count(*) FROM action_approval_request_evidence WHERE request_id=?",
++                    (str(proposal_id),),
++                ).scalar_one()
++                == 0
++            )
++            assert _events(tx, proposal_id) == ()

@@ -1,0 +1,7 @@
+{
+  "chunk_id": "f1b958",
+  "wall_time_seconds": 0.654543667,
+  "exit_code": 0,
+  "original_token_count": 187,
+  "output": "348083f217918871454fc8731c9da6921ba021e820e9a6eb26ca413558235868  apps/core/src/tuntun_core/services/auth/local.py\n376ade46d0a7ff1ec2649677e7ff6ca99439214735573b82f99c9a63e49377ef  apps/core/src/tuntun_core/services/auth/local_presence.py\nd77fa303a7dccbe75d84dc2096dbeaca0c5bf2aefde3d8afb84c1815578ebcde  apps/core/src/tuntun_core/services/auth/recovery.py\nad210cb65b1eeed7c61c460854468360af0cea5878fdd1a93db93c0148cd4e4b  tests/owner_lockout_support.py\n2bd76b30562b7f47cc1cf070eb08a147f1bedc5ff50a4247b81767ec51b91b21  tests/integration/storage/test_recovery_factor_writer_time.py\nFilesystem      Size    Used   Avail Capacity iused ifree %iused  Mounted on\n/dev/disk3s5   926Gi   859Gi   2.7Gi   100%     17M   28M   38%   /System/Volumes/Data\n"
+}

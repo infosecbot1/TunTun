@@ -1,0 +1,168 @@
+diff --git a/apps/core/src/tuntun_core/services/auth/local.py b/apps/core/src/tuntun_core/services/auth/local.py
+index 542c62c..0a31bbc 100644
+--- a/apps/core/src/tuntun_core/services/auth/local.py
++++ b/apps/core/src/tuntun_core/services/auth/local.py
+@@ -140,6 +140,7 @@ class _GrantState:
+     recovery_owner_generation: int | None
+     recovery_profile_version: int | None
+     recovery_subject_authority_generation: int | None
++    issued_at: datetime
+     expires_at: datetime
+     consumed_at: datetime | None
+ 
+@@ -581,6 +582,8 @@ class LocalAuthenticationService:
+             await uow.run_sync(lambda tx: _require_recovery_grant_owner_current(tx, grant))
+         if grant.consumed_at is not None:
+             raise PermissionError("auth_grant_already_consumed")
++        if now < grant.issued_at:
++            raise PermissionError("auth_grant_not_yet_valid")
+         if grant.expires_at <= now:
+             raise PermissionError("auth_grant_expired")
+         try:
+@@ -1424,7 +1427,7 @@ class LocalAuthenticationService:
+             tx.exec_driver_sql(
+                 "SELECT id,household_id,subject_id,binding_json,binding_hmac_key_id,"
+                 "binding_hmac,assurance,assurance_source,subject_authority_generation,"
+-                "expires_at,consumed_at "
++                "issued_at,expires_at,consumed_at "
+                 "FROM authentication_grants WHERE id=?",
+                 (str(grant_id),),
+             )
+@@ -1685,6 +1688,13 @@ def _grant_from_row(row: Mapping[str, Any]) -> _GrantState:
+         ) = _recovery_grant_binding_from_blob(row["binding_json"])
+     else:
+         binding = _binding_from_blob(row["binding_json"])
++    issued_at = parse_utc_storage(str(row["issued_at"]))
++    expires_at = parse_utc_storage(str(row["expires_at"]))
++    consumed_at = None if row["consumed_at"] is None else parse_utc_storage(str(row["consumed_at"]))
++    if issued_at >= expires_at or (
++        consumed_at is not None and not issued_at <= consumed_at < expires_at
++    ):
++        raise PermissionError("auth_grant_time_bounds_invalid")
+     return _GrantState(
+         grant_id=_uuid(row["id"], "auth grant id corrupt"),
+         household_id=_uuid(row["household_id"], "auth grant household corrupt"),
+@@ -1698,10 +1708,9 @@ def _grant_from_row(row: Mapping[str, Any]) -> _GrantState:
+         recovery_owner_generation=recovery_owner_generation,
+         recovery_profile_version=recovery_profile_version,
+         recovery_subject_authority_generation=recovery_subject_authority_generation,
+-        expires_at=parse_utc_storage(str(row["expires_at"])),
+-        consumed_at=(
+-            None if row["consumed_at"] is None else parse_utc_storage(str(row["consumed_at"]))
+-        ),
++        issued_at=issued_at,
++        expires_at=expires_at,
++        consumed_at=consumed_at,
+     )
+ 
+ 
+diff --git a/tests/integration/identity/test_local_authentication.py b/tests/integration/identity/test_local_authentication.py
+index eb13b9e..f54f36f 100644
+--- a/tests/integration/identity/test_local_authentication.py
++++ b/tests/integration/identity/test_local_authentication.py
+@@ -315,6 +315,105 @@ async def test_consumed_grant_context_can_be_recovered_after_grant_expiry(
+         await uow_factory.aclose()
+ 
+ 
++@pytest.mark.asyncio
++@pytest.mark.parametrize(
++    "consumed_at_from_window",
++    (
++        lambda issued_at, _expires_at: issued_at - timedelta(microseconds=1),
++        lambda _issued_at, expires_at: expires_at,
++        lambda _issued_at, expires_at: expires_at + timedelta(microseconds=1),
++    ),
++    ids=("before-issued-at", "at-expires-at", "after-expires-at"),
++)
++async def test_consumed_grant_context_rejects_consumption_outside_issuance_window(
++    migrated_sqlcipher_engine,
++    clock,
++    consumed_at_from_window: Callable[[datetime, datetime], datetime],
++) -> None:
++    uow_factory, auth, _owner_id, now, binding, challenge = await _start_confirmed_timer_challenge(
++        migrated_sqlcipher_engine, clock
++    )
++    try:
++        grant = await _verify_confirmed_grant(auth, challenge, now)
++        with migrated_sqlcipher_engine.engine.begin() as connection:
++            issued_at, expires_at = connection.exec_driver_sql(
++                "SELECT issued_at,expires_at FROM authentication_grants WHERE id=?",
++                (str(grant.grant_id),),
++            ).one()
++            invalid_consumed_at = consumed_at_from_window(
++                datetime.fromisoformat(str(issued_at).replace("Z", "+00:00")),
++                datetime.fromisoformat(str(expires_at).replace("Z", "+00:00")),
++            )
++            connection.exec_driver_sql(
++                "UPDATE authentication_grants SET consumed_at=? WHERE id=?",
++                (utc_storage(invalid_consumed_at), str(grant.grant_id)),
++            )
++
++        async with uow_factory() as uow:
++            with pytest.raises(PermissionError, match="auth_grant_time_bounds_invalid"):
++                await auth.require_consumed_context_in_uow(uow, grant.grant_id, binding)
++            await uow.rollback()
++    finally:
++        await uow_factory.aclose()
++
++
++@pytest.mark.asyncio
++async def test_local_auth_consume_rejects_grant_before_issuance(
++    migrated_sqlcipher_engine,
++    clock,
++) -> None:
++    uow_factory, auth, _owner_id, now, binding, challenge = await _start_confirmed_timer_challenge(
++        migrated_sqlcipher_engine, clock
++    )
++    try:
++        grant = await _verify_confirmed_grant(auth, challenge, now)
++        with migrated_sqlcipher_engine.engine.begin() as connection:
++            connection.exec_driver_sql(
++                "UPDATE authentication_grants SET issued_at=? WHERE id=?",
++                (utc_storage(now + timedelta(seconds=1)), str(grant.grant_id)),
++            )
++
++        async with uow_factory() as uow:
++            with pytest.raises(PermissionError, match="auth_grant_not_yet_valid"):
++                await auth.consume_in_uow(uow, grant.grant_id, binding)
++            await uow.rollback()
++
++        with migrated_sqlcipher_engine.engine.connect() as connection:
++            consumed_at = connection.exec_driver_sql(
++                "SELECT consumed_at FROM authentication_grants WHERE id=?",
++                (str(grant.grant_id),),
++            ).scalar_one()
++        assert consumed_at is None
++    finally:
++        await uow_factory.aclose()
++
++
++@pytest.mark.asyncio
++async def test_local_auth_rejects_invalid_persisted_grant_issuance_window(
++    migrated_sqlcipher_engine,
++    clock,
++) -> None:
++    uow_factory, auth, _owner_id, now, binding, challenge = await _start_confirmed_timer_challenge(
++        migrated_sqlcipher_engine, clock
++    )
++    try:
++        grant = await _verify_confirmed_grant(auth, challenge, now)
++        with migrated_sqlcipher_engine.engine.begin() as connection:
++            connection.exec_driver_sql("PRAGMA ignore_check_constraints=ON")
++            connection.exec_driver_sql(
++                "UPDATE authentication_grants SET issued_at=expires_at WHERE id=?",
++                (str(grant.grant_id),),
++            )
++            connection.exec_driver_sql("PRAGMA ignore_check_constraints=OFF")
++
++        async with uow_factory() as uow:
++            with pytest.raises(PermissionError, match="auth_grant_time_bounds_invalid"):
++                await auth.consume_in_uow(uow, grant.grant_id, binding)
++            await uow.rollback()
++    finally:
++        await uow_factory.aclose()
++
++
+ @pytest.mark.asyncio
+ async def test_local_auth_consume_rejects_stale_subject_generation(
+     migrated_sqlcipher_engine,

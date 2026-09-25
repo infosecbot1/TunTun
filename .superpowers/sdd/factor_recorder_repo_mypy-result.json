@@ -1,0 +1,1 @@
+{"terminal_chunk":"ef5f6a","exit_code":0,"output":"pyproject.toml: note: unused section(s): module = ['LocalAuthentication']\nSuccess: no issues found in 2 source files\n","note":"Condensed terminal evidence; full result in transcript."}

@@ -1,0 +1,212 @@
+# Pure actor-generation corrective review v3
+
+Base: previously accepted exact v2 beforeimages reconstructed from full frozen packet and hash checked. HEAD unchanged; no commits. Two-file delta only.
+
+SHA256 b8742312056d59cc1081ed5d2c7e8ee8be7405c40d263d0cc3a5e1c5d991d464 apps/core/src/tuntun_core/services/actions/approval_evidence.py
+diff --git a/.superpowers/sdd/owner-approval-generation-before/apps/core/src/tuntun_core/services/actions/approval_evidence.py b/apps/core/src/tuntun_core/services/actions/approval_evidence.py
+index f194bb3..50e7105 100644
+--- a/.superpowers/sdd/owner-approval-generation-before/apps/core/src/tuntun_core/services/actions/approval_evidence.py
++++ b/apps/core/src/tuntun_core/services/actions/approval_evidence.py
+@@ -178,25 +178,28 @@ class ApprovalRequestEvidence:
+                 and self.risk == "unavailable"
+                 and self.storage_impact == "unavailable"
+                 and self.sensitivity != "unavailable"
+                 and self.direct_target_count == 1
+                 and self.memory_request is None
+                 and self.memory_link_kind is None
+                 and self.memory_draft_commitment is not None
+             )
+             return
+         if self.actor_subject_id is None:
+             _require(self.actor_authority_generation is None)
+         else:
+-            _integer(self.actor_authority_generation, 1)
++            _require(
++                type(self.actor_authority_generation) is int
++                and self.actor_authority_generation >= 1
++            )
+         _literal(self.origin, ("admin", "local", "provider"))
+         _exact(self.required_assurance, AssuranceLevel)
+         _exact(self.parameter_commitment, CommitmentValue)
+         _text(self.policy_version, 128)
+         _require(
+             type(self.policy_digest) is str
+             and re.fullmatch(r"[0-9a-f]{64}", self.policy_digest) is not None
+         )
+         _require(self.risk != "unavailable")
+         reference = self.action in (
+             "memory.approve",
+             "memory.edit_approve",
+@@ -365,45 +368,65 @@ _RECORDS = {
+ }
+ 
+ 
+ def _encode(value: Any) -> Any:
+     if value is None or type(value) in (str, int):
+         return value
+     if type(value) is UUID:
+         return str(value)
+     if type(value) is datetime:
+         return utc_storage(value)
+     if isinstance(value, Enum):
+         return value.value
+-    return {f.name: _encode(getattr(value, f.name)) for f in fields(value)}
++    result: dict[str, Any] = {}
++    for field in fields(value):
++        item = getattr(value, field.name)
++        if (
++            type(value) is ApprovalRequestEvidence
++            and field.name == "actor_authority_generation"
++            and type(item) is int
++            and item >= 2**53
++        ):
++            result[field.name] = str(item)
++        else:
++            result[field.name] = _encode(item)
++    return result
+ 
+ 
+ def _pairs(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
+     result: dict[str, Any] = {}
+     for key, value in pairs:
+         _require(key not in result)
+         result[key] = value
+     return result
+ 
+ 
+ def _bad_number(value: str) -> Any:
+     raise ValueError("invalid approval evidence")
+ 
+ 
+ def _decode(cls: type[Any], value: Any) -> Any:
+     _require(type(value) is dict and set(value) == {f.name for f in fields(cls)})
+     result: dict[str, Any] = {}
+     for name, item in value.items():
+         if item is not None:
+-            if name in ("key", "memory_request"):
++            if (
++                cls is ApprovalRequestEvidence
++                and name == "actor_authority_generation"
++                and type(item) is str
++            ):
++                _require(re.fullmatch(r"[1-9][0-9]*", item, flags=re.ASCII) is not None)
++                item = int(item)
++                _require(item >= 2**53)
++            elif name in ("key", "memory_request"):
+                 item = _decode(ApprovalRequestKey, item)
+             elif name in ("parameter_commitment", "request_commitment", "memory_draft_commitment"):
+                 item = _decode(CommitmentValue, item)
+             elif name.endswith("_id") or name == "idempotency_key":
+                 if name != "key_id":
+                     _require(type(item) is str)
+                     parsed = UUID(item)
+                     _require(str(parsed) == item)
+                     item = parsed
+             elif name in ("created_at", "expires_at", "reviewed_at", "closed_at"):
+                 item = parse_utc_storage(item)
+             elif name == "required_assurance":
+
+SHA256 950cd67842c475441f85d17fc004fffcd9efc04d563b62885b0ccc5ca48f9eec tests/unit/actions/test_approval_evidence.py
+diff --git a/.superpowers/sdd/owner-approval-generation-before/tests/unit/actions/test_approval_evidence.py b/tests/unit/actions/test_approval_evidence.py
+index d40dcff..8f7446c 100644
+--- a/.superpowers/sdd/owner-approval-generation-before/tests/unit/actions/test_approval_evidence.py
++++ b/tests/unit/actions/test_approval_evidence.py
+@@ -181,25 +181,24 @@ def test_real_roundtrip_canonical_and_frozen(kind, factory):
+     assert set(document["payload"]) == {f.name for f in fields(value)}
+     assert document["record_kind"] == kind and document["format"] == 1
+     assert not hasattr(value, "__dict__")
+     with pytest.raises(FrozenInstanceError):
+         value.key = None
+ 
+ 
+ @pytest.mark.parametrize(
+     "field,value",
+     [
+         ("actor_authority_generation", True),
+         ("actor_authority_generation", 0),
+-        ("actor_authority_generation", 2**53),
+         ("actor_authority_generation", None),
+         ("actor_subject_id", None),
+         ("household_id", "secret-household"),
+         ("created_at", NOW.replace(tzinfo=None)),
+         ("created_at", NOW.astimezone(timezone(timedelta(hours=1)))),
+         ("expires_at", NOW),
+         ("expires_at", NOW - timedelta(seconds=1)),
+         ("direct_target_count", True),
+         ("direct_target_count", -1),
+         ("direct_target_count", 2**53),
+         ("risk", "tiny"),
+         ("sensitivity", "secret-sensitivity"),
+@@ -705,12 +704,72 @@ def test_actual_closed_child_memory_assurance_floor(assurance, accepted):
+     value = ValidatedActionProposal(
+         draft=action,
+         binding=binding,
+         resource_scope="memory:00000000-0000-0000-0000-000000000014",
+         required_assurance=assurance,
+     )
+     configured = replace(rule(), action_name="memory.reject")
+     if accepted:
+         assert ValidatedApprovalFacts(value, configured, approval_rule_digest(configured))
+     else:
+         with pytest.raises(ERRORS):
+             ValidatedApprovalFacts(value, configured, approval_rule_digest(configured))
++
++
++@pytest.mark.parametrize("generation", [2**53 - 1, 2**53, 2**63 - 1])
++def test_source_generation_domain_roundtrip_and_canonical_wire(generation):
++    value = replace(request(), actor_authority_generation=generation)
++    sealed = signer().seal_request(value)
++    assert signer().open_request(sealed) == value
++    parsed = json.loads(sealed.payload)
++    expected = generation if generation < 2**53 else str(generation)
++    assert parsed["payload"]["actor_authority_generation"] == expected
++    assert type(signer().open_request(sealed).actor_authority_generation) is int
++    # The safe boundary retains precisely the pre-extension numeric bytes.
++    if generation < 2**53:
++        parsed["payload"]["actor_authority_generation"] = generation
++        assert sealed.payload == canonical_mapping_bytes(parsed)
++
++
++@pytest.mark.parametrize(
++    "wire",
++    [
++        "1",
++        str(2**53 - 1),
++        "09007199254740992",
++        "+9007199254740992",
++        " 9007199254740992",
++        "9007199254740992 ",
++        "9.007199254740992e15",
++        "9007199254740992.0",
++        "９００７１９９２５４７４０９９２",
++        "-9007199254740992",
++        "",
++        2**53,
++    ],
++)
++def test_authenticated_noncanonical_generation_rejected(wire):
++    doc = json.loads(signer().seal_request(request()).payload)
++    doc["payload"]["actor_authority_generation"] = wire
++    # json.dumps deliberately emits the forbidden unsafe JSON number too.
++    payload = json.dumps(doc, separators=(",", ":"), sort_keys=True).encode()
++    with pytest.raises(ERRORS):
++        signer().open_request(reseal(payload))
++
++
++def test_generation_nonexact_and_frozen_bypass_revalidated():
++    class Number(int):
++        pass
++
++    class Text(str):
++        pass
++
++    for invalid in (True, 0, -1, 1.0, Number(2**53), Text(str(2**53))):
++        with pytest.raises(ERRORS):
++            replace(request(), actor_authority_generation=invalid)
++        value = request()
++        object.__setattr__(value, "actor_authority_generation", invalid)
++        with pytest.raises(ERRORS):
++            signer().seal_request(value)
++    value = request()
++    object.__setattr__(value, "actor_authority_generation", 2**63 - 1)
++    assert signer().open_request(signer().seal_request(value)) == value

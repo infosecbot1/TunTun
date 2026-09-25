@@ -1,0 +1,32 @@
+{
+  "ast": {
+    "cmd": "PYTHONDONTWRITEBYTECODE=1 .venv/bin/python -B /private/tmp/tuntun-direct-composition.SPfLAR/verify.py",
+    "result": {
+      "chunk_id": "351a7d",
+      "wall_time_seconds": 0.277275125,
+      "exit_code": 0,
+      "original_token_count": 44,
+      "output": "{\"original_assertions\": 8, \"original_body_exact\": true, \"unchanged_nonimport_nodes\": 41, \"target_sha256\": \"52abd2e225d7ae8d5ab86244735f5726c987819384eb828f24e6fcd1fce098a5\"}\n"
+    }
+  },
+  "ruff": {
+    "cmd": "PYTHONDONTWRITEBYTECODE=1 .venv/bin/ruff check --no-cache tests/integration/memory/test_direct_memory_approval_history.py",
+    "result": {
+      "chunk_id": "2847f5",
+      "wall_time_seconds": 0.302101458,
+      "exit_code": 0,
+      "original_token_count": 5,
+      "output": "All checks passed!\n"
+    }
+  },
+  "format": {
+    "cmd": "PYTHONDONTWRITEBYTECODE=1 .venv/bin/ruff format --check --no-cache tests/integration/memory/test_direct_memory_approval_history.py",
+    "result": {
+      "chunk_id": "8b8fad",
+      "wall_time_seconds": 0.211001,
+      "exit_code": 0,
+      "original_token_count": 7,
+      "output": "1 file already formatted\n"
+    }
+  }
+}

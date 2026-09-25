@@ -1,0 +1,29 @@
+{
+  "basis": "ROOT's witnessed ordered tool calls; phase order below is a controller execution ledger, not timestamps invented from unordered aggregate JSON. Chunk/session references identify the actual tool results retained in each raw artifact.",
+  "steps": [
+    "Source review6d3d7a29 fully read217818; runtime release recorded before singleton.",
+    "Launch Unknown5692d4/session56791; terminal83c3aa exit0 before any control launch.",
+    "Launch Route14 749079/session10283 and Closing12 778dac/session68392 concurrently.",
+    "Closing12 terminal6bb2a1; then launch Answer9 967e42/session11510 while Route14 remains live.",
+    "Route14 terminal750872; then launch Sql d8fbe4/session49040 while Answer9 remains live.",
+    "Answer9 terminal916778 and Sql terminal3e5c47 read; then launch Policy8 e60246/session57121 and Policy13 a07f61/session71189.",
+    "Policy8 terminal7d4eb7 and Policy13 terminala1fb23; then launch Components6 92c25a/session61221.",
+    "Launch Factory245f65/session87326 while Components6 remains live.",
+    "Factory terminal17c27a and Components6 terminalb05db4; then launch Constructor2bf230/session94922 and Partialf9b1ac/session90076.",
+    "Constructor terminala50c09 and Partial terminala99c0b; then no execution groups remain live.",
+    "Launch collection2a5617/session75737; terminal5eeb20 exit0. Collection not counted as execution passes.",
+    "Final58source manifest af6e18 allOK and protected-native tool witness751b08 unchanged; latest repeated protected witness below."
+  ],
+  "max_concurrent_execution_groups": 2,
+  "all_runtime_terminal": true,
+  "protected_native_recheck": {
+    "command": "shasum -a 256 apps/core/src/tuntun_core/adapters/sqlcipher/async_unit_of_work.py apps/core/src/tuntun_core/services/search/route_authorization.py apps/core/src/tuntun_core/services/search/status_writes.py apps/core/src/tuntun_core/services/search/operation_handoff.py tests/fixtures/search_capture_fault_probe.py",
+    "raw": {
+      "chunk_id": "dda18f",
+      "wall_time_seconds": 0.322338959,
+      "exit_code": 0,
+      "original_token_count": 158,
+      "output": "6a0fb07c17dc1297c222b8e721dae92d2bb173c622d546642bab6e29bc6e8963  apps/core/src/tuntun_core/adapters/sqlcipher/async_unit_of_work.py\n18f2e2fbf61252405435e76674abdb3aafe6a7674c38e70b0fe55c95f182bb35  apps/core/src/tuntun_core/services/search/route_authorization.py\nb20942e10acda979dbeb2190eeeb7285f1ad3c5696757c707366f45e87879242  apps/core/src/tuntun_core/services/search/status_writes.py\n14bc25e723e5e322ac0d8f804359b5f5f6c4351eaa02b9e1ddbf0a396dfb39fc  apps/core/src/tuntun_core/services/search/operation_handoff.py\ne99f421ba75bdb73aaec94173b6d684bb3ff6d1858df6af560a0cb0251b5e708  tests/fixtures/search_capture_fault_probe.py\n"
+    }
+  }
+}

@@ -1,0 +1,818 @@
+from __future__ import annotations
+
+import asyncio
+import inspect
+from dataclasses import replace
+from typing import Any
+from uuid import uuid4
+
+import pytest
+from tuntun_core.services.privacy.operation_lifetime import (
+    CoverageFaultCode,
+    PrivacyOperationTracker,
+)
+from tuntun_core.services.search import workflow as search_workflow
+from tuntun_core.services.search.citation_registry import CitationRegistry
+from tuntun_core.services.search.normalizer import SourceNormalizer
+from tuntun_core.services.search.source_gate import SourceGate
+from tuntun_core.services.search.two_pass import TwoPassSearchOrchestrator
+from tuntun_core.services.sessions.manager import SessionAdmission
+from tuntun_testing.fake_clock import FakeClock
+
+from tests.integration.search import test_controlled_search_workflow_composition as fixtures
+from tests.integration.search import test_two_pass_search as two_pass
+
+
+def _dependencies() -> dict[str, Any]:
+    events: list[str] = []
+    tracker = PrivacyOperationTracker(None)
+    tracker.admit_turn(household_id=fixtures.HOUSEHOLD_ID, turn_id=fixtures.TURN_ID, permit=None)
+    admission = SessionAdmission(
+        fixtures.HOUSEHOLD_ID, fixtures.TURN_ID, context_session_id=fixtures.SESSION_ID
+    )
+
+    def resolve(turn_id: Any) -> SessionAdmission:
+        if turn_id != admission.turn_id:
+            raise PermissionError("search_admission_unavailable")
+        return admission
+
+    return dict(
+        operations=tracker,
+        resolve_admission=resolve,
+        authority_provider=fixtures._AuthorityProvider(events, search_workflow),
+        intent_builder=fixtures._IntentBuilder(events, search_workflow),
+        mode_policy=fixtures._ModePolicy(events),
+        adapter_authorizer=fixtures._AdapterAuthorizer(events),
+        orchestrator_factory=fixtures._OrchestratorFactory(events),
+        citation_registries=fixtures._CitationRegistries(events),
+        route_lifecycle=fixtures._RouteLifecycle(events),
+        first_pass_wire_body_builder=fixtures._first_pass_wire_body,
+        commitment_root=fixtures.ROOT,
+        request_commitment_key_id=fixtures.KEY_ID,
+    )
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("dependency", ["operations", "resolve_admission"])
+async def test_constructor_requires_tracking_dependencies(dependency: str) -> None:
+    dependencies = _dependencies()
+    dependencies.pop(dependency)
+    with pytest.raises(TypeError, match=dependency):
+        search_workflow.ControlledSearchWorkflow(**dependencies)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("dependency", ["operations", "resolve_admission"])
+async def test_constructor_rejects_wrong_tracking_dependencies(dependency: str) -> None:
+    dependencies = _dependencies()
+    dependencies[dependency] = object()
+    with pytest.raises(TypeError, match="search.*required"):
+        search_workflow.ControlledSearchWorkflow(**dependencies)
+
+
+@pytest.mark.asyncio
+async def test_constructor_keeps_exact_tracking_dependencies() -> None:
+    dependencies = _dependencies()
+    facade = search_workflow.ControlledSearchWorkflow(**dependencies)
+    assert facade._operations is dependencies["operations"]
+    assert facade._resolve_admission is dependencies["resolve_admission"]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("stage", ["authority_provider", "mode_policy", "adapter_authorizer"])
+async def test_actual_facade_body_blocks_drain_at_producing_stage(stage: str) -> None:
+    dependencies = _dependencies()
+    entered, release, terminal = asyncio.Event(), asyncio.Event(), asyncio.Event()
+    method = {
+        "authority_provider": "prepare",
+        "mode_policy": "decide",
+        "adapter_authorizer": "authorize",
+    }[stage]
+    original = getattr(dependencies[stage], method)
+
+    async def held(*args: Any, **kwargs: Any) -> Any:
+        entered.set()
+        try:
+            await release.wait()
+            return await original(*args, **kwargs)
+        finally:
+            terminal.set()
+
+    setattr(dependencies[stage], method, held)
+    facade = search_workflow.ControlledSearchWorkflow(**dependencies)
+    tracker = dependencies["operations"]
+    binding = tracker.require_active_turn(
+        household_id=fixtures.HOUSEHOLD_ID, turn_id=fixtures.TURN_ID
+    )
+    if stage == "adapter_authorizer":
+        plan = await facade.decide(fixtures.TURN_ID, fixtures._provider_context())
+        work = asyncio.create_task(facade.answer(fixtures.TURN_ID, plan))
+    else:
+        work = asyncio.create_task(facade.decide(fixtures.TURN_ID, fixtures._provider_context()))
+    try:
+        await entered.wait()
+        drain = tracker.seal_turn(binding)
+        with pytest.raises(RuntimeError, match="operation_pending"):
+            drain.require_drained()
+        assert not work.done() and not terminal.is_set()
+    finally:
+        release.set()
+        await asyncio.gather(work, return_exceptions=True)
+        await facade.close_turn(fixtures.TURN_ID, "cancel")
+        drain = tracker.seal_turn(binding)
+        drain.require_drained()
+        tracker.retire_turn(binding)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("invalid", ["object", "turn", "household", "session"])
+async def test_admission_rejection_precedes_authority(invalid: str) -> None:
+    dependencies = _dependencies()
+    admission = dependencies["resolve_admission"](fixtures.TURN_ID)
+    if invalid == "object":
+        admission = object()
+    elif invalid == "turn":
+        admission = replace(admission, turn_id=fixtures.SESSION_ID)
+    elif invalid == "household":
+        admission = replace(admission, household_id=fixtures.SESSION_ID)
+    else:
+        object.__setattr__(admission, "context_session_id", None)
+    dependencies["resolve_admission"] = lambda _: admission
+    facade = search_workflow.ControlledSearchWorkflow(**dependencies)
+    try:
+        with pytest.raises((TypeError, PermissionError, RuntimeError)):
+            await facade.decide(fixtures.TURN_ID, fixtures._provider_context())
+        assert dependencies["authority_provider"]._events == []
+    finally:
+        await facade.close_turn(fixtures.TURN_ID, "cancel")
+
+
+@pytest.mark.asyncio
+async def test_pending_plan_identity_and_cross_task_answer() -> None:
+    dependencies = _dependencies()
+    facade = search_workflow.ControlledSearchWorkflow(**dependencies)
+    plan = await facade.decide(fixtures.TURN_ID, fixtures._provider_context())
+    try:
+        with pytest.raises(PermissionError, match="search_plan"):
+            await facade.answer(fixtures.TURN_ID, replace(plan))
+        assert dependencies["adapter_authorizer"].calls == []
+        await asyncio.create_task(facade.answer(fixtures.TURN_ID, plan))
+        with pytest.raises(PermissionError, match="search_plan"):
+            await facade.answer(fixtures.TURN_ID, plan)
+        with pytest.raises(PermissionError, match="search_operation"):
+            await facade.decide(fixtures.TURN_ID, fixtures._provider_context())
+    finally:
+        await facade.close_turn(fixtures.TURN_ID, "cancel")
+
+
+@pytest.mark.asyncio
+async def test_close_fences_running_producer_and_joins_quiescence() -> None:
+    dependencies = _dependencies()
+    entered, release, closed = asyncio.Event(), asyncio.Event(), asyncio.Event()
+    original = dependencies["mode_policy"].decide
+
+    async def held(*args: Any) -> Any:
+        entered.set()
+        await release.wait()
+        return await original(*args)
+
+    dependencies["mode_policy"].decide = held
+    original_close = dependencies["route_lifecycle"].close_turn
+
+    async def close(**kwargs: Any) -> None:
+        await original_close(**kwargs)
+        closed.set()
+
+    dependencies["route_lifecycle"].close_turn = close
+    facade = search_workflow.ControlledSearchWorkflow(**dependencies)
+    work = asyncio.create_task(facade.decide(fixtures.TURN_ID, fixtures._provider_context()))
+    closer = None
+    try:
+        await entered.wait()
+        closer = asyncio.create_task(facade.close_turn(fixtures.TURN_ID, "cancel"))
+        await closed.wait()
+        await asyncio.sleep(0)
+        assert not closer.done()
+        release.set()
+        with pytest.raises(RuntimeError, match="search_operation_closed"):
+            await work
+        await closer
+        assert len(dependencies["route_lifecycle"].close_calls) == 2
+        assert dependencies["citation_registries"].close_calls == [(fixtures.TURN_ID, "cancel")]
+    finally:
+        release.set()
+        await asyncio.gather(work, *(() if closer is None else (closer,)), return_exceptions=True)
+        await facade.close_turn(fixtures.TURN_ID, "cancel")
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("factory_kind", ["reject", "eager_reject", "prestart"])
+async def test_setup_failure_fallback_waits_for_producer(factory_kind: str) -> None:
+    dependencies = _dependencies()
+    facade = search_workflow.ControlledSearchWorkflow(**dependencies)
+    entered, release = asyncio.Event(), asyncio.Event()
+    original = dependencies["authority_provider"].prepare
+
+    async def held(**kwargs: Any) -> Any:
+        entered.set()
+        await release.wait()
+        return await original(**kwargs)
+
+    dependencies["authority_provider"].prepare = held
+    work = asyncio.create_task(facade.decide(fixtures.TURN_ID, fixtures._provider_context()))
+    await entered.wait()
+    loop = asyncio.get_running_loop()
+    previous = loop.get_task_factory()
+    rejected = RuntimeError("factory rejected")
+    owners: list[asyncio.Task[Any]] = []
+    wrappers: list[Any] = []
+    invocations = 0
+
+    def factory(loop: Any, coro: Any, **kwargs: Any) -> Any:
+        nonlocal invocations
+        invocations += 1
+        wrappers.append(coro)
+        if factory_kind == "eager_reject":
+            owners.append(asyncio.Task(coro, loop=loop, eager_start=True, **kwargs))
+        if factory_kind == "prestart":
+            task = asyncio.Task(coro, loop=loop, **kwargs)
+            owners.append(task)
+            task.cancel("prestart")
+            return task
+        raise rejected
+
+    # Existing caller task is created directly before configuring the factory.
+    closer = asyncio.Task(facade.close_turn(fixtures.TURN_ID, "cancel"), loop=loop)
+    loop.set_task_factory(factory)
+    try:
+        for _ in range(8):
+            await asyncio.sleep(0)
+        assert invocations == 1
+        assert dependencies["route_lifecycle"].close_calls == []
+        assert not closer.done()
+        assert dependencies["operations"]._fault is CoverageFaultCode.CLEANUP_REQUEST_FAILED
+    finally:
+        loop.set_task_factory(previous)
+        release.set()
+        results = await asyncio.gather(work, closer, *owners, return_exceptions=True)
+    assert isinstance(results[0], RuntimeError)
+    if factory_kind != "prestart":
+        assert results[1] is rejected
+    else:
+        assert isinstance(results[1], asyncio.CancelledError)
+    assert all(inspect.getcoroutinestate(coro) == inspect.CORO_CLOSED for coro in wrappers)
+    assert dependencies["operations"]._entries == {}
+    assert len(dependencies["route_lifecycle"].close_calls) == 1
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("factory_kind", ["default", "custom", "eager"])
+async def test_shared_owner_published_before_start_and_repeated_cancel(factory_kind: str) -> None:
+    dependencies = _dependencies()
+    facade = search_workflow.ControlledSearchWorkflow(**dependencies)
+    await facade.decide(fixtures.TURN_ID, fixtures._provider_context())
+    entered, release = asyncio.Event(), asyncio.Event()
+    owners: list[asyncio.Task[Any]] = []
+    original = dependencies["route_lifecycle"].close_turn
+
+    async def held(**kwargs: Any) -> None:
+        record = facade._handoff.current
+        assert record is not None and record.cleanup is not None
+        assert record.cleanup.owner is asyncio.current_task()
+        owners.append(asyncio.current_task())
+        entered.set()
+        await release.wait()
+        await original(**kwargs)
+
+    dependencies["route_lifecycle"].close_turn = held
+    loop = asyncio.get_running_loop()
+    previous = loop.get_task_factory()
+    calls = 0
+
+    class TrustedTask(asyncio.Task[Any]):
+        def done(self) -> bool:
+            raise AssertionError("untrusted done")
+
+        def result(self) -> Any:
+            raise AssertionError("untrusted result")
+
+    def factory(loop: Any, coro: Any, **kwargs: Any) -> Any:
+        nonlocal calls
+        calls += 1
+        return TrustedTask(coro, loop=loop, eager_start=factory_kind == "eager", **kwargs)
+
+    closer = asyncio.Task(facade.close_turn(fixtures.TURN_ID, "cancel"), loop=loop)
+    if factory_kind != "default":
+        loop.set_task_factory(factory)
+    try:
+        await entered.wait()
+        loop.set_task_factory(previous)
+        closer.cancel("first")
+        await asyncio.sleep(0)
+        closer.cancel("second")
+        await asyncio.sleep(0)
+        assert not closer.done()
+        assert not asyncio.Future.done(owners[0])
+        release.set()
+        with pytest.raises(asyncio.CancelledError) as caught:
+            await closer
+        assert caught.value.args == ("first",)
+        assert calls == (0 if factory_kind == "default" else 1)
+        assert dependencies["operations"]._fault is None
+        assert dependencies["operations"]._entries == {}
+    finally:
+        loop.set_task_factory(previous)
+        release.set()
+        await asyncio.gather(closer, return_exceptions=True)
+        TrustedTask.done = asyncio.Task.done
+        TrustedTask.result = asyncio.Task.result
+
+
+class _HostileError(BaseException):
+    def add_note(self, note: str) -> None:
+        raise AssertionError("overridable note must not be called")
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("kind", ["scalar", "cancel", "self_join", "hostile_note"])
+async def test_cleanup_failures_are_terminal_and_failed_proof(kind: str) -> None:
+    dependencies = _dependencies()
+    facade = search_workflow.ControlledSearchWorkflow(**dependencies)
+    await facade.decide(fixtures.TURN_ID, fixtures._provider_context())
+    primary = _HostileError("primary") if kind == "hostile_note" else BaseException("scalar")
+    observed: list[str] = []
+
+    async def routes(**kwargs: Any) -> None:
+        observed.append("route")
+        if kind == "cancel":
+            owner = asyncio.current_task()
+            assert owner is not None
+            owner.cancel("internal")
+            await asyncio.sleep(0)
+        elif kind == "self_join":
+            await facade.close_turn(fixtures.TURN_ID, "cancel")
+        else:
+            raise primary
+
+    async def citations(**kwargs: Any) -> None:
+        observed.append("citation")
+        if kind == "hostile_note":
+            raise ValueError("secondary")
+
+    dependencies["route_lifecycle"].close_turn = routes
+    dependencies["citation_registries"].close_turn = citations
+    with pytest.raises(BaseException) as caught:
+        await facade.close_turn(fixtures.TURN_ID, "cancel")
+    if kind in {"scalar", "hostile_note"}:
+        assert caught.value is primary
+    elif kind == "self_join":
+        assert str(caught.value) == "search_cleanup_self_join"
+    else:
+        assert isinstance(caught.value, asyncio.CancelledError)
+    assert observed == ["route", "citation"]
+    assert dependencies["operations"]._entries == {}
+    assert dependencies["operations"]._fault is CoverageFaultCode.CLEANUP_REQUEST_FAILED
+
+
+@pytest.mark.asyncio
+async def test_fallback_self_join_settles_and_preserves_setup_error() -> None:
+    dependencies = _dependencies()
+    facade = search_workflow.ControlledSearchWorkflow(**dependencies)
+    await facade.decide(fixtures.TURN_ID, fixtures._provider_context())
+    observed: list[str] = []
+
+    async def routes(**kwargs: Any) -> None:
+        observed.append("route")
+        await facade.close_turn(fixtures.TURN_ID, "cancel")
+
+    dependencies["route_lifecycle"].close_turn = routes
+    setup = _HostileError("setup")
+
+    def reject(*args: Any, **kwargs: Any) -> Any:
+        raise setup
+
+    loop = asyncio.get_running_loop()
+    previous = loop.get_task_factory()
+    loop.set_task_factory(reject)
+    try:
+        with pytest.raises(_HostileError) as caught:
+            await facade.close_turn(fixtures.TURN_ID, "cancel")
+        assert caught.value is setup
+    finally:
+        loop.set_task_factory(previous)
+    assert observed == ["route"]
+    assert dependencies["citation_registries"].close_calls == [(fixtures.TURN_ID, "cancel")]
+    assert dependencies["operations"]._entries == {}
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("outcome", ["no_web", "success", "failure", "closed"])
+async def test_same_binding_terminal_duplicate_decision(outcome: str) -> None:
+    dependencies = _dependencies()
+    if outcome == "no_web":
+        dependencies["first_pass_wire_body_builder"] = lambda _: b""
+    facade = search_workflow.ControlledSearchWorkflow(**dependencies)
+    if outcome == "closed":
+        await facade.close_turn(fixtures.TURN_ID, "cancel")
+    else:
+        plan = await facade.decide(fixtures.TURN_ID, fixtures._provider_context())
+        if outcome == "success":
+            await facade.answer(fixtures.TURN_ID, plan)
+        elif outcome == "failure":
+
+            async def failing(**kwargs: Any) -> Any:
+                raise ValueError("producer")
+
+            dependencies["adapter_authorizer"].authorize = failing
+            with pytest.raises(ValueError, match="producer"):
+                await facade.answer(fixtures.TURN_ID, plan)
+    calls = list(dependencies["authority_provider"]._events)
+    with pytest.raises(PermissionError, match="search_operation_already_used"):
+        await facade.decide(fixtures.TURN_ID, fixtures._provider_context())
+    assert dependencies["authority_provider"]._events == calls
+    assert dependencies["operations"]._entries == {}
+
+
+@pytest.mark.asyncio
+async def test_old_direct_close_cannot_mutate_admitted_replacement_and_storage_is_bounded() -> None:
+    dependencies = _dependencies()
+    facade = search_workflow.ControlledSearchWorkflow(**dependencies)
+    tracker = dependencies["operations"]
+    admission = dependencies["resolve_admission"](fixtures.TURN_ID)
+    original_authority = dependencies["authority_provider"].prepare
+    original_policy = dependencies["mode_policy"].decide
+
+    async def authority(**kwargs: Any) -> Any:
+        source = await original_authority(
+            turn_id=fixtures.TURN_ID, provider_context=kwargs["provider_context"]
+        )
+        return replace(
+            source,
+            turn_id=admission.turn_id,
+            session_id=admission.context_session_id,
+            reasoning=replace(
+                source.reasoning, turn_id=admission.turn_id, session_id=admission.context_session_id
+            ),
+        )
+
+    def intent(**kwargs: Any) -> Any:
+        return search_workflow.SearchRequestIntent(
+            turn_id=admission.turn_id,
+            query_fragment="What is current in Singapore?",
+            locale="en",
+            freshness_need="current",
+            result_cap=4,
+        )
+
+    async def policy(*args: Any) -> Any:
+        decision = await original_policy(*args)
+        route = decision.search_authorization.model_copy(
+            update={"turn_id": admission.turn_id, "session_id": admission.context_session_id}
+        )
+        return decision.model_copy(update={"search_authorization": route})
+
+    dependencies["authority_provider"].prepare = authority
+    dependencies["intent_builder"].build = intent
+    dependencies["mode_policy"].decide = policy
+    facade._handoff.resolve_admission = lambda _: admission
+    old_plan = await facade.decide(admission.turn_id, fixtures._provider_context())
+    await facade.answer(admission.turn_id, old_plan)
+    old_record = facade._handoff.current
+    entered, release = asyncio.Event(), asyncio.Event()
+    original_close = dependencies["route_lifecycle"].close_turn
+
+    async def held_close(**kwargs: Any) -> None:
+        if kwargs["turn_id"] == fixtures.TURN_ID:
+            entered.set()
+            await release.wait()
+        await original_close(**kwargs)
+
+    dependencies["route_lifecycle"].close_turn = held_close
+    closing = asyncio.create_task(facade.close_turn(fixtures.TURN_ID, "cancel"))
+    try:
+        await entered.wait()
+        for _ in range(8):
+            binding = tracker.require_active_turn(
+                household_id=admission.household_id, turn_id=admission.turn_id
+            )
+            tracker.seal_turn(binding).require_drained()
+            tracker.retire_turn(binding)
+            admission = SessionAdmission(fixtures.HOUSEHOLD_ID, uuid4(), context_session_id=uuid4())
+            tracker.admit_turn(
+                household_id=admission.household_id, turn_id=admission.turn_id, permit=None
+            )
+            plan = await facade.decide(admission.turn_id, fixtures._provider_context())
+            current = facade._handoff.current
+            assert current is not old_record and current.plan is plan
+            assert len(tracker._entries) == 1
+            with pytest.raises(PermissionError, match="search_plan"):
+                await facade.answer(admission.turn_id, old_plan)
+            release.set()
+            await closing
+            assert facade._handoff.current is current and current.plan is plan
+            await facade.close_turn(admission.turn_id, "cancel")
+            assert current.lease is None and current.cleanup is None and current.plan is None
+    finally:
+        release.set()
+        await closing
+        await facade.close_turn(admission.turn_id, "cancel")
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("target", ["authority", "route"])
+@pytest.mark.parametrize("field", ["household_id", "session_id", "turn_id"])
+async def test_prepared_and_issued_authority_matches_admission(target: str, field: str) -> None:
+    dependencies = _dependencies()
+    if target == "authority":
+        original = dependencies["authority_provider"].prepare
+
+        async def authority(**kwargs: Any) -> Any:
+            result = await original(**kwargs)
+            wrong = uuid4()
+            return replace(
+                result, **{field: wrong}, reasoning=replace(result.reasoning, **{field: wrong})
+            )
+
+        dependencies["authority_provider"].prepare = authority
+    else:
+        original = dependencies["mode_policy"].decide
+
+        async def policy(*args: Any) -> Any:
+            result = await original(*args)
+            return result.model_copy(
+                update={
+                    "search_authorization": result.search_authorization.model_copy(
+                        update={field: uuid4()}
+                    )
+                }
+            )
+
+        dependencies["mode_policy"].decide = policy
+    facade = search_workflow.ControlledSearchWorkflow(**dependencies)
+    with pytest.raises(PermissionError, match="search_(authority|route)"):
+        await facade.decide(fixtures.TURN_ID, fixtures._provider_context())
+    assert dependencies["adapter_authorizer"].calls == []
+    assert dependencies["operations"]._entries == {}
+
+
+@pytest.mark.asyncio
+async def test_pending_body_and_rejected_admission_does_not_consume_plan() -> None:
+    dependencies = _dependencies()
+    facade = search_workflow.ControlledSearchWorkflow(**dependencies)
+    plan = await facade.decide(fixtures.TURN_ID, fixtures._provider_context())
+    tracker = dependencies["operations"]
+    binding = tracker.require_active_turn(
+        household_id=fixtures.HOUSEHOLD_ID, turn_id=fixtures.TURN_ID
+    )
+    drain = tracker.seal_turn(binding)
+    with pytest.raises(RuntimeError, match="operation_pending"):
+        drain.require_drained()
+    with pytest.raises(RuntimeError, match="operation_turn_sealed"):
+        await facade.answer(fixtures.TURN_ID, plan)
+    assert facade._handoff.current.plan is plan
+    assert dependencies["adapter_authorizer"].calls == []
+    await facade.close_turn(fixtures.TURN_ID, "cancel")
+    drain.require_drained()
+    tracker.retire_turn(binding)
+
+
+@pytest.mark.asyncio
+async def test_concurrent_answer_does_not_reconsume_plan() -> None:
+    dependencies = _dependencies()
+    facade = search_workflow.ControlledSearchWorkflow(**dependencies)
+    plan = await facade.decide(fixtures.TURN_ID, fixtures._provider_context())
+    entered, release = asyncio.Event(), asyncio.Event()
+    original = dependencies["adapter_authorizer"].authorize
+
+    async def held(**kwargs: Any) -> Any:
+        entered.set()
+        await release.wait()
+        return await original(**kwargs)
+
+    dependencies["adapter_authorizer"].authorize = held
+    work = asyncio.create_task(facade.answer(fixtures.TURN_ID, plan))
+    try:
+        await entered.wait()
+        with pytest.raises(PermissionError, match="search_plan"):
+            await facade.answer(fixtures.TURN_ID, plan)
+        release.set()
+        await work
+        assert len(dependencies["adapter_authorizer"].calls) == 1
+    finally:
+        release.set()
+        await asyncio.gather(work, return_exceptions=True)
+        await facade.close_turn(fixtures.TURN_ID, "cancel")
+
+
+@pytest.mark.asyncio
+async def test_failure_hands_off_before_method_exit_and_external_close_coalesces() -> None:
+    dependencies = _dependencies()
+    facade = search_workflow.ControlledSearchWorkflow(**dependencies)
+    plan = await facade.decide(fixtures.TURN_ID, fixtures._provider_context())
+    failure = _HostileError("producer failure")
+    cleanup_entered, cleanup_release, caller_release = (
+        asyncio.Event(),
+        asyncio.Event(),
+        asyncio.Event(),
+    )
+    returned = asyncio.Event()
+    observed: list[Any] = []
+
+    async def failing(**kwargs: Any) -> Any:
+        raise failure
+
+    original = dependencies["route_lifecycle"].close_turn
+
+    async def held(**kwargs: Any) -> None:
+        assert facade._handoff.current.producer_quiescent.done()
+        cleanup_entered.set()
+        await cleanup_release.wait()
+        await original(**kwargs)
+
+    dependencies["adapter_authorizer"].authorize = failing
+    dependencies["route_lifecycle"].close_turn = held
+
+    async def caller() -> None:
+        try:
+            await facade.answer(fixtures.TURN_ID, plan)
+        except BaseException as error:
+            observed.append(error)
+        returned.set()
+        await caller_release.wait()
+
+    work = asyncio.create_task(caller())
+    closer = None
+    try:
+        await cleanup_entered.wait()
+        record = facade._handoff.current
+        owner = record.cleanup.owner
+        assert record.producer_quiescent.done() and not returned.is_set()
+        closer = asyncio.create_task(facade.close_turn(fixtures.TURN_ID, "error"))
+        work.cancel("later")
+        await asyncio.sleep(0)
+        work.cancel("again")
+        await asyncio.sleep(0)
+        assert record.cleanup.owner is owner and not owner.done()
+        cleanup_release.set()
+        await closer
+        await returned.wait()
+        assert observed == [failure]
+        assert not work.done()
+        assert dependencies["operations"]._entries == {}
+        assert len(dependencies["route_lifecycle"].close_calls) == 1
+    finally:
+        cleanup_release.set()
+        caller_release.set()
+        await asyncio.gather(work, *(() if closer is None else (closer,)), return_exceptions=True)
+
+
+@pytest.mark.asyncio
+async def test_concurrent_wide_close_added_during_citation_await_is_not_lost() -> None:
+    dependencies = _dependencies()
+    facade = search_workflow.ControlledSearchWorkflow(**dependencies)
+    await facade.decide(fixtures.TURN_ID, fixtures._provider_context())
+    entered, release = asyncio.Event(), asyncio.Event()
+    original = dependencies["citation_registries"].close_turn
+
+    async def held(**kwargs: Any) -> None:
+        if kwargs["reason"] == "cancel":
+            entered.set()
+            await release.wait()
+        await original(**kwargs)
+
+    dependencies["citation_registries"].close_turn = held
+    narrow = asyncio.create_task(facade.close_turn(fixtures.TURN_ID, "cancel"))
+    wide = None
+    try:
+        await entered.wait()
+        owner = facade._handoff.current.cleanup.owner
+        wide = asyncio.create_task(facade.close_turn(fixtures.TURN_ID, "stop"))
+        await asyncio.sleep(0)
+        assert facade._handoff.current.cleanup.owner is owner
+        release.set()
+        await asyncio.gather(narrow, wide)
+        assert dependencies["citation_registries"].close_calls == [
+            (fixtures.TURN_ID, "cancel"),
+            (fixtures.TURN_ID, "stop"),
+        ]
+    finally:
+        release.set()
+        await asyncio.gather(narrow, *(() if wide is None else (wide,)), return_exceptions=True)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("late_close", [False, True])
+async def test_actual_two_pass_body_and_late_citation_cleanup(late_close: bool) -> None:
+    dependencies = _dependencies()
+    clock = FakeClock(fixtures.NOW)
+    registry = CitationRegistry(
+        session_id=fixtures.SESSION_ID,
+        clock=clock,
+        provider_review_version="provider-review-v1",
+        policy_version="policy-v1",
+    )
+    dependencies["citation_registries"].registry = registry
+    receipts = two_pass.ReceiptWriter()
+    source = two_pass._source("https://public.example.test/weather", "Temperature is 25 C.")
+    source = source.model_copy(update={"observed_at": fixtures.NOW})
+    search = two_pass.Search((source,))
+    entered, release, terminal = asyncio.Event(), asyncio.Event(), asyncio.Event()
+    original_record = receipts.record
+
+    async def held_receipt(*args: Any) -> Any:
+        entered.set()
+        try:
+            await release.wait()
+            return await original_record(*args)
+        finally:
+            terminal.set()
+
+    receipts.record = held_receipt
+    orchestrator = TwoPassSearchOrchestrator(
+        search=search,
+        source_gate=SourceGate(two_pass.Resolver()),
+        normalizer=SourceNormalizer(commitment_root=b"n" * 32, key_id="normalizer-v1"),
+        citations=registry,
+        reasoner=two_pass.Reasoner(),
+        receipts=receipts,
+    )
+    dependencies["orchestrator_factory"].build_for = lambda **_: orchestrator
+    original_close = dependencies["citation_registries"].close_turn
+
+    async def citation_close(**kwargs: Any) -> None:
+        assert terminal.is_set()
+        registry.dismiss(turn_id=kwargs["turn_id"])
+        await original_close(**kwargs)
+
+    dependencies["citation_registries"].close_turn = citation_close
+    facade = search_workflow.ControlledSearchWorkflow(**dependencies)
+    plan = await facade.decide(fixtures.TURN_ID, fixtures._provider_context())
+    original_authorize = dependencies["adapter_authorizer"].authorize
+
+    async def authorize(**kwargs: Any) -> Any:
+        request = await original_authorize(**kwargs)
+        return request.model_copy(
+            update={
+                "route_consumption": request.route_consumption.model_copy(
+                    update={"expires_at": plan.route.expires_at}
+                )
+            }
+        )
+
+    dependencies["adapter_authorizer"].authorize = authorize
+    work = asyncio.create_task(facade.answer(fixtures.TURN_ID, plan))
+    closer = None
+    tracker = dependencies["operations"]
+    binding = tracker.require_active_turn(
+        household_id=fixtures.HOUSEHOLD_ID, turn_id=fixtures.TURN_ID
+    )
+    try:
+        async with asyncio.timeout(3):
+            await entered.wait()
+        if late_close:
+            closer = asyncio.create_task(facade.close_turn(fixtures.TURN_ID, "cancel"))
+            await asyncio.sleep(0)
+        drain = tracker.seal_turn(binding)
+        with pytest.raises(RuntimeError, match="operation_pending"):
+            drain.require_drained()
+        assert not terminal.is_set() and not work.done()
+        release.set()
+        with pytest.raises((RuntimeError, PermissionError)):
+            await work
+        if closer is not None:
+            await closer
+        drain.require_drained()
+        assert len(search.requests) == 1 and len(receipts.drafts) == 1
+        assert registry.count == 0
+        assert dependencies["citation_registries"].close_calls
+        tracker.retire_turn(binding)
+    finally:
+        release.set()
+        await asyncio.gather(work, *(() if closer is None else (closer,)), return_exceptions=True)
+        await facade.close_turn(fixtures.TURN_ID, "cancel")
+
+
+@pytest.mark.asyncio
+async def test_direct_terminal_close_attempts_both_and_uses_base_note() -> None:
+    dependencies = _dependencies()
+    facade = search_workflow.ControlledSearchWorkflow(**dependencies)
+    primary = _HostileError("route")
+    observed: list[str] = []
+
+    async def routes(**kwargs: Any) -> None:
+        observed.append("route")
+        raise primary
+
+    async def citations(**kwargs: Any) -> None:
+        observed.append("citation")
+        raise ValueError("citation")
+
+    dependencies["route_lifecycle"].close_turn = routes
+    dependencies["citation_registries"].close_turn = citations
+    for _ in range(2):
+        with pytest.raises(_HostileError) as caught:
+            await facade.close_turn(fixtures.TURN_ID, "stop")
+        assert caught.value is primary
+    assert observed == ["route", "citation", "route", "citation"]
+    assert facade._handoff.current.cleanup is None
+    assert dependencies["operations"]._entries == {}

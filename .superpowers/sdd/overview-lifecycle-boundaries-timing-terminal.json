@@ -1,0 +1,23 @@
+{
+  "initial": {
+    "chunk_id": "58195d",
+    "wall_time_seconds": 1.000449917,
+    "session_id": 39591,
+    "original_token_count": 0,
+    "output": ""
+  },
+  "terminal": {
+    "chunk_id": "ffc48a",
+    "wall_time_seconds": 4.587915542,
+    "exit_code": 1,
+    "original_token_count": 609,
+    "output": "OVERVIEW_DIAGNOSTIC seed open begin: 0.000044s\nOVERVIEW_DIAGNOSTIC seed open end: 0.015807s\nOVERVIEW_DIAGNOSTIC seed closed: 0.043346s\nOVERVIEW_DIAGNOSTIC clone 4095 open begin: 0.043363s\nOVERVIEW_DIAGNOSTIC clone 4095 callback start: 0.062217s\nOVERVIEW_DIAGNOSTIC clone 4095 closed: 0.571846s\nOVERVIEW_DIAGNOSTIC bounded open begin: 0.571865s\nOVERVIEW_DIAGNOSTIC bounded open end: 0.844412s\nOVERVIEW_DIAGNOSTIC bounded selector start: 0.844651s\nOVERVIEW_DIAGNOSTIC bounded selector end: 14.740935s\nOVERVIEW_DIAGNOSTIC canonical settled: 14.742938s\nF\n=================================== FAILURES ===================================\n_ test_internal_inspection_boundary_is_4096_not_public_pending_bound[identity_base] _\ntests/integration/storage/test_owner_overview_snapshots.py:987: in test_internal_inspection_boundary_is_4096_not_public_pending_bound\n    await _canonical_await(rt.factory, exercise())\ntests/owner_lockout_support.py:926: in _canonical_await\n    raise RuntimeError(\"owner_lockout_canonical_wait_timeout\")\nE   RuntimeError: owner_lockout_canonical_wait_timeout\n=============================== warnings summary ===============================\n.venv/lib/python3.12/site-packages/langgraph/checkpoint/base/__init__.py:17\n  /Users/smishra9/Applications/funProj/Projec_TunTun/Project_TunTun/.worktrees/live-cloud-production-composition/.venv/lib/python3.12/site-packages/langgraph/checkpoint/base/__init__.py:17: LangChainPendingDeprecationWarning: The default value of `allowed_objects` will change in a future version. Pass an explicit value (e.g., allowed_objects='messages' or allowed_objects='core') to suppress this warning.\n    from langgraph.checkpoint.serde.jsonplus import JsonPlusSerializer\n\n.venv/lib/python3.12/site-packages/_pytest/config/__init__.py:833\n  /Users/smishra9/Applications/funProj/Projec_TunTun/Project_TunTun/.worktrees/live-cloud-production-composition/.venv/lib/python3.12/site-packages/_pytest/config/__init__.py:833: PytestAssertRewriteWarning: Module already imported so cannot be rewritten; tests.owner_lockout_support\n    self.import_plugin(import_spec)\n\n-- Docs: https://docs.pytest.org/en/stable/how-to/capture-warnings.html\n=========================== short test summary info ============================\nFAILED tests/integration/storage/test_owner_overview_snapshots.py::test_internal_inspection_boundary_is_4096_not_public_pending_bound[identity_base]\n1 failed, 2 warnings in 16.56s\n"
+  },
+  "restoredPin": {
+    "chunk_id": "4d1c07",
+    "wall_time_seconds": 0.176823291,
+    "exit_code": 0,
+    "original_token_count": 32,
+    "output": "0456a9fcccfe40e9a7235861934fccb09de691fa50b8a50a735492cb38cc4ff9  tests/integration/storage/test_owner_overview_snapshots.py\n"
+  }
+}

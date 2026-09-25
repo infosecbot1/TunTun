@@ -1,0 +1,18 @@
+[
+  {
+    "path": "apps/core/src/tuntun_core/services/providers/attempts.py",
+    "sha256": "eeae95cce743cbf0a9e766df45ee11af7c79b826d8fd5eea735cf12b35e4361c"
+  },
+  {
+    "path": "apps/core/src/tuntun_core/services/providers/_stream_cleanup.py",
+    "sha256": "953f46158f15b8134c5610414b29dc0c40d596ed0e2f152c2db306f2ef5e94c4"
+  },
+  {
+    "path": "tests/integration/providers/test_attempt_stream_cleanup.py",
+    "sha256": "8793936b418af0bc33db38c6d2b2f4eb90e250fe9ee8dd35a63163efb1960eb9"
+  },
+  {
+    "path": "tests/integration/providers/test_stream_protocol_cleanup.py",
+    "sha256": "406d2406147047d8651a9f9f1fa41c41a82d10d3ef196aa3b51322a16863d181"
+  }
+]

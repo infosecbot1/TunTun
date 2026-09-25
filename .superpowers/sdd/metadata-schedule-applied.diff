@@ -1,0 +1,361 @@
+--- /private/tmp/tuntun-metadata-schedule.hYhJZk/original.py	2026-09-25 03:48:40
++++ tests/integration/storage/test_owner_metadata_views.py	2026-09-25 03:50:31
+@@ -652,136 +652,245 @@
+     await persona._assert_unqualified_base(support)
+ 
+ 
++@pytest.mark.parametrize("lockout_case", ["reservation_inputs"], indirect=True)
+ async def test_real_child_approvals_keep_independent_schedules_then_real_expiry(
+-    runtime: Runtime,
++    lockout_case: Any,
++    monkeypatch: pytest.MonkeyPatch,
+ ) -> None:
++    from types import SimpleNamespace
++
+     from tuntun_core.adapters.identity.face_template_crypto import SqlCipherFaceTemplateCodec
+     from tuntun_core.adapters.sqlcipher.crypto import RecordCipher
+-    from tuntun_core.bootstrap.container import build_task1_identity_container
+     from tuntun_core.domain.profile import ConsentPurpose, ConsentReceipt
+     from tuntun_core.services.identity.runtime import HmacReceiptSigner
+ 
++    from tests.fixtures import owner_lockout_family as family_support
++    from tests.fixtures.owner_lockout_custody import owner_original
+     from tests.integration.identity import test_enrollment_sql as enrollment_support
++    from tests.owner_lockout_support import _canonical_sql
+ 
+-    rt = runtime
+-    child = _profile(rt, "k2")
+-    identity = build_task1_identity_container(
+-        rt.factory,
+-        rt.clock,
+-        rt.keys,
+-        budget_guard=rt.budget_guard,
+-    )
+-    signer = HmacReceiptSigner(rt.keys.receipt.root_key, key_id=rt.keys.receipt.key_id)
+-    fields = (
+-        rt.household,
+-        child,
+-        ConsentPurpose.FACE,
+-        rt.owner,
+-        rt.owner,
+-        1,
+-        True,
+-        "phase1-v1",
+-        "phase1-disclosure-v1",
+-        auth._NOW,
+-        auth._NOW + timedelta(days=30),
+-    )
+-    key_id, receipt_hmac = signer.sign_fields("subject_consent_receipt", fields)
+-    consent = ConsentReceipt(
+-        id=uuid4(),
++    case = lockout_case
++    ready = await family_support.qualified_family(case, monkeypatch)
++    keys = task1_test_identity_keys()
++    assert keys.action_parameters.root_key == case.binding_root
++    assert keys.action_parameters.key_id == case.binding_key_id
++    assert ready.context.principal.owner_generation == 1
++    assert ready.context.principal.profile_version == 1
++    now = case.clock.now()
++    # Synthetic persisted read authority, not a second WebAuthn ceremony.
++    # Never change the genuine qualification session or its receipt linkage.
++    principal = ready.context.principal.model_copy(
++        update={
++            "admin_session_id": uuid4(),
++            "authenticated_at": now,
++            "idle_expires_at": now + timedelta(minutes=15),
++            "absolute_expires_at": now + timedelta(hours=8),
++        }
++    )
++    assert principal.admin_session_id != ready.context.principal.admin_session_id
++    rt = SimpleNamespace(
++        factory=case.factory,
++        clock=case.clock,
++        keys=keys,
++        household=principal.household_id,
++        owner=principal.subject_id,
++        crypto=case.services.profiles._profile_crypto,
++        context=OwnerRequestContext(principal=principal),
++        service=ready.auth,
++    )
++    case.services.authentication.require_uow_factory(rt.factory)
++    case.services.enrollment_mutations.mutation_scope.require_uow_factory(rt.factory)
++    rt.service.require_uow_factory(rt.factory)
++    assert importlib.util.find_spec(MODULE) is not None, "owner metadata reader is required"
++    rt.reader = importlib.import_module(MODULE).SqlOwnerMetadataReader(
+         household_id=rt.household,
+-        subject_id=child,
+-        actor_id=rt.owner,
+-        guardian_id=rt.owner,
+-        guardian_generation=1,
+-        purpose=ConsentPurpose.FACE,
+-        granted=True,
+-        policy_version="phase1-v1",
+-        disclosure_version="phase1-disclosure-v1",
+-        commitment_key_id=key_id,
+-        receipt_hmac=receipt_hmac,
+-        created_at=auth._NOW,
+-        expires_at=auth._NOW + timedelta(days=30),
++        async_uow_factory=rt.factory,
++        clock=rt.clock,
++        keys=rt.keys,
++        authority=rt.service,
+     )
+-    async with rt.factory() as uow:
+-        await uow.consent_receipts.append_replacing_current(
+-            consent, expected_latest_receipt_id=None, auth=object()
+-        )
+-        await uow.commit()
+-    codec = SqlCipherFaceTemplateCodec(RecordCipher(b"f" * 32, root_key_id="synthetic-face"))
+-    approved = []
+-    for index in range(2):
+-        rt.clock.current += timedelta(minutes=1)
+-        command = enrollment_support._enrollment_request(
+-            rt.keys, rt.household, rt.owner, child, consent.id
+-        )
+-        session = await identity.identity_services.enrollments.request(
+-            command,
+-            enrollment_support._owner_passkey_auth(
+-                rt.owner, command.action_binding, rt.clock.now()
+-            ),
+-        )
+-        encrypted = codec.encrypt_face_template(
+-            bytearray(b"synthetic-template"),
+-            household_id=rt.household,
+-            template_id=session.synthetic_template_id,
+-        )
+-        async with identity.identity_services.enrollment_mutations.mutation_scope.open() as uow:
+-            await identity.identity_services.enrollments.begin_capture_in_uow(uow, session.id)
+-            await identity.identity_services.enrollments.mark_calibrating_in_uow(uow, session.id)
+-            await uow.biometric_templates.write_preallocated_face_template(
+-                template_id=session.synthetic_template_id,
+-                enrollment_session_id=session.id,
+-                household_id=rt.household,
+-                subject_id=child,
+-                model_version=f"synthetic-{index}",
+-                encrypted_template=encrypted,
+-                consent_receipt_id=consent.id,
+-                now=rt.clock.now(),
++    # Reuse the already accepted canonical seed, including the exact original label.
++    child = await consent_support._profile(rt, "k2")
++
++    async def exercise() -> None:
++        def read_qualification_session(tx: Any) -> tuple[Any, ...]:
++            return tuple(
++                tx.exec_driver_sql(
++                    "SELECT authenticated_at,idle_expires_at,absolute_expires_at,revoked_at "
++                    "FROM admin_sessions WHERE id=?",
++                    (str(ready.context.principal.admin_session_id),),
++                ).one()
+             )
+-            await identity.identity_services.enrollments.complete_in_uow(
+-                uow, session.id, (session.synthetic_template_id,), consent, rt.clock.now()
++
++        qualification_session_before = await _canonical_sql(rt.factory, read_qualification_session)
++        async with owner_original(rt.factory) as original:
++            receipt = ready.qualified.receipt
++            credential = (
++                await original.webauthn_credentials.find_active_by_credential_id_hash_in_uow(
++                    bytes.fromhex(receipt.replacement_credential_id_sha256), now=now
++                )
+             )
+-            await uow.commit()
+-        approved.append((session, await rt.reader.enrollment(rt.context, session.id)))
+-    first, second = approved[0][1], approved[1][1]
+-    assert first.next_reenrollment_reminder_at != second.next_reenrollment_reminder_at
+-    assert await rt.reader.enrollment(rt.context, first.enrollment_id) == first
+-    with rt.engine.connect() as tx:
+-        assert tx.exec_driver_sql(
+-            "SELECT next_reenrollment_reminder_at FROM subjects WHERE id=?", (str(child),)
+-        ).scalar_one() == utc_storage(second.next_reenrollment_reminder_at)
+-    # A fresh persisted owner session permits historical metadata after both hard deadlines.
+-    rt.clock.current = second.biometric_hard_expires_at + timedelta(seconds=1)
+-    principal = rt.context.principal.model_copy(
+-        update={
+-            "authenticated_at": rt.clock.now(),
+-            "idle_expires_at": rt.clock.now() + timedelta(minutes=15),
+-            "absolute_expires_at": rt.clock.now() + timedelta(hours=8),
+-        }
+-    )
+-    rt.context = OwnerRequestContext(principal=principal)
+-    with rt.engine.begin() as tx:
+-        tx.exec_driver_sql(
+-            "UPDATE admin_sessions SET authenticated_at=?,idle_expires_at=?,absolute_expires_at=?",
+-            (
+-                utc_storage(principal.authenticated_at),
+-                utc_storage(principal.idle_expires_at),
+-                utc_storage(principal.absolute_expires_at),
+-            ),
++            assert credential.id == UUID(receipt.replacement_credential_id)
++            assert credential.credential_version == receipt.replacement_credential_version
++            assert credential.household_id == rt.household
++            assert credential.subject_id == rt.owner
++            assert credential.capability == "owner_admin"
++            assert credential.owner_generation == principal.owner_generation
++            assert credential.profile_version == principal.profile_version
++            assert credential.rp_id == receipt.rp_id
++            assert credential.origin == receipt.origin
++            await original.admin_sessions.insert_in_uow(principal, None)
++
++            def link_reader_session(tx: Any) -> None:
++                changed = tx.exec_driver_sql(
++                    "INSERT INTO webauthn_session_authorities "
++                    "(admin_session_id,credential_id,credential_version,created_at) "
++                    "VALUES (?,?,?,?)",
++                    (
++                        str(principal.admin_session_id),
++                        str(credential.id),
++                        credential.credential_version,
++                        utc_storage(now),
++                    ),
++                ).rowcount
++                assert changed == 1
++
++            await original.run_sync(link_reader_session)
++            assert await rt.service.require_current_in_uow(original, rt.context, now) is rt.context
++            await original.commit()
++        assert original.transaction_outcome.state == "committed"
++        assert original.transaction_outcome.exit_complete and original.terminal_release_complete
++
++        signer = HmacReceiptSigner(rt.keys.receipt.root_key, key_id=rt.keys.receipt.key_id)
++        fields = (
++            rt.household,
++            child,
++            ConsentPurpose.FACE,
++            rt.owner,
++            rt.owner,
++            1,
++            True,
++            "phase1-v1",
++            "phase1-disclosure-v1",
++            now,
++            now + timedelta(days=30),
+         )
+-    assert await rt.reader.enrollment(rt.context, first.enrollment_id) == first
+-    assert await rt.reader.enrollment(rt.context, second.enrollment_id) == second
+-    async with rt.factory() as uow:
+-        await uow.biometric_templates.expire_template(
+-            approved[0][0].synthetic_template_id, rt.clock.now()
++        key_id, receipt_hmac = signer.sign_fields("subject_consent_receipt", fields)
++        consent = ConsentReceipt(
++            id=uuid4(),
++            household_id=rt.household,
++            subject_id=child,
++            actor_id=rt.owner,
++            guardian_id=rt.owner,
++            guardian_generation=1,
++            purpose=ConsentPurpose.FACE,
++            granted=True,
++            policy_version="phase1-v1",
++            disclosure_version="phase1-disclosure-v1",
++            commitment_key_id=key_id,
++            receipt_hmac=receipt_hmac,
++            created_at=now,
++            expires_at=now + timedelta(days=30),
+         )
+-        await uow.commit()
+-    revoked = await rt.reader.enrollment(rt.context, first.enrollment_id)
+-    assert revoked.state == "approved" and revoked.closed_at == first.closed_at
+-    assert revoked.next_reenrollment_reminder_at is revoked.biometric_hard_expires_at is None
+-    assert await rt.reader.enrollment(rt.context, second.enrollment_id) == second
++        async with owner_original(rt.factory) as uow:
++            await uow.consent_receipts.append_replacing_current(
++                consent, expected_latest_receipt_id=None, auth=object()
++            )
++            await uow.commit()
++        codec = SqlCipherFaceTemplateCodec(RecordCipher(b"f" * 32, root_key_id="synthetic-face"))
++        approved = []
++        for index in range(2):
++            rt.clock.advance(timedelta(minutes=1))
++            command = enrollment_support._enrollment_request(
++                rt.keys, rt.household, rt.owner, child, consent.id
++            )
++            # Preserve the original explicit synthetic direct-service auth input.
++            # Genuine recovery qualification comes from qualified_family; no fresh
++            # issued or consumed action grant is claimed for this AuthContext.
++            session = await case.services.enrollments.request(
++                command,
++                enrollment_support._owner_passkey_auth(
++                    rt.owner, command.action_binding, rt.clock.now()
++                ),
++            )
++            encrypted = codec.encrypt_face_template(
++                bytearray(b"synthetic-template"),
++                household_id=rt.household,
++                template_id=session.synthetic_template_id,
++            )
++            async with case.services.enrollment_mutations.mutation_scope.open() as uow:
++                await case.services.enrollments.begin_capture_in_uow(uow, session.id)
++                await case.services.enrollments.mark_calibrating_in_uow(uow, session.id)
++                await uow.biometric_templates.write_preallocated_face_template(
++                    template_id=session.synthetic_template_id,
++                    enrollment_session_id=session.id,
++                    household_id=rt.household,
++                    subject_id=child,
++                    model_version=f"synthetic-{index}",
++                    encrypted_template=encrypted,
++                    consent_receipt_id=consent.id,
++                    now=rt.clock.now(),
++                )
++                await case.services.enrollments.complete_in_uow(
++                    uow, session.id, (session.synthetic_template_id,), consent, rt.clock.now()
++                )
++                await uow.commit()
++            approved.append((session, await rt.reader.enrollment(rt.context, session.id)))
++        first, second = approved[0][1], approved[1][1]
++        assert first.next_reenrollment_reminder_at != second.next_reenrollment_reminder_at
++        assert await rt.reader.enrollment(rt.context, first.enrollment_id) == first
+ 
++        def read_reminder(tx: Any) -> Any:
++            return tx.exec_driver_sql(
++                "SELECT next_reenrollment_reminder_at FROM subjects WHERE id=?", (str(child),)
++            ).scalar_one()
+ 
++        assert await _canonical_sql(rt.factory, read_reminder) == utc_storage(
++            second.next_reenrollment_reminder_at
++        )
++        # Refresh only this synthetic reader session for the historical metadata read.
++        rt.clock.advance(second.biometric_hard_expires_at + timedelta(seconds=1) - rt.clock.now())
++        refreshed_principal = rt.context.principal.model_copy(
++            update={
++                "authenticated_at": rt.clock.now(),
++                "idle_expires_at": rt.clock.now() + timedelta(minutes=15),
++                "absolute_expires_at": rt.clock.now() + timedelta(hours=8),
++            }
++        )
++        rt.context = OwnerRequestContext(principal=refreshed_principal)
++
++        def refresh_reader_session(tx: Any) -> int:
++            return tx.exec_driver_sql(
++                "UPDATE admin_sessions SET authenticated_at=?,idle_expires_at=?,"
++                "absolute_expires_at=? WHERE id=?",
++                (
++                    utc_storage(refreshed_principal.authenticated_at),
++                    utc_storage(refreshed_principal.idle_expires_at),
++                    utc_storage(refreshed_principal.absolute_expires_at),
++                    str(refreshed_principal.admin_session_id),
++                ),
++            ).rowcount
++
++        assert await _canonical_sql(rt.factory, refresh_reader_session, commit=True) == 1
++        assert await rt.reader.enrollment(rt.context, first.enrollment_id) == first
++        assert await rt.reader.enrollment(rt.context, second.enrollment_id) == second
++        async with owner_original(rt.factory) as uow:
++            await uow.biometric_templates.expire_template(
++                approved[0][0].synthetic_template_id, rt.clock.now()
++            )
++            await uow.commit()
++        revoked = await rt.reader.enrollment(rt.context, first.enrollment_id)
++        assert revoked.state == "approved" and revoked.closed_at == first.closed_at
++        assert revoked.next_reenrollment_reminder_at is revoked.biometric_hard_expires_at is None
++        assert await rt.reader.enrollment(rt.context, second.enrollment_id) == second
++        assert (
++            await _canonical_sql(rt.factory, read_qualification_session)
++            == qualification_session_before
++        )
++
++    await _canonical_await(rt.factory, exercise())
++
++
+ async def test_wrong_household_and_exact_input_fail_before_source(runtime: Runtime) -> None:
+     rt = runtime
+     wrong = OwnerRequestContext(

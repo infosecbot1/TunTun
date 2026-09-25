@@ -1,0 +1,371 @@
+*** Begin Patch
+*** Update File: tests/unit/api/test_owner_read_composition.py
+@@
+ import pytest
++from pydantic import ValidationError
+ from tuntun_contracts.policy import AdminSessionPrincipal
+@@
+-from tuntun_core.api.owner_admin_dtos import ApprovalFilter
++from tuntun_core.api.owner_admin_dtos import ApprovalFilter, OwnerSearchFilter
+ from tuntun_core.api.owner_auth import OwnerAuthPorts, OwnerRequestContext
+ from tuntun_core.api.owner_reads import OwnerReadPorts
+ from tuntun_core.bootstrap import owner_mutations
+ from tuntun_core.bootstrap.action_memory import ActionMemoryRuntime
+ from tuntun_core.bootstrap.owner_mutations import OwnerProfileMutationRuntime
+ from tuntun_core.bootstrap.owner_provider_budget_sources import (
+     OwnerProviderBudgetReadSources,
+ )
++from tuntun_core.bootstrap.owner_search_catalog import build_owner_search_catalog
+@@
+ def _provider_budget_sources() -> OwnerProviderBudgetReadSources:
+     return OwnerProviderBudgetReadSources(
+-        provider_defaults=ProviderDefaultsDocumentV1.model_construct(),
++        provider_defaults=ProviderDefaultsDocumentV1.model_validate(
++            {
++                "schema_version": "tuntun.provider-defaults.v1",
++                "budget": {
++                    "timezone": "Asia/Singapore",
++                    "soft_limit_micros_sgd": 100_000_000,
++                    "hard_limit_micros_sgd": 150_000_000,
++                    "reservation_expiry_seconds": 300,
++                },
++                "providers": {
++                    "openai": {
++                        "sdk_retries": 0,
++                        "telemetry_enabled": False,
++                        "dedicated_project_required": True,
++                        "provider_hard_limit": {
++                            "currency": "USD",
++                            "interval": "provider_month",
++                            "maximum_threshold_micros_usd": 100_000_000,
++                            "enforcement_status": "enforcing",
++                            "runtime_admin_key_forbidden": True,
++                        },
++                    },
++                    "qwen": None,
++                },
++            },
++            strict=True,
++        ),
+         price_catalog=PriceCatalog(prices=(), fx=None),
+         runtime_identities=_RuntimeIdentities(),
+         activation_evidence=object.__new__(SqlCloudActivationEvidenceStore),
+@@
+     privacy_captured: dict[str, object] = {}
+     approval_captured: dict[str, object] = {}
++    search_captured: dict[str, object] = {}
++    catalog_calls: list[tuple[ProviderDefaultsDocumentV1, object]] = []
++    search_instances: list[object] = []
+     backup_result = object()
++    search_result = object()
+@@
+     class _Approvals:
+         def __init__(self, **dependencies: object) -> None:
+             approval_captured.update(dependencies)
+@@
+         ) -> object:
+             return ("approvals", context, filters)
++
++    class _Search:
++        def __init__(self, **dependencies: object) -> None:
++            search_captured.update(dependencies)
++            search_instances.append(self)
++
++        async def search(
++            self,
++            context: OwnerRequestContext,
++            filters: OwnerSearchFilter,
++        ) -> object:
++            return (context, filters, search_result)
++
++    def build_catalog(provider_defaults: ProviderDefaultsDocumentV1) -> object:
++        catalog = build_owner_search_catalog(provider_defaults)
++        catalog_calls.append((provider_defaults, catalog))
++        return catalog
+@@
+     monkeypatch.setattr(module, "SqlOwnerOverviewReader", _Overview)
+     monkeypatch.setattr(module, "SqlOwnerProviderBudgetReader", _ProviderBudget, raising=False)
+     monkeypatch.setattr(module, "SqlOwnerApprovalReader", _Approvals, raising=False)
++    # Keep the pre-binding RED behavioral even before these imports exist in composition.
++    monkeypatch.setattr(module, "build_owner_search_catalog", build_catalog, raising=False)
++    monkeypatch.setattr(module, "SqlOwnerSearchReader", _Search, raising=False)
+     approval_history_keys = ApprovalHistoryVerificationKeys(keys.action_parameters)
+@@
+     assert approval_captured == {
+         **expected_dependencies,
+         "consents": consents,
+         "history_keys": approval_history_keys,
+     }
++    assert len(catalog_calls) == 1
++    catalog_defaults, catalog = catalog_calls[0]
++    assert catalog_defaults is provider_budget_sources.provider_defaults
++    expected_search_dependencies = {
++        **expected_dependencies,
++        "catalog": catalog,
++    }
++    assert search_captured == expected_search_dependencies
++    for name, value in expected_search_dependencies.items():
++        assert search_captured[name] is value
++    assert len(search_instances) == 1
++    search_reader = getattr(reads.owner_search_reader, "__self__", None)
++    assert search_reader is search_instances[0]
++    assert reads.provider_list_reader.__self__ is not search_reader
+     assert reads.bound_boundary is reachy_access_sources.boundary
+@@
+     assert await reads.overview(context) == ("overview", context)
++    search_filter = OwnerSearchFilter(query="QZXVJ9371", limit=8)
++    assert await reads.owner_search_reader(context, search_filter) == (
++        context,
++        search_filter,
++        search_result,
++    )
+     approval_filter = ApprovalFilter()
+@@
+     assert passkey_calls == [context]
+ 
+     unsupported_calls = (
+-        (reads.owner_search_reader, (context, object())),
+         (reads.search_status_reader, (context,)),
+         (reads.audit_list_reader, (context, object())),
+     )
+-    assert len(unsupported_calls) == 3
++    assert len(unsupported_calls) == 2
+@@
+ def test_owner_read_builder_rejects_split_authority_before_source(
+     monkeypatch: pytest.MonkeyPatch,
+ ) -> None:
+@@
+     other = _service_with_passkey_spy([], factory)
+     source_calls: list[object] = []
++    search_calls: list[dict[str, object]] = []
+@@
+     class _Metadata:
+         def __init__(self, **dependencies: object) -> None:
+             source_calls.append(dependencies)
++
++    class _Search:
++        def __init__(self, **dependencies: object) -> None:
++            search_calls.append(dependencies)
+ 
+     monkeypatch.setattr(module, "SqlOwnerMetadataReader", _Metadata)
++    monkeypatch.setattr(module, "SqlOwnerSearchReader", _Search, raising=False)
+@@
+         )
+     assert source_calls == []
++    assert search_calls == []
++
++
++def test_owner_read_builder_rejects_malformed_provider_defaults_before_search(
++    monkeypatch: pytest.MonkeyPatch,
++) -> None:
++    module = _composition_module()
++    factory = object.__new__(AsyncUnitOfWorkFactory)
++    clock = _Clock()
++    keys = _keys()
++    service = _service_with_passkey_spy([], factory)
++    privacy_sources = _disabled_sources(factory, clock)
++    valid_sources = _provider_budget_sources()
++    malformed_sources = OwnerProviderBudgetReadSources(
++        provider_defaults=ProviderDefaultsDocumentV1.model_construct(),
++        price_catalog=valid_sources.price_catalog,
++        runtime_identities=valid_sources.runtime_identities,
++        activation_evidence=valid_sources.activation_evidence,
++    )
++    search_calls: list[dict[str, object]] = []
++
++    class _Search:
++        def __init__(self, **dependencies: object) -> None:
++            search_calls.append(dependencies)
++
++    monkeypatch.setattr(module, "SqlOwnerSearchReader", _Search, raising=False)
++    with pytest.raises(ValidationError):
++        module.build_owner_read_ports(
++            household_id=uuid4(),
++            async_uow_factory=factory,
++            clock=clock,
++            keys=keys,
++            auth=_auth(service),
++            memory_queries=object.__new__(LocalMemoryQueryService),
++            action_proposals=object.__new__(ActionProposalService),
++            consents=_consents(),
++            provider_budget_read_sources=malformed_sources,
++            reachy_access_read_sources=privacy_sources.reachy_access,
++            offline_read_sources=privacy_sources.offline,
++            privacy_read_sources=privacy_sources.privacy,
++            approval_history_keys=ApprovalHistoryVerificationKeys(keys.action_parameters),
++        )
++    assert search_calls == []
+*** Update File: tests/integration/storage/test_owner_read_runtime.py
+@@
+ from tuntun_core.adapters.sqlcipher.owner_auth_repositories import owner_auth_repository_facades
+ from tuntun_core.adapters.sqlcipher.owner_overview_views import SqlOwnerOverviewReader
++from tuntun_core.adapters.sqlcipher.owner_search_views import SqlOwnerSearchReader
+ from tuntun_core.adapters.sqlcipher.profile_crypto import ProfileCrypto
+@@
+-from tuntun_core.api.owner_admin_dtos import ApprovalFilter, ApprovalListView
++from tuntun_core.api.owner_admin_dtos import (
++    ApprovalFilter,
++    ApprovalListView,
++    OwnerSearchFilter,
++    OwnerSearchView,
++)
+@@
+ def _provider_budget_sources() -> OwnerProviderBudgetReadSources:
+     return OwnerProviderBudgetReadSources(
+-        provider_defaults=ProviderDefaultsDocumentV1.model_construct(),
++        provider_defaults=ProviderDefaultsDocumentV1.model_validate(
++            {
++                "schema_version": "tuntun.provider-defaults.v1",
++                "budget": {
++                    "timezone": "Asia/Singapore",
++                    "soft_limit_micros_sgd": 100_000_000,
++                    "hard_limit_micros_sgd": 150_000_000,
++                    "reservation_expiry_seconds": 300,
++                },
++                "providers": {
++                    "openai": {
++                        "sdk_retries": 0,
++                        "telemetry_enabled": False,
++                        "dedicated_project_required": True,
++                        "provider_hard_limit": {
++                            "currency": "USD",
++                            "interval": "provider_month",
++                            "maximum_threshold_micros_usd": 100_000_000,
++                            "enforcement_status": "enforcing",
++                            "runtime_admin_key_forbidden": True,
++                        },
++                    },
++                    "qwen": None,
++                },
++            },
++            strict=True,
++        ),
+         price_catalog=PriceCatalog(prices=(), fx=None),
+@@
+         assert provider_budget._clock is clock
+         assert provider_budget._authority is service
++        search_reader = getattr(runtime.reads.owner_search_reader, "__self__", None)
++        assert type(search_reader) is SqlOwnerSearchReader
++        assert search_reader is not provider_budget
+         approvals = runtime.reads.approval_list_reader.__self__
+@@
+         assert approval_result.next_cursor is None
+         assert len(rollback_events) == before_rollbacks + 1
++
++        search_filter = OwnerSearchFilter(query="QZXVJ9371", limit=8)
++        before_rollbacks = len(rollback_events)
++        search_result = await runtime.reads.owner_search_reader(context, search_filter)
++        assert search_result == OwnerSearchView(
++            query=search_filter.query,
++            results=(),
++            truncated=False,
++        )
++        assert len(rollback_events) == before_rollbacks + 1
+ 
+         unsupported_calls = (
+-            (runtime.reads.owner_search_reader, (context, object())),
+             (runtime.reads.search_status_reader, (context,)),
+             (runtime.reads.audit_list_reader, (context, object())),
+         )
+-        assert len(unsupported_calls) == 3
++        assert len(unsupported_calls) == 2
+*** Update File: tests/integration/storage/test_owner_profile_results.py
+@@
+ def _provider_budget_sources() -> OwnerProviderBudgetReadSources:
+     return OwnerProviderBudgetReadSources(
+-        provider_defaults=ProviderDefaultsDocumentV1.model_construct(),
++        provider_defaults=ProviderDefaultsDocumentV1.model_validate(
++            {
++                "schema_version": "tuntun.provider-defaults.v1",
++                "budget": {
++                    "timezone": "Asia/Singapore",
++                    "soft_limit_micros_sgd": 100_000_000,
++                    "hard_limit_micros_sgd": 150_000_000,
++                    "reservation_expiry_seconds": 300,
++                },
++                "providers": {
++                    "openai": {
++                        "sdk_retries": 0,
++                        "telemetry_enabled": False,
++                        "dedicated_project_required": True,
++                        "provider_hard_limit": {
++                            "currency": "USD",
++                            "interval": "provider_month",
++                            "maximum_threshold_micros_usd": 100_000_000,
++                            "enforcement_status": "enforcing",
++                            "runtime_admin_key_forbidden": True,
++                        },
++                    },
++                    "qwen": None,
++                },
++            },
++            strict=True,
++        ),
+         price_catalog=PriceCatalog(prices=(), fx=None),
+*** Update File: tests/integration/storage/test_owner_profile_mutations.py
+@@
+ def _provider_budget_sources() -> OwnerProviderBudgetReadSources:
+     return OwnerProviderBudgetReadSources(
+-        provider_defaults=ProviderDefaultsDocumentV1.model_construct(),
++        provider_defaults=ProviderDefaultsDocumentV1.model_validate(
++            {
++                "schema_version": "tuntun.provider-defaults.v1",
++                "budget": {
++                    "timezone": "Asia/Singapore",
++                    "soft_limit_micros_sgd": 100_000_000,
++                    "hard_limit_micros_sgd": 150_000_000,
++                    "reservation_expiry_seconds": 300,
++                },
++                "providers": {
++                    "openai": {
++                        "sdk_retries": 0,
++                        "telemetry_enabled": False,
++                        "dedicated_project_required": True,
++                        "provider_hard_limit": {
++                            "currency": "USD",
++                            "interval": "provider_month",
++                            "maximum_threshold_micros_usd": 100_000_000,
++                            "enforcement_status": "enforcing",
++                            "runtime_admin_key_forbidden": True,
++                        },
++                    },
++                    "qwen": None,
++                },
++            },
++            strict=True,
++        ),
+         price_catalog=PriceCatalog(prices=(), fx=None),
+*** Update File: tests/integration/storage/test_owner_memory_mutations.py
+@@
+ def _provider_budget_sources() -> OwnerProviderBudgetReadSources:
+     return OwnerProviderBudgetReadSources(
+-        provider_defaults=ProviderDefaultsDocumentV1.model_construct(),
++        provider_defaults=ProviderDefaultsDocumentV1.model_validate(
++            {
++                "schema_version": "tuntun.provider-defaults.v1",
++                "budget": {
++                    "timezone": "Asia/Singapore",
++                    "soft_limit_micros_sgd": 100_000_000,
++                    "hard_limit_micros_sgd": 150_000_000,
++                    "reservation_expiry_seconds": 300,
++                },
++                "providers": {
++                    "openai": {
++                        "sdk_retries": 0,
++                        "telemetry_enabled": False,
++                        "dedicated_project_required": True,
++                        "provider_hard_limit": {
++                            "currency": "USD",
++                            "interval": "provider_month",
++                            "maximum_threshold_micros_usd": 100_000_000,
++                            "enforcement_status": "enforcing",
++                            "runtime_admin_key_forbidden": True,
++                        },
++                    },
++                    "qwen": None,
++                },
++            },
++            strict=True,
++        ),
+         price_catalog=PriceCatalog(prices=(), fx=None),
+*** End Patch

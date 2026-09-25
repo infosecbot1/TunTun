@@ -1,0 +1,2416 @@
+# Task-only storage review package
+
+No commits or staging. HEAD unchanged at f779ee813929fdcf142d4adc681d2704c83f3a09.
+Existing-file baseline: /private/tmp/tuntun-child-consent-before.N0HFvI
+New files are compared against /dev/null. This excludes pre-existing dirty deltas.
+
+Task-only stat: 17 files, 1637 additions, 27 deletions.
+
+--- a/apps/core/src/tuntun_core/services/identity/consent.py
++++ b/apps/core/src/tuntun_core/services/identity/consent.py
+@@ -382,20 +382,25 @@
+         if (
+             purpose is ConsentPurpose.WEB_SEARCH
+             and subject.profile_class.value not in ADULT_CONSENT_CLASSES
+         ):
+             raise ConsentDenied("web_search_adult_self_consent_required")
+         if (
+             purpose is ConsentPurpose.CHILD_DURABLE_MEMORY
+             and subject.profile_class.value not in CHILD_CONSENT_CLASSES
+         ):
+             raise ConsentDenied("child_durable_memory_guardian_consent_required")
++        if (
++            purpose is ConsentPurpose.PRIVATE_BETA_CHILD_TRIAL
++            and subject.profile_class.value not in CHILD_CONSENT_CLASSES
++        ):
++            raise ConsentDenied("private_beta_child_trial_guardian_consent_required")
+         receipt = await uow.consent_receipts.latest(subject_id, purpose)
+         if (
+             receipt is None
+             or not receipt.granted
+             or receipt.created_at > now
+             or (receipt.expires_at is not None and receipt.expires_at <= now)
+         ):
+             raise ConsentDenied("current_consent_required")
+         fields = _subject_consent_receipt_fields(
+             household_id=subject.household_id,
+@@ -424,21 +429,24 @@
+         ):
+             if purpose is ConsentPurpose.WEB_SEARCH:
+                 raise ConsentDenied("web_search_adult_self_receipt_required")
+             raise ConsentDenied("adult_self_consent_receipt_required")
+         if purpose is ConsentPurpose.WEB_SEARCH and (
+             receipt.actor_id != subject.id
+             or receipt.guardian_id is not None
+             or receipt.guardian_generation is not None
+         ):
+             raise ConsentDenied("web_search_adult_self_receipt_required")
+-        if purpose is ConsentPurpose.CHILD_DURABLE_MEMORY and (
++        if purpose in {
++            ConsentPurpose.CHILD_DURABLE_MEMORY,
++            ConsentPurpose.PRIVATE_BETA_CHILD_TRIAL,
++        } and (
+             receipt.actor_id != subject.guardian_id
+             or receipt.guardian_id != subject.guardian_id
+             or receipt.guardian_generation != subject.guardian_generation
+         ):
+             raise ConsentDenied("current_primary_guardian_consent_required")
+         if subject.profile_class.value in CHILD_CONSENT_CLASSES and (
+             receipt.guardian_id != subject.guardian_id
+             or receipt.guardian_generation != subject.guardian_generation
+         ):
+             raise ConsentDenied("current_primary_guardian_consent_required")
+@@ -517,20 +525,25 @@
+         profile_class = subject.profile_class.value
+         if command.purpose is ConsentPurpose.WEB_SEARCH and (
+             profile_class not in ADULT_CONSENT_CLASSES or command.actor_id != subject.id
+         ):
+             raise ConsentDenied("web_search_adult_self_consent_required")
+         if (
+             command.purpose is ConsentPurpose.CHILD_DURABLE_MEMORY
+             and profile_class not in CHILD_CONSENT_CLASSES
+         ):
+             raise ConsentDenied("child_durable_memory_guardian_consent_required")
++        if (
++            command.purpose is ConsentPurpose.PRIVATE_BETA_CHILD_TRIAL
++            and profile_class not in CHILD_CONSENT_CLASSES
++        ):
++            raise ConsentDenied("private_beta_child_trial_guardian_consent_required")
+         if profile_class in ADULT_CONSENT_CLASSES:
+             if command.actor_id != subject.id or command.guardian_generation is not None:
+                 raise ConsentDenied("adult_self_consent_required")
+             return
+         if profile_class in CHILD_CONSENT_CLASSES:
+             if (
+                 subject.guardian_id != command.actor_id
+                 or subject.guardian_generation != command.guardian_generation
+             ):
+                 raise ConsentDenied("current_primary_guardian_required")
+
+--- a/tests/contract/test_v1_types_and_ports.py
++++ b/tests/contract/test_v1_types_and_ports.py
+@@ -2100,20 +2100,21 @@
+     purpose_schema = ConsentActionDraft.model_json_schema()["properties"]["purpose"]
+     assert set(purpose_schema["enum"]) == {
+         "face",
+         "voice",
+         "personalization",
+         "cloud_stt",
+         "cloud_reasoning",
+         "cloud_tts",
+         "web_search",
+         "child_durable_memory_v1",
++        "private_beta_child_trial",
+     }
+ 
+ 
+ def test_persona_contract_is_minimized_typed_and_identifier_free() -> None:
+     assert tuple(PersonaProjection.model_fields) == (
+         "role",
+         "context",
+         "tone",
+         "depth",
+         "learning_level",
+
+--- a/tests/unit/identity/test_consent.py
++++ b/tests/unit/identity/test_consent.py
+@@ -13,20 +13,21 @@
+     ProfileClass,
+     RevokeConsent,
+ )
+ from tuntun_core.services.actions.parameter_binding import (
+     ActionParameterBindingVerifier,
+     consent_parameters,
+ )
+ from tuntun_core.services.identity.consent import (
+     CloudRouteConsentRevocationHandler,
+     ConsentDenied,
++    _subject_consent_receipt_fields,
+ )
+ 
+ from tests.identity_support import COMMITMENT_ROOT, _grant_consent_command, _revoke_consent_command
+ 
+ 
+ @pytest.mark.asyncio
+ async def test_adult_must_consent_for_self(
+     identity_mutations,
+     adult_a,
+     adult_b,
+@@ -85,22 +86,177 @@
+     receipt = await identity_mutations.grant_consent(command, grant.id)
+     current = await consent_service.require_current(
+         child.id,
+         ConsentPurpose.PRIVATE_BETA_CHILD_TRIAL,
+         identity_env.clock.now(),
+     )
+ 
+     assert current == receipt
+     assert receipt.guardian_id == guardian.id
+     assert receipt.guardian_generation == child.guardian_generation
++
++
++@pytest.mark.asyncio
++@pytest.mark.parametrize("profile_class", [ProfileClass.OWNER, ProfileClass.ADULT])
++@pytest.mark.parametrize("operation", ["grant", "revoke", "require_current"])
++async def test_private_beta_child_trial_is_denied_for_adults_before_receipt_lookup(
++    identity_env,
++    consent_service,
++    adult_subject_factory,
++    actor_auth_factory,
++    consent_repository_spy,
++    profile_class,
++    operation,
++) -> None:
++    subject = adult_subject_factory(profile_class)
++
++    with pytest.raises(
++        ConsentDenied,
++        match="private_beta_child_trial_guardian_consent_required",
++    ):
++        if operation == "require_current":
++            await consent_service.require_current(
++                subject.id,
++                ConsentPurpose.PRIVATE_BETA_CHILD_TRIAL,
++                identity_env.clock.now(),
++            )
++        else:
++            command = (
++                _grant_consent_command(
++                    identity_env,
++                    subject,
++                    subject.id,
++                    ConsentPurpose.PRIVATE_BETA_CHILD_TRIAL,
++                )
++                if operation == "grant"
++                else _revoke_consent_command(
++                    subject,
++                    subject.id,
++                    ConsentPurpose.PRIVATE_BETA_CHILD_TRIAL,
++                    uuid4(),
++                )
++            )
++            await getattr(consent_service, operation)(
++                command,
++                actor_auth_factory(command.actor_id, command.action_binding),
++            )
++
++    assert consent_repository_spy.read_count == 0
++
++
++@pytest.mark.asyncio
++async def test_private_beta_child_trial_current_receipt_requires_guardian_actor(
++    identity_env,
++    consent_service,
++    consent_repository,
++    guardian,
++    child,
++    adult_b,
++) -> None:
++    now = identity_env.clock.now()
++    fields = _subject_consent_receipt_fields(
++        household_id=child.household_id,
++        subject_id=child.id,
++        purpose=ConsentPurpose.PRIVATE_BETA_CHILD_TRIAL,
++        actor_id=adult_b.id,
++        guardian_id=guardian.id,
++        guardian_generation=child.guardian_generation,
++        granted=True,
++        policy_version="phase1-v1",
++        disclosure_version="phase1-disclosure-v1",
++        created_at=now,
++        expires_at=None,
++    )
++    key_id, receipt_hmac = identity_env.signer.sign_fields(
++        "subject_consent_receipt",
++        fields,
++    )
++    await consent_repository.install_latest(
++        ConsentReceipt(
++            id=uuid4(),
++            household_id=child.household_id,
++            subject_id=child.id,
++            actor_id=adult_b.id,
++            guardian_id=guardian.id,
++            guardian_generation=child.guardian_generation,
++            purpose=ConsentPurpose.PRIVATE_BETA_CHILD_TRIAL,
++            granted=True,
++            policy_version="phase1-v1",
++            disclosure_version="phase1-disclosure-v1",
++            commitment_key_id=key_id,
++            receipt_hmac=receipt_hmac,
++            created_at=now,
++            expires_at=None,
++        )
++    )
+ 
++    with pytest.raises(ConsentDenied, match="current_primary_guardian_consent_required"):
++        await consent_service.require_current(
++            child.id,
++            ConsentPurpose.PRIVATE_BETA_CHILD_TRIAL,
++            now,
++        )
+ 
++
++@pytest.mark.asyncio
++@pytest.mark.parametrize("operation", ["grant", "revoke"])
++@pytest.mark.parametrize("stale_case", ["reassigned_guardian", "old_generation"])
++async def test_private_beta_child_trial_requires_exact_current_guardian_before_receipt_lookup(
++    identity_env,
++    consent_service,
++    guardian,
++    guardian_auth_factory,
++    consent_repository_spy,
++    operation,
++    stale_case,
++) -> None:
++    other_guardian = identity_env.profile_factory(
++        ProfileClass.ADULT,
++        name=f"trial-other-guardian-{uuid4()}",
++    )
++    child = identity_env.profile_factory(
++        ProfileClass.K2,
++        name=f"trial-stale-child-{uuid4()}",
++        guardian_id=(other_guardian.id if stale_case == "reassigned_guardian" else guardian.id),
++    )
++    generation = (
++        child.guardian_generation + 1
++        if stale_case == "old_generation"
++        else child.guardian_generation
++    )
++    command = (
++        _grant_consent_command(
++            identity_env,
++            child,
++            guardian.id,
++            ConsentPurpose.PRIVATE_BETA_CHILD_TRIAL,
++            guardian_generation=generation,
++        )
++        if operation == "grant"
++        else _revoke_consent_command(
++            child,
++            guardian.id,
++            ConsentPurpose.PRIVATE_BETA_CHILD_TRIAL,
++            uuid4(),
++            guardian_generation=generation,
++        )
++    )
++
++    with pytest.raises(ConsentDenied, match="current_primary_guardian_required"):
++        await getattr(consent_service, operation)(
++            command,
++            guardian_auth_factory(command.action_binding),
++        )
++
++    assert consent_repository_spy.read_count == 0
++
++
+ def test_action_parameter_commitment_key_id_substitution_is_rejected(
+     identity_env,
+     adult_a,
+ ) -> None:
+     command = _grant_consent_command(
+         identity_env,
+         adult_a,
+         adult_a.id,
+         ConsentPurpose.CLOUD_STT,
+     )
+
+--- a/tests/identity_support.py
++++ b/tests/identity_support.py
+@@ -3632,53 +3632,63 @@
+     migration_0003 = importlib.import_module(
+         "apps.core.migrations.versions.0003_biometric_template_enrollment_binding"
+     )
+     migration_0004 = importlib.import_module("apps.core.migrations.versions.0004_authentication")
+     migration_0014 = importlib.import_module(
+         "apps.core.migrations.versions.0014_argon2id_human_credentials"
+     )
+     migration_0015 = importlib.import_module(
+         "apps.core.migrations.versions.0015_owner_action_sessions"
+     )
++    migration_0016 = importlib.import_module(
++        "apps.core.migrations.versions.0016_private_beta_child_trial_consent"
++    )
+ 
+     with engine.begin() as connection:
+         FOUNDATION_0001_METADATA.create_all(bind=connection)
+         context = MigrationContext.configure(connection)
+         migration_0002.op = Operations(context)  # type: ignore[attr-defined]
+         migration_0002.upgrade()
+         migration_0003.op = Operations(context)  # type: ignore[attr-defined]
+         migration_0003.upgrade()
+         migration_0004.op = Operations(context)  # type: ignore[attr-defined]
+         migration_0004.upgrade()
+         migration_0014.op = Operations(context)  # type: ignore[attr-defined]
+         migration_0014.upgrade()
+         migration_0015.op = Operations(context)  # type: ignore[attr-defined]
+         migration_0015.upgrade()
++        migration_0016.op = Operations(context)  # type: ignore[attr-defined]
++        migration_0016.upgrade()
+ 
+ 
+ def _drop_identity_migration(engine: sa.Engine) -> None:
+     migration_0002 = importlib.import_module(
+         "apps.core.migrations.versions.0002_profiles_consent_enrollment"
+     )
+     migration_0003 = importlib.import_module(
+         "apps.core.migrations.versions.0003_biometric_template_enrollment_binding"
+     )
+     migration_0004 = importlib.import_module("apps.core.migrations.versions.0004_authentication")
+     migration_0014 = importlib.import_module(
+         "apps.core.migrations.versions.0014_argon2id_human_credentials"
+     )
+     migration_0015 = importlib.import_module(
+         "apps.core.migrations.versions.0015_owner_action_sessions"
+     )
++    migration_0016 = importlib.import_module(
++        "apps.core.migrations.versions.0016_private_beta_child_trial_consent"
++    )
+ 
+     with engine.begin() as connection:
+         context = MigrationContext.configure(connection)
++        migration_0016.op = Operations(context)  # type: ignore[attr-defined]
++        migration_0016.downgrade()
+         migration_0015.op = Operations(context)  # type: ignore[attr-defined]
+         migration_0015.downgrade()
+         migration_0014.op = Operations(context)  # type: ignore[attr-defined]
+         migration_0014.downgrade()
+         migration_0004.op = Operations(context)  # type: ignore[attr-defined]
+         migration_0004.downgrade()
+         migration_0003.op = Operations(context)  # type: ignore[attr-defined]
+         migration_0003.downgrade()
+         migration_0002.op = Operations(context)  # type: ignore[attr-defined]
+         migration_0002.downgrade()
+
+--- a/tests/integration/identity/test_profile_consent_migration.py
++++ b/tests/integration/identity/test_profile_consent_migration.py
+@@ -421,30 +421,35 @@
+                     "consent_receipts",
+                     "guest_disclosure_challenges",
+                     "guest_session_consent_receipts",
+                 )
+             }
+         )
+ 
+     assert (
+         "purpose IN "
+         "('face','voice','personalization','cloud_stt','cloud_reasoning','cloud_tts',"
+-        "'web_search','child_durable_memory_v1')"
++        "'web_search','child_durable_memory_v1','private_beta_child_trial')"
+     ) in checks["consent_receipts"]
+     assert (
+         "purpose!='web_search' OR (actor_id=subject_id AND guardian_id IS NULL)"
+         in checks["consent_receipts"]
+     )
+     assert (
+         "purpose!='child_durable_memory_v1' OR "
+         "(guardian_id IS NOT NULL AND guardian_generation >= 1 AND actor_id=guardian_id)"
+     ) in checks["consent_receipts"]
++    assert (
++        "purpose!='private_beta_child_trial' OR "
++        "(guardian_id IS NOT NULL AND guardian_generation IS NOT NULL "
++        "AND guardian_generation >= 1 AND actor_id=guardian_id)"
++    ) in checks["consent_receipts"]
+     for table in ("guest_disclosure_challenges", "guest_session_consent_receipts"):
+         assert "purpose IN ('cloud_stt','cloud_reasoning','cloud_tts')" in checks[table]
+         assert all("web_search" not in constraint for constraint in checks[table])
+ 
+ 
+ @pytest.mark.asyncio
+ async def test_guest_disclosure_challenge_schema_has_exact_presentation_lineage(
+     migrated_sqlcipher_engine,
+ ) -> None:
+     async with migrated_sqlcipher_engine.connect() as connection:
+
+--- a/tests/integration/storage/test_migrations.py
++++ b/tests/integration/storage/test_migrations.py
+@@ -263,35 +263,64 @@
+     return root / name
+ 
+ 
+ def _config(path: Path, key: bytes = KEY) -> Config:
+     config = Config("apps/core/alembic.ini")
+     config.attributes["sqlcipher_path"] = path
+     config.attributes["sqlcipher_key"] = key
+     return config
+ 
+ 
+-def test_release_migration_graph_has_single_backup_head_after_local_presence(
++def test_release_migration_graph_has_single_child_trial_head(
+     tmp_path: Path,
+ ) -> None:
+     config = _config(_private_path(tmp_path, "single-head.db"))
+     script = ScriptDirectory.from_config(config)
+ 
+-    assert script.get_heads() == ["0015_owner_action_sessions"]
++    assert script.get_heads() == ["0016_private_beta_child_trial_consent"]
++    assert script.get_revision("0016_private_beta_child_trial_consent").down_revision == (
++        "0015_owner_action_sessions"
++    )
+     assert script.get_revision("0015_owner_action_sessions").down_revision == (
+         "0014_argon2id_human_credentials"
+     )
+     assert script.get_revision("0014_argon2id_human_credentials").down_revision == (
+         "0013_restore_webauthn_challenge_compat"
+     )
+ 
+ 
++def test_head_consent_schema_has_ninth_purpose_and_exact_guardian_clause(
++    tmp_path: Path,
++) -> None:
++    path = _private_path(tmp_path, "child-trial-head-schema.db")
++    command.upgrade(_config(path), "head")
++    db = open_sqlcipher(path, KEY)
++    try:
++        schema = db.execute(
++            "SELECT sql FROM sqlite_master WHERE type='table' AND name='consent_receipts'"
++        ).fetchone()[0]
++        purpose_check = (
++            "CHECK (purpose IN "
++            "('face','voice','personalization','cloud_stt','cloud_reasoning','cloud_tts',"
++            "'web_search','child_durable_memory_v1','private_beta_child_trial'))"
++        )
++        guardian_check = (
++            "CHECK (purpose!='private_beta_child_trial' OR "
++            "(guardian_id IS NOT NULL AND guardian_generation IS NOT NULL "
++            "AND guardian_generation >= 1 AND actor_id=guardian_id))"
++        )
++        assert schema.count(purpose_check) == 1
++        assert schema.count(guardian_check) == 1
++    finally:
++        db.close()
++
++
+ def test_0010_webauthn_challenges_allow_restore_only_with_bound_ceremony(
+     tmp_path: Path,
+ ) -> None:
+     path = _private_path(tmp_path, "webauthn-restore.db")
+     command.upgrade(_config(path), "0010_production_webauthn")
+ 
+     db = sqlcipher3.connect(path)
+     try:
+         db.execute(f"PRAGMA key = \"x'{KEY.hex()}'\"")
+         schema = _table_schema(db, "webauthn_challenges")
+@@ -330,21 +359,21 @@
+             _insert_restore_webauthn_challenge(
+                 db,
+                 challenge_id=_owner_auth_uuid(9703),
+                 purpose="restore_admin",
+             )
+         assert db.execute(
+             "SELECT purpose FROM webauthn_challenges WHERE id=?",
+             (_owner_auth_uuid(9702),),
+         ).fetchone() == ("restore",)
+         assert db.execute("SELECT version_num FROM alembic_version").fetchall() == [
+-            ("0015_owner_action_sessions",)
++            ("0016_private_beta_child_trial_consent",)
+         ]
+     finally:
+         db.close()
+ 
+ 
+ def test_0014_argon2id_migration_preserves_legacy_verifier_rows(
+     tmp_path: Path,
+ ) -> None:
+     path = _private_path(tmp_path, "argon2-legacy-preserve.db")
+     config = _config(path)
+@@ -362,21 +391,21 @@
+             digest=b"d" * 32,
+         )
+     finally:
+         db.close()
+ 
+     command.upgrade(config, "head")
+ 
+     db = open_sqlcipher(path, KEY)
+     try:
+         assert db.execute("SELECT version_num FROM alembic_version").fetchall() == [
+-            ("0015_owner_action_sessions",)
++            ("0016_private_beta_child_trial_consent",)
+         ]
+         assert db.execute(
+             "SELECT verifier_scheme,verifier_salt,verifier_hmac FROM auth_credentials WHERE id=?",
+             (credential_id,),
+         ).fetchone() == ("scrypt-sha256-v1", b"s" * 16, b"d" * 32)
+     finally:
+         db.close()
+ 
+     command.downgrade(config, "0013_restore_webauthn_challenge_compat")
+ 
+@@ -413,21 +442,21 @@
+         )
+     finally:
+         db.close()
+ 
+     with pytest.raises(RuntimeError, match="argon2id verifier downgrade refused"):
+         command.downgrade(config, "0013_restore_webauthn_challenge_compat")
+ 
+     db = open_sqlcipher(path, KEY)
+     try:
+         assert db.execute("SELECT version_num FROM alembic_version").fetchall() == [
+-            ("0015_owner_action_sessions",)
++            ("0016_private_beta_child_trial_consent",)
+         ]
+         assert db.execute(
+             "SELECT verifier_scheme FROM auth_credentials WHERE id=?",
+             (credential_id,),
+         ).fetchone() == ("argon2id-v1$m=65536,t=3,p=1",)
+     finally:
+         db.close()
+ 
+ 
+ def test_0014_argon2id_migration_rejects_legacy_factor_scheme_mismatch_before_rewrite(
+@@ -1708,43 +1737,43 @@
+ 
+ def test_lifecycle_migration_state_verifier_accepts_exact_main_head_and_absent_search(
+     tmp_path: Path,
+ ) -> None:
+     path = _private_path(tmp_path, "lifecycle-state.db")
+     command.upgrade(_config(path), "head")
+ 
+     assert storage_commands._verify_installed_migration_state(
+         path,
+         KEY,
+-        "0015_owner_action_sessions",
++        "0016_private_beta_child_trial_consent",
+     ) == {
+-        "database_head": "0015_owner_action_sessions",
++        "database_head": "0016_private_beta_child_trial_consent",
+         "search_feature": "absent",
+     }
+ 
+ 
+ def test_lifecycle_migration_state_verifier_rejects_arbitrary_main_head(
+     tmp_path: Path,
+ ) -> None:
+     path = _private_path(tmp_path, "lifecycle-main-drift.db")
+     command.upgrade(_config(path), "head")
+     db = open_sqlcipher(path, KEY)
+     db.execute("DELETE FROM alembic_version")
+     db.execute("INSERT INTO alembic_version (version_num) VALUES (?)", ("9999_backdoor",))
+     db.commit()
+     db.close()
+ 
+     with pytest.raises(storage_commands.InstallationError, match="phase1 migration graph mismatch"):
+         storage_commands._verify_installed_migration_state(
+             path,
+             KEY,
+-            "0015_owner_action_sessions",
++            "0016_private_beta_child_trial_consent",
+         )
+ 
+ 
+ def test_lifecycle_migration_state_verifier_rejects_arbitrary_search_namespace(
+     tmp_path: Path,
+ ) -> None:
+     path = _private_path(tmp_path, "lifecycle-search-drift.db")
+     command.upgrade(_config(path), "head")
+     db = open_sqlcipher(path, KEY)
+     db.execute(
+@@ -1754,39 +1783,39 @@
+         "INSERT INTO alembic_version_experimental_search (version_num) VALUES (?)",
+         ("search_9999_backdoor",),
+     )
+     db.commit()
+     db.close()
+ 
+     with pytest.raises(storage_commands.InstallationError, match="phase1 migration graph mismatch"):
+         storage_commands._verify_installed_migration_state(
+             path,
+             KEY,
+-            "0015_owner_action_sessions",
++            "0016_private_beta_child_trial_consent",
+         )
+ 
+ 
+ def test_lifecycle_migration_state_verifier_rejects_search_tables_without_namespace(
+     tmp_path: Path,
+ ) -> None:
+     path = _private_path(tmp_path, "lifecycle-search-table-without-namespace.db")
+     command.upgrade(_config(path), "head")
+     db = open_sqlcipher(path, KEY)
+     db.execute("CREATE TABLE search_capabilities (id TEXT PRIMARY KEY)")
+     db.commit()
+     db.close()
+ 
+     with pytest.raises(storage_commands.InstallationError, match="phase1 migration graph mismatch"):
+         storage_commands._verify_installed_migration_state(
+             path,
+             KEY,
+-            "0015_owner_action_sessions",
++            "0016_private_beta_child_trial_consent",
+         )
+ 
+ 
+ def test_lifecycle_migration_state_verifier_accepts_exact_search_namespace(
+     tmp_path: Path,
+ ) -> None:
+     path = _private_path(tmp_path, "lifecycle-search-exact.db")
+     command.upgrade(_config(path), "head")
+     db = open_sqlcipher(path, KEY)
+     db.execute(
+@@ -1797,23 +1826,23 @@
+         ("search_0001_experimental_search",),
+     )
+     db.execute("CREATE TABLE search_capabilities (id TEXT PRIMARY KEY)")
+     db.execute("CREATE TABLE experimental_search_attempts (id TEXT PRIMARY KEY)")
+     db.commit()
+     db.close()
+ 
+     assert storage_commands._verify_installed_migration_state(
+         path,
+         KEY,
+-        "0015_owner_action_sessions",
++        "0016_private_beta_child_trial_consent",
+     ) == {
+-        "database_head": "0015_owner_action_sessions",
++        "database_head": "0016_private_beta_child_trial_consent",
+         "search_feature": "present",
+     }
+ 
+ 
+ def test_lifecycle_migration_state_verifier_rejects_search_namespace_missing_table(
+     tmp_path: Path,
+ ) -> None:
+     path = _private_path(tmp_path, "lifecycle-search-missing-table.db")
+     command.upgrade(_config(path), "head")
+     db = open_sqlcipher(path, KEY)
+@@ -1825,21 +1854,21 @@
+         ("search_0001_experimental_search",),
+     )
+     db.execute("CREATE TABLE search_capabilities (id TEXT PRIMARY KEY)")
+     db.commit()
+     db.close()
+ 
+     with pytest.raises(storage_commands.InstallationError, match="phase1 migration graph mismatch"):
+         storage_commands._verify_installed_migration_state(
+             path,
+             KEY,
+-            "0015_owner_action_sessions",
++            "0016_private_beta_child_trial_consent",
+         )
+ 
+ 
+ @pytest.mark.parametrize(
+     "extra_table",
+     (
+         "alembic_version_experimental_search_shadow",
+         "experimental_search_shadow",
+         "search_capabilities_shadow",
+     ),
+@@ -1861,21 +1890,21 @@
+     db.execute("CREATE TABLE search_capabilities (id TEXT PRIMARY KEY)")
+     db.execute("CREATE TABLE experimental_search_attempts (id TEXT PRIMARY KEY)")
+     db.execute(f"CREATE TABLE {extra_table} (id TEXT PRIMARY KEY)")
+     db.commit()
+     db.close()
+ 
+     with pytest.raises(storage_commands.InstallationError, match="phase1 migration graph mismatch"):
+         storage_commands._verify_installed_migration_state(
+             path,
+             KEY,
+-            "0015_owner_action_sessions",
++            "0016_private_beta_child_trial_consent",
+         )
+ 
+ 
+ def test_lifecycle_migration_state_verifier_rejects_unexpected_search_feature_view(
+     tmp_path: Path,
+ ) -> None:
+     path = _private_path(tmp_path, "lifecycle-search-extra-view.db")
+     command.upgrade(_config(path), "head")
+     db = open_sqlcipher(path, KEY)
+     db.execute(
+@@ -1888,21 +1917,21 @@
+     db.execute("CREATE TABLE search_capabilities (id TEXT PRIMARY KEY)")
+     db.execute("CREATE TABLE experimental_search_attempts (id TEXT PRIMARY KEY)")
+     db.execute("CREATE VIEW experimental_search_shadow AS SELECT id FROM search_capabilities")
+     db.commit()
+     db.close()
+ 
+     with pytest.raises(storage_commands.InstallationError, match="phase1 migration graph mismatch"):
+         storage_commands._verify_installed_migration_state(
+             path,
+             KEY,
+-            "0015_owner_action_sessions",
++            "0016_private_beta_child_trial_consent",
+         )
+ 
+ 
+ def test_revision_0001_ignores_tables_added_to_future_application_metadata(
+     tmp_path: Path,
+ ) -> None:
+     future = Table("future_phase_table", metadata, Column("id", Integer, primary_key=True))
+     try:
+         path = _private_path(tmp_path, "frozen-0001.db")
+         command.upgrade(_config(path), "0001_foundation")
+@@ -1968,21 +1997,21 @@
+         raise RuntimeError("injected downgrade failure")
+ 
+     monkeypatch.setattr(MetaData, "drop_all", drop_then_fail)
+     with pytest.raises(RuntimeError, match="injected downgrade failure"):
+         command.downgrade(config, "base")
+ 
+     db = open_sqlcipher(path, KEY)
+     assert _non_sqlite_tables(db) == EXPECTED_HEAD_TABLES
+     assert _triggers(db) == EXPECTED_HEAD_TRIGGERS
+     assert db.execute("SELECT version_num FROM alembic_version").fetchall() == [
+-        ("0015_owner_action_sessions",)
++        ("0016_private_beta_child_trial_consent",)
+     ]
+     db.close()
+ 
+ 
+ def test_enrollment_template_binding_columns_are_migrated(
+     tmp_path: Path,
+ ) -> None:
+     path = _private_path(tmp_path, "biometric-template-binding.db")
+     command.upgrade(_config(path), "head")
+     db = open_sqlcipher(path, KEY)
+@@ -2045,21 +2074,21 @@
+     db = open_sqlcipher(path, KEY)
+     reupgraded_template_columns = {
+         str(row[1]): tuple(row) for row in db.execute("PRAGMA table_info('biometric_templates')")
+     }
+     reupgraded_enrollment_columns = {
+         str(row[1]): tuple(row) for row in db.execute("PRAGMA table_info('enrollment_sessions')")
+     }
+     assert "enrollment_session_id" in reupgraded_template_columns
+     assert "synthetic_template_id" in reupgraded_enrollment_columns
+     assert db.execute("SELECT version_num FROM alembic_version").fetchall() == [
+-        ("0015_owner_action_sessions",)
++        ("0016_private_beta_child_trial_consent",)
+     ]
+     db.close()
+ 
+ 
+ def test_0007_adds_content_minimized_privacy_post_response_jobs(
+     tmp_path: Path,
+ ) -> None:
+     path = _private_path(tmp_path, "privacy-post-response.db")
+     config = _config(path)
+     command.upgrade(config, "0007_privacy_post_response_jobs")
+
+--- a/apps/core/pyproject.toml
++++ b/apps/core/pyproject.toml
+@@ -63,13 +63,14 @@
+ "migrations/versions/0006_timers.py" = "tuntun_core/_migration_assets/migrations/versions/0006_timers.py"
+ "migrations/versions/0007_privacy_post_response_jobs.py" = "tuntun_core/_migration_assets/migrations/versions/0007_privacy_post_response_jobs.py"
+ "migrations/versions/0008_prepared_mutations.py" = "tuntun_core/_migration_assets/migrations/versions/0008_prepared_mutations.py"
+ "migrations/versions/0009_lifecycle_action_results.py" = "tuntun_core/_migration_assets/migrations/versions/0009_lifecycle_action_results.py"
+ "migrations/versions/0010_production_webauthn.py" = "tuntun_core/_migration_assets/migrations/versions/0010_production_webauthn.py"
+ "migrations/versions/0011_local_presence_recovery.py" = "tuntun_core/_migration_assets/migrations/versions/0011_local_presence_recovery.py"
+ "migrations/versions/0012_managed_backups.py" = "tuntun_core/_migration_assets/migrations/versions/0012_managed_backups.py"
+ "migrations/versions/0013_restore_webauthn_challenge_compat.py" = "tuntun_core/_migration_assets/migrations/versions/0013_restore_webauthn_challenge_compat.py"
+ "migrations/versions/0014_argon2id_human_credentials.py" = "tuntun_core/_migration_assets/migrations/versions/0014_argon2id_human_credentials.py"
+ "migrations/versions/0015_owner_action_sessions.py" = "tuntun_core/_migration_assets/migrations/versions/0015_owner_action_sessions.py"
++"migrations/versions/0016_private_beta_child_trial_consent.py" = "tuntun_core/_migration_assets/migrations/versions/0016_private_beta_child_trial_consent.py"
+ "src/tuntun_core/_preflight_artifacts/native/preflight-bootstrap/main.c" = "tuntun_core/_preflight_artifacts/native/preflight-bootstrap/main.c"
+ "src/tuntun_core/_preflight_artifacts/native/preflight-spawn/preflight_spawn.c" = "tuntun_core/_preflight_artifacts/native/preflight-spawn/preflight_spawn.c"
+ "src/tuntun_core/_preflight_artifacts/security/phase1-preflight-source-policy-v1.json" = "tuntun_core/_preflight_artifacts/security/phase1-preflight-source-policy-v1.json"
+
+--- a/Makefile
++++ b/Makefile
+@@ -90,14 +90,14 @@
+ 	export UV_CACHE_DIR="$$smoke/uv-cache"; \
+ 	uv build --package tuntun-contracts --wheel --out-dir "$$smoke/dist"; \
+ 	uv build --package tuntun-privacy-atomic --wheel --out-dir "$$smoke/dist"; \
+ 	uv build --package tuntun-core --out-dir "$$smoke/dist"; \
+ 	set -- "$$smoke"/dist/tuntun_core-*.whl; \
+ 	[ "$$#" -eq 1 ] && [ -f "$$1" ]; \
+ 	core_wheel="$$1"; \
+ 	uv venv --python 3.12 "$$smoke/venv"; \
+ 	uv pip install --resolution highest --find-links "$$smoke/dist" --python "$$smoke/venv/bin/python" "$$core_wheel"; \
+ 	mkdir -m 700 "$$smoke/private-db"; \
+-	TUNTUN_CORE_WHEEL_DB="$$smoke/private-db/identity.db" env -u PYTHONPATH "$$smoke/venv/bin/python" -c 'import importlib.util as u, json, os; from importlib.metadata import requires, version; from pathlib import Path; from uuid import UUID; assert u.find_spec("tuntun_testing") is None; from typer.testing import CliRunner; from tuntun_core.cli.main import app; import tuntun_core.cli.commands.simulate; from tuntun_core.adapters.sqlcipher import migrations as migration_module; from tuntun_core.adapters.sqlcipher.connection import open_sqlcipher; from tuntun_core.adapters.sqlcipher.crypto import RecordCipher, RecordContext; assert "tuntun-contracts==0.1.0-beta.1" in (requires("tuntun-core") or []); assert version("tuntun-contracts") == "0.1.0b1"; config_path = migration_module._migration_config_path(); assert "_migration_assets" in config_path.parts; assert (config_path.parent / "migrations" / "versions" / "0003_biometric_template_enrollment_binding.py").is_file(); assert (config_path.parent / "migrations" / "versions" / "0004_authentication.py").is_file(); assert (config_path.parent / "migrations" / "versions" / "0005_memory.py").is_file(); assert (config_path.parent / "migrations" / "versions" / "0006_timers.py").is_file(); assert (config_path.parent / "migrations" / "versions" / "0007_privacy_post_response_jobs.py").is_file(); assert (config_path.parent / "migrations" / "versions" / "0008_prepared_mutations.py").is_file(); assert (config_path.parent / "migrations" / "versions" / "0009_lifecycle_action_results.py").is_file(); assert (config_path.parent / "migrations" / "versions" / "0010_production_webauthn.py").is_file(); assert (config_path.parent / "migrations" / "versions" / "0011_local_presence_recovery.py").is_file(); assert (config_path.parent / "migrations" / "versions" / "0012_managed_backups.py").is_file(); assert (config_path.parent / "migrations" / "versions" / "0013_restore_webauthn_challenge_compat.py").is_file(); assert (config_path.parent / "migrations" / "versions" / "0014_argon2id_human_credentials.py").is_file(); assert (config_path.parent / "migrations" / "versions" / "0015_owner_action_sessions.py").is_file(); key = bytes(range(32)); db_path = Path(os.environ["TUNTUN_CORE_WHEEL_DB"]); migration_module.upgrade_encrypted(db_path, key, None); db = open_sqlcipher(db_path, key); assert db.execute("SELECT version_num FROM alembic_version").fetchall() == [("0015_owner_action_sessions",)]; enrollment_columns = {row[1] for row in db.execute("PRAGMA table_info(enrollment_sessions)")}; template_columns = {row[1] for row in db.execute("PRAGMA table_info(biometric_templates)")}; memory_columns = {row[1] for row in db.execute("PRAGMA table_info(memory_records)")}; proposal_columns = {row[1] for row in db.execute("PRAGMA table_info(memory_proposals)")}; timer_columns = {row[1] for row in db.execute("PRAGMA table_info(timers)")}; privacy_tables = {row[0] for row in db.execute("SELECT name FROM sqlite_master WHERE type=? AND name LIKE ?", ("table", "privacy_post_response_%"))}; prepared_columns = {row[1] for row in db.execute("PRAGMA table_info(prepared_mutations)")}; lan_session_fk = {(row[2], row[3], row[4]) for row in db.execute("PRAGMA foreign_key_list(lan_admin_sessions)")}; lifecycle_tables = {row[0] for row in db.execute("SELECT name FROM sqlite_master WHERE type=?", ("table",))}; managed_backup_columns = {row[1] for row in db.execute("PRAGMA table_info(managed_backups)")}; assert "synthetic_template_id" in enrollment_columns; assert "enrollment_session_id" in template_columns; assert "content_json" in memory_columns; assert "confidence_micros" in proposal_columns; assert {"state", "claim_id", "announcement_receipt_id"} <= timer_columns; assert {"privacy_post_response_jobs", "privacy_post_response_component_jobs"} <= privacy_tables; assert {"admin_session_id", "owner_generation", "intent_commitment_hmac"} <= prepared_columns; assert ("admin_sessions", "admin_session_id", "id") in lan_session_fk; assert "lifecycle_action_results" in lifecycle_tables; assert "webauthn_credentials" in lifecycle_tables; assert "local_presence_receipts" in lifecycle_tables; assert "managed_backups" in lifecycle_tables; assert "managed_backup_profile_index" in lifecycle_tables; assert "backup_recovery_recipients" in lifecycle_tables; assert "content_indexed_at" in managed_backup_columns; db.close(); context = RecordContext(household_id=UUID(int=1), table="biometric_templates", row_id=UUID(int=2), purpose="voice-template", schema_version="1.0"); cipher = RecordCipher(bytes(range(32))); encrypted = cipher.encrypt(b"isolated-wheel-record-sentinel", context); assert cipher.decrypt(encrypted, context) == b"isolated-wheel-record-sentinel"; result = CliRunner().invoke(app, ["version"]); assert result.exit_code == 0 and result.stdout == "0.1.0-beta.1\n"; missing = CliRunner().invoke(app, ["simulate", "--scenario", "missing.yaml"]); assert missing.exit_code == 2 and missing.stdout == "" and missing.stderr == "simulation-extra-required\n"; models = CliRunner().invoke(app, ["models", "list"]); assert models.exit_code == 0; model_payload = json.loads(models.stdout); assert [entry["id"] for entry in model_payload] == ["vosk-small-en-us-0.15", "vosk-small-hi-0.22"]'; \
++	TUNTUN_CORE_WHEEL_DB="$$smoke/private-db/identity.db" env -u PYTHONPATH "$$smoke/venv/bin/python" -c 'import importlib.util as u, json, os; from importlib.metadata import requires, version; from pathlib import Path; from uuid import UUID; assert u.find_spec("tuntun_testing") is None; from typer.testing import CliRunner; from tuntun_core.cli.main import app; import tuntun_core.cli.commands.simulate; from tuntun_core.adapters.sqlcipher import migrations as migration_module; from tuntun_core.adapters.sqlcipher.connection import open_sqlcipher; from tuntun_core.adapters.sqlcipher.crypto import RecordCipher, RecordContext; assert "tuntun-contracts==0.1.0-beta.1" in (requires("tuntun-core") or []); assert version("tuntun-contracts") == "0.1.0b1"; config_path = migration_module._migration_config_path(); assert "_migration_assets" in config_path.parts; assert (config_path.parent / "migrations" / "versions" / "0003_biometric_template_enrollment_binding.py").is_file(); assert (config_path.parent / "migrations" / "versions" / "0004_authentication.py").is_file(); assert (config_path.parent / "migrations" / "versions" / "0005_memory.py").is_file(); assert (config_path.parent / "migrations" / "versions" / "0006_timers.py").is_file(); assert (config_path.parent / "migrations" / "versions" / "0007_privacy_post_response_jobs.py").is_file(); assert (config_path.parent / "migrations" / "versions" / "0008_prepared_mutations.py").is_file(); assert (config_path.parent / "migrations" / "versions" / "0009_lifecycle_action_results.py").is_file(); assert (config_path.parent / "migrations" / "versions" / "0010_production_webauthn.py").is_file(); assert (config_path.parent / "migrations" / "versions" / "0011_local_presence_recovery.py").is_file(); assert (config_path.parent / "migrations" / "versions" / "0012_managed_backups.py").is_file(); assert (config_path.parent / "migrations" / "versions" / "0013_restore_webauthn_challenge_compat.py").is_file(); assert (config_path.parent / "migrations" / "versions" / "0014_argon2id_human_credentials.py").is_file(); assert (config_path.parent / "migrations" / "versions" / "0015_owner_action_sessions.py").is_file(); assert (config_path.parent / "migrations" / "versions" / "0016_private_beta_child_trial_consent.py").is_file(); key = bytes(range(32)); db_path = Path(os.environ["TUNTUN_CORE_WHEEL_DB"]); migration_module.upgrade_encrypted(db_path, key, None); db = open_sqlcipher(db_path, key); assert db.execute("SELECT version_num FROM alembic_version").fetchall() == [("0016_private_beta_child_trial_consent",)]; consent_schema = db.execute("SELECT sql FROM sqlite_master WHERE type=? AND name=?", ("table", "consent_receipts")).fetchone()[0]; assert "private_beta_child_trial" in consent_schema; assert "guardian_generation IS NOT NULL" in consent_schema; enrollment_columns = {row[1] for row in db.execute("PRAGMA table_info(enrollment_sessions)")}; template_columns = {row[1] for row in db.execute("PRAGMA table_info(biometric_templates)")}; memory_columns = {row[1] for row in db.execute("PRAGMA table_info(memory_records)")}; proposal_columns = {row[1] for row in db.execute("PRAGMA table_info(memory_proposals)")}; timer_columns = {row[1] for row in db.execute("PRAGMA table_info(timers)")}; privacy_tables = {row[0] for row in db.execute("SELECT name FROM sqlite_master WHERE type=? AND name LIKE ?", ("table", "privacy_post_response_%"))}; prepared_columns = {row[1] for row in db.execute("PRAGMA table_info(prepared_mutations)")}; lan_session_fk = {(row[2], row[3], row[4]) for row in db.execute("PRAGMA foreign_key_list(lan_admin_sessions)")}; lifecycle_tables = {row[0] for row in db.execute("SELECT name FROM sqlite_master WHERE type=?", ("table",))}; managed_backup_columns = {row[1] for row in db.execute("PRAGMA table_info(managed_backups)")}; assert "synthetic_template_id" in enrollment_columns; assert "enrollment_session_id" in template_columns; assert "content_json" in memory_columns; assert "confidence_micros" in proposal_columns; assert {"state", "claim_id", "announcement_receipt_id"} <= timer_columns; assert {"privacy_post_response_jobs", "privacy_post_response_component_jobs"} <= privacy_tables; assert {"admin_session_id", "owner_generation", "intent_commitment_hmac"} <= prepared_columns; assert ("admin_sessions", "admin_session_id", "id") in lan_session_fk; assert "lifecycle_action_results" in lifecycle_tables; assert "webauthn_credentials" in lifecycle_tables; assert "local_presence_receipts" in lifecycle_tables; assert "managed_backups" in lifecycle_tables; assert "managed_backup_profile_index" in lifecycle_tables; assert "backup_recovery_recipients" in lifecycle_tables; assert "content_indexed_at" in managed_backup_columns; db.close(); context = RecordContext(household_id=UUID(int=1), table="biometric_templates", row_id=UUID(int=2), purpose="voice-template", schema_version="1.0"); cipher = RecordCipher(bytes(range(32))); encrypted = cipher.encrypt(b"isolated-wheel-record-sentinel", context); assert cipher.decrypt(encrypted, context) == b"isolated-wheel-record-sentinel"; result = CliRunner().invoke(app, ["version"]); assert result.exit_code == 0 and result.stdout == "0.1.0-beta.1\n"; missing = CliRunner().invoke(app, ["simulate", "--scenario", "missing.yaml"]); assert missing.exit_code == 2 and missing.stdout == "" and missing.stderr == "simulation-extra-required\n"; models = CliRunner().invoke(app, ["models", "list"]); assert models.exit_code == 0; model_payload = json.loads(models.stdout); assert [entry["id"] for entry in model_payload] == ["vosk-small-en-us-0.15", "vosk-small-hi-0.22"]'; \
+ 	env -u PYTHONPATH "$$smoke/venv/bin/python" -c 'from datetime import UTC, datetime; from importlib.resources import files as resource_files; from tuntun_core.resources.live_cloud_bundle import load_packaged_live_cloud_poc_resource_bundle; from tuntun_core.services.policy.action_registry import ActionRegistry; policy = resource_files("tuntun_core").joinpath("_policy_assets/default.yaml"); assert policy.is_file(); assert ActionRegistry.default().version == "phase1-v1"; bundle = load_packaged_live_cloud_poc_resource_bundle(); bundle.require_current(datetime(2026, 9, 9, tzinfo=UTC)); assert bundle.resource_sha256("provider-defaults") != "0" * 64; assert bundle.provider_defaults_path.is_file(); assert bundle.resource_sha256("offline-prompt-timer-due") != "0" * 64; assert bundle.offline_prompt_manifest.ids == ("confirm", "unavailable", "timer_due"); assert bundle.offline_prompt_manifest_path.is_file(); assert [row.model for row in bundle.price_catalog.prices] == ["gpt-5.6-sol", "gpt-transcribe", "tts-1"]; assert [entry.model_id for entry in bundle.model_registry.models] == ["vosk-small-en-us-0.15", "vosk-small-hi-0.22"]'; \
+ 	TUNTUN_CORE_WHEEL_DB="$$smoke/private-db/identity.db" env -u PYTHONPATH "$$smoke/venv/bin/python" -c 'import os; from pathlib import Path; from tuntun_core.adapters.sqlcipher.connection import open_sqlcipher; key = bytes(range(32)); db = open_sqlcipher(Path(os.environ["TUNTUN_CORE_WHEEL_DB"]), key); tables = {row[0] for row in db.execute("SELECT name FROM sqlite_master WHERE type=? AND name LIKE ?", ("table", "action_%"))}; assert {"action_proposals", "action_execution_claims", "action_receipts"} <= tables; db.close()'
+ check: lint typecheck test test-security test-contract web-test web-build verify-private-data scenario-typecheck scenario-check privacy-atomic-wheel-smoke core-wheel-smoke
+
+--- a/tests/unit/test_package_smoke.py
++++ b/tests/unit/test_package_smoke.py
+@@ -38,23 +38,29 @@
+ 
+ 
+ def test_core_wheel_smoke_assertions_track_packaged_migration_head() -> None:
+     makefile = (_ROOT / "Makefile").read_text()
+ 
+     assert (
+         'assert (config_path.parent / "migrations" / "versions" / '
+         '"0015_owner_action_sessions.py").is_file()'
+     ) in makefile
+     assert (
++        'assert (config_path.parent / "migrations" / "versions" / '
++        '"0016_private_beta_child_trial_consent.py").is_file()'
++    ) in makefile
++    assert (
+         'assert db.execute("SELECT version_num FROM alembic_version").fetchall() '
+-        '== [("0015_owner_action_sessions",)]'
++        '== [("0016_private_beta_child_trial_consent",)]'
+     ) in makefile
++    assert "private_beta_child_trial" in makefile
++    assert "guardian_generation IS NOT NULL" in makefile
+     assert '"webauthn_credentials" in lifecycle_tables' in makefile
+ 
+ 
+ def test_core_wheel_smoke_assertions_track_live_cloud_resource_bundle() -> None:
+     makefile = (_ROOT / "Makefile").read_text()
+ 
+     assert "load_packaged_live_cloud_poc_resource_bundle" in makefile
+     assert "bundle.require_current(datetime(2026, 9, 9, tzinfo=UTC))" in makefile
+     assert 'bundle.resource_sha256("provider-defaults")' in makefile
+     assert "bundle.provider_defaults_path.is_file()" in makefile
+
+--- a/tests/security/test_scenario_guard.py
++++ b/tests/security/test_scenario_guard.py
+@@ -1384,21 +1384,24 @@
+     assert "0007_privacy_post_response_jobs" in makefile
+     assert ('"privacy_post_response_jobs", "privacy_post_response_component_jobs"') in makefile
+     assert "0008_prepared_mutations" in makefile
+     assert "0009_lifecycle_action_results" in makefile
+     assert "0010_production_webauthn" in makefile
+     assert "0011_local_presence_recovery" in makefile
+     assert "0012_managed_backups" in makefile
+     assert "0013_restore_webauthn_challenge_compat" in makefile
+     assert "0014_argon2id_human_credentials" in makefile
+     assert "0015_owner_action_sessions" in makefile
+-    assert '[("0015_owner_action_sessions",)]' in makefile
++    assert "0016_private_beta_child_trial_consent" in makefile
++    assert '[("0016_private_beta_child_trial_consent",)]' in makefile
++    assert "private_beta_child_trial" in makefile
++    assert "guardian_generation IS NOT NULL" in makefile
+     assert '"lifecycle_action_results" in lifecycle_tables' in makefile
+     assert '"local_presence_receipts" in lifecycle_tables' in makefile
+     assert '"managed_backups" in lifecycle_tables' in makefile
+     assert '"synthetic_template_id" in enrollment_columns' in makefile
+     assert '"enrollment_session_id" in template_columns' in makefile
+     assert '"content_json" in memory_columns' in makefile
+     assert '"confidence_micros" in proposal_columns' in makefile
+     assert '{"state", "claim_id", "announcement_receipt_id"} <= timer_columns' in makefile
+     assert (
+         '{"admin_session_id", "owner_generation", "intent_commitment_hmac"} <= prepared_columns'
+@@ -1452,20 +1455,23 @@
+     assert force_include["migrations/versions/0013_restore_webauthn_challenge_compat.py"] == (
+         "tuntun_core/_migration_assets/migrations/versions/"
+         "0013_restore_webauthn_challenge_compat.py"
+     )
+     assert force_include["migrations/versions/0014_argon2id_human_credentials.py"] == (
+         "tuntun_core/_migration_assets/migrations/versions/0014_argon2id_human_credentials.py"
+     )
+     assert force_include["migrations/versions/0015_owner_action_sessions.py"] == (
+         "tuntun_core/_migration_assets/migrations/versions/0015_owner_action_sessions.py"
+     )
++    assert force_include["migrations/versions/0016_private_beta_child_trial_consent.py"] == (
++        "tuntun_core/_migration_assets/migrations/versions/0016_private_beta_child_trial_consent.py"
++    )
+     assert all("policies/default.yaml" not in source for source in force_include)
+ 
+ 
+ def test_guard_is_active_before_a_failing_yaml_import_and_error_is_content_free(
+     tmp_path: Path,
+ ) -> None:
+     shadow = tmp_path / "shadow"
+     shadow.mkdir()
+     marker = tmp_path / "guard-state.txt"
+     (shadow / "yaml.py").write_text(
+
+--- a/tests/integration/deploy/test_core_macos_lifecycle.py
++++ b/tests/integration/deploy/test_core_macos_lifecycle.py
+@@ -667,21 +667,21 @@
+ 
+     with pytest.raises(InstallationError, match="phase1 migration graph mismatch"):
+         storage_commands._verify_linear_migration_graph(versions)
+ 
+ 
+ def test_storage_migration_graph_accepts_packaged_current_authoritative_head() -> None:
+     root = Path(__file__).resolve().parents[3]
+ 
+     assert (
+         storage_commands._verify_linear_migration_graph(root / "apps/core/migrations/versions")
+-        == "0015_owner_action_sessions"
++        == "0016_private_beta_child_trial_consent"
+     )
+ 
+ 
+ def test_storage_migration_graph_derives_newer_linear_authoritative_heads(tmp_path: Path) -> None:
+     versions = tmp_path / "versions"
+     versions.mkdir()
+     previous: str | None = None
+     for number in range(1, 13):
+         revision = f"{number:04d}_migration"
+         (versions / f"{revision}.py").write_text(
+
+--- a/tests/security/test_identity_negative_reachability.py
++++ b/tests/security/test_identity_negative_reachability.py
+@@ -190,15 +190,15 @@
+                 "SELECT version_num FROM alembic_version"
+             ).scalar_one()
+             schema = [
+                 dict(row)
+                 for row in connection.exec_driver_sql(
+                     "SELECT type,name,tbl_name,sql FROM sqlite_master ORDER BY type,name"
+                 ).mappings()
+             ]
+ 
+         assert isinstance(cipher_version, str) and cipher_version
+-        assert revision == "0015_owner_action_sessions"
++        assert revision == "0016_private_beta_child_trial_consent"
+         tables = {row["name"] for row in schema if row["type"] == "table"}
+         assert {"subjects", "biometric_templates", "enrollment_sessions"} <= tables
+         assert "unknown_identity_candidates" not in tables
+         _assert_no_passive_identity(schema)
+
+--- a/tests/integration/storage/test_durable_face_liveness.py
++++ b/tests/integration/storage/test_durable_face_liveness.py
+@@ -629,14 +629,14 @@
+             supplied.proposal_id,
+             supplied.turn_id,
+             supplied.idempotency_key,
+             supplied.session_id,
+             supplied.subject_id,
+         ):
+             assert raw_id is not None
+             assert str(raw_id) not in retained
+         assert '"steps"' not in retained
+         assert "blink" not in retained
+-        assert revision == "0015_owner_action_sessions"
++        assert revision == "0016_private_beta_child_trial_consent"
+         assert "identity_challenges" not in tables
+     finally:
+         await factory.aclose()
+
+--- a/tests/integration/storage/test_owner_action_sessions.py
++++ b/tests/integration/storage/test_owner_action_sessions.py
+@@ -259,13 +259,13 @@
+     with migrated_database.engine.begin() as connection:
+         _insert_raw(connection, values)
+     with pytest.raises(RuntimeError, match="admin-backed action proposal downgrade refused"):
+         command.downgrade(_config(migrated_database.path), "0014_argon2id_human_credentials")
+     with migrated_database.engine.connect() as connection:
+         assert connection.exec_driver_sql(
+             "SELECT admin_session_id FROM action_proposals"
+         ).scalar_one() == _owner_auth_uuid(9103)
+         assert (
+             connection.exec_driver_sql("SELECT version_num FROM alembic_version").scalar_one()
+-            == "0015_owner_action_sessions"
++            == "0016_private_beta_child_trial_consent"
+         )
+         assert connection.exec_driver_sql("PRAGMA foreign_key_check").all() == []
+
+--- a/tests/integration/storage/test_enrolled_face_templates.py
++++ b/tests/integration/storage/test_enrolled_face_templates.py
+@@ -372,21 +372,21 @@
+             )
+             assert result.templates == ()
+         assert await enrolled.reader.revalidate(enrolled.snapshot) == enrolled.snapshot
+         assert _counts(migrated_database) == before
+         assert not any(
+             hasattr(enrolled.reader, name) for name in ("insert", "update", "delete", "decrypt")
+         )
+         with migrated_database.engine.connect() as connection:
+             assert (
+                 connection.exec_driver_sql("SELECT version_num FROM alembic_version").scalar_one()
+-                == "0015_owner_action_sessions"
++                == "0016_private_beta_child_trial_consent"
+             )
+ 
+ 
+ @pytest.mark.asyncio
+ @pytest.mark.parametrize("state", ("calibrating", "revoked", "expired"))
+ async def test_unapproved_revoked_or_expired_template_is_not_eligible(
+     migrated_database: MigratedDatabase,
+     clock,
+     state: str,
+ ) -> None:
+
+--- a/apps/core/migrations/versions/0016_private_beta_child_trial_consent.py
++++ b/apps/core/migrations/versions/0016_private_beta_child_trial_consent.py
+@@ -0,0 +1,107 @@
++from __future__ import annotations
++
++from alembic import op
++from sqlalchemy.engine import Connection
++
++revision = "0016_private_beta_child_trial_consent"
++down_revision = "0015_owner_action_sessions"
++branch_labels = None
++depends_on = None
++
++_OLD_PURPOSE_CHECK = (
++    "CHECK (purpose IN "
++    "('face','voice','personalization','cloud_stt','cloud_reasoning','cloud_tts',"
++    "'web_search','child_durable_memory_v1'))"
++)
++_NEW_PURPOSE_CHECK = (
++    "CHECK (purpose IN "
++    "('face','voice','personalization','cloud_stt','cloud_reasoning','cloud_tts',"
++    "'web_search','child_durable_memory_v1','private_beta_child_trial'))"
++)
++_CHILD_TRIAL_CHECK = (
++    "CHECK (purpose!='private_beta_child_trial' OR "
++    "(guardian_id IS NOT NULL AND guardian_generation IS NOT NULL "
++    "AND guardian_generation >= 1 AND actor_id=guardian_id))"
++)
++_NEW_COMBINED_FRAGMENT = _NEW_PURPOSE_CHECK + ", \n\t" + _CHILD_TRIAL_CHECK
++
++
++def upgrade() -> None:
++    _rewrite_consent_schema(op.get_bind(), upgrading=True)
++
++
++def downgrade() -> None:
++    connection = op.get_bind()
++    if (
++        connection.exec_driver_sql(
++            "SELECT 1 FROM consent_receipts WHERE purpose='private_beta_child_trial' LIMIT 1"
++        ).first()
++        is not None
++    ):
++        raise RuntimeError("private beta child trial consent downgrade refused")
++    _rewrite_consent_schema(connection, upgrading=False)
++
++
++def _rewrite_consent_schema(connection: Connection, *, upgrading: bool) -> None:
++    current_sql = connection.exec_driver_sql(
++        "SELECT sql FROM sqlite_master WHERE type='table' AND name='consent_receipts'"
++    ).scalar_one_or_none()
++    if not isinstance(current_sql, str) or not _has_expected_shape(
++        current_sql,
++        upgrading=upgrading,
++    ):
++        raise RuntimeError("consent_receipts purpose schema shape unexpected")
++    updated_sql = (
++        current_sql.replace(_OLD_PURPOSE_CHECK, _NEW_COMBINED_FRAGMENT, 1)
++        if upgrading
++        else current_sql.replace(_NEW_COMBINED_FRAGMENT, _OLD_PURPOSE_CHECK, 1)
++    )
++    schema_version = int(connection.exec_driver_sql("PRAGMA schema_version").scalar_one())
++    connection.exec_driver_sql("PRAGMA writable_schema=ON")
++    try:
++        changed = connection.exec_driver_sql(
++            "UPDATE sqlite_master SET sql=? WHERE type='table' AND name='consent_receipts'",
++            (updated_sql,),
++        ).rowcount
++        if changed != 1:
++            raise RuntimeError("consent_receipts schema rewrite row count unexpected")
++        readback = connection.exec_driver_sql(
++            "SELECT sql FROM sqlite_master WHERE type='table' AND name='consent_receipts'"
++        ).scalar_one_or_none()
++        if readback != updated_sql:
++            raise RuntimeError("consent_receipts schema rewrite readback mismatch")
++        connection.exec_driver_sql(f"PRAGMA schema_version={schema_version + 1}")
++    finally:
++        connection.exec_driver_sql("PRAGMA writable_schema=OFF")
++        if int(connection.exec_driver_sql("PRAGMA writable_schema").scalar_one()) != 0:
++            raise RuntimeError("consent_receipts writable_schema remained enabled")
++    _require_sqlite_integrity(connection)
++
++
++def _has_expected_shape(current_sql: str, *, upgrading: bool) -> bool:
++    if upgrading:
++        return (
++            current_sql.count(_OLD_PURPOSE_CHECK) == 1
++            and current_sql.count(_NEW_PURPOSE_CHECK) == 0
++            and current_sql.count(_CHILD_TRIAL_CHECK) == 0
++            and current_sql.count("private_beta_child_trial") == 0
++        )
++    return (
++        current_sql.count(_NEW_COMBINED_FRAGMENT) == 1
++        and current_sql.count(_OLD_PURPOSE_CHECK) == 0
++        and current_sql.count(_NEW_PURPOSE_CHECK) == 1
++        and current_sql.count(_CHILD_TRIAL_CHECK) == 1
++        and current_sql.count("private_beta_child_trial") == 2
++    )
++
++
++def _require_sqlite_integrity(connection: Connection) -> None:
++    integrity_rows = [
++        tuple(row) for row in connection.exec_driver_sql("PRAGMA integrity_check").all()
++    ]
++    if integrity_rows != [("ok",)]:
++        raise RuntimeError("sqlite integrity check failed after child trial consent schema change")
++    if connection.exec_driver_sql("PRAGMA foreign_key_check").all() != []:
++        raise RuntimeError(
++            "sqlite foreign key check failed after child trial consent schema change"
++        )
+
+--- a/tests/integration/storage/test_child_trial_consent.py
++++ b/tests/integration/storage/test_child_trial_consent.py
+@@ -0,0 +1,1276 @@
++from __future__ import annotations
++
++import json
++from collections.abc import Mapping
++from datetime import timedelta
++from pathlib import Path
++from typing import cast
++from uuid import UUID, uuid4
++
++import pytest
++import rfc8785
++from alembic import command
++from rfc8785._impl import _Value as Rfc8785Value
++from sqlalchemy.engine import Connection
++from sqlalchemy.exc import IntegrityError
++from sqlcipher3 import dbapi2 as sqlcipher3  # type: ignore[import-untyped]
++from tuntun_contracts.actions import ActionBinding
++from tuntun_contracts.commitments import commit_private
++from tuntun_contracts.policy import AssuranceLevel, AuthContext
++from tuntun_core.adapters.sqlcipher.connection import open_sqlcipher
++from tuntun_core.adapters.sqlcipher.identity_repositories import _receipt_ids_blob
++from tuntun_core.bootstrap.container import (
++    build_task1_identity_container,
++    build_task1_sqlcipher_uow_factory,
++)
++from tuntun_core.domain.profile import (
++    ConsentPurpose,
++    ConsentReceipt,
++    GrantConsent,
++    RevokeConsent,
++)
++from tuntun_core.services.actions.parameter_binding import consent_parameters
++from tuntun_core.services.identity.consent import ConsentDenied
++from tuntun_core.services.identity.runtime import Task1IdentityKeyBundle
++from tuntun_core.services.storage_time import utc_storage
++
++from tests.identity_support import task1_test_identity_keys
++from tests.integration.storage.conftest import MigratedDatabase
++from tests.integration.storage.test_migrations import KEY, _config, _private_path
++
++_OLD_PURPOSE_CHECK = (
++    "CHECK (purpose IN "
++    "('face','voice','personalization','cloud_stt','cloud_reasoning','cloud_tts',"
++    "'web_search','child_durable_memory_v1'))"
++)
++_NEW_PURPOSE_CHECK = (
++    "CHECK (purpose IN "
++    "('face','voice','personalization','cloud_stt','cloud_reasoning','cloud_tts',"
++    "'web_search','child_durable_memory_v1','private_beta_child_trial'))"
++)
++_CHILD_TRIAL_CHECK = (
++    "CHECK (purpose!='private_beta_child_trial' OR "
++    "(guardian_id IS NOT NULL AND guardian_generation IS NOT NULL "
++    "AND guardian_generation >= 1 AND actor_id=guardian_id))"
++)
++_NEW_COMBINED_FRAGMENT = _NEW_PURPOSE_CHECK + ", \n\t" + _CHILD_TRIAL_CHECK
++
++
++def _seed_identity(db, *, timestamp: str) -> tuple[str, str, str, str]:
++    household_id, guardian_id, child_id, other_actor_id = (str(uuid4()) for _ in range(4))
++    db.execute(
++        "INSERT INTO households(id,display_label_ciphertext,timezone,created_at) VALUES(?,?,?,?)",
++        (household_id, b"household-label", "Asia/Singapore", timestamp),
++    )
++    for subject_id, profile_class, guardian, generation in (
++        (guardian_id, "owner", None, 0),
++        (other_actor_id, "adult", None, 0),
++        (child_id, "k2", guardian_id, 1),
++    ):
++        db.execute(
++            "INSERT INTO subjects "
++            "(id,household_id,guardian_id,guardian_generation,profile_class,"
++            "encrypted_display_label,encrypted_persona_traits,current_consent_receipt_ids,"
++            "active,authority_generation,version,next_reenrollment_reminder_at,"
++            "created_at,updated_at,revoked_at) "
++            "VALUES(?,?,?,?,?,?,NULL,?,1,1,1,NULL,?,?,NULL)",
++            (
++                subject_id,
++                household_id,
++                guardian,
++                generation,
++                profile_class,
++                f"{profile_class}-label".encode().ljust(28, b"."),
++                _receipt_ids_blob(()),
++                timestamp,
++                timestamp,
++            ),
++        )
++    db.commit()
++    return household_id, guardian_id, child_id, other_actor_id
++
++
++def _insert_trial_receipt(
++    db,
++    *,
++    household_id: str,
++    guardian_id: str | None,
++    child_id: str,
++    actor_id: str,
++    guardian_generation: int | None,
++    timestamp: str,
++    granted: bool = True,
++    expires_at: str | None = None,
++) -> str:
++    receipt_id = str(uuid4())
++    db.execute(
++        "INSERT INTO consent_receipts "
++        "(id,household_id,subject_id,actor_id,guardian_id,guardian_generation,"
++        "purpose,granted,policy_version,disclosure_version,commitment_key_id,"
++        "receipt_hmac,created_at,expires_at) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
++        (
++            receipt_id,
++            household_id,
++            child_id,
++            actor_id,
++            guardian_id,
++            guardian_generation,
++            "private_beta_child_trial",
++            int(granted),
++            "phase1-v1",
++            "phase1-disclosure-v1",
++            "receipt-test-v1",
++            b"r" * 32,
++            timestamp,
++            expires_at,
++        ),
++    )
++    db.commit()
++    return receipt_id
++
++
++def _table_snapshot(db, table: str, *, include_sql: bool) -> dict[str, object]:
++    table_row = db.execute(
++        "SELECT rootpage,sql FROM sqlite_master WHERE type='table' AND name=?",
++        (table,),
++    ).fetchone()
++    assert table_row is not None
++    indexes: list[tuple[tuple[object, ...], object, tuple[tuple[object, ...], ...]]] = []
++    for index_row in db.execute(f"PRAGMA index_list('{table}')").fetchall():
++        index_name = str(index_row[1])
++        master_row = db.execute(
++            "SELECT rootpage,sql FROM sqlite_master WHERE type='index' AND name=?",
++            (index_name,),
++        ).fetchone()
++        assert master_row is not None
++        indexes.append(
++            (
++                tuple(index_row),
++                tuple(master_row),
++                tuple(
++                    tuple(row)
++                    for row in db.execute(f"PRAGMA index_xinfo('{index_name}')").fetchall()
++                ),
++            )
++        )
++    snapshot: dict[str, object] = {
++        "rootpage": int(table_row[0]),
++        "columns": tuple(tuple(row) for row in db.execute(f"PRAGMA table_xinfo('{table}')")),
++        "foreign_keys": tuple(
++            tuple(row) for row in db.execute(f"PRAGMA foreign_key_list('{table}')")
++        ),
++        "indexes": tuple(indexes),
++        "rows": tuple(tuple(row) for row in db.execute(f"SELECT * FROM '{table}' ORDER BY rowid")),
++    }
++    if include_sql:
++        snapshot["sql"] = str(table_row[1])
++    return snapshot
++
++
++def _consent_schema(db) -> str:
++    row = db.execute(
++        "SELECT sql FROM sqlite_master WHERE type='table' AND name='consent_receipts'"
++    ).fetchone()
++    assert row is not None and isinstance(row[0], str)
++    return row[0]
++
++
++def _schema_version(db) -> int:
++    return int(db.execute("PRAGMA schema_version").fetchone()[0])
++
++
++def _runtime_binding(
++    keys: Task1IdentityKeyBundle,
++    *,
++    household_id,
++    actor_id,
++    action_name: str,
++    child_id,
++    parameters: Mapping[str, object],
++) -> ActionBinding:
++    commitment = commit_private(
++        keys.action_parameters.root_key,
++        keys.action_parameters.key_id,
++        "action.parameters",
++        rfc8785.dumps(cast(Rfc8785Value, dict(parameters))),
++    )
++    return ActionBinding(
++        household_id=household_id,
++        proposal_id=uuid4(),
++        turn_id=uuid4(),
++        idempotency_key=uuid4(),
++        action_name=action_name,
++        resource_type="consent",
++        resource_id=child_id,
++        parameter_commitment=commitment,
++        policy_version="phase1-v1",
++        session_id=uuid4(),
++        subject_id=actor_id,
++    )
++
++
++def _runtime_grant_command(
++    keys: Task1IdentityKeyBundle,
++    *,
++    household_id,
++    guardian_id,
++    child_id,
++    purpose: ConsentPurpose,
++    expected_latest_receipt_id=None,
++    guardian_generation: int = 1,
++) -> GrantConsent:
++    command = GrantConsent(
++        subject_id=child_id,
++        actor_id=guardian_id,
++        purpose=purpose,
++        expected_latest_receipt_id=expected_latest_receipt_id,
++        guardian_generation=guardian_generation,
++        action_binding=_runtime_binding(
++            keys,
++            household_id=household_id,
++            actor_id=guardian_id,
++            action_name="consent.grant",
++            child_id=child_id,
++            parameters={},
++        ),
++    )
++    return command.model_copy(
++        update={
++            "action_binding": _runtime_binding(
++                keys,
++                household_id=household_id,
++                actor_id=guardian_id,
++                action_name="consent.grant",
++                child_id=child_id,
++                parameters=consent_parameters(command),
++            )
++        }
++    )
++
++
++def _runtime_revoke_command(
++    keys: Task1IdentityKeyBundle,
++    *,
++    household_id,
++    guardian_id,
++    child_id,
++    current: ConsentReceipt,
++    guardian_generation: int = 1,
++) -> RevokeConsent:
++    command = RevokeConsent(
++        subject_id=child_id,
++        actor_id=guardian_id,
++        purpose=current.purpose,
++        expected_latest_receipt_id=current.id,
++        guardian_generation=guardian_generation,
++        policy_version=current.policy_version,
++        disclosure_version=current.disclosure_version,
++        action_binding=_runtime_binding(
++            keys,
++            household_id=household_id,
++            actor_id=guardian_id,
++            action_name="consent.revoke",
++            child_id=child_id,
++            parameters={},
++        ),
++    )
++    return command.model_copy(
++        update={
++            "action_binding": _runtime_binding(
++                keys,
++                household_id=household_id,
++                actor_id=guardian_id,
++                action_name="consent.revoke",
++                child_id=child_id,
++                parameters=consent_parameters(command),
++            )
++        }
++    )
++
++
++def _runtime_auth(command: GrantConsent | RevokeConsent, now) -> AuthContext:
++    return AuthContext(
++        grant_id=uuid4(),
++        subject_id=command.actor_id,
++        binding=command.action_binding,
++        assurance=AssuranceLevel.PASSKEY_VERIFIED,
++        assurance_source="passkey",
++        consumed_at=now,
++    )
++
++
++def _seed_runtime_identity(
++    database: MigratedDatabase,
++    now,
++) -> tuple[UUID, UUID, UUID, UUID]:
++    db = open_sqlcipher(database.path, database.key)
++    try:
++        values = _seed_identity(db, timestamp=utc_storage(now))
++    finally:
++        db.close()
++    return tuple(UUID(value) for value in values)  # type: ignore[return-value]
++
++
++def test_head_schema_accepts_well_formed_private_beta_child_trial_receipt(
++    migrated_database: MigratedDatabase,
++    clock,
++) -> None:
++    now = clock.now()
++    household_id, guardian_id, child_id, receipt_id = (uuid4() for _ in range(4))
++    with migrated_database.engine.begin() as connection:
++        connection.exec_driver_sql(
++            "INSERT INTO households(id,display_label_ciphertext,timezone,created_at) "
++            "VALUES(?,?,?,?)",
++            (str(household_id), b"household-label", "Asia/Singapore", utc_storage(now)),
++        )
++        connection.exec_driver_sql(
++            "INSERT INTO subjects "
++            "(id,household_id,guardian_id,guardian_generation,profile_class,"
++            "encrypted_display_label,encrypted_persona_traits,current_consent_receipt_ids,"
++            "active,authority_generation,version,next_reenrollment_reminder_at,"
++            "created_at,updated_at,revoked_at) "
++            "VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,NULL)",
++            (
++                str(guardian_id),
++                str(household_id),
++                None,
++                0,
++                "owner",
++                b"guardian-label".ljust(28, b"."),
++                None,
++                _receipt_ids_blob(()),
++                1,
++                1,
++                1,
++                None,
++                utc_storage(now),
++                utc_storage(now),
++            ),
++        )
++        connection.exec_driver_sql(
++            "INSERT INTO subjects "
++            "(id,household_id,guardian_id,guardian_generation,profile_class,"
++            "encrypted_display_label,encrypted_persona_traits,current_consent_receipt_ids,"
++            "active,authority_generation,version,next_reenrollment_reminder_at,"
++            "created_at,updated_at,revoked_at) "
++            "VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,NULL)",
++            (
++                str(child_id),
++                str(household_id),
++                str(guardian_id),
++                1,
++                "k2",
++                b"child-label".ljust(28, b"."),
++                None,
++                _receipt_ids_blob(()),
++                1,
++                1,
++                1,
++                None,
++                utc_storage(now),
++                utc_storage(now),
++            ),
++        )
++        connection.exec_driver_sql(
++            "INSERT INTO consent_receipts "
++            "(id,household_id,subject_id,actor_id,guardian_id,guardian_generation,"
++            "purpose,granted,policy_version,disclosure_version,commitment_key_id,"
++            "receipt_hmac,created_at,expires_at) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,NULL)",
++            (
++                str(receipt_id),
++                str(household_id),
++                str(child_id),
++                str(guardian_id),
++                str(guardian_id),
++                1,
++                "private_beta_child_trial",
++                1,
++                "phase1-v1",
++                "phase1-disclosure-v1",
++                "receipt-test-v1",
++                b"r" * 32,
++                utc_storage(now),
++            ),
++        )
++
++        assert (
++            connection.exec_driver_sql(
++                "SELECT purpose FROM consent_receipts WHERE id=?",
++                (str(receipt_id),),
++            ).scalar_one()
++            == "private_beta_child_trial"
++        )
++
++
++@pytest.mark.asyncio
++async def test_real_consent_service_persists_replaces_and_revokes_trial_receipt(
++    migrated_database: MigratedDatabase,
++    clock,
++) -> None:
++    keys = task1_test_identity_keys()
++    household_id, guardian_id, child_id, _other_actor_id = _seed_runtime_identity(
++        migrated_database,
++        clock.now(),
++    )
++    factory = build_task1_sqlcipher_uow_factory(migrated_database.engine, clock, keys)
++    container = build_task1_identity_container(factory, clock, keys)
++    service = container.identity_services.consents
++    try:
++        first_command = _runtime_grant_command(
++            keys,
++            household_id=household_id,
++            guardian_id=guardian_id,
++            child_id=child_id,
++            purpose=ConsentPurpose.PRIVATE_BETA_CHILD_TRIAL,
++        )
++        first = await service.grant(first_command, _runtime_auth(first_command, clock.now()))
++        reloaded = await service.require_current(
++            child_id,
++            ConsentPurpose.PRIVATE_BETA_CHILD_TRIAL,
++            clock.now(),
++        )
++        assert reloaded == first
++        assert first.expires_at is None
++
++        replacement_command = _runtime_grant_command(
++            keys,
++            household_id=household_id,
++            guardian_id=guardian_id,
++            child_id=child_id,
++            purpose=ConsentPurpose.PRIVATE_BETA_CHILD_TRIAL,
++            expected_latest_receipt_id=first.id,
++        )
++        replacement = await service.grant(
++            replacement_command,
++            _runtime_auth(replacement_command, clock.now()),
++        )
++        assert replacement.id != first.id
++        assert (
++            await service.require_current(
++                child_id,
++                ConsentPurpose.PRIVATE_BETA_CHILD_TRIAL,
++                replacement.created_at,
++            )
++            == replacement
++        )
++        with migrated_database.engine.connect() as connection:
++            current_blob = connection.exec_driver_sql(
++                "SELECT current_consent_receipt_ids FROM subjects WHERE id=?",
++                (str(child_id),),
++            ).scalar_one()
++            assert json.loads(bytes(current_blob).decode("ascii")) == [str(replacement.id)]
++
++        revoke_command = _runtime_revoke_command(
++            keys,
++            household_id=household_id,
++            guardian_id=guardian_id,
++            child_id=child_id,
++            current=replacement,
++        )
++        revoked = await service.revoke(
++            revoke_command,
++            _runtime_auth(revoke_command, clock.now()),
++        )
++        assert revoked.granted is False
++        assert revoked.expires_at == revoked.created_at
++        with pytest.raises(ConsentDenied, match="current_consent_required"):
++            await service.require_current(
++                child_id,
++                ConsentPurpose.PRIVATE_BETA_CHILD_TRIAL,
++                revoked.created_at,
++            )
++        with migrated_database.engine.connect() as connection:
++            current_blob = connection.exec_driver_sql(
++                "SELECT current_consent_receipt_ids FROM subjects WHERE id=?",
++                (str(child_id),),
++            ).scalar_one()
++            assert json.loads(bytes(current_blob).decode("ascii")) == []
++            assert (
++                connection.exec_driver_sql(
++                    "SELECT count(*) FROM consent_receipts "
++                    "WHERE subject_id=? AND purpose='private_beta_child_trial'",
++                    (str(child_id),),
++                ).scalar_one()
++                == 3
++            )
++    finally:
++        await factory.aclose()
++
++
++@pytest.mark.asyncio
++@pytest.mark.parametrize(
++    ("mutation", "error"),
++    [
++        ("expired", "current_consent_required"),
++        ("corrupt_hmac", "consent_receipt_hmac_invalid"),
++        ("stale_generation", "current_primary_guardian_consent_required"),
++        ("reassigned_guardian", "current_primary_guardian_consent_required"),
++    ],
++)
++async def test_real_consent_service_rejects_noncurrent_trial_authority(
++    migrated_database: MigratedDatabase,
++    clock,
++    mutation: str,
++    error: str,
++) -> None:
++    keys = task1_test_identity_keys()
++    household_id, guardian_id, child_id, other_actor_id = _seed_runtime_identity(
++        migrated_database,
++        clock.now(),
++    )
++    factory = build_task1_sqlcipher_uow_factory(migrated_database.engine, clock, keys)
++    service = build_task1_identity_container(factory, clock, keys).identity_services.consents
++    try:
++        command = _runtime_grant_command(
++            keys,
++            household_id=household_id,
++            guardian_id=guardian_id,
++            child_id=child_id,
++            purpose=ConsentPurpose.PRIVATE_BETA_CHILD_TRIAL,
++        )
++        receipt = await service.grant(command, _runtime_auth(command, clock.now()))
++        with migrated_database.engine.begin() as connection:
++            if mutation == "expired":
++                connection.exec_driver_sql(
++                    "UPDATE consent_receipts SET expires_at=? WHERE id=?",
++                    (
++                        utc_storage(clock.now() - timedelta(microseconds=1)),
++                        str(receipt.id),
++                    ),
++                )
++            elif mutation == "corrupt_hmac":
++                connection.exec_driver_sql(
++                    "UPDATE consent_receipts SET receipt_hmac=? WHERE id=?",
++                    (b"x" * 32, str(receipt.id)),
++                )
++            elif mutation == "stale_generation":
++                connection.exec_driver_sql(
++                    "UPDATE subjects SET guardian_generation=2 WHERE id=?",
++                    (str(child_id),),
++                )
++            else:
++                connection.exec_driver_sql(
++                    "UPDATE subjects SET guardian_id=? WHERE id=?",
++                    (str(other_actor_id), str(child_id)),
++                )
++
++        with pytest.raises(ConsentDenied, match=error):
++            await service.require_current(
++                child_id,
++                ConsentPurpose.PRIVATE_BETA_CHILD_TRIAL,
++                clock.now(),
++            )
++    finally:
++        await factory.aclose()
++
++
++@pytest.mark.asyncio
++async def test_real_child_can_hold_all_eight_eligible_current_consent_purposes(
++    migrated_database: MigratedDatabase,
++    clock,
++) -> None:
++    keys = task1_test_identity_keys()
++    household_id, guardian_id, child_id, _other_actor_id = _seed_runtime_identity(
++        migrated_database,
++        clock.now(),
++    )
++    factory = build_task1_sqlcipher_uow_factory(migrated_database.engine, clock, keys)
++    service = build_task1_identity_container(factory, clock, keys).identity_services.consents
++    purposes = (
++        ConsentPurpose.FACE,
++        ConsentPurpose.VOICE,
++        ConsentPurpose.PERSONALIZATION,
++        ConsentPurpose.CLOUD_STT,
++        ConsentPurpose.CLOUD_REASONING,
++        ConsentPurpose.CLOUD_TTS,
++        ConsentPurpose.CHILD_DURABLE_MEMORY,
++        ConsentPurpose.PRIVATE_BETA_CHILD_TRIAL,
++    )
++    try:
++        receipt_ids = []
++        for purpose in purposes:
++            command = _runtime_grant_command(
++                keys,
++                household_id=household_id,
++                guardian_id=guardian_id,
++                child_id=child_id,
++                purpose=purpose,
++            )
++            receipt = await service.grant(command, _runtime_auth(command, clock.now()))
++            receipt_ids.append(receipt.id)
++
++        with migrated_database.engine.connect() as connection:
++            current_blob = connection.exec_driver_sql(
++                "SELECT current_consent_receipt_ids FROM subjects WHERE id=?",
++                (str(child_id),),
++            ).scalar_one()
++            assert json.loads(bytes(current_blob).decode("ascii")) == [
++                str(receipt_id) for receipt_id in receipt_ids
++            ]
++            assert (
++                connection.exec_driver_sql(
++                    "SELECT count(DISTINCT purpose) FROM consent_receipts WHERE subject_id=?",
++                    (str(child_id),),
++                ).scalar_one()
++                == 8
++            )
++    finally:
++        await factory.aclose()
++
++
++@pytest.mark.asyncio
++async def test_ninth_current_pointer_is_rejected_before_receipt_insertion(
++    migrated_database: MigratedDatabase,
++    clock,
++) -> None:
++    keys = task1_test_identity_keys()
++    household_id, guardian_id, child_id, _other_actor_id = _seed_runtime_identity(
++        migrated_database,
++        clock.now(),
++    )
++    existing_ids = tuple(uuid4() for _ in range(8))
++    with migrated_database.engine.begin() as connection:
++        for index, receipt_id in enumerate(existing_ids):
++            connection.exec_driver_sql(
++                "INSERT INTO consent_receipts "
++                "(id,household_id,subject_id,actor_id,guardian_id,guardian_generation,"
++                "purpose,granted,policy_version,disclosure_version,commitment_key_id,"
++                "receipt_hmac,created_at,expires_at) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,NULL)",
++                (
++                    str(receipt_id),
++                    str(household_id),
++                    str(child_id),
++                    str(guardian_id),
++                    str(guardian_id),
++                    1,
++                    "face",
++                    1,
++                    "phase1-v1",
++                    "phase1-disclosure-v1",
++                    "receipt-test-v1",
++                    b"f" * 32,
++                    utc_storage(clock.now() + timedelta(microseconds=index)),
++                ),
++            )
++        connection.exec_driver_sql(
++            "UPDATE subjects SET current_consent_receipt_ids=? WHERE id=?",
++            (_receipt_ids_blob(existing_ids), str(child_id)),
++        )
++
++    trial = ConsentReceipt(
++        id=uuid4(),
++        household_id=household_id,
++        subject_id=child_id,
++        actor_id=guardian_id,
++        guardian_id=guardian_id,
++        guardian_generation=1,
++        purpose=ConsentPurpose.PRIVATE_BETA_CHILD_TRIAL,
++        granted=True,
++        policy_version="phase1-v1",
++        disclosure_version="phase1-disclosure-v1",
++        commitment_key_id="receipt-test-v1",
++        receipt_hmac=b"t" * 32,
++        created_at=clock.now() + timedelta(microseconds=20),
++        expires_at=None,
++    )
++    factory = build_task1_sqlcipher_uow_factory(migrated_database.engine, clock, keys)
++    try:
++        async with factory() as uow:
++            with pytest.raises(RuntimeError, match="current_consent_pointer_full"):
++                await uow.consent_receipts.append_replacing_current(
++                    trial,
++                    expected_latest_receipt_id=None,
++                    auth=object(),
++                )
++            await uow.rollback()
++
++        with migrated_database.engine.connect() as connection:
++            assert (
++                connection.exec_driver_sql(
++                    "SELECT count(*) FROM consent_receipts WHERE purpose='private_beta_child_trial'"
++                ).scalar_one()
++                == 0
++            )
++            assert (
++                connection.exec_driver_sql(
++                    "SELECT count(*) FROM consent_receipts WHERE subject_id=?",
++                    (str(child_id),),
++                ).scalar_one()
++                == 8
++            )
++    finally:
++        await factory.aclose()
++
++
++@pytest.mark.parametrize(
++    ("granted", "expires_at"),
++    [
++        (True, None),
++        (True, "2027-08-27T08:00:00.000000Z"),
++        (False, None),
++        (False, "2026-08-27T08:00:01.000000Z"),
++    ],
++)
++def test_head_schema_accepts_granted_and_revoked_trial_history_with_optional_expiry(
++    tmp_path: Path,
++    granted: bool,
++    expires_at: str | None,
++) -> None:
++    path = _private_path(tmp_path, f"trial-valid-{granted}-{expires_at is not None}.db")
++    command.upgrade(_config(path), "head")
++    db = open_sqlcipher(path, KEY)
++    try:
++        timestamp = "2026-08-27T08:00:00.000000Z"
++        household_id, guardian_id, child_id, _other_actor_id = _seed_identity(
++            db,
++            timestamp=timestamp,
++        )
++        receipt_id = _insert_trial_receipt(
++            db,
++            household_id=household_id,
++            guardian_id=guardian_id,
++            child_id=child_id,
++            actor_id=guardian_id,
++            guardian_generation=1,
++            timestamp=timestamp,
++            granted=granted,
++            expires_at=expires_at,
++        )
++        assert db.execute(
++            "SELECT granted,expires_at FROM consent_receipts WHERE id=?",
++            (receipt_id,),
++        ).fetchone() == (int(granted), expires_at)
++    finally:
++        db.close()
++
++
++@pytest.mark.parametrize(
++    "invalid_shape",
++    [
++        "guardian_null",
++        "generation_null",
++        "generation_zero",
++        "generation_negative",
++        "actor_mismatch",
++    ],
++)
++def test_head_schema_rejects_malformed_trial_guardian_shape(
++    tmp_path: Path,
++    invalid_shape: str,
++) -> None:
++    path = _private_path(tmp_path, f"trial-invalid-{invalid_shape}.db")
++    command.upgrade(_config(path), "head")
++    db = open_sqlcipher(path, KEY)
++    try:
++        timestamp = "2026-08-27T08:00:00.000000Z"
++        household_id, guardian_id, child_id, other_actor_id = _seed_identity(
++            db,
++            timestamp=timestamp,
++        )
++        attempted_guardian: str | None = guardian_id
++        attempted_generation: int | None = 1
++        attempted_actor = guardian_id
++        if invalid_shape == "guardian_null":
++            attempted_guardian = None
++        elif invalid_shape == "generation_null":
++            attempted_generation = None
++        elif invalid_shape == "generation_zero":
++            attempted_generation = 0
++        elif invalid_shape == "generation_negative":
++            attempted_generation = -1
++        else:
++            attempted_actor = other_actor_id
++
++        with pytest.raises((IntegrityError, sqlcipher3.IntegrityError)):
++            _insert_trial_receipt(
++                db,
++                household_id=household_id,
++                guardian_id=attempted_guardian,
++                child_id=child_id,
++                actor_id=attempted_actor,
++                guardian_generation=attempted_generation,
++                timestamp=timestamp,
++            )
++        db.rollback()
++        assert db.execute(
++            "SELECT count(*) FROM consent_receipts WHERE purpose='private_beta_child_trial'"
++        ).fetchone() == (0,)
++    finally:
++        db.close()
++
++
++def test_migration_rewrites_only_target_check_and_preserves_referenced_storage(
++    tmp_path: Path,
++) -> None:
++    path = _private_path(tmp_path, "trial-preservation.db")
++    config = _config(path)
++    command.upgrade(config, "0015_owner_action_sessions")
++    db = open_sqlcipher(path, KEY)
++    try:
++        timestamp = "2026-08-27T08:00:00.000000Z"
++        household_id, guardian_id, child_id, _other_actor_id = _seed_identity(
++            db,
++            timestamp=timestamp,
++        )
++        receipt_id = str(uuid4())
++        enrollment_id = str(uuid4())
++        template_id = str(uuid4())
++        db.execute(
++            "INSERT INTO consent_receipts "
++            "(id,household_id,subject_id,actor_id,guardian_id,guardian_generation,"
++            "purpose,granted,policy_version,disclosure_version,commitment_key_id,"
++            "receipt_hmac,created_at,expires_at) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
++            (
++                receipt_id,
++                household_id,
++                child_id,
++                guardian_id,
++                guardian_id,
++                1,
++                "face",
++                1,
++                "phase1-v1",
++                "phase1-disclosure-v1",
++                "receipt-test-v1",
++                b"f" * 32,
++                timestamp,
++                "2027-08-27T08:00:00.000000Z",
++            ),
++        )
++        db.execute(
++            "INSERT INTO enrollment_sessions "
++            "(id,subject_id,modality,state,auth_receipt_id,consent_receipt_id,"
++            "reenrollment_days,created_at,expires_at,closed_at,synthetic_template_id) "
++            "VALUES(?,?,?,?,?,?,?,?,?,?,?)",
++            (
++                enrollment_id,
++                child_id,
++                "face",
++                "completed",
++                str(uuid4()),
++                receipt_id,
++                180,
++                timestamp,
++                "2026-08-27T08:10:00.000000Z",
++                timestamp,
++                template_id,
++            ),
++        )
++        db.execute(
++            "INSERT INTO biometric_templates "
++            "(id,subject_id,modality,model_version,ciphertext,nonce,wrapped_dek,root_key_id,"
++            "consent_receipt_id,created_at,expires_at,revoked_at,enrollment_session_id) "
++            "VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?)",
++            (
++                template_id,
++                child_id,
++                "face",
++                "synthetic-v1",
++                b"ciphertext",
++                b"nonce",
++                b"wrapped-dek",
++                "root-test-v1",
++                receipt_id,
++                timestamp,
++                None,
++                None,
++                enrollment_id,
++            ),
++        )
++        db.commit()
++        old_sql = _consent_schema(db)
++        assert old_sql.count(_OLD_PURPOSE_CHECK) == 1
++        before_consent = _table_snapshot(db, "consent_receipts", include_sql=False)
++        before_children = {
++            table: _table_snapshot(db, table, include_sql=True)
++            for table in ("enrollment_sessions", "biometric_templates")
++        }
++        initial_schema_version = _schema_version(db)
++    finally:
++        db.close()
++
++    command.upgrade(config, "head")
++    db = open_sqlcipher(path, KEY)
++    try:
++        new_sql = _consent_schema(db)
++        assert new_sql == old_sql.replace(_OLD_PURPOSE_CHECK, _NEW_COMBINED_FRAGMENT, 1)
++        assert _table_snapshot(db, "consent_receipts", include_sql=False) == before_consent
++        assert {
++            table: _table_snapshot(db, table, include_sql=True)
++            for table in ("enrollment_sessions", "biometric_templates")
++        } == before_children
++        assert _schema_version(db) == initial_schema_version + 1
++        assert db.execute("PRAGMA integrity_check").fetchall() == [("ok",)]
++        assert db.execute("PRAGMA foreign_key_check").fetchall() == []
++    finally:
++        db.close()
++
++    command.downgrade(config, "0015_owner_action_sessions")
++    db = open_sqlcipher(path, KEY)
++    try:
++        assert _consent_schema(db) == old_sql
++        assert _table_snapshot(db, "consent_receipts", include_sql=False) == before_consent
++        assert {
++            table: _table_snapshot(db, table, include_sql=True)
++            for table in ("enrollment_sessions", "biometric_templates")
++        } == before_children
++        assert _schema_version(db) == initial_schema_version + 2
++    finally:
++        db.close()
++
++    command.upgrade(config, "head")
++    db = open_sqlcipher(path, KEY)
++    try:
++        assert _consent_schema(db) == new_sql
++        assert _table_snapshot(db, "consent_receipts", include_sql=False) == before_consent
++        assert _schema_version(db) == initial_schema_version + 3
++        assert db.execute("SELECT version_num FROM alembic_version").fetchall() == [
++            ("0016_private_beta_child_trial_consent",)
++        ]
++    finally:
++        db.close()
++
++
++@pytest.mark.parametrize("granted", [True, False])
++def test_downgrade_refuses_any_trial_history_without_mutation(
++    tmp_path: Path,
++    granted: bool,
++) -> None:
++    path = _private_path(tmp_path, f"trial-downgrade-refusal-{granted}.db")
++    config = _config(path)
++    command.upgrade(config, "head")
++    db = open_sqlcipher(path, KEY)
++    try:
++        timestamp = "2026-08-27T08:00:00.000000Z"
++        household_id, guardian_id, child_id, _other_actor_id = _seed_identity(
++            db,
++            timestamp=timestamp,
++        )
++        receipt_id = _insert_trial_receipt(
++            db,
++            household_id=household_id,
++            guardian_id=guardian_id,
++            child_id=child_id,
++            actor_id=guardian_id,
++            guardian_generation=1,
++            timestamp=timestamp,
++            granted=granted,
++        )
++        schema_before = _consent_schema(db)
++        schema_version_before = _schema_version(db)
++    finally:
++        db.close()
++
++    with pytest.raises(
++        RuntimeError,
++        match="private beta child trial consent downgrade refused",
++    ):
++        command.downgrade(config, "0015_owner_action_sessions")
++
++    db = open_sqlcipher(path, KEY)
++    try:
++        assert _consent_schema(db) == schema_before
++        assert _schema_version(db) == schema_version_before
++        assert db.execute("SELECT version_num FROM alembic_version").fetchall() == [
++            ("0016_private_beta_child_trial_consent",)
++        ]
++        assert db.execute(
++            "SELECT granted FROM consent_receipts WHERE id=?",
++            (receipt_id,),
++        ).fetchone() == (int(granted),)
++    finally:
++        db.close()
++
++
++@pytest.mark.parametrize("drift", ["altered", "duplicate"])
++def test_upgrade_rejects_unexpected_targeted_schema_shape_before_mutation(
++    tmp_path: Path,
++    drift: str,
++) -> None:
++    path = _private_path(tmp_path, f"trial-shape-{drift}.db")
++    config = _config(path)
++    command.upgrade(config, "0015_owner_action_sessions")
++    db = open_sqlcipher(path, KEY)
++    try:
++        original = _consent_schema(db)
++        replacement = (
++            _OLD_PURPOSE_CHECK.replace("purpose IN", "purpose  IN")
++            if drift == "altered"
++            else _OLD_PURPOSE_CHECK + ", \n\t" + _OLD_PURPOSE_CHECK
++        )
++        drifted = original.replace(_OLD_PURPOSE_CHECK, replacement, 1)
++        current_version = _schema_version(db)
++        db.execute("PRAGMA writable_schema=ON")
++        try:
++            db.execute(
++                "UPDATE sqlite_master SET sql=? WHERE type='table' AND name='consent_receipts'",
++                (drifted,),
++            )
++            db.execute(f"PRAGMA schema_version={current_version + 1}")
++        finally:
++            db.execute("PRAGMA writable_schema=OFF")
++        db.commit()
++        drifted_version = _schema_version(db)
++    finally:
++        db.close()
++
++    with pytest.raises(
++        RuntimeError,
++        match="consent_receipts purpose schema shape unexpected",
++    ):
++        command.upgrade(config, "head")
++
++    db = open_sqlcipher(path, KEY)
++    try:
++        assert _consent_schema(db) == drifted
++        assert _schema_version(db) == drifted_version
++        assert db.execute("SELECT version_num FROM alembic_version").fetchall() == [
++            ("0015_owner_action_sessions",)
++        ]
++        assert db.execute("PRAGMA writable_schema").fetchone() == (0,)
++    finally:
++        db.close()
++
++
++@pytest.mark.parametrize("drift", ["altered", "duplicate"])
++def test_downgrade_rejects_unexpected_targeted_schema_shape_before_mutation(
++    tmp_path: Path,
++    drift: str,
++) -> None:
++    path = _private_path(tmp_path, f"trial-downgrade-shape-{drift}.db")
++    config = _config(path)
++    command.upgrade(config, "head")
++    db = open_sqlcipher(path, KEY)
++    try:
++        original = _consent_schema(db)
++        replacement = (
++            _NEW_COMBINED_FRAGMENT.replace("guardian_generation IS NOT NULL", "1=1")
++            if drift == "altered"
++            else _NEW_COMBINED_FRAGMENT + ", \n\t" + _NEW_COMBINED_FRAGMENT
++        )
++        drifted = original.replace(_NEW_COMBINED_FRAGMENT, replacement, 1)
++        current_version = _schema_version(db)
++        db.execute("PRAGMA writable_schema=ON")
++        try:
++            db.execute(
++                "UPDATE sqlite_master SET sql=? WHERE type='table' AND name='consent_receipts'",
++                (drifted,),
++            )
++            db.execute(f"PRAGMA schema_version={current_version + 1}")
++        finally:
++            db.execute("PRAGMA writable_schema=OFF")
++        db.commit()
++        drifted_version = _schema_version(db)
++    finally:
++        db.close()
++
++    with pytest.raises(
++        RuntimeError,
++        match="consent_receipts purpose schema shape unexpected",
++    ):
++        command.downgrade(config, "0015_owner_action_sessions")
++
++    db = open_sqlcipher(path, KEY)
++    try:
++        assert _consent_schema(db) == drifted
++        assert _schema_version(db) == drifted_version
++        assert db.execute("SELECT version_num FROM alembic_version").fetchall() == [
++            ("0016_private_beta_child_trial_consent",)
++        ]
++        assert db.execute("PRAGMA writable_schema").fetchone() == (0,)
++    finally:
++        db.close()
++
++
++def test_upgrade_foreign_key_failure_rolls_back_schema_revision_and_version(
++    tmp_path: Path,
++) -> None:
++    path = _private_path(tmp_path, "trial-fk-rollback.db")
++    config = _config(path)
++    command.upgrade(config, "0015_owner_action_sessions")
++    db = open_sqlcipher(path, KEY)
++    try:
++        db.execute("PRAGMA foreign_keys=OFF")
++        missing = str(uuid4())
++        db.execute(
++            "INSERT INTO consent_receipts "
++            "(id,household_id,subject_id,actor_id,guardian_id,guardian_generation,"
++            "purpose,granted,policy_version,disclosure_version,commitment_key_id,"
++            "receipt_hmac,created_at,expires_at) VALUES(?,?,?,?,NULL,NULL,?,?,?,?,?,?,?,NULL)",
++            (
++                str(uuid4()),
++                missing,
++                missing,
++                missing,
++                "face",
++                1,
++                "phase1-v1",
++                "phase1-disclosure-v1",
++                "receipt-test-v1",
++                b"r" * 32,
++                "2026-08-27T08:00:00.000000Z",
++            ),
++        )
++        db.commit()
++        schema_before = _consent_schema(db)
++        schema_version_before = _schema_version(db)
++    finally:
++        db.close()
++
++    with pytest.raises(
++        RuntimeError,
++        match="sqlite foreign key check failed after child trial consent schema change",
++    ):
++        command.upgrade(config, "head")
++
++    db = open_sqlcipher(path, KEY)
++    try:
++        assert _consent_schema(db) == schema_before
++        assert _schema_version(db) == schema_version_before
++        assert db.execute("SELECT version_num FROM alembic_version").fetchall() == [
++            ("0015_owner_action_sessions",)
++        ]
++    finally:
++        db.close()
++
++
++def test_upgrade_integrity_failure_rolls_back_schema_revision_and_version(
++    tmp_path: Path,
++    monkeypatch: pytest.MonkeyPatch,
++) -> None:
++    path = _private_path(tmp_path, "trial-integrity-rollback.db")
++    config = _config(path)
++    command.upgrade(config, "0015_owner_action_sessions")
++    db = open_sqlcipher(path, KEY)
++    schema_before = _consent_schema(db)
++    schema_version_before = _schema_version(db)
++    db.close()
++    original = Connection.exec_driver_sql
++
++    class _SyntheticRows:
++        def all(self) -> list[tuple[str]]:
++            return [("synthetic-integrity-failure",)]
++
++    def injected(self, statement, parameters=None, execution_options=None):
++        if statement == "PRAGMA integrity_check":
++            return _SyntheticRows()
++        return original(self, statement, parameters, execution_options)
++
++    monkeypatch.setattr(Connection, "exec_driver_sql", injected)
++    with pytest.raises(
++        RuntimeError,
++        match="sqlite integrity check failed after child trial consent schema change",
++    ):
++        command.upgrade(config, "head")
++
++    db = open_sqlcipher(path, KEY)
++    try:
++        assert _consent_schema(db) == schema_before
++        assert _schema_version(db) == schema_version_before
++        assert db.execute("SELECT version_num FROM alembic_version").fetchall() == [
++            ("0015_owner_action_sessions",)
++        ]
++    finally:
++        db.close()
++
++
++@pytest.mark.parametrize(
++    ("fault", "error"),
++    [
++        ("row_count", "consent_receipts schema rewrite row count unexpected"),
++        ("readback", "consent_receipts schema rewrite readback mismatch"),
++    ],
++)
++def test_rewrite_result_failures_have_stable_errors_and_roll_back(
++    tmp_path: Path,
++    monkeypatch: pytest.MonkeyPatch,
++    fault: str,
++    error: str,
++) -> None:
++    path = _private_path(tmp_path, f"trial-rewrite-result-{fault}.db")
++    config = _config(path)
++    command.upgrade(config, "0015_owner_action_sessions")
++    db = open_sqlcipher(path, KEY)
++    schema_before = _consent_schema(db)
++    schema_version_before = _schema_version(db)
++    db.close()
++    original = Connection.exec_driver_sql
++    schema_reads = 0
++
++    class _ChangedZero:
++        rowcount = 0
++
++    class _WrongReadback:
++        @staticmethod
++        def scalar_one_or_none() -> str:
++            return "unexpected schema readback"
++
++    def injected(self, statement, parameters=None, execution_options=None):
++        nonlocal schema_reads
++        if statement.startswith("UPDATE sqlite_master SET sql=?"):
++            result = original(self, statement, parameters, execution_options)
++            return _ChangedZero() if fault == "row_count" else result
++        if statement.startswith("SELECT sql FROM sqlite_master"):
++            schema_reads += 1
++            if fault == "readback" and schema_reads == 2:
++                return _WrongReadback()
++        return original(self, statement, parameters, execution_options)
++
++    monkeypatch.setattr(Connection, "exec_driver_sql", injected)
++    with pytest.raises(RuntimeError, match=error):
++        command.upgrade(config, "head")
++
++    db = open_sqlcipher(path, KEY)
++    try:
++        assert _consent_schema(db) == schema_before
++        assert _schema_version(db) == schema_version_before
++        assert db.execute("SELECT version_num FROM alembic_version").fetchall() == [
++            ("0015_owner_action_sessions",)
++        ]
++        assert db.execute("PRAGMA writable_schema").fetchone() == (0,)
++    finally:
++        db.close()
++
++
++@pytest.mark.parametrize("fault", ["update", "schema_version"])
++def test_rewrite_fault_always_attempts_to_disable_writable_schema(
++    tmp_path: Path,
++    monkeypatch: pytest.MonkeyPatch,
++    fault: str,
++) -> None:
++    path = _private_path(tmp_path, f"trial-writable-finally-{fault}.db")
++    config = _config(path)
++    command.upgrade(config, "0015_owner_action_sessions")
++    db = open_sqlcipher(path, KEY)
++    schema_before = _consent_schema(db)
++    schema_version_before = _schema_version(db)
++    db.close()
++    original = Connection.exec_driver_sql
++    statements: list[str] = []
++
++    def injected(self, statement, parameters=None, execution_options=None):
++        statements.append(statement)
++        if fault == "update" and statement.startswith("UPDATE sqlite_master SET sql=?"):
++            raise RuntimeError("injected schema update failure")
++        if fault == "schema_version" and statement.startswith("PRAGMA schema_version="):
++            raise RuntimeError("injected schema version failure")
++        return original(self, statement, parameters, execution_options)
++
++    monkeypatch.setattr(Connection, "exec_driver_sql", injected)
++    expected = (
++        "injected schema update failure" if fault == "update" else "injected schema version failure"
++    )
++    with pytest.raises(RuntimeError, match=expected):
++        command.upgrade(config, "head")
++
++    assert "PRAGMA writable_schema=OFF" in statements
++    db = open_sqlcipher(path, KEY)
++    try:
++        assert db.execute("PRAGMA writable_schema").fetchone() == (0,)
++        assert _consent_schema(db) == schema_before
++        assert _schema_version(db) == schema_version_before
++        assert db.execute("SELECT version_num FROM alembic_version").fetchall() == [
++            ("0015_owner_action_sessions",)
++        ]
++    finally:
++        db.close()

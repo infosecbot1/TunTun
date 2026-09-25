@@ -1,0 +1,82 @@
+[
+  {
+    "path": "apps/admin/src/api/client.ts",
+    "sha256": "263bec703a43f85d2ea8c5ba41963f5f9462970b21669a701adcbb90ca6b9ceb"
+  },
+  {
+    "path": "apps/admin/src/api/owner-console-client.ts",
+    "sha256": "b775c9ec35ae4200262337321297f1b7a6ec047a1954cff7b4a3a7a87a296ba1"
+  },
+  {
+    "path": "apps/admin/src/api/profile-lifecycle-contract.ts",
+    "sha256": "422532f329f6d76d22658312882d7f30869c9cc5c472059cbcc4ebf6b357c2d9"
+  },
+  {
+    "path": "tests/unit/admin/client.test.ts",
+    "sha256": "2c4d74c76ff4f01e6f2eb5c3c88de498afdf21acc6d317cdf8dacd7d1072abab"
+  },
+  {
+    "path": "apps/admin/src/api/owner-console-client.test.ts",
+    "sha256": "60b62ef2f68ae2328bca61ec2db676071305ddc1b2aee896f4e5658743423608"
+  },
+  {
+    "path": "apps/admin/src/api/profile-lifecycle-contract.test.ts",
+    "sha256": "9137925808e84150332a867b8482d474f7fd8fedda4e3e8892df7a9b5ee8084f"
+  },
+  {
+    "path": "apps/admin/src/profile-lifecycle.tsx",
+    "sha256": "bdce8cf1b06fb0c1c7625589e31f1be5a2a522223e84648d5e925e12cbe9321b"
+  },
+  {
+    "path": "apps/admin/src/profile-lifecycle.test.tsx",
+    "sha256": "1e01b077138a1cd45800c6aa12abdf6070e5a6ae114de4efdd793cb923f22a32"
+  },
+  {
+    "path": "apps/admin/src/profile-download.ts",
+    "sha256": "2e2273191186fe8112f4a1a8d9d04deb8263623fde895c3d5328bc5c4156c064"
+  },
+  {
+    "path": "apps/admin/src/profile-download.test.ts",
+    "sha256": "fe155ca554ca837915d9bc2943600ec3ebf5b74cc009c151e1b1d20e1dee8e2f"
+  },
+  {
+    "path": "apps/admin/src/i18n.ts",
+    "sha256": "0e7f987bea30f5d5e19c4b6fa18e1728101c3bd9f2c40c34f8fa9f248db8949d"
+  },
+  {
+    "path": "apps/admin/src/i18n.test.ts",
+    "sha256": "9cf43eb1bbc73154b3b497e4f404833ad849f2b37ed3d9efed421803ca747569"
+  },
+  {
+    "path": "apps/admin/src/styles/global.css",
+    "sha256": "2574daa8ae3cf0fd2ec81a5c0eda9e34d9d5844e4061169e5f479ccfa55a0198"
+  },
+  {
+    "path": "apps/admin/src/app.tsx",
+    "sha256": "31ea78456a395359c9810a839161d473761bb9ec54fdf42bbfdc0a3908af749c"
+  },
+  {
+    "path": "apps/admin/src/app.test.tsx",
+    "sha256": "d9cea810885c17a7c4cf4fc1c9da89bab38e6ecd39b4af9edb8b639986b97ec1"
+  },
+  {
+    "path": "apps/admin/src/admin-root.tsx",
+    "sha256": "7a71431e8c7f94b6746e014feb0b5dcbd191b532e6d56ba393793ecaae3b6d59"
+  },
+  {
+    "path": "apps/admin/src/admin-root.test.tsx",
+    "sha256": "a496e5e859a6d3fdd2b8822b01e2b08d135c0061b0becf20e109d5b96de3e4a9"
+  },
+  {
+    "path": "tests/security/test_export_download_cleanup.py",
+    "sha256": "5dc2a87c43b13a7f4d43ad804dd10f78e415e67aa76b5bfcd6c7e36bcbe95933"
+  },
+  {
+    "path": "docs/superpowers/specs/2026-09-20-profile-lifecycle-browser-design.md",
+    "sha256": "1937734c6835536a64b4bf10c48e2b1e293f54c8823c4255e90639a4d6e09b2a"
+  },
+  {
+    "path": "docs/superpowers/plans/2026-09-20-profile-lifecycle-browser.md",
+    "sha256": "9aa0a26965d51fd20966269a06c36a6afcca938791df09d4a3e2a443b407a714"
+  }
+]

@@ -1,0 +1,1625 @@
+# Task4 review packet — frozen seven-path implementation
+
+Base: preserved beforecopies, not HEAD. HEAD remains f779ee813929fdcf142d4adc681d2704c83f3a09.
+Eighth compatibility-fixture change is in progress and will receive a separate supplement after freeze.
+
+diff --git a/apps/core/src/tuntun_core/adapters/sqlcipher/approval_action_history.py b/apps/core/src/tuntun_core/adapters/sqlcipher/approval_action_history.py
+new file mode 100644
+index 0000000..48dc913
+--- /dev/null
++++ b/apps/core/src/tuntun_core/adapters/sqlcipher/approval_action_history.py
+@@ -0,0 +1,111 @@
++"""Close pending signed action approvals inside the caller's transaction."""
++
++from __future__ import annotations
++
++from datetime import datetime, timedelta
++from typing import cast
++from uuid import UUID
++
++from tuntun_core.adapters.sqlcipher.approval_evidence import ApprovalEvidenceRepository
++from tuntun_core.services.actions.approval_evidence import (
++    ApprovalClosureEvidence,
++    ApprovalEvidenceCommitments,
++    ApprovalRequestEvidence,
++    ApprovalRequestKey,
++)
++from tuntun_core.services.transactions.protocols import UnitOfWorkProtocol
++
++
++class SqlActionApprovalClosureWriter:
++    def __init__(
++        self,
++        *,
++        evidence: ApprovalEvidenceRepository,
++        commitments: ApprovalEvidenceCommitments,
++    ) -> None:
++        if type(evidence) is not ApprovalEvidenceRepository:
++            raise TypeError("exact approval evidence repository required")
++        if type(commitments) is not ApprovalEvidenceCommitments:
++            raise TypeError("exact approval commitments required")
++        self._evidence = evidence
++        self._commitments = commitments
++
++    def close_pending_actor_requests_in_tx(
++        self,
++        tx: UnitOfWorkProtocol,
++        *,
++        household_id: UUID,
++        actor_subject_id: UUID,
++        through_generation: int,
++        closed_at: datetime,
++    ) -> None:
++        if type(household_id) is not UUID or type(actor_subject_id) is not UUID:
++            raise TypeError("exact action approval closure identifiers required")
++        if type(through_generation) is not int:
++            raise TypeError("exact action approval closure generation required")
++        if through_generation < 1:
++            raise ValueError("positive action approval closure generation required")
++        if type(closed_at) is not datetime:
++            raise TypeError("exact action approval closure time required")
++        if closed_at.tzinfo is None or closed_at.utcoffset() != timedelta(0):
++            raise ValueError("UTC action approval closure time required")
++
++        statement = (
++            "SELECT id,household_id,subject_id,subject_authority_generation "
++            "FROM action_proposals WHERE household_id=? AND subject_id=? "
++            "AND status='pending' AND approval_evidence_format=1"
++        )
++        parameters: tuple[object, ...] = (str(household_id), str(actor_subject_id))
++        if through_generation <= 2**63 - 1:
++            statement += " AND subject_authority_generation<=?"
++            parameters += (through_generation,)
++        rows = tx.exec_driver_sql(statement, parameters).fetchall()
++        for raw_row in rows:
++            request_id_raw, household_raw, actor_raw, generation = tuple(raw_row)
++            try:
++                if not all(
++                    type(value) is str for value in (request_id_raw, household_raw, actor_raw)
++                ):
++                    raise ValueError
++                request_id = UUID(cast(str, request_id_raw))
++                selected_household = UUID(cast(str, household_raw))
++                selected_actor = UUID(cast(str, actor_raw))
++            except (TypeError, ValueError, AttributeError):
++                raise ValueError("invalid selected action approval identity") from None
++            if (
++                str(request_id) != request_id_raw
++                or str(selected_household) != household_raw
++                or str(selected_actor) != actor_raw
++                or selected_household != household_id
++                or selected_actor != actor_subject_id
++                or type(generation) is not int
++                or generation < 1
++                or generation > through_generation
++            ):
++                raise ValueError("invalid selected action approval identity")
++
++            key = ApprovalRequestKey("action", request_id, 1)
++            request = self._evidence.require_existing_request_in_tx(
++                tx, key=key, household_id=household_id
++            )
++            if type(request) is not ApprovalRequestEvidence:
++                raise ValueError("selected action approval request required")
++            request.__post_init__()
++            if (
++                request.key != key
++                or request.household_id != selected_household
++                or request.actor_subject_id != selected_actor
++                or request.actor_authority_generation != generation
++            ):
++                raise PermissionError("selected action approval request mismatch")
++            self._evidence.put_closure_in_tx(
++                tx,
++                ApprovalClosureEvidence(
++                    key=key,
++                    household_id=selected_household,
++                    request_commitment=self._commitments.seal_request(request).commitment,
++                    cause="subject_revoked",
++                    actor_subject_id=None,
++                    closed_at=closed_at,
++                ),
++            )
+
+diff --git a/.superpowers/sdd/owner-approval-action-event-task4-before/apps/core/src/tuntun_core/services/auth/local.py b/apps/core/src/tuntun_core/services/auth/local.py
+index b1e90d6..6cee0e0 100644
+--- a/.superpowers/sdd/owner-approval-action-event-task4-before/apps/core/src/tuntun_core/services/auth/local.py
++++ b/apps/core/src/tuntun_core/services/auth/local.py
+@@ -1,58 +1,61 @@
+ from __future__ import annotations
+ 
+ import asyncio
+ import base64
+ import hashlib
+ import hmac
+ import json
+ import secrets
+ import threading
+ from collections.abc import Callable, Mapping
+ from concurrent.futures import Future, ThreadPoolExecutor
+ from dataclasses import dataclass
+ from datetime import datetime, timedelta
+ from functools import partial
+-from typing import Any, Literal, Protocol, TypeVar, cast
++from typing import TYPE_CHECKING, Any, Literal, Protocol, TypeVar, cast
+ from uuid import UUID, uuid4
+ 
+ import rfc8785
+ from cryptography.hazmat.primitives.kdf.argon2 import Argon2id
+ from rfc8785._impl import _Value as Rfc8785Value
+ from tuntun_contracts.actions import ActionBinding
+ from tuntun_contracts.base import canonical_bytes, canonical_mapping_bytes, parse_contract_json
+ from tuntun_contracts.policy import (
+     AdminSessionPrincipal,
+     AssuranceLevel,
+     AuthContext,
+     AuthenticationChallenge,
+     AuthenticationRequest,
+     AuthenticationResponse,
+     AuthGrant,
+ )
+ from tuntun_core.services.actions.parameter_binding import (
+     ActionBindingVerifier,
+     ActionParameterBindingVerifier,
+     access_change_parameters,
+ )
+ from tuntun_core.services.storage_time import parse_utc_storage, utc_storage
+ from tuntun_core.services.transactions.identity_uow import (
+     IdentityUnitOfWork,
+     IdentityUnitOfWorkFactory,
+ )
+ from tuntun_core.services.transactions.protocols import UnitOfWorkProtocol
+ 
++if TYPE_CHECKING:
++    from tuntun_core.services.actions.approval_history import ActionApprovalClosurePort
++
+ LocalCredentialFactor = Literal["pin", "passkey", "recovery"]
+ LocalCredentialCapability = Literal["owner_admin", "adult_self_consent", "profile_persona"]
+ _ChallengeFactor = Literal["confirmation", "pin", "passkey"]
+ _AssuranceSource = Literal["explicit_confirmation", "pin", "passkey", "recovery"]
+ _CHALLENGE_SECONDS = 120
+ _GRANT_SECONDS = 120
+ _ADMIN_IDLE_SECONDS = 15 * 60
+ _ADMIN_ABSOLUTE_SECONDS = 8 * 60 * 60
+ _MAX_SECRET_BYTES = 1024
+ _PASSKEY_MIN_SECRET_BYTES = 32
+ _PASSKEY_MIN_DISTINCT_BYTES = 12
+ _HMAC_VERIFIER_SCHEME = "hmac-sha256"
+ _LEGACY_HUMAN_KDF_SCHEME = "scrypt-sha256-v1"
+ _ARGON2ID_SCHEME_PREFIX = "argon2id-v1$"
+ _ARGON2ID_MEMORY_COST = 64 * 1024
+@@ -183,49 +186,71 @@ class _PreparedLocalCredential:
+     subject_id: UUID
+     factor: LocalCredentialFactor
+     capability: LocalCredentialCapability
+     verifier: _CredentialVerifier
+ 
+ 
+ @dataclass(frozen=True, slots=True)
+ class _OwnerSessionAuthority:
+     owner_generation: int
+     profile_version: int
+ 
+ 
+ class ActionAuthoritySubjectRevocationHandler:
+     family = "action_authorities"
+ 
++    def __init__(self, *, closures: ActionApprovalClosurePort) -> None:
++        self._closures = closures
++
+     async def revoke_in_uow(
+         self,
+         uow: IdentityUnitOfWork,
+         *,
+         household_id: UUID,
+         subject_id: UUID,
+         through_generation: int,
+         reason: str,
+         now: datetime,
+     ) -> None:
+-        del through_generation, reason
+-        await uow.run_sync(
+-            lambda tx: _revoke_local_auth_authorities(
++        if type(household_id) is not UUID or type(subject_id) is not UUID:
++            raise TypeError("exact action authority revocation identifiers required")
++        if type(through_generation) is not int:
++            raise TypeError("exact action authority revocation generation required")
++        if through_generation < 1:
++            raise ValueError("positive action authority revocation generation required")
++        if type(now) is not datetime:
++            raise TypeError("exact action authority revocation time required")
++        if now.tzinfo is None or now.utcoffset() != timedelta(0):
++            raise ValueError("UTC action authority revocation time required")
++        del reason
++
++        def revoke_and_close(tx: UnitOfWorkProtocol) -> None:
++            _revoke_local_auth_authorities(
+                 tx,
+                 household_id=household_id,
+                 subject_id=subject_id,
+                 now=now,
+             )
+-        )
++            self._closures.close_pending_actor_requests_in_tx(
++                tx,
++                household_id=household_id,
++                actor_subject_id=subject_id,
++                through_generation=through_generation,
++                closed_at=now,
++            )
++
++        await uow.run_sync(revoke_and_close)
+ 
+ 
+ async def _acquire_argon2id_admission() -> None:
+     global _ARGON2ID_ACTIVE_JOBS
+     with _ARGON2ID_ADMISSION_LOCK:
+         if _ARGON2ID_ACTIVE_JOBS < _ARGON2ID_MAX_CONCURRENT_VERIFICATIONS:
+             _ARGON2ID_ACTIVE_JOBS += 1
+             return
+     raise PermissionError(_ARGON2ID_CAPACITY_REASON)
+ 
+ 
+ def _release_argon2id_admission() -> None:
+     global _ARGON2ID_ACTIVE_JOBS
+     with _ARGON2ID_ADMISSION_LOCK:
+         if _ARGON2ID_ACTIVE_JOBS <= 0:
+
+diff --git a/.superpowers/sdd/owner-approval-action-event-task4-before/apps/core/src/tuntun_core/bootstrap/container.py b/apps/core/src/tuntun_core/bootstrap/container.py
+index d2556ce..ae3c355 100644
+--- a/.superpowers/sdd/owner-approval-action-event-task4-before/apps/core/src/tuntun_core/bootstrap/container.py
++++ b/apps/core/src/tuntun_core/bootstrap/container.py
+@@ -62,30 +62,34 @@ from tuntun_core.adapters.reachy.wss_server import (
+ from tuntun_core.adapters.reachy.wss_server import (
+     Handler as ReachyHandler,
+ )
+ from tuntun_core.adapters.reachy.wss_server import (
+     PairingKeys as ReachyPairingKeys,
+ )
+ from tuntun_core.adapters.reachy.wss_server import (
+     ReachyWssServer,
+ )
+ from tuntun_core.adapters.reachy.wss_server import (
+     SessionFactory as ReachySessionFactory,
+ )
+ from tuntun_core.adapters.reachy.wss_server import (
+     TimeIssuer as ReachyTimeIssuer,
+ )
++from tuntun_core.adapters.sqlcipher.approval_action_history import (
++    SqlActionApprovalClosureWriter,
++)
++from tuntun_core.adapters.sqlcipher.approval_evidence import ApprovalEvidenceRepository
+ from tuntun_core.adapters.sqlcipher.async_unit_of_work import AsyncUnitOfWorkFactory
+ from tuntun_core.adapters.sqlcipher.cloud_activation_evidence import (
+     SqlCloudActivationEvidenceStore,
+ )
+ from tuntun_core.adapters.sqlcipher.identity_repositories import (
+     SqlBudgetReservationsRevocationPort,
+     SqlProviderCallsRevocationPort,
+     task1_identity_repository_facades,
+ )
+ from tuntun_core.adapters.sqlcipher.owner_auth_repositories import (
+     owner_auth_repository_facades,
+ )
+ from tuntun_core.adapters.sqlcipher.profile_crypto import ProfileCrypto
+ from tuntun_core.adapters.sqlcipher.subject_revocation_effect_repository import (
+     SubjectRevocationEffectRepository,
+@@ -144,30 +148,31 @@ from tuntun_core.offline.actions import (
+     OfflinePreemptivePrivacyService,
+     OfflineQueryService,
+     OfflineTimerDraftMapper,
+     OfflineTimerTargetService,
+     OfflineTurnRequestContextFactory,
+     SqlLiveConsentChallengeSource,
+ )
+ from tuntun_core.offline.confirmation import OfflineConfirmationAdapter
+ from tuntun_core.offline.local_asr import (
+     LocalAsrDecoder,
+     LocalAsrRecognizer,
+     ModelRegistryPort,
+     VoskZipLocalAsrDecoder,
+ )
+ from tuntun_core.offline.readiness import OfflineAsrStatusLifecycle
++from tuntun_core.services.actions.approval_evidence import ApprovalEvidenceCommitments
+ from tuntun_core.services.actions.parameter_binding import (
+     ActionBindingVerifier,
+     ActionParameterBindingVerifier,
+ )
+ from tuntun_core.services.audit.ledger import AsyncAuditLedger, AuditLedger
+ from tuntun_core.services.auth.local import (
+     ActionAuthoritySubjectRevocationHandler,
+     LocalAuthenticationService,
+ )
+ from tuntun_core.services.auth.prepared_expiry import (
+     ExpiredPreparedMutationReconciler,
+     PreparedExpiryUnitOfWorkFactoryPort,
+ )
+ from tuntun_core.services.auth.recovery import AuditPort as RecoveryAuditPort
+ from tuntun_core.services.auth.recovery import RecoveryService
+@@ -3911,43 +3916,52 @@ def build_task1_identity_container(
+     identity_uow_factory = cast(IdentityUnitOfWorkFactory, async_uow_factory)
+     revocation_clock = cast(RevocationHandlerClockPort, runtime_clock)
+     worker_clock = cast(RevocationWorkerClockPort, runtime_clock)
+     revocation_outbox = SubjectRevocationOutboxRepository(identity_uow_factory)
+     revocation_effects = SubjectRevocationEffectRepository(identity_uow_factory)
+     revocation_heartbeats = LeaseHeartbeatRunner(revocation_clock)
+     search_route_revocation_outbox = SearchRouteRevocationOutbox(identity_uow_factory)
+     search_active_tasks = SearchActiveTaskRegistry()
+     search_provider_calls = SqlProviderCallsRevocationPort(identity_uow_factory, clock.now)
+     search_route_revocation_worker = SearchRouteRevocationWorker(
+         search_route_revocation_outbox,
+         search_active_tasks,
+         cast(ProviderCallsRevocationPort, search_provider_calls),
+         runtime_clock,
+     )
++    action_approval_commitments = ApprovalEvidenceCommitments(
++        PrivateCommitmentService(keys.action_parameters)
++    )
++    action_approval_closures = SqlActionApprovalClosureWriter(
++        evidence=ApprovalEvidenceRepository(commitments=action_approval_commitments),
++        commitments=action_approval_commitments,
++    )
+     transactional_subject_revocation_handlers: dict[str, SubjectAuthorityRevocationHandler] = {
+         "sessions": SessionSubjectAuthorityRevocationHandler(),
+         "consents": ConsentSubjectAuthorityRevocationHandler(),
+         "enrollments": EnrollmentSubjectAuthorityRevocationHandler(),
+         "biometric_templates": BiometricTemplateSubjectAuthorityRevocationHandler(),
+         "provider_routes": ProviderRouteSubjectAuthorityRevocationHandler(
+             search_route_authorizations=SqlSearchRouteAuthorizations(),
+         ),
+         "search_capabilities": SearchCapabilitySubjectAuthorityRevocationHandler(
+             stage,
+             feature_state=search_feature_state,
+         ),
+-        "action_authorities": ActionAuthoritySubjectRevocationHandler(),
++        "action_authorities": ActionAuthoritySubjectRevocationHandler(
++            closures=action_approval_closures
++        ),
+         "memory_authorities": MemorySubjectAuthorityRevocationHandler(),
+     }
+     subject_revocation_cascade = SubjectAuthorityRevocationCascade(
+         transactional_subject_revocation_handlers,
+         revocation_outbox,
+     )
+     identity_services = _build_task1_identity_services(
+         async_uow_factory,
+         identity_uow_factory,
+         subject_revocation_cascade,
+         SearchRouteRevocationEffects(search_route_revocation_outbox),
+         runtime_clock,
+         keys,
+         privacy_authority=privacy_authority,
+     )
+
+diff --git a/.superpowers/sdd/owner-approval-action-event-task4-before/tests/unit/identity/test_subject_revocation.py b/tests/unit/identity/test_subject_revocation.py
+index 60c4be0..bb0b908 100644
+--- a/.superpowers/sdd/owner-approval-action-event-task4-before/tests/unit/identity/test_subject_revocation.py
++++ b/tests/unit/identity/test_subject_revocation.py
+@@ -1,20 +1,20 @@
+ # mypy: disable-error-code="no-untyped-def"
+ from __future__ import annotations
+ 
+ from dataclasses import replace
+-from datetime import UTC, datetime, timedelta
++from datetime import UTC, datetime, timedelta, timezone
+ from uuid import UUID, uuid4, uuid5
+ 
+ import pytest
+ from tuntun_core.domain.profile import ConsentPurpose, Profile, ProfileClass
+ from tuntun_core.services.auth.local import ActionAuthoritySubjectRevocationHandler
+ from tuntun_core.services.identity.subject_revocation import (
+     REQUIRED_SUBJECT_AUTHORITY_FAMILIES,
+     BiometricTemplateSubjectAuthorityRevocationHandler,
+     ConsentSubjectAuthorityRevocationHandler,
+     EnrollmentSubjectAuthorityRevocationHandler,
+     NotInstalledSubjectAuthorityHandler,
+     ProviderRouteSubjectAuthorityRevocationHandler,
+     SearchCapabilitySubjectAuthorityRevocationHandler,
+     SessionSubjectAuthorityRevocationHandler,
+     SqlProviderRouteAuthorityRevocation,
+@@ -146,32 +146,34 @@ class RecordingSqlTransaction:
+         if "SELECT count(*) FROM idempotency_receipts" in statement:
+             scalar = self.consumed_exact if "scope = ?" in statement else self.consumed_any
+             return SqlResult(scalar=int(scalar))
+         if statement.startswith("DELETE FROM runtime_settings"):
+             self.deleted_keys.append(parameters[0])
+             return SqlResult(rowcount=1)
+         return SqlResult(rowcount=1)
+ 
+ 
+ class RecordingUow:
+     def __init__(self, transaction: RecordingSqlTransaction | None = None) -> None:
+         self.transaction = transaction or RecordingSqlTransaction()
+         self.sessions = RecordingSessions()
+         self.consent_receipts = RecordingConsentReceipts()
+         self.signals: list[str] = []
++        self.run_sync_calls = 0
+ 
+     async def run_sync(self, operation):
++        self.run_sync_calls += 1
+         return operation(self.transaction)
+ 
+     def signal_after_commit(self, name: str) -> None:
+         self.signals.append(name)
+ 
+ 
+ class RecordingRoutes:
+     def __init__(self) -> None:
+         self.calls: list[tuple[object, UUID, str, datetime]] = []
+ 
+     async def invalidate_subject_purpose_in_uow(
+         self,
+         uow: object,
+         subject_id: UUID,
+         purpose: str,
+@@ -205,30 +207,55 @@ class RecordingCascadeHandler:
+ 
+     async def revoke_in_uow(
+         self,
+         uow: object,
+         *,
+         household_id: UUID,
+         subject_id: UUID,
+         through_generation: int,
+         reason: str,
+         now: datetime,
+     ) -> None:
+         del uow
+         self.calls.append((household_id, subject_id, through_generation, reason, now))
+ 
+ 
++class RecordingActionClosures:
++    def __init__(self, *, fail: bool = False) -> None:
++        self.fail = fail
++        self.calls: list[tuple[object, UUID, UUID, int, datetime]] = []
++        self.statements_before_close: tuple[tuple[str, tuple[object, ...]], ...] = ()
++
++    def close_pending_actor_requests_in_tx(
++        self,
++        tx: RecordingSqlTransaction,
++        *,
++        household_id: UUID,
++        actor_subject_id: UUID,
++        through_generation: int,
++        closed_at: datetime,
++    ) -> None:
++        self.statements_before_close = tuple(tx.statements)
++        self.calls.append((tx, household_id, actor_subject_id, through_generation, closed_at))
++        if self.fail:
++            raise RuntimeError("closure failed")
++
++
++def _action_handler(closures: RecordingActionClosures) -> ActionAuthoritySubjectRevocationHandler:
++    return ActionAuthoritySubjectRevocationHandler(closures=closures)
++
++
+ class RecordingOutbox:
+     def __init__(self) -> None:
+         self.events: list[tuple[object, str, UUID, int, datetime]] = []
+ 
+     async def enqueue_in_uow(
+         self,
+         uow: object,
+         *,
+         event_key: str,
+         subject_id: UUID,
+         new_authority_generation: int,
+         occurred_at: datetime,
+     ) -> None:
+         self.events.append((uow, event_key, subject_id, new_authority_generation, occurred_at))
+ 
+@@ -264,30 +291,31 @@ async def test_not_installed_subject_authority_handler_requires_exact_absent_cap
+         )
+ 
+     assert stage.async_calls == [
+         (uow, "action_authorities", "0004_authentication"),
+         (uow, "memory_authorities", "0005_memory"),
+     ]
+ 
+ 
+ @pytest.mark.asyncio
+ async def test_subject_revocation_transactional_handlers_delegate_exact_scope() -> None:
+     uow = RecordingUow()
+     subject_id = uuid4()
+     household_id = uuid4()
+     routes = RecordingRoutes()
+     search_routes = RecordingRoutes()
++    action_closures = RecordingActionClosures()
+     provider_handler = ProviderRouteSubjectAuthorityRevocationHandler(routes, search_routes)
+ 
+     await SessionSubjectAuthorityRevocationHandler().revoke_in_uow(
+         uow,
+         household_id=household_id,
+         subject_id=subject_id,
+         through_generation=4,
+         reason="profile_revoked",
+         now=NOW,
+     )
+     await ConsentSubjectAuthorityRevocationHandler().revoke_in_uow(
+         uow,
+         household_id=household_id,
+         subject_id=subject_id,
+         through_generation=4,
+@@ -306,59 +334,145 @@ async def test_subject_revocation_transactional_handlers_delegate_exact_scope()
+         uow,
+         household_id=household_id,
+         subject_id=subject_id,
+         through_generation=4,
+         reason="profile_revoked",
+         now=NOW,
+     )
+     await provider_handler.revoke_in_uow(
+         uow,
+         household_id=household_id,
+         subject_id=subject_id,
+         through_generation=4,
+         reason="profile_revoked",
+         now=NOW,
+     )
+-    await ActionAuthoritySubjectRevocationHandler().revoke_in_uow(
++    await _action_handler(action_closures).revoke_in_uow(
+         uow,
+         household_id=household_id,
+         subject_id=subject_id,
+         through_generation=4,
+         reason="profile_revoked",
+         now=NOW,
+     )
+ 
+     assert uow.sessions.calls == [(subject_id, "profile_revoked", NOW)]
+     assert uow.consent_receipts.calls == [(subject_id, 4, "profile_revoked", NOW)]
+     assert [purpose for _, _, purpose, _ in routes.calls] == [
+         ConsentPurpose.CLOUD_STT.value,
+         ConsentPurpose.CLOUD_REASONING.value,
+         ConsentPurpose.CLOUD_TTS.value,
+     ]
+     assert search_routes.calls == [(uow, subject_id, ConsentPurpose.WEB_SEARCH.value, NOW)]
+     assert any(
+         "UPDATE enrollment_sessions" in statement for statement, _ in uow.transaction.statements
+     )
+     assert any(
+         "UPDATE biometric_templates" in statement for statement, _ in uow.transaction.statements
+     )
+     assert any(
+         "UPDATE auth_credentials" in statement for statement, _ in uow.transaction.statements
+     )
+     assert any(
+-        "UPDATE authentication_grants" in statement
+-        for statement, _ in uow.transaction.statements
++        "UPDATE authentication_grants" in statement for statement, _ in uow.transaction.statements
++    )
++    assert action_closures.calls == [(uow.transaction, household_id, subject_id, 4, NOW)]
++
++
++@pytest.mark.asyncio
++async def test_action_authority_revocation_uses_one_worker_and_closes_after_updates() -> None:
++    uow = RecordingUow()
++    closures = RecordingActionClosures()
++    household_id, subject_id = uuid4(), uuid4()
++
++    await _action_handler(closures).revoke_in_uow(
++        uow,
++        household_id=household_id,
++        subject_id=subject_id,
++        through_generation=2**80,
++        reason="owner_replaced",
++        now=NOW,
++    )
++
++    assert uow.run_sync_calls == 1
++    assert closures.calls == [(uow.transaction, household_id, subject_id, 2**80, NOW)]
++    statements = tuple(statement for statement, _ in closures.statements_before_close)
++    assert any(statement.startswith("UPDATE auth_credentials") for statement in statements)
++    assert any(statement.startswith("UPDATE authentication_challenges") for statement in statements)
++    assert any(statement.startswith("UPDATE authentication_grants") for statement in statements)
++    assert any(statement.startswith("UPDATE admin_sessions") for statement in statements)
++
++
++@pytest.mark.asyncio
++@pytest.mark.parametrize(
++    ("overrides", "error"),
++    [
++        ({"household_id": str(uuid4())}, TypeError),
++        ({"subject_id": str(uuid4())}, TypeError),
++        ({"through_generation": True}, TypeError),
++        ({"through_generation": 1.0}, TypeError),
++        ({"through_generation": 0}, ValueError),
++        ({"now": "2026-08-27T08:00:00Z"}, TypeError),
++        ({"now": datetime(2026, 8, 27, 8, 0)}, ValueError),
++        (
++            {"now": datetime(2026, 8, 27, 16, 0, tzinfo=timezone(timedelta(hours=8)))},
++            ValueError,
++        ),
++    ],
++)
++async def test_action_authority_revocation_rejects_invalid_inputs_before_worker(
++    overrides, error
++) -> None:
++    uow = RecordingUow()
++    closures = RecordingActionClosures()
++    values = {
++        "household_id": uuid4(),
++        "subject_id": uuid4(),
++        "through_generation": 1,
++        "reason": "owner_replaced",
++        "now": NOW,
++    }
++    values.update(overrides)
++
++    with pytest.raises(error):
++        await _action_handler(closures).revoke_in_uow(uow, **values)
++
++    assert uow.run_sync_calls == 0
++    assert uow.transaction.statements == []
++    assert closures.calls == []
++
++
++@pytest.mark.asyncio
++async def test_action_authority_revocation_propagates_closure_failure_after_updates() -> None:
++    uow = RecordingUow()
++    closures = RecordingActionClosures(fail=True)
++
++    with pytest.raises(RuntimeError, match="closure failed"):
++        await _action_handler(closures).revoke_in_uow(
++            uow,
++            household_id=uuid4(),
++            subject_id=uuid4(),
++            through_generation=1,
++            reason="owner_replaced",
++            now=NOW,
++        )
++
++    assert uow.run_sync_calls == 1
++    assert len(closures.calls) == 1
++    assert any(
++        statement.startswith("UPDATE auth_credentials")
++        for statement, _ in closures.statements_before_close
+     )
+ 
+ 
+ @pytest.mark.asyncio
+ async def test_search_capability_revocation_honors_absent_and_present_feature_gates() -> None:
+     uow = object()
+     stage = RecordingStage()
+     search_capabilities = RecordingSearchCapabilities()
+     absent = SearchCapabilitySubjectAuthorityRevocationHandler(
+         capability_stage=stage,
+         feature_state="absent",
+     )
+     present = SearchCapabilitySubjectAuthorityRevocationHandler(
+         search_capabilities=search_capabilities,
+         feature_state="present",
+
+diff --git a/.superpowers/sdd/owner-approval-action-event-task4-before/tests/integration/storage/test_production_owner_passkeys.py b/tests/integration/storage/test_production_owner_passkeys.py
+index 3bf3d64..eeddc2a 100644
+--- a/.superpowers/sdd/owner-approval-action-event-task4-before/tests/integration/storage/test_production_owner_passkeys.py
++++ b/tests/integration/storage/test_production_owner_passkeys.py
+@@ -1,103 +1,158 @@
+ from __future__ import annotations
+ 
+ import asyncio
+ import base64
+ import hashlib
+ import hmac
+ import json
+ from collections.abc import AsyncIterator
+ from datetime import UTC, datetime, timedelta, timezone
++from types import SimpleNamespace
+ from typing import Any, cast
+ from uuid import UUID
+ 
+ import cbor2
+ import pytest
+ import pytest_asyncio
+ import rfc8785
+ import sqlalchemy as sa
+ from cryptography.hazmat.primitives import hashes
+ from cryptography.hazmat.primitives.asymmetric import ec
+ from tuntun_contracts.actions import ActionBinding
+ from tuntun_contracts.base import Commitment, canonical_bytes
+ from tuntun_contracts.commitments import commit_private
+ from tuntun_contracts.policy import AdminSessionPrincipal, AssuranceLevel
++from tuntun_core.adapters.sqlcipher.approval_action_history import (
++    SqlActionApprovalClosureWriter,
++)
++from tuntun_core.adapters.sqlcipher.approval_evidence import ApprovalEvidenceRepository
+ from tuntun_core.adapters.sqlcipher.async_unit_of_work import AsyncUnitOfWorkFactory
+ from tuntun_core.adapters.sqlcipher.owner_auth_repositories import owner_auth_repository_facades
+ from tuntun_core.api.auth_dtos import (
+     BoundActionRequest,
+     BoundPasskeyAssertionRequest,
+     CredentialStatusView,
+     LoopbackOrLanSessionView,
+     OneTimeRecoveryCodesView,
+     PasskeyAssertionApi,
+     PasskeyAssertionRequest,
+     PasskeyOptionsRequest,
+     PasskeyOptionsView,
+     PasskeyRegistrationApi,
+     PasskeyRegistrationOptionsRequest,
+     PasskeyRegistrationRequest,
+     PinChallengeRequest,
+     PinSetRequest,
+     PreparedMutationConfirmationRequest,
+ )
+ from tuntun_core.api.dtos import BoundMutationRequest, StepUpGrantView
+ from tuntun_core.api.owner_auth import OwnerRequestContext
++from tuntun_core.bootstrap.action_memory import build_sqlcipher_action_memory_runtime
++from tuntun_core.bootstrap.container import (
++    build_task1_identity_container,
++    build_task1_sqlcipher_uow_factory,
++)
++from tuntun_core.services.actions.approval_evidence import ApprovalEvidenceCommitments
+ from tuntun_core.services.actions.parameter_binding import (
+     ActionBindingVerifier,
+     ActionParameterBindingVerifier,
+ )
+ from tuntun_core.services.auth.local import (
+     ActionAuthoritySubjectRevocationHandler,
+     LocalAuthenticationService,
+     LocalCredentialBootstrapService,
+ )
+ from tuntun_core.services.auth.owner_passkeys import ProductionOwnerPasskeyAuthService
+ from tuntun_core.services.auth.webauthn import WebAuthnRelyingParty
++from tuntun_core.services.budget.evidence import BudgetEvidenceService
++from tuntun_core.services.identity.runtime import PrivateCommitmentService
+ from tuntun_core.services.storage_time import utc_storage
+ 
++from tests.identity_support import task1_test_identity_keys
++from tests.integration.storage import test_owner_approval_evidence_producers as approval_support
++
+ pytestmark = pytest.mark.asyncio
+ 
+ _NOW = datetime(2026, 9, 5, 12, 0, tzinfo=UTC)
+ _RP_ID = "localhost"
+ _ORIGIN = "http://localhost:8787"
+ _CHANGED_RP_ID = "tuntun.home.arpa"
+ _CHANGED_ORIGIN = "https://tuntun.home.arpa:8443"
+ _CREDENTIAL_ID = bytes(range(1, 33))
+ _BINDING_ROOT = bytes(range(32))
+ _BINDING_KEY_ID = "test-passkey-binding"
+ _AUTH_CHALLENGE_ID = UUID("00000000-0000-4000-8000-000000009413")
+ _REGISTRATION_CREDENTIAL_ID = UUID("00000000-0000-4000-8000-000000009480")
+ _REGISTRATION_CEREMONY_ID = UUID("00000000-0000-4000-8000-000000009481")
+ 
+ 
+ class _Clock:
+     def now(self) -> datetime:
+         return _NOW
+ 
++    def monotonic(self) -> float:
++        return _NOW.timestamp()
++
+ 
+ class _MutableClock:
+     def __init__(self, now: datetime = _NOW) -> None:
+         self.current = now
+ 
+     def now(self) -> datetime:
+         return self.current
+ 
++    def monotonic(self) -> float:
++        return self.current.timestamp()
++
+     def advance(self, delta: timedelta) -> None:
+         self.current += delta
+ 
+ 
++def _action_closure_writer() -> SqlActionApprovalClosureWriter:
++    commitments = ApprovalEvidenceCommitments(
++        PrivateCommitmentService(task1_test_identity_keys().action_parameters)
++    )
++    return SqlActionApprovalClosureWriter(
++        evidence=ApprovalEvidenceRepository(commitments=commitments),
++        commitments=commitments,
++    )
++
++
++def _revocation_state(tx: Any) -> dict[str, tuple[tuple[object, ...], ...]]:
++    orders = {
++        "webauthn_credentials": "id",
++        "webauthn_challenges": "id",
++        "webauthn_session_authorities": "admin_session_id,credential_id",
++        "loopback_session_proofs": "token_sha256",
++        "auth_credentials": "id",
++        "authentication_challenges": "id",
++        "authentication_grants": "id",
++        "admin_sessions": "id",
++        "action_proposals": "id",
++        "action_approval_request_evidence": "request_id",
++        "action_approval_event_evidence": "request_id,record_kind",
++    }
++    return {
++        table: tuple(
++            tuple(row)
++            for row in tx.exec_driver_sql(f"SELECT * FROM {table} ORDER BY {order}").fetchall()
++        )
++        for table, order in orders.items()
++    }
++
++
+ def _local_auth(
+     factory: AsyncUnitOfWorkFactory, clock: _Clock | _MutableClock | None = None
+ ) -> LocalAuthenticationService:
+     return LocalAuthenticationService(
+         cast(Any, factory),
+         clock or _Clock(),
+         ActionBindingVerifier(),
+         ActionParameterBindingVerifier(b"a" * 32, key_id="test-action-commitment"),
+         secret_root=b"s" * 32,
+         secret_key_id="test-local-auth-secret",
+         binding_root=_BINDING_ROOT,
+         binding_key_id=_BINDING_KEY_ID,
+     )
+ 
+ 
+@@ -682,32 +737,107 @@ async def test_subject_revocation_closes_webauthn_credentials_challenges_and_pro
+     grant_id = _uuid(9691)
+     binding = _credential_binding(
+         principal,
+         idempotency_key=_uuid(9692),
+         action_name="credential.passkey.revoke",
+         resource_id=_uuid(9403),
+     )
+     _seed_admin_session_and_grant(
+         migrated_database.engine,
+         principal,
+         binding,
+         grant_id=grant_id,
+     )
+     challenge_id = _uuid(9693)
+     login_challenge_id = _uuid(9694)
++    local_credential_id = _uuid(9695)
++    open_challenge_id = _uuid(9696)
++    session_id = _uuid(9697)
++    device_id = _uuid(9698)
+     token_sha256 = b"t" * 32
+     with migrated_database.engine.begin() as connection:
++        connection.exec_driver_sql(
++            "UPDATE subjects SET encrypted_display_label=? WHERE id=?",
++            (b"service-passkey-owner".ljust(28, b"."), str(subject_id)),
++        )
++        connection.exec_driver_sql(
++            "INSERT INTO devices "
++            "(id,household_id,kind,certificate_fingerprint,signing_public_key,"
++            "signing_key_id,last_sequence,paired_at,revoked_at) "
++            "VALUES (?,?,?,?,?,?,0,?,NULL)",
++            (
++                str(device_id),
++                str(household_id),
++                "reachy-mini",
++                "passkey-revocation-device",
++                b"p" * 32,
++                "passkey-revocation-signing-v1",
++                utc_storage(_NOW),
++            ),
++        )
++        connection.exec_driver_sql(
++            "INSERT INTO sessions "
++            "(id,household_id,device_id,state,speaker_subject_id,opened_at,"
++            "last_activity_at,closed_at) VALUES (?,?,?,?,?,?,?,NULL)",
++            (
++                str(session_id),
++                str(household_id),
++                str(device_id),
++                "active",
++                str(subject_id),
++                utc_storage(_NOW),
++                utc_storage(_NOW),
++            ),
++        )
++        connection.exec_driver_sql(
++            "INSERT INTO auth_credentials "
++            "(id,household_id,subject_id,factor,capability,verifier_key_id,verifier_scheme,"
++            "verifier_salt,verifier_hmac,active,authority_generation,version,created_at,"
++            "revoked_at,failed_attempts,throttle_until,last_failed_at) "
++            "VALUES (?,?,?,?,?,?,?,?,?,1,1,1,?,NULL,0,NULL,NULL)",
++            (
++                str(local_credential_id),
++                str(household_id),
++                str(subject_id),
++                "passkey",
++                "owner_admin",
++                "passkey-revocation-auth-v1",
++                "hmac-sha256",
++                b"",
++                b"a" * 32,
++                utc_storage(_NOW),
++            ),
++        )
++        connection.exec_driver_sql(
++            "INSERT INTO authentication_challenges "
++            "(id,household_id,subject_id,credential_id,binding_json,binding_hmac_key_id,"
++            "binding_hmac,requested_assurance,factor,state,issued_at,expires_at,verified_at) "
++            "VALUES (?,?,?,?,?,?,?,?,?,'open',?,?,NULL)",
++            (
++                str(open_challenge_id),
++                str(household_id),
++                str(subject_id),
++                str(local_credential_id),
++                canonical_bytes(binding),
++                _BINDING_KEY_ID,
++                _binding_hmac(binding),
++                "passkey_verified",
++                "passkey",
++                utc_storage(_NOW),
++                utc_storage(_NOW + timedelta(seconds=120)),
++            ),
++        )
+         connection.exec_driver_sql(
+             "INSERT INTO webauthn_challenges "
+             "(id,purpose,challenge_bytes,challenge_sha256,public_key_options_json,"
+             "binding_json,binding_hmac_key_id,binding_hmac,snapshot_hmac_key_id,snapshot_hmac,"
+             "household_id,subject_id,"
+             "credential_id,prepared_mutation_id,auth_grant_id,admin_session_id,"
+             "idempotency_key,access_mode,rp_id,origin,capability,owner_generation,"
+             "profile_version,session_version,issued_at,expires_at,consumed_at) "
+             "VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,NULL,?,?,?,?,?,?,?,?,?,?,?,?,NULL)",
+             (
+                 str(challenge_id),
+                 "registration",
+                 b"h" * 32,
+                 hashlib.sha256(b"h" * 32).digest(),
+                 b"{}",
+@@ -770,37 +900,116 @@ async def test_subject_revocation_closes_webauthn_credentials_challenges_and_pro
+         connection.exec_driver_sql(
+             "INSERT INTO loopback_session_proofs "
+             "(token_sha256,admin_session_id,proof_public_key_p256_jwk_json,"
+             "current_nonce_sha256,issued_at,nonce_issued_at,revoked_at) "
+             "VALUES (?,?,?,?,?,?,NULL)",
+             (
+                 token_sha256,
+                 str(principal.admin_session_id),
+                 b'{"crv":"P-256","kty":"EC","x":"x","y":"y"}',
+                 b"n" * 32,
+                 utc_storage(_NOW),
+                 utc_storage(_NOW),
+             ),
+         )
+ 
+-    factory = AsyncUnitOfWorkFactory(
+-        migrated_database.engine,
+-        owner_auth_repository_facades(),
++    keys = task1_test_identity_keys()
++    clock = _Clock()
++    factory = build_task1_sqlcipher_uow_factory(migrated_database.engine, clock, keys)
++    identity = build_task1_identity_container(
++        factory, clock, keys, action_authorities_installed=True
+     )
+     try:
++        runtime = build_sqlcipher_action_memory_runtime(
++            factory,
++            clock,
++            keys,
++            identity_services=identity.identity_services,
++            budget_evidence=BudgetEvidenceService(bytes(range(32)), "budget-evidence-v1", clock),
++        )
++        harness = SimpleNamespace(
++            engine=migrated_database.engine,
++            factory=factory,
++            runtime=runtime,
++            clock=clock,
++            household=household_id,
++            actor=subject_id,
++            session=session_id,
++        )
++        draft = approval_support._action(harness, "budget")
++        context = approval_support._context_for(harness)
++        await approval_support._attach(harness, draft, context)
++        staged = await runtime.action_proposals.stage(draft, context)
++        request_data = await approval_support._sealed(harness, "action", staged.proposal_id)
++        request = approval_support._open(request_data)
++        assert request.actor_authority_generation == 1
++        handler = ActionAuthoritySubjectRevocationHandler(closures=_action_closure_writer())
++        with migrated_database.engine.connect() as connection:
++            baseline = _revocation_state(connection)
++
+         async with factory() as uow:
+-            await ActionAuthoritySubjectRevocationHandler().revoke_in_uow(
++            try:
++
++                def remove_selected_request(tx: Any) -> None:
++                    tx.exec_driver_sql(
++                        "DELETE FROM action_approval_request_evidence WHERE request_id=?",
++                        (str(staged.proposal_id),),
++                    )
++
++                await uow.run_sync(remove_selected_request)
++                damaged = await uow.run_sync(_revocation_state)
++                with pytest.raises(ValueError, match="invalid approval request storage"):
++                    await handler.revoke_in_uow(
++                        cast(Any, uow),
++                        household_id=household_id,
++                        subject_id=subject_id,
++                        through_generation=1,
++                        reason="owner_replaced",
++                        now=_NOW,
++                    )
++                revoked_before_rollback = await uow.run_sync(_revocation_state)
++                for table in (
++                    "webauthn_credentials",
++                    "webauthn_challenges",
++                    "loopback_session_proofs",
++                    "auth_credentials",
++                    "authentication_challenges",
++                    "authentication_grants",
++                    "admin_sessions",
++                ):
++                    assert revoked_before_rollback[table] != damaged[table]
++                assert (
++                    revoked_before_rollback["webauthn_session_authorities"]
++                    == damaged["webauthn_session_authorities"]
++                )
++                assert revoked_before_rollback["action_proposals"] == damaged["action_proposals"]
++                assert (
++                    revoked_before_rollback["action_approval_request_evidence"]
++                    == damaged["action_approval_request_evidence"]
++                )
++                assert (
++                    revoked_before_rollback["action_approval_event_evidence"]
++                    == damaged["action_approval_event_evidence"]
++                )
++            finally:
++                await uow.rollback()
++
++        with migrated_database.engine.connect() as connection:
++            assert _revocation_state(connection) == baseline
++
++        async with factory() as uow:
++            await handler.revoke_in_uow(
+                 cast(Any, uow),
+                 household_id=household_id,
+                 subject_id=subject_id,
+                 through_generation=1,
+                 reason="owner_replaced",
+                 now=_NOW,
+             )
+             await uow.commit()
+     finally:
+         await factory.aclose()
+ 
+     with migrated_database.engine.connect() as connection:
+         credential = connection.exec_driver_sql(
+             "SELECT credential_version,revoked_at FROM webauthn_credentials WHERE id=?",
+             (str(_uuid(9403)),),
+@@ -809,36 +1018,62 @@ async def test_subject_revocation_closes_webauthn_credentials_challenges_and_pro
+             "SELECT consumed_at FROM webauthn_challenges WHERE id=?",
+             (str(challenge_id),),
+         ).one()
+         login_challenge = connection.exec_driver_sql(
+             "SELECT consumed_at FROM webauthn_challenges WHERE id=?",
+             (str(login_challenge_id),),
+         ).one()
+         session = connection.exec_driver_sql(
+             "SELECT session_version,revoked_at FROM admin_sessions WHERE id=?",
+             (str(principal.admin_session_id),),
+         ).one()
+         proof = connection.exec_driver_sql(
+             "SELECT revoked_at FROM loopback_session_proofs WHERE token_sha256=?",
+             (token_sha256,),
+         ).one()
++        local_credential = connection.exec_driver_sql(
++            "SELECT active,revoked_at FROM auth_credentials WHERE id=?",
++            (str(local_credential_id),),
++        ).one()
++        open_challenge = connection.exec_driver_sql(
++            "SELECT state,verified_at FROM authentication_challenges WHERE id=?",
++            (str(open_challenge_id),),
++        ).one()
++        grant = connection.exec_driver_sql(
++            "SELECT consumed_at FROM authentication_grants WHERE id=?",
++            (str(grant_id),),
++        ).one()
++        action = connection.exec_driver_sql(
++            "SELECT status FROM action_proposals WHERE id=?",
++            (str(staged.proposal_id),),
++        ).one()
++        closure_count = connection.exec_driver_sql(
++            "SELECT count(*) FROM action_approval_event_evidence "
++            "WHERE request_id=? AND record_kind='closure'",
++            (str(staged.proposal_id),),
++        ).scalar_one()
+ 
+     assert tuple(credential) == (2, utc_storage(_NOW))
+     assert challenge[0] == utc_storage(_NOW)
+     assert login_challenge[0] == utc_storage(_NOW)
+     assert tuple(session) == (2, utc_storage(_NOW))
+     assert proof[0] == utc_storage(_NOW)
++    assert tuple(local_credential) == (0, utc_storage(_NOW))
++    assert tuple(open_challenge) == ("expired", utc_storage(_NOW))
++    assert grant[0] == utc_storage(_NOW)
++    assert action[0] == "pending"
++    assert closure_count == 1
+ 
+ 
+ def _insert_extra_passkeys(
+     engine: sa.Engine,
+     private_key: ec.EllipticCurvePrivateKey,
+     *,
+     household_id: UUID,
+     subject_id: UUID,
+     count: int,
+     start: int,
+ ) -> None:
+     public_key_cose = _cose_p256_public_key(private_key)
+     now_text = utc_storage(_NOW)
+     with engine.begin() as connection:
+         for index in range(count):
+
+diff --git a/tests/integration/storage/test_action_approval_revocation_history.py b/tests/integration/storage/test_action_approval_revocation_history.py
+new file mode 100644
+index 0000000..5190570
+--- /dev/null
++++ b/tests/integration/storage/test_action_approval_revocation_history.py
+@@ -0,0 +1,435 @@
++"""Runtime closure-adapter and production-composition witnesses.
++
++These use actual request staging, event storage, and the production identity builder.
++The passkey fixture separately proves atomic authority-revocation rollback.
++"""
++
++from __future__ import annotations
++
++from datetime import UTC, datetime, timedelta, timezone
++from types import SimpleNamespace
++from uuid import UUID, uuid4
++
++import pytest
++from tuntun_core.adapters.sqlcipher.approval_action_history import SqlActionApprovalClosureWriter
++from tuntun_core.adapters.sqlcipher.approval_evidence import ApprovalEvidenceRepository
++from tuntun_core.services.actions.approval_evidence import (
++    ApprovalDecisionEvidence,
++    CommitmentValue,
++    SealedApprovalEvidence,
++)
++from tuntun_core.services.storage_time import utc_storage
++
++from tests.integration.actions.test_external_execution import _seed_owner_authority
++from tests.integration.data_lifecycle.test_export_delete import _insert_lifecycle_subject
++from tests.integration.storage import test_owner_approval_evidence_producers as support
++from tests.integration.storage.test_owner_approval_evidence_producers import (
++    head_sqlcipher_engine as head_sqlcipher_engine,
++)
++from tests.integration.storage.test_owner_approval_evidence_producers import (
++    production as production,
++)
++
++pytestmark = pytest.mark.asyncio
++
++
++class _NoSqlTx:
++    def exec_driver_sql(self, *_args, **_kwargs):
++        raise AssertionError("invalid input reached SQL")
++
++
++def _writer():
++    commitments = support._signer()
++    return SqlActionApprovalClosureWriter(
++        evidence=ApprovalEvidenceRepository(commitments=commitments), commitments=commitments
++    )
++
++
++@pytest.mark.parametrize(
++    ("overrides", "error"),
++    [
++        ({"household_id": str(uuid4())}, TypeError),
++        ({"actor_subject_id": str(uuid4())}, TypeError),
++        ({"through_generation": True}, TypeError),
++        ({"through_generation": 1.0}, TypeError),
++        ({"through_generation": 0}, ValueError),
++        ({"closed_at": "2026-09-22T00:00:00Z"}, TypeError),
++        ({"closed_at": datetime(2026, 9, 22)}, ValueError),
++        (
++            {"closed_at": datetime(2026, 9, 22, tzinfo=timezone(timedelta(hours=1)))},
++            ValueError,
++        ),
++    ],
++)
++async def test_invalid_selector_inputs_are_rejected_before_sql(overrides, error):
++    values = {
++        "household_id": uuid4(),
++        "actor_subject_id": uuid4(),
++        "through_generation": 1,
++        "closed_at": datetime(2026, 9, 22, tzinfo=UTC),
++    }
++    values.update(overrides)
++    with pytest.raises(error):
++        _writer().close_pending_actor_requests_in_tx(_NoSqlTx(), **values)
++
++
++async def _stage(h, *, generation=None, actorless=False):
++    if generation is not None:
++        async with h.factory() as uow:
++            changed = await uow.run_sync(
++                lambda tx: (
++                    tx.exec_driver_sql(
++                        "UPDATE subjects SET authority_generation=? WHERE id=?",
++                        (generation, str(h.actor)),
++                    ).rowcount
++                )
++            )
++            assert changed == 1
++            await uow.commit()
++    context = support._context_for(h, actorless=actorless)
++    draft = support._action(h, "sensitive_change" if actorless else "budget")
++    await support._attach(h, draft, context)
++    staged = await h.runtime.action_proposals.stage(draft, context)
++    sealed = await support._sealed(h, "action", draft.proposal_id)
++    request = support._open(sealed)
++    assert request.key.request_id == staged.proposal_id
++    if generation is not None:
++        assert request.actor_authority_generation == generation
++    return staged, request, sealed
++
++
++def _snapshot(tx):
++    return (
++        tuple(
++            tuple(row)
++            for row in tx.exec_driver_sql(
++                "SELECT id,household_id,subject_id,subject_authority_generation,status,"
++                "execution_receipt_id,approval_evidence_format,policy_version "
++                "FROM action_proposals ORDER BY id"
++            )
++        ),
++        tuple(
++            tuple(row)
++            for row in tx.exec_driver_sql(
++                "SELECT request_id,request_version,payload,key_id,mac "
++                "FROM action_approval_request_evidence ORDER BY request_id"
++            )
++        ),
++        tuple(
++            tuple(row)
++            for row in tx.exec_driver_sql(
++                "SELECT request_id,request_version,record_kind,payload,key_id,mac "
++                "FROM action_approval_event_evidence ORDER BY request_id,record_kind"
++            )
++        ),
++    )
++
++
++def _stored(h):
++    with h.engine.connect() as tx:
++        return _snapshot(tx)
++
++
++def _opened_events(rows):
++    result = {}
++    signer = support._signer()
++    for request_id, version, kind, payload, key_id, mac in rows:
++        envelope = SealedApprovalEvidence(payload, CommitmentValue("HMAC-SHA-256", key_id, mac))
++        value = (
++            signer.open_decision(envelope) if kind == "decision" else signer.open_closure(envelope)
++        )
++        assert value.key.request_id == UUID(request_id) and value.key.version == version
++        result[(UUID(request_id), kind)] = value
++    return result
++
++
++async def _close(h, uow, *, threshold=7, at=None):
++    closed_at = h.clock.now() + timedelta(seconds=2) if at is None else at
++    await uow.run_sync(
++        lambda tx: _writer().close_pending_actor_requests_in_tx(
++            tx,
++            household_id=h.household,
++            actor_subject_id=h.actor,
++            through_generation=threshold,
++            closed_at=closed_at,
++        )
++    )
++
++
++async def test_exact_scope_generation_and_status_selection_without_backfill(production):
++    h = production
++    older = await _stage(h, generation=6)
++    equal = await _stage(h, generation=7)
++    legacy = await _stage(h)
++    expired = await _stage(h)
++    executed = await _stage(h)
++    newer = await _stage(h, generation=8)
++    actorless = await _stage(h, actorless=True)
++    other_actor = uuid4()
++    with h.engine.begin() as tx:
++        _insert_lifecycle_subject(
++            tx, household_id=h.household, subject_id=other_actor, authority_generation=7
++        )
++    peer = SimpleNamespace(**(vars(h) | {"actor": other_actor}))
++    peer_request = await _stage(peer)
++    household, actor, session = _seed_owner_authority(h.engine)
++    elsewhere = SimpleNamespace(
++        **(vars(h) | {"household": household, "actor": actor, "session": session})
++    )
++    other_household = await _stage(elsewhere)
++    excluded = (legacy, expired, executed, newer, actorless, peer_request, other_household)
++    baseline = _stored(h)
++    async with h.factory() as uow:
++        try:
++
++            def configure(tx):
++                tx.exec_driver_sql(
++                    "DELETE FROM action_approval_request_evidence WHERE request_id=?",
++                    (str(legacy[0].proposal_id),),
++                )
++                tx.exec_driver_sql(
++                    "UPDATE action_proposals SET approval_evidence_format=0 WHERE id=?",
++                    (str(legacy[0].proposal_id),),
++                )
++                tx.exec_driver_sql(
++                    "UPDATE action_proposals SET status='expired' WHERE id=?",
++                    (str(expired[0].proposal_id),),
++                )
++
++            await uow.run_sync(configure)
++            # Exact real receipt storage/transition; not a provider execution claim.
++            receipt = h.runtime.action_receipts.executed(
++                executed[0].validated, provider_name="test"
++            )
++            await uow.action_receipts.add_or_get_exact(receipt)
++            await uow.action_proposals.mark_executed(executed[0].proposal_id, receipt.receipt_id)
++            before = await uow.run_sync(_snapshot)
++            await _close(h, uow)
++            after = await uow.run_sync(_snapshot)
++            assert after[:2] == before[:2]  # source/status and all request bytes unchanged
++            events = _opened_events(after[2])
++            assert set(events) == {(item[0].proposal_id, "closure") for item in (older, equal)}
++            for item in (older, equal):
++                closure = events[(item[0].proposal_id, "closure")]
++                assert closure.cause == "subject_revoked" and closure.actor_subject_id is None
++                assert closure.closed_at == h.clock.now() + timedelta(seconds=2)
++                assert (
++                    closure.request_commitment == support._signer().seal_request(item[1]).commitment
++                )
++            assert all((item[0].proposal_id, "closure") not in events for item in excluded)
++            assert {row[0]: row[4] for row in after[0]}[str(equal[0].proposal_id)] == "pending"
++            # Closure is historical metadata, never a current-generation admission bypass.
++            with pytest.raises(PermissionError, match="current_subject_authority_required"):
++                await h.runtime.action_proposals.require_pending_current_in_uow(
++                    uow, equal[0].proposal_id, equal[0].validated.binding
++                )
++        finally:
++            await uow.rollback()
++    assert _stored(h) == baseline
++
++
++async def test_production_identity_builder_injects_matching_action_closure_keys(production):
++    h = production
++    staged, request, _ = await _stage(h)
++    credential_id = uuid4()
++    with h.engine.begin() as tx:
++        tx.exec_driver_sql(
++            "INSERT INTO auth_credentials "
++            "(id,household_id,subject_id,factor,capability,verifier_key_id,verifier_scheme,"
++            "verifier_salt,verifier_hmac,active,authority_generation,version,created_at,"
++            "revoked_at,failed_attempts,throttle_until,last_failed_at) "
++            "VALUES (?,?,?,?,?,?,?,?,?,1,?,1,?,NULL,0,NULL,NULL)",
++            (
++                str(credential_id),
++                str(h.household),
++                str(h.actor),
++                "passkey",
++                "owner_admin",
++                "closure-builder-auth-v1",
++                "hmac-sha256",
++                b"",
++                b"v" * 32,
++                request.actor_authority_generation,
++                utc_storage(h.clock.now()),
++            ),
++        )
++    baseline_evidence = _stored(h)
++    with h.engine.connect() as tx:
++        baseline_auth = tuple(
++            tx.exec_driver_sql(
++                "SELECT active,revoked_at FROM auth_credentials WHERE id=?",
++                (str(credential_id),),
++            ).one()
++        )
++    handler = h.identity.transactional_subject_revocation_handlers["action_authorities"]
++
++    async with h.factory() as uow:
++        try:
++            await handler.revoke_in_uow(
++                uow,
++                household_id=h.household,
++                subject_id=h.actor,
++                through_generation=request.actor_authority_generation,
++                reason="owner_replaced",
++                now=h.clock.now(),
++            )
++            after_evidence = await uow.run_sync(_snapshot)
++            auth_after = await uow.run_sync(
++                lambda tx: tuple(
++                    tx.exec_driver_sql(
++                        "SELECT active,revoked_at FROM auth_credentials WHERE id=?",
++                        (str(credential_id),),
++                    ).one()
++                )
++            )
++            closure = _opened_events(after_evidence[2])[(staged.proposal_id, "closure")]
++            assert closure.key == request.key
++            assert closure.request_commitment == support._signer().seal_request(request).commitment
++            assert closure.closed_at == h.clock.now()
++            assert auth_after == (0, utc_storage(h.clock.now()))
++        finally:
++            await uow.rollback()
++
++    assert _stored(h) == baseline_evidence
++    with h.engine.connect() as tx:
++        assert (
++            tuple(
++                tx.exec_driver_sql(
++                    "SELECT active,revoked_at FROM auth_credentials WHERE id=?",
++                    (str(credential_id),),
++                ).one()
++            )
++            == baseline_auth
++        )
++
++
++@pytest.mark.parametrize("threshold", [2**63, 2**80])
++async def test_threshold_above_sqlite_integer_max_preserves_positive_integer_domain(
++    production, threshold
++):
++    h = production
++    staged, request, _ = await _stage(h, generation=2**63 - 1)
++    baseline = _stored(h)
++    async with h.factory() as uow:
++        try:
++            await _close(h, uow, threshold=threshold)
++            after = await uow.run_sync(_snapshot)
++            assert after[:2] == baseline[:2]
++            (closure,) = _opened_events(after[2]).values()
++            assert closure.key == request.key
++            assert closure.request_commitment == support._signer().seal_request(request).commitment
++            assert closure.key.request_id == staged.proposal_id
++        finally:
++            await uow.rollback()
++    assert _stored(h) == baseline
++
++
++@pytest.mark.parametrize(
++    "damage", ["missing", "bad_mac", "crosslink", "source_drift", "generation_drift"]
++)
++async def test_selected_format_one_integrity_failure_rolls_back_all_closures(production, damage):
++    h = production
++    good = await _stage(h)
++    bad = await _stage(h)
++    baseline = _stored(h)
++    async with h.factory() as uow:
++        try:
++
++            def corrupt(tx):
++                if damage == "generation_drift":
++                    tx.exec_driver_sql(
++                        "UPDATE action_proposals SET subject_authority_generation=6 WHERE id=?",
++                        (str(bad[0].proposal_id),),
++                    )
++                    return
++                if damage == "source_drift":
++                    tx.exec_driver_sql(
++                        "UPDATE action_proposals SET policy_version='different-policy' WHERE id=?",
++                        (str(bad[0].proposal_id),),
++                    )
++                    return
++                tx.exec_driver_sql(
++                    "DELETE FROM action_approval_request_evidence WHERE request_id=?",
++                    (str(bad[0].proposal_id),),
++                )
++                if damage == "missing":
++                    return
++                payload, key_id, mac = good[2] if damage == "crosslink" else bad[2]
++                if damage == "bad_mac":
++                    mac = ("A" if mac[0] != "A" else "B") + mac[1:]
++                tx.exec_driver_sql(
++                    "INSERT INTO action_approval_request_evidence "
++                    "(request_id,request_version,payload,key_id,mac) VALUES (?,1,?,?,?)",
++                    (str(bad[0].proposal_id), payload, key_id, mac),
++                )
++
++            await uow.run_sync(corrupt)
++            damaged = await uow.run_sync(_snapshot)
++            assert damaged != baseline
++            with pytest.raises((TypeError, ValueError, PermissionError)):
++                await _close(h, uow)
++            # No assumption about unspecified SQL row order or number of partial inserts.
++            assert (await uow.run_sync(_snapshot))[:2] == damaged[:2]
++        finally:
++            await uow.rollback()
++    assert _stored(h) == baseline
++
++
++async def test_elapsed_but_still_pending_request_is_not_silently_excluded(production):
++    h = production
++    staged, request, _ = await _stage(h)
++    baseline = _stored(h)
++    closed_at = request.expires_at + timedelta(seconds=1)
++    async with h.factory() as uow:
++        try:
++            await _close(h, uow, at=closed_at)
++            after = await uow.run_sync(_snapshot)
++            assert after[:2] == baseline[:2]
++            assert after[0][0][4] == "pending"
++            closure = _opened_events(after[2])[(staged.proposal_id, "closure")]
++            assert closure.closed_at == closed_at
++        finally:
++            await uow.rollback()
++    assert _stored(h) == baseline
++
++
++async def test_existing_first_decision_and_first_closure_are_byte_preserved(production):
++    h = production
++    staged, request, sealed = await _stage(h)
++    commitments = support._signer()
++    repository = ApprovalEvidenceRepository(commitments=commitments)
++    # A real stored immutable event fixture, not a real-grant/provider acceptance witness.
++    decision = ApprovalDecisionEvidence(
++        key=request.key,
++        household_id=request.household_id,
++        request_commitment=commitments.seal_request(request).commitment,
++        decision="approved",
++        cause="accepted_action",
++        actor_subject_id=request.actor_subject_id,
++        reviewed_at=request.created_at + timedelta(seconds=1),
++        grant_consumed_at=request.created_at + timedelta(seconds=1),
++        grant_id=uuid4(),
++        decision_action_id=staged.proposal_id,
++        claim_id=uuid4(),
++        receipt_id=None,
++        enrollment_id=None,
++    )
++    async with h.factory() as uow:
++        await repository.put_decision_in_uow(uow, decision)
++        await uow.commit()
++    baseline = _stored(h)
++    async with h.factory() as uow:
++        try:
++            await _close(h, uow)
++            first = await uow.run_sync(_snapshot)
++            assert next(row for row in first[2] if row[2] == "decision") == baseline[2][0]
++            opened = _opened_events(first[2])
++            assert opened[(staged.proposal_id, "decision")] == decision
++            await _close(h, uow, at=h.clock.now() + timedelta(seconds=4))
++            assert await uow.run_sync(_snapshot) == first
++            assert first[:2] == baseline[:2]
++            assert first[0][0][4] == "pending"
++            assert await repository.load_request_data_in_uow(uow, request.key) == sealed
++        finally:
++            await uow.rollback()
++    assert _stored(h) == baseline
+
+diff --git a/.superpowers/sdd/owner-approval-action-event-task4-before/tests/integration/storage/test_owner_approval_evidence_producers.py b/tests/integration/storage/test_owner_approval_evidence_producers.py
+index 17e9f01..6c72a75 100644
+--- a/.superpowers/sdd/owner-approval-action-event-task4-before/tests/integration/storage/test_owner_approval_evidence_producers.py
++++ b/tests/integration/storage/test_owner_approval_evidence_producers.py
+@@ -79,30 +79,31 @@ async def production(head_sqlcipher_engine):
+     factory = build_task1_sqlcipher_uow_factory(engine, clock, keys)
+     try:
+         identity = build_task1_identity_container(
+             factory, clock, keys, action_authorities_installed=True
+         )
+         runtime = build_sqlcipher_action_memory_runtime(
+             factory,
+             clock,
+             keys,
+             identity_services=identity.identity_services,
+             budget_evidence=BudgetEvidenceService(bytes(range(32)), "budget-evidence-v1", clock),
+         )
+         yield SimpleNamespace(
+             engine=engine,
+             factory=factory,
++            identity=identity,
+             runtime=runtime,
+             clock=clock,
+             household=household,
+             actor=actor,
+             session=session,
+         )
+     finally:
+         await factory.aclose()
+ 
+ 
+ def _signer():
+     return ApprovalEvidenceCommitments(
+         PrivateCommitmentService(task1_test_identity_keys().action_parameters)
+     )

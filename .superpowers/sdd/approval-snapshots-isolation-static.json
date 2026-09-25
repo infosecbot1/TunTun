@@ -1,0 +1,42 @@
+{
+  "initial_ast": {
+    "cmd": "PYTHONDONTWRITEBYTECODE=1 .venv/bin/python -B '/private/tmp/tuntun-snapshot-isolation.NUh9or/verify.py'",
+    "result": {
+      "chunk_id": "3d9ee0",
+      "wall_time_seconds": 0.385479541,
+      "exit_code": 1,
+      "original_token_count": 47,
+      "output": "Traceback (most recent call last):\n  File \"/private/tmp/tuntun-snapshot-isolation.NUh9or/verify.py\", line 55, in <module>\n    assert len(reads)==2\n           ^^^^^^^^^^^^^\nAssertionError\n"
+    }
+  },
+  "ast": {
+    "cmd": "PYTHONDONTWRITEBYTECODE=1 .venv/bin/python -B '/private/tmp/tuntun-snapshot-isolation.NUh9or/verify.py'",
+    "result": {
+      "chunk_id": "5ba4e1",
+      "wall_time_seconds": 0.190234959,
+      "exit_code": 0,
+      "original_token_count": 88,
+      "output": "{\"seed_uuid_order_exact\": true, \"seed_sql_statements_exact_after_declared_normalization\": 5, \"original_isolation_body_exact_except_owned_seed\": true, \"original_failed_write_try_finally_exact\": true, \"detached_full_byte_readbacks\": 2, \"unchanged_top_level_nodes\": 61, \"target_sha256\": \"a3529c1a805e9f6c274146a2a2e27f46dc627dc65e4725a0783c4adddc4c43c6\"}\n"
+    }
+  },
+  "ruff": {
+    "cmd": "PYTHONDONTWRITEBYTECODE=1 .venv/bin/ruff check --no-cache tests/integration/storage/test_owner_approval_snapshots.py",
+    "result": {
+      "chunk_id": "8d3410",
+      "wall_time_seconds": 0.179425458,
+      "exit_code": 0,
+      "original_token_count": 5,
+      "output": "All checks passed!\n"
+    }
+  },
+  "format": {
+    "cmd": "PYTHONDONTWRITEBYTECODE=1 .venv/bin/ruff format --check --no-cache tests/integration/storage/test_owner_approval_snapshots.py",
+    "result": {
+      "chunk_id": "6ed289",
+      "wall_time_seconds": 0.121926334,
+      "exit_code": 0,
+      "original_token_count": 7,
+      "output": "1 file already formatted\n"
+    }
+  }
+}

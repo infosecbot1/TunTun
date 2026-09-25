@@ -1,0 +1,159 @@
+{
+  "scope": "Fresh-Mac ROOT verification; v1 then final I1-corrected frozen delta. Final53 selected cases; no whole-project claim.",
+  "events": [
+    {
+      "name": "frozen_hashes",
+      "command": "shasum -a 256 apps/core/src/tuntun_core/services/data_lifecycle/recovery.py apps/core/src/tuntun_core/cli/commands/recovery.py apps/core/src/tuntun_core/bootstrap/container.py tests/integration/data_lifecycle/test_fresh_mac_restore.py tests/unit/test_cli.py tests/integration/identity/test_production_container_wiring.py apps/core/src/tuntun_core/adapters/sqlcipher/fresh_mac_restore.py tests/integration/data_lifecycle/test_fresh_mac_restore_continuity.py",
+      "result": {
+        "chunk_id": "6c5e1f",
+        "wall_time_seconds": 0.324451708,
+        "exit_code": 0,
+        "original_token_count": 243,
+        "output": "6b9f1ab13a0fe36d37dec4bc973952eed65e251638a8a3eed80c4d7cdff38369  apps/core/src/tuntun_core/services/data_lifecycle/recovery.py\n55992b767a2b7167eaa289396b9692e0fc5c6b54ef2c5e626d0e90639c4f1d01  apps/core/src/tuntun_core/cli/commands/recovery.py\n9ffd291ea5fd12d8e080a1da25f8af332dcd5b947ee0e593132f50fd8031b936  apps/core/src/tuntun_core/bootstrap/container.py\n1d576021a6fd606405c86889a40d314bca5a2a1a03f18e71309e48b51a18ee21  tests/integration/data_lifecycle/test_fresh_mac_restore.py\n7ac40a12612557bc628a11b6f08fe2c8c753847c4ebbdb83a8b43054181c690d  tests/unit/test_cli.py\n3e8636a84daaadc9a68b6b553f2bafdecb85d659e32867d6093ca3fdb64fb817  tests/integration/identity/test_production_container_wiring.py\n901a39cd0115b66a9680a9959529a9c8efb2fcb00d3c65b966389e17ca15f849  apps/core/src/tuntun_core/adapters/sqlcipher/fresh_mac_restore.py\n55098255887f70e30610f11f3e9f6960173a7f901312070c35d153667c0cfe7f  tests/integration/data_lifecycle/test_fresh_mac_restore_continuity.py\n"
+      }
+    },
+    {
+      "name": "new_and_crash_28",
+      "command": "bounded() {\n .venv/bin/python -c '\nimport os, signal, subprocess, sys\ndef interrupted(signum, frame):\n    raise KeyboardInterrupt\nsignal.signal(signal.SIGTERM, interrupted)\nchild = subprocess.Popen(sys.argv[1:], start_new_session=True, env=dict(os.environ, TMPDIR=\"/private/tmp\"))\ntry:\n    result = child.wait(timeout=180)\nexcept BaseException:\n    try:\n        os.killpg(child.pid, signal.SIGKILL)\n    except ProcessLookupError:\n        pass\n    child.wait(timeout=10)\n    raise\nraise SystemExit(result)\n' \"$@\"\n}\nbounded .venv/bin/python -m pytest -q -p no:cacheprovider tests/integration/data_lifecycle/test_fresh_mac_restore_continuity.py tests/integration/data_lifecycle/test_fresh_mac_restore.py::test_production_adapters_restore_fresh_mac_and_reopen_db_audit_records tests/integration/data_lifecycle/test_fresh_mac_restore.py::test_keychain_restore_switcher_reopens_after_process_crash_at_journal_phase tests/integration/data_lifecycle/test_fresh_mac_restore.py::test_restore_rollback_cleans_database_published_before_confirm_journal tests/integration/data_lifecycle/test_fresh_mac_restore.py::test_keychain_restore_switcher_recovers_crash_after_staging_unlink_before_journal_delete --tb=short",
+      "result": {
+        "chunk_id": "abc68a",
+        "wall_time_seconds": 1.00170525,
+        "session_id": 40030,
+        "original_token_count": 0,
+        "output": ""
+      }
+    },
+    {
+      "name": "new_and_crash_28_completion",
+      "command": "write_stdin 40030",
+      "result": {
+        "chunk_id": "e552c5",
+        "wall_time_seconds": 0.000011833,
+        "exit_code": 0,
+        "original_token_count": 205,
+        "output": "............................                                             [100%]\n=============================== warnings summary ===============================\n.venv/lib/python3.12/site-packages/langgraph/checkpoint/base/__init__.py:17\n  /Users/smishra9/Applications/funProj/Projec_TunTun/Project_TunTun/.worktrees/live-cloud-production-composition/.venv/lib/python3.12/site-packages/langgraph/checkpoint/base/__init__.py:17: LangChainPendingDeprecationWarning: The default value of `allowed_objects` will change in a future version. Pass an explicit value (e.g., allowed_objects='messages' or allowed_objects='core') to suppress this warning.\n    from langgraph.checkpoint.serde.jsonplus import JsonPlusSerializer\n\n-- Docs: https://docs.pytest.org/en/stable/how-to/capture-warnings.html\n28 passed, 1 warning in 11.43s\n"
+      }
+    },
+    {
+      "name": "caller_replay_composition_compatibility_22",
+      "command": "bounded() {\n .venv/bin/python -c '\nimport os, signal, subprocess, sys\ndef interrupted(signum, frame):\n    raise KeyboardInterrupt\nsignal.signal(signal.SIGTERM, interrupted)\nchild = subprocess.Popen(sys.argv[1:], start_new_session=True, env=dict(os.environ, TMPDIR=\"/private/tmp\"))\ntry:\n    result = child.wait(timeout=180)\nexcept BaseException:\n    try:\n        os.killpg(child.pid, signal.SIGKILL)\n    except ProcessLookupError:\n        pass\n    child.wait(timeout=10)\n    raise\nraise SystemExit(result)\n' \"$@\"\n}\nbounded .venv/bin/python -m pytest -q -p no:cacheprovider tests/integration/data_lifecycle/test_fresh_mac_restore.py::test_restore_accepts_pin_code_and_starts_no_listener_early tests/integration/data_lifecycle/test_fresh_mac_restore.py::test_restore_accepts_restored_passkey_branch tests/integration/data_lifecycle/test_fresh_mac_restore.py::test_activate_rolls_back_temp_restore_on_atomic_import_failure tests/integration/data_lifecycle/test_fresh_mac_restore.py::test_activate_prohibited_provider_tls_receipt_rolls_back_and_records_state tests/integration/data_lifecycle/test_fresh_mac_restore.py::test_activate_rollback_failure_preserves_factor_error_and_records_incomplete tests/integration/data_lifecycle/test_fresh_mac_restore.py::test_recovery_lock_spans_empty_check_stage_and_activation tests/integration/data_lifecycle/test_fresh_mac_restore.py::test_staged_restore_abort_rolls_back_and_releases_recovery_lock tests/integration/data_lifecycle/test_fresh_mac_restore.py::test_stage_reconciles_incomplete_restore_before_empty_check tests/integration/data_lifecycle/test_fresh_mac_restore.py::test_rollback_rejects_forged_open_journal_without_deleting_foreign_state tests/integration/data_lifecycle/test_fresh_mac_restore.py::test_rollback_incomplete_restore_rejects_signed_journal_tampering_without_deleting tests/integration/data_lifecycle/test_fresh_mac_restore.py::test_rollback_incomplete_restore_rejects_secret_substitution_before_db_unlink tests/integration/data_lifecycle/test_fresh_mac_restore.py::test_rollback_incomplete_restore_replay_is_noop_after_owned_cleanup tests/unit/test_cli.py::test_production_recovery_cli_runtime_injects_process_file_lock tests/integration/identity/test_production_container_wiring.py::test_production_container_wires_fresh_restore_boundary tests/contract/test_dependency_direction.py tests/integration/data_lifecycle/test_restore_ownership_projection.py::test_managed_success_returns_only_after_sql_closure tests/integration/data_lifecycle/test_restore_ownership_projection.py::test_restore_note_failure_cannot_drop_original tests/integration/cli/test_direct_restore_continuity.py::test_storage_restore_cli_fences_projects_and_finishes_local_scope --tb=short",
+      "result": {
+        "chunk_id": "acfdb1",
+        "wall_time_seconds": 1.001438958,
+        "session_id": 87976,
+        "original_token_count": 0,
+        "output": ""
+      }
+    },
+    {
+      "name": "caller_replay_composition_compatibility_22_completion",
+      "command": "write_stdin 87976",
+      "result": {
+        "chunk_id": "329007",
+        "wall_time_seconds": 0.000007625,
+        "exit_code": 0,
+        "original_token_count": 205,
+        "output": "......................                                                   [100%]\n=============================== warnings summary ===============================\n.venv/lib/python3.12/site-packages/langgraph/checkpoint/base/__init__.py:17\n  /Users/smishra9/Applications/funProj/Projec_TunTun/Project_TunTun/.worktrees/live-cloud-production-composition/.venv/lib/python3.12/site-packages/langgraph/checkpoint/base/__init__.py:17: LangChainPendingDeprecationWarning: The default value of `allowed_objects` will change in a future version. Pass an explicit value (e.g., allowed_objects='messages' or allowed_objects='core') to suppress this warning.\n    from langgraph.checkpoint.serde.jsonplus import JsonPlusSerializer\n\n-- Docs: https://docs.pytest.org/en/stable/how-to/capture-warnings.html\n22 passed, 1 warning in 4.97s\n"
+      }
+    },
+    {
+      "name": "post_i1_frozen_hashes",
+      "command": "shasum -a 256 apps/core/src/tuntun_core/services/data_lifecycle/recovery.py apps/core/src/tuntun_core/cli/commands/recovery.py apps/core/src/tuntun_core/bootstrap/container.py tests/integration/data_lifecycle/test_fresh_mac_restore.py tests/unit/test_cli.py tests/integration/identity/test_production_container_wiring.py apps/core/src/tuntun_core/adapters/sqlcipher/fresh_mac_restore.py tests/integration/data_lifecycle/test_fresh_mac_restore_continuity.py",
+      "result": {
+        "chunk_id": "273742",
+        "wall_time_seconds": 0.194044583,
+        "exit_code": 0,
+        "original_token_count": 243,
+        "output": "c9877dfb33cdd4a7ff19e64a1afca26a911df133d11f1cc9db3bc2e7a3259afe  apps/core/src/tuntun_core/services/data_lifecycle/recovery.py\n55992b767a2b7167eaa289396b9692e0fc5c6b54ef2c5e626d0e90639c4f1d01  apps/core/src/tuntun_core/cli/commands/recovery.py\n9ffd291ea5fd12d8e080a1da25f8af332dcd5b947ee0e593132f50fd8031b936  apps/core/src/tuntun_core/bootstrap/container.py\n1d576021a6fd606405c86889a40d314bca5a2a1a03f18e71309e48b51a18ee21  tests/integration/data_lifecycle/test_fresh_mac_restore.py\n7ac40a12612557bc628a11b6f08fe2c8c753847c4ebbdb83a8b43054181c690d  tests/unit/test_cli.py\n3e8636a84daaadc9a68b6b553f2bafdecb85d659e32867d6093ca3fdb64fb817  tests/integration/identity/test_production_container_wiring.py\n901a39cd0115b66a9680a9959529a9c8efb2fcb00d3c65b966389e17ca15f849  apps/core/src/tuntun_core/adapters/sqlcipher/fresh_mac_restore.py\n63b417f4ce541e33f19cde5285c4cbeac01e9d1d6355a68e9e1896c87fe4f284  tests/integration/data_lifecycle/test_fresh_mac_restore_continuity.py\n"
+      }
+    },
+    {
+      "name": "final_new_and_crash_31",
+      "command": "bounded() {\n .venv/bin/python -c '\nimport os, signal, subprocess, sys\ndef interrupted(signum, frame):\n    raise KeyboardInterrupt\nsignal.signal(signal.SIGTERM, interrupted)\nchild = subprocess.Popen(sys.argv[1:], start_new_session=True, env=dict(os.environ, TMPDIR=\"/private/tmp\"))\ntry:\n    result = child.wait(timeout=180)\nexcept BaseException:\n    try:\n        os.killpg(child.pid, signal.SIGKILL)\n    except ProcessLookupError:\n        pass\n    child.wait(timeout=10)\n    raise\nraise SystemExit(result)\n' \"$@\"\n}\nbounded .venv/bin/python -m pytest -q -p no:cacheprovider tests/integration/data_lifecycle/test_fresh_mac_restore_continuity.py tests/integration/data_lifecycle/test_fresh_mac_restore.py::test_production_adapters_restore_fresh_mac_and_reopen_db_audit_records tests/integration/data_lifecycle/test_fresh_mac_restore.py::test_keychain_restore_switcher_reopens_after_process_crash_at_journal_phase tests/integration/data_lifecycle/test_fresh_mac_restore.py::test_restore_rollback_cleans_database_published_before_confirm_journal tests/integration/data_lifecycle/test_fresh_mac_restore.py::test_keychain_restore_switcher_recovers_crash_after_staging_unlink_before_journal_delete --tb=short",
+      "result": {
+        "chunk_id": "46357a",
+        "wall_time_seconds": 1.001344333,
+        "session_id": 36583,
+        "original_token_count": 0,
+        "output": ""
+      }
+    },
+    {
+      "name": "final_new_and_crash_31_completion",
+      "command": "write_stdin 36583",
+      "result": {
+        "chunk_id": "52f636",
+        "wall_time_seconds": 0.0000095,
+        "exit_code": 0,
+        "original_token_count": 205,
+        "output": "...............................                                          [100%]\n=============================== warnings summary ===============================\n.venv/lib/python3.12/site-packages/langgraph/checkpoint/base/__init__.py:17\n  /Users/smishra9/Applications/funProj/Projec_TunTun/Project_TunTun/.worktrees/live-cloud-production-composition/.venv/lib/python3.12/site-packages/langgraph/checkpoint/base/__init__.py:17: LangChainPendingDeprecationWarning: The default value of `allowed_objects` will change in a future version. Pass an explicit value (e.g., allowed_objects='messages' or allowed_objects='core') to suppress this warning.\n    from langgraph.checkpoint.serde.jsonplus import JsonPlusSerializer\n\n-- Docs: https://docs.pytest.org/en/stable/how-to/capture-warnings.html\n31 passed, 1 warning in 10.19s\n"
+      }
+    },
+    {
+      "name": "final_caller_replay_composition_compatibility_22",
+      "command": "bounded() {\n .venv/bin/python -c '\nimport os, signal, subprocess, sys\ndef interrupted(signum, frame):\n    raise KeyboardInterrupt\nsignal.signal(signal.SIGTERM, interrupted)\nchild = subprocess.Popen(sys.argv[1:], start_new_session=True, env=dict(os.environ, TMPDIR=\"/private/tmp\"))\ntry:\n    result = child.wait(timeout=180)\nexcept BaseException:\n    try:\n        os.killpg(child.pid, signal.SIGKILL)\n    except ProcessLookupError:\n        pass\n    child.wait(timeout=10)\n    raise\nraise SystemExit(result)\n' \"$@\"\n}\nbounded .venv/bin/python -m pytest -q -p no:cacheprovider tests/integration/data_lifecycle/test_fresh_mac_restore.py::test_restore_accepts_pin_code_and_starts_no_listener_early tests/integration/data_lifecycle/test_fresh_mac_restore.py::test_restore_accepts_restored_passkey_branch tests/integration/data_lifecycle/test_fresh_mac_restore.py::test_activate_rolls_back_temp_restore_on_atomic_import_failure tests/integration/data_lifecycle/test_fresh_mac_restore.py::test_activate_prohibited_provider_tls_receipt_rolls_back_and_records_state tests/integration/data_lifecycle/test_fresh_mac_restore.py::test_activate_rollback_failure_preserves_factor_error_and_records_incomplete tests/integration/data_lifecycle/test_fresh_mac_restore.py::test_recovery_lock_spans_empty_check_stage_and_activation tests/integration/data_lifecycle/test_fresh_mac_restore.py::test_staged_restore_abort_rolls_back_and_releases_recovery_lock tests/integration/data_lifecycle/test_fresh_mac_restore.py::test_stage_reconciles_incomplete_restore_before_empty_check tests/integration/data_lifecycle/test_fresh_mac_restore.py::test_rollback_rejects_forged_open_journal_without_deleting_foreign_state tests/integration/data_lifecycle/test_fresh_mac_restore.py::test_rollback_incomplete_restore_rejects_signed_journal_tampering_without_deleting tests/integration/data_lifecycle/test_fresh_mac_restore.py::test_rollback_incomplete_restore_rejects_secret_substitution_before_db_unlink tests/integration/data_lifecycle/test_fresh_mac_restore.py::test_rollback_incomplete_restore_replay_is_noop_after_owned_cleanup tests/unit/test_cli.py::test_production_recovery_cli_runtime_injects_process_file_lock tests/integration/identity/test_production_container_wiring.py::test_production_container_wires_fresh_restore_boundary tests/contract/test_dependency_direction.py tests/integration/data_lifecycle/test_restore_ownership_projection.py::test_managed_success_returns_only_after_sql_closure tests/integration/data_lifecycle/test_restore_ownership_projection.py::test_restore_note_failure_cannot_drop_original tests/integration/cli/test_direct_restore_continuity.py::test_storage_restore_cli_fences_projects_and_finishes_local_scope --tb=short",
+      "result": {
+        "chunk_id": "536244",
+        "wall_time_seconds": 1.001016042,
+        "session_id": 63723,
+        "original_token_count": 0,
+        "output": ""
+      }
+    },
+    {
+      "name": "final_caller_replay_composition_compatibility_22_completion",
+      "command": "write_stdin 63723",
+      "result": {
+        "chunk_id": "89e202",
+        "wall_time_seconds": 0.000006916,
+        "exit_code": 0,
+        "original_token_count": 205,
+        "output": "......................                                                   [100%]\n=============================== warnings summary ===============================\n.venv/lib/python3.12/site-packages/langgraph/checkpoint/base/__init__.py:17\n  /Users/smishra9/Applications/funProj/Projec_TunTun/Project_TunTun/.worktrees/live-cloud-production-composition/.venv/lib/python3.12/site-packages/langgraph/checkpoint/base/__init__.py:17: LangChainPendingDeprecationWarning: The default value of `allowed_objects` will change in a future version. Pass an explicit value (e.g., allowed_objects='messages' or allowed_objects='core') to suppress this warning.\n    from langgraph.checkpoint.serde.jsonplus import JsonPlusSerializer\n\n-- Docs: https://docs.pytest.org/en/stable/how-to/capture-warnings.html\n22 passed, 1 warning in 5.12s\n"
+      }
+    },
+    {
+      "name": "final_ruff_8",
+      "command": "bounded() {\n .venv/bin/python -c '\nimport os, signal, subprocess, sys\ndef interrupted(signum, frame):\n    raise KeyboardInterrupt\nsignal.signal(signal.SIGTERM, interrupted)\nchild = subprocess.Popen(sys.argv[1:], start_new_session=True, env=dict(os.environ, TMPDIR=\"/private/tmp\"))\ntry:\n    result = child.wait(timeout=180)\nexcept BaseException:\n    try:\n        os.killpg(child.pid, signal.SIGKILL)\n    except ProcessLookupError:\n        pass\n    child.wait(timeout=10)\n    raise\nraise SystemExit(result)\n' \"$@\"\n}\nbounded .venv/bin/python -m ruff check --no-cache apps/core/src/tuntun_core/services/data_lifecycle/recovery.py apps/core/src/tuntun_core/cli/commands/recovery.py apps/core/src/tuntun_core/bootstrap/container.py tests/integration/data_lifecycle/test_fresh_mac_restore.py tests/unit/test_cli.py tests/integration/identity/test_production_container_wiring.py apps/core/src/tuntun_core/adapters/sqlcipher/fresh_mac_restore.py tests/integration/data_lifecycle/test_fresh_mac_restore_continuity.py",
+      "result": {
+        "chunk_id": "29d387",
+        "wall_time_seconds": 0.3258775,
+        "exit_code": 0,
+        "original_token_count": 5,
+        "output": "All checks passed!\n"
+      }
+    },
+    {
+      "name": "final_format_8",
+      "command": "bounded() {\n .venv/bin/python -c '\nimport os, signal, subprocess, sys\ndef interrupted(signum, frame):\n    raise KeyboardInterrupt\nsignal.signal(signal.SIGTERM, interrupted)\nchild = subprocess.Popen(sys.argv[1:], start_new_session=True, env=dict(os.environ, TMPDIR=\"/private/tmp\"))\ntry:\n    result = child.wait(timeout=180)\nexcept BaseException:\n    try:\n        os.killpg(child.pid, signal.SIGKILL)\n    except ProcessLookupError:\n        pass\n    child.wait(timeout=10)\n    raise\nraise SystemExit(result)\n' \"$@\"\n}\nbounded .venv/bin/python -m ruff format --check --no-cache apps/core/src/tuntun_core/services/data_lifecycle/recovery.py apps/core/src/tuntun_core/cli/commands/recovery.py apps/core/src/tuntun_core/bootstrap/container.py tests/integration/data_lifecycle/test_fresh_mac_restore.py tests/unit/test_cli.py tests/integration/identity/test_production_container_wiring.py apps/core/src/tuntun_core/adapters/sqlcipher/fresh_mac_restore.py tests/integration/data_lifecycle/test_fresh_mac_restore_continuity.py",
+      "result": {
+        "chunk_id": "837446",
+        "wall_time_seconds": 0.323447458,
+        "exit_code": 0,
+        "original_token_count": 7,
+        "output": "8 files already formatted\n"
+      }
+    },
+    {
+      "name": "final_mypy_4",
+      "command": "bounded() {\n .venv/bin/python -c '\nimport os, signal, subprocess, sys\ndef interrupted(signum, frame):\n    raise KeyboardInterrupt\nsignal.signal(signal.SIGTERM, interrupted)\nchild = subprocess.Popen(sys.argv[1:], start_new_session=True, env=dict(os.environ, TMPDIR=\"/private/tmp\"))\ntry:\n    result = child.wait(timeout=180)\nexcept BaseException:\n    try:\n        os.killpg(child.pid, signal.SIGKILL)\n    except ProcessLookupError:\n        pass\n    child.wait(timeout=10)\n    raise\nraise SystemExit(result)\n' \"$@\"\n}\nbounded env MYPYPATH=apps/core/src:apps/edge/src:packages/contracts/src:packages/privacy_atomic/src:packages/testing/src .venv/bin/python -m mypy --strict --no-incremental --cache-dir=/dev/null apps/core/src/tuntun_core/services/data_lifecycle/recovery.py apps/core/src/tuntun_core/cli/commands/recovery.py apps/core/src/tuntun_core/bootstrap/container.py apps/core/src/tuntun_core/adapters/sqlcipher/fresh_mac_restore.py",
+      "result": {
+        "chunk_id": "1cb24d",
+        "wall_time_seconds": 1.0010185,
+        "session_id": 57744,
+        "original_token_count": 0,
+        "output": ""
+      }
+    },
+    {
+      "name": "final_mypy_4_completion",
+      "command": "write_stdin 57744",
+      "result": {
+        "chunk_id": "84fffb",
+        "wall_time_seconds": 0.000005833,
+        "exit_code": 0,
+        "original_token_count": 11,
+        "output": "Success: no issues found in 4 source files\n"
+      }
+    }
+  ]
+}

@@ -1,0 +1,3 @@
+ab421f28a09176ea74dc05255a3139f87ac2ed202c55e8e7ea15df160176c584  tests/integration/search/test_search_status_receipt_signing.py
+47eb1070f7fd437c42646f19b10e47e8ddeb50e27b84adfa3dbc994e1ce47b0e  .superpowers/sdd/search-status-receipt-signing-preparation.new-file.patch
+ddd6ffc65e64099fa9baabd94ef2192d13ef5b6c02c2ffb26bf9e003599b0134  .superpowers/sdd/search-status-receipt-signing-preparation-report.md

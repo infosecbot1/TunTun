@@ -1,0 +1,2 @@
+ae4f4c3c264f020a689a152e73f704ac7f19a3b99ee79416d43dc2fe47765bdc  apps/core/src/tuntun_core/services/actions/local_execution.py
+d3bb27b4bfe30d532040873b252309f9029070ac1e55847f05435ed8b9cc10c7  tests/unit/actions/test_local_execution.py

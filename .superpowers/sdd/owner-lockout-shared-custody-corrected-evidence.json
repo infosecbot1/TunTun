@@ -1,0 +1,22 @@
+{
+  "sourceSha256": "32856b6a5bceec4db59adc9c01b7f8cea1ebbfc7f67a53882b4e7dc5bf8f55f8",
+  "ast": {
+    "chunk_id": "5ad068",
+    "wall_time_seconds": 0.454254916,
+    "exit_code": 0,
+    "original_token_count": 35,
+    "output": "Current AST exactly matches accepted plan; only formatting/comment differ\n32856b6a5bceec4db59adc9c01b7f8cea1ebbfc7f67a53882b4e7dc5bf8f55f8\n"
+  },
+  "command": "PYTHONDONTWRITEBYTECODE=1 .venv/bin/python -c '\nimport os, signal, subprocess, sys\ndisk = os.statvfs(\".\")\nif disk.f_bavail * disk.f_frsize < 512 * 1024 * 1024:\n    raise SystemExit(\"insufficient scratch space: test not launched\")\ndef interrupted(signum, frame):\n    raise KeyboardInterrupt\nsignal.signal(signal.SIGTERM, interrupted)\nchild_env = dict(os.environ, TMPDIR=\"/private/tmp\", PYTHONDONTWRITEBYTECODE=\"1\")\nchild = subprocess.Popen(sys.argv[1:], start_new_session=True, env=child_env)\ntry:\n    result = child.wait(timeout=180)\nexcept BaseException:\n    try:\n        os.killpg(child.pid, signal.SIGKILL)\n    except ProcessLookupError:\n        pass\n    child.wait(timeout=10)\n    raise\nraise SystemExit(result)\n' .venv/bin/python -c 'import tests.fixtures.owner_lockout_custody as custody; assert custody.OWNER_LOCKOUT_CUSTODY == []; print(\"Shared custody import succeeded; no resource allocated\")'",
+  "terminal": {
+    "chunk_id": "952adc",
+    "wall_time_seconds": 0.000008,
+    "exit_code": 0,
+    "original_token_count": 14,
+    "output": "Shared custody import succeeded; no resource allocated\n"
+  },
+  "lintTool": "a785c5 exit0",
+  "formatTool": "b111d6 exit0",
+  "review": "aa50337cc7c786ed1a0fb715abc21cad2422d03ebb7bb1fe151fea7b6c84e4bf",
+  "qualification": "Exact accepted source plan AST; import-only no hooks/resources; native consumers not wired"
+}

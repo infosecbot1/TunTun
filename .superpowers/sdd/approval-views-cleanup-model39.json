@@ -1,0 +1,20 @@
+{
+  "model": "/private/tmp/tuntun-views-concurrency.dzudZp/model-cleanup.py",
+  "modelSHA256": "fe0f3db007cf88cc2826b369c2a05a5d6a98732b28a52cdf03a78084850f2588",
+  "proposalSHA256": "9bd25842649c3703f4f2e62b399e2a3c4c3eff71dd00525900f8df639f8e6388",
+  "initial": {
+    "chunk_id": "26cec2",
+    "wall_time_seconds": 1.000951584,
+    "session_id": 30285,
+    "original_token_count": 0,
+    "output": ""
+  },
+  "terminal": {
+    "chunk_id": "c690c9",
+    "wall_time_seconds": 0.000008458,
+    "exit_code": 0,
+    "original_token_count": 346,
+    "output": "PASS normal rollback\nPASS normal exit\nPASS normal argument-free cancellation\nPASS absent cancellation\nPASS rollback returned\nPASS exit returned\nPASS cancel returned\nPASS unexpected reader outcome\nPASS wrong rollback message\nPASS wrong exit message plus matching note\nPASS wrong rollback message plus proof\nPASS wrong args matching note plus proof\nPASS controller before cancellation\nPASS controller after cancellation\nPASS matching controller error not expected O\nPASS matching settlement error not expected O\nPASS external completion cancellation nonpropagation\nPASS reader failure before entered\nPASS reader construction\nPASS reader proof failure\nPASS operation plus reader proof\nPASS controller plus reader proof\nPASS controller operation and reader proof\nPASS controller wrongmessage matchingnote proof\nPASS pre-retention reader lookup\nPASS controller operation lookup\nPASS reader settlement interruption\nPASS controller settlement interruption\nPASS unresolved reader retained\nPASS same-task rescue exit failure\nPASS probe operation\nPASS probe cancellation\nPASS actual two-second probe timeout\nPASS probe proof\nPASS probe operation plus proof\nPASS probe construction\nPASS probe controller operation proof\nPASS probe pre-retention lookup\nPASS probe settlement interruption\nPASS: 39 whole-exercise real-asyncio models; fake UoW/reader/proof, no native or outer-canonical coverage\n"
+  },
+  "scope": "39 actual wholeexercise/workerhelpers realasyncio models; fakeUoW/reader/proof, no native/outercanonical proof"
+}

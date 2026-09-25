@@ -1,0 +1,3291 @@
+--- a/apps/core/src/tuntun_core/services/budget/guard.py
++++ b/apps/core/src/tuntun_core/services/budget/guard.py
+@@ -34,7 +34,7 @@
+ )
+ from tuntun_core.services.budget.month import singapore_month_key
+ from tuntun_core.services.budget.pricing import Pricing, checked_add
+-from tuntun_core.services.storage_time import utc_storage
++from tuntun_core.services.storage_time import parse_utc_storage, utc_storage
+ 
+ BudgetOutcome = Literal[
+     "allow",
+@@ -408,7 +408,7 @@
+             if existing_alert is None or existing_alert[0] != payload:
+                 raise PermissionError("budget_owner_alert_insert_failed")
+ 
+-    async def _freeze_evidence_quarantine(
++    async def freeze_evidence_quarantine(
+         self,
+         request: BudgetSettlementRequest,
+         now: datetime,
+@@ -435,7 +435,7 @@
+             await uow.run_sync(freeze)
+             await uow.commit()
+ 
+-    def _settle_locked(
++    def settle_in_transaction(
+         self,
+         db: Any,
+         request: BudgetSettlementRequest,
+@@ -481,7 +481,15 @@
+             ):
+                 raise PermissionError("proven_unsent_requires_release")
+             raise PermissionError("budget_transport_proof_quarantined")
+-        if call["gateway_ordering_version"] != 1:
++        if (
++            call["gateway_ordering_version"] != 1
++            or call["request_id"] != reservation["request_id"]
++            or call["attempt_id"] != reservation["attempt_id"]
++            or call["budget_reservation_id"] != reservation["id"]
++            or call["provider"] != reservation["provider"]
++            or call["model"] != reservation["model"]
++            or call["category"] != reservation["category"]
++        ):
+             raise PermissionError("budget_transport_proof_quarantined")
+         if call["outcome"] == "started":
+             if (
+@@ -639,21 +647,289 @@
+             conservative_estimate_used=conservative,
+             estimate_overrun=estimate_overrun,
+             cloud_egress_frozen=freeze_reason is not None,
++        )
++
++    def require_releasable_in_transaction(
++        self,
++        db: Any,
++        request: BudgetSettlementRequest,
++    ) -> str:
++        reservation = (
++            db.exec_driver_sql(
++                "SELECT * FROM budget_reservations WHERE id=? AND attempt_id=?",
++                (str(request.reservation_id), str(request.attempt_id)),
++            )
++            .mappings()
++            .one_or_none()
++        )
++        calls = (
++            db.exec_driver_sql(
++                "SELECT * FROM provider_calls WHERE budget_reservation_id=? AND attempt_id=?",
++                (str(request.reservation_id), str(request.attempt_id)),
++            )
++            .mappings()
++            .all()
++        )
++        ledger_count = db.exec_driver_sql(
++            "SELECT count(*) FROM cost_ledger WHERE reservation_id=?",
++            (str(request.reservation_id),),
++        ).scalar_one()
++        if (
++            reservation is None
++            or reservation["state"] != "reserved"
++            or reservation["transport_phase"] != "claim_begun"
++            or reservation["outcome"] not in {"allow", "allow_soft_warning"}
++            or reservation["gateway_ordering_version"] != 1
++            or reservation["charged_micros_sgd"] is not None
++            or reservation["settled_at"] is not None
++            or reservation["reconciled_at"] is not None
++            or len(calls) != 1
++            or ledger_count != 0
++        ):
++            raise RuntimeError("provider_budget_reservation_release_unproven")
++        call = calls[0]
++        if (
++            call["outcome"] != "started"
++            or call["transport_phase"] != "claim_begun"
++            or call["finished_at"] is not None
++            or call["gateway_ordering_version"] != 1
++            or call["request_id"] != reservation["request_id"]
++            or call["attempt_id"] != reservation["attempt_id"]
++            or call["budget_reservation_id"] != reservation["id"]
++            or call["provider"] != reservation["provider"]
++            or call["model"] != reservation["model"]
++            or call["category"] != reservation["category"]
++            or any(
++                call[name] is not None
++                for name in (
++                    "provider_usage_json",
++                    "provider_usage_receipt_key_id",
++                    "provider_usage_receipt_hmac_b64",
++                )
++            )
++        ):
++            raise RuntimeError("provider_budget_reservation_release_unproven")
++        self._evidence.require_pricing_snapshot(reservation)
++        return str(call["id"])
++
++    def require_settlement_in_transaction(
++        self,
++        db: Any,
++        request: BudgetSettlementRequest,
++    ) -> BudgetSettlement:
++        reservation = (
++            db.exec_driver_sql(
++                "SELECT * FROM budget_reservations WHERE id=? AND attempt_id=?",
++                (str(request.reservation_id), str(request.attempt_id)),
++            )
++            .mappings()
++            .one_or_none()
++        )
++        calls = (
++            db.exec_driver_sql(
++                "SELECT * FROM provider_calls WHERE budget_reservation_id=? AND attempt_id=?",
++                (str(request.reservation_id), str(request.attempt_id)),
++            )
++            .mappings()
++            .all()
++        )
++        ledger_rows = (
++            db.exec_driver_sql(
++                "SELECT * FROM cost_ledger WHERE reservation_id=?",
++                (str(request.reservation_id),),
++            )
++            .mappings()
++            .all()
++        )
++        if (
++            reservation is None
++            or reservation["state"] != "settled"
++            or reservation["transport_phase"] != "finished"
++            or reservation["outcome"] not in {"allow", "allow_soft_warning"}
++            or reservation["gateway_ordering_version"] != 1
++            or len(calls) != 1
++            or len(ledger_rows) != 1
++        ):
++            raise PermissionError("budget_terminal_settlement_unproven")
++        call = calls[0]
++        ledger = ledger_rows[0]
++        if (
++            call["gateway_ordering_version"] != 1
++            or call["transport_phase"] != "finished"
++            or call["outcome"] not in {"succeeded", "failed", "cancelled", "ambiguous"}
++            or call["finished_at"] is None
++            or call["request_id"] != reservation["request_id"]
++            or call["attempt_id"] != reservation["attempt_id"]
++            or call["budget_reservation_id"] != reservation["id"]
++            or call["provider"] != reservation["provider"]
++            or call["model"] != reservation["model"]
++            or call["category"] != reservation["category"]
++        ):
++            raise PermissionError("budget_terminal_settlement_unproven")
++        snapshot = self._evidence.require_pricing_snapshot(reservation)
++        try:
++            settled_at = parse_utc_storage(str(reservation["settled_at"]))
++            reconciled_at = parse_utc_storage(str(reservation["reconciled_at"]))
++            ledger_settled_at = parse_utc_storage(str(ledger["settled_at"]))
++            reserved = int(reservation["reserved_micros_sgd"])
++            charged = int(reservation["charged_micros_sgd"])
++            ledger_reserved = int(ledger["reserved_micros_sgd"])
++            ledger_charged = int(ledger["charged_micros_sgd"])
++            reservation_overrun = int(reservation["estimate_overrun"])
++            ledger_overrun = int(ledger["estimate_overrun"])
++            ledger_conservative = int(ledger["conservative_estimate_used"])
++            ledger_hard_cap = int(ledger["hard_cap_exceeded"])
++        except (TypeError, ValueError):
++            raise PermissionError("budget_terminal_settlement_unproven") from None
++        if (
++            settled_at != ledger_settled_at
++            or reconciled_at != settled_at
++            or ledger["reservation_id"] != reservation["id"]
++            or ledger["month_key"] != reservation["month_key"]
++            or ledger_reserved != reserved
++            or ledger_charged != charged
++            or ledger["reservation_primary_accounting_basis"]
++            != reservation["primary_accounting_basis"]
++            or ledger["reservation_missing_evidence_policy"]
++            != reservation["missing_evidence_policy"]
++            or ledger["pricing_version"] != reservation["pricing_version"]
++            or ledger["price_source_sha256"] != reservation["price_source_sha256"]
++            or ledger["fx_version"] != reservation["fx_version"]
++            or ledger["fx_source_sha256"] != reservation["fx_source_sha256"]
++            or reservation_overrun not in {0, 1}
++            or ledger_overrun not in {0, 1}
++            or ledger_conservative not in {0, 1}
++            or ledger_hard_cap not in {0, 1}
++        ):
++            raise PermissionError("budget_terminal_settlement_unproven")
++
++        receipt_columns = (
++            "provider_usage_json",
++            "provider_usage_receipt_key_id",
++            "provider_usage_receipt_hmac_b64",
+         )
++        if call["outcome"] == "succeeded":
++            if any(call[name] is None for name in receipt_columns):
++                raise PermissionError("budget_terminal_settlement_unproven")
++            receipt = self._evidence.require_provider_usage_receipt(call, reservation, settled_at)
++            actual = (
++                reserved
++                if receipt.accounting_basis == "conservative_full_reservation"
++                else self._pricing.amount_from_snapshot(snapshot, receipt.billable_usage)
++            )
++            conservative = receipt.accounting_basis == "conservative_full_reservation"
++            expected_charged = max(reserved, actual) if conservative else actual
++            expected_usage_json = self._evidence.canonical_usage(receipt.billable_usage)
++            expected_receipt_json = self._evidence.canonical_receipt(receipt)
++            expected_receipt_key = receipt.receipt_commitment.key_id
++            expected_receipt_hmac = receipt.receipt_commitment.value_b64
++            expected_accounting_basis = receipt.accounting_basis
++        else:
++            if any(call[name] is not None for name in receipt_columns):
++                raise PermissionError("budget_terminal_settlement_unproven")
++            conservative = True
++            expected_charged = reserved
++            expected_usage_json = "null"
++            expected_receipt_json = None
++            expected_receipt_key = None
++            expected_receipt_hmac = None
++            expected_accounting_basis = None
++        expected_overrun = expected_charged > reserved
++        if (
++            charged != expected_charged
++            or bool(ledger_conservative) is not conservative
++            or bool(reservation_overrun) is not expected_overrun
++            or bool(ledger_overrun) is not expected_overrun
++            or ledger["usage_json"] != expected_usage_json
++            or ledger["provider_usage_receipt_json"] != expected_receipt_json
++            or ledger["provider_usage_receipt_key_id"] != expected_receipt_key
++            or ledger["provider_usage_receipt_hmac_b64"] != expected_receipt_hmac
++            or ledger["accounting_basis"] != expected_accounting_basis
++        ):
++            raise PermissionError("budget_terminal_settlement_unproven")
++        return BudgetSettlement(
++            reservation_id=request.reservation_id,
++            charged_micros_sgd=charged,
++            conservative_estimate_used=conservative,
++            estimate_overrun=expected_overrun,
++            cloud_egress_frozen=bool(ledger_hard_cap or ledger_overrun),
++        )
+ 
++    def require_released_in_transaction(
++        self,
++        db: Any,
++        request: BudgetSettlementRequest,
++    ) -> None:
++        reservation = (
++            db.exec_driver_sql(
++                "SELECT * FROM budget_reservations WHERE id=? AND attempt_id=?",
++                (str(request.reservation_id), str(request.attempt_id)),
++            )
++            .mappings()
++            .one_or_none()
++        )
++        calls = (
++            db.exec_driver_sql(
++                "SELECT * FROM provider_calls WHERE budget_reservation_id=? AND attempt_id=?",
++                (str(request.reservation_id), str(request.attempt_id)),
++            )
++            .mappings()
++            .all()
++        )
++        ledger_count = db.exec_driver_sql(
++            "SELECT count(*) FROM cost_ledger WHERE reservation_id=?",
++            (str(request.reservation_id),),
++        ).scalar_one()
++        if (
++            reservation is None
++            or reservation["state"] != "released"
++            or reservation["transport_phase"] != "finished"
++            or reservation["outcome"] not in {"allow", "allow_soft_warning"}
++            or reservation["gateway_ordering_version"] != 1
++            or reservation["charged_micros_sgd"] is not None
++            or reservation["settled_at"] is not None
++            or reservation["reconciled_at"] is None
++            or len(calls) != 1
++            or ledger_count != 0
++        ):
++            raise PermissionError("budget_terminal_release_unproven")
++        call = calls[0]
++        if (
++            call["outcome"] != "cancelled"
++            or call["transport_phase"] != "finished"
++            or call["finished_at"] != reservation["reconciled_at"]
++            or call["gateway_ordering_version"] != 1
++            or call["request_id"] != reservation["request_id"]
++            or call["attempt_id"] != reservation["attempt_id"]
++            or call["budget_reservation_id"] != reservation["id"]
++            or call["provider"] != reservation["provider"]
++            or call["model"] != reservation["model"]
++            or call["category"] != reservation["category"]
++            or any(
++                call[name] is not None
++                for name in (
++                    "provider_usage_json",
++                    "provider_usage_receipt_key_id",
++                    "provider_usage_receipt_hmac_b64",
++                )
++            )
++        ):
++            raise PermissionError("budget_terminal_release_unproven")
++        self._evidence.require_pricing_snapshot(reservation)
++
+     async def settle(self, request: BudgetSettlementRequest) -> BudgetSettlement:
+         now = self._clock.now()
+         try:
+             async with self._uow_factory() as uow:
+-                result = await uow.run_sync(lambda db: self._settle_locked(db, request, now))
++                result = await uow.run_sync(lambda db: self.settle_in_transaction(db, request, now))
+                 await uow.commit()
+                 return cast(BudgetSettlement, result)
+         except BudgetEvidenceQuarantined as error:
+-            await self._freeze_evidence_quarantine(request, now, error.reason_code)
++            await self.freeze_evidence_quarantine(request, now, error.reason_code)
+             raise PermissionError(error.reason_code) from error
+         except OverflowError as error:
+             reason = "budget_total_invalid_unknown_overage"
+-            await self._freeze_evidence_quarantine(request, now, reason)
++            await self.freeze_evidence_quarantine(request, now, reason)
+             raise PermissionError(reason) from error
+ 
+     def _release_unsent_locked(
+--- a/apps/core/src/tuntun_core/adapters/sqlcipher/identity_repositories.py
++++ b/apps/core/src/tuntun_core/adapters/sqlcipher/identity_repositories.py
+@@ -12,7 +12,10 @@
+ from tuntun_contracts.actions import ActionBinding
+ from tuntun_contracts.audit import AuditDraft
+ from tuntun_contracts.base import Commitment
++from tuntun_contracts.budget import BudgetSettlementRequest
+ from tuntun_contracts.policy import AssuranceLevel, AuthContext
++from tuntun_contracts.provider import RouteAuthorization
++from tuntun_contracts.search import SearchRouteAuthorization
+ from tuntun_core.adapters.sqlcipher.local_guest_disclosure import (
+     LOCAL_GUEST_DISCLOSURE_COMMITMENT_PURPOSE,
+     local_guest_disclosure_authority_commitment,
+@@ -42,8 +45,12 @@
+     ProfileClass,
+     RequestEnrollment,
+ )
++from tuntun_core.services.budget.evidence import BudgetEvidenceQuarantined
+ from tuntun_core.services.identity.consent import ConsentDenied
+ from tuntun_core.services.identity.face_enrollment import FaceTemplateCiphertext
++from tuntun_core.services.identity.subject_revocation_handlers import (
++    ProviderRevocationEvidenceQuarantined,
++)
+ from tuntun_core.services.providers.route_authorization import (
+     _parse_persisted_route_envelope,
+ )
+@@ -77,14 +84,62 @@
+         return self._factory(cast(AsyncUnitOfWorkProtocol, uow))
+ 
+ 
++class _BudgetFacadeFactory(_FacadeFactory):
++    def __init__(
++        self,
++        factory: Callable[[AsyncUnitOfWorkProtocol], object],
++        settlement: BudgetSettlementInTransactionPort,
++    ) -> None:
++        super().__init__(factory)
++        self._settlement = settlement
++
++    def requires_settlement_authority(self, settlement: object) -> bool:
++        return self._settlement is settlement
++
++
+ class AuditCommitmentPort(Protocol):
+     def commit_private(self, purpose: str, payload: bytes) -> Commitment: ...
++
++
++class BudgetSettlementInTransactionPort(Protocol):
++    def settle_in_transaction(
++        self,
++        tx: UnitOfWorkProtocol,
++        request: BudgetSettlementRequest,
++        now: datetime,
++    ) -> object: ...
++
++    def require_settlement_in_transaction(
++        self,
++        tx: UnitOfWorkProtocol,
++        request: BudgetSettlementRequest,
++    ) -> object: ...
++
++    def require_releasable_in_transaction(
++        self,
++        tx: UnitOfWorkProtocol,
++        request: BudgetSettlementRequest,
++    ) -> str: ...
++
++    def require_released_in_transaction(
++        self,
++        tx: UnitOfWorkProtocol,
++        request: BudgetSettlementRequest,
++    ) -> None: ...
++
++    async def freeze_evidence_quarantine(
++        self,
++        request: BudgetSettlementRequest,
++        now: datetime,
++        reason: str,
++    ) -> None: ...
+ 
+ 
+ def task1_identity_repository_facades(
+     clock: ClockCallable,
+     audit_commitments: AuditCommitmentPort,
+ ) -> Mapping[str, _FacadeFactory]:
++    del clock
+     return {
+         "profiles": _FacadeFactory(lambda uow: SqlProfileRepository(uow, audit_commitments)),
+         "consent_receipts": _FacadeFactory(
+@@ -104,11 +159,17 @@
+         ),
+         "subject_revocation_outbox": _FacadeFactory(SubjectRevocationOutboxUnitOfWorkFacade),
+         "subject_revocation_effects": _FacadeFactory(SubjectRevocationEffectUnitOfWorkFacade),
+-        "provider_calls": _FacadeFactory(
+-            lambda uow: SqlProviderCallsRevocationRepository(uow, clock)
+-        ),
+-        "budget_reservations": _FacadeFactory(
+-            lambda uow: SqlBudgetReservationsRevocationRepository(uow, clock)
++    }
++
++
++def task1_revocation_accounting_repository_facades(
++    clock: ClockCallable,
++    settlement: BudgetSettlementInTransactionPort,
++) -> Mapping[str, _FacadeFactory]:
++    return {
++        "provider_calls": _BudgetFacadeFactory(
++            lambda uow: SqlProviderCallsRevocationRepository(uow, clock, settlement),
++            settlement,
+         ),
+     }
+ 
+@@ -2136,9 +2197,15 @@
+ 
+ 
+ class SqlProviderCallsRevocationRepository:
+-    def __init__(self, uow: AsyncUnitOfWorkProtocol, clock: ClockCallable) -> None:
++    def __init__(
++        self,
++        uow: AsyncUnitOfWorkProtocol,
++        clock: ClockCallable,
++        settlement: BudgetSettlementInTransactionPort,
++    ) -> None:
+         self._uow = uow
+         self._clock = clock
++        self._settlement = settlement
+ 
+     async def reconcile_revoked_subject_once(
+         self,
+@@ -2151,7 +2218,12 @@
+     ) -> NetworkRevocationSummary:
+         now = self._clock()
+         reservation_ids = await self._uow.run_sync(
+-            lambda tx: _close_and_settle_revoked_subject_provider_calls(tx, subject_id, now)
++            lambda tx: finalize_revoked_subject_provider_calls_in_transaction(
++                tx,
++                subject_id,
++                now,
++                self._settlement,
++            )
+         )
+         return NetworkRevocationSummary(
+             reservation_ids,
+@@ -2168,33 +2240,16 @@
+         )
+ 
+ 
+-class SqlBudgetReservationsRevocationRepository:
+-    def __init__(self, uow: AsyncUnitOfWorkProtocol, clock: ClockCallable) -> None:
+-        self._uow = uow
+-        self._clock = clock
+-
+-    async def settle_conservative_once(
++class SqlProviderCallsRevocationPort:
++    def __init__(
+         self,
+-        reservation_ids: tuple[UUID, ...],
+-        *,
+-        idempotency_key: UUID,
++        uow_factory: IdentityUnitOfWorkFactory,
++        clock: ClockCallable,
++        settlement: BudgetSettlementInTransactionPort,
+     ) -> None:
+-        del idempotency_key
+-        if not reservation_ids:
+-            return
+-        now = utc_storage(self._clock())
+-        for reservation_id in reservation_ids:
+-
+-            def settle(tx: UnitOfWorkProtocol, item: UUID = reservation_id) -> int:
+-                return _settle_budget_reservation(tx, item, now)
+-
+-            await self._uow.run_sync(settle)
+-
+-
+-class SqlProviderCallsRevocationPort:
+-    def __init__(self, uow_factory: IdentityUnitOfWorkFactory, clock: ClockCallable) -> None:
+         self._uow_factory = uow_factory
+         self._clock = clock
++        self._settlement = settlement
+ 
+     async def reconcile_revoked_subject_once(
+         self,
+@@ -2206,15 +2261,35 @@
+         idempotency_key: UUID,
+     ) -> NetworkRevocationSummary:
+         now = self._clock()
++        quarantine: ProviderRevocationEvidenceQuarantined | None = None
+         async with self._uow_factory() as uow:
+-            reservation_ids = await uow.run_sync(
+-                lambda tx: _close_and_settle_revoked_subject_provider_calls(
+-                    tx,
+-                    subject_id,
+-                    now,
++            try:
++                reservation_ids = await uow.run_sync(
++                    lambda tx: finalize_revoked_subject_provider_calls_in_transaction(
++                        tx,
++                        subject_id,
++                        now,
++                        self._settlement,
++                    )
+                 )
++            except ProviderRevocationEvidenceQuarantined as error:
++                await uow.rollback()
++                quarantine = error
++                reservation_ids = ()
++            except BaseException:
++                await uow.rollback()
++                raise
++            else:
++                await uow.commit()
++        if quarantine is not None:
++            if type(quarantine.request) is not BudgetSettlementRequest:
++                raise TypeError("provider_revocation_quarantine_request_invalid")
++            await self._settlement.freeze_evidence_quarantine(
++                quarantine.request,
++                now,
++                quarantine.reason_code,
+             )
+-            await uow.commit()
++            raise PermissionError(quarantine.reason_code) from quarantine
+         return NetworkRevocationSummary(
+             reservation_ids,
+             DownstreamEffectReceipt(
+@@ -2229,164 +2304,168 @@
+             reservations_settled_atomically=True,
+         )
+ 
+-
+-class SqlBudgetReservationsRevocationPort:
+-    def __init__(self, uow_factory: IdentityUnitOfWorkFactory, clock: ClockCallable) -> None:
+-        self._uow_factory = uow_factory
+-        self._clock = clock
+-
+-    async def settle_conservative_once(
++    async def freeze_evidence_quarantine(
+         self,
+-        reservation_ids: tuple[UUID, ...],
+-        *,
+-        idempotency_key: UUID,
++        request: object,
++        now: datetime,
++        reason_code: str,
+     ) -> None:
+-        del idempotency_key
+-        if not reservation_ids:
+-            return
+-        now = utc_storage(self._clock())
+-        async with self._uow_factory() as uow:
+-            for reservation_id in reservation_ids:
+-
+-                def settle(tx: UnitOfWorkProtocol, item: UUID = reservation_id) -> int:
+-                    return _settle_budget_reservation(tx, item, now)
+-
+-                await uow.run_sync(settle)
+-            await uow.commit()
+-
+-
+-def _settle_budget_reservation(
+-    tx: UnitOfWorkProtocol,
+-    reservation_id: UUID,
+-    settled_at: str,
+-) -> int:
+-    return tx.exec_driver_sql(
+-        "UPDATE budget_reservations SET state='settled',"
+-        "transport_phase='finished',charged_micros_sgd=reserved_micros_sgd,"
+-        "settled_at=? WHERE id=? AND state IN ('reserved','sent')",
+-        (settled_at, str(reservation_id)),
+-    ).rowcount
+-
+-
+-def _close_and_settle_revoked_subject_provider_calls(
+-    tx: UnitOfWorkProtocol,
+-    subject_id: UUID,
+-    now: datetime,
+-) -> tuple[UUID, ...]:
+-    reservation_ids = _close_revoked_subject_provider_calls(tx, subject_id, now)
+-    settled_at = utc_storage(now)
+-    for reservation_id in reservation_ids:
+-        _require_conservative_reservation_settlement(tx, reservation_id, settled_at)
+-    return reservation_ids
++        if type(request) is not BudgetSettlementRequest:
++            raise TypeError("provider_revocation_quarantine_request_invalid")
++        await self._settlement.freeze_evidence_quarantine(request, now, reason_code)
+ 
+ 
+-def _require_conservative_reservation_settlement(
++def finalize_revoked_subject_provider_calls_in_transaction(
+     tx: UnitOfWorkProtocol,
+-    reservation_id: UUID,
+-    settled_at: str,
+-) -> None:
+-    changed = _settle_budget_reservation(tx, reservation_id, settled_at)
+-    if changed == 1:
+-        return
+-    row = tx.exec_driver_sql(
+-        "SELECT state,transport_phase,reserved_micros_sgd,charged_micros_sgd,settled_at "
+-        "FROM budget_reservations WHERE id=?",
+-        (str(reservation_id),),
+-    ).fetchone()
+-    if row is None:
+-        raise RuntimeError("provider_budget_reservation_settlement_unproven")
+-    state, phase, reserved, charged, recorded_settled_at = row
+-    try:
+-        reserved_int = int(str(reserved)) if reserved is not None else None
+-        charged_int = int(str(charged)) if charged is not None else None
+-    except ValueError:
+-        raise RuntimeError("provider_budget_reservation_settlement_unproven") from None
+-    if (
+-        str(state) == "settled"
+-        and str(phase) == "finished"
+-        and recorded_settled_at is not None
+-        and charged_int is not None
+-        and reserved_int is not None
+-        and charged_int == reserved_int
+-    ):
+-        return
+-    raise RuntimeError("provider_budget_reservation_settlement_unproven")
+-
+-
+-def _close_revoked_subject_provider_calls(
+-    tx: UnitOfWorkProtocol,
+     subject_id: UUID,
+     now: datetime,
++    settlement: BudgetSettlementInTransactionPort,
+ ) -> tuple[UUID, ...]:
+     rows = tx.exec_driver_sql(
+         "SELECT call.id,call.authorization_id,call.budget_reservation_id,"
+-        "call.attempt_id,call.transport_phase,setting.key,setting.value_json,"
++        "call.request_id,call.attempt_id,call.provider,call.model,call.category,"
++        "call.outcome,call.transport_phase,setting.key,setting.value_json,"
+         "search_setting.key,search_setting.value_json "
+         "FROM provider_calls AS call "
+         "LEFT JOIN runtime_settings AS setting "
+         "ON setting.key=('route.authorization.' || call.authorization_id) "
+         "LEFT JOIN runtime_settings AS search_setting "
+-        "ON search_setting.key=('search.route.authorization.' || call.authorization_id) "
+-        "WHERE call.outcome='started'",
++        "ON search_setting.key=('search.route.authorization.' || call.authorization_id)",
+     ).fetchall()
+-    network_started: list[UUID] = []
++    accounted: list[UUID] = []
+     for (
+         call_id,
+         authorization_id,
+         reservation_id,
++        request_id,
+         attempt_id,
++        provider,
++        model,
++        category,
++        outcome,
+         phase,
+         setting_key,
+         raw,
+         search_setting_key,
+         search_raw,
+     ) in rows:
+-        if (setting_key is None) == (search_setting_key is None):
++        if setting_key is None and search_setting_key is None:
++            if outcome == "started":
++                raise RuntimeError("provider_route_authority_metadata_corrupt")
++            continue
++        if setting_key is not None and search_setting_key is not None:
+             raise RuntimeError("provider_route_authority_metadata_corrupt")
+         if setting_key is not None and type(raw) is not str:
+             raise RuntimeError("provider_route_authority_metadata_corrupt")
+         if search_setting_key is not None and type(search_raw) is not str:
+             raise RuntimeError("provider_route_authority_metadata_corrupt")
++        route: RouteAuthorization | SearchRouteAuthorization
+         try:
+             if setting_key is not None:
+                 envelope = _parse_persisted_route_envelope(raw)
+-                route_subject_id = envelope.route.subject_id
+-                route_authorization_id = envelope.route.authorization_id
++                route = envelope.route
++                route_subject_id = route.subject_id
++                route_authorization_id = route.authorization_id
+             else:
+-                search_route = _parse_persisted_search_route(search_raw)
+-                route_subject_id = search_route.subject_id
+-                route_authorization_id = search_route.route_authorization_id
++                route = _parse_persisted_search_route(search_raw)
++                route_subject_id = route.subject_id
++                route_authorization_id = route.route_authorization_id
+         except PermissionError:
+             raise RuntimeError("provider_route_authority_metadata_corrupt") from None
+-        if str(route_authorization_id) != str(authorization_id):
++        expected_category = {
++            "cloud_stt": "stt",
++            "cloud_reasoning": "llm",
++            "cloud_tts": "tts",
++            "web_search": "web_search",
++        }.get(route.purpose)
++        if (
++            str(route_authorization_id) != authorization_id
++            or str(route.request_id) != request_id
++            or str(route.attempt_id) != attempt_id
++            or str(route.budget_reservation_id) != reservation_id
++            or route.provider != provider
++            or route.model != model
++            or expected_category != category
++        ):
+             raise RuntimeError("provider_route_authority_metadata_corrupt")
+         if route_subject_id != subject_id:
+             continue
+-        if phase == "claim_begun":
++        if outcome == "started" and phase == "claim_begun":
++            request = BudgetSettlementRequest(
++                reservation_id=route.budget_reservation_id,
++                attempt_id=route.attempt_id,
++            )
++            try:
++                proven_call_id = settlement.require_releasable_in_transaction(tx, request)
++            except BudgetEvidenceQuarantined as error:
++                raise ProviderRevocationEvidenceQuarantined(
++                    request,
++                    error.reason_code,
++                ) from error
++            if proven_call_id != str(call_id):
++                raise RuntimeError("provider_budget_reservation_release_unproven")
+             _release_revoked_unsent_provider_call_reservation(
+                 tx,
+-                call_id=call_id,
++                call_id=proven_call_id,
+                 reservation_id=reservation_id,
+                 attempt_id=attempt_id,
+                 now=now,
+             )
+             continue
+-        elif phase in {"marked_sent", "network_invocation_starting"}:
+-            outcome = "ambiguous"
+-            if reservation_id is None:
+-                raise RuntimeError("provider_route_authority_metadata_corrupt")
++        if outcome == "started" and phase in {"marked_sent", "network_invocation_starting"}:
+             try:
+-                network_started.append(UUID(str(reservation_id)))
+-            except ValueError:
+-                raise RuntimeError("provider_route_authority_metadata_corrupt") from None
+-        else:
++                request = BudgetSettlementRequest(
++                    reservation_id=route.budget_reservation_id,
++                    attempt_id=route.attempt_id,
++                )
++                settlement.settle_in_transaction(tx, request, now)
++            except BudgetEvidenceQuarantined as error:
++                raise ProviderRevocationEvidenceQuarantined(
++                    request,
++                    error.reason_code,
++                ) from error
++            except OverflowError as error:
++                raise ProviderRevocationEvidenceQuarantined(
++                    request,
++                    "budget_total_invalid_unknown_overage",
++                ) from error
++            accounted.append(route.budget_reservation_id)
++            continue
++        if outcome in {"succeeded", "failed", "cancelled", "ambiguous"} and phase == "finished":
++            request = BudgetSettlementRequest(
++                reservation_id=route.budget_reservation_id,
++                attempt_id=route.attempt_id,
++            )
++            try:
++                reservation_state = tx.exec_driver_sql(
++                    "SELECT state FROM budget_reservations WHERE id=? AND attempt_id=?",
++                    (str(request.reservation_id), str(request.attempt_id)),
++                ).scalar_one_or_none()
++                if reservation_state == "settled":
++                    settlement.require_settlement_in_transaction(tx, request)
++                    accounted.append(route.budget_reservation_id)
++                elif reservation_state == "released":
++                    settlement.require_released_in_transaction(tx, request)
++                elif reservation_state in {"reserved", "sent"}:
++                    settlement.settle_in_transaction(tx, request, now)
++                    accounted.append(route.budget_reservation_id)
++                else:
++                    raise PermissionError("budget_terminal_settlement_unproven")
++            except BudgetEvidenceQuarantined as error:
++                raise ProviderRevocationEvidenceQuarantined(
++                    request,
++                    error.reason_code,
++                ) from error
++            except OverflowError as error:
++                raise ProviderRevocationEvidenceQuarantined(
++                    request,
++                    "budget_total_invalid_unknown_overage",
++                ) from error
++            continue
++        if outcome == "started":
+             raise RuntimeError("provider_call_transport_phase_unknown")
+-        tx.exec_driver_sql(
+-            "UPDATE provider_calls SET outcome=?,transport_phase='finished',finished_at=? "
+-            "WHERE id=? AND outcome='started' AND transport_phase=?",
+-            (outcome, utc_storage(now), str(call_id), str(phase)),
+-        )
+-    return tuple(network_started)
++        raise RuntimeError("provider_call_transport_phase_unknown")
++    return tuple(accounted)
+ 
+ 
+ def _release_revoked_unsent_provider_call_reservation(
+@@ -2403,25 +2482,34 @@
+     attempt_id_text = str(attempt_id)
+     call_id_text = str(call_id)
+     reservation = tx.exec_driver_sql(
+-        "SELECT state,gateway_ordering_version,transport_phase,outcome "
++        "SELECT state,gateway_ordering_version,transport_phase,outcome,"
++        "request_id,provider,model,category,charged_micros_sgd,settled_at,reconciled_at "
+         "FROM budget_reservations WHERE id=? AND attempt_id=?",
+         (reservation_id_text, attempt_id_text),
+     ).fetchone()
+     calls = tx.exec_driver_sql(
+         "SELECT id,gateway_ordering_version,transport_phase,outcome,"
++        "request_id,provider,model,category,"
+         "provider_usage_json,provider_usage_receipt_key_id,"
+         "provider_usage_receipt_hmac_b64 "
+         "FROM provider_calls WHERE budget_reservation_id=? AND attempt_id=?",
+         (reservation_id_text, attempt_id_text),
+     ).fetchall()
++    ledger_count = tx.exec_driver_sql(
++        "SELECT COUNT(*) FROM cost_ledger WHERE reservation_id=?",
++        (reservation_id_text,),
++    ).scalar_one()
+     proven = (
+         reservation is not None
+         and tuple(reservation[:3]) == ("reserved", 1, "claim_begun")
+         and reservation[3] in {"allow", "allow_soft_warning"}
++        and all(value is None for value in reservation[8:])
+         and len(calls) == 1
+         and str(calls[0][0]) == call_id_text
+         and tuple(calls[0][1:4]) == (1, "claim_begun", "started")
+-        and all(value is None for value in calls[0][4:])
++        and tuple(reservation[4:8]) == tuple(calls[0][4:8])
++        and all(value is None for value in calls[0][8:])
++        and ledger_count == 0
+     )
+     if not proven:
+         raise RuntimeError("provider_budget_reservation_release_unproven")
+--- a/tests/integration/search/test_search_revocation_accounting.py
++++ b/tests/integration/search/test_search_revocation_accounting.py
+@@ -1,15 +1,23 @@
+ from __future__ import annotations
+ 
+ from datetime import timedelta
++from types import SimpleNamespace
+ from typing import cast
+ from uuid import uuid4
+ 
+ import pytest
++from tuntun_contracts.base import canonical_bytes
+ from tuntun_contracts.budget import BudgetReservationRequest, WebSearchUsageUnits
+ from tuntun_contracts.search import SearchRouteAuthorization
+-from tuntun_core.adapters.sqlcipher.identity_repositories import SqlProviderCallsRevocationPort
++from tuntun_core.adapters.sqlcipher.identity_repositories import (
++    SqlProviderCallsRevocationPort,
++    SqlProviderCallsRevocationRepository,
++)
+ from tuntun_core.services.budget.guard import BudgetGuard
+ from tuntun_core.services.budget.month import singapore_month_key
++from tuntun_core.services.identity.subject_revocation_handlers import (
++    ProviderRevocationEvidenceQuarantined,
++)
+ from tuntun_core.services.providers.call_repository import ProviderCallRepository
+ from tuntun_core.services.providers.redaction_repository import RedactionReceiptRepository
+ from tuntun_core.services.search.route_authorization import SqlSearchRouteAuthorizations
+@@ -83,7 +91,8 @@
+         await routes.persist_issued_in_uow(uow, route)
+         _, claim = await routes.consume_for_adapter_in_uow(uow, route.route_authorization_id, now)
+         await uow.commit()
+-    await guard.mark_sent(route.budget_reservation_id, route.attempt_id)
++    if transport_phase != "claim_begun":
++        await guard.mark_sent(route.budget_reservation_id, route.attempt_id)
+     if transport_phase == "network_invocation_starting":
+         calls = ProviderCallRepository(
+             factory,
+@@ -94,7 +103,7 @@
+         await calls.mark_network_invocation_starting(claim.provider_call_id)
+ 
+     revocations = SqlProviderCallsRevocationPort(
+-        cast(IdentityUnitOfWorkFactory, factory), route_clock.now
++        cast(IdentityUnitOfWorkFactory, factory), route_clock.now, guard
+     )
+     result = await revocations.reconcile_revoked_subject_once(
+         event_id=uuid4(),
+@@ -113,20 +122,26 @@
+                     db.exec_driver_sql(
+                         "SELECT * FROM budget_reservations WHERE id=?",
+                         (str(route.budget_reservation_id),),
+-                    ).mappings().one()
++                    )
++                    .mappings()
++                    .one()
+                 ),
+                 "call": dict(
+                     db.exec_driver_sql(
+                         "SELECT * FROM provider_calls WHERE id=?",
+                         (str(claim.provider_call_id),),
+-                    ).mappings().one()
++                    )
++                    .mappings()
++                    .one()
+                 ),
+                 "ledger": tuple(
+                     dict(row)
+                     for row in db.exec_driver_sql(
+                         "SELECT * FROM cost_ledger WHERE reservation_id=?",
+                         (str(route.budget_reservation_id),),
+-                    ).mappings().all()
++                    )
++                    .mappings()
++                    .all()
+                 ),
+             }
+         )
+@@ -146,3 +161,601 @@
+     assert ledger["provider_usage_receipt_json"] is None
+     assert ledger["settled_at"] == booked["settled_at"]
+     assert booked["reconciled_at"] is not None
++
++
++async def _started_revocation_case(
++    *,
++    factory,
++    clock,
++    catalog,
++    provider_reviews,
++    budget_evidence,
++    transport_phase: str = "marked_sent",
++):
++    now = clock.now()
++    guard = BudgetGuard(
++        factory,
++        clock,
++        catalog,
++        provider_reviews,
++        budget_evidence,
++        hard_limit=150_000_000,
++        soft_limit=100_000_000,
++    )
++    request_id, attempt_id, household_id, turn_id = (uuid4() for _ in range(4))
++    reservation = await guard.reserve(
++        BudgetReservationRequest(
++            household_id=household_id,
++            turn_id=turn_id,
++            request_id=request_id,
++            attempt_id=attempt_id,
++            provider="openai",
++            model="gpt-5.6-sol",
++            category="web_search",
++            usage_ceiling=WebSearchUsageUnits(
++                category="web_search",
++                input_tokens=2_000,
++                output_tokens=1_000,
++                web_search_calls=1,
++            ),
++            month_key=singapore_month_key(now),
++        )
++    )
++    values = route_fixture().model_dump(mode="python")
++    values.update(
++        route_authorization_id=uuid4(),
++        request_id=request_id,
++        attempt_id=attempt_id,
++        household_id=household_id,
++        subject_id=uuid4(),
++        session_id=uuid4(),
++        turn_id=turn_id,
++        budget_reservation_id=reservation.reservation_id,
++        idempotency_key=uuid4(),
++        pricing_version=reservation.pricing_version,
++        issued_at=now,
++        expires_at=now + timedelta(seconds=30),
++    )
++    route = SearchRouteAuthorization.model_validate(values)
++    routes = SqlSearchRouteAuthorizations()
++    async with factory() as uow:
++        await routes.persist_issued_in_uow(uow, route)
++        _, claim = await routes.consume_for_adapter_in_uow(
++            uow,
++            route.route_authorization_id,
++            now,
++        )
++        await uow.commit()
++    if transport_phase != "claim_begun":
++        await guard.mark_sent(route.budget_reservation_id, route.attempt_id)
++    if transport_phase == "network_invocation_starting":
++        calls = ProviderCallRepository(
++            factory,
++            clock,
++            RedactionReceiptRepository(factory, clock),
++            evidence=budget_evidence,
++        )
++        await calls.mark_network_invocation_starting(claim.provider_call_id)
++    return SimpleNamespace(
++        factory=factory,
++        clock=clock,
++        guard=guard,
++        route=route,
++        claim=claim,
++        port=SqlProviderCallsRevocationPort(
++            cast(IdentityUnitOfWorkFactory, factory),
++            clock.now,
++            guard,
++        ),
++    )
++
++
++async def _revoke(case):
++    return await case.port.reconcile_revoked_subject_once(
++        event_id=uuid4(),
++        family="provider_routes",
++        subject_id=case.route.subject_id,
++        through_generation=case.route.subject_authority_generation,
++        idempotency_key=uuid4(),
++    )
++
++
++async def _accounting_snapshot(case):
++    route_key = f"search.route.authorization.{case.route.route_authorization_id}"
++
++    def read(db):
++        def complete_rows(statement, parameters):
++            return tuple(
++                tuple((str(key), row[key]) for key in row)
++                for row in db.exec_driver_sql(statement, parameters).mappings().all()
++            )
++
++        return {
++            "reservation": tuple(
++                db.exec_driver_sql(
++                    "SELECT state,transport_phase,charged_micros_sgd,settled_at "
++                    "FROM budget_reservations WHERE id=?",
++                    (str(case.route.budget_reservation_id),),
++                ).one()
++            ),
++            "call": tuple(
++                db.exec_driver_sql(
++                    "SELECT outcome,transport_phase,finished_at FROM provider_calls WHERE id=?",
++                    (str(case.claim.provider_call_id),),
++                ).one()
++            ),
++            "ledger": tuple(
++                tuple(row)
++                for row in db.exec_driver_sql(
++                    "SELECT charged_micros_sgd,conservative_estimate_used,usage_json "
++                    "FROM cost_ledger WHERE reservation_id=? ORDER BY id",
++                    (str(case.route.budget_reservation_id),),
++                ).all()
++            ),
++            "complete_target_chain": {
++                "route": complete_rows(
++                    "SELECT * FROM runtime_settings WHERE key=?",
++                    (route_key,),
++                ),
++                "marker": complete_rows(
++                    "SELECT * FROM idempotency_receipts "
++                    "WHERE operation='search.route.consume' AND scope=? ORDER BY id",
++                    (str(case.route.route_authorization_id),),
++                ),
++                "call": complete_rows(
++                    "SELECT * FROM provider_calls WHERE id=?",
++                    (str(case.claim.provider_call_id),),
++                ),
++                "reservation": complete_rows(
++                    "SELECT * FROM budget_reservations WHERE id=?",
++                    (str(case.route.budget_reservation_id),),
++                ),
++                "ledger": complete_rows(
++                    "SELECT * FROM cost_ledger WHERE reservation_id=? ORDER BY id",
++                    (str(case.route.budget_reservation_id),),
++                ),
++            },
++        }
++
++    async with case.factory() as uow:
++        snapshot = await uow.run_sync(read)
++        await uow.rollback()
++    return snapshot
++
++
++@pytest.mark.asyncio
++async def test_revocation_ledger_insert_failure_rolls_back_call_and_reservation(
++    route_uow_factory,
++    route_clock,
++    catalog,
++    provider_reviews,
++    budget_evidence,
++) -> None:
++    case = await _started_revocation_case(
++        factory=route_uow_factory,
++        clock=route_clock,
++        catalog=catalog,
++        provider_reviews=provider_reviews,
++        budget_evidence=budget_evidence,
++    )
++    before = await _accounting_snapshot(case)
++    trigger = f"test_revocation_ledger_ignore_{case.route.attempt_id.hex}"
++    async with case.factory() as uow:
++        await uow.run_sync(
++            lambda db: (
++                db.exec_driver_sql(
++                    f"CREATE TRIGGER {trigger} BEFORE INSERT ON cost_ledger "
++                    "BEGIN SELECT RAISE(IGNORE); END"
++                ).rowcount
++            )
++        )
++        await uow.commit()
++    try:
++        with pytest.raises(PermissionError, match="budget_ledger_insert_failed"):
++            await _revoke(case)
++    finally:
++        async with case.factory() as uow:
++            await uow.run_sync(lambda db: db.exec_driver_sql(f"DROP TRIGGER {trigger}").rowcount)
++            await uow.commit()
++    assert await _accounting_snapshot(case) == before
++
++
++@pytest.mark.asyncio
++async def test_revocation_pricing_quarantine_rolls_back_before_freeze(
++    route_uow_factory,
++    route_clock,
++    catalog,
++    provider_reviews,
++    budget_evidence,
++) -> None:
++    case = await _started_revocation_case(
++        factory=route_uow_factory,
++        clock=route_clock,
++        catalog=catalog,
++        provider_reviews=provider_reviews,
++        budget_evidence=budget_evidence,
++    )
++    async with case.factory() as uow:
++        await uow.run_sync(
++            lambda db: (
++                db.exec_driver_sql(
++                    "UPDATE budget_reservations SET price_source_sha256=? WHERE id=?",
++                    ("f" * 64, str(case.route.budget_reservation_id)),
++                ).rowcount
++            )
++        )
++        await uow.commit()
++    before = await _accounting_snapshot(case)
++
++    with pytest.raises(PermissionError, match="budget_pricing_snapshot_invalid"):
++        await _revoke(case)
++
++    assert await _accounting_snapshot(case) == before
++    async with case.factory() as uow:
++        freeze_count = await uow.run_sync(
++            lambda db: db.exec_driver_sql(
++                "SELECT count(*) FROM runtime_settings "
++                "WHERE key LIKE 'budget.cloud_egress_freeze.%'"
++            ).scalar_one()
++        )
++        await uow.rollback()
++    assert freeze_count == 1
++
++
++@pytest.mark.asyncio
++@pytest.mark.parametrize("transport_phase", ("marked_sent", "claim_begun"))
++async def test_bound_facade_surfaces_quarantine_to_outer_transaction_owner(
++    route_uow_factory,
++    route_clock,
++    catalog,
++    provider_reviews,
++    budget_evidence,
++    transport_phase,
++) -> None:
++    case = await _started_revocation_case(
++        factory=route_uow_factory,
++        clock=route_clock,
++        catalog=catalog,
++        provider_reviews=provider_reviews,
++        budget_evidence=budget_evidence,
++        transport_phase=transport_phase,
++    )
++    async with case.factory() as uow:
++        await uow.run_sync(
++            lambda db: (
++                db.exec_driver_sql(
++                    "UPDATE budget_reservations SET price_source_sha256=? WHERE id=?",
++                    ("f" * 64, str(case.route.budget_reservation_id)),
++                ).rowcount
++            )
++        )
++        await uow.commit()
++    before = await _accounting_snapshot(case)
++
++    quarantine = None
++    async with case.factory() as uow:
++        repository = SqlProviderCallsRevocationRepository(uow, route_clock.now, case.guard)
++        try:
++            await repository.reconcile_revoked_subject_once(
++                event_id=uuid4(),
++                family="provider_routes",
++                subject_id=case.route.subject_id,
++                through_generation=case.route.subject_authority_generation,
++                idempotency_key=uuid4(),
++            )
++        except ProviderRevocationEvidenceQuarantined as error:
++            await uow.rollback()
++            quarantine = error
++        else:  # pragma: no cover - the authentic corrupt snapshot must quarantine
++            pytest.fail("bound facade accepted corrupt pricing evidence")
++    assert quarantine is not None
++    await case.guard.freeze_evidence_quarantine(
++        quarantine.request,
++        route_clock.now(),
++        quarantine.reason_code,
++    )
++
++    assert await _accounting_snapshot(case) == before
++    async with case.factory() as uow:
++        freeze_count = await uow.run_sync(
++            lambda db: db.exec_driver_sql(
++                "SELECT count(*) FROM runtime_settings "
++                "WHERE key LIKE 'budget.cloud_egress_freeze.%'"
++            ).scalar_one()
++        )
++        await uow.rollback()
++    assert freeze_count == 1
++
++
++@pytest.mark.asyncio
++async def test_repeat_revocation_verifies_terminal_accounting_without_rebooking(
++    route_uow_factory,
++    route_clock,
++    catalog,
++    provider_reviews,
++    budget_evidence,
++) -> None:
++    case = await _started_revocation_case(
++        factory=route_uow_factory,
++        clock=route_clock,
++        catalog=catalog,
++        provider_reviews=provider_reviews,
++        budget_evidence=budget_evidence,
++        transport_phase="network_invocation_starting",
++    )
++    first = await _revoke(case)
++    booked = await _accounting_snapshot(case)
++    second = await _revoke(case)
++    assert first.network_started_reservation_ids == (case.route.budget_reservation_id,)
++    assert second.network_started_reservation_ids == (case.route.budget_reservation_id,)
++    assert await _accounting_snapshot(case) == booked
++    assert len(booked["ledger"]) == 1
++
++
++@pytest.mark.asyncio
++@pytest.mark.parametrize("corruption", ("missing", "tampered"))
++async def test_terminal_revocation_fails_closed_on_missing_or_tampered_ledger(
++    route_uow_factory,
++    route_clock,
++    catalog,
++    provider_reviews,
++    budget_evidence,
++    corruption,
++) -> None:
++    case = await _started_revocation_case(
++        factory=route_uow_factory,
++        clock=route_clock,
++        catalog=catalog,
++        provider_reviews=provider_reviews,
++        budget_evidence=budget_evidence,
++    )
++    await _revoke(case)
++    async with case.factory() as uow:
++        if corruption == "missing":
++            await uow.run_sync(
++                lambda db: (
++                    db.exec_driver_sql(
++                        "DELETE FROM cost_ledger WHERE reservation_id=?",
++                        (str(case.route.budget_reservation_id),),
++                    ).rowcount
++                )
++            )
++        else:
++            await uow.run_sync(
++                lambda db: (
++                    db.exec_driver_sql(
++                        "UPDATE cost_ledger SET usage_json='{}' WHERE reservation_id=?",
++                        (str(case.route.budget_reservation_id),),
++                    ).rowcount
++                )
++            )
++        await uow.commit()
++    corrupted = await _accounting_snapshot(case)
++
++    with pytest.raises(PermissionError, match="budget_terminal_settlement_unproven"):
++        await _revoke(case)
++
++    assert await _accounting_snapshot(case) == corrupted
++
++
++@pytest.mark.asyncio
++async def test_repeat_revocation_accepts_authentic_released_unsent_replay(
++    route_uow_factory,
++    route_clock,
++    catalog,
++    provider_reviews,
++    budget_evidence,
++) -> None:
++    case = await _started_revocation_case(
++        factory=route_uow_factory,
++        clock=route_clock,
++        catalog=catalog,
++        provider_reviews=provider_reviews,
++        budget_evidence=budget_evidence,
++        transport_phase="claim_begun",
++    )
++
++    first = await _revoke(case)
++    assert first.network_started_reservation_ids == ()
++    released = await _accounting_snapshot(case)
++    second = await _revoke(case)
++
++    assert second.network_started_reservation_ids == ()
++    assert released["call"][:2] == ("cancelled", "finished")
++    assert released["reservation"][:2] == ("released", "finished")
++    assert released["ledger"] == ()
++    assert await _accounting_snapshot(case) == released
++
++
++@pytest.mark.asyncio
++async def test_initial_unsent_release_rejects_preexisting_reservation_charge(
++    route_uow_factory,
++    route_clock,
++    catalog,
++    provider_reviews,
++    budget_evidence,
++) -> None:
++    case = await _started_revocation_case(
++        factory=route_uow_factory,
++        clock=route_clock,
++        catalog=catalog,
++        provider_reviews=provider_reviews,
++        budget_evidence=budget_evidence,
++        transport_phase="claim_begun",
++    )
++
++    def corrupt_charge(db) -> None:
++        db.exec_driver_sql("PRAGMA ignore_check_constraints=ON")
++        db.exec_driver_sql(
++            "UPDATE budget_reservations SET charged_micros_sgd=1 WHERE id=?",
++            (str(case.route.budget_reservation_id),),
++        )
++        db.exec_driver_sql("PRAGMA ignore_check_constraints=OFF")
++
++    async with case.factory() as uow:
++        await uow.run_sync(corrupt_charge)
++        await uow.commit()
++    before = await _accounting_snapshot(case)
++
++    with pytest.raises(RuntimeError, match="provider_budget_reservation_release_unproven"):
++        await _revoke(case)
++
++    assert await _accounting_snapshot(case) == before
++
++
++@pytest.mark.asyncio
++async def test_initial_unsent_release_rejects_corrupt_reservation_request_binding(
++    route_uow_factory,
++    route_clock,
++    catalog,
++    provider_reviews,
++    budget_evidence,
++) -> None:
++    case = await _started_revocation_case(
++        factory=route_uow_factory,
++        clock=route_clock,
++        catalog=catalog,
++        provider_reviews=provider_reviews,
++        budget_evidence=budget_evidence,
++        transport_phase="claim_begun",
++    )
++    engine = case.factory._engine
++    with engine.connect() as connection:
++        connection.exec_driver_sql("PRAGMA foreign_keys=OFF")
++        connection.exec_driver_sql(
++            "UPDATE budget_reservations SET request_id=? WHERE id=?",
++            (str(uuid4()), str(case.route.budget_reservation_id)),
++        )
++        connection.commit()
++        connection.exec_driver_sql("PRAGMA foreign_keys=ON")
++    before = await _accounting_snapshot(case)
++
++    with pytest.raises(RuntimeError, match="provider_budget_reservation_release_unproven"):
++        await _revoke(case)
++
++    assert await _accounting_snapshot(case) == before
++
++
++@pytest.mark.asyncio
++async def test_initial_conservative_settlement_rejects_call_reservation_binding_corruption(
++    route_uow_factory,
++    route_clock,
++    catalog,
++    provider_reviews,
++    budget_evidence,
++) -> None:
++    case = await _started_revocation_case(
++        factory=route_uow_factory,
++        clock=route_clock,
++        catalog=catalog,
++        provider_reviews=provider_reviews,
++        budget_evidence=budget_evidence,
++    )
++    corrupted_request_id = uuid4()
++    corrupted_route = case.route.model_copy(update={"request_id": corrupted_request_id})
++    engine = case.factory._engine
++    with engine.connect() as connection:
++        assert connection.exec_driver_sql("PRAGMA foreign_keys").scalar_one() == 1
++        try:
++            connection.exec_driver_sql("PRAGMA foreign_keys=OFF")
++            connection.exec_driver_sql(
++                "UPDATE provider_calls SET request_id=? WHERE id=?",
++                (str(corrupted_request_id), str(case.claim.provider_call_id)),
++            )
++            connection.exec_driver_sql(
++                "UPDATE runtime_settings SET value_json=? WHERE key=?",
++                (
++                    canonical_bytes(corrupted_route).decode("utf-8"),
++                    f"search.route.authorization.{case.route.route_authorization_id}",
++                ),
++            )
++            connection.commit()
++        finally:
++            connection.rollback()
++            connection.exec_driver_sql("PRAGMA foreign_keys=ON")
++            assert connection.exec_driver_sql("PRAGMA foreign_keys").scalar_one() == 1
++    before = await _accounting_snapshot(case)
++
++    with pytest.raises(PermissionError, match="budget_transport_proof_quarantined"):
++        await _revoke(case)
++
++    assert await _accounting_snapshot(case) == before
++
++
++@pytest.mark.asyncio
++async def test_initial_unsent_release_pricing_quarantine_rolls_back_before_freeze(
++    route_uow_factory,
++    route_clock,
++    catalog,
++    provider_reviews,
++    budget_evidence,
++) -> None:
++    case = await _started_revocation_case(
++        factory=route_uow_factory,
++        clock=route_clock,
++        catalog=catalog,
++        provider_reviews=provider_reviews,
++        budget_evidence=budget_evidence,
++        transport_phase="claim_begun",
++    )
++    async with case.factory() as uow:
++        await uow.run_sync(
++            lambda db: (
++                db.exec_driver_sql(
++                    "UPDATE budget_reservations SET price_source_sha256=? WHERE id=?",
++                    ("f" * 64, str(case.route.budget_reservation_id)),
++                ).rowcount
++            )
++        )
++        await uow.commit()
++    before = await _accounting_snapshot(case)
++
++    with pytest.raises(PermissionError, match="budget_pricing_snapshot_invalid"):
++        await _revoke(case)
++
++    assert await _accounting_snapshot(case) == before
++    async with case.factory() as uow:
++        freeze_count = await uow.run_sync(
++            lambda db: db.exec_driver_sql(
++                "SELECT count(*) FROM runtime_settings "
++                "WHERE key LIKE 'budget.cloud_egress_freeze.%'"
++            ).scalar_one()
++        )
++        await uow.rollback()
++    assert freeze_count == 1
++
++
++@pytest.mark.asyncio
++async def test_revocation_settles_finished_provider_work_without_historical_backfill(
++    route_uow_factory,
++    route_clock,
++    catalog,
++    provider_reviews,
++    budget_evidence,
++) -> None:
++    case = await _started_revocation_case(
++        factory=route_uow_factory,
++        clock=route_clock,
++        catalog=catalog,
++        provider_reviews=provider_reviews,
++        budget_evidence=budget_evidence,
++        transport_phase="network_invocation_starting",
++    )
++    calls = ProviderCallRepository(
++        case.factory,
++        case.clock,
++        RedactionReceiptRepository(case.factory, case.clock),
++        evidence=budget_evidence,
++    )
++    await calls.finish(case.claim.provider_call_id, "ambiguous", case.route)
++    before = await _accounting_snapshot(case)
++    assert before["call"][:2] == ("ambiguous", "finished")
++    assert before["reservation"][:2] == ("sent", "finished")
++    assert before["ledger"] == ()
++
++    result = await _revoke(case)
++
++    booked = await _accounting_snapshot(case)
++    assert result.network_started_reservation_ids == (case.route.budget_reservation_id,)
++    assert booked["reservation"][:2] == ("settled", "finished")
++    assert len(booked["ledger"]) == 1
+--- a/tests/integration/search/test_search_receipts.py
++++ b/tests/integration/search/test_search_receipts.py
+@@ -98,20 +98,25 @@
+     provider_reviews,
+     budget_evidence,
+     settle: bool = True,
++    budget_guard: BudgetGuard | None = None,
+ ) -> tuple[SearchRouteAuthorization, SimpleNamespace | None]:
+     now = route_clock.now()
+     request_id = uuid4()
+     attempt_id = uuid4()
+     household_id = uuid4()
+     turn_id = uuid4()
+-    guard = BudgetGuard(
+-        async_uow_factory,
+-        route_clock,
+-        catalog,
+-        provider_reviews,
+-        budget_evidence,
+-        hard_limit=150_000_000,
+-        soft_limit=100_000_000,
++    guard = (
++        BudgetGuard(
++            async_uow_factory,
++            route_clock,
++            catalog,
++            provider_reviews,
++            budget_evidence,
++            hard_limit=150_000_000,
++            soft_limit=100_000_000,
++        )
++        if budget_guard is None
++        else budget_guard
+     )
+     reservation = await guard.reserve(
+         BudgetReservationRequest(
+@@ -363,12 +368,21 @@
+     provider_reviews,
+     budget_evidence,
+ ) -> None:
++    guard = BudgetGuard(
++        async_uow_factory,
++        route_clock,
++        catalog,
++        provider_reviews,
++        budget_evidence,
++        hard_limit=150_000_000,
++        soft_limit=100_000_000,
++    )
+     outbox = SearchRouteRevocationOutbox(async_uow_factory)
+     effects = SearchRouteRevocationEffects(outbox)
+     worker = SearchRouteRevocationWorker(
+         outbox,
+         SearchActiveTaskRegistry(),
+-        SqlProviderCallsRevocationPort(async_uow_factory, route_clock.now),
++        SqlProviderCallsRevocationPort(async_uow_factory, route_clock.now, guard),
+         route_clock,
+     )
+     async_uow_factory.register_commit_signal("search_route_revocation", worker)
+@@ -378,6 +392,7 @@
+         catalog=catalog,
+         provider_reviews=provider_reviews,
+         budget_evidence=budget_evidence,
++        budget_guard=guard,
+     )
+     assert ledger is not None
+     draft = _draft(route)
+--- a/tests/integration/search/test_search_revocation.py
++++ b/tests/integration/search/test_search_revocation.py
+@@ -7,9 +7,12 @@
+ import pytest
+ from sqlalchemy.exc import IntegrityError
+ from tuntun_contracts.base import Commitment, canonical_bytes
++from tuntun_contracts.budget import BudgetReservationRequest, WebSearchUsageUnits
+ from tuntun_contracts.search import SanitizedSearchRequest, SearchRouteAuthorization
+ from tuntun_core.adapters.sqlcipher.async_unit_of_work import AsyncUnitOfWorkFactory
+ from tuntun_core.adapters.sqlcipher.identity_repositories import SqlProviderCallsRevocationPort
++from tuntun_core.services.budget.guard import BudgetGuard
++from tuntun_core.services.budget.month import singapore_month_key
+ from tuntun_core.services.resilience import CircuitBreaker
+ from tuntun_core.services.search.provider_execution import SearchProviderExecutionAuthority
+ from tuntun_core.services.search.route_authorization import (
+@@ -27,7 +30,9 @@
+ 
+ from tests.integration.search.test_search_route_persistence import Db, Uow
+ 
++pytest_plugins = ("tests.fixtures.budget",)
+ 
++
+ def commitment() -> Commitment:
+     return Commitment(
+         algorithm="HMAC-SHA-256",
+@@ -416,6 +421,9 @@
+ async def test_revocation_rollback_does_not_cancel_active_search_or_enqueue_outbox(
+     migrated_sqlcipher_engine,
+     clock,
++    catalog,
++    provider_reviews,
++    budget_evidence,
+ ) -> None:
+     engine = migrated_sqlcipher_engine.engine
+     uow_factory = AsyncUnitOfWorkFactory(engine)
+@@ -437,10 +445,23 @@
+     registry = SearchActiveTaskRegistry()
+     active = ActiveSearchTasks({subject_id})
+     registry.register("fixture", active)
++    budget_guard = BudgetGuard(
++        uow_factory,
++        clock,
++        catalog,
++        provider_reviews,
++        budget_evidence,
++        hard_limit=150_000_000,
++        soft_limit=100_000_000,
++    )
+     worker = SearchRouteRevocationWorker(
+         outbox,
+         registry,
+-        SqlProviderCallsRevocationPort(cast(IdentityUnitOfWorkFactory, uow_factory), clock.now),
++        SqlProviderCallsRevocationPort(
++            cast(IdentityUnitOfWorkFactory, uow_factory),
++            clock.now,
++            budget_guard,
++        ),
+         clock,
+     )
+     uow_factory.register_commit_signal("search_route_revocation", worker)
+@@ -1115,23 +1136,54 @@
+ async def test_revocation_worker_restart_replay_cancels_and_settles_consumed_search_call_once(
+     migrated_sqlcipher_engine,
+     clock,
++    catalog,
++    provider_reviews,
++    budget_evidence,
+ ) -> None:
+     engine = migrated_sqlcipher_engine.engine
+     uow_factory = AsyncUnitOfWorkFactory(engine)
+     subject_id = UUID("00000000-0000-4000-8000-000000000631")
+     request_id = UUID("00000000-0000-4000-8000-000000000633")
+     authorization_id = UUID("00000000-0000-4000-8000-000000000634")
+-    reservation_id = UUID("00000000-0000-4000-8000-000000000635")
+     attempt_id = UUID("00000000-0000-4000-8000-000000000636")
+     event_id = UUID("00000000-0000-4000-8000-000000000637")
+     now = clock.now()
+     route_authorization = route(1700, subject_id)
++    budget_guard = BudgetGuard(
++        uow_factory,
++        clock,
++        catalog,
++        provider_reviews,
++        budget_evidence,
++        hard_limit=150_000_000,
++        soft_limit=100_000_000,
++    )
++    reservation = await budget_guard.reserve(
++        BudgetReservationRequest(
++            household_id=route_authorization.household_id,
++            turn_id=route_authorization.turn_id,
++            request_id=request_id,
++            attempt_id=attempt_id,
++            provider=route_authorization.provider,
++            model=route_authorization.model,
++            category="web_search",
++            usage_ceiling=WebSearchUsageUnits(
++                category="web_search",
++                input_tokens=2_000,
++                output_tokens=1_000,
++                web_search_calls=1,
++            ),
++            month_key=singapore_month_key(now),
++        )
++    )
++    reservation_id = reservation.reservation_id
+     route_authorization = route_authorization.model_copy(
+         update={
+             "route_authorization_id": authorization_id,
+             "request_id": request_id,
+             "attempt_id": attempt_id,
+             "budget_reservation_id": reservation_id,
++            "pricing_version": reservation.pricing_version,
+             "issued_at": now,
+             "expires_at": now + timedelta(seconds=30),
+         }
+@@ -1139,15 +1191,6 @@
+     repo = SqlSearchRouteAuthorizations()
+     outbox = SearchRouteRevocationOutbox(cast(IdentityUnitOfWorkFactory, uow_factory))
+     try:
+-        with engine.begin() as connection:
+-            _insert_search_budget_reservation(
+-                connection,
+-                reservation_id=reservation_id,
+-                request_id=request_id,
+-                attempt_id=attempt_id,
+-                transport_phase="not_claimed",
+-                now=now,
+-            )
+         async with uow_factory() as uow:
+             await repo.persist_issued_in_uow(uow, route_authorization)
+             await uow.commit()
+@@ -1161,16 +1204,7 @@
+             assert consumed_route == route_authorization
+             await uow.commit()
+         call_id = claim.provider_call_id
+-        with engine.begin() as connection:
+-            connection.exec_driver_sql(
+-                "UPDATE budget_reservations SET state='sent',transport_phase='marked_sent' "
+-                "WHERE id=?",
+-                (str(reservation_id),),
+-            )
+-            connection.exec_driver_sql(
+-                "UPDATE provider_calls SET transport_phase='marked_sent' WHERE id=?",
+-                (str(call_id),),
+-            )
++        await budget_guard.mark_sent(reservation_id, attempt_id)
+         async with uow_factory() as uow:
+             await outbox.enqueue_in_uow(
+                 uow,
+@@ -1188,7 +1222,11 @@
+         restarted_worker = SearchRouteRevocationWorker(
+             outbox,
+             registry,
+-            SqlProviderCallsRevocationPort(cast(IdentityUnitOfWorkFactory, uow_factory), clock.now),
++            SqlProviderCallsRevocationPort(
++                cast(IdentityUnitOfWorkFactory, uow_factory),
++                clock.now,
++                budget_guard,
++            ),
+             clock,
+         )
+ 
+@@ -1196,8 +1234,21 @@
+         assert active.cancelled_subjects == [subject_id]
+         assert _provider_revocation_rows(engine, call_id, reservation_id) == (
+             ("ambiguous", "finished", utc_storage(clock.now())),
+-            ("settled", "finished", 100, utc_storage(clock.now())),
++            (
++                "settled",
++                "finished",
++                reservation.amount_micros_sgd,
++                utc_storage(clock.now()),
++            ),
+         )
++        with engine.connect() as connection:
++            assert (
++                connection.exec_driver_sql(
++                    "SELECT COUNT(*) FROM cost_ledger WHERE reservation_id=?",
++                    (str(reservation_id),),
++                ).scalar_one()
++                == 1
++            )
+ 
+         assert await restarted_worker.run_one_periodic_drain() == 0
+         assert active.cancelled_subjects == [subject_id]
+@@ -1210,27 +1261,54 @@
+ async def test_revocation_worker_restart_replay_releases_consumed_unsent_search_call_once(
+     migrated_sqlcipher_engine,
+     clock,
++    catalog,
++    provider_reviews,
++    budget_evidence,
+ ) -> None:
+     engine = migrated_sqlcipher_engine.engine
+     uow_factory = AsyncUnitOfWorkFactory(engine)
+     subject_id = UUID("00000000-0000-4000-8000-000000000651")
+     event_id = UUID("00000000-0000-4000-8000-000000000652")
+     now = clock.now()
+-    route_authorization = route(1900, subject_id).model_copy(
+-        update={"issued_at": now, "expires_at": now + timedelta(seconds=30)}
++    route_authorization = route(1900, subject_id)
++    budget_guard = BudgetGuard(
++        uow_factory,
++        clock,
++        catalog,
++        provider_reviews,
++        budget_evidence,
++        hard_limit=150_000_000,
++        soft_limit=100_000_000,
+     )
++    reservation = await budget_guard.reserve(
++        BudgetReservationRequest(
++            household_id=route_authorization.household_id,
++            turn_id=route_authorization.turn_id,
++            request_id=route_authorization.request_id,
++            attempt_id=route_authorization.attempt_id,
++            provider=route_authorization.provider,
++            model=route_authorization.model,
++            category="web_search",
++            usage_ceiling=WebSearchUsageUnits(
++                category="web_search",
++                input_tokens=2_000,
++                output_tokens=1_000,
++                web_search_calls=1,
++            ),
++            month_key=singapore_month_key(now),
++        )
++    )
++    route_authorization = route_authorization.model_copy(
++        update={
++            "budget_reservation_id": reservation.reservation_id,
++            "pricing_version": reservation.pricing_version,
++            "issued_at": now,
++            "expires_at": now + timedelta(seconds=30),
++        }
++    )
+     repo = SqlSearchRouteAuthorizations()
+     outbox = SearchRouteRevocationOutbox(cast(IdentityUnitOfWorkFactory, uow_factory))
+     try:
+-        with engine.begin() as connection:
+-            _insert_search_budget_reservation(
+-                connection,
+-                reservation_id=route_authorization.budget_reservation_id,
+-                request_id=route_authorization.request_id,
+-                attempt_id=route_authorization.attempt_id,
+-                transport_phase="not_claimed",
+-                now=now,
+-            )
+         async with uow_factory() as uow:
+             await repo.persist_issued_in_uow(uow, route_authorization)
+             await uow.commit()
+@@ -1259,7 +1337,11 @@
+         restarted_worker = SearchRouteRevocationWorker(
+             outbox,
+             registry,
+-            SqlProviderCallsRevocationPort(cast(IdentityUnitOfWorkFactory, uow_factory), clock.now),
++            SqlProviderCallsRevocationPort(
++                cast(IdentityUnitOfWorkFactory, uow_factory),
++                clock.now,
++                budget_guard,
++            ),
+             clock,
+         )
+ 
+--- a/tests/integration/identity/test_local_authentication.py
++++ b/tests/integration/identity/test_local_authentication.py
+@@ -22,7 +22,6 @@
+ from tuntun_core.adapters.sqlcipher.async_unit_of_work import AsyncUnitOfWorkFactory
+ from tuntun_core.bootstrap.container import (
+     build_task1_identity_container,
+-    build_task1_sqlcipher_uow_factory,
+ )
+ from tuntun_core.services.auth import local as local_auth_module
+ from tuntun_core.services.auth.local import (
+@@ -38,7 +37,11 @@
+ from tuntun_core.services.data_lifecycle.export import profile_delete_parameters
+ from tuntun_core.services.storage_time import utc_storage
+ 
+-from tests.identity_support import task1_test_identity_keys
++from tests.identity_support import (
++    build_test_task1_accounting_factory,
++    task1_test_identity_keys,
++)
++from tests.integration.storage.conftest import migrated_database as migrated_database
+ 
+ _OWNER_PASSKEY_SECRET = "owner-passkey-fixture-0123456789abcdef0123456789abcdef"
+ _GUARDIAN_PASSKEY_SECRET = "guardian-passkey-fixture-0123456789abcdef0123456789ab"
+@@ -114,7 +117,7 @@
+         profile_class="owner",
+         now=now,
+     )
+-    uow_factory = build_task1_sqlcipher_uow_factory(
++    uow_factory, uow_factory_budget_guard = build_test_task1_accounting_factory(
+         migrated_sqlcipher_engine.engine,
+         clock,
+         keys,
+@@ -124,6 +127,7 @@
+             uow_factory,
+             clock,
+             keys,
++            budget_guard=uow_factory_budget_guard,
+         ).identity_services.authentication
+         assert auth.__class__.__name__ == "LocalAuthenticationService"
+         await _bootstrap(auth).provision_credential(
+@@ -260,7 +264,7 @@
+         profile_class="owner",
+         now=now,
+     )
+-    uow_factory = build_task1_sqlcipher_uow_factory(
++    uow_factory, uow_factory_budget_guard = build_test_task1_accounting_factory(
+         migrated_sqlcipher_engine.engine,
+         clock,
+         keys,
+@@ -270,6 +274,7 @@
+             uow_factory,
+             clock,
+             keys,
++            budget_guard=uow_factory_budget_guard,
+         ).identity_services.authentication
+         binding = _binding(
+             keys,
+@@ -561,7 +566,7 @@
+         profile_class="owner",
+         now=now,
+     )
+-    uow_factory = build_task1_sqlcipher_uow_factory(
++    uow_factory, uow_factory_budget_guard = build_test_task1_accounting_factory(
+         migrated_sqlcipher_engine.engine,
+         clock,
+         keys,
+@@ -571,6 +576,7 @@
+             uow_factory,
+             clock,
+             keys,
++            budget_guard=uow_factory_budget_guard,
+         ).identity_services.authentication
+         if not isinstance(auth, LocalAuthenticationService):
+             raise TypeError("local authentication service required")
+@@ -646,7 +652,7 @@
+         profile_class="owner",
+         now=now,
+     )
+-    uow_factory = build_task1_sqlcipher_uow_factory(
++    uow_factory, uow_factory_budget_guard = build_test_task1_accounting_factory(
+         migrated_sqlcipher_engine.engine,
+         clock,
+         keys,
+@@ -656,6 +662,7 @@
+             uow_factory,
+             clock,
+             keys,
++            budget_guard=uow_factory_budget_guard,
+         ).identity_services.authentication
+         if not isinstance(auth, LocalAuthenticationService):
+             raise TypeError("local authentication service required")
+@@ -727,7 +734,7 @@
+         profile_class="owner",
+         now=now,
+     )
+-    uow_factory = build_task1_sqlcipher_uow_factory(
++    uow_factory, uow_factory_budget_guard = build_test_task1_accounting_factory(
+         migrated_sqlcipher_engine.engine,
+         clock,
+         keys,
+@@ -737,6 +744,7 @@
+             uow_factory,
+             clock,
+             keys,
++            budget_guard=uow_factory_budget_guard,
+         ).identity_services.authentication
+         await _bootstrap(auth).provision_credential(
+             household_id=household_id,
+@@ -817,7 +825,7 @@
+         profile_class="owner",
+         now=now,
+     )
+-    uow_factory = build_task1_sqlcipher_uow_factory(
++    uow_factory, uow_factory_budget_guard = build_test_task1_accounting_factory(
+         migrated_sqlcipher_engine.engine,
+         clock,
+         keys,
+@@ -827,6 +835,7 @@
+             uow_factory,
+             clock,
+             keys,
++            budget_guard=uow_factory_budget_guard,
+         ).identity_services.authentication
+         await _bootstrap(auth).provision_credential(
+             household_id=household_id,
+@@ -890,7 +899,7 @@
+         profile_class="owner",
+         now=now,
+     )
+-    uow_factory = build_task1_sqlcipher_uow_factory(
++    uow_factory, uow_factory_budget_guard = build_test_task1_accounting_factory(
+         migrated_sqlcipher_engine.engine,
+         clock,
+         keys,
+@@ -900,6 +909,7 @@
+             uow_factory,
+             clock,
+             keys,
++            budget_guard=uow_factory_budget_guard,
+         ).identity_services.authentication
+         await _bootstrap(auth).provision_credential(
+             household_id=household_id,
+@@ -967,7 +977,7 @@
+         guardian_generation=1,
+         now=now,
+     )
+-    uow_factory = build_task1_sqlcipher_uow_factory(
++    uow_factory, uow_factory_budget_guard = build_test_task1_accounting_factory(
+         migrated_sqlcipher_engine.engine,
+         clock,
+         keys,
+@@ -977,6 +987,7 @@
+             uow_factory,
+             clock,
+             keys,
++            budget_guard=uow_factory_budget_guard,
+         ).identity_services.authentication
+         await _bootstrap(auth).provision_credential(
+             household_id=household_id,
+@@ -1040,7 +1051,7 @@
+         profile_class="adult",
+         now=now,
+     )
+-    uow_factory = build_task1_sqlcipher_uow_factory(
++    uow_factory, uow_factory_budget_guard = build_test_task1_accounting_factory(
+         migrated_sqlcipher_engine.engine,
+         clock,
+         keys,
+@@ -1050,6 +1061,7 @@
+             uow_factory,
+             clock,
+             keys,
++            budget_guard=uow_factory_budget_guard,
+         ).identity_services.authentication
+         binding = _binding(
+             keys,
+@@ -1102,7 +1114,7 @@
+         profile_class="owner",
+         now=now,
+     )
+-    uow_factory = build_task1_sqlcipher_uow_factory(
++    uow_factory, uow_factory_budget_guard = build_test_task1_accounting_factory(
+         migrated_sqlcipher_engine.engine,
+         clock,
+         keys,
+@@ -1112,6 +1124,7 @@
+             uow_factory,
+             clock,
+             keys,
++            budget_guard=uow_factory_budget_guard,
+         ).identity_services.authentication
+         await _bootstrap(auth).provision_credential(
+             household_id=household_id,
+@@ -1182,7 +1195,7 @@
+         profile_class="owner",
+         now=now,
+     )
+-    uow_factory = build_task1_sqlcipher_uow_factory(
++    uow_factory, uow_factory_budget_guard = build_test_task1_accounting_factory(
+         migrated_sqlcipher_engine.engine,
+         clock,
+         keys,
+@@ -1192,6 +1205,7 @@
+             uow_factory,
+             clock,
+             keys,
++            budget_guard=uow_factory_budget_guard,
+         ).identity_services.authentication
+         await _bootstrap(auth).provision_credential(
+             household_id=household_id,
+@@ -1259,7 +1273,7 @@
+         profile_class="owner",
+         now=now,
+     )
+-    uow_factory = build_task1_sqlcipher_uow_factory(
++    uow_factory, uow_factory_budget_guard = build_test_task1_accounting_factory(
+         migrated_sqlcipher_engine.engine,
+         clock,
+         keys,
+@@ -1269,6 +1283,7 @@
+             uow_factory,
+             clock,
+             keys,
++            budget_guard=uow_factory_budget_guard,
+         ).identity_services.authentication
+         await _bootstrap(auth).provision_credential(
+             household_id=household_id,
+@@ -1327,7 +1342,7 @@
+         profile_class="owner",
+         now=now,
+     )
+-    uow_factory = build_task1_sqlcipher_uow_factory(
++    uow_factory, uow_factory_budget_guard = build_test_task1_accounting_factory(
+         migrated_sqlcipher_engine.engine,
+         clock,
+         keys,
+@@ -1337,6 +1352,7 @@
+             uow_factory,
+             clock,
+             keys,
++            budget_guard=uow_factory_budget_guard,
+         ).identity_services.authentication
+         await _bootstrap(auth).provision_credential(
+             household_id=household_id,
+@@ -1407,7 +1423,7 @@
+         profile_class="owner",
+         now=now,
+     )
+-    uow_factory = build_task1_sqlcipher_uow_factory(
++    uow_factory, uow_factory_budget_guard = build_test_task1_accounting_factory(
+         migrated_sqlcipher_engine.engine,
+         clock,
+         keys,
+@@ -1417,6 +1433,7 @@
+             uow_factory,
+             clock,
+             keys,
++            budget_guard=uow_factory_budget_guard,
+         ).identity_services.authentication
+         await _bootstrap(auth).provision_credential(
+             household_id=household_id,
+@@ -1478,7 +1495,7 @@
+         profile_class="owner",
+         now=now,
+     )
+-    uow_factory = build_task1_sqlcipher_uow_factory(
++    uow_factory, uow_factory_budget_guard = build_test_task1_accounting_factory(
+         migrated_sqlcipher_engine.engine,
+         clock,
+         keys,
+@@ -1488,6 +1505,7 @@
+             uow_factory,
+             clock,
+             keys,
++            budget_guard=uow_factory_budget_guard,
+         ).identity_services.authentication
+ 
+         with pytest.raises(ValueError, match="passkey secret must be high entropy material"):
+@@ -1526,7 +1544,7 @@
+         profile_class="owner",
+         now=now,
+     )
+-    uow_factory = build_task1_sqlcipher_uow_factory(
++    uow_factory, uow_factory_budget_guard = build_test_task1_accounting_factory(
+         migrated_sqlcipher_engine.engine,
+         clock,
+         keys,
+@@ -1536,6 +1554,7 @@
+             uow_factory,
+             clock,
+             keys,
++            budget_guard=uow_factory_budget_guard,
+         ).identity_services.authentication
+         await _bootstrap(auth).provision_credential(
+             household_id=household_id,
+@@ -1611,7 +1630,7 @@
+         profile_class="owner",
+         now=now,
+     )
+-    uow_factory = build_task1_sqlcipher_uow_factory(
++    uow_factory, uow_factory_budget_guard = build_test_task1_accounting_factory(
+         migrated_sqlcipher_engine.engine,
+         clock,
+         keys,
+@@ -1621,6 +1640,7 @@
+             uow_factory,
+             clock,
+             keys,
++            budget_guard=uow_factory_budget_guard,
+         ).identity_services.authentication
+         if not isinstance(auth, LocalAuthenticationService):
+             raise TypeError("local authentication service required")
+@@ -1698,7 +1718,7 @@
+         profile_class="owner",
+         now=now,
+     )
+-    uow_factory = build_task1_sqlcipher_uow_factory(
++    uow_factory, uow_factory_budget_guard = build_test_task1_accounting_factory(
+         migrated_sqlcipher_engine.engine,
+         clock,
+         keys,
+@@ -1708,6 +1728,7 @@
+             uow_factory,
+             clock,
+             keys,
++            budget_guard=uow_factory_budget_guard,
+         ).identity_services.authentication
+         if not isinstance(auth, LocalAuthenticationService):
+             raise TypeError("local authentication service required")
+@@ -1789,7 +1810,7 @@
+         profile_class="owner",
+         now=now,
+     )
+-    uow_factory = build_task1_sqlcipher_uow_factory(
++    uow_factory, uow_factory_budget_guard = build_test_task1_accounting_factory(
+         migrated_sqlcipher_engine.engine,
+         clock,
+         keys,
+@@ -1799,6 +1820,7 @@
+             uow_factory,
+             clock,
+             keys,
++            budget_guard=uow_factory_budget_guard,
+         ).identity_services.authentication
+         if not isinstance(auth, LocalAuthenticationService):
+             raise TypeError("local authentication service required")
+@@ -1878,7 +1900,7 @@
+         profile_class="owner",
+         now=now,
+     )
+-    uow_factory = build_task1_sqlcipher_uow_factory(
++    uow_factory, uow_factory_budget_guard = build_test_task1_accounting_factory(
+         migrated_sqlcipher_engine.engine,
+         clock,
+         keys,
+@@ -1888,6 +1910,7 @@
+             uow_factory,
+             clock,
+             keys,
++            budget_guard=uow_factory_budget_guard,
+         ).identity_services.authentication
+         if not isinstance(auth, LocalAuthenticationService):
+             raise TypeError("local authentication service required")
+@@ -1969,7 +1992,7 @@
+         profile_class="owner",
+         now=now,
+     )
+-    uow_factory = build_task1_sqlcipher_uow_factory(
++    uow_factory, uow_factory_budget_guard = build_test_task1_accounting_factory(
+         migrated_sqlcipher_engine.engine,
+         clock,
+         keys,
+@@ -1979,6 +2002,7 @@
+             uow_factory,
+             clock,
+             keys,
++            budget_guard=uow_factory_budget_guard,
+         ).identity_services.authentication
+         credential_id = await _bootstrap(auth).provision_credential(
+             household_id=household_id,
+@@ -2036,7 +2060,7 @@
+         profile_class="owner",
+         now=now,
+     )
+-    uow_factory = build_task1_sqlcipher_uow_factory(
++    uow_factory, uow_factory_budget_guard = build_test_task1_accounting_factory(
+         migrated_sqlcipher_engine.engine,
+         clock,
+         keys,
+@@ -2046,6 +2070,7 @@
+             uow_factory,
+             clock,
+             keys,
++            budget_guard=uow_factory_budget_guard,
+         ).identity_services.authentication
+         if not isinstance(auth, LocalAuthenticationService):
+             raise TypeError("local authentication service required")
+@@ -2117,7 +2142,7 @@
+         profile_class="owner",
+         now=now,
+     )
+-    uow_factory = build_task1_sqlcipher_uow_factory(
++    uow_factory, uow_factory_budget_guard = build_test_task1_accounting_factory(
+         migrated_sqlcipher_engine.engine,
+         clock,
+         keys,
+@@ -2127,6 +2152,7 @@
+             uow_factory,
+             clock,
+             keys,
++            budget_guard=uow_factory_budget_guard,
+         ).identity_services.authentication
+         if not isinstance(auth, LocalAuthenticationService):
+             raise TypeError("local authentication service required")
+@@ -2201,7 +2227,7 @@
+         profile_class="owner",
+         now=now,
+     )
+-    uow_factory = build_task1_sqlcipher_uow_factory(
++    uow_factory, uow_factory_budget_guard = build_test_task1_accounting_factory(
+         migrated_sqlcipher_engine.engine,
+         clock,
+         keys,
+@@ -2211,6 +2237,7 @@
+             uow_factory,
+             clock,
+             keys,
++            budget_guard=uow_factory_budget_guard,
+         ).identity_services.authentication
+         if not isinstance(auth, LocalAuthenticationService):
+             raise TypeError("local authentication service required")
+@@ -2289,7 +2316,7 @@
+         profile_class="owner",
+         now=now,
+     )
+-    uow_factory = build_task1_sqlcipher_uow_factory(
++    uow_factory, uow_factory_budget_guard = build_test_task1_accounting_factory(
+         migrated_sqlcipher_engine.engine,
+         clock,
+         keys,
+@@ -2299,6 +2326,7 @@
+             uow_factory,
+             clock,
+             keys,
++            budget_guard=uow_factory_budget_guard,
+         ).identity_services.authentication
+         if not isinstance(auth, LocalAuthenticationService):
+             raise TypeError("local authentication service required")
+@@ -2412,7 +2440,7 @@
+         profile_class="owner",
+         now=now,
+     )
+-    uow_factory = build_task1_sqlcipher_uow_factory(
++    uow_factory, uow_factory_budget_guard = build_test_task1_accounting_factory(
+         migrated_sqlcipher_engine.engine,
+         clock,
+         keys,
+@@ -2424,6 +2452,7 @@
+             uow_factory,
+             clock,
+             keys,
++            budget_guard=uow_factory_budget_guard,
+         ).identity_services.authentication
+         if not isinstance(auth, LocalAuthenticationService):
+             raise TypeError("local authentication service required")
+@@ -2529,7 +2558,7 @@
+         profile_class="owner",
+         now=now,
+     )
+-    uow_factory = build_task1_sqlcipher_uow_factory(
++    uow_factory, uow_factory_budget_guard = build_test_task1_accounting_factory(
+         migrated_sqlcipher_engine.engine,
+         clock,
+         keys,
+@@ -2541,6 +2570,7 @@
+             uow_factory,
+             clock,
+             keys,
++            budget_guard=uow_factory_budget_guard,
+         ).identity_services.authentication
+         if not isinstance(auth, LocalAuthenticationService):
+             raise TypeError("local authentication service required")
+@@ -2677,7 +2707,7 @@
+         profile_class="owner",
+         now=now,
+     )
+-    uow_factory = build_task1_sqlcipher_uow_factory(
++    uow_factory, uow_factory_budget_guard = build_test_task1_accounting_factory(
+         migrated_sqlcipher_engine.engine,
+         clock,
+         keys,
+@@ -2689,6 +2719,7 @@
+             uow_factory,
+             clock,
+             keys,
++            budget_guard=uow_factory_budget_guard,
+         ).identity_services.authentication
+         if not isinstance(auth, LocalAuthenticationService):
+             raise TypeError("local authentication service required")
+@@ -2827,7 +2858,7 @@
+     monkeypatch: pytest.MonkeyPatch,
+ ) -> None:
+     keys = task1_test_identity_keys()
+-    uow_factory = build_task1_sqlcipher_uow_factory(
++    uow_factory, uow_factory_budget_guard = build_test_task1_accounting_factory(
+         migrated_sqlcipher_engine.engine,
+         clock,
+         keys,
+@@ -2837,6 +2868,7 @@
+             uow_factory,
+             clock,
+             keys,
++            budget_guard=uow_factory_budget_guard,
+         ).identity_services.authentication
+         if not isinstance(auth, LocalAuthenticationService):
+             raise TypeError("local authentication service required")
+@@ -2873,12 +2905,12 @@
+         profile_class="owner",
+         now=now,
+     )
+-    uow_factory = build_task1_sqlcipher_uow_factory(
++    uow_factory, uow_factory_budget_guard = build_test_task1_accounting_factory(
+         migrated_sqlcipher_engine.engine,
+         clock,
+         keys,
+     )
+-    uow_factory_peer = build_task1_sqlcipher_uow_factory(
++    uow_factory_peer, uow_factory_peer_budget_guard = build_test_task1_accounting_factory(
+         migrated_sqlcipher_engine.engine,
+         clock,
+         keys,
+@@ -2888,6 +2920,7 @@
+             uow_factory,
+             clock,
+             keys,
++            budget_guard=uow_factory_budget_guard,
+         ).identity_services.authentication
+         if not isinstance(auth, LocalAuthenticationService):
+             raise TypeError("local authentication service required")
+@@ -2895,6 +2928,7 @@
+             uow_factory_peer,
+             clock,
+             keys,
++            budget_guard=uow_factory_peer_budget_guard,
+         ).identity_services.authentication
+         if not isinstance(auth_peer, LocalAuthenticationService):
+             raise TypeError("local authentication service required")
+@@ -3014,7 +3048,7 @@
+         profile_class="owner",
+         now=now,
+     )
+-    uow_factory = build_task1_sqlcipher_uow_factory(
++    uow_factory, uow_factory_budget_guard = build_test_task1_accounting_factory(
+         migrated_sqlcipher_engine.engine,
+         clock,
+         keys,
+@@ -3024,6 +3058,7 @@
+             uow_factory,
+             clock,
+             keys,
++            budget_guard=uow_factory_budget_guard,
+         ).identity_services.authentication
+         if not isinstance(auth, LocalAuthenticationService):
+             raise TypeError("local authentication service required")
+@@ -3159,7 +3194,7 @@
+         profile_class="owner",
+         now=now,
+     )
+-    uow_factory = build_task1_sqlcipher_uow_factory(
++    uow_factory, uow_factory_budget_guard = build_test_task1_accounting_factory(
+         migrated_sqlcipher_engine.engine,
+         clock,
+         keys,
+@@ -3169,6 +3204,7 @@
+             uow_factory,
+             clock,
+             keys,
++            budget_guard=uow_factory_budget_guard,
+         ).identity_services.authentication
+         if not isinstance(auth, LocalAuthenticationService):
+             raise TypeError("local authentication service required")
+@@ -3301,7 +3337,7 @@
+     clock,
+ ) -> None:
+     keys = task1_test_identity_keys()
+-    uow_factory = build_task1_sqlcipher_uow_factory(
++    uow_factory, uow_factory_budget_guard = build_test_task1_accounting_factory(
+         migrated_sqlcipher_engine.engine,
+         clock,
+         keys,
+@@ -3346,6 +3382,7 @@
+             uow_factory,
+             clock,
+             keys,
++            budget_guard=uow_factory_budget_guard,
+         ).identity_services.authentication
+         if not isinstance(auth, LocalAuthenticationService):
+             raise TypeError("local authentication service required")
+@@ -3409,7 +3446,7 @@
+         profile_class="owner",
+         now=now,
+     )
+-    uow_factory = build_task1_sqlcipher_uow_factory(
++    uow_factory, uow_factory_budget_guard = build_test_task1_accounting_factory(
+         migrated_sqlcipher_engine.engine,
+         clock,
+         keys,
+@@ -3419,6 +3456,7 @@
+             uow_factory,
+             clock,
+             keys,
++            budget_guard=uow_factory_budget_guard,
+         ).identity_services.authentication
+         if not isinstance(auth, LocalAuthenticationService):
+             raise TypeError("local authentication service required")
+@@ -3485,7 +3523,7 @@
+         profile_class="owner",
+         now=now,
+     )
+-    uow_factory = build_task1_sqlcipher_uow_factory(
++    uow_factory, uow_factory_budget_guard = build_test_task1_accounting_factory(
+         migrated_sqlcipher_engine.engine,
+         clock,
+         keys,
+@@ -3495,6 +3533,7 @@
+             uow_factory,
+             clock,
+             keys,
++            budget_guard=uow_factory_budget_guard,
+         ).identity_services.authentication
+         if not isinstance(auth, LocalAuthenticationService):
+             raise TypeError("local authentication service required")
+@@ -3555,7 +3594,7 @@
+         profile_class="owner",
+         now=now,
+     )
+-    uow_factory = build_task1_sqlcipher_uow_factory(
++    uow_factory, uow_factory_budget_guard = build_test_task1_accounting_factory(
+         migrated_sqlcipher_engine.engine,
+         clock,
+         keys,
+@@ -3565,6 +3604,7 @@
+             uow_factory,
+             clock,
+             keys,
++            budget_guard=uow_factory_budget_guard,
+         ).identity_services.authentication
+         await _bootstrap(auth).provision_credential(
+             household_id=household_id,
+@@ -3653,7 +3693,7 @@
+         profile_class="owner",
+         now=now,
+     )
+-    uow_factory = build_task1_sqlcipher_uow_factory(
++    uow_factory, uow_factory_budget_guard = build_test_task1_accounting_factory(
+         migrated_sqlcipher_engine.engine,
+         clock,
+         keys,
+@@ -3663,6 +3703,7 @@
+             uow_factory,
+             clock,
+             keys,
++            budget_guard=uow_factory_budget_guard,
+         ).identity_services.authentication
+         await _bootstrap(auth).provision_credential(
+             household_id=household_id,
+@@ -3730,7 +3771,7 @@
+ 
+ @pytest.mark.asyncio
+ async def test_subject_revocation_closes_local_auth_authorities(
+-    migrated_sqlcipher_engine,
++    migrated_database,
+     clock,
+ ) -> None:
+     keys = task1_test_identity_keys()
+@@ -3738,14 +3779,14 @@
+     owner_id = uuid4()
+     now = clock.now()
+     _seed_subject(
+-        migrated_sqlcipher_engine.engine,
++        migrated_database.engine,
+         household_id=household_id,
+         subject_id=owner_id,
+         profile_class="owner",
+         now=now,
+     )
+-    uow_factory = build_task1_sqlcipher_uow_factory(
+-        migrated_sqlcipher_engine.engine,
++    uow_factory, uow_factory_budget_guard = build_test_task1_accounting_factory(
++        migrated_database.engine,
+         clock,
+         keys,
+     )
+@@ -3754,6 +3795,7 @@
+             uow_factory,
+             clock,
+             keys,
++            budget_guard=uow_factory_budget_guard,
+         )
+         auth = container.identity_services.authentication
+         await _bootstrap(auth).provision_credential(
+@@ -3844,7 +3886,7 @@
+             )
+             await uow.commit()
+ 
+-        with migrated_sqlcipher_engine.engine.connect() as connection:
++        with migrated_database.engine.connect() as connection:
+             credential = connection.exec_driver_sql(
+                 "SELECT active,revoked_at FROM auth_credentials WHERE subject_id=?",
+                 (str(owner_id),),
+@@ -3969,7 +4011,7 @@
+         profile_class="owner",
+         now=now,
+     )
+-    uow_factory = build_task1_sqlcipher_uow_factory(
++    uow_factory, uow_factory_budget_guard = build_test_task1_accounting_factory(
+         migrated_sqlcipher_engine.engine,
+         clock,
+         keys,
+@@ -3978,6 +4020,7 @@
+         uow_factory,
+         clock,
+         keys,
++        budget_guard=uow_factory_budget_guard,
+     ).identity_services.authentication
+     if not isinstance(auth, LocalAuthenticationService):
+         raise TypeError("local authentication service required")
+--- a/tests/integration/storage/test_enrolled_face_templates.py
++++ b/tests/integration/storage/test_enrolled_face_templates.py
+@@ -15,7 +15,6 @@
+ from tuntun_core.bootstrap.container import (
+     Task1IdentityContainer,
+     build_task1_identity_container,
+-    build_task1_sqlcipher_uow_factory,
+ )
+ from tuntun_core.bootstrap.enrolled_face_templates import build_enrolled_face_template_reader
+ from tuntun_core.domain.profile import ConsentPurpose, ConsentReceipt
+@@ -33,7 +32,10 @@
+ from tuntun_core.services.storage_time import utc_storage
+ from tuntun_core.services.transactions.identity_uow import IdentityUnitOfWork
+ 
+-from tests.identity_support import task1_test_identity_keys
++from tests.identity_support import (
++    build_test_task1_accounting_factory,
++    task1_test_identity_keys,
++)
+ from tests.integration.identity.test_enrollment_sql import (
+     _enrollment_request,
+     _owner_passkey_auth,
+@@ -76,8 +78,12 @@
+         keys,
+         now,
+     )
+-    factory = build_task1_sqlcipher_uow_factory(database.engine, clock, keys)  # type: ignore[arg-type]
+-    container = build_task1_identity_container(factory, clock, keys)  # type: ignore[arg-type]
++    factory, factory_budget_guard = build_test_task1_accounting_factory(
++        database.engine, clock, keys
++    )  # type: ignore[arg-type]
++    container = build_task1_identity_container(
++        factory, clock, keys, budget_guard=factory_budget_guard
++    )  # type: ignore[arg-type]
+     reader = build_enrolled_face_template_reader(
+         async_uow_factory=factory,
+         consents=container.identity_services.consents,
+@@ -360,6 +366,10 @@
+ ) -> None:
+     async with _enrolled_child(migrated_database, clock) as enrolled:
+         before = _counts(migrated_database)
++        with migrated_database.engine.connect() as connection:
++            schema_version_before = connection.exec_driver_sql(
++                "SELECT version_num FROM alembic_version"
++            ).scalar_one()
+         for household_id, subject_id, model_version in (
+             (uuid4(), None, _MODEL_VERSION),
+             (enrolled.household_id, uuid4(), _MODEL_VERSION),
+@@ -379,7 +389,7 @@
+         with migrated_database.engine.connect() as connection:
+             assert (
+                 connection.exec_driver_sql("SELECT version_num FROM alembic_version").scalar_one()
+-                == "0021_child_memory_locators"
++                == schema_version_before
+             )
+ 
+ 
+@@ -771,8 +781,12 @@
+     clock,
+ ) -> None:
+     keys = task1_test_identity_keys()
+-    factory = build_task1_sqlcipher_uow_factory(migrated_database.engine, clock, keys)
+-    container = build_task1_identity_container(factory, clock, keys)
++    factory, factory_budget_guard = build_test_task1_accounting_factory(
++        migrated_database.engine, clock, keys
++    )
++    container = build_task1_identity_container(
++        factory, clock, keys, budget_guard=factory_budget_guard
++    )
+ 
+     class NoIoClock:
+         def now(self):
+@@ -829,8 +843,12 @@
+         count=64,
+         create_household=True,
+     )
+-    factory = build_task1_sqlcipher_uow_factory(migrated_database.engine, clock, keys)
+-    container = build_task1_identity_container(factory, clock, keys)
++    factory, factory_budget_guard = build_test_task1_accounting_factory(
++        migrated_database.engine, clock, keys
++    )
++    container = build_task1_identity_container(
++        factory, clock, keys, budget_guard=factory_budget_guard
++    )
+     reader = build_enrolled_face_template_reader(
+         async_uow_factory=factory,
+         consents=container.identity_services.consents,
+@@ -882,8 +900,12 @@
+             "UPDATE enrollment_sessions SET expires_at=?",
+             (utc_storage(clock.now() - timedelta(seconds=1)),),
+         )
+-    factory = build_task1_sqlcipher_uow_factory(migrated_database.engine, clock, keys)
+-    container = build_task1_identity_container(factory, clock, keys)
++    factory, factory_budget_guard = build_test_task1_accounting_factory(
++        migrated_database.engine, clock, keys
++    )
++    container = build_task1_identity_container(
++        factory, clock, keys, budget_guard=factory_budget_guard
++    )
+     reader = build_enrolled_face_template_reader(
+         async_uow_factory=factory,
+         consents=container.identity_services.consents,
+--- a/tests/security/test_persisted_suppression_receipts.py
++++ b/tests/security/test_persisted_suppression_receipts.py
+@@ -28,7 +28,6 @@
+ from tuntun_core.bootstrap.action_memory import build_sqlcipher_action_memory_runtime
+ from tuntun_core.bootstrap.container import (
+     build_task1_identity_container,
+-    build_task1_sqlcipher_uow_factory,
+ )
+ from tuntun_core.services.actions.parameter_binding import ActionParameterBindingVerifier
+ from tuntun_core.services.actions.receipts import ActionReceiptValidator
+@@ -43,13 +42,17 @@
+     ReleaseCandidateBinding,
+     main,
+ )
+-from tests.identity_support import task1_test_identity_keys
++from tests.identity_support import (
++    build_test_task1_accounting_factory,
++    task1_test_identity_keys,
++)
+ from tests.integration.actions.test_external_execution import (
+     _NOW,
+     _build_environment,
+     _Clock,
+     _seed_owner_authority,
+ )
++from tests.integration.storage.conftest import migrated_database as migrated_database
+ 
+ _PARAMETER_ROOT = bytes(range(32))
+ _PARAMETER_KEY_ID = "action-parameters-root-test-v1"
+@@ -140,11 +143,12 @@
+     issued_at = datetime.now(UTC) - timedelta(minutes=1)
+     expires_at = issued_at + timedelta(days=1)
+     clock = _Clock(issued_at)
+-    factory = build_task1_sqlcipher_uow_factory(engine, clock, keys)
++    factory, budget_guard = build_test_task1_accounting_factory(engine, clock, keys)
+     identity = build_task1_identity_container(
+         factory,
+         clock,
+         keys,
++        budget_guard=budget_guard,
+         action_authorities_installed=True,
+     )
+     action_memory = build_sqlcipher_action_memory_runtime(
+@@ -461,9 +465,9 @@
+ 
+ @pytest.mark.asyncio
+ async def test_persisted_suppression_reopens_exact_owner_passkey_execution_chain(
+-    migrated_sqlcipher_engine: object,
++    migrated_database: object,
+ ) -> None:
+-    state = await _executed_suppression(migrated_sqlcipher_engine.engine)
++    state = await _executed_suppression(migrated_database.engine)
+     try:
+         auth = await state.verifier.verify(state.suppression, state.finding, "1.0", _NOW)
+ 
+@@ -488,11 +492,11 @@
+     ],
+ )
+ async def test_persisted_suppression_rejects_every_caller_binding_change(
+-    migrated_sqlcipher_engine: object,
++    migrated_database: object,
+     field: str,
+     replacement: object,
+ ) -> None:
+-    state = await _executed_suppression(migrated_sqlcipher_engine.engine)
++    state = await _executed_suppression(migrated_database.engine)
+     try:
+         suppression = state.suppression.__class__(
+             **(
+@@ -531,11 +535,11 @@
+     ],
+ )
+ async def test_persisted_suppression_rejects_tampered_or_revoked_authority(
+-    migrated_sqlcipher_engine: object,
++    migrated_database: object,
+     mutation: str,
+ ) -> None:
+-    state = await _executed_suppression(migrated_sqlcipher_engine.engine)
+-    engine = migrated_sqlcipher_engine.engine
++    state = await _executed_suppression(migrated_database.engine)
++    engine = migrated_database.engine
+     try:
+         with engine.begin() as connection:
+             if mutation == "receipt_hmac":
+@@ -569,9 +573,9 @@
+ 
+ @pytest.mark.asyncio
+ async def test_persisted_suppression_rejects_policy_substitution(
+-    migrated_sqlcipher_engine: object,
++    migrated_database: object,
+ ) -> None:
+-    state = await _executed_suppression(migrated_sqlcipher_engine.engine)
++    state = await _executed_suppression(migrated_database.engine)
+     try:
+         with pytest.raises(PermissionError, match="suppression receipt"):
+             await state.verifier.verify(state.suppression, state.finding, "2.0", _NOW)
+@@ -594,9 +598,9 @@
+ 
+ @pytest.mark.asyncio
+ async def test_persisted_suppression_rejects_old_candidate_replay(
+-    migrated_sqlcipher_engine: object,
++    migrated_database: object,
+ ) -> None:
+-    state = await _executed_suppression(migrated_sqlcipher_engine.engine)
++    state = await _executed_suppression(migrated_database.engine)
+     try:
+         verifier = PersistedSuppressionReceiptVerifier(
+             uow_factory=state.environment.factory,
+--- a-older-reference/tests/integration/storage/test_release_partial_runtime_lifetime.py
++++ b/tests/integration/storage/test_release_partial_runtime_lifetime.py
+@@ -52,7 +52,7 @@
+         raise primary
+ 
+     if failure_stage == "identity":
+-        monkeypatch.setattr(composition_module, "build_task1_identity_container", fail)
++        monkeypatch.setattr(composition_module, "build_task1_identity_services_container", fail)
+     elif failure_stage == "action_memory":
+         monkeypatch.setattr(action_memory, "build_sqlcipher_action_memory_runtime", fail)
+     else:
+--- /dev/null
++++ b/tests/integration/search/test_search_revocation_successful_replay.py
+@@ -0,0 +1,451 @@
++from __future__ import annotations
++
++import json
++from typing import Any
++from uuid import uuid4
++
++import pytest
++from sqlalchemy import event
++from tuntun_contracts.base import canonical_bytes
++from tuntun_contracts.budget import (
++    BudgetSettlementRequest,
++    ProviderUsageReceiptV1,
++    WebSearchUsageUnits,
++)
++from tuntun_core.services.providers.call_repository import ProviderCallRepository
++from tuntun_core.services.providers.redaction_repository import RedactionReceiptRepository
++
++from tests.integration.search.test_search_receipts import _settled_route
++from tests.integration.search.test_search_revocation_accounting import (
++    _started_revocation_case,
++)
++
++pytest_plugins = ("tests.fixtures.provider_routes", "tests.fixtures.budget")
++
++SnapshotRows = tuple[tuple[tuple[str, object], ...], ...]
++Snapshot = dict[str, SnapshotRows]
++SqlTrace = tuple[tuple[str, str], ...]
++
++_READ_VERBS = {"SELECT"}
++_TRANSACTION_VERBS = {
++    "BEGIN",
++    "COMMIT",
++    "END",
++    "RELEASE",
++    "ROLLBACK",
++    "SAVEPOINT",
++}
++
++
++def _statement_class(statement: str) -> str:
++    tokens = statement.lstrip().split(maxsplit=1)
++    if not tokens:
++        return "unknown"
++    verb = tokens[0].upper()
++    if verb in _READ_VERBS:
++        return "read"
++    if verb in _TRANSACTION_VERBS:
++        return "transaction_control"
++    return "mutation_or_unknown"
++
++
++async def _successful_case(
++    *,
++    factory: Any,
++    clock: Any,
++    catalog: Any,
++    provider_reviews: Any,
++    budget_evidence: Any,
++    accounting_basis: str,
++) -> Any:
++    case = await _started_revocation_case(
++        factory=factory,
++        clock=clock,
++        catalog=catalog,
++        provider_reviews=provider_reviews,
++        budget_evidence=budget_evidence,
++        transport_phase="network_invocation_starting",
++    )
++    if accounting_basis == "conservative_full_reservation":
++        usage = WebSearchUsageUnits(
++            category="web_search",
++            input_tokens=2_000,
++            output_tokens=1_000,
++            web_search_calls=1,
++        )
++    else:
++        assert accounting_basis == "provider_reported_exact"
++        usage = WebSearchUsageUnits(
++            category="web_search",
++            input_tokens=11,
++            output_tokens=7,
++            web_search_calls=1,
++        )
++    receipt = budget_evidence.attest_provider_usage(
++        call_id=case.claim.provider_call_id,
++        route=case.route,
++        category="web_search",
++        accounting_basis=accounting_basis,
++        billable_usage=usage,
++        provider_response_identifier=f"response-{accounting_basis}",
++    )
++    calls = ProviderCallRepository(
++        case.factory,
++        case.clock,
++        RedactionReceiptRepository(case.factory, case.clock),
++        evidence=budget_evidence,
++    )
++    await calls.finish(case.claim.provider_call_id, "succeeded", case.route, receipt)
++    settlement = await case.guard.settle(
++        BudgetSettlementRequest(
++            reservation_id=case.route.budget_reservation_id,
++            attempt_id=case.route.attempt_id,
++        )
++    )
++    assert settlement.reservation_id == case.route.budget_reservation_id
++    return case
++
++
++async def _target_snapshot(case: Any) -> Snapshot:
++    route_key = f"search.route.authorization.{case.route.route_authorization_id}"
++
++    def read(db: Any) -> Snapshot:
++        def rows(statement: str, parameters: tuple[object, ...]) -> SnapshotRows:
++            return tuple(
++                tuple((str(key), row[key]) for key in row)
++                for row in db.exec_driver_sql(statement, parameters).mappings().all()
++            )
++
++        return {
++            "route": rows(
++                "SELECT * FROM runtime_settings WHERE key=?",
++                (route_key,),
++            ),
++            "marker": rows(
++                "SELECT * FROM idempotency_receipts "
++                "WHERE operation='search.route.consume' AND scope=? "
++                "ORDER BY id",
++                (str(case.route.route_authorization_id),),
++            ),
++            "call": rows(
++                "SELECT * FROM provider_calls WHERE id=?",
++                (str(case.claim.provider_call_id),),
++            ),
++            "reservation": rows(
++                "SELECT * FROM budget_reservations WHERE id=?",
++                (str(case.route.budget_reservation_id),),
++            ),
++            "ledger": rows(
++                "SELECT * FROM cost_ledger WHERE reservation_id=? ORDER BY id",
++                (str(case.route.budget_reservation_id),),
++            ),
++        }
++
++    async with case.factory() as uow:
++        snapshot = await uow.run_sync(read)
++        await uow.rollback()
++    return snapshot
++
++
++async def _quarantine_snapshot(case: Any) -> SnapshotRows:
++    def read(db: Any) -> SnapshotRows:
++        return tuple(
++            tuple((str(key), row[key]) for key in row)
++            for row in db.exec_driver_sql(
++                "SELECT key,value_json FROM runtime_settings "
++                "WHERE key LIKE 'budget.cloud_egress_freeze.%' "
++                "OR key LIKE 'budget.owner_alert.%' ORDER BY key"
++            )
++            .mappings()
++            .all()
++        )
++
++    async with case.factory() as uow:
++        snapshot = await uow.run_sync(read)
++        await uow.rollback()
++    return snapshot
++
++
++async def _revoke_with_trace(
++    case: Any,
++    *,
++    expected_reason: str | None = None,
++) -> tuple[Any | None, SqlTrace]:
++    observed: list[tuple[str, str]] = []
++
++    def observe(
++        _connection: Any,
++        _cursor: Any,
++        statement: str,
++        parameters: Any,
++        _context: Any,
++        _executemany: bool,
++    ) -> None:
++        observed.append((statement, repr(parameters)))
++
++    engine = case.factory._engine
++    event.listen(engine, "before_cursor_execute", observe)
++    try:
++        if expected_reason is None:
++            result = await case.port.reconcile_revoked_subject_once(
++                event_id=uuid4(),
++                family="provider_routes",
++                subject_id=case.route.subject_id,
++                through_generation=case.route.subject_authority_generation,
++                idempotency_key=uuid4(),
++            )
++        else:
++            with pytest.raises(PermissionError, match=expected_reason):
++                await case.port.reconcile_revoked_subject_once(
++                    event_id=uuid4(),
++                    family="provider_routes",
++                    subject_id=case.route.subject_id,
++                    through_generation=case.route.subject_authority_generation,
++                    idempotency_key=uuid4(),
++                )
++            result = None
++    finally:
++        event.remove(engine, "before_cursor_execute", observe)
++    assert observed, "revocation replay must execute observed SQL"
++    return result, tuple(observed)
++
++
++def _assert_read_only(trace: SqlTrace) -> None:
++    unclassified = tuple(
++        statement
++        for statement, _parameters in trace
++        if _statement_class(statement) not in {"read", "transaction_control"}
++    )
++    assert unclassified == ()
++
++
++def _assert_only_outer_owner_quarantine_writes(trace: SqlTrace) -> None:
++    writes = tuple(
++        (statement, parameters)
++        for statement, parameters in trace
++        if _statement_class(statement) not in {"read", "transaction_control"}
++    )
++    assert len(writes) == 2
++    assert all(
++        statement.lstrip().upper().startswith("INSERT INTO RUNTIME_SETTINGS")
++        for statement, _parameters in writes
++    )
++    parameters = "\n".join(bound for _statement, bound in writes)
++    assert "budget.cloud_egress_freeze." in parameters
++    assert "budget.owner_alert." in parameters
++
++
++def _assert_complete_successful_chain(snapshot: Snapshot, accounting_basis: str) -> None:
++    assert all(
++        len(snapshot[name]) == 1 for name in ("route", "marker", "call", "reservation", "ledger")
++    )
++    marker = dict(snapshot["marker"][0])
++    call = dict(snapshot["call"][0])
++    reservation = dict(snapshot["reservation"][0])
++    ledger = dict(snapshot["ledger"][0])
++    assert (marker["operation"], marker["state"]) == ("search.route.consume", "consumed")
++    assert (call["outcome"], call["transport_phase"]) == ("succeeded", "finished")
++    assert (reservation["state"], reservation["transport_phase"]) == (
++        "settled",
++        "finished",
++    )
++    assert call["provider_usage_json"] == ledger["provider_usage_receipt_json"]
++    assert ledger["accounting_basis"] == accounting_basis
++    assert ledger["reservation_id"] == reservation["id"]
++    assert ledger["charged_micros_sgd"] == reservation["charged_micros_sgd"]
++    conservative = accounting_basis == "conservative_full_reservation"
++    assert bool(ledger["conservative_estimate_used"]) is conservative
++    if conservative:
++        assert ledger["charged_micros_sgd"] == reservation["reserved_micros_sgd"]
++
++
++@pytest.mark.asyncio
++@pytest.mark.parametrize(
++    "accounting_basis",
++    ("provider_reported_exact", "conservative_full_reservation"),
++    ids=("exact-usage", "conservative-full-reservation-receipt"),
++)
++async def test_successful_terminal_replay_preserves_exact_persisted_chain(
++    route_uow_factory: Any,
++    route_clock: Any,
++    catalog: Any,
++    provider_reviews: Any,
++    budget_evidence: Any,
++    accounting_basis: str,
++) -> None:
++    case = await _successful_case(
++        factory=route_uow_factory,
++        clock=route_clock,
++        catalog=catalog,
++        provider_reviews=provider_reviews,
++        budget_evidence=budget_evidence,
++        accounting_basis=accounting_basis,
++    )
++    terminal = await _target_snapshot(case)
++    _assert_complete_successful_chain(terminal, accounting_basis)
++
++    first, first_trace = await _revoke_with_trace(case)
++    second, second_trace = await _revoke_with_trace(case)
++
++    assert first is not None and second is not None
++    assert first.network_started_reservation_ids == (case.route.budget_reservation_id,)
++    assert second.network_started_reservation_ids == (case.route.budget_reservation_id,)
++    _assert_read_only(first_trace)
++    _assert_read_only(second_trace)
++    assert await _target_snapshot(case) == terminal
++
++
++@pytest.mark.asyncio
++async def test_successful_terminal_replay_uses_historical_proof_after_unrelated_commitment(
++    route_uow_factory: Any,
++    route_clock: Any,
++    catalog: Any,
++    provider_reviews: Any,
++    budget_evidence: Any,
++) -> None:
++    case = await _successful_case(
++        factory=route_uow_factory,
++        clock=route_clock,
++        catalog=catalog,
++        provider_reviews=provider_reviews,
++        budget_evidence=budget_evidence,
++        accounting_basis="provider_reported_exact",
++    )
++    first, first_trace = await _revoke_with_trace(case)
++    assert first is not None
++    _assert_read_only(first_trace)
++    target = await _target_snapshot(case)
++
++    unrelated_route, unrelated_ledger = await _settled_route(
++        async_uow_factory=case.factory,
++        route_clock=case.clock,
++        catalog=catalog,
++        provider_reviews=provider_reviews,
++        budget_evidence=budget_evidence,
++        budget_guard=case.guard,
++    )
++    assert unrelated_route.budget_reservation_id != case.route.budget_reservation_id
++    assert unrelated_ledger is not None
++
++    replay, replay_trace = await _revoke_with_trace(case)
++
++    assert replay is not None
++    assert replay.network_started_reservation_ids == (case.route.budget_reservation_id,)
++    _assert_read_only(replay_trace)
++    assert await _target_snapshot(case) == target
++
++
++@pytest.mark.asyncio
++async def test_successful_terminal_replay_quarantines_tampered_signed_receipt_without_rewrite(
++    route_uow_factory: Any,
++    route_clock: Any,
++    catalog: Any,
++    provider_reviews: Any,
++    budget_evidence: Any,
++) -> None:
++    case = await _successful_case(
++        factory=route_uow_factory,
++        clock=route_clock,
++        catalog=catalog,
++        provider_reviews=provider_reviews,
++        budget_evidence=budget_evidence,
++        accounting_basis="provider_reported_exact",
++    )
++    valid, valid_trace = await _revoke_with_trace(case)
++    assert valid is not None
++    _assert_read_only(valid_trace)
++    tampered_receipt_id = uuid4()
++
++    def tamper_receipt(db: Any) -> tuple[int, int]:
++        raw = db.exec_driver_sql(
++            "SELECT provider_usage_json FROM provider_calls WHERE id=?",
++            (str(case.claim.provider_call_id),),
++        ).scalar_one()
++        receipt = ProviderUsageReceiptV1.model_validate_json(str(raw))
++        tampered = canonical_bytes(
++            receipt.model_copy(update={"receipt_id": tampered_receipt_id})
++        ).decode("utf-8")
++        call_count = db.exec_driver_sql(
++            "UPDATE provider_calls SET provider_usage_json=? WHERE id=?",
++            (tampered, str(case.claim.provider_call_id)),
++        ).rowcount
++        ledger_count = db.exec_driver_sql(
++            "UPDATE cost_ledger SET provider_usage_receipt_json=? WHERE reservation_id=?",
++            (tampered, str(case.route.budget_reservation_id)),
++        ).rowcount
++        return int(call_count), int(ledger_count)
++
++    async with case.factory() as uow:
++        assert await uow.run_sync(tamper_receipt) == (1, 1)
++        await uow.commit()
++    corrupted = await _target_snapshot(case)
++
++    _result, trace = await _revoke_with_trace(
++        case,
++        expected_reason="budget_usage_receipt_invalid_unknown_overage",
++    )
++
++    assert await _target_snapshot(case) == corrupted
++    _assert_only_outer_owner_quarantine_writes(trace)
++    quarantine = await _quarantine_snapshot(case)
++    assert len(quarantine) == 2
++    for row in quarantine:
++        persisted = dict(row)
++        payload = json.loads(str(persisted["value_json"]))
++        assert payload["reason_code"] == "budget_usage_receipt_invalid_unknown_overage"
++        assert payload["reservation_id"] == str(case.route.budget_reservation_id)
++
++
++@pytest.mark.asyncio
++async def test_successful_terminal_replay_rejects_coherent_route_call_binding_without_rewrite(
++    route_uow_factory: Any,
++    route_clock: Any,
++    catalog: Any,
++    provider_reviews: Any,
++    budget_evidence: Any,
++) -> None:
++    case = await _successful_case(
++        factory=route_uow_factory,
++        clock=route_clock,
++        catalog=catalog,
++        provider_reviews=provider_reviews,
++        budget_evidence=budget_evidence,
++        accounting_basis="provider_reported_exact",
++    )
++    valid, valid_trace = await _revoke_with_trace(case)
++    assert valid is not None
++    _assert_read_only(valid_trace)
++    contradictory_request_id = uuid4()
++    contradictory_route = case.route.model_copy(update={"request_id": contradictory_request_id})
++    route_key = f"search.route.authorization.{case.route.route_authorization_id}"
++    engine = case.factory._engine
++    with engine.connect() as connection:
++        connection.exec_driver_sql("PRAGMA foreign_keys=OFF")
++        try:
++            call_count = connection.exec_driver_sql(
++                "UPDATE provider_calls SET request_id=? WHERE id=?",
++                (str(contradictory_request_id), str(case.claim.provider_call_id)),
++            ).rowcount
++            route_count = connection.exec_driver_sql(
++                "UPDATE runtime_settings SET value_json=?,version=version+1 WHERE key=?",
++                (canonical_bytes(contradictory_route).decode("utf-8"), route_key),
++            ).rowcount
++            assert (call_count, route_count) == (1, 1)
++            connection.commit()
++        finally:
++            if connection.in_transaction():
++                connection.rollback()
++            connection.exec_driver_sql("PRAGMA foreign_keys=ON")
++            assert connection.exec_driver_sql("PRAGMA foreign_keys").scalar_one() == 1
++            if connection.in_transaction():
++                connection.rollback()
++    corrupted = await _target_snapshot(case)
++
++    _result, trace = await _revoke_with_trace(
++        case,
++        expected_reason="budget_terminal_settlement_unproven",
++    )
++
++    _assert_read_only(trace)
++    assert await _target_snapshot(case) == corrupted
++    assert await _quarantine_snapshot(case) == ()
+

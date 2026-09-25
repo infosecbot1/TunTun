@@ -1,0 +1,980 @@
+diff --git a/tests/fixtures/search_subject_capture.py b/tests/fixtures/search_subject_capture.py
+new file mode 100644
+index 0000000..45ee975
+--- /dev/null
++++ b/tests/fixtures/search_subject_capture.py
+@@ -0,0 +1,396 @@
++from __future__ import annotations
++
++import asyncio
++from contextlib import asynccontextmanager, suppress
++from dataclasses import dataclass, field
++from datetime import timedelta
++from pathlib import Path
++from uuid import UUID, uuid4
++
++from tuntun_contracts.budget import BudgetReconciliationRequest
++from tuntun_contracts.identity import IdentityDecision, IdentityStatus, PersonaProjection
++from tuntun_contracts.reachy import SafetyReceipt
++from tuntun_core.adapters.sqlcipher.async_unit_of_work import AsyncUnitOfWorkFactory
++from tuntun_core.adapters.sqlcipher.identity_repositories import SqlProfileRepository
++from tuntun_core.adapters.sqlcipher.profile_crypto import ProfileCrypto
++from tuntun_core.bootstrap.container import _ProductionSearchTurnAuthorityProvider
++from tuntun_core.domain.profile import Profile, ProfileClass
++from tuntun_core.services.context_builder import ContextBuilder
++from tuntun_core.services.identity.runtime import PrivateCommitmentService
++from tuntun_core.services.persona_builder import PersonaBuilder
++from tuntun_core.services.personalized_turn_context import (
++    PersonalizedTurnContextProvider,
++    ProviderTurnContext,
++    SessionLanguageRegistry,
++    TranscribedTurn,
++)
++from tuntun_core.services.privacy.authority_store import PrivacyAuthorityStore
++from tuntun_core.services.privacy.operation_lifetime import PrivacyOperationTracker
++from tuntun_core.services.search.operation_handoff import _Record
++from tuntun_core.services.search.status_writes import _SearchStatusBridge
++from tuntun_core.services.search.subject_binding import SearchSubjectSnapshot
++from tuntun_core.services.sessions.manager import SessionAdmission, SessionManager
++from tuntun_core.services.sessions.turn_coordinator import TurnCoordinator
++from tuntun_core.services.storage_time import utc_storage
++
++from tests.identity_support import task1_test_identity_keys
++
++
++# Explicitly synthetic unrelated teardown ports, copied to avoid a test-module
++# import cycle. Neither supplies proof for process/subject/SQL admission.
++class _Budget:
++    def __init__(self) -> None:
++        self.reconciliations: list[BudgetReconciliationRequest] = []
++
++    async def reconcile_turn(self, request: BudgetReconciliationRequest) -> tuple[()]:
++        self.reconciliations.append(request)
++        return ()
++
++
++class _Reachy:
++    def __init__(self) -> None:
++        self.stopped_turns: list[UUID | None] = []
++
++    async def stop_all(self, turn_id: UUID | None) -> SafetyReceipt:
++        self.stopped_turns.append(turn_id)
++        return SafetyReceipt(
++            turn_id=turn_id, playback_stopped=True, motion_stopped=True, buffers_cleared=True
++        )
++
++
++class _UnusedSourceConsent:
++    async def require(self, *args, **kwargs):
++        raise AssertionError("capture-only fixture cannot authorize cloud reasoning")
++
++
++class _SyntheticIdentity:
++    def __init__(self, turn_id, subject_id, clock):
++        self.turn_id, self.subject_id, self.clock = turn_id, subject_id, clock
++        self.calls = 0
++
++    async def require_current_for_turn(self, turn_id):
++        assert turn_id == self.turn_id
++        self.calls += 1
++        return IdentityDecision(
++            status=IdentityStatus.VERIFIED,
++            subject_id=self.subject_id,
++            reason_code="synthetic-upstream-identity-for-sql-capture-fixture",
++            expires_at=self.clock.now() + timedelta(minutes=5),
++        )
++
++
++class _NeutralProfiles:
++    def __init__(self, factory, keys, originals, adult):
++        self.factory, self.keys, self.originals, self.adult = factory, keys, originals, adult
++        self.calls = 0
++
++    async def get_persona_projection(self, household_id, subject_id, observed_at):
++        assert (household_id, subject_id) == (self.adult.household_id, self.adult.id)
++        original = self.factory()
++        self.originals.append(original)
++        async with original:
++            repository = SqlProfileRepository(
++                original, PrivateCommitmentService(self.keys.audit_payload)
++            )
++            stored = await repository.get_scoped(household_id, subject_id)
++            assert stored == self.adult and stored.active and stored.revoked_at is None
++            crypto = ProfileCrypto(self.keys.profile.root_key, key_id=self.keys.profile.key_id)
++            assert (
++                crypto.open_display_label(
++                    household_id,
++                    subject_id,
++                    stored.version,
++                    stored.encrypted_display_label,
++                )
++                == "Synthetic search adult"
++            )
++            await original.rollback()
++        assert original.terminal_release_complete
++        assert original.transaction_outcome.state == "rolled_back"
++        self.calls += 1
++        # Synthetic neutral persona projection only. The source already performed
++        # require_current_search_subject against actual SQL and validates this role.
++        return PersonaProjection(
++            role="adult", context="general", tone="neutral", depth="standard", learning_level="none"
++        )
++
++
++@dataclass(eq=False)
++class CapturedSearchSubject:
++    database: object
++    clock: object
++    bridge: _SearchStatusBridge
++    tracker: PrivacyOperationTracker
++    sessions: SessionManager
++    admission: SessionAdmission
++    source_privacy: PrivacyAuthorityStore
++    originals: list
++    setup_originals: list = field(default_factory=list)
++    record: _Record | None = None
++    adult: Profile | None = None
++    source: _ProductionSearchTurnAuthorityProvider | None = None
++    provider: PersonalizedTurnContextProvider | None = None
++    context: ProviderTurnContext | None = None
++    subject: SearchSubjectSnapshot | None = None
++    setup_complete: bool = False
++    body_released: bool = False
++    session_finished: bool = False
++    finish_task: asyncio.Task[None] | None = None
++    setup_error: BaseException | None = None
++    cleanup_errors: list[BaseException] = field(default_factory=list)
++
++
++# Retain before first await; remove only after the actual session barrier ends.
++# Failed setup/cleanup keeps the exact roots and any unfinished finish task.
++_CAPTURE_FIXTURE_CUSTODY: list[CapturedSearchSubject] = []
++
++
++async def prepare_search_subject_capture(*, database, clock, bridge, tracker, admission, originals):
++    assert type(database.factory) is AsyncUnitOfWorkFactory
++    assert type(bridge) is _SearchStatusBridge and bridge.clock is clock
++    assert type(tracker) is PrivacyOperationTracker
++    assert type(admission) is SessionAdmission
++    assert not admission.one_turn_context or admission.context_session_id == admission.turn_id
++    assert bridge._slot is None and bridge._subject_preparation is None
++    assert bridge._subject_source is None
++    privacy = tracker.authority
++    if privacy is None:
++        privacy = PrivacyAuthorityStore(bridge.process_epoch)
++        privacy.reopen_after_verified_owner(privacy.observe_closed_for_verified_owner())
++    else:
++        assert type(privacy) is PrivacyAuthorityStore
++        assert privacy.state_snapshot().process_epoch == bridge.process_epoch
++        privacy.require_open()
++    sessions = SessionManager(
++        TurnCoordinator(
++            _Budget(),
++            _Reachy(),
++            clock,
++            privacy_authority=tracker.authority,
++            operations=tracker,
++        )
++    )
++    custody = CapturedSearchSubject(
++        database, clock, bridge, tracker, sessions, admission, privacy, originals
++    )
++    _CAPTURE_FIXTURE_CUSTODY.append(custody)
++    try:
++        async with asyncio.timeout(10):
++            keys = task1_test_identity_keys()
++            now, subject_id = clock.now(), uuid4()
++            crypto = ProfileCrypto(keys.profile.root_key, key_id=keys.profile.key_id)
++            adult = Profile(
++                id=subject_id,
++                household_id=admission.household_id,
++                guardian_id=None,
++                guardian_generation=0,
++                profile_class=ProfileClass.ADULT,
++                encrypted_display_label=crypto.seal_display_label(
++                    admission.household_id,
++                    subject_id,
++                    1,
++                    "Synthetic search adult",
++                ),
++                encrypted_persona_traits=None,
++                current_consent_receipt_ids=(),
++                active=True,
++                authority_generation=1,
++                version=1,
++                next_reenrollment_reminder_at=None,
++                created_at=now,
++                updated_at=now,
++                revoked_at=None,
++            )
++            custody.adult = adult
++            original = database.factory()
++            custody.setup_originals.append(original)
++            async with original:
++                # Existing households belong to the caller. Never overwrite one.
++                def ensure_household(tx):
++                    present = tx.exec_driver_sql(
++                        "SELECT id FROM households WHERE id=?",
++                        (str(admission.household_id),),
++                    ).scalar_one_or_none()
++                    if present is None:
++                        assert (
++                            tx.exec_driver_sql(
++                                "INSERT INTO households("
++                                "id,display_label_ciphertext,timezone,created_at) "
++                                "VALUES(?,?,?,?)",
++                                (
++                                    str(admission.household_id),
++                                    b"synthetic-household-label",
++                                    "Asia/Singapore",
++                                    utc_storage(now),
++                                ),
++                            ).rowcount
++                            == 1
++                        )
++                    else:
++                        assert present == str(admission.household_id)
++
++                await original.run_sync(ensure_household)
++                repository = SqlProfileRepository(
++                    original, PrivateCommitmentService(keys.audit_payload)
++                )
++                await repository.insert(adult)
++                assert await repository.get_scoped(adult.household_id, adult.id) == adult
++                await original.commit()
++            assert original.terminal_release_complete
++            assert original.transaction_outcome.state == "committed"
++            # This is the sole admission. Delete manual tracker.admit_turn at
++            # the callsite; do not retire/re-admit an already opened tracker here.
++            opened = await sessions.open(
++                admission.household_id,
++                admission.turn_id,
++                context_session_id=None
++                if admission.one_turn_context
++                else admission.context_session_id,
++            )
++            assert opened == admission
++            custody.admission = opened
++            identity = _SyntheticIdentity(opened.turn_id, adult.id, clock)
++            profiles = _NeutralProfiles(database.factory, keys, custody.setup_originals, adult)
++            source = _ProductionSearchTurnAuthorityProvider(
++                sessions=sessions,
++                identity=identity,
++                profiles=profiles,
++                uow_factory=database.factory,
++                privacy_authority=privacy,
++                consent_evidence=_UnusedSourceConsent(),
++                clock=clock,
++                status=bridge,
++            )
++            custody.source = source
++            bridge._configure_subject_source(source)
++            provider = PersonalizedTurnContextProvider(
++                sessions,
++                identity,
++                profiles,
++                SessionLanguageRegistry(),
++                ContextBuilder(PersonaBuilder.from_directory(Path("prompts"))),
++                clock,
++                search_subjects=source,
++            )
++            custody.provider = provider
++            sessions.register_session_ended_handler(provider.on_session_ended)
++            context = await provider.prepare(
++                opened.turn_id, TranscribedTurn("Synthetic fixture query", "en")
++            )
++            subject = bridge._subject_for_context(opened.turn_id, context)
++            assert subject is not None and subject.subject_id == adult.id
++            assert (
++                subject.subject_authority_generation == 1
++                and subject.profile_class is ProfileClass.ADULT
++            )
++            assert subject.household_id == opened.household_id
++            assert subject.context_session_id == opened.context_session_id
++            assert identity.calls == profiles.calls == 1
++            custody.context, custody.subject = context, subject
++            custody.setup_complete = True
++            return custody
++    except BaseException as error:
++        custody.setup_error = error
++        # This includes cancellation/timeout before the context manager yields.
++        # Global custody alone cannot stop the owning DB fixture's teardown.
++        database.additional_cleanup_errors.append(error)
++        with suppress(BaseException):
++            BaseException.add_note(
++                error, "Search capture fixture roots retained; setup is not cleanup proof."
++            )
++        raise
++
++
++async def close_search_subject_capture(custody, *, record: _Record | None, primary=None):
++    try:
++        if custody.session_finished:
++            return
++        assert custody in _CAPTURE_FIXTURE_CUSTODY
++        if not custody.setup_complete:
++            raise RuntimeError("search_capture_fixture_setup_unproven")
++        factory = custody.database.factory
++        if (
++            factory.terminal_cleanup_quarantined
++            or factory._active_owner is not None
++            or factory._transaction_lock.locked()
++        ):
++            raise RuntimeError("search_capture_fixture_original_pending")
++        if any(
++            not item.terminal_release_complete
++            for item in (*custody.setup_originals, *custody.originals)
++        ):
++            raise RuntimeError("search_capture_fixture_original_pending")
++        if record is not None:
++            assert record.admission == custody.admission
++            slot = record.status
++            if slot is not None and (
++                slot.route_removal is not None
++                or (slot.attempt is not None and slot.attempt.original is not None)
++            ):
++                raise RuntimeError("search_capture_fixture_status_original_pending")
++        assert custody.provider is not None
++        if not custody.body_released:
++            custody.provider.on_turn_ended(custody.admission.turn_id)
++            if record is not None and record.lease is not None:
++                record.lease.finish_body()
++            custody.body_released = True
++        # Do not mutate record.lease/status/cursor/cleanup or directly retire its
++        # tracker. The actual manager/coordinator owns the normal session barrier.
++        if custody.finish_task is None:
++
++            async def finish_session() -> None:
++                assert await custody.sessions.finish(custody.admission.turn_id)
++                if not custody.admission.one_turn_context:
++                    assert await custody.sessions.end_context_session(
++                        custody.admission.context_session_id
++                    )
++                assert custody.sessions.active is None
++                assert custody.sessions.inflight_operation_count == 0
++
++            coroutine = finish_session()
++            try:
++                custody.finish_task = asyncio.create_task(coroutine)
++            except BaseException:
++                # Preserve task-construction failure. The outer handler records
++                # that exact error as a shared DB hold even though no task exists.
++                with suppress(BaseException):
++                    coroutine.close()
++                raise
++            custody.database.additional_cleanup_tasks.append(custody.finish_task)
++        done, _ = await asyncio.wait({custody.finish_task}, timeout=10)
++        if custody.finish_task not in done:
++            raise RuntimeError("search_capture_fixture_finish_pending")
++        custody.finish_task.result()
++        custody.session_finished = True
++        _CAPTURE_FIXTURE_CUSTODY.remove(custody)
++    except BaseException as error:
++        custody.cleanup_errors.append(error)
++        # Includes pending original/body checks, task-construction failure,
++        # task failure, timeout and cancellation. Never discard the actual task.
++        custody.database.additional_cleanup_errors.append(error)
++        if primary is None:
++            raise
++        with suppress(BaseException):
++            BaseException.add_note(
++                primary, f"Search capture fixture custody retained: {type(error).__name__}"
++            )
++
++
++@asynccontextmanager
++async def search_subject_capture(database, clock, bridge, tracker, admission, *, originals):
++    capture = await prepare_search_subject_capture(
++        database=database,
++        clock=clock,
++        bridge=bridge,
++        tracker=tracker,
++        admission=admission,
++        originals=originals,
++    )
++    primary = None
++    try:
++        yield capture
++    except BaseException as error:
++        primary = error
++        raise
++    finally:
++        await close_search_subject_capture(capture, record=capture.record, primary=primary)
+diff --git a/tests/integration/search/test_search_subject_capture_fixture.py b/tests/integration/search/test_search_subject_capture_fixture.py
+new file mode 100644
+index 0000000..6f3eaf3
+--- /dev/null
++++ b/tests/integration/search/test_search_subject_capture_fixture.py
+@@ -0,0 +1,183 @@
++"""Qualify real subject-capture fixture roots, not cloud or durable cleanup."""
++
++from __future__ import annotations
++
++from dataclasses import replace
++from uuid import uuid4
++
++import pytest
++from tuntun_core.adapters.sqlcipher.search_status_repository import SqlSearchStatusRepository
++from tuntun_core.bootstrap.search_process_binding import _SearchProcessBinding
++from tuntun_core.domain.profile import ProfileClass
++from tuntun_core.services.budget.evidence import BudgetEvidenceService
++from tuntun_core.services.privacy.authority_store import PrivacyAuthorityStore
++from tuntun_core.services.privacy.operation_lifetime import PrivacyOperationTracker
++from tuntun_core.services.search.operation_handoff import _OperationHandoff
++from tuntun_core.services.search.status_writes import _SearchStatusBridge
++from tuntun_core.services.sessions.manager import SessionAdmission
++
++from tests.fixtures.search_status_owned import _NoResources
++from tests.fixtures.search_subject_capture import (
++    _CAPTURE_FIXTURE_CUSTODY,
++    search_subject_capture,
++)
++from tests.integration.search.test_search_status_budget_writes import (
++    _snapshot,
++    database,
++    route_clock,
++)
++
++__all__ = ["database", "route_clock"]
++pytestmark = pytest.mark.asyncio
++
++
++def _roots(database, clock, *, one_turn=True, private_authority=False, closed=False):
++    bridge = _SearchStatusBridge(process_epoch=database.process_epoch, clock=clock)
++    bridge._configure_process_binding(
++        _SearchProcessBinding(
++            lease=database.process_lease,
++            factory=database.factory,
++            database=database.path,
++            epoch=database.process_epoch,
++        )
++    )
++    privacy = PrivacyAuthorityStore(database.process_epoch) if private_authority else None
++    if privacy is not None and not closed:
++        privacy.reopen_after_verified_owner(privacy.observe_closed_for_verified_owner())
++    tracker = PrivacyOperationTracker(privacy, max_turns=2)
++    turn = uuid4()
++    admission = SessionAdmission(
++        uuid4(),
++        turn,
++        context_session_id=turn if one_turn else uuid4(),
++        one_turn_context=one_turn,
++    )
++    return bridge, tracker, admission, privacy
++
++
++def _assert_terminal_capture(database, capture):
++    assert capture.session_finished and capture.body_released
++    assert capture.sessions.active is None
++    assert capture.sessions.inflight_operation_count == 0
++    assert capture.finish_task is not None and capture.finish_task.done()
++    assert not capture.finish_task.cancelled() and capture.finish_task.result() is None
++    assert any(task is capture.finish_task for task in database.additional_cleanup_tasks)
++    assert not any(retained is capture for retained in _CAPTURE_FIXTURE_CUSTODY)
++    assert capture.cleanup_errors == database.additional_cleanup_errors == []
++    assert capture.bridge._subject_preparation is None
++    assert not database.factory._transaction_lock.locked()
++    assert database.factory._active_owner is None
++    assert not database.factory.terminal_cleanup_quarantined
++    database.process_lease.require_held()
++
++
++@pytest.mark.parametrize("one_turn", [True, False])
++@pytest.mark.parametrize("private_authority", [False, True])
++async def test_capture_keeps_real_sql_identity_and_caller_privacy_roots(
++    database, route_clock, one_turn, private_authority
++):
++    bridge, tracker, admission, privacy = _roots(
++        database, route_clock, one_turn=one_turn, private_authority=private_authority
++    )
++    originals = []
++    async with search_subject_capture(
++        database, route_clock, bridge, tracker, admission, originals=originals
++    ) as capture:
++        assert capture.sessions.active == admission
++        assert capture.sessions._coordinator.operations is tracker
++        assert capture.sessions._coordinator.privacy_authority is privacy
++        assert tracker.authority is privacy
++        if privacy is not None:
++            assert capture.source_privacy is privacy
++        else:
++            assert capture.source_privacy is not None and tracker.authority is None
++        assert not capture.source_privacy.is_closed
++        assert capture.source_privacy.state_snapshot().process_epoch == database.process_epoch
++        assert capture.adult is not None and capture.adult.profile_class is ProfileClass.ADULT
++        assert capture.subject.subject_id == capture.adult.id
++        assert capture.subject.household_id == admission.household_id
++        assert capture.subject.subject_authority_generation == capture.adult.authority_generation
++        assert capture.subject.profile_class is ProfileClass.ADULT
++        assert bridge._subject_for_context(admission.turn_id, capture.context) is capture.subject
++        assert bridge._subject_source is capture.source
++        assert capture.setup_complete and not capture.session_finished
++        assert any(retained is capture for retained in _CAPTURE_FIXTURE_CUSTODY)
++        assert capture.setup_originals and originals == []
++        assert all(original.terminal_release_complete for original in capture.setup_originals)
++        snapshot = dict(await _snapshot(database))
++        assert len(snapshot["subjects"]) == 1
++        assert snapshot["subjects"][0][0:2] == (
++            str(capture.adult.id),
++            str(admission.household_id),
++        )
++        assert snapshot["search_status_current"] == snapshot["search_status_route_index"] == ()
++        assert capture.finish_task is None and capture.record is None
++        database.process_lease.require_held()
++    _assert_terminal_capture(database, capture)
++
++
++async def test_capture_transfers_exact_context_to_actual_handoff_without_cleanup_proof(
++    database, route_clock
++):
++    bridge, tracker, admission, _privacy = _roots(database, route_clock)
++    async with search_subject_capture(
++        database, route_clock, bridge, tracker, admission, originals=[]
++    ) as capture:
++        with pytest.raises(PermissionError):
++            bridge._subject_for_context(admission.turn_id, replace(capture.context))
++        handoff = _OperationHandoff(
++            tracker,
++            lambda turn: capture.sessions.active if turn == admission.turn_id else None,
++            _NoResources(),
++            _NoResources(),
++            status=bridge,
++            uow_factory=database.factory,
++            status_repository=SqlSearchStatusRepository(
++                budget_evidence=BudgetEvidenceService(b"c" * 32, "capture-fixture-v1", route_clock),
++                clock=route_clock,
++                status=bridge._worker_facet(),
++            ),
++        )
++        record = handoff.begin(admission.turn_id, provider_context=capture.context)
++        capture.record = record
++        permit = handoff.status_start(record)
++        assert permit._subject is capture.subject
++        assert record.admission == capture.sessions.active
++        assert record.status.cursor is None and record.cleanup is None
++        lease = record.lease
++        assert lease is not None
++    _assert_terminal_capture(database, capture)
++    assert record.lease is lease and record.cleanup is None
++    assert record.status.cursor is None and not record.status.retired
++
++
++async def test_capture_preserves_primary_body_exception_after_actual_session_barrier(
++    database, route_clock
++):
++    bridge, tracker, admission, _privacy = _roots(database, route_clock, one_turn=False)
++    primary = RuntimeError("deliberate body failure")
++    with pytest.raises(RuntimeError) as caught:
++        async with search_subject_capture(
++            database, route_clock, bridge, tracker, admission, originals=[]
++        ) as capture:
++            raise primary
++    assert caught.value is primary
++    _assert_terminal_capture(database, capture)
++
++
++async def test_capture_never_reopens_a_passed_closed_privacy_authority(database, route_clock):
++    bridge, tracker, admission, privacy = _roots(
++        database, route_clock, private_authority=True, closed=True
++    )
++    before, observation = await _snapshot(database), privacy.state_snapshot()
++    custody_before = tuple(_CAPTURE_FIXTURE_CUSTODY)
++    with pytest.raises(PermissionError, match="^privacy_authority_closed$"):
++        async with search_subject_capture(
++            database, route_clock, bridge, tracker, admission, originals=[]
++        ):
++            pytest.fail("closed authority admitted capture")
++    assert privacy.state_snapshot() == observation and privacy.is_closed
++    assert tuple(_CAPTURE_FIXTURE_CUSTODY) == custody_before
++    assert bridge._subject_source is None and bridge._slot is None
++    assert await _snapshot(database) == before
++    assert database.additional_cleanup_tasks == database.additional_cleanup_errors == []
+diff --git a/tests/fixtures/search_capture_fault_probe.py b/tests/fixtures/search_capture_fault_probe.py
+new file mode 100644
+index 0000000..ef2203b
+--- /dev/null
++++ b/tests/fixtures/search_capture_fault_probe.py
+@@ -0,0 +1,317 @@
++"""Isolated capture fault probes; retained database roots end only with the process."""
++
++from __future__ import annotations
++
++import asyncio
++import inspect
++import json
++import os
++import sys
++from pathlib import Path
++
++import pytest
++from tuntun_testing.fake_clock import FakeClock
++
++from tests.fixtures import search_subject_capture as support
++from tests.integration.search.test_search_status_budget_writes import (
++    _DATABASE_CUSTODY,
++    _NOW,
++    _database_at,
++)
++from tests.integration.search.test_search_subject_capture_fixture import _roots
++
++# No reset or in-process cleanup protocol exists for these deliberately sticky
++# holds. Keep the actual roots reachable through normal interpreter termination.
++_PROBE_ROOTS: list[object] = []
++
++
++def _retained(capture):
++    assert any(item is capture for item in support._CAPTURE_FIXTURE_CUSTODY)
++    assert not capture.session_finished
++
++
++def _shared_error(database, capture, error):
++    assert len(capture.cleanup_errors) == len(database.additional_cleanup_errors) == 1
++    assert capture.cleanup_errors[0] is error
++    assert database.additional_cleanup_errors[0] is error
++
++
++def _database_roots(database, custody, engine, pool, factory, lease):
++    assert any(item is custody for item in _DATABASE_CUSTODY)
++    assert custody["engine"] is database.engine is engine
++    assert engine.pool is pool
++    assert custody["factory"] is database.factory is factory
++    assert custody["lease"] is database.process_lease is lease
++    assert custody["additional_cleanup_errors"] is database.additional_cleanup_errors
++    assert custody["additional_cleanup_tasks"] is database.additional_cleanup_tasks
++    assert custody["shutdowns"] == []
++    assert not factory._closing and not factory._closed
++    assert factory._shutdown_task is None
++    assert database.path.is_file()
++    lease.require_held()
++
++
++async def _retry_close(database, capture, error, task=None):
++    await support.close_search_subject_capture(capture, record=None)
++    assert capture.session_finished and capture.body_released
++    assert capture.sessions.active is None
++    assert capture.sessions.inflight_operation_count == 0
++    assert not any(item is capture for item in support._CAPTURE_FIXTURE_CUSTODY)
++    assert capture.finish_task is not None
++    if task is not None:
++        assert capture.finish_task is task
++    assert capture.finish_task.done() and not capture.finish_task.cancelled()
++    assert capture.finish_task.result() is None
++    assert len(database.additional_cleanup_tasks) == 1
++    assert database.additional_cleanup_tasks[0] is capture.finish_task
++    _shared_error(database, capture, error)
++
++
++async def _setup_error(database, clock, bridge, tracker, admission, originals):
++    sentinel = RuntimeError("synthetic_projection_failure")
++    projection = support._NeutralProfiles.get_persona_projection
++    retained = []
++
++    async def fail_projection(self, *args, **kwargs):
++        capture = support._CAPTURE_FIXTURE_CUSTODY[-1]
++        retained.append(capture)
++        assert capture.database is database and capture.originals is originals
++        assert capture.sessions.active is capture.admission
++        assert capture.admission == admission
++        assert capture.adult is self.adult
++        assert capture.setup_originals[0].terminal_release_complete
++        assert capture.setup_originals[0].transaction_outcome.state == "committed"
++        await projection(self, *args, **kwargs)
++        raise sentinel
++
++    with pytest.MonkeyPatch.context() as patch:
++        patch.setattr(support._NeutralProfiles, "get_persona_projection", fail_projection)
++        with pytest.raises(RuntimeError) as caught:
++            await support.prepare_search_subject_capture(
++                database=database,
++                clock=clock,
++                bridge=bridge,
++                tracker=tracker,
++                admission=admission,
++                originals=originals,
++            )
++    assert caught.value is sentinel
++    assert len(retained) == 1
++    capture = retained[0]
++    _retained(capture)
++    assert capture.setup_error is sentinel and not capture.setup_complete
++    assert capture.bridge is bridge and capture.tracker is tracker
++    assert capture.clock is clock and capture.originals is originals
++    assert capture.source is bridge._subject_source and capture.provider is not None
++    assert capture.sessions.active is capture.admission
++    assert capture.finish_task is None and not capture.body_released
++    assert capture.cleanup_errors == database.additional_cleanup_tasks == []
++    assert len(database.additional_cleanup_errors) == 1
++    assert database.additional_cleanup_errors[0] is sentinel
++    assert all(item.terminal_release_complete for item in capture.setup_originals)
++    return capture, sentinel
++
++
++async def _pending_original(database, capture):
++    original = database.factory()
++    capture.originals.append(original)
++    admission = capture.sessions.active
++    async with original:
++
++        def write(tx):
++            return tx.exec_driver_sql(
++                "UPDATE households SET timezone=timezone WHERE id=?",
++                (str(capture.admission.household_id),),
++            ).rowcount
++
++        assert await original.run_sync(write) == 1
++        with pytest.raises(
++            RuntimeError, match="^search_capture_fixture_original_pending$"
++        ) as caught:
++            await support.close_search_subject_capture(capture, record=None)
++        error = caught.value
++        _retained(capture)
++        _shared_error(database, capture, error)
++        assert capture.originals[-1] is original and not original.terminal_release_complete
++        assert capture.finish_task is None and database.additional_cleanup_tasks == []
++        assert not capture.body_released
++        assert capture.sessions.active is admission is capture.admission
++        await original.rollback()
++    assert original.terminal_release_complete
++    assert original.transaction_outcome.state == "rolled_back"
++    await _retry_close(database, capture, error)
++    return error
++
++
++async def _task_construction(database, clock, bridge, tracker, admission, originals):
++    sentinel = RuntimeError("synthetic_finish_task_construction_failure")
++    primary = RuntimeError("synthetic_primary_body_failure")
++    rejected = []
++    create_task = asyncio.create_task
++
++    def fail_finish_task(coroutine, *args, **kwargs):
++        if (
++            inspect.iscoroutine(coroutine)
++            and coroutine.cr_code.co_qualname
++            == "close_search_subject_capture.<locals>.finish_session"
++            and coroutine.cr_code.co_filename
++            == support.close_search_subject_capture.__code__.co_filename
++        ):
++            rejected.append(coroutine)
++            raise sentinel
++        return create_task(coroutine, *args, **kwargs)
++
++    with pytest.MonkeyPatch.context() as patch:
++        with pytest.raises(RuntimeError) as caught:
++            async with support.search_subject_capture(
++                database, clock, bridge, tracker, admission, originals=originals
++            ) as capture:
++                patch.setattr(asyncio, "create_task", fail_finish_task)
++                raise primary
++        assert caught.value is primary
++        assert len(rejected) == 1
++        assert inspect.getcoroutinestate(rejected[0]) == inspect.CORO_CLOSED
++        assert capture.finish_task is None and database.additional_cleanup_tasks == []
++        assert capture.sessions.active is capture.admission
++        assert capture.body_released
++        _retained(capture)
++        _shared_error(database, capture, sentinel)
++        assert "Search capture fixture custody retained: RuntimeError" in primary.__notes__
++    await _retry_close(database, capture, sentinel)
++    return capture, sentinel
++
++
++async def _wait_fault(database, clock, bridge, tracker, admission, originals, scenario):
++    entered = asyncio.Event()
++    primary = RuntimeError("synthetic_primary_body_failure")
++    captures, context_leases, manager_tasks = [], [], []
++
++    async def body_and_close():
++        async with support.search_subject_capture(
++            database, clock, bridge, tracker, admission, originals=originals
++        ) as capture:
++            captures.append(capture)
++            context_lease = capture.sessions.active_context_lease(admission.turn_id)
++            active_context = await context_lease.__aenter__()
++            assert active_context.id == admission.context_session_id
++            context_leases.append(context_lease)
++            wait_for_context_leases = capture.sessions._wait_for_context_leases
++
++            async def observe_context_lease_wait(turn_id):
++                assert turn_id == admission.turn_id
++                manager_tasks.append(asyncio.current_task())
++                entered.set()
++                await wait_for_context_leases(turn_id)
++
++            # Passive observation only; the actual held context lease blocks
++            # the genuine manager operation after coordinator safety completes.
++            patch.setattr(capture.sessions, "_wait_for_context_leases", observe_context_lease_wait)
++            raise primary
++
++    with pytest.MonkeyPatch.context() as patch:
++        waiter = asyncio.create_task(body_and_close())
++        await asyncio.wait_for(entered.wait(), timeout=5)
++        assert len(captures) == len(context_leases) == len(manager_tasks) == 1
++        capture = captures[0]
++        task = capture.finish_task
++        manager_task = manager_tasks[0]
++        assert task is not None and not task.done() and not task.cancelled()
++        assert task.get_coro().cr_code.co_qualname.endswith(".<locals>.finish_session")
++        assert len(database.additional_cleanup_tasks) == 1
++        assert database.additional_cleanup_tasks[0] is task
++        assert manager_task is capture.sessions._operations[(admission.turn_id, "finish")]
++        assert manager_task is not waiter and manager_task is not task
++        assert not manager_task.done() and not manager_task.cancelled()
++        assert capture.sessions._context_leases[admission.turn_id] == 1
++        if scenario == "wait_cancel":
++            assert waiter.cancel()
++        with pytest.raises(RuntimeError) as caught:
++            await waiter
++        assert caught.value is primary
++        assert not waiter.cancelled()
++        assert len(capture.cleanup_errors) == 1
++        error = capture.cleanup_errors[0]
++        if scenario == "wait_cancel":
++            assert isinstance(error, asyncio.CancelledError)
++        else:
++            assert type(error) is RuntimeError
++            assert str(error) == "search_capture_fixture_finish_pending"
++        _shared_error(database, capture, error)
++        _retained(capture)
++        assert capture.finish_task is task
++        assert not task.done() and not task.cancelled()
++        assert not manager_task.done() and not manager_task.cancelled()
++        assert manager_task is capture.sessions._operations[(admission.turn_id, "finish")]
++        assert capture.body_released
++        assert capture.sessions._context_leases[admission.turn_id] == 1
++        note = f"Search capture fixture custody retained: {type(error).__name__}"
++        assert note in primary.__notes__
++        await context_leases[0].__aexit__(None, None, None)
++        await _retry_close(database, capture, error, task)
++        assert len(manager_tasks) == 1 and manager_task.done()
++        assert not manager_task.cancelled()
++        assert capture.sessions._coordinator._reachy.stopped_turns == [admission.turn_id]
++    return capture, error
++
++
++async def _probe(scenario, root):
++    context = _database_at(root)
++    database = await context.__aenter__()
++    assert database.path == root.resolve() / "owned-budget" / "status-budget.db"
++    matching = [item for item in _DATABASE_CUSTODY if item["factory"] is database.factory]
++    assert len(matching) == 1
++    custody = matching[0]
++    engine, pool = database.engine, database.engine.pool
++    factory, lease = database.factory, database.process_lease
++    _PROBE_ROOTS.append((context, database, custody, engine, pool, factory, lease))
++    _database_roots(database, custody, engine, pool, factory, lease)
++    assert database.additional_cleanup_errors == database.additional_cleanup_tasks == []
++    clock = FakeClock(_NOW)
++    bridge, tracker, admission, _privacy = _roots(database, clock)
++    originals = []
++    if scenario == "setup_error":
++        capture, error = await _setup_error(database, clock, bridge, tracker, admission, originals)
++    elif scenario == "task_construction":
++        capture, error = await _task_construction(
++            database, clock, bridge, tracker, admission, originals
++        )
++    elif scenario in {"wait_cancel", "wait_timeout"}:
++        capture, error = await _wait_fault(
++            database, clock, bridge, tracker, admission, originals, scenario
++        )
++    else:
++        assert scenario == "pending_original"
++        capture = await support.prepare_search_subject_capture(
++            database=database,
++            clock=clock,
++            bridge=bridge,
++            tracker=tracker,
++            admission=admission,
++            originals=originals,
++        )
++        error = await _pending_original(database, capture)
++    _PROBE_ROOTS.append(capture)
++    assert database.additional_cleanup_errors[0] is error
++    registration_closed = factory._registration_closed
++    # Explicitly drive the REAL fixture finalizer outside an exception handler.
++    # A matching list alone does not prove that teardown refuses the shared hold.
++    with pytest.raises(type(error)) as caught:
++        await context.__aexit__(None, None, None)
++    assert caught.value is error
++    _database_roots(database, custody, engine, pool, factory, lease)
++    assert factory._registration_closed is registration_closed
++    assert database.additional_cleanup_errors[0] is error
++
++
++def main():
++    scenario, raw_root = sys.argv[1:]
++    root = Path(raw_root)
++    assert root.is_absolute() and root.is_dir()
++    asyncio.run(_probe(scenario, root))
++    # Diagnostic only: the parent must independently reap this exact PID and
++    # observe normal exit before it can claim process-lifetime containment.
++    print(json.dumps({"scenario": scenario, "pid": os.getpid(), "pgid": os.getpgrp()}), flush=True)
++
++
++if __name__ == "__main__":
++    main()
+diff --git a/tests/integration/search/test_search_subject_capture_fixture_faults.py b/tests/integration/search/test_search_subject_capture_fixture_faults.py
+new file mode 100644
+index 0000000..3035848
+--- /dev/null
++++ b/tests/integration/search/test_search_subject_capture_fixture_faults.py
+@@ -0,0 +1,60 @@
++"""Sticky fixture failures are contained by exact normal child-process exit."""
++
++from __future__ import annotations
++
++import json
++import os
++import subprocess
++import sys
++from pathlib import Path
++
++import pytest
++
++_ROOT = Path(__file__).resolve().parents[3]
++
++
++@pytest.mark.parametrize(
++    "scenario",
++    ["setup_error", "pending_original", "wait_cancel", "wait_timeout", "task_construction"],
++)
++def test_capture_fault_retains_database_until_exact_child_exits(tmp_path, scenario):
++    environment = os.environ.copy()
++    environment["PYTHONDONTWRITEBYTECODE"] = "1"
++    environment["PYTHONPATH"] = os.pathsep.join(str(Path(path).resolve()) for path in sys.path)
++    with subprocess.Popen(
++        [
++            sys.executable,
++            "-B",
++            "-m",
++            "tests.fixtures.search_capture_fault_probe",
++            scenario,
++            str(tmp_path),
++        ],
++        cwd=_ROOT,
++        env=environment,
++        stdout=subprocess.PIPE,
++        stderr=subprocess.PIPE,
++        text=True,
++        # Deliberately inherit ROOT's process group and its outer finite bound.
++        start_new_session=False,
++    ) as child:
++        try:
++            stdout, stderr = child.communicate(timeout=40)
++        except subprocess.TimeoutExpired:
++            child.kill()
++            stdout, stderr = child.communicate(timeout=5)
++            pytest.fail(
++                f"capture probe timed out: {scenario}\nstdout:\n{stdout}\nstderr:\n{stderr}"
++            )
++        assert child.poll() == child.returncode == 0, (
++            f"capture probe failed: {scenario}\nstdout:\n{stdout}\nstderr:\n{stderr}"
++        )
++        diagnostic = json.loads(stdout)
++        assert diagnostic == {"scenario": scenario, "pid": child.pid, "pgid": os.getpgrp()}
++    assert child.returncode == 0
++    # Retained scratch data is evidence of the refused finalizer, never removed
++    # here. Successful retry of capture close must not erase the database hold.
++    assert (tmp_path / "owned-budget" / "status-budget.db").is_file()
++    print(f"capture fault {scenario}: exact child exited normally; database hold retained")
++    if stderr:
++        print(stderr, file=sys.stderr, end="")

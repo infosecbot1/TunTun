@@ -1,0 +1,114 @@
+[
+  {
+    "label": "format_pre_red",
+    "chunk_id": "2d81a8",
+    "wall_time_seconds": 0.262631167,
+    "exit_code": 0,
+    "original_token_count": 11,
+    "output": "2 files reformatted, 6 files left unchanged\n"
+  },
+  {
+    "label": "lint_pre_red",
+    "chunk_id": "f13b5b",
+    "wall_time_seconds": 0.351239375,
+    "exit_code": 0,
+    "original_token_count": 5,
+    "output": "All checks passed!\n"
+  },
+  {
+    "label": "custody_red",
+    "chunk_id": "52fe73",
+    "wall_time_seconds": 1.0008615,
+    "session_id": 74816,
+    "original_token_count": 0,
+    "output": ""
+  },
+  {
+    "label": "custody_red",
+    "chunk_id": "97e38d",
+    "wall_time_seconds": 0.000009542,
+    "exit_code": 1,
+    "original_token_count": 1349,
+    "output": "F                                                                        [100%]\n=================================== FAILURES ===================================\n_ test_receipt_verification_original_is_retained_before_entry_and_finalizer_refuses_release _\ntests/integration/search/test_search_capture_series_fixture_faults.py:96: in test_receipt_verification_original_is_retained_before_entry_and_finalizer_refuses_release\n    assert child.poll() == child.returncode == 0, (\nE   AssertionError: receipt verification probe failed\nE     stdout:\nE     \nE     stderr:\nE     /Users/smishra9/Applications/funProj/Projec_TunTun/Project_TunTun/.worktrees/live-cloud-production-composition/.venv/lib/python3.12/site-packages/langgraph/checkpoint/base/__init__.py:17: LangChainPendingDeprecationWarning: The default value of `allowed_objects` will change in a future version. Pass an explicit value (e.g., allowed_objects='messages' or allowed_objects='core') to suppress this warning.\nE       from langgraph.checkpoint.serde.jsonplus import JsonPlusSerializer\nE     Traceback (most recent call last):\nE       File \"<frozen runpy>\", line 198, in _run_module_as_main\nE       File \"<frozen runpy>\", line 88, in _run_code\nE       File \"/Users/smishra9/Applications/funProj/Projec_TunTun/Project_TunTun/.worktrees/live-cloud-production-composition/tests/fixtures/search_capture_series_receipt_fault_probe.py\", line 190, in <module>\nE         main()\nE       File \"/Users/smishra9/Applications/funProj/Projec_TunTun/Project_TunTun/.worktrees/live-cloud-production-composition/tests/fixtures/search_capture_series_receipt_fault_probe.py\", line 176, in main\nE         asyncio.run(_probe(root))\nE       File \"/Users/smishra9/.local/share/uv/python/cpython-3.12.14-macos-aarch64-none/lib/python3.12/asyncio/runners.py\", line 195, in run\nE         return runner.run(main)\nE                ^^^^^^^^^^^^^^^^\nE       File \"/Users/smishra9/.local/share/uv/python/cpython-3.12.14-macos-aarch64-none/lib/python3.12/asyncio/runners.py\", line 118, in run\nE         return self._loop.run_until_complete(task)\nE                ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^\nE       File \"/Users/smishra9/.local/share/uv/python/cpython-3.12.14-macos-aarch64-none/lib/python3.12/asyncio/base_events.py\", line 691, in run_until_complete\nE         return future.result()\nE                ^^^^^^^^^^^^^^^\nE       File \"/Users/smishra9/Applications/funProj/Projec_TunTun/Project_TunTun/.worktrees/live-cloud-production-composition/tests/fixtures/search_capture_series_receipt_fault_probe.py\", line 97, in _probe\nE         await _receipt_cursor(\nE       File \"/Users/smishra9/Applications/funProj/Projec_TunTun/Project_TunTun/.worktrees/live-cloud-production-composition/tests/integration/search/test_search_status_bridge_transactions.py\", line 719, in _receipt_cursor\nE         await signing._assert_bound(\nE       File \"/Users/smishra9/Applications/funProj/Projec_TunTun/Project_TunTun/.worktrees/live-cloud-production-composition/tests/integration/search/test_search_status_bridge_transactions.py\", line 492, in observe\nE         return await saved(*args, **kwargs)\nE                ^^^^^^^^^^^^^^^^^^^^^^^^^^^^\nE       File \"/Users/smishra9/Applications/funProj/Projec_TunTun/Project_TunTun/.worktrees/live-cloud-production-composition/tests/fixtures/search_capture_series_receipt_fault_probe.py\", line 55, in observe_bound\nE         return await real_bound(*args, **kwargs)\nE                ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^\nE       File \"/Users/smishra9/Applications/funProj/Projec_TunTun/Project_TunTun/.worktrees/live-cloud-production-composition/tests/integration/search/test_search_status_receipt_signing.py\", line 275, in _assert_bound\nE         async with database.factory() as original:\nE                    ^^^^^^^^^^^^^^^^^^\nE       File \"/Users/smishra9/Applications/funProj/Projec_TunTun/Project_TunTun/.worktrees/live-cloud-production-composition/tests/integration/search/test_search_status_bridge_transactions.py\", line 441, in enter\nE         assert (operation_count, setup_count) == ((0, 1) if kind == \"setup\" else (1, 0)), (\nE                ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^\nE     AssertionError: ('receipt custody before entry', 'signed_verification', 0, 0)\nE     \nE   assert 1 == 0\nE    +  where 1 = <Popen: returncode: 1 args: ['/Users/smishra9/Applications/funProj/Projec_Tu...>.returncode\n=============================== warnings summary ===============================\n.venv/lib/python3.12/site-packages/langgraph/checkpoint/base/__init__.py:17\n  /Users/smishra9/Applications/funProj/Projec_TunTun/Project_TunTun/.worktrees/live-cloud-production-composition/.venv/lib/python3.12/site-packages/langgraph/checkpoint/base/__init__.py:17: LangChainPendingDeprecationWarning: The default value of `allowed_objects` will change in a future version. Pass an explicit value (e.g., allowed_objects='messages' or allowed_objects='core') to suppress this warning.\n    from langgraph.checkpoint.serde.jsonplus import JsonPlusSerializer\n\n-- Docs: https://docs.pytest.org/en/stable/how-to/capture-warnings.html\n=========================== short test summary info ============================\nFAILED tests/integration/search/test_search_capture_series_fixture_faults.py::test_receipt_verification_original_is_retained_before_entry_and_finalizer_refuses_release\n1 failed, 1 warning in 3.43s\n"
+  },
+  {
+    "label": "custody_green",
+    "chunk_id": "c1b3b2",
+    "wall_time_seconds": 1.002920167,
+    "session_id": 92072,
+    "original_token_count": 0,
+    "output": ""
+  },
+  {
+    "label": "custody_green",
+    "chunk_id": "9e18b8",
+    "wall_time_seconds": 0.000009875,
+    "exit_code": 0,
+    "original_token_count": 205,
+    "output": ".                                                                        [100%]\n=============================== warnings summary ===============================\n.venv/lib/python3.12/site-packages/langgraph/checkpoint/base/__init__.py:17\n  /Users/smishra9/Applications/funProj/Projec_TunTun/Project_TunTun/.worktrees/live-cloud-production-composition/.venv/lib/python3.12/site-packages/langgraph/checkpoint/base/__init__.py:17: LangChainPendingDeprecationWarning: The default value of `allowed_objects` will change in a future version. Pass an explicit value (e.g., allowed_objects='messages' or allowed_objects='core') to suppress this warning.\n    from langgraph.checkpoint.serde.jsonplus import JsonPlusSerializer\n\n-- Docs: https://docs.pytest.org/en/stable/how-to/capture-warnings.html\n1 passed, 1 warning in 3.30s\n"
+  },
+  {
+    "label": "first_finish_and_weak",
+    "chunk_id": "a327ab",
+    "wall_time_seconds": 1.002452333,
+    "session_id": 87484,
+    "original_token_count": 0,
+    "output": ""
+  },
+  {
+    "label": "first_finish_and_weak",
+    "chunk_id": "685986",
+    "wall_time_seconds": 0.000006667,
+    "exit_code": 0,
+    "original_token_count": 205,
+    "output": "..                                                                       [100%]\n=============================== warnings summary ===============================\n.venv/lib/python3.12/site-packages/langgraph/checkpoint/base/__init__.py:17\n  /Users/smishra9/Applications/funProj/Projec_TunTun/Project_TunTun/.worktrees/live-cloud-production-composition/.venv/lib/python3.12/site-packages/langgraph/checkpoint/base/__init__.py:17: LangChainPendingDeprecationWarning: The default value of `allowed_objects` will change in a future version. Pass an explicit value (e.g., allowed_objects='messages' or allowed_objects='core') to suppress this warning.\n    from langgraph.checkpoint.serde.jsonplus import JsonPlusSerializer\n\n-- Docs: https://docs.pytest.org/en/stable/how-to/capture-warnings.html\n2 passed, 1 warning in 3.15s\n"
+  },
+  {
+    "label": "all_eight_receipt_cases",
+    "chunk_id": "fc2838",
+    "wall_time_seconds": 1.001083375,
+    "session_id": 21301,
+    "original_token_count": 0,
+    "output": ""
+  },
+  {
+    "label": "all_eight_receipt_cases",
+    "chunk_id": "d82f5b",
+    "wall_time_seconds": 0.000009625,
+    "exit_code": 0,
+    "original_token_count": 205,
+    "output": "........                                                                 [100%]\n=============================== warnings summary ===============================\n.venv/lib/python3.12/site-packages/langgraph/checkpoint/base/__init__.py:17\n  /Users/smishra9/Applications/funProj/Projec_TunTun/Project_TunTun/.worktrees/live-cloud-production-composition/.venv/lib/python3.12/site-packages/langgraph/checkpoint/base/__init__.py:17: LangChainPendingDeprecationWarning: The default value of `allowed_objects` will change in a future version. Pass an explicit value (e.g., allowed_objects='messages' or allowed_objects='core') to suppress this warning.\n    from langgraph.checkpoint.serde.jsonplus import JsonPlusSerializer\n\n-- Docs: https://docs.pytest.org/en/stable/how-to/capture-warnings.html\n8 passed, 1 warning in 14.43s\n"
+  },
+  {
+    "label": "final_format_check",
+    "chunk_id": "00f79a",
+    "wall_time_seconds": 0.278056166,
+    "exit_code": 0,
+    "original_token_count": 7,
+    "output": "8 files already formatted\n"
+  },
+  {
+    "label": "final_lint",
+    "chunk_id": "9735fc",
+    "wall_time_seconds": 0.211140625,
+    "exit_code": 0,
+    "original_token_count": 5,
+    "output": "All checks passed!\n"
+  },
+  {
+    "label": "full_bridge_signing",
+    "chunk_id": "2fbc86",
+    "wall_time_seconds": 1.001665334,
+    "session_id": 67602,
+    "original_token_count": 0,
+    "output": ""
+  },
+  {
+    "label": "full_bridge_signing",
+    "chunk_id": "b8cf2f",
+    "wall_time_seconds": 0.000007416,
+    "exit_code": 0,
+    "original_token_count": 225,
+    "output": "........................................................................ [ 92%]\n......                                                                   [100%]\n=============================== warnings summary ===============================\n.venv/lib/python3.12/site-packages/langgraph/checkpoint/base/__init__.py:17\n  /Users/smishra9/Applications/funProj/Projec_TunTun/Project_TunTun/.worktrees/live-cloud-production-composition/.venv/lib/python3.12/site-packages/langgraph/checkpoint/base/__init__.py:17: LangChainPendingDeprecationWarning: The default value of `allowed_objects` will change in a future version. Pass an explicit value (e.g., allowed_objects='messages' or allowed_objects='core') to suppress this warning.\n    from langgraph.checkpoint.serde.jsonplus import JsonPlusSerializer\n\n-- Docs: https://docs.pytest.org/en/stable/how-to/capture-warnings.html\n78 passed, 1 warning in 33.85s\n"
+  }
+]

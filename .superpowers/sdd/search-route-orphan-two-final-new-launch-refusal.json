@@ -1,0 +1,20 @@
+{
+  "classification": "Disk guard refused before pytest; zero tests executed.",
+  "command": "tuntun_orphan_new=$(mktemp -d /private/tmp/tuntun-orphan-two-new.XXXXXX) && PYTHONDONTWRITEBYTECODE=1 .venv/bin/python -c '\nimport os, signal, subprocess, sys\ndisk = os.statvfs(\".\")\nif disk.f_bavail * disk.f_frsize < 512 * 1024 * 1024:\n    raise SystemExit(\"insufficient scratch space: test not launched\")\ndef interrupted(signum, frame):\n    raise KeyboardInterrupt\nsignal.signal(signal.SIGTERM, interrupted)\nchild_env = dict(os.environ, TMPDIR=\"/private/tmp\", PYTHONDONTWRITEBYTECODE=\"1\")\nchild = subprocess.Popen(sys.argv[1:], start_new_session=True, env=child_env)\ntry:\n    result = child.wait(timeout=180)\nexcept BaseException:\n    try:\n        os.killpg(child.pid, signal.SIGKILL)\n    except ProcessLookupError:\n        pass\n    child.wait(timeout=10)\n    raise\nraise SystemExit(result)\n' .venv/bin/python -B -m pytest -q --tb=short -p no:cacheprovider --basetemp=\"$tuntun_orphan_new\" 'tests/integration/search/test_search_owned_route_empty_released.py::test_owned_no_cursor_orphan_receipt_rejects_empty_capture[rolled_back_start]'",
+  "nodes": [
+    "tests/integration/search/test_search_owned_route_empty_released.py::test_owned_no_cursor_orphan_receipt_rejects_empty_capture[rolled_back_start]"
+  ],
+  "source": {
+    "caller": "5c1a0d7254bee78c6864d96e3247d114fce1709119977483a0237b0cbd0daf36",
+    "probe": "05a10bab5f7be9a9db8660ce3e8cb3e84fe6b2c438312ce22d138603974f46fc"
+  },
+  "chunks": [
+    {
+      "chunk_id": "bf5ed3",
+      "wall_time_seconds": 0.592208083,
+      "exit_code": 1,
+      "original_token_count": 12,
+      "output": "insufficient scratch space: test not launched\n"
+    }
+  ]
+}

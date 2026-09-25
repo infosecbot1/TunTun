@@ -1,0 +1,23 @@
+{
+  "red": {
+    "chunk_id": "d240ec",
+    "wall_time_seconds": 0.205215875,
+    "exit_code": 1,
+    "original_token_count": 77,
+    "output": "Traceback (most recent call last):\n  File \"/private/tmp/tuntun-views-concurrency.dzudZp/verify-consent.py\", line 10, in <module>\n    assert new.args.args[0].arg==\"lockout_case\",\"legacy unowned fixture remains\"\n           ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^\nAssertionError: legacy unowned fixture remains\n"
+  },
+  "first": {
+    "chunk_id": "d0e663",
+    "wall_time_seconds": 0.619748833,
+    "exit_code": 1,
+    "original_token_count": 175,
+    "output": "PASS: exact reviewed controller; full original setup/gate/SQL/oracles; original2s wait; one tracked/settled reader; all other nodes exact\nF401 [*] `tests.integration.storage.test_owner_memory_mutations._stage_preference` imported but unused\n  --> tests/integration/storage/test_owner_approval_views.py:82:5\n   |\n80 |     _prepare,\n81 |     _provider_budget_sources,\n82 |     _stage_preference,\n   |     ^^^^^^^^^^^^^^^^^\n83 |     _verify,\n84 | )\n   |\nhelp: Remove unused import: `tests.integration.storage.test_owner_memory_mutations._stage_preference`\n   |\n81 |     _provider_budget_sources,\n   -     _stage_preference,\n82 |     _verify,\n   |\n\nFound 1 error.\n[*] 1 fixable with the `--fix` option.\n"
+  },
+  "green": {
+    "chunk_id": "98e447",
+    "wall_time_seconds": 0.32443675,
+    "exit_code": 0,
+    "original_token_count": 76,
+    "output": "PASS: exact reviewed controller; full original setup/gate/SQL/oracles; original2s wait; one tracked/settled reader; all other nodes exact\nAll checks passed!\n1 file already formatted\nb5503d7257c3fdddeb1f3ce85e18983d74b5ef48a5eed07925a276b1f5337972  tests/integration/storage/test_owner_approval_views.py\n"
+  }
+}

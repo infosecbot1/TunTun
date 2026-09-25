@@ -1,0 +1,109 @@
+OwnerPrivacy Task2 v2: one test-only cleanup correction from exact reviewed v1 bytes; production unchanged.
+diff --git a/tests/integration/storage/test_owner_privacy_views.py b/tests/integration/storage/test_owner_privacy_views.py
+index f9ec7f9..5d067c8 100644
+--- a/tests/integration/storage/test_owner_privacy_views.py
++++ b/tests/integration/storage/test_owner_privacy_views.py
+@@ -355,64 +355,67 @@ async def test_clock_fault_after_await_prevents_publication(
+         def mutate():
+             if fault == "expired":
+                 rt.clock.current += timedelta(hours=1)
+             elif fault == "backward":
+                 rt.clock.current -= timedelta(seconds=1)
+             else:
+                 rt.clock.current = rt.clock.current.replace(tzinfo=timezone(timedelta(hours=1)))
+ 
+         entered, release = asyncio.Event(), asyncio.Event()
+         holder = None
+-        if stage == "lock":
+-
+-            async def hold():
+-                async with rt.factory() as uow:
+-                    entered.set()
+-                    await release.wait()
+-                    await uow.rollback()
+-
+-            holder = asyncio.create_task(hold())
+-            await asyncio.wait_for(entered.wait(), 3)
+-            original = AsyncUnitOfWork.__aenter__
+-            waiting = asyncio.Event()
+-
+-            async def enter(self):
+-                waiting.set()
+-                return await original(self)
+-
+-            monkeypatch.setattr(AsyncUnitOfWork, "__aenter__", enter)
+-            task = asyncio.create_task(pending.revalidate())
+-            await asyncio.wait_for(waiting.wait(), 3)
+-            mutate()
+-            release.set()
+-            await holder
+-        else:
+-            name = "rollback" if stage == "rollback" else "__aexit__"
+-            original = getattr(AsyncUnitOfWork, name)
+-
+-            async def hook(self, *args):
+-                result = await original(self, *args)
++        task = None
++        try:
++            if stage == "lock":
++
++                async def hold():
++                    async with rt.factory() as uow:
++                        entered.set()
++                        await release.wait()
++                        await uow.rollback()
++
++                holder = asyncio.create_task(hold())
++                await asyncio.wait_for(entered.wait(), 3)
++                original = AsyncUnitOfWork.__aenter__
++                waiting = asyncio.Event()
++
++                async def enter(self):
++                    waiting.set()
++                    return await original(self)
++
++                monkeypatch.setattr(AsyncUnitOfWork, "__aenter__", enter)
++                task = asyncio.create_task(pending.revalidate())
++                await asyncio.wait_for(waiting.wait(), 3)
+                 mutate()
+-                return result
++                release.set()
++                await holder
++            else:
++                name = "rollback" if stage == "rollback" else "__aexit__"
++                original = getattr(AsyncUnitOfWork, name)
+ 
+-            monkeypatch.setattr(AsyncUnitOfWork, name, hook)
+-            task = asyncio.create_task(pending.revalidate())
+-        try:
++                async def hook(self, *args):
++                    result = await original(self, *args)
++                    mutate()
++                    return result
++
++                monkeypatch.setattr(AsyncUnitOfWork, name, hook)
++                task = asyncio.create_task(pending.revalidate())
+             with pytest.raises((PermissionError, ValueError)):
+                 await task
+             with pytest.raises(PermissionError):
+                 pending.finalize()
+         finally:
+             release.set()
+-            if holder is not None:
+-                await asyncio.gather(holder, return_exceptions=True)
+-            await asyncio.gather(task, return_exceptions=True)
++            created = tuple(item for item in (holder, task) if item is not None)
++            for item in created:
++                if not item.done():
++                    item.cancel()
++            await asyncio.gather(*created, return_exceptions=True)
+ 
+ 
+ @pytest.mark.parametrize("method", ["rollback", "__aexit__"])
+ async def test_terminal_cleanup_failure_poisoned(migrated_database, tmp_path, monkeypatch, method):
+     async with runtime(migrated_database, tmp_path) as rt:
+         pending = await rt.reader.privacy(rt.context)
+         original = getattr(AsyncUnitOfWork, method)
+ 
+         async def fail(self, *args):
+             await original(self, *args)

@@ -1,0 +1,54 @@
+{
+  "initial": {
+    "chunk_id": "c021b9",
+    "wall_time_seconds": 1.00092175,
+    "session_id": 33156,
+    "original_token_count": 0,
+    "output": ""
+  },
+  "final": {
+    "chunk_id": "8e66a4",
+    "wall_time_seconds": 0.000007416,
+    "exit_code": 0,
+    "original_token_count": 326,
+    "output": "........................................................................ [ 15%]\n........................................................................ [ 31%]\n........................................................................ [ 47%]\n........................................................................ [ 63%]\n........................................................................ [ 78%]\n........................................................................ [ 94%]\n........................                                                 [100%]\n=============================== warnings summary ===============================\n.venv/lib/python3.12/site-packages/langgraph/checkpoint/base/__init__.py:17\n  /Users/smishra9/Applications/funProj/Projec_TunTun/Project_TunTun/.worktrees/live-cloud-production-composition/.venv/lib/python3.12/site-packages/langgraph/checkpoint/base/__init__.py:17: LangChainPendingDeprecationWarning: The default value of `allowed_objects` will change in a future version. Pass an explicit value (e.g., allowed_objects='messages' or allowed_objects='core') to suppress this warning.\n    from langgraph.checkpoint.serde.jsonplus import JsonPlusSerializer\n\n-- Docs: https://docs.pytest.org/en/stable/how-to/capture-warnings.html\n456 passed, 1 warning in 26.66s\n"
+  },
+  "ruff": {
+    "cmd": ".venv/bin/python -m ruff check apps/core/src/tuntun_core/services/identity/installation_ownership.py apps/core/src/tuntun_core/deploy/ownership_store.py apps/core/src/tuntun_core/adapters/sqlcipher/installation_ownership.py apps/core/migrations/versions/0024_installation_ownership.py tests/unit/deploy/test_ownership_store.py tests/integration/storage/test_installation_ownership.py apps/core/src/tuntun_core/adapters/sqlcipher/models.py tests/integration/storage/test_migrations.py tests/integration/timers/test_timer_migration.py tests/integration/deploy/test_core_macos_lifecycle.py tests/unit/test_package_smoke.py tests/integration/storage/test_owner_action_sessions.py tests/integration/search/test_search_status_schema.py",
+    "chunk_id": "7a43c8",
+    "wall_time_seconds": 0.201761,
+    "exit_code": 0,
+    "original_token_count": 5,
+    "output": "All checks passed!\n"
+  },
+  "format": {
+    "cmd": ".venv/bin/python -m ruff format --check apps/core/src/tuntun_core/services/identity/installation_ownership.py apps/core/src/tuntun_core/deploy/ownership_store.py apps/core/src/tuntun_core/adapters/sqlcipher/installation_ownership.py apps/core/migrations/versions/0024_installation_ownership.py tests/unit/deploy/test_ownership_store.py tests/integration/storage/test_installation_ownership.py apps/core/src/tuntun_core/adapters/sqlcipher/models.py tests/integration/storage/test_migrations.py tests/integration/timers/test_timer_migration.py tests/integration/deploy/test_core_macos_lifecycle.py tests/unit/test_package_smoke.py tests/integration/storage/test_owner_action_sessions.py tests/integration/search/test_search_status_schema.py",
+    "chunk_id": "68ae2b",
+    "wall_time_seconds": 0.189725917,
+    "exit_code": 0,
+    "original_token_count": 7,
+    "output": "13 files already formatted\n"
+  },
+  "mypy": {
+    "cmd": "env MYPYPATH=apps/core/src:apps/edge/src:packages/contracts/src:packages/privacy_atomic/src:packages/testing/src .venv/bin/python -m mypy --strict --no-incremental --cache-dir=/dev/null apps/core/src/tuntun_core/services/identity/installation_ownership.py apps/core/src/tuntun_core/deploy/ownership_store.py apps/core/src/tuntun_core/adapters/sqlcipher/installation_ownership.py",
+    "chunk_id": "7fe411",
+    "wall_time_seconds": 1.002357375,
+    "session_id": 52627,
+    "original_token_count": 0,
+    "output": ""
+  },
+  "mypyFinal": {
+    "chunk_id": "21dca6",
+    "wall_time_seconds": 0.000006416,
+    "exit_code": 0,
+    "original_token_count": 35,
+    "output": "pyproject.toml: note: unused section(s): module = ['LocalAuthentication', 'Quartz', 'Security']\nSuccess: no issues found in 3 source files\n"
+  },
+  "hashes": {
+    "chunk_id": "ac3861",
+    "wall_time_seconds": 0.457186041,
+    "exit_code": 0,
+    "original_token_count": 431,
+    "output": "d19f0f53ece1f9c10ce36acb5b128c06fe2ad37eae7555603ba07ba096f754cd  apps/core/src/tuntun_core/services/identity/installation_ownership.py\n41d73e5a196631a3bf282830a1fa4ad2eda0fce866cced3b828d6d82871d9adb  apps/core/src/tuntun_core/deploy/ownership_store.py\n505c24aa9c20bbb96a220b5f9a68cfb5e23713b0f080c70bf2d44f0e74110b25  apps/core/src/tuntun_core/adapters/sqlcipher/installation_ownership.py\n3a390929219fee081dd1d6b24bf74599f66bfea8646134cecf318896c97b807c  apps/core/migrations/versions/0024_installation_ownership.py\nfab40cd8ec4dc3757d5e82ee9355ca91febb9b7de2f2130b2eb63cdadbf50db9  tests/unit/deploy/test_ownership_store.py\n93b398e72c7d41fc3a3ecdce29a0865f00e3f3630ff31eb2dd8cd26d2d245f2e  tests/integration/storage/test_installation_ownership.py\n99baab679c25d21d8c6e1ed0f1e0930c42b9694a44777a72a43621a7dbd29256  apps/core/src/tuntun_core/adapters/sqlcipher/models.py\na3fb8d5b11cb82230da373d66ddc118b5bde668dda30e12198acb948560a88bb  apps/core/pyproject.toml\n526527e9718a6bd0b128715e98d854a25467ae19be22077a044b3cdddd999808  Makefile\n82671f8fbd2baf897ac99427c1a1698a5ceccff643387935a0452dcbce774fee  tests/integration/storage/test_migrations.py\ndd0de95971a1a2e08f13b27ba0f3157ea1e1246b0c752a1328c91d8867202a4f  tests/integration/timers/test_timer_migration.py\n21b6bec663b0b21d4def481200ff5ae09738478e82a2add71fa90c8ede73e3f7  tests/integration/deploy/test_core_macos_lifecycle.py\n9ce36e64eea68718903b7c998abc855ef5911738f482e0afe3d69b8d65893770  tests/unit/test_package_smoke.py\naf7d5fdaf3a99571107681ba7d7d91c47d35c44d3900d0dbb3b518ed67a5d55f  tests/integration/storage/test_owner_action_sessions.py\ndc1dd912c0372028f6678247aefebc700a05fc529e7e6955bfd0a9fe2dfd07cb  tests/integration/search/test_search_status_schema.py\n"
+  }
+}

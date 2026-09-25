@@ -1,0 +1,50 @@
+[
+  {
+    "path": "apps/core/src/tuntun_core/adapters/sqlcipher/memory_projection.py",
+    "sha256": "eb9d0bdaabe1bae9081fedfa30d486bb21133f77e1ddf47fb91c518d9951c2d7"
+  },
+  {
+    "path": "apps/core/src/tuntun_core/adapters/sqlcipher/local_memory.py",
+    "sha256": "27e09eaa4f00aa2a7d61430e29ab6bcd002510ef89592f913d1bef35752b7fae"
+  },
+  {
+    "path": "apps/core/src/tuntun_core/adapters/sqlcipher/data_lifecycle.py",
+    "sha256": "23e8ea4834696bc5dee3dd659d70928a85174928cbe9c05f1ad48367603d2ba4"
+  },
+  {
+    "path": "apps/core/src/tuntun_core/services/data_lifecycle/export.py",
+    "sha256": "486f544b632e3b39a683bef7459d605be86fe08e4fdb6606956495a6f63a7396"
+  },
+  {
+    "path": "apps/core/src/tuntun_core/services/data_lifecycle/__init__.py",
+    "sha256": "0c0b6bf356b6510f0273d1e4359890bc37905e36e7bb8112ba6f6e25a39bd2e3"
+  },
+  {
+    "path": "apps/core/src/tuntun_core/bootstrap/action_memory.py",
+    "sha256": "a7e65c087f803f7ec042e7ae1b050e01cbf7c99854da7955ee3781835f174b7e"
+  },
+  {
+    "path": "tests/integration/memory/test_child_memory_projection.py",
+    "sha256": "645dae0ba9dd1216593632c810b997dee0198a8800c616ed5c0221c7b4ec5912"
+  },
+  {
+    "path": "tests/integration/memory/test_sql_memory.py",
+    "sha256": "152d952ecfa45682bdf3ca6c039ad71967c057d742bd9ceb609cd1dfecbbe9d1"
+  },
+  {
+    "path": "tests/integration/data_lifecycle/test_export_delete.py",
+    "sha256": "bac5b65018491b3c436c329863dad9f9b7beac9003380ea73553b67c95103e32"
+  },
+  {
+    "path": "tests/integration/data_lifecycle/test_memory_export_projection.py",
+    "sha256": "9afd8f75ce2ab473035ef7406fc7816b615f756115e6cd643ef24e5eb762e187"
+  },
+  {
+    "path": "tests/integration/data_lifecycle/test_profile_export_authority_gate.py",
+    "sha256": "cfb3e9878c76acb35116950e01fbbcdcee1493181f3aba028e8e044a232fd13c"
+  },
+  {
+    "path": "tests/integration/data_lifecycle/test_profile_export_source_bounds.py",
+    "sha256": "c045b9e472cc0d7c31f05b91424016048c5096ce916e52c9596baaf382fd685c"
+  }
+]

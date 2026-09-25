@@ -1,0 +1,142 @@
+[
+  {
+    "path": "/Users/smishra9/Applications/funProj/Projec_TunTun/Project_TunTun/.worktrees/live-cloud-production-composition/node_modules/@axe-core/playwright",
+    "target": "/Users/smishra9/Applications/funProj/Projec_TunTun/Project_TunTun/.worktrees/guest-cloud-consent-production-gap/node_modules/.pnpm/@axe-core+playwright@4.10.2_playwright-core@1.55.0/node_modules/@axe-core/playwright"
+  },
+  {
+    "path": "/Users/smishra9/Applications/funProj/Projec_TunTun/Project_TunTun/.worktrees/live-cloud-production-composition/node_modules/@playwright/test",
+    "target": "/Users/smishra9/Applications/funProj/Projec_TunTun/Project_TunTun/.worktrees/guest-cloud-consent-production-gap/node_modules/.pnpm/@playwright+test@1.55.0/node_modules/@playwright/test"
+  },
+  {
+    "path": "/Users/smishra9/Applications/funProj/Projec_TunTun/Project_TunTun/.worktrees/live-cloud-production-composition/node_modules/@testing-library/jest-dom",
+    "target": "/Users/smishra9/Applications/funProj/Projec_TunTun/Project_TunTun/.worktrees/guest-cloud-consent-production-gap/node_modules/.pnpm/@testing-library+jest-dom@6.8.0/node_modules/@testing-library/jest-dom"
+  },
+  {
+    "path": "/Users/smishra9/Applications/funProj/Projec_TunTun/Project_TunTun/.worktrees/live-cloud-production-composition/node_modules/@testing-library/react",
+    "target": "/Users/smishra9/Applications/funProj/Projec_TunTun/Project_TunTun/.worktrees/guest-cloud-consent-production-gap/node_modules/.pnpm/@testing-library+react@16.3.0_@testing-library+dom@10.4.1_@types+react-dom@19.1.7_@type_6479d15b625ec3d34ccbc3611f2e562b/node_modules/@testing-library/react"
+  },
+  {
+    "path": "/Users/smishra9/Applications/funProj/Projec_TunTun/Project_TunTun/.worktrees/live-cloud-production-composition/node_modules/@types/react",
+    "target": "/Users/smishra9/Applications/funProj/Projec_TunTun/Project_TunTun/.worktrees/guest-cloud-consent-production-gap/node_modules/.pnpm/@types+react@19.1.10/node_modules/@types/react"
+  },
+  {
+    "path": "/Users/smishra9/Applications/funProj/Projec_TunTun/Project_TunTun/.worktrees/live-cloud-production-composition/node_modules/@types/react-dom",
+    "target": "/Users/smishra9/Applications/funProj/Projec_TunTun/Project_TunTun/.worktrees/guest-cloud-consent-production-gap/node_modules/.pnpm/@types+react-dom@19.1.7_@types+react@19.1.10/node_modules/@types/react-dom"
+  },
+  {
+    "path": "/Users/smishra9/Applications/funProj/Projec_TunTun/Project_TunTun/.worktrees/live-cloud-production-composition/node_modules/jsdom",
+    "target": "/Users/smishra9/Applications/funProj/Projec_TunTun/Project_TunTun/.worktrees/guest-cloud-consent-production-gap/node_modules/.pnpm/jsdom@26.1.0/node_modules/jsdom"
+  },
+  {
+    "path": "/Users/smishra9/Applications/funProj/Projec_TunTun/Project_TunTun/.worktrees/live-cloud-production-composition/node_modules/react",
+    "target": "/Users/smishra9/Applications/funProj/Projec_TunTun/Project_TunTun/.worktrees/guest-cloud-consent-production-gap/node_modules/.pnpm/react@19.1.1/node_modules/react"
+  },
+  {
+    "path": "/Users/smishra9/Applications/funProj/Projec_TunTun/Project_TunTun/.worktrees/live-cloud-production-composition/node_modules/react-dom",
+    "target": "/Users/smishra9/Applications/funProj/Projec_TunTun/Project_TunTun/.worktrees/guest-cloud-consent-production-gap/node_modules/.pnpm/react-dom@19.1.1_react@19.1.1/node_modules/react-dom"
+  },
+  {
+    "path": "/Users/smishra9/Applications/funProj/Projec_TunTun/Project_TunTun/.worktrees/live-cloud-production-composition/node_modules/typescript",
+    "target": "/Users/smishra9/Applications/funProj/Projec_TunTun/Project_TunTun/.worktrees/guest-cloud-consent-production-gap/node_modules/.pnpm/typescript@5.9.2/node_modules/typescript"
+  },
+  {
+    "path": "/Users/smishra9/Applications/funProj/Projec_TunTun/Project_TunTun/.worktrees/live-cloud-production-composition/node_modules/vite",
+    "target": "/Users/smishra9/Applications/funProj/Projec_TunTun/Project_TunTun/.worktrees/guest-cloud-consent-production-gap/node_modules/.pnpm/vite@7.1.3/node_modules/vite"
+  },
+  {
+    "path": "/Users/smishra9/Applications/funProj/Projec_TunTun/Project_TunTun/.worktrees/live-cloud-production-composition/node_modules/vitest",
+    "target": "/Users/smishra9/Applications/funProj/Projec_TunTun/Project_TunTun/.worktrees/guest-cloud-consent-production-gap/node_modules/.pnpm/vitest@3.2.4_jsdom@26.1.0/node_modules/vitest"
+  },
+  {
+    "path": "/Users/smishra9/Applications/funProj/Projec_TunTun/Project_TunTun/.worktrees/live-cloud-production-composition/apps/admin/node_modules/@tanstack/react-query",
+    "target": "/Users/smishra9/Applications/funProj/Projec_TunTun/Project_TunTun/.worktrees/guest-cloud-consent-production-gap/node_modules/.pnpm/@tanstack+react-query@5.85.5_react@19.1.1/node_modules/@tanstack/react-query"
+  },
+  {
+    "path": "/Users/smishra9/Applications/funProj/Projec_TunTun/Project_TunTun/.worktrees/live-cloud-production-composition/apps/admin/node_modules/react",
+    "target": "/Users/smishra9/Applications/funProj/Projec_TunTun/Project_TunTun/.worktrees/guest-cloud-consent-production-gap/node_modules/.pnpm/react@19.1.1/node_modules/react"
+  },
+  {
+    "path": "/Users/smishra9/Applications/funProj/Projec_TunTun/Project_TunTun/.worktrees/live-cloud-production-composition/apps/admin/node_modules/react-dom",
+    "target": "/Users/smishra9/Applications/funProj/Projec_TunTun/Project_TunTun/.worktrees/guest-cloud-consent-production-gap/node_modules/.pnpm/react-dom@19.1.1_react@19.1.1/node_modules/react-dom"
+  },
+  {
+    "path": "/Users/smishra9/Applications/funProj/Projec_TunTun/Project_TunTun/.worktrees/live-cloud-production-composition/apps/admin/node_modules/react-intl",
+    "target": "/Users/smishra9/Applications/funProj/Projec_TunTun/Project_TunTun/.worktrees/guest-cloud-consent-production-gap/node_modules/.pnpm/react-intl@7.1.11_react@19.1.1_typescript@5.9.2/node_modules/react-intl"
+  },
+  {
+    "path": "/Users/smishra9/Applications/funProj/Projec_TunTun/Project_TunTun/.worktrees/live-cloud-production-composition/apps/admin/node_modules/react-router-dom",
+    "target": "/Users/smishra9/Applications/funProj/Projec_TunTun/Project_TunTun/.worktrees/guest-cloud-consent-production-gap/node_modules/.pnpm/react-router-dom@7.8.2_react-dom@19.1.1_react@19.1.1__react@19.1.1/node_modules/react-router-dom"
+  },
+  {
+    "path": "/Users/smishra9/Applications/funProj/Projec_TunTun/Project_TunTun/.worktrees/live-cloud-production-composition/apps/admin/node_modules/@axe-core/playwright",
+    "target": "/Users/smishra9/Applications/funProj/Projec_TunTun/Project_TunTun/.worktrees/guest-cloud-consent-production-gap/node_modules/.pnpm/@axe-core+playwright@4.10.2_playwright-core@1.55.0/node_modules/@axe-core/playwright"
+  },
+  {
+    "path": "/Users/smishra9/Applications/funProj/Projec_TunTun/Project_TunTun/.worktrees/live-cloud-production-composition/apps/admin/node_modules/@eslint/js",
+    "target": "/Users/smishra9/Applications/funProj/Projec_TunTun/Project_TunTun/.worktrees/guest-cloud-consent-production-gap/node_modules/.pnpm/@eslint+js@9.34.0/node_modules/@eslint/js"
+  },
+  {
+    "path": "/Users/smishra9/Applications/funProj/Projec_TunTun/Project_TunTun/.worktrees/live-cloud-production-composition/apps/admin/node_modules/@playwright/test",
+    "target": "/Users/smishra9/Applications/funProj/Projec_TunTun/Project_TunTun/.worktrees/guest-cloud-consent-production-gap/node_modules/.pnpm/@playwright+test@1.55.0/node_modules/@playwright/test"
+  },
+  {
+    "path": "/Users/smishra9/Applications/funProj/Projec_TunTun/Project_TunTun/.worktrees/live-cloud-production-composition/apps/admin/node_modules/@testing-library/jest-dom",
+    "target": "/Users/smishra9/Applications/funProj/Projec_TunTun/Project_TunTun/.worktrees/guest-cloud-consent-production-gap/node_modules/.pnpm/@testing-library+jest-dom@6.8.0/node_modules/@testing-library/jest-dom"
+  },
+  {
+    "path": "/Users/smishra9/Applications/funProj/Projec_TunTun/Project_TunTun/.worktrees/live-cloud-production-composition/apps/admin/node_modules/@testing-library/react",
+    "target": "/Users/smishra9/Applications/funProj/Projec_TunTun/Project_TunTun/.worktrees/guest-cloud-consent-production-gap/node_modules/.pnpm/@testing-library+react@16.3.0_@testing-library+dom@10.4.1_@types+react-dom@19.1.7_@type_6479d15b625ec3d34ccbc3611f2e562b/node_modules/@testing-library/react"
+  },
+  {
+    "path": "/Users/smishra9/Applications/funProj/Projec_TunTun/Project_TunTun/.worktrees/live-cloud-production-composition/apps/admin/node_modules/@types/react",
+    "target": "/Users/smishra9/Applications/funProj/Projec_TunTun/Project_TunTun/.worktrees/guest-cloud-consent-production-gap/node_modules/.pnpm/@types+react@19.1.10/node_modules/@types/react"
+  },
+  {
+    "path": "/Users/smishra9/Applications/funProj/Projec_TunTun/Project_TunTun/.worktrees/live-cloud-production-composition/apps/admin/node_modules/@types/react-dom",
+    "target": "/Users/smishra9/Applications/funProj/Projec_TunTun/Project_TunTun/.worktrees/guest-cloud-consent-production-gap/node_modules/.pnpm/@types+react-dom@19.1.7_@types+react@19.1.10/node_modules/@types/react-dom"
+  },
+  {
+    "path": "/Users/smishra9/Applications/funProj/Projec_TunTun/Project_TunTun/.worktrees/live-cloud-production-composition/apps/admin/node_modules/@vitejs/plugin-react",
+    "target": "/Users/smishra9/Applications/funProj/Projec_TunTun/Project_TunTun/.worktrees/guest-cloud-consent-production-gap/node_modules/.pnpm/@vitejs+plugin-react@5.0.2_vite@7.1.3/node_modules/@vitejs/plugin-react"
+  },
+  {
+    "path": "/Users/smishra9/Applications/funProj/Projec_TunTun/Project_TunTun/.worktrees/live-cloud-production-composition/apps/admin/node_modules/eslint",
+    "target": "/Users/smishra9/Applications/funProj/Projec_TunTun/Project_TunTun/.worktrees/guest-cloud-consent-production-gap/node_modules/.pnpm/eslint@9.34.0/node_modules/eslint"
+  },
+  {
+    "path": "/Users/smishra9/Applications/funProj/Projec_TunTun/Project_TunTun/.worktrees/live-cloud-production-composition/apps/admin/node_modules/eslint-plugin-react-hooks",
+    "target": "/Users/smishra9/Applications/funProj/Projec_TunTun/Project_TunTun/.worktrees/guest-cloud-consent-production-gap/node_modules/.pnpm/eslint-plugin-react-hooks@5.2.0_eslint@9.34.0/node_modules/eslint-plugin-react-hooks"
+  },
+  {
+    "path": "/Users/smishra9/Applications/funProj/Projec_TunTun/Project_TunTun/.worktrees/live-cloud-production-composition/apps/admin/node_modules/eslint-plugin-react-refresh",
+    "target": "/Users/smishra9/Applications/funProj/Projec_TunTun/Project_TunTun/.worktrees/guest-cloud-consent-production-gap/node_modules/.pnpm/eslint-plugin-react-refresh@0.4.20_eslint@9.34.0/node_modules/eslint-plugin-react-refresh"
+  },
+  {
+    "path": "/Users/smishra9/Applications/funProj/Projec_TunTun/Project_TunTun/.worktrees/live-cloud-production-composition/apps/admin/node_modules/globals",
+    "target": "/Users/smishra9/Applications/funProj/Projec_TunTun/Project_TunTun/.worktrees/guest-cloud-consent-production-gap/node_modules/.pnpm/globals@16.3.0/node_modules/globals"
+  },
+  {
+    "path": "/Users/smishra9/Applications/funProj/Projec_TunTun/Project_TunTun/.worktrees/live-cloud-production-composition/apps/admin/node_modules/jsdom",
+    "target": "/Users/smishra9/Applications/funProj/Projec_TunTun/Project_TunTun/.worktrees/guest-cloud-consent-production-gap/node_modules/.pnpm/jsdom@26.1.0/node_modules/jsdom"
+  },
+  {
+    "path": "/Users/smishra9/Applications/funProj/Projec_TunTun/Project_TunTun/.worktrees/live-cloud-production-composition/apps/admin/node_modules/openapi-typescript",
+    "target": "/Users/smishra9/Applications/funProj/Projec_TunTun/Project_TunTun/.worktrees/guest-cloud-consent-production-gap/node_modules/.pnpm/openapi-typescript@7.9.1_typescript@5.9.2/node_modules/openapi-typescript"
+  },
+  {
+    "path": "/Users/smishra9/Applications/funProj/Projec_TunTun/Project_TunTun/.worktrees/live-cloud-production-composition/apps/admin/node_modules/typescript",
+    "target": "/Users/smishra9/Applications/funProj/Projec_TunTun/Project_TunTun/.worktrees/guest-cloud-consent-production-gap/node_modules/.pnpm/typescript@5.9.2/node_modules/typescript"
+  },
+  {
+    "path": "/Users/smishra9/Applications/funProj/Projec_TunTun/Project_TunTun/.worktrees/live-cloud-production-composition/apps/admin/node_modules/typescript-eslint",
+    "target": "/Users/smishra9/Applications/funProj/Projec_TunTun/Project_TunTun/.worktrees/guest-cloud-consent-production-gap/node_modules/.pnpm/typescript-eslint@8.41.0_eslint@9.34.0_typescript@5.9.2/node_modules/typescript-eslint"
+  },
+  {
+    "path": "/Users/smishra9/Applications/funProj/Projec_TunTun/Project_TunTun/.worktrees/live-cloud-production-composition/apps/admin/node_modules/vite",
+    "target": "/Users/smishra9/Applications/funProj/Projec_TunTun/Project_TunTun/.worktrees/guest-cloud-consent-production-gap/node_modules/.pnpm/vite@7.1.3/node_modules/vite"
+  },
+  {
+    "path": "/Users/smishra9/Applications/funProj/Projec_TunTun/Project_TunTun/.worktrees/live-cloud-production-composition/apps/admin/node_modules/vitest",
+    "target": "/Users/smishra9/Applications/funProj/Projec_TunTun/Project_TunTun/.worktrees/guest-cloud-consent-production-gap/node_modules/.pnpm/vitest@3.2.4_jsdom@26.1.0/node_modules/vitest"
+  }
+]

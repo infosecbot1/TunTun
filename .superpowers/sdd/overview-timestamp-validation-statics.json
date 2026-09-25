@@ -1,0 +1,16 @@
+{
+  "ruff": {
+    "chunk_id": "aec88d",
+    "wall_time_seconds": 0.279882166,
+    "exit_code": 0,
+    "original_token_count": 5,
+    "output": "All checks passed!\n"
+  },
+  "format": {
+    "chunk_id": "8fec2b",
+    "wall_time_seconds": 0.387809791,
+    "exit_code": 0,
+    "original_token_count": 7,
+    "output": "3 files already formatted\n"
+  }
+}

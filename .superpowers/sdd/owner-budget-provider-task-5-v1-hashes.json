@@ -1,0 +1,38 @@
+[
+  {
+    "path": "apps/admin/src/app.tsx",
+    "sha256": "8d26293595e8fbd997aef4b3ddb98b3332e332a77886f5712f2899d5e86a1214"
+  },
+  {
+    "path": "apps/admin/src/app.test.tsx",
+    "sha256": "c3ffb9499da1f01ca2bd5f058ba40a1fd1067fc374ac26730745cb0f6961f343"
+  },
+  {
+    "path": "apps/admin/src/provider-budget-cards.tsx",
+    "sha256": "bf3e0fcfb4be1b139ab452bd9855266bd18ea982066d8109ea5d3b4774ada0d5"
+  },
+  {
+    "path": "apps/admin/src/i18n.ts",
+    "sha256": "8ec698d88889e671c9fdf1f9d0a6631af555226f450fe97873993e2851a1fd7d"
+  },
+  {
+    "path": "apps/admin/src/i18n.test.ts",
+    "sha256": "33b066920bc03a02da76f38516bdc208007b1a4bda143d3d7d7b09dd15351ed8"
+  },
+  {
+    "path": "tests/unit/admin/provider-budget-fixtures.ts",
+    "sha256": "9606abd07e50b9310c6d34252e5101503da59993ed954e0be94131b381223c72"
+  },
+  {
+    "path": "tests/e2e/providers-budget.spec.ts",
+    "sha256": "07c6e852c8db7911d5ce75ac47b422c9cb075716236b8549c27a65365a091a58"
+  },
+  {
+    "path": "tests/e2e/admin-a11y-localization.spec.ts",
+    "sha256": "5999504c65d564a544bd67ccb85720c19e00efa0c55653680b01b6ee82297655"
+  },
+  {
+    "path": "tests/e2e/admin-a11y-localization.spec.ts-snapshots/reference-owner-route-states-chromium-darwin.txt",
+    "sha256": "217f74a506615a3d16e3e223c10c6d1cffcc6249e91547635f7fc9b07c7da56b"
+  }
+]

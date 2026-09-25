@@ -1,0 +1,165 @@
+{
+  "red": {
+    "cmd": "env TMPDIR=/private/tmp .venv/bin/python -m pytest -q -p no:cacheprovider tests/integration/data_lifecycle/test_restore_ownership_projection.py::test_restore_note_failure_cannot_drop_original --tb=short",
+    "initial": {
+      "chunk_id": "53f458",
+      "wall_time_seconds": 1.045454417,
+      "session_id": 79818,
+      "original_token_count": 0,
+      "output": ""
+    },
+    "terminal": {
+      "chunk_id": "4e8374",
+      "wall_time_seconds": 0.000011042,
+      "exit_code": 1,
+      "original_token_count": 2432,
+      "output": "\n=================================== FAILURES ===================================\n_______ test_restore_note_failure_cannot_drop_original[publisher-False] ________\ntests/integration/data_lifecycle/test_restore_ownership_projection.py:232: in test_restore_note_failure_cannot_drop_original\n    assert caught.value is primary\nE   AssertionError: assert TypeError('Cannot add note: __notes__ is not a list') is RuntimeError('synthetic original operation failure')\nE    +  where TypeError('Cannot add note: __notes__ is not a list') = <ExceptionInfo TypeError('Cannot add note: __notes__ is not a list') tblen=17>.value\n------------------------------ Captured log call -------------------------------\nERROR    sqlalchemy.pool.impl.NullPool:base.py:377 Exception closing connection <tuntun_core.adapters.sqlcipher.connection.QualifiedSQLCipherConnection object at 0x10b6b67b0>\nTraceback (most recent call last):\n  File \"/Users/smishra9/Applications/funProj/Projec_TunTun/Project_TunTun/.worktrees/live-cloud-production-composition/apps/core/src/tuntun_core/adapters/sqlcipher/native_terminal.py\", line 220, in owned_connection\n    yield connection\n  File \"/Users/smishra9/Applications/funProj/Projec_TunTun/Project_TunTun/.worktrees/live-cloud-production-composition/apps/core/src/tuntun_core/adapters/sqlcipher/data_lifecycle.py\", line 4218, in _checkpoint_sqlcipher_wal\n    row = connection.exec_driver_sql(\"PRAGMA wal_checkpoint(TRUNCATE)\").fetchone()\n          ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^\n  File \"/Users/smishra9/Applications/funProj/Projec_TunTun/Project_TunTun/.worktrees/live-cloud-production-composition/tests/integration/data_lifecycle/test_restore_ownership_projection.py\", line 190, in execute\n    raise primary\nRuntimeError: synthetic original operation failure\n\nDuring handling of the above exception, another exception occurred:\n\nTraceback (most recent call last):\n  File \"/Users/smishra9/Applications/funProj/Projec_TunTun/Project_TunTun/.worktrees/live-cloud-production-composition/.venv/lib/python3.12/site-packages/sqlalchemy/pool/base.py\", line 375, in _close_connection\n    self._dialect.do_close(connection)\n  File \"/Users/smishra9/Applications/funProj/Projec_TunTun/Project_TunTun/.worktrees/live-cloud-production-composition/.venv/lib/python3.12/site-packages/sqlalchemy/engine/default.py\", line 721, in do_close\n    dbapi_connection.close()\n  File \"/Users/smishra9/Applications/funProj/Projec_TunTun/Project_TunTun/.worktrees/live-cloud-production-composition/apps/core/src/tuntun_core/adapters/sqlcipher/connection.py\", line 444, in close\n    guard = self._close_and_release_locked()\n            ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^\n  File \"/Users/smishra9/Applications/funProj/Projec_TunTun/Project_TunTun/.worktrees/live-cloud-production-composition/apps/core/src/tuntun_core/adapters/sqlcipher/connection.py\", line 431, in _close_and_release_locked\n    self._close_sqlcipher_base()\n  File \"/Users/smishra9/Applications/funProj/Projec_TunTun/Project_TunTun/.worktrees/live-cloud-production-composition/tests/integration/data_lifecycle/test_restore_ownership_projection.py\", line 210, in close\n    raise cleanup\nRuntimeError: synthetic distinct native close failure\n________ test_restore_note_failure_cannot_drop_original[publisher-True] ________\ntests/integration/data_lifecycle/test_restore_ownership_projection.py:232: in test_restore_note_failure_cannot_drop_original\n    assert caught.value is primary\nE   AssertionError: assert TypeError('Cannot add note: __notes__ is not a list') is RuntimeError('synthetic original operation failure')\nE    +  where TypeError('Cannot add note: __notes__ is not a list') = <ExceptionInfo TypeError('Cannot add note: __notes__ is not a list') tblen=17>.value\n------------------------------ Captured log call -------------------------------\nERROR    sqlalchemy.pool.impl.NullPool:base.py:377 Exception closing connection <tuntun_core.adapters.sqlcipher.connection.QualifiedSQLCipherConnection object at 0x10b6b67b0>\nTraceback (most recent call last):\n  File \"/Users/smishra9/Applications/funProj/Projec_TunTun/Project_TunTun/.worktrees/live-cloud-production-composition/apps/core/src/tuntun_core/adapters/sqlcipher/native_terminal.py\", line 220, in owned_connection\n    yield connection\n  File \"/Users/smishra9/Applications/funProj/Projec_TunTun/Project_TunTun/.worktrees/live-cloud-production-composition/apps/core/src/tuntun_core/adapters/sqlcipher/data_lifecycle.py\", line 4218, in _checkpoint_sqlcipher_wal\n    row = connection.exec_driver_sql(\"PRAGMA wal_checkpoint(TRUNCATE)\").fetchone()\n          ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^\n  File \"/Users/smishra9/Applications/funProj/Projec_TunTun/Project_TunTun/.worktrees/live-cloud-production-composition/tests/integration/data_lifecycle/test_restore_ownership_projection.py\", line 190, in execute\n    raise primary\nRuntimeError: synthetic original operation failure\n\nDuring handling of the above exception, another exception occurred:\n\nTraceback (most recent call last):\n  File \"/Users/smishra9/Applications/funProj/Projec_TunTun/Project_TunTun/.worktrees/live-cloud-production-composition/.venv/lib/python3.12/site-packages/sqlalchemy/pool/base.py\", line 375, in _close_connection\n    self._dialect.do_close(connection)\n  File \"/Users/smishra9/Applications/funProj/Projec_TunTun/Project_TunTun/.worktrees/live-cloud-production-composition/.venv/lib/python3.12/site-packages/sqlalchemy/engine/default.py\", line 721, in do_close\n    dbapi_connection.close()\n  File \"/Users/smishra9/Applications/funProj/Projec_TunTun/Project_TunTun/.worktrees/live-cloud-production-composition/apps/core/src/tuntun_core/adapters/sqlcipher/connection.py\", line 444, in close\n    guard = self._close_and_release_locked()\n            ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^\n  File \"/Users/smishra9/Applications/funProj/Projec_TunTun/Project_TunTun/.worktrees/live-cloud-production-composition/apps/core/src/tuntun_core/adapters/sqlcipher/connection.py\", line 431, in _close_and_release_locked\n    self._close_sqlcipher_base()\n  File \"/Users/smishra9/Applications/funProj/Projec_TunTun/Project_TunTun/.worktrees/live-cloud-production-composition/tests/integration/data_lifecycle/test_restore_ownership_projection.py\", line 210, in close\n    raise cleanup\nRuntimeError: synthetic distinct native close failure\n_______ test_restore_note_failure_cannot_drop_original[projection-False] _______\ntests/integration/data_lifecycle/test_restore_ownership_projection.py:232: in test_restore_note_failure_cannot_drop_original\n    assert caught.value is primary\nE   AssertionError: assert TypeError('Cannot add note: __notes__ is not a list') is RuntimeError('synthetic original operation failure')\nE    +  where TypeError('Cannot add note: __notes__ is not a list') = <ExceptionInfo TypeError('Cannot add note: __notes__ is not a list') tblen=6>.value\n------------------------------ Captured log call -------------------------------\nERROR    sqlalchemy.pool.impl.NullPool:base.py:377 Exception closing connection <tuntun_core.adapters.sqlcipher.connection.QualifiedSQLCipherConnection object at 0x110b4ac30>\nTraceback (most recent call last):\n  File \"/Users/smishra9/Applications/funProj/Projec_TunTun/Project_TunTun/.worktrees/live-cloud-production-composition/.venv/lib/python3.12/site-packages/sqlalchemy/pool/base.py\", line 375, in _close_connection\n    self._dialect.do_close(connection)\n  File \"/Users/smishra9/Applications/funProj/Projec_TunTun/Project_TunTun/.worktrees/live-cloud-production-composition/.venv/lib/python3.12/site-packages/sqlalchemy/engine/default.py\", line 721, in do_close\n    dbapi_connection.close()\n  File \"/Users/smishra9/Applications/funProj/Projec_TunTun/Project_TunTun/.worktrees/live-cloud-production-composition/apps/core/src/tuntun_core/adapters/sqlcipher/connection.py\", line 444, in close\n    guard = self._close_and_release_locked()\n            ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^\n  File \"/Users/smishra9/Applications/funProj/Projec_TunTun/Project_TunTun/.worktrees/live-cloud-production-composition/apps/core/src/tuntun_core/adapters/sqlcipher/connection.py\", line 431, in _close_and_release_locked\n    self._close_sqlcipher_base()\n  File \"/Users/smishra9/Applications/funProj/Projec_TunTun/Project_TunTun/.worktrees/live-cloud-production-composition/tests/integration/data_lifecycle/test_restore_ownership_projection.py\", line 210, in close\n    raise cleanup\nRuntimeError: synthetic distinct native close failure\n=============================== warnings summary ===============================\n.venv/lib/python3.12/site-packages/langgraph/checkpoint/base/__init__.py:17\n  /Users/smishra9/Applications/funProj/Projec_TunTun/Project_TunTun/.worktrees/live-cloud-production-composition/.venv/lib/python3.12/site-packages/langgraph/checkpoint/base/__init__.py:17: LangChainPendingDeprecationWarning: The default value of `allowed_objects` will change in a future version. Pass an explicit value (e.g., allowed_objects='messages' or allowed_objects='core') to suppress this warning.\n    from langgraph.checkpoint.serde.jsonplus import JsonPlusSerializer\n\n-- Docs: https://docs.pytest.org/en/stable/how-to/capture-warnings.html\n=========================== short test summary info ============================\nFAILED tests/integration/data_lifecycle/test_restore_ownership_projection.py::test_restore_note_failure_cannot_drop_original[publisher-False]\nFAILED tests/integration/data_lifecycle/test_restore_ownership_projection.py::test_restore_note_failure_cannot_drop_original[publisher-True]\nFAILED tests/integration/data_lifecycle/test_restore_ownership_projection.py::test_restore_note_failure_cannot_drop_original[projection-False]\n3 failed, 1 warning in 3.57s\n"
+    }
+  },
+  "green": {
+    "cmd": "env TMPDIR=/private/tmp .venv/bin/python -m pytest -q -p no:cacheprovider tests/integration/data_lifecycle/test_restore_ownership_projection.py::test_restore_note_failure_cannot_drop_original --tb=short",
+    "initial": {
+      "chunk_id": "38959c",
+      "wall_time_seconds": 1.001255375,
+      "session_id": 21333,
+      "original_token_count": 0,
+      "output": ""
+    },
+    "terminal": {
+      "chunk_id": "d55fdd",
+      "wall_time_seconds": 0.0000125,
+      "exit_code": 0,
+      "original_token_count": 205,
+      "output": "...                                                                      [100%]\n=============================== warnings summary ===============================\n.venv/lib/python3.12/site-packages/langgraph/checkpoint/base/__init__.py:17\n  /Users/smishra9/Applications/funProj/Projec_TunTun/Project_TunTun/.worktrees/live-cloud-production-composition/.venv/lib/python3.12/site-packages/langgraph/checkpoint/base/__init__.py:17: LangChainPendingDeprecationWarning: The default value of `allowed_objects` will change in a future version. Pass an explicit value (e.g., allowed_objects='messages' or allowed_objects='core') to suppress this warning.\n    from langgraph.checkpoint.serde.jsonplus import JsonPlusSerializer\n\n-- Docs: https://docs.pytest.org/en/stable/how-to/capture-warnings.html\n3 passed, 1 warning in 4.59s\n"
+    }
+  },
+  "combinedInitial": {
+    "cmd": "env TMPDIR=/private/tmp .venv/bin/python -m pytest -q -p no:cacheprovider tests/integration/data_lifecycle/test_restore_ownership_projection.py tests/integration/data_lifecycle/test_backup_restore.py tests/integration/storage/test_prebind_native_terminal.py tests/integration/storage/test_native_terminal_lifetime.py tests/integration/storage/test_transactions.py tests/integration/storage/test_transaction_outcomes.py tests/integration/identity/test_production_container_wiring.py::test_production_container_build_registers_timer_provider_once_on_action_registry tests/contract/test_dependency_direction.py tests/unit/search/test_status_lifecycle.py::test_repository_legacy_exports_preserve_service_type_identity tests/integration/search/test_search_status_persistence.py::test_equal_issue_time_uses_route_uuid_bytes_as_legacy_tiebreaker --tb=short",
+    "initial": {
+      "chunk_id": "104c2e",
+      "wall_time_seconds": 1.000557958,
+      "session_id": 95608,
+      "original_token_count": 0,
+      "output": ""
+    },
+    "updates": [
+      {
+        "chunk_id": "275364",
+        "wall_time_seconds": 5.003928792,
+        "session_id": 95608,
+        "original_token_count": 6,
+        "output": "......................."
+      },
+      {
+        "chunk_id": "b60428",
+        "wall_time_seconds": 5.000945875,
+        "session_id": 95608,
+        "original_token_count": 38,
+        "output": "................................................. [ 42%]\n........................................................................ [ 85%]\n............"
+      },
+      {
+        "chunk_id": "636c73",
+        "wall_time_seconds": 0.000006333,
+        "exit_code": 0,
+        "original_token_count": 203,
+        "output": ".............                                                [100%]\n=============================== warnings summary ===============================\n.venv/lib/python3.12/site-packages/langgraph/checkpoint/base/__init__.py:17\n  /Users/smishra9/Applications/funProj/Projec_TunTun/Project_TunTun/.worktrees/live-cloud-production-composition/.venv/lib/python3.12/site-packages/langgraph/checkpoint/base/__init__.py:17: LangChainPendingDeprecationWarning: The default value of `allowed_objects` will change in a future version. Pass an explicit value (e.g., allowed_objects='messages' or allowed_objects='core') to suppress this warning.\n    from langgraph.checkpoint.serde.jsonplus import JsonPlusSerializer\n\n-- Docs: https://docs.pytest.org/en/stable/how-to/capture-warnings.html\n169 passed, 1 warning in 38.76s\n"
+      }
+    ]
+  },
+  "combinedFinal": {
+    "cmd": "env TMPDIR=/private/tmp .venv/bin/python -m pytest -q -p no:cacheprovider tests/integration/data_lifecycle/test_restore_ownership_projection.py tests/integration/data_lifecycle/test_backup_restore.py tests/integration/storage/test_prebind_native_terminal.py tests/integration/storage/test_native_terminal_lifetime.py tests/integration/storage/test_transactions.py tests/integration/storage/test_transaction_outcomes.py tests/integration/identity/test_production_container_wiring.py::test_production_container_build_registers_timer_provider_once_on_action_registry tests/contract/test_dependency_direction.py tests/unit/search/test_status_lifecycle.py::test_repository_legacy_exports_preserve_service_type_identity tests/integration/search/test_search_status_persistence.py::test_equal_issue_time_uses_route_uuid_bytes_as_legacy_tiebreaker --tb=short",
+    "initial": {
+      "chunk_id": "a331c4",
+      "wall_time_seconds": 1.001121125,
+      "session_id": 83240,
+      "original_token_count": 0,
+      "output": ""
+    },
+    "updates": [
+      {
+        "chunk_id": "c30a02",
+        "wall_time_seconds": 5.004833458,
+        "session_id": 83240,
+        "original_token_count": 15,
+        "output": "........................................................."
+      },
+      {
+        "chunk_id": "e981d6",
+        "wall_time_seconds": 5.002895708,
+        "session_id": 83240,
+        "original_token_count": 30,
+        "output": "............... [ 42%]\n........................................................................ [ 85%]\n.............."
+      },
+      {
+        "chunk_id": "7c4c32",
+        "wall_time_seconds": 0.00002025,
+        "exit_code": 0,
+        "original_token_count": 202,
+        "output": "...........                                                [100%]\n=============================== warnings summary ===============================\n.venv/lib/python3.12/site-packages/langgraph/checkpoint/base/__init__.py:17\n  /Users/smishra9/Applications/funProj/Projec_TunTun/Project_TunTun/.worktrees/live-cloud-production-composition/.venv/lib/python3.12/site-packages/langgraph/checkpoint/base/__init__.py:17: LangChainPendingDeprecationWarning: The default value of `allowed_objects` will change in a future version. Pass an explicit value (e.g., allowed_objects='messages' or allowed_objects='core') to suppress this warning.\n    from langgraph.checkpoint.serde.jsonplus import JsonPlusSerializer\n\n-- Docs: https://docs.pytest.org/en/stable/how-to/capture-warnings.html\n169 passed, 1 warning in 55.12s\n"
+      }
+    ]
+  },
+  "ruffInitial": {
+    "cmd": ".venv/bin/python -m ruff check --no-cache apps/core/src/tuntun_core/adapters/sqlcipher/native_terminal.py apps/core/src/tuntun_core/adapters/sqlcipher/async_unit_of_work.py apps/core/src/tuntun_core/adapters/sqlcipher/restore_ownership.py apps/core/src/tuntun_core/adapters/sqlcipher/data_lifecycle.py apps/core/src/tuntun_core/services/data_lifecycle/restore_reconciliation.py apps/core/src/tuntun_core/services/data_lifecycle/backup.py apps/core/src/tuntun_core/bootstrap/action_memory.py apps/core/src/tuntun_core/bootstrap/container.py tests/integration/data_lifecycle/test_restore_ownership_projection.py tests/integration/data_lifecycle/test_backup_restore.py tests/integration/identity/test_production_container_wiring.py apps/core/src/tuntun_core/services/search/status_lifecycle.py apps/core/src/tuntun_core/adapters/sqlcipher/search_status_repository.py apps/core/src/tuntun_core/services/search/two_pass.py apps/core/src/tuntun_core/services/search/workflow.py apps/core/src/tuntun_core/services/search/status_writes.py tests/unit/search/test_status_lifecycle.py",
+    "result": {
+      "chunk_id": "ebd9c0",
+      "wall_time_seconds": 0.527649125,
+      "exit_code": 1,
+      "original_token_count": 661,
+      "output": "SIM105 Use `contextlib.suppress(BaseException)` instead of `try`-`except`-`pass`\n  --> apps/core/src/tuntun_core/adapters/sqlcipher/async_unit_of_work.py:46:5\n   |\n44 |       cleanup_error: BaseException,\n45 |   ) -> None:\n46 | /     try:\n47 | |         BaseException.add_note(primary, f\"{_ASYNC_CLEANUP_NOTE} ({action})\")\n48 | |     except BaseException:\n49 | |         # Diagnostic failure cannot replace the original cleanup/cancellation error.\n50 | |         pass\n   | |____________^\nhelp: Replace `try`-`except`-`pass` with `with contextlib.suppress(BaseException): ...`\n\nSIM105 Use `contextlib.suppress(BaseException)` instead of `try`-`except`-`pass`\n  --> apps/core/src/tuntun_core/adapters/sqlcipher/native_terminal.py:26:9\n   |\n24 |           return error\n25 |       if primary is not error:\n26 | /         try:\n27 | |             BaseException.add_note(primary, \"additional original native cleanup failure\")\n28 | |         except BaseException:\n29 | |             # Diagnostics must not interrupt terminal retention or replace the primary.\n30 | |             pass\n   | |________________^\n31 |       return primary\n   |\nhelp: Replace `try`-`except`-`pass` with `with contextlib.suppress(BaseException): ...`\n\nSIM105 Use `contextlib.suppress(BaseException)` instead of `try`-`except`-`pass`\n   --> apps/core/src/tuntun_core/adapters/sqlcipher/restore_ownership.py:106:9\n    |\n104 |           return secondary\n105 |       if primary is not secondary:\n106 | /         try:\n107 | |             BaseException.add_note(primary, \"additional restore terminal cleanup failure\")\n108 | |         except BaseException:\n109 | |             # Diagnostics must not bypass quarantine or failure classification.\n110 | |             pass\n    | |________________^\n111 |       return primary\n    |\nhelp: Replace `try`-`except`-`pass` with `with contextlib.suppress(BaseException): ...`\n\nSIM117 Use a single `with` statement with multiple contexts instead of nested `with` statements\n   --> tests/integration/data_lifecycle/test_restore_ownership_projection.py:270:9\n    |\n268 |           _assert_snapshot_unchanged(observed[\"snapshot\"])\n269 |           assert _snapshot_restore_paths(target) == observed[\"snapshot\"]\n270 | /         with pytest.raises(PermissionError, match=\"ownership_busy\"):\n271 | |             with OwnershipStore(target).locked():\n    | |_________________________________________________^\n272 |                   raise AssertionError(\"diagnostic failure released installation admission\")\n273 |           # Baseline exits at exact-primary assertion above, before these awaits.\n    |\nhelp: Combine `with` statements\n\nFound 4 errors.\n"
+    }
+  },
+  "ruffFinal": {
+    "cmd": ".venv/bin/python -m ruff check --no-cache apps/core/src/tuntun_core/adapters/sqlcipher/native_terminal.py apps/core/src/tuntun_core/adapters/sqlcipher/async_unit_of_work.py apps/core/src/tuntun_core/adapters/sqlcipher/restore_ownership.py apps/core/src/tuntun_core/adapters/sqlcipher/data_lifecycle.py apps/core/src/tuntun_core/services/data_lifecycle/restore_reconciliation.py apps/core/src/tuntun_core/services/data_lifecycle/backup.py apps/core/src/tuntun_core/bootstrap/action_memory.py apps/core/src/tuntun_core/bootstrap/container.py tests/integration/data_lifecycle/test_restore_ownership_projection.py tests/integration/data_lifecycle/test_backup_restore.py tests/integration/identity/test_production_container_wiring.py apps/core/src/tuntun_core/services/search/status_lifecycle.py apps/core/src/tuntun_core/adapters/sqlcipher/search_status_repository.py apps/core/src/tuntun_core/services/search/two_pass.py apps/core/src/tuntun_core/services/search/workflow.py apps/core/src/tuntun_core/services/search/status_writes.py tests/unit/search/test_status_lifecycle.py",
+    "result": {
+      "chunk_id": "74222c",
+      "wall_time_seconds": 0.476239042,
+      "exit_code": 0,
+      "original_token_count": 5,
+      "output": "All checks passed!\n"
+    }
+  },
+  "formatFinal": {
+    "cmd": ".venv/bin/python -m ruff format --check --no-cache apps/core/src/tuntun_core/adapters/sqlcipher/native_terminal.py apps/core/src/tuntun_core/adapters/sqlcipher/async_unit_of_work.py apps/core/src/tuntun_core/adapters/sqlcipher/restore_ownership.py apps/core/src/tuntun_core/adapters/sqlcipher/data_lifecycle.py apps/core/src/tuntun_core/services/data_lifecycle/restore_reconciliation.py apps/core/src/tuntun_core/services/data_lifecycle/backup.py apps/core/src/tuntun_core/bootstrap/action_memory.py apps/core/src/tuntun_core/bootstrap/container.py tests/integration/data_lifecycle/test_restore_ownership_projection.py tests/integration/data_lifecycle/test_backup_restore.py tests/integration/identity/test_production_container_wiring.py apps/core/src/tuntun_core/services/search/status_lifecycle.py apps/core/src/tuntun_core/adapters/sqlcipher/search_status_repository.py apps/core/src/tuntun_core/services/search/two_pass.py apps/core/src/tuntun_core/services/search/workflow.py apps/core/src/tuntun_core/services/search/status_writes.py tests/unit/search/test_status_lifecycle.py",
+    "result": {
+      "chunk_id": "6f7ba8",
+      "wall_time_seconds": 0.2988135,
+      "exit_code": 0,
+      "original_token_count": 7,
+      "output": "17 files already formatted\n"
+    }
+  },
+  "strictMypy": {
+    "cmd": "env TMPDIR=/private/tmp MYPYPATH=apps/core/src:apps/edge/src:packages/contracts/src:packages/privacy_atomic/src:packages/testing/src .venv/bin/python -m mypy --strict --no-incremental --cache-dir=/dev/null apps/core/src/tuntun_core/adapters/sqlcipher/native_terminal.py apps/core/src/tuntun_core/adapters/sqlcipher/async_unit_of_work.py apps/core/src/tuntun_core/adapters/sqlcipher/restore_ownership.py apps/core/src/tuntun_core/adapters/sqlcipher/data_lifecycle.py apps/core/src/tuntun_core/services/data_lifecycle/restore_reconciliation.py apps/core/src/tuntun_core/services/data_lifecycle/backup.py apps/core/src/tuntun_core/bootstrap/action_memory.py apps/core/src/tuntun_core/bootstrap/container.py apps/core/src/tuntun_core/services/search/status_lifecycle.py apps/core/src/tuntun_core/adapters/sqlcipher/search_status_repository.py apps/core/src/tuntun_core/services/search/two_pass.py apps/core/src/tuntun_core/services/search/workflow.py apps/core/src/tuntun_core/services/search/status_writes.py",
+    "initial": {
+      "chunk_id": "95eec3",
+      "wall_time_seconds": 1.003594709,
+      "session_id": 35034,
+      "original_token_count": 0,
+      "output": ""
+    },
+    "updates": [
+      {
+        "chunk_id": "5f8592",
+        "wall_time_seconds": 5.075166875,
+        "session_id": 35034,
+        "original_token_count": 0,
+        "output": ""
+      },
+      {
+        "chunk_id": "af4cdc",
+        "wall_time_seconds": 0.000013875,
+        "exit_code": 0,
+        "original_token_count": 30,
+        "output": "pyproject.toml: note: unused section(s): module = ['LocalAuthentication']\nSuccess: no issues found in 13 source files\n"
+      }
+    ]
+  },
+  "hashes": {
+    "chunk_id": "2d46b3",
+    "wall_time_seconds": 1.231083083,
+    "exit_code": 0,
+    "original_token_count": 539,
+    "output": "cbe3b60c4081544db6fa2c3095a1427b44e86948daa693109fc3bdcbc9f96687  apps/core/src/tuntun_core/adapters/sqlcipher/native_terminal.py\n6a0fb07c17dc1297c222b8e721dae92d2bb173c622d546642bab6e29bc6e8963  apps/core/src/tuntun_core/adapters/sqlcipher/async_unit_of_work.py\nfa493c578f1b6c0a9d670064851e00425ac79f49964d6f17488dc4a908417acb  apps/core/src/tuntun_core/adapters/sqlcipher/restore_ownership.py\nf563ef0e0a73c4d7e313e936d3b448f1de0c93af6304ba6b1e49238101890325  apps/core/src/tuntun_core/adapters/sqlcipher/data_lifecycle.py\nffbb517cc0bb543e339aec4d1d4893700096c955a400ad4522c3d0efa060e44b  apps/core/src/tuntun_core/services/data_lifecycle/restore_reconciliation.py\n3b7be6f273b42829fc8ecc6b0362cbf41290843ff57326c4d7cbb5c2d2bde422  apps/core/src/tuntun_core/services/data_lifecycle/backup.py\nb1b3d1096d051296e8b8a8398d9d04a201517dc6014641f376dad6e8adb41530  apps/core/src/tuntun_core/bootstrap/action_memory.py\nbf0a2ff15aec9cdc81286e33748a684d70e7c9a6404543a9092abfc96cf2e9ae  apps/core/src/tuntun_core/bootstrap/container.py\ncfa1a04d456808d188efbd0f3aecef3bcbb24338093dce20c90c3a257ce17499  tests/integration/data_lifecycle/test_restore_ownership_projection.py\nc4d511b8781eb461f6af9eeaf6a2581541ea420a127752e023b1f6e1ea502e6c  tests/integration/data_lifecycle/test_backup_restore.py\na201915889d013e6ed4240aa7432df236256b414cd6e44c9fde95c98c121301c  tests/integration/identity/test_production_container_wiring.py\na897694927503bfb381b850b3094e0dcc489ab1383c382d8d0e5ade838ac1df9  apps/core/src/tuntun_core/services/search/status_lifecycle.py\n5c6051cbdf0c5d67ccb70903b7e31b30a7fe6e6f88fa3e1cbd93752e038c2386  apps/core/src/tuntun_core/adapters/sqlcipher/search_status_repository.py\nb285e3387f1546b437c87ddf1b7cb90e5205ec60e823944140d86f9ed3572aa2  apps/core/src/tuntun_core/services/search/two_pass.py\nf75839782cd279d83aaccd03faa71086b61829e4ae6bf0c507006560948dcc0f  apps/core/src/tuntun_core/services/search/workflow.py\n0e52981267f3002f3db7ec3f15242629d7795634dc51d6811694be1786cfeff7  apps/core/src/tuntun_core/services/search/status_writes.py\nef5c6855a90c896b45f3c00d10f0a5bc3796228faea6658efa7b6beb10bb06b8  tests/unit/search/test_status_lifecycle.py\n"
+  }
+}

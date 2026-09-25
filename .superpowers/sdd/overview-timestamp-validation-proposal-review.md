@@ -1,0 +1,25 @@
+# Overview timestamp validation — independent narrow proposal review
+
+Verdict: **ACCEPT the minimum production change**: remove only the duplicate `if utc_storage(result) != value` / matching raise from `_stored_time`, and remove that module's now-unused `utc_storage` import. Retain its exact input-type check, real `parse_utc_storage` call, existing `except (TypeError, ValueError)` alias/chaining and returned parsed value. No source-level blocker found. No cache, alternate parser, relaxed canonical rule, skipped row, changed bound, timeout or lifetime change is included.
+
+Source-only review; no Python/import/static/runtime/native/Git operation or source edits. Read the complete real selector and storage-time modules, current callers/patch references and complete new unit module. Fresh pins (1aec73): selector `639b0469097b49fd340d56de279fc8c0b7da9cf46685dae023a3dc31c64d1a4f`; storage parser `9f3e6f26048358281fd56dcbf646acd9d47f83b3174f0479aaadaf69cf1c19cd`; tests `e1721ed4321e932c6e8cbb97dfc4587f9ef212d2fff7015e59db31bf749b0df1`. Production was still unchanged at this read.
+
+## Equivalence and dependencies
+
+`services/storage_time.py:12–22::parse_utc_storage` rejects non-exact strings, parses using the same canonical UTC format, attaches UTC, and **already calls `utc_storage(parsed) != value` before returning**. That formatter is deterministic for its real exact aware datetime input. The overview helper's immediately repeated comparison therefore adds no rejection for any value returned by this unchanged parser. Noncanonical strings—including permissively parseable unpadded fields/short fractions—still fail the parser's retained round-trip check. Invalid dates, non-UTC syntax and non-exact input types still fail with the overview helper's same `owner_overview_time_invalid` ValueError. The parser exception cause remains chained exactly as before; direct non-string rejection remains before the parser.
+
+All subject/operation/claim timestamp call sites and their ordering remain untouched: subject creation/update/nullable revocation, four preparation/proposal boundaries, and claim creation/nullable send/finish. `_nullable_time(None)` remains unchanged. SQL, 17/4097 inspection caps, 128 public bound, every row validation, observation/lifecycle comparison and detached result remain intact. The real metadata snapshot helper already similarly delegates its canonical timestamp validation directly to `parse_utc_storage`; no shared parser change is needed.
+
+Repository-wide Python source search before the new test found only the overview reader and integration snapshot module importing the target module, with no existing consumer of `snapshots.utc_storage`, imported overview formatter symbol, or timestamp parser/formatter monkeypatch. No supported repository call/patch contract requires retaining the incidental imported formatter alias. Equivalence assumes the actual trusted strict parser/formatter; arbitrary permissive parser replacement or stateful formatter monkeypatching is not a production validation contract and is not asserted equivalent.
+
+## Actual test-first source review
+
+`tests/unit/test_owner_overview_timestamps.py` supplies 20 cases: three canonical UTC/leap/microsecond values, sixteen malformed/non-exact inputs, and one call-count regression. The negative test matches the exact overview error string. Canonical tests assert exact datetime type/value and real reformat equality; no fake successful parser is used.
+
+The counting spy correctly captures the real formatter before patching, delegates every observed call to it, and leaves the actual parser untouched. It observes `storage_time.utc_storage` (the parser's global) and the old overview alias. `raising=False` on the latter makes the same test valid after the unused import disappears; the temporary added attribute is not read by the new production path. The expected `[expected]` list distinguishes one genuine strict round trip from the old two, not zero validation or a missing-attribute setup failure. Test-scoped monkeypatch restoration is sufficient here; these are non-native pure timestamp tests, not accepted-owner fixture hooks.
+
+ROOT reported RED 3867ec as one failed / nineteen passed from exactly the redundant second real formatter call. This reviewer inspected the source, not that terminal artifact, and does not independently claim its execution. No test-source correction is required by this review.
+
+## Remaining verification boundary
+
+The source fix removes one formatter invocation per successfully parsed timestamp; it does not establish a numerical speedup or prove the large native selector meets its deadline. ROOT must retain actual RED/GREEN, unchanged shared-parser/source preservation and genuine bounded selector evidence. The reported measurements motivate this separately scoped optimization, but do not justify altering deadlines, row counts or the migration's original oracles. Future changes that weaken `parse_utc_storage` would invalidate this proof and should fail the explicit strictness vectors. No broader production optimization is approved here.

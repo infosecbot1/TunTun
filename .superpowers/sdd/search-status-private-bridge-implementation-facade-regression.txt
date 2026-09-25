@@ -1,0 +1,322 @@
+....FFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFF                              [100%]
+=================================== FAILURES ===================================
+______________ test_constructor_keeps_exact_tracking_dependencies ______________
+tests/integration/search/test_search_operation_handoff.py:76: in test_constructor_keeps_exact_tracking_dependencies
+    facade = search_workflow.ControlledSearchWorkflow(**dependencies)
+             ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+apps/core/src/tuntun_core/services/search/workflow.py:795: in __init__
+    self._handoff = _OperationHandoff(
+E   TypeError: _OperationHandoff.__init__() missing 1 required keyword-only argument: 'status'
+_ test_actual_facade_body_blocks_drain_at_producing_stage[authority_provider] __
+tests/integration/search/test_search_operation_handoff.py:102: in test_actual_facade_body_blocks_drain_at_producing_stage
+    facade = search_workflow.ControlledSearchWorkflow(**dependencies)
+             ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+apps/core/src/tuntun_core/services/search/workflow.py:795: in __init__
+    self._handoff = _OperationHandoff(
+E   TypeError: _OperationHandoff.__init__() missing 1 required keyword-only argument: 'status'
+_____ test_actual_facade_body_blocks_drain_at_producing_stage[mode_policy] _____
+tests/integration/search/test_search_operation_handoff.py:102: in test_actual_facade_body_blocks_drain_at_producing_stage
+    facade = search_workflow.ControlledSearchWorkflow(**dependencies)
+             ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+apps/core/src/tuntun_core/services/search/workflow.py:795: in __init__
+    self._handoff = _OperationHandoff(
+E   TypeError: _OperationHandoff.__init__() missing 1 required keyword-only argument: 'status'
+_ test_actual_facade_body_blocks_drain_at_producing_stage[adapter_authorizer] __
+tests/integration/search/test_search_operation_handoff.py:102: in test_actual_facade_body_blocks_drain_at_producing_stage
+    facade = search_workflow.ControlledSearchWorkflow(**dependencies)
+             ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+apps/core/src/tuntun_core/services/search/workflow.py:795: in __init__
+    self._handoff = _OperationHandoff(
+E   TypeError: _OperationHandoff.__init__() missing 1 required keyword-only argument: 'status'
+_____________ test_admission_rejection_precedes_authority[object] ______________
+tests/integration/search/test_search_operation_handoff.py:141: in test_admission_rejection_precedes_authority
+    facade = search_workflow.ControlledSearchWorkflow(**dependencies)
+             ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+apps/core/src/tuntun_core/services/search/workflow.py:795: in __init__
+    self._handoff = _OperationHandoff(
+E   TypeError: _OperationHandoff.__init__() missing 1 required keyword-only argument: 'status'
+______________ test_admission_rejection_precedes_authority[turn] _______________
+tests/integration/search/test_search_operation_handoff.py:141: in test_admission_rejection_precedes_authority
+    facade = search_workflow.ControlledSearchWorkflow(**dependencies)
+             ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+apps/core/src/tuntun_core/services/search/workflow.py:795: in __init__
+    self._handoff = _OperationHandoff(
+E   TypeError: _OperationHandoff.__init__() missing 1 required keyword-only argument: 'status'
+____________ test_admission_rejection_precedes_authority[household] ____________
+tests/integration/search/test_search_operation_handoff.py:141: in test_admission_rejection_precedes_authority
+    facade = search_workflow.ControlledSearchWorkflow(**dependencies)
+             ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+apps/core/src/tuntun_core/services/search/workflow.py:795: in __init__
+    self._handoff = _OperationHandoff(
+E   TypeError: _OperationHandoff.__init__() missing 1 required keyword-only argument: 'status'
+_____________ test_admission_rejection_precedes_authority[session] _____________
+tests/integration/search/test_search_operation_handoff.py:141: in test_admission_rejection_precedes_authority
+    facade = search_workflow.ControlledSearchWorkflow(**dependencies)
+             ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+apps/core/src/tuntun_core/services/search/workflow.py:795: in __init__
+    self._handoff = _OperationHandoff(
+E   TypeError: _OperationHandoff.__init__() missing 1 required keyword-only argument: 'status'
+_______________ test_pending_plan_identity_and_cross_task_answer _______________
+tests/integration/search/test_search_operation_handoff.py:153: in test_pending_plan_identity_and_cross_task_answer
+    facade = search_workflow.ControlledSearchWorkflow(**dependencies)
+             ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+apps/core/src/tuntun_core/services/search/workflow.py:795: in __init__
+    self._handoff = _OperationHandoff(
+E   TypeError: _OperationHandoff.__init__() missing 1 required keyword-only argument: 'status'
+___________ test_close_fences_running_producer_and_joins_quiescence ____________
+tests/integration/search/test_search_operation_handoff.py:187: in test_close_fences_running_producer_and_joins_quiescence
+    facade = search_workflow.ControlledSearchWorkflow(**dependencies)
+             ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+apps/core/src/tuntun_core/services/search/workflow.py:795: in __init__
+    self._handoff = _OperationHandoff(
+E   TypeError: _OperationHandoff.__init__() missing 1 required keyword-only argument: 'status'
+____________ test_setup_failure_fallback_waits_for_producer[reject] ____________
+tests/integration/search/test_search_operation_handoff.py:212: in test_setup_failure_fallback_waits_for_producer
+    facade = search_workflow.ControlledSearchWorkflow(**dependencies)
+             ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+apps/core/src/tuntun_core/services/search/workflow.py:795: in __init__
+    self._handoff = _OperationHandoff(
+E   TypeError: _OperationHandoff.__init__() missing 1 required keyword-only argument: 'status'
+_________ test_setup_failure_fallback_waits_for_producer[eager_reject] _________
+tests/integration/search/test_search_operation_handoff.py:212: in test_setup_failure_fallback_waits_for_producer
+    facade = search_workflow.ControlledSearchWorkflow(**dependencies)
+             ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+apps/core/src/tuntun_core/services/search/workflow.py:795: in __init__
+    self._handoff = _OperationHandoff(
+E   TypeError: _OperationHandoff.__init__() missing 1 required keyword-only argument: 'status'
+___________ test_setup_failure_fallback_waits_for_producer[prestart] ___________
+tests/integration/search/test_search_operation_handoff.py:212: in test_setup_failure_fallback_waits_for_producer
+    facade = search_workflow.ControlledSearchWorkflow(**dependencies)
+             ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+apps/core/src/tuntun_core/services/search/workflow.py:795: in __init__
+    self._handoff = _OperationHandoff(
+E   TypeError: _OperationHandoff.__init__() missing 1 required keyword-only argument: 'status'
+____ test_shared_owner_published_before_start_and_repeated_cancel[default] _____
+tests/integration/search/test_search_operation_handoff.py:272: in test_shared_owner_published_before_start_and_repeated_cancel
+    facade = search_workflow.ControlledSearchWorkflow(**dependencies)
+             ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+apps/core/src/tuntun_core/services/search/workflow.py:795: in __init__
+    self._handoff = _OperationHandoff(
+E   TypeError: _OperationHandoff.__init__() missing 1 required keyword-only argument: 'status'
+_____ test_shared_owner_published_before_start_and_repeated_cancel[custom] _____
+tests/integration/search/test_search_operation_handoff.py:272: in test_shared_owner_published_before_start_and_repeated_cancel
+    facade = search_workflow.ControlledSearchWorkflow(**dependencies)
+             ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+apps/core/src/tuntun_core/services/search/workflow.py:795: in __init__
+    self._handoff = _OperationHandoff(
+E   TypeError: _OperationHandoff.__init__() missing 1 required keyword-only argument: 'status'
+_____ test_shared_owner_published_before_start_and_repeated_cancel[eager] ______
+tests/integration/search/test_search_operation_handoff.py:272: in test_shared_owner_published_before_start_and_repeated_cancel
+    facade = search_workflow.ControlledSearchWorkflow(**dependencies)
+             ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+apps/core/src/tuntun_core/services/search/workflow.py:795: in __init__
+    self._handoff = _OperationHandoff(
+E   TypeError: _OperationHandoff.__init__() missing 1 required keyword-only argument: 'status'
+_________ test_cleanup_failures_are_terminal_and_failed_proof[scalar] __________
+tests/integration/search/test_search_operation_handoff.py:340: in test_cleanup_failures_are_terminal_and_failed_proof
+    facade = search_workflow.ControlledSearchWorkflow(**dependencies)
+             ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+apps/core/src/tuntun_core/services/search/workflow.py:795: in __init__
+    self._handoff = _OperationHandoff(
+E   TypeError: _OperationHandoff.__init__() missing 1 required keyword-only argument: 'status'
+_________ test_cleanup_failures_are_terminal_and_failed_proof[cancel] __________
+tests/integration/search/test_search_operation_handoff.py:340: in test_cleanup_failures_are_terminal_and_failed_proof
+    facade = search_workflow.ControlledSearchWorkflow(**dependencies)
+             ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+apps/core/src/tuntun_core/services/search/workflow.py:795: in __init__
+    self._handoff = _OperationHandoff(
+E   TypeError: _OperationHandoff.__init__() missing 1 required keyword-only argument: 'status'
+________ test_cleanup_failures_are_terminal_and_failed_proof[self_join] ________
+tests/integration/search/test_search_operation_handoff.py:340: in test_cleanup_failures_are_terminal_and_failed_proof
+    facade = search_workflow.ControlledSearchWorkflow(**dependencies)
+             ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+apps/core/src/tuntun_core/services/search/workflow.py:795: in __init__
+    self._handoff = _OperationHandoff(
+E   TypeError: _OperationHandoff.__init__() missing 1 required keyword-only argument: 'status'
+______ test_cleanup_failures_are_terminal_and_failed_proof[hostile_note] _______
+tests/integration/search/test_search_operation_handoff.py:340: in test_cleanup_failures_are_terminal_and_failed_proof
+    facade = search_workflow.ControlledSearchWorkflow(**dependencies)
+             ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+apps/core/src/tuntun_core/services/search/workflow.py:795: in __init__
+    self._handoff = _OperationHandoff(
+E   TypeError: _OperationHandoff.__init__() missing 1 required keyword-only argument: 'status'
+__________ test_fallback_self_join_settles_and_preserves_setup_error ___________
+tests/integration/search/test_search_operation_handoff.py:380: in test_fallback_self_join_settles_and_preserves_setup_error
+    facade = search_workflow.ControlledSearchWorkflow(**dependencies)
+             ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+apps/core/src/tuntun_core/services/search/workflow.py:795: in __init__
+    self._handoff = _OperationHandoff(
+E   TypeError: _OperationHandoff.__init__() missing 1 required keyword-only argument: 'status'
+____________ test_same_binding_terminal_duplicate_decision[no_web] _____________
+tests/integration/search/test_search_operation_handoff.py:414: in test_same_binding_terminal_duplicate_decision
+    facade = search_workflow.ControlledSearchWorkflow(**dependencies)
+             ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+apps/core/src/tuntun_core/services/search/workflow.py:795: in __init__
+    self._handoff = _OperationHandoff(
+E   TypeError: _OperationHandoff.__init__() missing 1 required keyword-only argument: 'status'
+____________ test_same_binding_terminal_duplicate_decision[success] ____________
+tests/integration/search/test_search_operation_handoff.py:414: in test_same_binding_terminal_duplicate_decision
+    facade = search_workflow.ControlledSearchWorkflow(**dependencies)
+             ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+apps/core/src/tuntun_core/services/search/workflow.py:795: in __init__
+    self._handoff = _OperationHandoff(
+E   TypeError: _OperationHandoff.__init__() missing 1 required keyword-only argument: 'status'
+____________ test_same_binding_terminal_duplicate_decision[failure] ____________
+tests/integration/search/test_search_operation_handoff.py:414: in test_same_binding_terminal_duplicate_decision
+    facade = search_workflow.ControlledSearchWorkflow(**dependencies)
+             ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+apps/core/src/tuntun_core/services/search/workflow.py:795: in __init__
+    self._handoff = _OperationHandoff(
+E   TypeError: _OperationHandoff.__init__() missing 1 required keyword-only argument: 'status'
+____________ test_same_binding_terminal_duplicate_decision[closed] _____________
+tests/integration/search/test_search_operation_handoff.py:414: in test_same_binding_terminal_duplicate_decision
+    facade = search_workflow.ControlledSearchWorkflow(**dependencies)
+             ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+apps/core/src/tuntun_core/services/search/workflow.py:795: in __init__
+    self._handoff = _OperationHandoff(
+E   TypeError: _OperationHandoff.__init__() missing 1 required keyword-only argument: 'status'
+_ test_old_direct_close_cannot_mutate_admitted_replacement_and_storage_is_bounded _
+tests/integration/search/test_search_operation_handoff.py:439: in test_old_direct_close_cannot_mutate_admitted_replacement_and_storage_is_bounded
+    facade = search_workflow.ControlledSearchWorkflow(**dependencies)
+             ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+apps/core/src/tuntun_core/services/search/workflow.py:795: in __init__
+    self._handoff = _OperationHandoff(
+E   TypeError: _OperationHandoff.__init__() missing 1 required keyword-only argument: 'status'
+_ test_prepared_and_issued_authority_matches_admission[household_id-authority] _
+tests/integration/search/test_search_operation_handoff.py:551: in test_prepared_and_issued_authority_matches_admission
+    facade = search_workflow.ControlledSearchWorkflow(**dependencies)
+             ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+apps/core/src/tuntun_core/services/search/workflow.py:795: in __init__
+    self._handoff = _OperationHandoff(
+E   TypeError: _OperationHandoff.__init__() missing 1 required keyword-only argument: 'status'
+___ test_prepared_and_issued_authority_matches_admission[household_id-route] ___
+tests/integration/search/test_search_operation_handoff.py:551: in test_prepared_and_issued_authority_matches_admission
+    facade = search_workflow.ControlledSearchWorkflow(**dependencies)
+             ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+apps/core/src/tuntun_core/services/search/workflow.py:795: in __init__
+    self._handoff = _OperationHandoff(
+E   TypeError: _OperationHandoff.__init__() missing 1 required keyword-only argument: 'status'
+__ test_prepared_and_issued_authority_matches_admission[session_id-authority] __
+tests/integration/search/test_search_operation_handoff.py:551: in test_prepared_and_issued_authority_matches_admission
+    facade = search_workflow.ControlledSearchWorkflow(**dependencies)
+             ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+apps/core/src/tuntun_core/services/search/workflow.py:795: in __init__
+    self._handoff = _OperationHandoff(
+E   TypeError: _OperationHandoff.__init__() missing 1 required keyword-only argument: 'status'
+____ test_prepared_and_issued_authority_matches_admission[session_id-route] ____
+tests/integration/search/test_search_operation_handoff.py:551: in test_prepared_and_issued_authority_matches_admission
+    facade = search_workflow.ControlledSearchWorkflow(**dependencies)
+             ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+apps/core/src/tuntun_core/services/search/workflow.py:795: in __init__
+    self._handoff = _OperationHandoff(
+E   TypeError: _OperationHandoff.__init__() missing 1 required keyword-only argument: 'status'
+___ test_prepared_and_issued_authority_matches_admission[turn_id-authority] ____
+tests/integration/search/test_search_operation_handoff.py:551: in test_prepared_and_issued_authority_matches_admission
+    facade = search_workflow.ControlledSearchWorkflow(**dependencies)
+             ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+apps/core/src/tuntun_core/services/search/workflow.py:795: in __init__
+    self._handoff = _OperationHandoff(
+E   TypeError: _OperationHandoff.__init__() missing 1 required keyword-only argument: 'status'
+_____ test_prepared_and_issued_authority_matches_admission[turn_id-route] ______
+tests/integration/search/test_search_operation_handoff.py:551: in test_prepared_and_issued_authority_matches_admission
+    facade = search_workflow.ControlledSearchWorkflow(**dependencies)
+             ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+apps/core/src/tuntun_core/services/search/workflow.py:795: in __init__
+    self._handoff = _OperationHandoff(
+E   TypeError: _OperationHandoff.__init__() missing 1 required keyword-only argument: 'status'
+________ test_pending_body_and_rejected_admission_does_not_consume_plan ________
+tests/integration/search/test_search_operation_handoff.py:561: in test_pending_body_and_rejected_admission_does_not_consume_plan
+    facade = search_workflow.ControlledSearchWorkflow(**dependencies)
+             ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+apps/core/src/tuntun_core/services/search/workflow.py:795: in __init__
+    self._handoff = _OperationHandoff(
+E   TypeError: _OperationHandoff.__init__() missing 1 required keyword-only argument: 'status'
+________________ test_concurrent_answer_does_not_reconsume_plan ________________
+tests/integration/search/test_search_operation_handoff.py:582: in test_concurrent_answer_does_not_reconsume_plan
+    facade = search_workflow.ControlledSearchWorkflow(**dependencies)
+             ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+apps/core/src/tuntun_core/services/search/workflow.py:795: in __init__
+    self._handoff = _OperationHandoff(
+E   TypeError: _OperationHandoff.__init__() missing 1 required keyword-only argument: 'status'
+____ test_failure_hands_off_before_method_exit_and_external_close_coalesces ____
+tests/integration/search/test_search_operation_handoff.py:610: in test_failure_hands_off_before_method_exit_and_external_close_coalesces
+    facade = search_workflow.ControlledSearchWorkflow(**dependencies)
+             ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+apps/core/src/tuntun_core/services/search/workflow.py:795: in __init__
+    self._handoff = _OperationHandoff(
+E   TypeError: _OperationHandoff.__init__() missing 1 required keyword-only argument: 'status'
+______ test_concurrent_wide_close_added_during_citation_await_is_not_lost ______
+tests/integration/search/test_search_operation_handoff.py:672: in test_concurrent_wide_close_added_during_citation_await_is_not_lost
+    facade = search_workflow.ControlledSearchWorkflow(**dependencies)
+             ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+apps/core/src/tuntun_core/services/search/workflow.py:795: in __init__
+    self._handoff = _OperationHandoff(
+E   TypeError: _OperationHandoff.__init__() missing 1 required keyword-only argument: 'status'
+__________ test_actual_two_pass_body_and_late_citation_cleanup[False] __________
+tests/integration/search/test_search_operation_handoff.py:748: in test_actual_two_pass_body_and_late_citation_cleanup
+    facade = search_workflow.ControlledSearchWorkflow(**dependencies)
+             ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+apps/core/src/tuntun_core/services/search/workflow.py:795: in __init__
+    self._handoff = _OperationHandoff(
+E   TypeError: _OperationHandoff.__init__() missing 1 required keyword-only argument: 'status'
+__________ test_actual_two_pass_body_and_late_citation_cleanup[True] ___________
+tests/integration/search/test_search_operation_handoff.py:748: in test_actual_two_pass_body_and_late_citation_cleanup
+    facade = search_workflow.ControlledSearchWorkflow(**dependencies)
+             ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+apps/core/src/tuntun_core/services/search/workflow.py:795: in __init__
+    self._handoff = _OperationHandoff(
+E   TypeError: _OperationHandoff.__init__() missing 1 required keyword-only argument: 'status'
+_________ test_direct_terminal_close_attempts_both_and_uses_base_note __________
+tests/integration/search/test_search_operation_handoff.py:798: in test_direct_terminal_close_attempts_both_and_uses_base_note
+    facade = search_workflow.ControlledSearchWorkflow(**dependencies)
+             ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+apps/core/src/tuntun_core/services/search/workflow.py:795: in __init__
+    self._handoff = _OperationHandoff(
+E   TypeError: _OperationHandoff.__init__() missing 1 required keyword-only argument: 'status'
+=============================== warnings summary ===============================
+.venv/lib/python3.12/site-packages/langgraph/checkpoint/base/__init__.py:17
+  /Users/smishra9/Applications/funProj/Projec_TunTun/Project_TunTun/.worktrees/live-cloud-production-composition/.venv/lib/python3.12/site-packages/langgraph/checkpoint/base/__init__.py:17: LangChainPendingDeprecationWarning: The default value of `allowed_objects` will change in a future version. Pass an explicit value (e.g., allowed_objects='messages' or allowed_objects='core') to suppress this warning.
+    from langgraph.checkpoint.serde.jsonplus import JsonPlusSerializer
+
+-- Docs: https://docs.pytest.org/en/stable/how-to/capture-warnings.html
+=========================== short test summary info ============================
+FAILED tests/integration/search/test_search_operation_handoff.py::test_constructor_keeps_exact_tracking_dependencies
+FAILED tests/integration/search/test_search_operation_handoff.py::test_actual_facade_body_blocks_drain_at_producing_stage[authority_provider]
+FAILED tests/integration/search/test_search_operation_handoff.py::test_actual_facade_body_blocks_drain_at_producing_stage[mode_policy]
+FAILED tests/integration/search/test_search_operation_handoff.py::test_actual_facade_body_blocks_drain_at_producing_stage[adapter_authorizer]
+FAILED tests/integration/search/test_search_operation_handoff.py::test_admission_rejection_precedes_authority[object]
+FAILED tests/integration/search/test_search_operation_handoff.py::test_admission_rejection_precedes_authority[turn]
+FAILED tests/integration/search/test_search_operation_handoff.py::test_admission_rejection_precedes_authority[household]
+FAILED tests/integration/search/test_search_operation_handoff.py::test_admission_rejection_precedes_authority[session]
+FAILED tests/integration/search/test_search_operation_handoff.py::test_pending_plan_identity_and_cross_task_answer
+FAILED tests/integration/search/test_search_operation_handoff.py::test_close_fences_running_producer_and_joins_quiescence
+FAILED tests/integration/search/test_search_operation_handoff.py::test_setup_failure_fallback_waits_for_producer[reject]
+FAILED tests/integration/search/test_search_operation_handoff.py::test_setup_failure_fallback_waits_for_producer[eager_reject]
+FAILED tests/integration/search/test_search_operation_handoff.py::test_setup_failure_fallback_waits_for_producer[prestart]
+FAILED tests/integration/search/test_search_operation_handoff.py::test_shared_owner_published_before_start_and_repeated_cancel[default]
+FAILED tests/integration/search/test_search_operation_handoff.py::test_shared_owner_published_before_start_and_repeated_cancel[custom]
+FAILED tests/integration/search/test_search_operation_handoff.py::test_shared_owner_published_before_start_and_repeated_cancel[eager]
+FAILED tests/integration/search/test_search_operation_handoff.py::test_cleanup_failures_are_terminal_and_failed_proof[scalar]
+FAILED tests/integration/search/test_search_operation_handoff.py::test_cleanup_failures_are_terminal_and_failed_proof[cancel]
+FAILED tests/integration/search/test_search_operation_handoff.py::test_cleanup_failures_are_terminal_and_failed_proof[self_join]
+FAILED tests/integration/search/test_search_operation_handoff.py::test_cleanup_failures_are_terminal_and_failed_proof[hostile_note]
+FAILED tests/integration/search/test_search_operation_handoff.py::test_fallback_self_join_settles_and_preserves_setup_error
+FAILED tests/integration/search/test_search_operation_handoff.py::test_same_binding_terminal_duplicate_decision[no_web]
+FAILED tests/integration/search/test_search_operation_handoff.py::test_same_binding_terminal_duplicate_decision[success]
+FAILED tests/integration/search/test_search_operation_handoff.py::test_same_binding_terminal_duplicate_decision[failure]
+FAILED tests/integration/search/test_search_operation_handoff.py::test_same_binding_terminal_duplicate_decision[closed]
+FAILED tests/integration/search/test_search_operation_handoff.py::test_old_direct_close_cannot_mutate_admitted_replacement_and_storage_is_bounded
+FAILED tests/integration/search/test_search_operation_handoff.py::test_prepared_and_issued_authority_matches_admission[household_id-authority]
+FAILED tests/integration/search/test_search_operation_handoff.py::test_prepared_and_issued_authority_matches_admission[household_id-route]
+FAILED tests/integration/search/test_search_operation_handoff.py::test_prepared_and_issued_authority_matches_admission[session_id-authority]
+FAILED tests/integration/search/test_search_operation_handoff.py::test_prepared_and_issued_authority_matches_admission[session_id-route]
+FAILED tests/integration/search/test_search_operation_handoff.py::test_prepared_and_issued_authority_matches_admission[turn_id-authority]
+FAILED tests/integration/search/test_search_operation_handoff.py::test_prepared_and_issued_authority_matches_admission[turn_id-route]
+FAILED tests/integration/search/test_search_operation_handoff.py::test_pending_body_and_rejected_admission_does_not_consume_plan
+FAILED tests/integration/search/test_search_operation_handoff.py::test_concurrent_answer_does_not_reconsume_plan
+FAILED tests/integration/search/test_search_operation_handoff.py::test_failure_hands_off_before_method_exit_and_external_close_coalesces
+FAILED tests/integration/search/test_search_operation_handoff.py::test_concurrent_wide_close_added_during_citation_await_is_not_lost
+FAILED tests/integration/search/test_search_operation_handoff.py::test_actual_two_pass_body_and_late_citation_cleanup[False]
+FAILED tests/integration/search/test_search_operation_handoff.py::test_actual_two_pass_body_and_late_citation_cleanup[True]
+FAILED tests/integration/search/test_search_operation_handoff.py::test_direct_terminal_close_attempts_both_and_uses_base_note
+39 failed, 4 passed, 1 warning in 1.08s

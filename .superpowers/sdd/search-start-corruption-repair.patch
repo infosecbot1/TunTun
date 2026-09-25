@@ -1,0 +1,26 @@
+--- .superpowers/sdd/start-corruption-before/test_search_status_start_replay.py	2026-09-24 10:18:24
++++ tests/integration/search/test_search_status_start_replay.py	2026-09-24 10:19:15
+@@ -575,12 +575,23 @@
+             await original.run_sync(damage)
+             await original.commit()
+         before, prior = await _snapshot(database), _cursor(owner)
++        # Authenticated subject binding rejects these two current-row changes
++        # before replay's tuple comparison; other corruption keeps its old gate.
++        subject_mismatch = kind in {"turn", "admitted"}
++        expected = (
++            PermissionError
++            if subject_mismatch
++            else (SearchStatusWriteConflict, SearchStatusSourceUnavailable)
++        )
+         with (
+             _read_only(monkeypatch),
+             _sql(database) as statements,
+-            pytest.raises((SearchStatusWriteConflict, SearchStatusSourceUnavailable)),
++            pytest.raises(expected) as caught,
+         ):
+             await _read(database, owner, start, originals)
++        if subject_mismatch:
++            assert type(caught.value) is PermissionError
++            assert caught.value.args == ("search_operation_subject_unavailable",)
+         _assert_read_sql(statements)
+         assert await _snapshot(database) == before and _cursor(owner) == prior

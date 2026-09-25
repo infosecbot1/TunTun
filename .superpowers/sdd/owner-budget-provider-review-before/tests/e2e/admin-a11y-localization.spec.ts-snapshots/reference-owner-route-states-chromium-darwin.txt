@@ -1,0 +1,89 @@
+[
+  {
+    "id": "default",
+    "disabledButtons": [],
+    "hash": "",
+    "mainHeading": "Home",
+    "routeLinkText": "Home",
+    "searchResultText": "",
+    "workspaceText": "EnvironmentLocal betaRouteHomeSessionactiveRoute originlocalhostAttention0ShieldPrivacy Shield not confirmedFeature manifest and freshnessSearch owner consoleHelp: Home shows family-safe posture only.Core evidence loadedMicrophoneNot verifiedSeenNo evidenceValidNot applicableNo microphone evidence loadedReachyNot verifiedSeenNo evidenceValidNot applicableNo robot evidence loadedCloudNot verifiedSeenNo evidenceValidNot applicableNo route evidence loadedPrivacy modeNot verifiedSeenNo evidenceValidNot applicableNo privacy receipt loadedTimerNot verifiedSeenNo evidenceValidNot applicableNo action evidence loadedSystem healthNot verifiedSeenNo evidenceValidNot applicableNo runtime evidence loadedPhase 1HomeReachy Mini WirelessReadiness is sourced from Core above.Conversation loopRuntime state is sourced from Core.Privacy posturePrivacy Shield is not confirmed."
+  },
+  {
+    "id": "empty",
+    "disabledButtons": [
+      "Create backup"
+    ],
+    "hash": "#/backups",
+    "mainHeading": "Backups",
+    "routeLinkText": "Backups",
+    "searchResultText": "",
+    "workspaceText": "EnvironmentLocal betaRouteBackupsSessionactiveRoute originlocalhostAttention0ShieldPrivacy Shield not confirmedFeature manifest and freshnessSearch owner consoleHelp: Backups require exact label confirmation and step-up.Core evidence loadedMicrophoneNot verifiedSeenNo evidenceValidNot applicableNo microphone evidence loadedReachyNot verifiedSeenNo evidenceValidNot applicableNo robot evidence loadedCloudNot verifiedSeenNo evidenceValidNot applicableNo route evidence loadedPrivacy modeNot verifiedSeenNo evidenceValidNot applicableNo privacy receipt loadedTimerNot verifiedSeenNo evidenceValidNot applicableNo action evidence loadedSystem healthNot verifiedSeenNo evidenceValidNot applicableNo runtime evidence loadedLifecycleBackupsCreate backupNo backups returned by Core."
+  },
+  {
+    "id": "error",
+    "disabledButtons": [
+      "Start face enrollment"
+    ],
+    "hash": "#/people-identity",
+    "mainHeading": "People & identity",
+    "routeLinkText": "People & identity",
+    "searchResultText": "",
+    "workspaceText": "EnvironmentLocal betaRoutePeople & identitySessionactiveRoute originlocalhostAttention0ShieldPrivacy Shield not confirmedFeature manifest and freshnessSearch owner consoleHelp: Identity enrollment never opens a browser camera stream.Core evidence loadedMicrophoneNot verifiedSeenNo evidenceValidNot applicableNo microphone evidence loadedReachyNot verifiedSeenNo evidenceValidNot applicableNo robot evidence loadedCloudNot verifiedSeenNo evidenceValidNot applicableNo route evidence loadedPrivacy modeNot verifiedSeenNo evidenceValidNot applicableNo privacy receipt loadedTimerNot verifiedSeenNo evidenceValidNot applicableNo action evidence loadedSystem healthNot verifiedSeenNo evidenceValidNot applicableNo runtime evidence loadedIdentityPeople & identityOwner passkey plus physical Reachy presenceStart face enrollmentEnrollment disabled until owner authority is fresh.Owner API unavailable"
+  },
+  {
+    "id": "stale",
+    "disabledButtons": [
+      "Enable provider",
+      "Review provider",
+      "Save"
+    ],
+    "hash": "#/ai-budget",
+    "mainHeading": "AI & budget",
+    "routeLinkText": "AI & budget",
+    "searchBoundaryText": "Web boundaryControlled searchHealthyCloud routeOnline allowedWeb modeControlled search8 sources / 1 passProvider reviewopenai-search-review-v1Review age60 secondsPricing versionopenai-search-pricing-v1Search toolweb-search-v1Reserved costSGD 0.002000Actual costSGD 0.001000CitationsValidatedReasonsearch_authorizedSeen27 Aug 2026, 9:00 amValid27 Aug 2026, 9:00 amQueries and page content stay ephemeral. store=false is not Zero Data Retention.Experimental research is not included in this build.",
+    "searchResultText": "",
+    "workspaceText": "EnvironmentLocal betaRouteAI & budgetSessionactiveRoute originlocalhostAttention0ShieldPrivacy Shield not confirmedFeature manifest and freshnessSearch owner consoleHelp: AI budgets show only Core-priced provider posture.Core evidence loadedMicrophoneNot verifiedSeenNo evidenceValidNot applicableNo microphone evidence loadedReachyNot verifiedSeenNo evidenceValidNot applicableNo robot evidence loadedCloudNot verifiedSeenNo evidenceValidNot applicableNo route evidence loadedPrivacy modeNot verifiedSeenNo evidenceValidNot applicableNo privacy receipt loadedTimerNot verifiedSeenNo evidenceValidNot applicableNo action evidence loadedSystem healthNot verifiedSeenNo evidenceValidNot applicableNo runtime evidence loadedPricingAI & budgetHard limitSaveMonth2026-08SpentSGD 80.00ProjectedSGD 89.00Pricingstalereview_requiredqwenstaleEnablednoPricingstaleRoutes0Review providerEnable provider"
+  },
+  {
+    "id": "degraded",
+    "disabledButtons": [
+      "Deactivate shield",
+      "Enable LAN HTTPS"
+    ],
+    "hash": "#/privacy-access",
+    "mainHeading": "Privacy & access",
+    "routeLinkText": "Privacy & access",
+    "searchResultText": "",
+    "workspaceText": "EnvironmentLocal betaRoutePrivacy & accessSessionactiveRoute originlocalhostAttention0ShieldPrivacy Shield activeFeature manifest and freshnessSearch owner consoleHelp: Privacy effects are independent Core-reported facts.Core evidence loadedMicrophoneNot verifiedSeenNo evidenceValidNot applicableNo microphone evidence loadedReachyNot verifiedSeenNo evidenceValidNot applicableNo robot evidence loadedCloudNot verifiedSeenNo evidenceValidNot applicableNo route evidence loadedPrivacy modeNot verifiedSeenNo evidenceValidNot applicableNo privacy receipt loadedTimerNot verifiedSeenNo evidenceValidNot applicableNo action evidence loadedSystem healthNot verifiedSeenNo evidenceValidNot applicableNo runtime evidence loadedPrivacy & accessPrivacy & accessConversation capturephysically verifiedTuntun Home dispatchphysically verifiedCamera outcomesphysically verifiedRoom media displayphysically verifi"
+  },
+  {
+    "id": "privacy-on",
+    "disabledButtons": [],
+    "hash": "#/privacy",
+    "mainHeading": "Privacy",
+    "routeLinkText": "Privacy",
+    "searchResultText": "",
+    "workspaceText": "EnvironmentLocal betaRoutePrivacySessionactiveRoute originlocalhostAttention0ShieldPrivacy Shield activeFeature manifest and freshnessSearch owner consoleHelp: Privacy shows server-confirmed shield state only.Core evidence loadedMicrophoneNot verifiedSeenNo evidenceValidNot applicableNo microphone evidence loadedReachyNot verifiedSeenNo evidenceValidNot applicableNo robot evidence loadedCloudNot verifiedSeenNo evidenceValidNot applicableNo route evidence loadedPrivacy modeNot verifiedSeenNo evidenceValidNot applicableNo privacy receipt loadedTimerNot verifiedSeenNo evidenceValidNot applicableNo action evidence loadedSystem healthNot verifiedSeenNo evidenceValidNot applicableNo runtime evidence loadedPrivacyPrivacyPrivacy Shield activeTuntun authority is revoked for new capture and egress; independent continuations remain separately labelled."
+  },
+  {
+    "id": "authorization",
+    "disabledButtons": [
+      "Approve",
+      "Reject"
+    ],
+    "hash": "#/approvals",
+    "mainHeading": "Approvals",
+    "routeLinkText": "Approvals",
+    "searchResultText": "",
+    "workspaceText": "EnvironmentLocal betaRouteApprovalsSessionactiveRoute originlocalhostAttention1ShieldPrivacy Shield activeFeature manifest and freshnessSearch owner consoleHelp: Approvals require a fresh server-prepared owner action.Core evidence loadedMicrophoneNot verifiedSeenNo evidenceValidNot applicableNo microphone evidence loadedReachyNot verifiedSeenNo evidenceValidNot applicableNo robot evidence loadedCloudNot verifiedSeenNo evidenceValidNot applicableNo route evidence loadedPrivacy modeNot verifiedSeenNo evidenceValidNot applicableNo privacy receipt loadedTimerNot verifiedSeenNo evidenceValidNot applicableNo action evidence loadedSystem healthNot verifiedSeenNo evidenceValidNot applicableNo runtime evidence loadedOwner consoleApprovalssensitive_changeConfirm a server-prepared privacy state changemediumStatependingSensitivitymoderateStoragelowConsentokApproveRejectControls disabled until owner "
+  },
+  {
+    "id": "loading",
+    "disabledButtons": [],
+    "hash": "#/memory",
+    "mainHeading": "Memory",
+    "routeLinkText": "Memory",
+    "searchResultText": "",
+    "workspaceText": "EnvironmentLocal betaRouteMemorySessionactiveRoute originlocalhostAttention1ShieldPrivacy Shield activeFeature manifest and freshnessSearch owner consoleHelp: Memory rows are owner-safe projections only.Core evidence loadedMicrophoneNot verifiedSeenNo evidenceValidNot applicableNo microphone evidence loadedReachyNot verifiedSeenNo evidenceValidNot applicableNo robot evidence loadedCloudNot verifiedSeenNo evidenceValidNot applicableNo route evidence loadedPrivacy modeNot verifiedSeenNo evidenceValidNot applicableNo privacy receipt loadedTimerNot verifiedSeenNo evidenceValidNot applicableNo action evidence loadedSystem healthNot verifiedSeenNo evidenceValidNot applicableNo runtime evidence loadedMemoryMemoryLoading owner API"
+  }
+]

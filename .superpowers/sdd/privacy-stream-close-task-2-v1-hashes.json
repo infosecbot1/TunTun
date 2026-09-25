@@ -1,0 +1,10 @@
+[
+  {
+    "path": "apps/core/src/tuntun_core/services/providers/output_pipeline.py",
+    "sha256": "d8ddec1df5b8e582157c2179ce2385b75b0afd23a921bc9e9a5b09a08f7eab5a"
+  },
+  {
+    "path": "tests/integration/providers/test_output_stream_cleanup.py",
+    "sha256": "17551a2b021707ea71e030ced4f359d5a8a94cd90f9e264f61786e7ccaf3b688"
+  }
+]

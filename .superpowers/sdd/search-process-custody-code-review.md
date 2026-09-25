@@ -1,0 +1,43 @@
+# Process-only search custody — independent concrete-code review
+
+**Spec: ACCEPT for the explicitly narrowed process-only slice. Quality: no actionable source finding.** This is not approval of capture/session custody or the deferred controlled-search test. No Python files were edited, no import/test/native/lease operation was executed, and no runtime result is claimed. Application remains queued until ROOT finishes the current enrollment slice.
+
+Reviewed the complete proposal (including the three tail-failure and three actual capture-entry controls), current owner-custody implementation/common fixture branch, actual `CoreProcessLease`, `_SearchProcessBinding` and its native transaction/path checker, actual three capture entry routines and relevant import edges. Proposal pin: `76eb09a1da051fe62617f3f36ddff6912ce06d50303f65c6d8455637d2661c9c`.
+
+## Current APIs and imports
+
+- Proposed lease acquisition, `require_held`, `release_after_shutdown` and `_registered_original` calls match the actual API. Actual acquisition validates the parent/lock-file ownership and modes and roots the original before native open. A failed acquisition can retain an unreturned descriptor in production custody. The optional record is rooted before calling acquire; any acquisition exception is retained in ordinary errors, so absence of a returned lease is not misread as successful cleanup.
+- `_SearchProcessBinding(lease=..., factory=..., database=..., epoch=...)` has exactly those current keyword arguments and validates the concrete acquired lease/factory, nonzero epoch and database-parent lock path. `require_start(original, tx, epoch=...)` is the correct existing signature; it checks exact original/sync transaction/engine/executor/transaction-lock identity and real native database path. The positive calls it inside `original.run_sync`, not on an invented transaction or from the caller without an active native original.
+- The two new production-helper imports in the custody module do not import test modules. Their inspected dependency direction does not introduce an eager owner-lockout-support back edge. The no-native tests import the existing capture module, whose test dependency is `tests.identity_support`, not the accepted support plugin. The accepted positive uses the support module alias and resolves helpers during execution. Source inspection found no unresolved symbol or current-signature mismatch; no import execution was performed.
+
+## Exact old-path preservation
+
+Read-only text comparison removed the three intended optional lines from the proposed complete `close_owner_custody`: process-only Gate A, held-lease check before each unlink, and release after unlink. The remaining definition is **byte-identical to the current closer**. All existing observation gates, shutdown-task retention/wait/result handling, quarantine/active-owner/transaction-lock checks, actual engine disposal, patch undo, three exact unlink paths, primary-error preservation and custody removal order remain.
+
+With no `search` record, each added check returns without creating epoch/lease/binding/view or changing native behavior. The support patch acquires only on the new exact phase, immediately after successful dispatch and before the main engine. It normalizes that phase into the existing admitted phase set and shares the identity-base initialization: original owner seed, sole accounting factory, real offline installation authority/full container, canonical credential, enrolled reconciliation and zero-qualification checks. The old identity-base return changes only from direct yield to equivalent local value then yield; only the new phase mutates phase/adds `search`. The guest and other branches remain unchanged. The existing `_close_fixture` still rejects retained canonical workers before invoking the common closer.
+
+No helper attempts another original allocation, second engine/factory, owner transfer or independent closer. Binding/view constructors own no extra native resource, so successful-acquire setup failures before engine or before view can use the same existing proof gates and ordered release. Failure while constructing an actual factory remains subject to the unchanged partial-factory gate.
+
+## Process-only supported-use boundary
+
+The frozen view exposes `uow_factory/database/lease/epoch/binding`. Its `factory` property raises the declared unsupported-capture error. The actual `prepare_search_subject_capture`, `prepare_existing_search_subject_capture` and `SearchCaptureSeries.__init__` all read `database.factory` as their first statement, before inspecting the placeholder bridge/tracker/admission, creating sessions or registering capture custody. The three negatives use their actual current keyword interfaces and therefore exercise that boundary rather than copied checks.
+
+The proposal correctly limits the claim: this is a supported fixture interface, not a sandbox against reconstructed arbitrary inputs. The outer case still exposes a genuine factory, and `unsupported_roots` is an explicit retention record, not automatic discovery of all possible search work. Empty lists or unchanged capture registries are not claimed to establish universal historical absence. No capture, subject snapshot, operation, status bridge, session/finish task, budget/route permit or fresh family authority is enabled by this slice.
+
+## Release and failure ordering
+
+Gate A requires the actual held tuple, exact binding/view identities when created, no retained errors and no explicitly registered unsupported roots. Even a completed unsupported root is denied. The original native/original observation gate then remains mandatory before shutdown.
+
+The real lease stays held through factory shutdown, all observed engine disposals and each original database/WAL/SHM unlink. Only after those operations does the closer call release and inspect real registration `released`, no failure and `_held is False`; custody removal follows. The lock file is never unlinked. Actual `release_after_shutdown` itself proves the registered original descriptor and retains uncertain release failure; the fixture does not retry it or clear production custody.
+
+Partial unlink/release failure retains the ordinary custody/search record. Body primaries remain primary with cleanup notes. Acquisition uncertainty stops before main-engine construction and, through retained errors, before the tail. Source inspection confirms no unconditional release finally or fabricated terminal flag.
+
+## Test logic and evidence limits
+
+The no-native module contains seven definitions and **14 cases**: 1 default, 1 success, 1 unreturned-acquire failure, 2 partial setups, 3 obstruction cases, 3 tail failures and 3 capture-entry rejections. The control model patches acquisition, binding, factory, observation and unlink explicitly; it opens no file/native descriptor/engine/executor. Its success proves event ordering only, not real authority or release. Its original obstruction fails on `terminal_release_complete=False` before the deliberately minimal object needs further outcome fields. Partial-view constructor monkeypatching is restored before Gate A validates the surviving real-for-that-model binding type. Shutdown exceptions are retrieved from the retained modeled task. No control passes a fake permit or accepted native result.
+
+The accepted positive is **one singleton**, using the existing new-phase fixture and exact actual lease/factory/binding. It allocates one owned original in a single canonical exercise, performs the real binding check and two zero-count reads returning a builtin tuple, rolls back, checks actual exit/release and confirms the process lease remains held for teardown. It does not construct a session or issue a permit. A successful body alone is insufficient: only a terminal pytest pass including the common fixture finalizer can support the proposed native release claim.
+
+The planned missing-API RED and optional unsupported-phase RED are setup/capability-selection failures, not product-security findings. Any observed outcomes, imports/static issues, permission/path preconditions, finalizer success or timing still require ROOT-only execution and retained evidence. No control result may be relabeled native acceptance, and no full-search migration is implied.
+
+Reviewed current pins match the proposal: custody `830098bf…`, support `ce255d68…`, lifecycle `90d6056f…`, process binding `9c77b3c0…`, capture helper `ec8a488e…`. ROOT must retain the exact source-preservation checks and old-phase regression evidence after application; this review supplies source readiness only.

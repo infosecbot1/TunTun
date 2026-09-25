@@ -1,0 +1,19 @@
+{
+  "date": "2026-09-24",
+  "worktree": "/Users/smishra9/Applications/funProj/Projec_TunTun/Project_TunTun/.worktrees/live-cloud-production-composition",
+  "hash_command_result": "51287b",
+  "sha256": {
+    "apps/core/src/tuntun_core/services/auth/owner_lockout_reservation.py": "eef9ee1b01597a26635baa67a34018a0d17b4a445da270fc986ff20739e16ebd",
+    "apps/core/src/tuntun_core/services/auth/owner_lockout_challenge.py": "3f038205245b21e579aa22f13f807374cd490e90a25fa6817664f1ba96188141",
+    "apps/core/src/tuntun_core/services/auth/owner_lockout_ports.py": "5957058da32b53f4ca67d2eec423a7cbd36f397d0e6e809caa4f90849de0cf3b",
+    "apps/core/src/tuntun_core/services/auth/persistence.py": "c81a7e06a0264777285c6d4a5974d99f6d92c01238406d89de5868f6a7ac6b05",
+    "apps/core/src/tuntun_core/services/auth/owner_passkeys.py": "98859db0b39fb7656b6060c909e6785f25c2b6b2068cea8506eb76af4e938ca0",
+    "apps/core/src/tuntun_core/adapters/sqlcipher/owner_auth_repositories.py": "5382eefa48f26243bb93cbe4840a8b6293f6a1f46dbc9a321f9caaf4c04e501e",
+    "apps/core/src/tuntun_core/adapters/sqlcipher/owner_lockout_repositories.py": "397ad49223073afb53968ace595e76d0c7993347d7d08cb086cf4dc1d76a9b3c",
+    "tests/owner_lockout_support.py": "3e0a4e3751f0c95387e1aefe2c572f2aa3593678b5d93529fd70638251121578",
+    "tests/integration/storage/test_owner_lockout_reservation.py": "334ef646335a4930dc8197c22ca94c4c371479419d9dc7736670585d8cc8aace",
+    "tests/integration/storage/test_owner_lockout_reservation_boundaries.py": "ef6c3d8389262abb8adc4ca1097eaab0e433f2037ce0e122fbbe9b0d44b61d8d",
+    "tests/integration/storage/test_owner_lockout_reservation_quota.py": "535a65450a92455b68ae52731a30c0d82c79cca9368b3541212aa9ecc4d8cb8e",
+    "tests/integration/storage/test_owner_lockout_reservation_time.py": "c70fd19b4d84d52f2cefe3c798b8dd7c2a3dd6198aae909582168250b2d61c40"
+  }
+}

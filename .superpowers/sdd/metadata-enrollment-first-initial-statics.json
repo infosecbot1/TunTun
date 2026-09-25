@@ -1,0 +1,23 @@
+{
+  "ruff": {
+    "chunk_id": "1e1a15",
+    "wall_time_seconds": 0.496078041,
+    "exit_code": 1,
+    "original_token_count": 167,
+    "output": "E501 Line too long (104 > 100)\n   --> tests/integration/storage/test_owner_metadata_views.py:828:101\n    |\n826 |         assert result.enrollment_id == enrollment and result.profile_id == subject\n827 |         assert result.state == state and result.modality == modality\n828 |         assert result.created_at == auth._NOW and result.expires_at == auth._NOW + timedelta(minutes=10)\n    |                                                                                                     ^^^^\n829 |         if child and state == \"approved\":\n830 |             assert result.next_reenrollment_reminder_at == result.closed_at + timedelta(days=180)\n    |\n\nFound 1 error.\n"
+  },
+  "format": {
+    "chunk_id": "97cdb4",
+    "wall_time_seconds": 0.249071,
+    "exit_code": 1,
+    "original_token_count": 348,
+    "output": "unformatted: File would be reformatted\n   --> tests/integration/storage/test_owner_metadata_views.py:803:38\n    |\n802 |     )\n    -     subject = await _canonical_await(\n    -         rt.factory, _accepted_profile(rt, \"k2\" if child else \"adult\")\n    -     )\n803 +     subject = await _canonical_await(rt.factory, _accepted_profile(rt, \"k2\" if child else \"adult\"))\n804 |     enrollment, _, _ = await _canonical_await(\n--------------------------------------------------------------------------------\n825 |         assert result.state == state and result.modality == modality\n    -         assert result.created_at == auth._NOW and result.expires_at == auth._NOW + timedelta(minutes=10)\n826 +         assert result.created_at == auth._NOW and result.expires_at == auth._NOW + timedelta(\n827 +             minutes=10\n828 +         )\n829 |         if child and state == \"approved\":\n--------------------------------------------------------------------------------\n886 |     subject = await _canonical_await(rt.factory, _accepted_profile(rt, \"n1\"))\n    -     enrollment, template, _ = await _canonical_await(\n    -         rt.factory, _accepted_enrollment(rt, subject)\n    -     )\n887 +     enrollment, template, _ = await _canonical_await(rt.factory, _accepted_enrollment(rt, subject))\n888 |     other = await _canonical_await(rt.factory, _accepted_profile(rt))\n    |\n\n1 file would be reformatted\n"
+  },
+  "ast": {
+    "chunk_id": "e490d7",
+    "wall_time_seconds": 0.346361291,
+    "exit_code": 0,
+    "original_token_count": 78,
+    "output": "All 54 neighboring top-level nodes/imports/legacy helpers exactly unchanged\nComplete original enrollment seed defaults/UUIDs/SQL/linked branch/time derivation/return retained\nBoth complete original setup assignments, mutation bodies and entire reader/oracle windows exact after documented wrappers/reader alias\n"
+  }
+}

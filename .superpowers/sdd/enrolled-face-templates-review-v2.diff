@@ -1,0 +1,525 @@
+# Enrolled-face templates review v2 — test-only remediation
+
+Base/HEAD remain f779ee813929fdcf142d4adc681d2704c83f3a09; no commits.
+This is only the integration test delta against its hash-verified v1 review snapshot. All other eight scoped files (including every production file) remain byte-identical to v1. The complete original production/crypto/protocol/governance diff remains enrolled-face-templates-review-v1.diff. Updated report contains final87 integration/protocol/crypto/enrollment tests and static checks; root will rerun the broad final selection. Review the Important v1 coverage finding in light of these changes.
+
+diff --git a/private/tmp/tuntun-enrolled-v1-review.PBUBk4/test_enrolled_face_templates.py b/tests/integration/storage/test_enrolled_face_templates.py
+index d90fbf9..5e044ce 100644
+--- a/private/tmp/tuntun-enrolled-v1-review.PBUBk4/test_enrolled_face_templates.py
++++ b/tests/integration/storage/test_enrolled_face_templates.py
+@@ -1,57 +1,60 @@
+ from __future__ import annotations
+ 
+ from collections.abc import AsyncIterator
+ from contextlib import asynccontextmanager
+ from dataclasses import dataclass, replace
+ from datetime import timedelta
+ from typing import cast
+ from uuid import UUID, uuid4
+ 
+ import pytest
+ from tuntun_core.adapters.identity.face_template_crypto import SqlCipherFaceTemplateCodec
+ from tuntun_core.adapters.sqlcipher.async_unit_of_work import AsyncUnitOfWorkFactory
+ from tuntun_core.adapters.sqlcipher.crypto import RecordCipher
+ from tuntun_core.adapters.sqlcipher.identity_repositories import _receipt_ids_blob
+ from tuntun_core.bootstrap.container import (
+     Task1IdentityContainer,
+     build_task1_identity_container,
+     build_task1_sqlcipher_uow_factory,
+ )
+ from tuntun_core.bootstrap.enrolled_face_templates import build_enrolled_face_template_reader
+ from tuntun_core.domain.profile import ConsentPurpose, ConsentReceipt
+-from tuntun_core.services.identity.consent import _subject_consent_receipt_fields
++from tuntun_core.services.identity.consent import (
++    ConsentDenied,
++    _subject_consent_receipt_fields,
++)
+ from tuntun_core.services.identity.enrolled_face_templates import (
+     EnrolledFaceTemplateReader,
+     EnrolledFaceTemplatesDenied,
+     EnrolledFaceTemplateSnapshot,
+ )
+ from tuntun_core.services.identity.face_enrollment import FaceTemplateCiphertext
+ from tuntun_core.services.identity.runtime import HmacReceiptSigner, Task1IdentityKeyBundle
+ from tuntun_core.services.storage_time import utc_storage
+ from tuntun_core.services.transactions.identity_uow import IdentityUnitOfWork
+ 
+ from tests.identity_support import task1_test_identity_keys
+ from tests.integration.identity.test_enrollment_sql import (
+     _enrollment_request,
+     _owner_passkey_auth,
+     _seed_child_face_consent,
+ )
+ from tests.integration.storage.conftest import MigratedDatabase
+ 
+ _MODEL_VERSION = "face-yunet-sface:synthetic-v1"
+ 
+ 
+ @dataclass(slots=True)
+ class EnrolledChild:
+     database: MigratedDatabase
+     clock: object
+     keys: Task1IdentityKeyBundle
+     household_id: UUID
+     owner_id: UUID
+     child_id: UUID
+     consent: ConsentReceipt
+     factory: AsyncUnitOfWorkFactory
+     container: Task1IdentityContainer
+     reader: EnrolledFaceTemplateReader
+     codec: SqlCipherFaceTemplateCodec
+     plaintext: bytearray
+@@ -125,70 +128,108 @@ async def _enrolled_child(
+             clock=clock,
+             keys=keys,
+             household_id=household_id,
+             owner_id=owner_id,
+             child_id=child_id,
+             consent=consent,
+             factory=factory,
+             container=container,
+             reader=reader,
+             codec=codec,
+             plaintext=plaintext,
+             enrollment_id=session.id,
+             template_id=template_id,
+             encrypted=encrypted,
+             snapshot=snapshot,
+         )
+     finally:
+         plaintext[:] = b"\x00" * len(plaintext)
+         await factory.aclose()
+ 
+ 
+ def _counts(database: MigratedDatabase) -> tuple[int, ...]:
+     with database.engine.connect() as connection:
+         return tuple(
+             connection.exec_driver_sql(f"SELECT count(*) FROM {table}").scalar_one()
+             for table in (
+                 "subjects",
+                 "consent_receipts",
+                 "enrollment_sessions",
+                 "biometric_templates",
+                 "audit_receipts",
+             )
+         )
+ 
+ 
++def _replace_consent_expiry(
++    enrolled: EnrolledChild,
++    *,
++    expires_at,
++) -> None:
++    signer = HmacReceiptSigner(
++        enrolled.keys.receipt.root_key,
++        key_id=enrolled.keys.receipt.key_id,
++    )
++    key_id, receipt_hmac = signer.sign_fields(
++        "subject_consent_receipt",
++        _subject_consent_receipt_fields(
++            household_id=enrolled.household_id,
++            subject_id=enrolled.child_id,
++            purpose=ConsentPurpose.FACE,
++            actor_id=enrolled.owner_id,
++            guardian_id=enrolled.owner_id,
++            guardian_generation=1,
++            granted=True,
++            policy_version=enrolled.consent.policy_version,
++            disclosure_version=enrolled.consent.disclosure_version,
++            created_at=enrolled.consent.created_at,
++            expires_at=expires_at,
++        ),
++    )
++    with enrolled.database.engine.begin() as connection:
++        connection.exec_driver_sql(
++            "UPDATE consent_receipts SET commitment_key_id=?,receipt_hmac=?,expires_at=? "
++            "WHERE id=?",
++            (
++                key_id,
++                receipt_hmac,
++                utc_storage(expires_at),
++                str(enrolled.consent.id),
++            ),
++        )
++
++
+ def _seed_adult_enrolled_templates(
+     database: MigratedDatabase,
+     keys: Task1IdentityKeyBundle,
+     codec: SqlCipherFaceTemplateCodec,
+     *,
+     household_id: UUID,
+     now,
+     count: int,
+     create_household: bool,
+ ) -> None:
+     signer = HmacReceiptSigner(keys.receipt.root_key, key_id=keys.receipt.key_id)
+     consent_expires_at = now + timedelta(days=1)
+     with database.engine.begin() as connection:
+         if create_household:
+             connection.exec_driver_sql(
+                 "INSERT INTO households(id,display_label_ciphertext,timezone,created_at) "
+                 "VALUES(?,?,?,?)",
+                 (str(household_id), b"household-label", "Asia/Singapore", utc_storage(now)),
+             )
+         for _index in range(count):
+             subject_id, consent_id, enrollment_id, template_id = (
+                 uuid4(),
+                 uuid4(),
+                 uuid4(),
+                 uuid4(),
+             )
+             key_id, receipt_hmac = signer.sign_fields(
+                 "subject_consent_receipt",
+                 _subject_consent_receipt_fields(
+                     household_id=household_id,
+                     subject_id=subject_id,
+                     purpose=ConsentPurpose.FACE,
+                     actor_id=subject_id,
+                     guardian_id=None,
+                     guardian_generation=None,
+@@ -390,70 +431,183 @@ async def test_current_consent_profile_and_guardian_changes_deny(
+                     "UPDATE consent_receipts SET receipt_hmac=? WHERE id=?",
+                     (b"x" * 32, str(enrolled.consent.id)),
+                 )
+             elif authority_change == "revoked_consent":
+                 connection.exec_driver_sql(
+                     "UPDATE consent_receipts SET granted=0 WHERE id=?",
+                     (str(enrolled.consent.id),),
+                 )
+             elif authority_change == "missing_membership":
+                 connection.exec_driver_sql(
+                     "UPDATE subjects SET current_consent_receipt_ids=? WHERE id=?",
+                     (_receipt_ids_blob(()), str(enrolled.child_id)),
+                 )
+             elif authority_change == "inactive":
+                 connection.exec_driver_sql(
+                     "UPDATE subjects SET active=0 WHERE id=?",
+                     (str(enrolled.child_id),),
+                 )
+             elif authority_change == "revoked":
+                 connection.exec_driver_sql(
+                     "UPDATE subjects SET active=0,revoked_at=? WHERE id=?",
+                     (utc_storage(clock.now()), str(enrolled.child_id)),
+                 )
+             else:
+                 connection.exec_driver_sql(
+                     "UPDATE subjects SET guardian_generation=2 WHERE id=?",
+                     (str(enrolled.child_id),),
+                 )
+         with pytest.raises(EnrolledFaceTemplatesDenied):
+             await enrolled.reader.snapshot(
+                 household_id=enrolled.household_id,
+                 model_version=_MODEL_VERSION,
+             )
+ 
+ 
++@pytest.mark.asyncio
++async def test_no_current_face_consent_visible_to_actual_service_denies(
++    migrated_database: MigratedDatabase,
++    clock,
++) -> None:
++    async with _enrolled_child(migrated_database, clock) as enrolled:
++        with migrated_database.engine.begin() as connection:
++            connection.exec_driver_sql(
++                "UPDATE consent_receipts SET purpose='voice' WHERE id=?",
++                (str(enrolled.consent.id),),
++            )
++
++        async with enrolled.factory() as uow:
++            with pytest.raises(ConsentDenied, match="current_consent_required"):
++                await enrolled.container.identity_services.consents.require_current_in_uow(
++                    uow,
++                    enrolled.child_id,
++                    ConsentPurpose.FACE,
++                    clock.now(),
++                )
++            await uow.rollback()
++
++        with pytest.raises(
++            EnrolledFaceTemplatesDenied,
++            match="enrolled_face_templates_consent_invalid",
++        ) as denial:
++            await enrolled.reader.snapshot(
++                household_id=enrolled.household_id,
++                model_version=_MODEL_VERSION,
++            )
++        assert isinstance(denial.value.__cause__, ConsentDenied)
++        assert str(denial.value.__cause__) == "current_consent_required"
++
++
++@pytest.mark.asyncio
++async def test_hmac_valid_replacement_consent_rejects_enrollment_linked_receipt(
++    migrated_database: MigratedDatabase,
++    clock,
++) -> None:
++    async with _enrolled_child(migrated_database, clock) as enrolled:
++        clock.advance(seconds=1)
++        replacement_id = uuid4()
++        created_at = clock.now()
++        expires_at = created_at + timedelta(days=1)
++        signer = HmacReceiptSigner(
++            enrolled.keys.receipt.root_key,
++            key_id=enrolled.keys.receipt.key_id,
++        )
++        key_id, receipt_hmac = signer.sign_fields(
++            "subject_consent_receipt",
++            _subject_consent_receipt_fields(
++                household_id=enrolled.household_id,
++                subject_id=enrolled.child_id,
++                purpose=ConsentPurpose.FACE,
++                actor_id=enrolled.owner_id,
++                guardian_id=enrolled.owner_id,
++                guardian_generation=1,
++                granted=True,
++                policy_version=enrolled.consent.policy_version,
++                disclosure_version=enrolled.consent.disclosure_version,
++                created_at=created_at,
++                expires_at=expires_at,
++            ),
++        )
++        with migrated_database.engine.begin() as connection:
++            connection.exec_driver_sql(
++                "INSERT INTO consent_receipts "
++                "(id,household_id,subject_id,actor_id,guardian_id,guardian_generation,"
++                "purpose,granted,policy_version,disclosure_version,commitment_key_id,"
++                "receipt_hmac,created_at,expires_at) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
++                (
++                    str(replacement_id),
++                    str(enrolled.household_id),
++                    str(enrolled.child_id),
++                    str(enrolled.owner_id),
++                    str(enrolled.owner_id),
++                    1,
++                    ConsentPurpose.FACE.value,
++                    1,
++                    enrolled.consent.policy_version,
++                    enrolled.consent.disclosure_version,
++                    key_id,
++                    receipt_hmac,
++                    utc_storage(created_at),
++                    utc_storage(expires_at),
++                ),
++            )
++            connection.exec_driver_sql(
++                "UPDATE subjects SET current_consent_receipt_ids=? WHERE id=?",
++                (_receipt_ids_blob((replacement_id,)), str(enrolled.child_id)),
++            )
++
++        async with enrolled.factory() as uow:
++            current = await enrolled.container.identity_services.consents.require_current_in_uow(
++                uow,
++                enrolled.child_id,
++                ConsentPurpose.FACE,
++                clock.now(),
++            )
++            await uow.rollback()
++        assert current.id == replacement_id
++        assert current.receipt_hmac == receipt_hmac
++
++        with pytest.raises(
++            EnrolledFaceTemplatesDenied,
++            match="enrolled_face_templates_authority_changed",
++        ):
++            await enrolled.reader.snapshot(
++                household_id=enrolled.household_id,
++                model_version=_MODEL_VERSION,
++            )
++
++
+ @pytest.mark.asyncio
+ @pytest.mark.parametrize("owner_change", ("inactive", "revoked", "authority_generation"))
+ async def test_current_owner_guardian_authority_changes_deny(
+     migrated_database: MigratedDatabase,
+     clock,
+     owner_change: str,
+ ) -> None:
+     async with _enrolled_child(migrated_database, clock) as enrolled:
+         with migrated_database.engine.begin() as connection:
+             if owner_change == "inactive":
+                 connection.exec_driver_sql(
+                     "UPDATE subjects SET active=0 WHERE id=?",
+                     (str(enrolled.owner_id),),
+                 )
+             elif owner_change == "revoked":
+                 connection.exec_driver_sql(
+                     "UPDATE subjects SET active=0,revoked_at=? WHERE id=?",
+                     (utc_storage(clock.now()), str(enrolled.owner_id)),
+                 )
+             else:
+                 connection.exec_driver_sql(
+                     "UPDATE subjects SET authority_generation=2 WHERE id=?",
+                     (str(enrolled.owner_id),),
+                 )
+         with pytest.raises(
+             EnrolledFaceTemplatesDenied,
+             match="enrolled_face_templates_guardian_changed",
+         ):
+             await enrolled.reader.snapshot(
+                 household_id=enrolled.household_id,
+                 model_version=_MODEL_VERSION,
+             )
+ 
+ 
+ @pytest.mark.asyncio
+@@ -497,120 +651,128 @@ async def test_revalidation_denies_changed_entire_authorized_set(
+                         (b"x" + raw[1:], str(enrolled.template_id)),
+                     )
+                 elif change == "profile_version":
+                     connection.exec_driver_sql(
+                         "UPDATE subjects SET version=2 WHERE id=?",
+                         (str(enrolled.child_id),),
+                     )
+                 elif change == "authority_generation":
+                     connection.exec_driver_sql(
+                         "UPDATE subjects SET authority_generation=2 WHERE id=?",
+                         (str(enrolled.child_id),),
+                     )
+                 elif change == "removed":
+                     connection.exec_driver_sql(
+                         "UPDATE biometric_templates SET revoked_at=? WHERE id=?",
+                         (utc_storage(clock.now()), str(enrolled.template_id)),
+                     )
+                 elif change == "guardian":
+                     connection.exec_driver_sql(
+                         "UPDATE subjects SET guardian_generation=2 WHERE id=?",
+                         (str(enrolled.child_id),),
+                     )
+                 else:
+                     connection.exec_driver_sql(
+                         "UPDATE biometric_templates SET expires_at=? WHERE id=?",
+                         (
+                             utc_storage(clock.now() + timedelta(minutes=1)),
+                             str(enrolled.template_id),
+                         ),
+                     )
+         with pytest.raises(EnrolledFaceTemplatesDenied):
+             await enrolled.reader.revalidate(enrolled.snapshot)
+ 
+ 
+ @pytest.mark.asyncio
+-async def test_snapshot_deadline_clamps_to_template_and_valid_consent_expiry(
++async def test_revalidation_uses_original_shorter_consent_deadline(
+     migrated_database: MigratedDatabase,
+     clock,
+ ) -> None:
+     async with _enrolled_child(migrated_database, clock) as enrolled:
+         assert enrolled.snapshot.expires_at == enrolled.snapshot.observed_at + timedelta(seconds=10)
+         consent_expiry = clock.now() + timedelta(seconds=3)
+-        signer = HmacReceiptSigner(
+-            enrolled.keys.receipt.root_key,
+-            key_id=enrolled.keys.receipt.key_id,
+-        )
+-        key_id, receipt_hmac = signer.sign_fields(
+-            "subject_consent_receipt",
+-            _subject_consent_receipt_fields(
+-                household_id=enrolled.household_id,
+-                subject_id=enrolled.child_id,
+-                purpose=ConsentPurpose.FACE,
+-                actor_id=enrolled.owner_id,
+-                guardian_id=enrolled.owner_id,
+-                guardian_generation=1,
+-                granted=True,
+-                policy_version=enrolled.consent.policy_version,
+-                disclosure_version=enrolled.consent.disclosure_version,
+-                created_at=enrolled.consent.created_at,
+-                expires_at=consent_expiry,
+-            ),
+-        )
+-        with migrated_database.engine.begin() as connection:
+-            connection.exec_driver_sql(
+-                "UPDATE consent_receipts SET commitment_key_id=?,receipt_hmac=?,expires_at=? "
+-                "WHERE id=?",
+-                (key_id, receipt_hmac, utc_storage(consent_expiry), str(enrolled.consent.id)),
+-            )
+-        consent_snapshot = await enrolled.reader.snapshot(
++        _replace_consent_expiry(enrolled, expires_at=consent_expiry)
++        snapshot = await enrolled.reader.snapshot(
+             household_id=enrolled.household_id,
+             model_version=_MODEL_VERSION,
+         )
+-        assert consent_snapshot.expires_at == consent_expiry
++        assert snapshot.expires_at == consent_expiry
++
++        clock.advance(seconds=2)
++        revalidated = await enrolled.reader.revalidate(snapshot)
++        assert revalidated == snapshot
++        assert revalidated.observed_at == snapshot.observed_at
++        assert revalidated.expires_at == consent_expiry
+ 
++        clock.advance(seconds=1)
++        with pytest.raises(
++            EnrolledFaceTemplatesDenied,
++            match="enrolled_face_templates_snapshot_expired",
++        ):
++            await enrolled.reader.revalidate(snapshot)
++
++
++@pytest.mark.asyncio
++async def test_revalidation_uses_original_shorter_template_deadline(
++    migrated_database: MigratedDatabase,
++    clock,
++) -> None:
++    async with _enrolled_child(migrated_database, clock) as enrolled:
+         template_expiry = clock.now() + timedelta(seconds=2)
+         with migrated_database.engine.begin() as connection:
+             connection.exec_driver_sql(
+                 "UPDATE biometric_templates SET expires_at=? WHERE id=?",
+                 (utc_storage(template_expiry), str(enrolled.template_id)),
+             )
+-        template_snapshot = await enrolled.reader.snapshot(
++        snapshot = await enrolled.reader.snapshot(
+             household_id=enrolled.household_id,
+             model_version=_MODEL_VERSION,
+         )
+-        assert template_snapshot.expires_at == template_expiry
++        assert snapshot.expires_at == template_expiry
++
++        clock.advance(seconds=1)
++        revalidated = await enrolled.reader.revalidate(snapshot)
++        assert revalidated == snapshot
++        assert revalidated.observed_at == snapshot.observed_at
++        assert revalidated.expires_at == template_expiry
++
++        clock.advance(seconds=1)
++        with pytest.raises(
++            EnrolledFaceTemplatesDenied,
++            match="enrolled_face_templates_snapshot_expired",
++        ):
++            await enrolled.reader.revalidate(snapshot)
+ 
+ 
+ @pytest.mark.asyncio
+ async def test_oversize_ciphertext_is_denied_without_plaintext_or_writes(
+     migrated_database: MigratedDatabase,
+     clock,
+ ) -> None:
+     async with _enrolled_child(migrated_database, clock) as enrolled:
+         before = _counts(migrated_database)
+         with migrated_database.engine.begin() as connection:
+             connection.exec_driver_sql(
+                 "UPDATE biometric_templates SET ciphertext=? WHERE id=?",
+                 (b"x" * 65_553, str(enrolled.template_id)),
+             )
+         after_seed = _counts(migrated_database)
+         assert after_seed == before
+         with pytest.raises(EnrolledFaceTemplatesDenied, match="data_invalid"):
+             await enrolled.reader.snapshot(
+                 household_id=enrolled.household_id,
+                 model_version=_MODEL_VERSION,
+             )
+         assert _counts(migrated_database) == after_seed
+ 
+ 
+ @pytest.mark.asyncio
+ async def test_builder_is_no_io_same_factory_and_denies_missing_duplicate_or_late_registration(
+     migrated_database: MigratedDatabase,
+     clock,
+ ) -> None:
+     keys = task1_test_identity_keys()
+     factory = build_task1_sqlcipher_uow_factory(migrated_database.engine, clock, keys)
+     container = build_task1_identity_container(factory, clock, keys)
+ 
+     class NoIoClock:
+         def now(self):
+

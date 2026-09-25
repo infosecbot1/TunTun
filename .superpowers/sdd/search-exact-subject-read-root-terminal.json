@@ -1,0 +1,145 @@
+[
+  {
+    "tool": "exec_command",
+    "args": {
+      "cmd": "bounded() {\n  .venv/bin/python -c '\nimport os, signal, subprocess, sys\ndef interrupted(signum, frame):\n    raise KeyboardInterrupt\nsignal.signal(signal.SIGTERM, interrupted)\nchild_env = dict(os.environ, TMPDIR=\"/private/tmp\", PYTHONDONTWRITEBYTECODE=\"1\")\nchild = subprocess.Popen(sys.argv[1:], start_new_session=True, env=child_env)\ntry:\n    result = child.wait(timeout=180)\nexcept BaseException:\n    try:\n        os.killpg(child.pid, signal.SIGKILL)\n    except ProcessLookupError:\n        pass\n    child.wait(timeout=10)\n    raise\nraise SystemExit(result)\n' \"$@\"\n}\nbounded .venv/bin/pytest -p no:cacheprovider -q tests/integration/search/test_production_search_subject_read.py tests/integration/search/test_search_status_answer_path.py::test_genuine_subject_projection_crosses_native_read_boundary tests/integration/test_personalized_conversation_workflow.py::test_guest_and_revoked_personalization_use_current_safe_projection tests/integration/test_personalized_conversation_workflow.py::test_unsafe_identity_decisions_use_guest_without_profile_lookup tests/integration/test_personalized_conversation_workflow.py::test_session_end_clears_language_prior",
+      "workdir": "/Users/smishra9/Applications/funProj/Projec_TunTun/Project_TunTun/.worktrees/live-cloud-production-composition",
+      "max_output_tokens": 5000,
+      "yield_time_ms": 1000
+    },
+    "result": {
+      "chunk_id": "65f61f",
+      "wall_time_seconds": 1.001415375,
+      "session_id": 2638,
+      "original_token_count": 0,
+      "output": ""
+    }
+  },
+  {
+    "tool": "write_stdin",
+    "args": {
+      "session_id": 2638,
+      "chars": "",
+      "yield_time_ms": 1000,
+      "max_output_tokens": 5000
+    },
+    "result": {
+      "chunk_id": "3c3ccc",
+      "wall_time_seconds": 5.00156175,
+      "session_id": 2638,
+      "original_token_count": 4,
+      "output": "............."
+    }
+  },
+  {
+    "tool": "write_stdin",
+    "args": {
+      "session_id": 2638,
+      "chars": "",
+      "yield_time_ms": 1000,
+      "max_output_tokens": 5000
+    },
+    "result": {
+      "chunk_id": "140625",
+      "wall_time_seconds": 0.000010375,
+      "exit_code": 0,
+      "original_token_count": 202,
+      "output": "..............                                              [100%]\n=============================== warnings summary ===============================\n.venv/lib/python3.12/site-packages/langgraph/checkpoint/base/__init__.py:17\n  /Users/smishra9/Applications/funProj/Projec_TunTun/Project_TunTun/.worktrees/live-cloud-production-composition/.venv/lib/python3.12/site-packages/langgraph/checkpoint/base/__init__.py:17: LangChainPendingDeprecationWarning: The default value of `allowed_objects` will change in a future version. Pass an explicit value (e.g., allowed_objects='messages' or allowed_objects='core') to suppress this warning.\n    from langgraph.checkpoint.serde.jsonplus import JsonPlusSerializer\n\n-- Docs: https://docs.pytest.org/en/stable/how-to/capture-warnings.html\n27 passed, 1 warning in 13.23s\n"
+    }
+  },
+  {
+    "tool": "exec_command",
+    "args": {
+      "cmd": "bounded() {\n  .venv/bin/python -c '\nimport os, signal, subprocess, sys\ndef interrupted(signum, frame):\n    raise KeyboardInterrupt\nsignal.signal(signal.SIGTERM, interrupted)\nchild_env = dict(os.environ, TMPDIR=\"/private/tmp\", PYTHONDONTWRITEBYTECODE=\"1\")\nchild = subprocess.Popen(sys.argv[1:], start_new_session=True, env=child_env)\ntry:\n    result = child.wait(timeout=180)\nexcept BaseException:\n    try:\n        os.killpg(child.pid, signal.SIGKILL)\n    except ProcessLookupError:\n        pass\n    child.wait(timeout=10)\n    raise\nraise SystemExit(result)\n' \"$@\"\n}\nbounded .venv/bin/ruff check --no-cache apps/core/src/tuntun_core/bootstrap/container.py tests/integration/search/test_production_search_subject_read.py",
+      "workdir": "/Users/smishra9/Applications/funProj/Projec_TunTun/Project_TunTun/.worktrees/live-cloud-production-composition",
+      "max_output_tokens": 3000,
+      "yield_time_ms": 1000
+    },
+    "result": {
+      "chunk_id": "07fcd7",
+      "wall_time_seconds": 0.361765291,
+      "exit_code": 0,
+      "original_token_count": 5,
+      "output": "All checks passed!\n"
+    }
+  },
+  {
+    "tool": "exec_command",
+    "args": {
+      "cmd": "bounded() {\n  .venv/bin/python -c '\nimport os, signal, subprocess, sys\ndef interrupted(signum, frame):\n    raise KeyboardInterrupt\nsignal.signal(signal.SIGTERM, interrupted)\nchild_env = dict(os.environ, TMPDIR=\"/private/tmp\", PYTHONDONTWRITEBYTECODE=\"1\")\nchild = subprocess.Popen(sys.argv[1:], start_new_session=True, env=child_env)\ntry:\n    result = child.wait(timeout=180)\nexcept BaseException:\n    try:\n        os.killpg(child.pid, signal.SIGKILL)\n    except ProcessLookupError:\n        pass\n    child.wait(timeout=10)\n    raise\nraise SystemExit(result)\n' \"$@\"\n}\nbounded .venv/bin/ruff format --check --no-cache apps/core/src/tuntun_core/bootstrap/container.py tests/integration/search/test_production_search_subject_read.py",
+      "workdir": "/Users/smishra9/Applications/funProj/Projec_TunTun/Project_TunTun/.worktrees/live-cloud-production-composition",
+      "max_output_tokens": 3000,
+      "yield_time_ms": 1000
+    },
+    "result": {
+      "chunk_id": "753004",
+      "wall_time_seconds": 1.00129625,
+      "session_id": 23204,
+      "original_token_count": 7,
+      "output": "2 files already formatted\n"
+    }
+  },
+  {
+    "tool": "write_stdin",
+    "args": {
+      "session_id": 23204,
+      "chars": "",
+      "yield_time_ms": 1000,
+      "max_output_tokens": 3000
+    },
+    "result": {
+      "chunk_id": "2135df",
+      "wall_time_seconds": 0.000009292,
+      "exit_code": 0,
+      "original_token_count": 0,
+      "output": ""
+    }
+  },
+  {
+    "tool": "exec_command",
+    "args": {
+      "cmd": "bounded() {\n  .venv/bin/python -c '\nimport os, signal, subprocess, sys\ndef interrupted(signum, frame):\n    raise KeyboardInterrupt\nsignal.signal(signal.SIGTERM, interrupted)\nchild_env = dict(os.environ, TMPDIR=\"/private/tmp\", PYTHONDONTWRITEBYTECODE=\"1\")\nchild = subprocess.Popen(sys.argv[1:], start_new_session=True, env=child_env)\ntry:\n    result = child.wait(timeout=180)\nexcept BaseException:\n    try:\n        os.killpg(child.pid, signal.SIGKILL)\n    except ProcessLookupError:\n        pass\n    child.wait(timeout=10)\n    raise\nraise SystemExit(result)\n' \"$@\"\n}\nbounded .venv/bin/mypy --strict --no-incremental --cache-dir=/dev/null apps/core/src/tuntun_core/bootstrap/container.py",
+      "workdir": "/Users/smishra9/Applications/funProj/Projec_TunTun/Project_TunTun/.worktrees/live-cloud-production-composition",
+      "yield_time_ms": 1000,
+      "max_output_tokens": 4000
+    },
+    "result": {
+      "chunk_id": "fc23e7",
+      "wall_time_seconds": 1.001142042,
+      "session_id": 57515,
+      "original_token_count": 0,
+      "output": ""
+    }
+  },
+  {
+    "tool": "write_stdin",
+    "args": {
+      "session_id": 57515,
+      "chars": "",
+      "yield_time_ms": 1000,
+      "max_output_tokens": 4000
+    },
+    "result": {
+      "chunk_id": "b24390",
+      "wall_time_seconds": 0.000010166,
+      "exit_code": 0,
+      "original_token_count": 29,
+      "output": "pyproject.toml: note: unused section(s): module = ['LocalAuthentication']\nSuccess: no issues found in 1 source file\n"
+    }
+  },
+  {
+    "tool": "exec_command",
+    "args": {
+      "cmd": "shasum -a 256 apps/core/src/tuntun_core/bootstrap/container.py tests/integration/search/test_production_search_subject_read.py\nsed '/^    async def _subject_authority(/,/^    async def _cloud_reasoning_consent_receipts(/d' apps/core/src/tuntun_core/bootstrap/container.py | shasum -a 256",
+      "workdir": "/Users/smishra9/Applications/funProj/Projec_TunTun/Project_TunTun/.worktrees/live-cloud-production-composition",
+      "max_output_tokens": 1500
+    },
+    "result": {
+      "chunk_id": "a6a355",
+      "wall_time_seconds": 0.417164416,
+      "exit_code": 0,
+      "original_token_count": 79,
+      "output": "bd65faabfd26b52d0795c58915a4ff6ac8a5eb5253b15c58286f605f4415390a  apps/core/src/tuntun_core/bootstrap/container.py\n18b877384faf8bafe6d4e94bd9e4df5791533eafe43b941551668934182ec72b  tests/integration/search/test_production_search_subject_read.py\n8450bb1891741d6aee3e175d8e9ac978e3477287b93fe315dd6330820f1cfc48  -\n"
+    }
+  }
+]

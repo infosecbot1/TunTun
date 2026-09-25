@@ -1,0 +1,228 @@
+--- /private/tmp/tuntun-child-consent-before.N0HFvI/test_family_consent_release_runtime-v1.py	2026-09-20 06:59:05
++++ tests/integration/storage/test_family_consent_release_runtime.py	2026-09-20 07:01:08
+@@ -9,24 +9,28 @@
+ from datetime import datetime, timedelta
+ from pathlib import Path
+ from uuid import UUID, uuid4
+ 
+ import pytest
+ from tuntun_core.bootstrap.container import (
+     build_task1_identity_container,
+     build_task1_sqlcipher_uow_factory,
+ )
+ from tuntun_core.domain.profile import ConsentPurpose, ConsentReceipt
+-from tuntun_core.services.identity.consent import _subject_consent_receipt_fields
++from tuntun_core.services.identity.consent import (
++    ConsentDenied,
++    _subject_consent_receipt_fields,
++)
+ from tuntun_core.services.identity.runtime import HmacReceiptSigner
+ from tuntun_core.services.storage_time import utc_storage
+ 
++from scripts import release_ceremony_composition
+ from scripts.evidence import Clock, canonical
+ from scripts.release_ceremony_composition import (
+     _PersistedFamilyConsentReceiptVerifier,
+     load_release_ceremony_composition,
+ )
+ from tests.acceptance.test_soak_thresholds import (
+     _production_composition_config_for_keys,
+     _registry_for_keys,
+ )
+ from tests.identity_support import task1_test_identity_keys
+@@ -40,20 +44,45 @@
+ 
+ 
+ @dataclass(frozen=True, slots=True)
+ class _GrantedTrials:
+     first: ConsentReceipt
+     second: ConsentReceipt
+     first_other_actor_id: UUID
+     second_other_actor_id: UUID
+ 
+ 
++class _FixedVerificationClock:
++    def __init__(self, now: datetime) -> None:
++        self._now = now
++
++    def now(self) -> datetime:
++        return self._now
++
++
++@pytest.fixture(autouse=True)
++def _fixed_production_verification_time(
++    monkeypatch: pytest.MonkeyPatch,
++    clock: Clock,
++) -> datetime:
++    writer_time = clock.now()
++    assert writer_time.tzinfo is not None
++    verification_time = writer_time + timedelta(minutes=1)
++    fixed_clock = _FixedVerificationClock(verification_time)
++    monkeypatch.setattr(
++        release_ceremony_composition,
++        "_SystemUtcClock",
++        lambda: fixed_clock,
++    )
++    return verification_time
++
++
+ def _production_consent_config(
+     tmp_path: Path,
+     database: MigratedDatabase,
+ ) -> Path:
+     registry_path = _registry_for_keys(tmp_path, {})
+     config_path = _production_composition_config_for_keys(
+         tmp_path,
+         {},
+         registry_path=registry_path,
+     )
+@@ -147,20 +176,46 @@
+                 household_id=receipt.household_id,
+                 guardian_id=receipt.actor_id,
+                 child_id=receipt.subject_id,
+                 current=receipt,
+             )
+             await service.revoke(command, _runtime_auth(command, clock.now()))
+     finally:
+         await factory.aclose()
+ 
+ 
++async def _assert_expiry_boundary_with_real_service(
++    database: MigratedDatabase,
++    clock: Clock,
++    receipt: ConsentReceipt,
++    verification_time: datetime,
++) -> None:
++    keys = task1_test_identity_keys()
++    factory = build_task1_sqlcipher_uow_factory(database.engine, clock, keys)
++    service = build_task1_identity_container(factory, clock, keys).identity_services.consents
++    try:
++        current_at_stage_start = await service.require_current(
++            receipt.subject_id,
++            receipt.purpose,
++            receipt.created_at,
++        )
++        assert current_at_stage_start.id == receipt.id
++        with pytest.raises(ConsentDenied, match="current_consent_required"):
++            await service.require_current(
++                receipt.subject_id,
++                receipt.purpose,
++                verification_time,
++            )
++    finally:
++        await factory.aclose()
++
++
+ def _resign_receipt(
+     receipt: ConsentReceipt,
+     *,
+     policy_version: str,
+     expires_at: datetime | None,
+ ) -> tuple[str, bytes]:
+     keys = task1_test_identity_keys()
+     return HmacReceiptSigner(
+         keys.receipt.root_key,
+         key_id=keys.receipt.key_id,
+@@ -195,27 +250,30 @@
+         receipt.guardian_id,
+         ConsentPurpose.PRIVATE_BETA_CHILD_TRIAL.value,
+         receipt.created_at,
+     )
+ 
+ 
+ def test_production_family_consent_verifier_reuses_one_real_sqlcipher_runtime(
+     tmp_path: Path,
+     migrated_database: MigratedDatabase,
+     clock: Clock,
++    _fixed_production_verification_time: datetime,
+ ) -> None:
+     with asyncio.Runner() as writer:
+         granted = writer.run(_grant_trial_receipts(migrated_database, clock))
+     composition = load_release_ceremony_composition(
+         _production_consent_config(tmp_path, migrated_database)
+     )
+     verifier = composition.family_consent_receipt_verifier()
++    assert verifier._clock.now() == _fixed_production_verification_time
++    assert _fixed_production_verification_time > granted.second.created_at
+     try:
+         for _verification_pass in range(2):
+             for receipt in (granted.first, granted.second):
+                 _verify(verifier, receipt)
+     finally:
+         composition.close()
+ 
+ 
+ @pytest.mark.parametrize(
+     "mutation",
+@@ -228,20 +286,21 @@
+         "expiry",
+         "policy",
+         "hmac",
+     ),
+ )
+ def test_production_verifier_rereads_sql_after_success_and_denies_stale_authority(
+     tmp_path: Path,
+     migrated_database: MigratedDatabase,
+     clock: Clock,
+     mutation: str,
++    _fixed_production_verification_time: datetime,
+ ) -> None:
+     with asyncio.Runner() as writer:
+         granted = writer.run(_grant_trial_receipts(migrated_database, clock))
+     receipt = granted.first
+     composition = load_release_ceremony_composition(
+         _production_consent_config(tmp_path, migrated_database)
+     )
+     verifier = composition.family_consent_receipt_verifier()
+     runtime = composition._runtimes[-1]
+     try:
+@@ -270,37 +329,49 @@
+                 )
+         elif mutation in {"expiry", "policy"}:
+             policy_version = (
+                 "obsolete-policy-v0" if mutation == "policy" else receipt.policy_version
+             )
+             expires_at = (
+                 receipt.created_at + timedelta(seconds=1)
+                 if mutation == "expiry"
+                 else receipt.expires_at
+             )
++            if mutation == "expiry":
++                assert receipt.created_at < expires_at < _fixed_production_verification_time
+             key_id, receipt_hmac = _resign_receipt(
+                 receipt,
+                 policy_version=policy_version,
+                 expires_at=expires_at,
+             )
+             with migrated_database.engine.begin() as connection:
+                 connection.exec_driver_sql(
+                     "UPDATE consent_receipts SET policy_version=?,expires_at=?,"
+                     "commitment_key_id=?,receipt_hmac=? WHERE id=?",
+                     (
+                         policy_version,
+                         None if expires_at is None else utc_storage(expires_at),
+                         key_id,
+                         receipt_hmac,
+                         str(receipt.id),
+                     ),
+                 )
++            if mutation == "expiry":
++                with asyncio.Runner() as boundary_reader:
++                    boundary_reader.run(
++                        _assert_expiry_boundary_with_real_service(
++                            migrated_database,
++                            clock,
++                            receipt,
++                            _fixed_production_verification_time,
++                        )
++                    )
+         elif mutation == "hmac":
+             with migrated_database.engine.begin() as connection:
+                 connection.exec_driver_sql(
+                     "UPDATE consent_receipts SET receipt_hmac=? WHERE id=?",
+                     (b"x" * 32, str(receipt.id)),
+                 )
+ 
+         with pytest.raises(PermissionError, match="family consent receipt rejected"):
+             _verify(
+                 verifier,

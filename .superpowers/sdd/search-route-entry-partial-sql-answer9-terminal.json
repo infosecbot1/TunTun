@@ -1,0 +1,39 @@
+{
+  "group": "Answer9",
+  "command": "tuntun_entry_partial_sql_answer9=$(mktemp -d /private/tmp/tuntun-entry-partial-sql-answer9.XXXXXX) && PYTHONDONTWRITEBYTECODE=1 .venv/bin/python -c '\nimport os, signal, subprocess, sys\ndisk = os.statvfs(\".\")\nif disk.f_bavail * disk.f_frsize < 512 * 1024 * 1024:\n    raise SystemExit(\"insufficient scratch space: test not launched\")\ndef interrupted(signum, frame):\n    raise KeyboardInterrupt\nsignal.signal(signal.SIGTERM, interrupted)\nchild_env = dict(os.environ, TMPDIR=\"/private/tmp\", PYTHONDONTWRITEBYTECODE=\"1\")\nchild = subprocess.Popen(sys.argv[1:], start_new_session=True, env=child_env)\ntry:\n    result = child.wait(timeout=180)\nexcept BaseException:\n    try:\n        os.killpg(child.pid, signal.SIGKILL)\n    except ProcessLookupError:\n        pass\n    child.wait(timeout=10)\n    raise\nraise SystemExit(result)\n'  .venv/bin/python -B -m pytest -q --tb=short -p no:cacheprovider --basetemp=\"$tuntun_entry_partial_sql_answer9\" 'tests/integration/search/test_search_status_answer_path.py'",
+  "nodes": [
+    "tests/integration/search/test_search_status_answer_path.py::test_genuine_policy_review_crosses_native_read_boundary",
+    "tests/integration/search/test_search_status_answer_path.py::test_genuine_subject_projection_crosses_native_read_boundary",
+    "tests/integration/search/test_search_status_answer_path.py::test_actual_dispatch_requires_acknowledged_first_pass",
+    "tests/integration/search/test_search_status_answer_path.py::test_all_actual_two_pass_branches_forward_owned_receipt[answer]",
+    "tests/integration/search/test_search_status_answer_path.py::test_all_actual_two_pass_branches_forward_owned_receipt[no_sources]",
+    "tests/integration/search/test_search_status_answer_path.py::test_all_actual_two_pass_branches_forward_owned_receipt[bad_citation]",
+    "tests/integration/search/test_search_status_answer_path.py::test_actual_source_validation_requires_settled_committed_ack",
+    "tests/integration/search/test_search_status_answer_path.py::test_close_after_validation_commit_prevents_first_resolution",
+    "tests/integration/search/test_search_status_answer_path.py::test_close_during_rejected_source_prevents_next_resolution"
+  ],
+  "manifest": "dd7d6c7fb3e8b0aa3473df76e54dd8a538baaec9ce9ded35f4248aa1297c64e0",
+  "raw": [
+    {
+      "chunk_id": "d0643f",
+      "wall_time_seconds": 1.002002792,
+      "session_id": 4396,
+      "original_token_count": 0,
+      "output": ""
+    },
+    {
+      "chunk_id": "0d2ff6",
+      "wall_time_seconds": 5.00167325,
+      "session_id": 4396,
+      "original_token_count": 2,
+      "output": "....."
+    },
+    {
+      "chunk_id": "f95802",
+      "wall_time_seconds": 0.000014292,
+      "exit_code": 0,
+      "original_token_count": 204,
+      "output": "....                                                                [100%]\n=============================== warnings summary ===============================\n.venv/lib/python3.12/site-packages/langgraph/checkpoint/base/__init__.py:17\n  /Users/smishra9/Applications/funProj/Projec_TunTun/Project_TunTun/.worktrees/live-cloud-production-composition/.venv/lib/python3.12/site-packages/langgraph/checkpoint/base/__init__.py:17: LangChainPendingDeprecationWarning: The default value of `allowed_objects` will change in a future version. Pass an explicit value (e.g., allowed_objects='messages' or allowed_objects='core') to suppress this warning.\n    from langgraph.checkpoint.serde.jsonplus import JsonPlusSerializer\n\n-- Docs: https://docs.pytest.org/en/stable/how-to/capture-warnings.html\n9 passed, 1 warning in 57.32s\n"
+    }
+  ]
+}

@@ -1,0 +1,203 @@
+--- /private/tmp/tuntun-direct-passkey.qeTH2J/reader-original.py	2026-09-25 03:59:18
++++ tests/integration/storage/test_owner_read_runtime.py	2026-09-25 04:01:42
+@@ -11,15 +11,11 @@
+ import pytest
+ import sqlalchemy as sa
+ from cryptography.hazmat.primitives.asymmetric import ec
+-from tuntun_core.adapters.sqlcipher.async_unit_of_work import (
+-    AsyncUnitOfWork,
+-    AsyncUnitOfWorkFactory,
+-)
++from tuntun_core.adapters.sqlcipher.async_unit_of_work import AsyncUnitOfWork
+ from tuntun_core.adapters.sqlcipher.cloud_activation_evidence import (
+     SqlCloudActivationEvidenceStore,
+ )
+ from tuntun_core.adapters.sqlcipher.data_lifecycle import SqlManagedBackupCatalog
+-from tuntun_core.adapters.sqlcipher.owner_auth_repositories import owner_auth_repository_facades
+ from tuntun_core.adapters.sqlcipher.owner_overview_views import SqlOwnerOverviewReader
+ from tuntun_core.adapters.sqlcipher.owner_search_views import SqlOwnerSearchReader
+ from tuntun_core.adapters.sqlcipher.profile_crypto import ProfileCrypto
+@@ -47,10 +43,12 @@
+ from tuntun_core.services.providers.review import RuntimeProviderIdentity
+ from tuntun_core.services.storage_time import utc_storage
+ 
++from tests import owner_lockout_support as lockout_support
+ from tests.integration.storage import test_production_owner_passkeys as passkey_support
+ from tests.owner_privacy_read_support import disabled_owner_privacy_read_bundles
+ from tests.unit.api.test_owner_reachy_access_sources import sources as _reachy_access_sources
+ 
++pytest_plugins = ("tests.owner_lockout_support",)
+ pytestmark = pytest.mark.asyncio
+ 
+ 
+@@ -135,82 +133,101 @@
+     assert projection_calls == []
+ 
+ 
+-async def test_direct_passkey_read_returns_current_credential_metadata(
+-    migrated_database: Any,
+-) -> None:
++def _accepted_direct_passkey_context(case: Any) -> OwnerRequestContext:
++    from tests.fixtures.owner_lockout_custody import require_owner_observation
++
++    assert case.phase == "guest_identity_base"
++    assert case.identity.uow_factory is case.factory
++    assert case.identity.identity_services is case.services
++    assert case.custody["factory"] is case.factory
++    assert case.custody["originals"] == []
++    case.services.authentication.require_uow_factory(case.factory)
++    require_owner_observation(case.custody)
++    # The accepted empty phase starts at this exact original seed timestamp.
++    # Preserve it rather than replacing the clock or shifting the principal.
++    assert case.clock.now() == passkey_support._NOW
+     private_key = ec.generate_private_key(ec.SECP256R1())
++    engine = case.custody["engine"]
+     household_id, subject_id = passkey_support._seed_owner_and_passkey(
+-        migrated_database.engine,
++        engine,
+         private_key,
++        custody=case.custody,
+     )
+     principal = passkey_support._principal(household_id, subject_id)
+     context = OwnerRequestContext(principal=principal)
+-    passkey_support._seed_admin_session(migrated_database.engine, principal)
+-    passkey_support._seed_webauthn_session_authority(migrated_database.engine, principal)
+-    factory = AsyncUnitOfWorkFactory(
+-        migrated_database.engine,
+-        owner_auth_repository_facades(),
++    # These remain explicit synthetic persisted session inputs, not WebAuthn
++    # issuance, recovery qualification or a freshly issued action grant.
++    passkey_support._seed_admin_session(engine, principal, custody=case.custody)
++    passkey_support._seed_webauthn_session_authority(
++        engine, principal, custody=case.custody
+     )
+-    service = passkey_support._owner_service(factory, None)
+-    try:
++    assert case.custody["originals"] == []
++    require_owner_observation(case.custody)
++    return context
++
++
++@pytest.mark.parametrize("lockout_case", ["guest_identity_base"], indirect=True)
++async def test_direct_passkey_read_returns_current_credential_metadata(
++    lockout_case: Any,
++) -> None:
++    case = lockout_case
++    context = _accepted_direct_passkey_context(case)
++
++    async def exercise() -> None:
++        service = passkey_support._owner_service(case.factory, None, case.clock)
++        service.require_uow_factory(case.factory)
+         result = await service.passkeys(context)
+ 
+         assert type(result) is PasskeyListView
+         assert len(result.passkeys) == 1
+         assert result.passkeys[0].credential_id == passkey_support._uuid(9403)
+-    finally:
+-        await factory.aclose()
+ 
++    await lockout_support._canonical_await(case.factory, exercise())
+ 
++
++@pytest.mark.parametrize("lockout_case", ["guest_identity_base"], indirect=True)
+ @pytest.mark.parametrize("authority_change", ("changed", "revoked", "owner_epoch", "expired"))
+ async def test_direct_passkey_read_rejects_changed_revoked_or_expired_authority(
+-    migrated_database: Any,
++    lockout_case: Any,
+     authority_change: str,
+ ) -> None:
+-    private_key = ec.generate_private_key(ec.SECP256R1())
+-    household_id, subject_id = passkey_support._seed_owner_and_passkey(
+-        migrated_database.engine,
+-        private_key,
+-    )
+-    principal = passkey_support._principal(household_id, subject_id)
+-    context = OwnerRequestContext(principal=principal)
+-    passkey_support._seed_admin_session(migrated_database.engine, principal)
+-    passkey_support._seed_webauthn_session_authority(migrated_database.engine, principal)
+-    statements = {
+-        "changed": (
+-            "UPDATE webauthn_credentials SET credential_version=2 WHERE id=?",
+-            (str(passkey_support._uuid(9403)),),
+-        ),
+-        "revoked": (
+-            "UPDATE webauthn_credentials SET revoked_at=? WHERE id=?",
+-            (utc_storage(passkey_support._NOW), str(passkey_support._uuid(9403))),
+-        ),
+-        "owner_epoch": (
+-            "UPDATE current_owner_authority SET owner_generation=2 WHERE household_id=?",
+-            (str(principal.household_id),),
+-        ),
+-    }
+-    if authority_change in statements:
+-        with migrated_database.engine.begin() as connection:
++    case = lockout_case
++    context = _accepted_direct_passkey_context(case)
++    principal = context.principal
++
++    async def exercise() -> None:
++        statements = {
++            "changed": (
++                "UPDATE webauthn_credentials SET credential_version=2 WHERE id=?",
++                (str(passkey_support._uuid(9403)),),
++            ),
++            "revoked": (
++                "UPDATE webauthn_credentials SET revoked_at=? WHERE id=?",
++                (utc_storage(passkey_support._NOW), str(passkey_support._uuid(9403))),
++            ),
++            "owner_epoch": (
++                "UPDATE current_owner_authority SET owner_generation=2 WHERE household_id=?",
++                (str(principal.household_id),),
++            ),
++        }
++        if authority_change in statements:
+             statement, parameters = statements[authority_change]
+-            connection.exec_driver_sql(statement, parameters)
+-    factory = AsyncUnitOfWorkFactory(
+-        migrated_database.engine,
+-        owner_auth_repository_facades(),
+-    )
+-    clock = (
+-        passkey_support._MutableClock(principal.absolute_expires_at)
+-        if authority_change == "expired"
+-        else None
+-    )
+-    service = passkey_support._owner_service(factory, None, clock)
+-    try:
++
++            def mutate(connection: Any) -> None:
++                connection.exec_driver_sql(statement, parameters)
++
++            await lockout_support._canonical_sql(case.factory, mutate, commit=True)
++        if authority_change == "expired":
++            case.clock.advance(principal.absolute_expires_at - case.clock.now())
++            assert case.clock.now() == principal.absolute_expires_at
++        service = passkey_support._owner_service(case.factory, None, case.clock)
++        service.require_uow_factory(case.factory)
+         with pytest.raises(PermissionError):
+             await service.passkeys(context)
+-    finally:
+-        await factory.aclose()
+ 
++    await lockout_support._canonical_await(case.factory, exercise())
+ 
++
+ async def test_owner_mutation_runtime_exposes_real_reads_and_http_routes(
+     migrated_database: Any,
+ ) -> None:
+--- /private/tmp/tuntun-direct-passkey.qeTH2J/passkey-original.py	2026-09-25 03:59:23
++++ tests/integration/storage/test_production_owner_passkeys.py	2026-09-25 04:02:12
+@@ -535,8 +535,12 @@
+ def _seed_webauthn_session_authority(
+     engine: sa.Engine,
+     principal: AdminSessionPrincipal,
++    *,
++    custody=None,
+ ) -> None:
+-    with engine.begin() as connection:
++    with (
++        engine.begin() if custody is None else owner_sync_connection(custody, commit=True)
++    ) as connection:
+         connection.exec_driver_sql(
+             "INSERT INTO webauthn_session_authorities "
+             "(admin_session_id,credential_id,credential_version,created_at) VALUES (?,?,1,?)",

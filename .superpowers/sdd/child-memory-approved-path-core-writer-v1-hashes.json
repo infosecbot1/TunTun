@@ -1,0 +1,118 @@
+[
+  {
+    "path": "packages/contracts/src/tuntun_contracts/actions.py",
+    "sha256": "faca601cee327fe0d8505d52d232008133f94f7b1f6db9ac27257a112c6c474e"
+  },
+  {
+    "path": "packages/contracts/src/tuntun_contracts/__init__.py",
+    "sha256": "b7a6884dc1f680df68269fef589e3496fc17d412c8810f215c8d7fb540e7fe38"
+  },
+  {
+    "path": "apps/core/src/tuntun_core/services/memory/child_authority.py",
+    "sha256": "3697c964cd2ec0d0b6ada21833b21abbaef851b412fa422a188d8fee68d0de09"
+  },
+  {
+    "path": "apps/core/src/tuntun_core/services/actions/parameter_binding.py",
+    "sha256": "04c4ea6ba72b7a43804622250b1879693ff11722cc7bdf716ae27b451b2201b6"
+  },
+  {
+    "path": "apps/core/src/tuntun_core/services/actions/providers/memory.py",
+    "sha256": "c554f17c1b449b61d7e830230dc9b5971faf2806f8422524ea0af6157abe4500"
+  },
+  {
+    "path": "apps/core/src/tuntun_core/adapters/sqlcipher/child_memory_decisions.py",
+    "sha256": "d185f754a15c66800a622c05848ad4bd1bbf3bcbfd80300abbb6493dc454dee8"
+  },
+  {
+    "path": "apps/core/src/tuntun_core/adapters/sqlcipher/local_memory.py",
+    "sha256": "819aec7d33893bf4c6d2e82709f28a9e2eeaadd40e15c4c5837d22b90de2b39f"
+  },
+  {
+    "path": "apps/core/src/tuntun_core/adapters/sqlcipher/memory_repository.py",
+    "sha256": "f21ba7b5a8fbae7c11ee89aa6ad7a71637c7ed35af98124a4c4665647092ff3c"
+  },
+  {
+    "path": "apps/core/src/tuntun_core/bootstrap/action_memory.py",
+    "sha256": "c7261175330859ee54321e3d114b6edc5f606f2628b309c7ad78a18d3371126e"
+  },
+  {
+    "path": "tests/integration/memory/test_child_memory_decisions.py",
+    "sha256": "c2043568f2d769236538893af33600bc3c8f2b85eb4574373af71123f10f090a"
+  },
+  {
+    "path": "tests/unit/memory/test_child_authority.py",
+    "sha256": "5ae38fe91fd32cdfd3dae9c9a42a5f70a87ef3071a08e0b8f61dffe820544671"
+  },
+  {
+    "path": "tests/contract/test_v1_fixtures.py",
+    "sha256": "69ce9fbeb4d76b46045f54b1a7566d73b961a593ff1eca23911a7c34d5339074"
+  },
+  {
+    "path": "scripts/contract_fixture_builders.py",
+    "sha256": "b2e2f0b76bdee7118bb9ed15fbaa9a530dfb76e76cca0a760c6e209119cb899b"
+  },
+  {
+    "path": "packages/contracts/schema/v1/contracts.schema.json",
+    "sha256": "2569223059a2711dd92429e98c7cc4afe852c0ce9f66d97ad2c8ea56a8b14dec"
+  },
+  {
+    "path": "packages/contracts/fixtures/v1/actions.json",
+    "sha256": "5959ce6b6d4fcbb15bebf4f2875027e8f17754a7df742fa0c1b898462f97d35c"
+  },
+  {
+    "path": "packages/contracts/fixtures/v1/audit.json",
+    "sha256": "be66d5431b2955fcad6b6d24d8e8ef162f9c095c337558785a8c5acd97011a9c"
+  },
+  {
+    "path": "packages/contracts/fixtures/v1/budget.json",
+    "sha256": "b22dd87a1480f0de1e1093d9ce2f3b293c5b56a43962a0e705b272f2eccc1dac"
+  },
+  {
+    "path": "packages/contracts/fixtures/v1/events.json",
+    "sha256": "dc6b4a1be3e3181c4843504b595db946cda912ac404dcbd2d5fe8d227e5d6e24"
+  },
+  {
+    "path": "packages/contracts/fixtures/v1/identity.json",
+    "sha256": "5b50cef2c95ac97af3bcbe4eec21e3a634b2b590337ca3ce0b5c510cd203e25d"
+  },
+  {
+    "path": "packages/contracts/fixtures/v1/memory.json",
+    "sha256": "bb424a02796bb22892cf3fc13ee81e9bef272bc2fd4dfc64ce69848424917e4a"
+  },
+  {
+    "path": "packages/contracts/fixtures/v1/policy.json",
+    "sha256": "683b2ff32afe1e4c133b32b1e42157ffc9c9324d312988b48c32540e4de4cd14"
+  },
+  {
+    "path": "packages/contracts/fixtures/v1/privacy.json",
+    "sha256": "d34da1cc8effd9b8c1c3ee847c32f4bdd9c708de43e106ee36210c2bfbcf5e83"
+  },
+  {
+    "path": "packages/contracts/fixtures/v1/provider.json",
+    "sha256": "4364cc73da2f39c3c6ce94bdd831d35dd6901e81ec3182971f87fe67536d0822"
+  },
+  {
+    "path": "packages/contracts/fixtures/v1/reachy.json",
+    "sha256": "934509bd341afb0f28106dd6b6ca4427bec70559dea173c6687f0f1efd928799"
+  },
+  {
+    "path": "packages/contracts/fixtures/v1/release_preflight.json",
+    "sha256": "23918ca0875738b2ea87116aaa672234292de105eb7dc5dd34af29964a578d79"
+  },
+  {
+    "path": "packages/contracts/fixtures/v1/search.json",
+    "sha256": "96a11eba022708cc4a4a3cb9881b0d2a44137d0c78d8a8b78c2e0cdfd23e9721"
+  },
+  {
+    "path": "packages/contracts/fixtures/v1/speech.json",
+    "sha256": "85c2405177c25e67646f0f15b5807e6f2bb6a4de0fd8df2a7fdda6e05362da67"
+  },
+  {
+    "path": "packages/contracts/openapi/admin-v1.yaml",
+    "sha256": "5ab807e5c9cb74ddbe6e5bb40fd7162756b0281544e4a07005b8c3436c9ae0b0"
+  },
+  {
+    "path": "apps/admin/src/api/generated/admin-v1.ts",
+    "sha256": "2a3a88f5ecac9a7bf8517a5b01ae34e6f56a05e25cfcd80cf8e0eae1c7931e73"
+  }
+]

@@ -1,0 +1,18 @@
+[
+  {
+    "path": "apps/core/src/tuntun_core/services/audit/privacy_receipts.py",
+    "sha256": "09bae273e4ee7ddb118b7d07fb71c33bf6e438396c53bd94e0d7f47d3d4831c2"
+  },
+  {
+    "path": "apps/core/src/tuntun_core/services/audit/retention_view.py",
+    "sha256": "bb9f4f4a86d912f262952c77842a8c0be44267b3b8c156aeab15316d1d474215"
+  },
+  {
+    "path": "tests/unit/audit/test_privacy_receipts.py",
+    "sha256": "fc7d630ee68c23be17848b8353da452bb99f045324db3530fa2b8f5b29a34a0f"
+  },
+  {
+    "path": "tests/integration/test_usage_view.py",
+    "sha256": "a0f1b6813a234df61f3344a5785ed7a63d56b9d5f6b7f334aa69ec06ddc0f7d2"
+  }
+]

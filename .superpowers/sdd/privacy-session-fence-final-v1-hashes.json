@@ -1,0 +1,38 @@
+[
+  {
+    "path": "apps/core/src/tuntun_core/services/sessions/turn_coordinator.py",
+    "sha256": "9e3e6f0b3b48165df2a1fec3d5d48f461a54177abfec157f619b93d901212d90"
+  },
+  {
+    "path": "apps/core/src/tuntun_core/services/sessions/manager.py",
+    "sha256": "aed5b82815f3b468fac86bfc64c9fafb326d2acfb26a08ae31d09e78e3c66c46"
+  },
+  {
+    "path": "apps/core/src/tuntun_core/bootstrap/container.py",
+    "sha256": "48f0ab9fcd4be12742e6cb0d6e5834a5b87c87d726ed0bf591c14275a44a49d8"
+  },
+  {
+    "path": "tests/integration/test_native_session_admission.py",
+    "sha256": "ba1fa59bf809ecd842bb52a799e124122690ee1e93b06ae82244e30eab7a35d9"
+  },
+  {
+    "path": "tests/integration/test_native_session_admission_queue.py",
+    "sha256": "d8835d80af2d9902c9b5c9bc7612ecbdd9357ab9ad39c390dec7d624e4f1b772"
+  },
+  {
+    "path": "tests/integration/identity/test_production_container_wiring.py",
+    "sha256": "177e3e86b818ac43ea5e748dc2453caf11c7b519cb20ad1dd910a47af1c193be"
+  },
+  {
+    "path": "tests/integration/test_live_voice_sql_sessions.py",
+    "sha256": "4a7f471faf8a81308be3b6a5f0fa8c9abe83b37cc3488487067e38cfac2df530"
+  },
+  {
+    "path": "docs/superpowers/specs/2026-09-21-native-session-admission-design.md",
+    "sha256": "ab329e6fcc4c9f98620379fba134c84a1f1ad535e8d9a36a85dbd826c6995abd"
+  },
+  {
+    "path": "docs/superpowers/plans/2026-09-21-native-session-admission.md",
+    "sha256": "4eeb1bc6662defa3dd5bcc9495439a8ad7e93d1579fd35efab114520e3f83cf0"
+  }
+]

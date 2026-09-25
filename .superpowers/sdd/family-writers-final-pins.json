@@ -1,0 +1,24 @@
+{
+  "date": "2026-09-25",
+  "files": {
+    "apps/core/src/tuntun_core/services/identity/profiles.py": "7c41f821d82a8b73fb032e5fb21c2f74921350ad35d85ff0cc57df01289e230f",
+    "apps/core/src/tuntun_core/services/identity/enrollment.py": "1b61e847fb5224ea465281bdf7842b6f79ed14cae5e9051d8b38d2aa38926104",
+    "apps/core/src/tuntun_core/bootstrap/container.py": "820dd62834bb628d76ebec809a959cc70f97622a7a79c9ab26e0cfcf302d0752",
+    "apps/core/src/tuntun_core/bootstrap/action_memory.py": "a6f970b3e09f1b513ca7904a511f683450c1ab7717ccdfc35a5715b392bce81d",
+    "tests/identity_support.py": "be6b4a213ec350f1eda145967cbdc8630b51a4718dcba155dd5bbbd655bc1067",
+    "tests/e2e/test_privacy_interrupt.py": "62b1d40a2820f2ec874a1ac6cd692bc61908c3f728451466c520aa87d211923c",
+    "tests/owner_lockout_support.py": "48079c4d75bd680271a8b5c29ba793005f95e0c5591a8248a9f1303371d42dd4",
+    "tests/unit/identity/test_family_guard_required.py": "f276cef24a129007212edaebe7d4e2888c04c81b5c2349ca15e44d54ef6a7557",
+    "tests/integration/storage/test_owner_lockout_family_composition.py": "e84c0478e68963caa15cac9aee89b2dc268eb143d1949403e9475aa81739aa3f",
+    "tests/integration/storage/test_owner_lockout_family_builder.py": "ec8d30f180eb7e3afd21691dcf8ee9a9a8f65eee5f9b70ee620ddb7e4c0621eb",
+    "tests/integration/storage/test_owner_lockout_dpop.py": "9380f82e37c4dd8deaa807258afbd47f6aedaaaa8e66763408b1c8f855ca84d9",
+    "tests/fixtures/owner_lockout_family.py": "45577301289682653239a2ffb2aa8c3c938420ad6f66bc2c39546488309b4a14",
+    "tests/integration/storage/test_owner_lockout_family_profile.py": "26b464d73680901a25ef3d6dd62860991ec17222e892e49448b27fee31d060b5",
+    "tests/integration/storage/test_owner_lockout_family_enrollment.py": "05a73d38f0f0842ceab0be5210da0a1e2fc945bf95eb1540900a224db2b9cad9",
+    "tests/integration/storage/test_owner_lockout_family_writer_boundaries.py": "12b200eed16518ba64507de679aec432f7abce56e89c3b9c3ffcbd0567195709",
+    "tests/integration/identity/test_local_authentication.py": "973e24af0ad6d01081980daf9a13c33abe61f2eba36001c506af35dc6ff74ded",
+    "tests/security/test_recovery.py": "2af2d8305a9b4c2577f90c65769db5c9912d55ad289aba88dbbb25d0bce21ece",
+    "tests/integration/actions/test_action_repository.py": "9748322de0ddfdf49574c33f11e962fc98482adea39ceb85e23ac4d695dacb52",
+    "tests/unit/auth/test_local_authentication_composition.py": "0bf8578efa425bc963483b8c3cfa4270da84afb6799c6b94e95f01cfd8777080"
+  }
+}

@@ -1,0 +1,10 @@
+{
+  "command": "PYTHONDONTWRITEBYTECODE=1 .venv/bin/python -B '/private/tmp/tuntun-event-storage-final.cAuKKW/verify-observers.py' && .venv/bin/ruff check tests/integration/storage/test_owner_approval_event_storage.py && .venv/bin/ruff format --check tests/integration/storage/test_owner_approval_event_storage.py",
+  "terminal": {
+    "chunk_id": "a796a9",
+    "wall_time_seconds": 0.271764,
+    "exit_code": 0,
+    "original_token_count": 45,
+    "output": "PASS:2 exact normalized original bodies/matrices;12asserts;2originals;exact2proposal blocks;24other tests/all helpers/imports unchanged\nAll checks passed!\n1 file already formatted\n"
+  }
+}

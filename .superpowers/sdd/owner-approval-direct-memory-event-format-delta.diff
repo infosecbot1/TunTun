@@ -1,0 +1,56 @@
+diff --git a/.superpowers/sdd/owner-approval-direct-memory-event-reviewed-test-sql-memory-before-format.py b/tests/integration/memory/test_sql_memory.py
+index bac3d8c..9f32f62 100644
+--- a/.superpowers/sdd/owner-approval-direct-memory-event-reviewed-test-sql-memory-before-format.py
++++ b/tests/integration/memory/test_sql_memory.py
+@@ -1476,49 +1476,45 @@ async def test_memory_proposal_service_applies_replace_and_delete_decisions_atom
+             connection.exec_driver_sql(
+                 "UPDATE memory_records SET deleted_at=?,deleted_by_subject_id=?,"
+                 "deleted_proposal_id=?,updated_at=? WHERE memory_id=?",
+                 (
+                     utc_storage(NOW),
+                     str(SUBJECT_ID),
+                     str(uuid4()),
+                     utc_storage(NOW),
+                     str(stale_record.memory_id),
+                 ),
+             )
+         with pytest.raises(PermissionError, match="memory record authorization denied"):
+-            missing_candidate = _auth(
+-                "memory.approve", proposal_id=missing_draft.proposal_id
+-            )
++            missing_candidate = _auth("memory.approve", proposal_id=missing_draft.proposal_id)
+             await service.decide(
+                 DecideMemoryProposal(
+                     proposal_id=missing_draft.proposal_id,
+                     decision="approve",
+                     edited_content=None,
+                     expected_version=1,
+                 ),
+                 await _consumed_direct_auth(service, missing_candidate),
+             )
+ 
+         other_record = await repository.create(_approved_memory(subject_id=OTHER_SUBJECT_ID))
+         mismatch_draft = _draft(proposal_id=uuid4(), operation="delete").model_copy(
+             update={
+                 "target_memory_id": other_record.memory_id,
+                 "expected_version": other_record.version,
+             }
+         )
+         await service.stage(mismatch_draft, _context())
+         with pytest.raises(PermissionError, match="memory record authorization denied"):
+-            mismatch_candidate = _auth(
+-                "memory.approve", proposal_id=mismatch_draft.proposal_id
+-            )
++            mismatch_candidate = _auth("memory.approve", proposal_id=mismatch_draft.proposal_id)
+             await service.decide(
+                 DecideMemoryProposal(
+                     proposal_id=mismatch_draft.proposal_id,
+                     decision="approve",
+                     edited_content=None,
+                     expected_version=1,
+                 ),
+                 await _consumed_direct_auth(service, mismatch_candidate),
+             )
+ 
+         assert replaced_proposal.status == "approved"
+         assert replaced.version == 2

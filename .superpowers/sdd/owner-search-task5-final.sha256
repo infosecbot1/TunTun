@@ -1,0 +1,5 @@
+fbdd9819e65c089e2b60148def75fb0160df32a1476fceac7ba12d5e722692ed  apps/admin/src/app.tsx
+ad938ec17af9bb78593030949f0636f4a54311810abc247585ebcec90e8f8ab1  apps/admin/src/app.test.tsx
+f1c601a89ca6d09ee6f2a5895bcdd9c921f17871da5357f7cbbe1d0c2593e76c  apps/admin/src/i18n.ts
+c32657484da7780a6f3e345e93b0f3efd9e56cce96822dba1b85699711e03f59  apps/admin/src/i18n.test.ts
+822f99e920fcaecc9e0cf65aa9ac7880c6d05559fb40108dc12e1c0f31e476f4  tests/e2e/admin-a11y-localization.spec.ts

@@ -1,0 +1,62 @@
+[
+  {
+    "exec_command": {
+      "cmd": "bounded() {\n  .venv/bin/python -c '\nimport os, signal, subprocess, sys\ndef interrupted(signum, frame):\n    raise KeyboardInterrupt\nsignal.signal(signal.SIGTERM, interrupted)\nchild_env = dict(os.environ, TMPDIR=\"/private/tmp\", PYTHONDONTWRITEBYTECODE=\"1\")\nchild = subprocess.Popen(sys.argv[1:], start_new_session=True, env=child_env)\ntry:\n    result = child.wait(timeout=180)\nexcept BaseException:\n    try:\n        os.killpg(child.pid, signal.SIGKILL)\n    except ProcessLookupError:\n        pass\n    child.wait(timeout=10)\n    raise\nraise SystemExit(result)\n' \"$@\"\n}\n\nbounded .venv/bin/pytest -p no:cacheprovider -q tests/integration/budget/test_core_process_lease_identity.py",
+      "workdir": "/Users/smishra9/Applications/funProj/Projec_TunTun/Project_TunTun/.worktrees/live-cloud-production-composition",
+      "yield_time_ms": 1000,
+      "max_output_tokens": 5000
+    },
+    "result": {
+      "chunk_id": "7055d4",
+      "wall_time_seconds": 1.001659542,
+      "session_id": 69688,
+      "original_token_count": 0,
+      "output": ""
+    }
+  },
+  {
+    "write_stdin": {
+      "session_id": 69688,
+      "chars": "",
+      "yield_time_ms": 1000,
+      "max_output_tokens": 5500
+    },
+    "result": {
+      "chunk_id": "a45384",
+      "wall_time_seconds": 0.00001025,
+      "exit_code": 1,
+      "original_token_count": 724,
+      "output": "FF                                                                       [100%]\n=================================== FAILURES ===================================\n_____________ test_direct_unlocked_descriptor_is_not_a_held_lease ______________\n\ntmp_path = PosixPath('/private/tmp/pytest-of-smishra9/pytest-186/test_direct_unlocked_descripto0')\n\n    def test_direct_unlocked_descriptor_is_not_a_held_lease(tmp_path: Path) -> None:\n        path = _lock_path(tmp_path)\n        descriptor = os.open(\n            path, os.O_RDWR | os.O_CREAT | os.O_EXCL | os.O_CLOEXEC | os.O_NOFOLLOW, 0o600\n        )\n        try:\n            # The test owns this open file but never acquires flock. Reject either\n            # direct construction or its claim of held authority; fstat is not proof.\n>           with pytest.raises((RuntimeError, TypeError, PermissionError)):\n                 ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^\nE           Failed: DID NOT RAISE any of (<class 'RuntimeError'>, <class 'TypeError'>, <class 'PermissionError'>)\n\ntests/integration/budget/test_core_process_lease_identity.py:28: Failed\n_____________ test_copy_of_genuine_lease_cannot_claim_acquisition ______________\n\ntmp_path = PosixPath('/private/tmp/pytest-of-smishra9/pytest-186/test_copy_of_genuine_lease_can0')\n\n    def test_copy_of_genuine_lease_cannot_claim_acquisition(tmp_path: Path) -> None:\n        original = CoreProcessLease.acquire(_lock_path(tmp_path))\n        try:\n            original.require_held()\n>           with pytest.raises((RuntimeError, TypeError, PermissionError)):\n                 ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^\nE           Failed: DID NOT RAISE any of (<class 'RuntimeError'>, <class 'TypeError'>, <class 'PermissionError'>)\n\ntests/integration/budget/test_core_process_lease_identity.py:39: Failed\n=============================== warnings summary ===============================\n.venv/lib/python3.12/site-packages/langgraph/checkpoint/base/__init__.py:17\n  /Users/smishra9/Applications/funProj/Projec_TunTun/Project_TunTun/.worktrees/live-cloud-production-composition/.venv/lib/python3.12/site-packages/langgraph/checkpoint/base/__init__.py:17: LangChainPendingDeprecationWarning: The default value of `allowed_objects` will change in a future version. Pass an explicit value (e.g., allowed_objects='messages' or allowed_objects='core') to suppress this warning.\n    from langgraph.checkpoint.serde.jsonplus import JsonPlusSerializer\n\n-- Docs: https://docs.pytest.org/en/stable/how-to/capture-warnings.html\n=========================== short test summary info ============================\nFAILED tests/integration/budget/test_core_process_lease_identity.py::test_direct_unlocked_descriptor_is_not_a_held_lease\nFAILED tests/integration/budget/test_core_process_lease_identity.py::test_copy_of_genuine_lease_cannot_claim_acquisition\n2 failed, 1 warning in 0.24s\n"
+    }
+  },
+  {
+    "exec_command": {
+      "cmd": "bounded() {\n  .venv/bin/python -c '\nimport os, signal, subprocess, sys\ndef interrupted(signum, frame):\n    raise KeyboardInterrupt\nsignal.signal(signal.SIGTERM, interrupted)\nchild_env = dict(os.environ, TMPDIR=\"/private/tmp\", PYTHONDONTWRITEBYTECODE=\"1\")\nchild = subprocess.Popen(sys.argv[1:], start_new_session=True, env=child_env)\ntry:\n    result = child.wait(timeout=180)\nexcept BaseException:\n    try:\n        os.killpg(child.pid, signal.SIGKILL)\n    except ProcessLookupError:\n        pass\n    child.wait(timeout=10)\n    raise\nraise SystemExit(result)\n' \"$@\"\n}\n\nbounded .venv/bin/pytest -p no:cacheprovider -q tests/integration/budget/test_core_process_lease_identity.py::test_copy_cannot_unlock_or_close_the_original_lease",
+      "workdir": "/Users/smishra9/Applications/funProj/Projec_TunTun/Project_TunTun/.worktrees/live-cloud-production-composition",
+      "yield_time_ms": 1000,
+      "max_output_tokens": 4500
+    },
+    "result": {
+      "chunk_id": "4107fb",
+      "wall_time_seconds": 1.0008695,
+      "session_id": 31532,
+      "original_token_count": 0,
+      "output": ""
+    }
+  },
+  {
+    "write_stdin": {
+      "session_id": 31532,
+      "chars": "",
+      "yield_time_ms": 1000,
+      "max_output_tokens": 4500
+    },
+    "result": {
+      "chunk_id": "527899",
+      "wall_time_seconds": 0.000012042,
+      "exit_code": 1,
+      "original_token_count": 447,
+      "output": "F                                                                        [100%]\n=================================== FAILURES ===================================\n_____________ test_copy_cannot_unlock_or_close_the_original_lease ______________\n\ntmp_path = PosixPath('/private/tmp/pytest-of-smishra9/pytest-187/test_copy_cannot_unlock_or_clo0')\n\n    def test_copy_cannot_unlock_or_close_the_original_lease(tmp_path: Path) -> None:\n        original = CoreProcessLease.acquire(_lock_path(tmp_path))\n        try:\n>           with pytest.raises((RuntimeError, TypeError, PermissionError)):\n                 ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^\nE           Failed: DID NOT RAISE any of (<class 'RuntimeError'>, <class 'TypeError'>, <class 'PermissionError'>)\n\ntests/integration/budget/test_core_process_lease_identity.py:51: Failed\n=============================== warnings summary ===============================\n.venv/lib/python3.12/site-packages/langgraph/checkpoint/base/__init__.py:17\n  /Users/smishra9/Applications/funProj/Projec_TunTun/Project_TunTun/.worktrees/live-cloud-production-composition/.venv/lib/python3.12/site-packages/langgraph/checkpoint/base/__init__.py:17: LangChainPendingDeprecationWarning: The default value of `allowed_objects` will change in a future version. Pass an explicit value (e.g., allowed_objects='messages' or allowed_objects='core') to suppress this warning.\n    from langgraph.checkpoint.serde.jsonplus import JsonPlusSerializer\n\n-- Docs: https://docs.pytest.org/en/stable/how-to/capture-warnings.html\n=========================== short test summary info ============================\nFAILED tests/integration/budget/test_core_process_lease_identity.py::test_copy_cannot_unlock_or_close_the_original_lease\n1 failed, 1 warning in 0.26s\n"
+    }
+  }
+]

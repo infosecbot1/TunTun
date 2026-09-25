@@ -1,0 +1,10 @@
+[
+  {
+    "path": "apps/core/migrations/versions/0020_child_memory_record_auth.py",
+    "sha256": "e7948fdf919b1e3df0f8d065597852d7ac8e79e14fa7b023cda6c6efce066dc5"
+  },
+  {
+    "path": "tests/integration/storage/test_child_memory_record_authority_migration.py",
+    "sha256": "7d57377f6ae5c25fd13e11bcfd8f237677c8ae89c60c9704006cb437a67b321a"
+  }
+]

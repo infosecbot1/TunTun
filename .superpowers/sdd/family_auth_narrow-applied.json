@@ -1,0 +1,18 @@
+[
+  {
+    "file": "tests/integration/identity/test_local_authentication.py",
+    "replacements": 40,
+    "fullBuilderCallsRemaining": 1,
+    "revocationPreserved": true
+  },
+  {
+    "file": "tests/security/test_recovery.py",
+    "replacements": 2,
+    "fullBuilderCallsRemaining": 0
+  },
+  {
+    "file": "tests/integration/actions/test_action_repository.py",
+    "replacements": 2,
+    "fullBuilderCallsRemaining": 0
+  }
+]

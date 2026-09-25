@@ -1,0 +1,294 @@
+--- /dev/null	2026-09-24 06:32:56
++++ apps/core/src/tuntun_core/bootstrap/search_process_binding.py	2026-09-24 06:31:42
+@@ -0,0 +1,47 @@
++from __future__ import annotations
++
++from pathlib import Path
++from uuid import UUID
++
++from tuntun_core.adapters.sqlcipher.async_unit_of_work import AsyncUnitOfWork, AsyncUnitOfWorkFactory
++from tuntun_core.adapters.sqlcipher.restore_ownership import _require_restore_database_in_tx
++from tuntun_core.adapters.sqlcipher.unit_of_work import UnitOfWork
++from tuntun_core.bootstrap.lifecycle import CoreProcessLease
++from tuntun_core.config.secure_paths import absolute_lexical_path
++from tuntun_core.services.transactions.protocols import UnitOfWorkProtocol
++
++
++class _SearchProcessBinding:
++    def __init__(
++        self, *, lease: CoreProcessLease, factory: AsyncUnitOfWorkFactory,
++        database: Path, epoch: UUID,
++    ) -> None:
++        if type(lease) is not CoreProcessLease or type(factory) is not AsyncUnitOfWorkFactory:
++            raise TypeError("search_process_binding_roots_required")
++        if type(epoch) is not UUID or epoch.int == 0:
++            raise TypeError("search_process_epoch_required")
++        database = absolute_lexical_path(database)
++        lease.require_held()
++        if lease.path != database.parent / "core-process.lock":
++            raise PermissionError("search_process_database_root_mismatch")
++        self._lease, self._factory = lease, factory
++        self._database, self._epoch = database, epoch
++
++    def require_start(
++        self, original: object, transaction: UnitOfWorkProtocol, *, epoch: UUID
++    ) -> None:
++        self._lease.require_held()
++        if (
++            type(original) is not AsyncUnitOfWork or type(transaction) is not UnitOfWork
++            or epoch != self._epoch or original._sync is not transaction
++            or original._engine is not self._factory._engine
++            or transaction.engine is not self._factory._engine
++            or original._executor is not self._factory._executor
++            or original._transaction_lock is not self._factory._transaction_lock
++            or self._factory._closing or self._factory._closed
++        ):
++            raise PermissionError("search_process_original_mismatch")
++        # This existing primitive proves only actual tx/native/path identity.
++        # It issues no restore fence or ownership/recovery capability.
++        _require_restore_database_in_tx(transaction, database=self._database)
++        self._lease.require_held()
+--- .superpowers/sdd/search-process-binding-before/apps/core/src/tuntun_core/bootstrap/container.py	2026-09-24 06:30:47
++++ apps/core/src/tuntun_core/bootstrap/container.py	2026-09-24 06:31:48
+@@ -133,6 +133,7 @@
+     start_identity_runtime,
+ )
+ from tuntun_core.bootstrap.local_presence import build_local_presence_service
++from tuntun_core.bootstrap.search_process_binding import _SearchProcessBinding
+ from tuntun_core.bootstrap.operational_views import (
+     OperationalViews,
+     build_production_operational_views,
+@@ -2818,6 +2819,13 @@
+                 process_epoch = privacy_authority.state_snapshot().process_epoch
+                 search_status_lifecycle = SearchStatusLifecycle(process_epoch)
+                 search_status_bridge = _SearchStatusBridge(process_epoch=process_epoch, clock=clock)
++                search_status_bridge._configure_process_binding(
++                    _SearchProcessBinding(
++                        lease=lease, factory=sqlcipher_uow_factory,
++                        database=configured_state_root / _PRODUCTION_DATABASE_NAME,
++                        epoch=process_epoch,
++                    )
++                )
+                 search_status_repository = SqlSearchStatusRepository(
+                     budget_evidence=budget_evidence,
+                     clock=clock,
+@@ -3225,6 +3233,15 @@
+         status_repository = self._search_status_repository
+         if status is None or status_repository is None or self._search_status_lifecycle is None:
+             raise RuntimeError("controlled_search_status_graph_required")
++        process = status._process_binding
++        if (
++            type(process) is not _SearchProcessBinding
++            or process._lease is not self.core_process_lease
++            or process._factory is not self.core.sqlcipher_uow_factory
++            or process._epoch != status.process_epoch
++        ):
++            raise TypeError("production_search_process_binding_required")
++        process._lease.require_held()
+         if self.turn_coordinator is None or self.session_manager is None:
+             raise RuntimeError("controlled_search_turn_runtime_required")
+         sessions = self.session_manager
+@@ -3855,6 +3872,7 @@
+             if (
+                 self.task1_identity is None
+                 or self.privacy_post_response is None
++                or self._search_status_bridge is None
+                 or authority._sessions is not self.session_manager
+                 or authority._clock is not self.core.clock
+                 or authority._uow_factory is not self.core.sqlcipher_uow_factory
+@@ -3871,6 +3889,15 @@
+                 or search_workflow._handoff.operations is not self.core.operations
+             ):
+                 raise TypeError("production search receiving root mismatch")
++            process = self._search_status_bridge._process_binding
++            if (
++                type(process) is not _SearchProcessBinding
++                or process._lease is not self.core_process_lease
++                or process._factory is not self.core.sqlcipher_uow_factory
++                or process._epoch != self._search_status_bridge.process_epoch
++            ):
++                raise TypeError("production_search_process_binding_required")
++            process._lease.require_held()
+             authority._binding_status()
+             subject_contexts = authority
+             if identity is not None and identity is not authority._identity:
+--- .superpowers/sdd/search-process-binding-before/apps/core/src/tuntun_core/services/search/subject_binding.py	2026-09-24 06:30:49
++++ apps/core/src/tuntun_core/services/search/subject_binding.py	2026-09-24 06:31:42
+@@ -2,10 +2,11 @@
+ 
+ from dataclasses import dataclass
+ from datetime import datetime
+-from typing import Literal
++from typing import Literal, Protocol
+ from uuid import UUID
+ 
+ from tuntun_core.domain.profile import ProfileClass
++from tuntun_core.services.transactions.protocols import UnitOfWorkProtocol
+ 
+ 
+ @dataclass(frozen=True, slots=True, init=False, eq=False, repr=False)
+@@ -54,3 +55,9 @@
+             valid = False
+         if type(self.kind) is not str or not valid:
+             raise ValueError("search_subject_binding_invalid")
++
++
++class SearchProcessBindingPort(Protocol):
++    def require_start(
++        self, original: object, transaction: UnitOfWorkProtocol, *, epoch: UUID
++    ) -> None: ...
+--- .superpowers/sdd/search-process-binding-before/apps/core/src/tuntun_core/services/search/status_writes.py	2026-09-24 06:30:50
++++ apps/core/src/tuntun_core/services/search/status_writes.py	2026-09-24 06:31:44
+@@ -12,7 +12,11 @@
+ 
+ from tuntun_core.services.personalized_turn_context import ProviderTurnContext
+ from tuntun_core.services.search.status_lifecycle import SearchOperationKey, SearchOperationPhase
+-from tuntun_core.services.search.subject_binding import SearchSubjectCapture, SearchSubjectSnapshot
++from tuntun_core.services.search.subject_binding import (
++    SearchProcessBindingPort,
++    SearchSubjectCapture,
++    SearchSubjectSnapshot,
++)
+ from tuntun_core.services.storage_time import parse_utc_storage, utc_storage
+ from tuntun_core.services.transactions.protocols import (
+     AsyncUnitOfWorkProtocol,
+@@ -973,6 +977,11 @@
+     def __init__(self, bridge: _SearchStatusBridge) -> None:
+         self.__bridge = bridge
+ 
++    def require_start_process(
++        self, permit: SearchStatusStartPermit, transaction: UnitOfWorkProtocol
++    ) -> None:
++        self.__bridge._require_start_process(permit, transaction)
++
+     def subject_for_start(
+         self, permit: SearchStatusStartPermit, transaction: UnitOfWorkProtocol
+     ) -> SearchSubjectSnapshot | None:
+@@ -1043,6 +1052,29 @@
+         self._facet = _WorkerFacet(self)
+         self._subject_source: object | None = None
+         self._subject_preparation: _SubjectPreparation | None = None
++        self._process_binding: SearchProcessBindingPort | None = None
++
++    def _configure_process_binding(self, binding: SearchProcessBindingPort) -> None:
++        with self._lock:
++            if binding is None or self._process_binding is not None or self._slot is not None:
++                _reject()
++            self._process_binding = binding
++
++    def _require_start_process(
++        self, permit: SearchStatusStartPermit, transaction: UnitOfWorkProtocol
++    ) -> None:
++        self._worker(permit, transaction, claiming=False)
++        with self._lock:
++            slot = self._slot
++            if (
++                slot is None or slot.start is not permit or slot.attempt is None
++                or slot.attempt.original is None or self._process_binding is None
++                or permit._process_epoch != self.process_epoch
++            ):
++                _reject()
++            original, binding = slot.attempt.original, self._process_binding
++        binding.require_start(original, transaction, epoch=permit._process_epoch)
++        self._worker(permit, transaction, claiming=False)
+ 
+     def _configure_subject_source(self, source: object) -> None:
+         if source is None:
+--- .superpowers/sdd/search-process-binding-before/apps/core/src/tuntun_core/adapters/sqlcipher/search_status_repository.py	2026-09-24 06:30:51
++++ apps/core/src/tuntun_core/adapters/sqlcipher/search_status_repository.py	2026-09-24 06:31:45
+@@ -391,6 +391,7 @@
+         ):
+             raise SearchStatusWriteConflict("admission_mismatch")
+         subject = self._status.subject_for_start(ownership, uow)
++        self._status.require_start_process(ownership, uow)
+         if subject is not None:
+             if (subject.household_id, subject.turn_id, subject.context_session_id) != (
+                 household_id,
+--- /dev/null	2026-09-24 06:32:59
++++ tests/integration/search/test_search_process_binding.py	2026-09-24 06:31:40
+@@ -0,0 +1,85 @@
++from __future__ import annotations
++
++from copy import copy
++from uuid import uuid4
++
++import pytest
++from tuntun_core.adapters.sqlcipher.async_unit_of_work import AsyncUnitOfWorkFactory
++from tuntun_core.bootstrap.search_process_binding import _SearchProcessBinding
++
++from tests.integration.search.test_search_status_budget_writes import database
++
++__all__ = ["database"]
++pytestmark = pytest.mark.asyncio
++
++
++def _binding(database):
++    return _SearchProcessBinding(
++        lease=database.process_lease, factory=database.factory,
++        database=database.path, epoch=database.process_epoch,
++    )
++
++
++async def test_same_original_target_is_read_only_and_opens_no_verification_connection(
++    database, monkeypatch,
++):
++    binding = _binding(database)
++    async with database.factory() as original:
++        def forbidden():
++            raise AssertionError("process verification opened a second connection")
++
++        with monkeypatch.context() as patch:
++            patch.setattr(database.engine, "connect", forbidden)
++            def verify(tx):
++                before = tx.exec_driver_sql("SELECT total_changes()").scalar_one()
++                binding.require_start(original, tx, epoch=database.process_epoch)
++                assert tx.exec_driver_sql("SELECT total_changes()").scalar_one() == before
++            await original.run_sync(verify)
++        await original.rollback()
++    assert original.terminal_release_complete
++    assert original.transaction_outcome.state == "rolled_back"
++    database.process_lease.require_held()
++
++
++async def test_same_engine_other_actual_factory_original_is_not_the_configured_original(database):
++    binding = _binding(database)
++    foreign = AsyncUnitOfWorkFactory(database.engine)
++    # Retain before first native entry. The database fixture must prove BOTH
++    # factories terminal before disposing their shared engine or releasing lease.
++    database.additional_factories.append(foreign)
++    assert foreign._engine is database.factory._engine
++    assert foreign._executor is not database.factory._executor
++    async with foreign() as original:
++        with pytest.raises(PermissionError, match="^search_process_original_mismatch$"):
++            await original.run_sync(lambda tx: binding.require_start(
++                original, tx, epoch=database.process_epoch,
++            ))
++        await original.rollback()
++    assert original.terminal_release_complete
++    database.process_lease.require_held()
++
++
++async def test_copied_genuine_acquisition_cannot_configure_process_authority(database):
++    copied = copy(database.process_lease)
++    with pytest.raises(RuntimeError, match="^core_process_lease_not_held$"):
++        _SearchProcessBinding(
++            lease=copied, factory=database.factory, database=database.path,
++            epoch=database.process_epoch,
++        )
++    database.process_lease.require_held()
++
++
++async def test_wrong_epoch_or_closed_original_does_not_reuse_held_process_authority(database):
++    binding = _binding(database)
++    async with database.factory() as original:
++        with pytest.raises(PermissionError, match="^search_process_original_mismatch$"):
++            await original.run_sync(lambda tx: binding.require_start(original, tx, epoch=uuid4()))
++        await original.rollback()
++    assert original.terminal_release_complete
++    async with database.factory() as current:
++        with pytest.raises(PermissionError, match="^search_process_original_mismatch$"):
++            await current.run_sync(lambda tx: binding.require_start(
++                original, tx, epoch=database.process_epoch,
++            ))
++        await current.rollback()
++    database.process_lease.require_held()

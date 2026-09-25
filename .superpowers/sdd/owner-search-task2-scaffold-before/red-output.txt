@@ -1,0 +1,122 @@
+Command: .venv/bin/python -m pytest tests/unit/api/test_owner_search_projection.py tests/contract/test_owner_search_catalog.py -q --tb=short
+Handle: chunk_id=20d735
+Terminal result: exit_code=1; 15 failed, 8 passed, 1 warning in 0.45s
+Warning: LangChainPendingDeprecationWarning from langgraph/checkpoint/base/__init__.py:17
+
+FFFFFF.FFFFFFF.......FF                                                  [100%]
+=================================== FAILURES ===================================
+_ test_english_hindi_and_route_id_terms_map_to_one_route_result[Privacy & access] _
+tests/unit/api/test_owner_search_projection.py:123: in test_english_hindi_and_route_id_terms_map_to_one_route_result
+    assert _project(query) == _view(
+E   assert OwnerSearchVi...uncated=False) == OwnerSearchVi...uncated=False)
+E     
+E     Use -v to get more diff
+_ test_english_hindi_and_route_id_terms_map_to_one_route_result[\u0917\u094b\u092a\u0928\u0940\u092f\u0924\u093e \u0914\u0930 \u092a\u0939\u0941\u0902\u091a] _
+tests/unit/api/test_owner_search_projection.py:123: in test_english_hindi_and_route_id_terms_map_to_one_route_result
+    assert _project(query) == _view(
+E   assert OwnerSearchVi...uncated=False) == OwnerSearchVi...uncated=False)
+E     
+E     Use -v to get more diff
+_ test_english_hindi_and_route_id_terms_map_to_one_route_result[privacy-access] _
+tests/unit/api/test_owner_search_projection.py:123: in test_english_hindi_and_route_id_terms_map_to_one_route_result
+    assert _project(query) == _view(
+E   assert OwnerSearchVi...uncated=False) == OwnerSearchVi...uncated=False)
+E     
+E     Use -v to get more diff
+_ test_english_hindi_and_route_id_terms_map_to_one_route_result[privacy access] _
+tests/unit/api/test_owner_search_projection.py:123: in test_english_hindi_and_route_id_terms_map_to_one_route_result
+    assert _project(query) == _view(
+E   assert OwnerSearchVi...uncated=False) == OwnerSearchVi...uncated=False)
+E     
+E     Use -v to get more diff
+____ test_nfc_casefold_and_unicode_whitespace_match_without_rewriting_label ____
+tests/unit/api/test_owner_search_projection.py:136: in test_nfc_casefold_and_unicode_whitespace_match_without_rewriting_label
+    assert observed == _view(
+E   assert OwnerSearchVi...uncated=False) == OwnerSearchVi...uncated=False)
+E     
+E     Use -v to get more diff
+_____ test_exact_prefix_token_prefix_and_substring_match_tiers_are_ordered _____
+tests/unit/api/test_owner_search_projection.py:154: in test_exact_prefix_token_prefix_and_substring_match_tiers_are_ordered
+    assert _project(
+E   assert OwnerSearchVi...uncated=False) == OwnerSearchVi...uncated=False)
+E     
+E     Use -v to get more diff
+_____ test_nonmatching_candidates_do_not_contribute_to_limit_or_truncated ______
+tests/unit/api/test_owner_search_projection.py:211: in test_nonmatching_candidates_do_not_contribute_to_limit_or_truncated
+    assert _project(
+E   assert OwnerSearchVi...uncated=False) == OwnerSearchVi...uncated=False)
+E     
+E     Use -v to get more diff
+_ test_source_label_identity_order_and_duplicate_label_preservation_are_exact __
+tests/unit/api/test_owner_search_projection.py:233: in test_source_label_identity_order_and_duplicate_label_preservation_are_exact
+    assert _project(
+E   assert OwnerSearchVi...uncated=False) == OwnerSearchVi...uncated=False)
+E     
+E     Use -v to get more diff
+_ test_limits_one_eight_twenty_and_truncated_use_complete_authorized_corpus[1] _
+tests/unit/api/test_owner_search_projection.py:322: in test_limits_one_eight_twenty_and_truncated_use_complete_authorized_corpus
+    assert observed == _view("Needle", *full_results[:limit], truncated=True)
+E   assert OwnerSearchVi...uncated=False) == OwnerSearchVi...runcated=True)
+E     
+E     Use -v to get more diff
+_ test_limits_one_eight_twenty_and_truncated_use_complete_authorized_corpus[8] _
+tests/unit/api/test_owner_search_projection.py:322: in test_limits_one_eight_twenty_and_truncated_use_complete_authorized_corpus
+    assert observed == _view("Needle", *full_results[:limit], truncated=True)
+E   assert OwnerSearchVi...uncated=False) == OwnerSearchVi...runcated=True)
+E     
+E     Use -v to get more diff
+_ test_limits_one_eight_twenty_and_truncated_use_complete_authorized_corpus[20] _
+tests/unit/api/test_owner_search_projection.py:322: in test_limits_one_eight_twenty_and_truncated_use_complete_authorized_corpus
+    assert observed == _view("Needle", *full_results[:limit], truncated=True)
+E   assert OwnerSearchVi...uncated=False) == OwnerSearchVi...runcated=True)
+E     
+E     Use -v to get more diff
+__________ test_provider_membership_is_openai_plus_optional_qwen_only __________
+tests/unit/api/test_owner_search_projection.py:326: in test_provider_membership_is_openai_plus_optional_qwen_only
+    assert _project("OpenAI", catalog=_catalog(include_qwen=False)) == _view(
+E   assert OwnerSearchVi...uncated=False) == OwnerSearchVi...uncated=False)
+E     
+E     Use -v to get more diff
+___________ test_result_ids_targets_and_null_descriptions_are_exact ____________
+tests/unit/api/test_owner_search_projection.py:343: in test_result_ids_targets_and_null_descriptions_are_exact
+    assert observed == _view(
+E   assert OwnerSearchVi...uncated=False) == OwnerSearchVi...uncated=False)
+E     
+E     Use -v to get more diff
+_ test_catalog_provider_order_depends_only_on_optional_qwen_presence[False-expected1] _
+tests/contract/test_owner_search_catalog.py:164: in test_catalog_provider_order_depends_only_on_optional_qwen_presence
+    assert catalog.providers == expected
+E   AssertionError: assert (OwnerSearchP...el='OpenAI'),) == (OwnerSearchP...label='Qwen'))
+E     
+E     Right contains one more item: OwnerSearchProviderLabel(provider='qwen', label='Qwen')
+E     Use -v to get more diff
+_ test_catalog_provider_order_depends_only_on_optional_qwen_presence[True-expected2] _
+tests/contract/test_owner_search_catalog.py:164: in test_catalog_provider_order_depends_only_on_optional_qwen_presence
+    assert catalog.providers == expected
+E   AssertionError: assert (OwnerSearchP...el='OpenAI'),) == (OwnerSearchP...label='Qwen'))
+E     
+E     Right contains one more item: OwnerSearchProviderLabel(provider='qwen', label='Qwen')
+E     Use -v to get more diff
+=============================== warnings summary ===============================
+.venv/lib/python3.12/site-packages/langgraph/checkpoint/base/__init__.py:17
+  /Users/smishra9/Applications/funProj/Projec_TunTun/Project_TunTun/.worktrees/live-cloud-production-composition/.venv/lib/python3.12/site-packages/langgraph/checkpoint/base/__init__.py:17: LangChainPendingDeprecationWarning: The default value of `allowed_objects` will change in a future version. Pass an explicit value (e.g., allowed_objects='messages' or allowed_objects='core') to suppress this warning.
+    from langgraph.checkpoint.serde.jsonplus import JsonPlusSerializer
+
+-- Docs: https://docs.pytest.org/en/stable/how-to/capture-warnings.html
+=========================== short test summary info ============================
+FAILED tests/unit/api/test_owner_search_projection.py::test_english_hindi_and_route_id_terms_map_to_one_route_result[Privacy & access]
+FAILED tests/unit/api/test_owner_search_projection.py::test_english_hindi_and_route_id_terms_map_to_one_route_result[\u0917\u094b\u092a\u0928\u0940\u092f\u0924\u093e \u0914\u0930 \u092a\u0939\u0941\u0902\u091a]
+FAILED tests/unit/api/test_owner_search_projection.py::test_english_hindi_and_route_id_terms_map_to_one_route_result[privacy-access]
+FAILED tests/unit/api/test_owner_search_projection.py::test_english_hindi_and_route_id_terms_map_to_one_route_result[privacy access]
+FAILED tests/unit/api/test_owner_search_projection.py::test_nfc_casefold_and_unicode_whitespace_match_without_rewriting_label
+FAILED tests/unit/api/test_owner_search_projection.py::test_exact_prefix_token_prefix_and_substring_match_tiers_are_ordered
+FAILED tests/unit/api/test_owner_search_projection.py::test_nonmatching_candidates_do_not_contribute_to_limit_or_truncated
+FAILED tests/unit/api/test_owner_search_projection.py::test_source_label_identity_order_and_duplicate_label_preservation_are_exact
+FAILED tests/unit/api/test_owner_search_projection.py::test_limits_one_eight_twenty_and_truncated_use_complete_authorized_corpus[1]
+FAILED tests/unit/api/test_owner_search_projection.py::test_limits_one_eight_twenty_and_truncated_use_complete_authorized_corpus[8]
+FAILED tests/unit/api/test_owner_search_projection.py::test_limits_one_eight_twenty_and_truncated_use_complete_authorized_corpus[20]
+FAILED tests/unit/api/test_owner_search_projection.py::test_provider_membership_is_openai_plus_optional_qwen_only
+FAILED tests/unit/api/test_owner_search_projection.py::test_result_ids_targets_and_null_descriptions_are_exact
+FAILED tests/contract/test_owner_search_catalog.py::test_catalog_provider_order_depends_only_on_optional_qwen_presence[False-expected1]
+FAILED tests/contract/test_owner_search_catalog.py::test_catalog_provider_order_depends_only_on_optional_qwen_presence[True-expected2]
+15 failed, 8 passed, 1 warning in 0.45s

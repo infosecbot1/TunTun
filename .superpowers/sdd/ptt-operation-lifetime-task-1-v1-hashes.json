@@ -1,0 +1,10 @@
+[
+  {
+    "path": "apps/core/src/tuntun_core/services/privacy/operation_lifetime.py",
+    "sha256": "8957aaafabd04269c0ec6422edb2b202c3dfb99071db4fc41763b68a7762df2d"
+  },
+  {
+    "path": "tests/unit/privacy/test_operation_lifetime.py",
+    "sha256": "94324041eb1d3584f1e0f62e69d8ecb5edce6fc56adf71b49e2e87db0175e81c"
+  }
+]

@@ -1,0 +1,23 @@
+{
+  "ruff": {
+    "chunk_id": "5302b1",
+    "wall_time_seconds": 0.221210959,
+    "exit_code": 0,
+    "original_token_count": 5,
+    "output": "All checks passed!\n"
+  },
+  "format": {
+    "chunk_id": "643262",
+    "wall_time_seconds": 0.164768625,
+    "exit_code": 0,
+    "original_token_count": 7,
+    "output": "8 files already formatted\n"
+  },
+  "mypy": {
+    "chunk_id": "c64191",
+    "wall_time_seconds": 0.900285667,
+    "exit_code": 0,
+    "original_token_count": 30,
+    "output": "pyproject.toml: note: unused section(s): module = ['LocalAuthentication']\nSuccess: no issues found in 2 source files\n"
+  }
+}

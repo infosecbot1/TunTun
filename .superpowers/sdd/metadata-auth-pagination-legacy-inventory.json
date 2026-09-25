@@ -1,0 +1,111 @@
+{
+  "before": {
+    "definitions": 14,
+    "sourceExpandedCases": 68,
+    "items": [
+      {
+        "name": "test_inactive_detail_and_page_lookahead_fail_before_decode",
+        "cases": 2
+      },
+      {
+        "name": "test_equal_time_keyset_traversal_and_no_lookahead_decode",
+        "cases": 4
+      },
+      {
+        "name": "test_current_authority_before_metadata",
+        "cases": 8
+      },
+      {
+        "name": "test_invalid_cursor_precedes_profile_query",
+        "cases": 1
+      },
+      {
+        "name": "test_enrollment_states_and_historical_schedule",
+        "cases": 24
+      },
+      {
+        "name": "test_corrupt_approved_enrollment_unavailable",
+        "cases": 12
+      },
+      {
+        "name": "test_revoked_template_suppresses_both_schedule_fields",
+        "cases": 1
+      },
+      {
+        "name": "test_wrong_household_and_exact_input_fail_before_source",
+        "cases": 1
+      },
+      {
+        "name": "test_scoped_cross_household_rows_are_unavailable",
+        "cases": 1
+      },
+      {
+        "name": "test_enrollment_invalid_stored_times_and_uuid",
+        "cases": 8
+      },
+      {
+        "name": "test_enrollment_extra_backlink_and_bad_revocation_fail",
+        "cases": 1
+      },
+      {
+        "name": "test_enrollment_never_calls_payload_decoders_and_preserves_all_rows",
+        "cases": 1
+      },
+      {
+        "name": "test_invalid_lookahead_shape_precedes_every_label_decode",
+        "cases": 3
+      },
+      {
+        "name": "test_unexpected_adult_expiry_and_template_creation_after_approval_fail",
+        "cases": 1
+      }
+    ]
+  },
+  "after": {
+    "definitions": 10,
+    "sourceExpandedCases": 53,
+    "items": [
+      {
+        "name": "test_enrollment_states_and_historical_schedule",
+        "cases": 24
+      },
+      {
+        "name": "test_corrupt_approved_enrollment_unavailable",
+        "cases": 12
+      },
+      {
+        "name": "test_revoked_template_suppresses_both_schedule_fields",
+        "cases": 1
+      },
+      {
+        "name": "test_wrong_household_and_exact_input_fail_before_source",
+        "cases": 1
+      },
+      {
+        "name": "test_scoped_cross_household_rows_are_unavailable",
+        "cases": 1
+      },
+      {
+        "name": "test_enrollment_invalid_stored_times_and_uuid",
+        "cases": 8
+      },
+      {
+        "name": "test_enrollment_extra_backlink_and_bad_revocation_fail",
+        "cases": 1
+      },
+      {
+        "name": "test_enrollment_never_calls_payload_decoders_and_preserves_all_rows",
+        "cases": 1
+      },
+      {
+        "name": "test_invalid_lookahead_shape_precedes_every_label_decode",
+        "cases": 3
+      },
+      {
+        "name": "test_unexpected_adult_expiry_and_template_creation_after_approval_fail",
+        "cases": 1
+      }
+    ]
+  },
+  "classification": "source inventory, not collected or passing test results"
+}

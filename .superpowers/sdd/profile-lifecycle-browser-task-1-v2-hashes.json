@@ -1,0 +1,26 @@
+[
+  {
+    "path": "apps/admin/src/api/client.ts",
+    "sha256": "263bec703a43f85d2ea8c5ba41963f5f9462970b21669a701adcbb90ca6b9ceb"
+  },
+  {
+    "path": "apps/admin/src/api/owner-console-client.ts",
+    "sha256": "03e590110a9a5fd64d7ae4543db2de7d7770b62a8f9b8feef81934397862f8ed"
+  },
+  {
+    "path": "apps/admin/src/api/profile-lifecycle-contract.ts",
+    "sha256": "422532f329f6d76d22658312882d7f30869c9cc5c472059cbcc4ebf6b357c2d9"
+  },
+  {
+    "path": "tests/unit/admin/client.test.ts",
+    "sha256": "2c4d74c76ff4f01e6f2eb5c3c88de498afdf21acc6d317cdf8dacd7d1072abab"
+  },
+  {
+    "path": "apps/admin/src/api/owner-console-client.test.ts",
+    "sha256": "d10e3fdf5e467e0b566e3e7fc6146ba16e0d57d657d7fb44618841e8d3367708"
+  },
+  {
+    "path": "apps/admin/src/api/profile-lifecycle-contract.test.ts",
+    "sha256": "9137925808e84150332a867b8482d474f7fd8fedda4e3e8892df7a9b5ee8084f"
+  }
+]

@@ -1,0 +1,522 @@
+--- a/tests/integration/storage/test_owner_consent_views.py
++++ b/tests/integration/storage/test_owner_consent_views.py
+@@ -28,7 +28,12 @@
+ 
+ 
+ def _service(rt: Any) -> Any:
+-    return build_task1_identity_container(rt.factory, rt.clock, rt.keys).identity_services.consents
++    return build_task1_identity_container(
++        rt.factory,
++        rt.clock,
++        rt.keys,
++        budget_guard=rt.budget_guard,
++    ).identity_services.consents
+ 
+ 
+ def _reader(rt: Any, **overrides: Any) -> Any:
+--- a/tests/integration/storage/test_owner_memory_mutations.py
++++ b/tests/integration/storage/test_owner_memory_mutations.py
+@@ -38,7 +38,6 @@
+ )
+ from tuntun_core.bootstrap.container import (
+     build_task1_identity_container,
+-    build_task1_sqlcipher_uow_factory,
+ )
+ from tuntun_core.bootstrap.owner_mutations import build_owner_profile_mutation_runtime
+ from tuntun_core.bootstrap.owner_provider_budget_sources import (
+@@ -55,7 +54,10 @@
+ from tuntun_core.services.providers.review import RuntimeProviderIdentity
+ from tuntun_core.services.storage_time import utc_storage
+ 
+-from tests.identity_support import task1_test_identity_keys
++from tests.identity_support import (
++    build_test_task1_accounting_factory,
++    task1_test_identity_keys,
++)
+ from tests.integration.data_lifecycle.test_export_delete import (
+     _CompletingManagedBackupCatalog,
+     _insert_lifecycle_subject,
+@@ -157,10 +159,14 @@
+             authority_generation=1,
+             version=1,
+         )
+-    factory = build_task1_sqlcipher_uow_factory(database.engine, clock, keys)
++    factory, budget_guard = build_test_task1_accounting_factory(database.engine, clock, keys)
+     try:
+         identity = build_task1_identity_container(
+-            factory, clock, keys, action_authorities_installed=True
++            factory,
++            clock,
++            keys,
++            budget_guard=budget_guard,
++            action_authorities_installed=True,
+         )
+         actions = build_sqlcipher_action_memory_runtime(
+             factory,
+--- a/tests/integration/storage/test_owner_metadata_views.py
++++ b/tests/integration/storage/test_owner_metadata_views.py
+@@ -15,11 +15,13 @@
+ from tuntun_core.adapters.sqlcipher.profile_crypto import ProfileCrypto
+ from tuntun_core.api.owner_auth import OwnerRequestContext
+ from tuntun_core.api.profile_consent_dtos import ProfileFilter
+-from tuntun_core.bootstrap.container import build_task1_sqlcipher_uow_factory
+ from tuntun_core.domain.profile import ProfileClass
+ from tuntun_core.services.storage_time import utc_storage
+ 
+-from tests.identity_support import task1_test_identity_keys
++from tests.identity_support import (
++    build_test_task1_accounting_factory,
++    task1_test_identity_keys,
++)
+ from tests.integration.storage import test_production_owner_passkeys as auth
+ 
+ pytestmark = pytest.mark.asyncio
+@@ -36,6 +38,7 @@
+ class Runtime:
+     engine: Any
+     factory: Any
++    budget_guard: Any
+     clock: Clock
+     keys: Any
+     context: OwnerRequestContext
+@@ -73,7 +76,7 @@
+                 str(owner),
+             ),
+         )
+-    factory = build_task1_sqlcipher_uow_factory(engine, clock, keys)
++    factory, budget_guard = build_test_task1_accounting_factory(engine, clock, keys)
+     service = auth._owner_service(factory, None, clock)
+     reader = reader_type(
+         household_id=household, async_uow_factory=factory, clock=clock, keys=keys, authority=service
+@@ -85,7 +88,18 @@
+ 
+     sa.event.listen(engine, "before_cursor_execute", observe)
+     try:
+-        yield Runtime(engine, factory, clock, keys, context, service, reader, crypto, statements)
++        yield Runtime(
++            engine,
++            factory,
++            budget_guard,
++            clock,
++            keys,
++            context,
++            service,
++            reader,
++            crypto,
++            statements,
++        )
+     finally:
+         sa.event.remove(engine, "before_cursor_execute", observe)
+         await factory.aclose()
+@@ -577,7 +591,12 @@
+ 
+     rt = runtime
+     subject = _profile(rt)
+-    identity = build_task1_identity_container(rt.factory, rt.clock, rt.keys)
++    identity = build_task1_identity_container(
++        rt.factory,
++        rt.clock,
++        rt.keys,
++        budget_guard=rt.budget_guard,
++    )
+     service = identity.identity_services.profiles
+     support = persona.Runtime(
+         rt.factory,
+@@ -624,7 +643,12 @@
+ 
+     rt = runtime
+     child = _profile(rt, "k2")
+-    identity = build_task1_identity_container(rt.factory, rt.clock, rt.keys)
++    identity = build_task1_identity_container(
++        rt.factory,
++        rt.clock,
++        rt.keys,
++        budget_guard=rt.budget_guard,
++    )
+     signer = HmacReceiptSigner(rt.keys.receipt.root_key, key_id=rt.keys.receipt.key_id)
+     fields = (
+         rt.household,
+--- a/tests/integration/storage/test_owner_profile_mutations.py
++++ b/tests/integration/storage/test_owner_profile_mutations.py
+@@ -24,7 +24,6 @@
+ )
+ from tuntun_core.bootstrap.container import (
+     build_task1_identity_container,
+-    build_task1_sqlcipher_uow_factory,
+ )
+ from tuntun_core.bootstrap.owner_mutations import (
+     OwnerProfileMutationRuntime,
+@@ -41,6 +40,7 @@
+ from tuntun_core.services.providers.review import RuntimeProviderIdentity
+ 
+ from tests.integration.api import test_owner_app_composition as api_support
++from tests.identity_support import build_test_task1_accounting_factory
+ from tests.integration.data_lifecycle.test_export_delete import (
+     _CompletingManagedBackupCatalog,
+     _insert_lifecycle_subject,
+@@ -159,10 +159,18 @@
+             ),
+         )
+         assert connection.exec_driver_sql("SELECT count(*) FROM sessions").scalar_one() == 0
+-    factory = build_task1_sqlcipher_uow_factory(migrated_database.engine, clock, keys)
++    factory, budget_guard = build_test_task1_accounting_factory(
++        migrated_database.engine,
++        clock,
++        keys,
++    )
+     try:
+         identity = build_task1_identity_container(
+-            factory, clock, keys, action_authorities_installed=True
++            factory,
++            clock,
++            keys,
++            budget_guard=budget_guard,
++            action_authorities_installed=True,
+         )
+         actions = build_sqlcipher_action_memory_runtime(
+             factory,
+--- a/tests/integration/storage/test_owner_profile_results.py
++++ b/tests/integration/storage/test_owner_profile_results.py
+@@ -28,7 +28,6 @@
+ )
+ from tuntun_core.bootstrap.container import (
+     build_task1_identity_container,
+-    build_task1_sqlcipher_uow_factory,
+ )
+ from tuntun_core.bootstrap.owner_mutations import build_owner_profile_mutation_runtime
+ from tuntun_core.bootstrap.owner_provider_budget_sources import (
+@@ -49,6 +48,7 @@
+     _profile_export_writer,
+     _task1_test_keys,
+ )
++from tests.identity_support import build_test_task1_accounting_factory
+ from tests.integration.storage import test_production_owner_passkeys as passkeys
+ from tests.owner_privacy_read_support import disabled_owner_privacy_read_bundles
+ from tests.unit.api.test_owner_reachy_access_sources import sources as _reachy_access_sources
+@@ -148,10 +148,18 @@
+                 str(owner_id),
+             ),
+         )
+-    factory = build_task1_sqlcipher_uow_factory(migrated_database.engine, clock, keys)
++    factory, budget_guard = build_test_task1_accounting_factory(
++        migrated_database.engine,
++        clock,
++        keys,
++    )
+     try:
+         identity = build_task1_identity_container(
+-            factory, clock, keys, action_authorities_installed=True
++            factory,
++            clock,
++            keys,
++            budget_guard=budget_guard,
++            action_authorities_installed=True,
+         )
+         actions = build_sqlcipher_action_memory_runtime(
+             factory,
+--- a/tests/integration/storage/test_owner_read_runtime.py
++++ b/tests/integration/storage/test_owner_read_runtime.py
+@@ -222,7 +222,6 @@
+     )
+     from tuntun_core.bootstrap.container import (
+         build_task1_identity_container,
+-        build_task1_sqlcipher_uow_factory,
+     )
+     from tuntun_core.bootstrap.owner_mutations import build_owner_profile_mutation_runtime
+     from tuntun_core.services.auth.webauthn import WebAuthnRelyingParty
+@@ -237,6 +236,7 @@
+         _task1_test_keys,
+     )
+     from tests.integration.storage import test_owner_profile_mutations as mutation_support
++    from tests.identity_support import build_test_task1_accounting_factory
+     from tests.security.test_loopback_dpop import _proof
+ 
+     engine = migrated_database.engine
+@@ -319,7 +319,7 @@
+             ),
+         )
+ 
+-    factory = build_task1_sqlcipher_uow_factory(engine, clock, keys)
++    factory, budget_guard = build_test_task1_accounting_factory(engine, clock, keys)
+     rollback_events: list[bool] = []
+     observing_rollbacks = False
+     try:
+@@ -345,6 +345,7 @@
+             factory,
+             clock,
+             keys,
++            budget_guard=budget_guard,
+             action_authorities_installed=True,
+         )
+         actions = build_sqlcipher_action_memory_runtime(
+--- a/tests/integration/storage/test_owner_recovery_runtime.py
++++ b/tests/integration/storage/test_owner_recovery_runtime.py
+@@ -21,7 +21,6 @@
+ from tuntun_core.adapters.sqlcipher.async_unit_of_work import AsyncUnitOfWorkFactory
+ from tuntun_core.bootstrap.container import (
+     build_task1_identity_container,
+-    build_task1_sqlcipher_uow_factory,
+ )
+ from tuntun_core.services.actions.parameter_binding import access_change_parameters
+ from tuntun_core.services.auth.local import (
+@@ -43,7 +42,10 @@
+ from tuntun_core.services.storage_time import utc_storage
+ from tuntun_testing.fake_clock import FakeClock  # type: ignore[import-untyped]
+ 
+-from tests.identity_support import task1_test_identity_keys
++from tests.identity_support import (
++    build_test_task1_accounting_factory,
++    task1_test_identity_keys,
++)
+ from tests.integration.storage.conftest import MigratedDatabase
+ 
+ pytestmark = pytest.mark.asyncio
+@@ -196,9 +198,18 @@
+     clock = FakeClock(NOW)
+     keys = task1_test_identity_keys()
+     seed_owner(migrated_database.engine, clock.now())
+-    factory = build_task1_sqlcipher_uow_factory(migrated_database.engine, clock, keys)
++    factory, budget_guard = build_test_task1_accounting_factory(
++        migrated_database.engine,
++        clock,
++        keys,
++    )
+     try:
+-        services = build_task1_identity_container(factory, clock, keys).identity_services
++        services = build_task1_identity_container(
++            factory,
++            clock,
++            keys,
++            budget_guard=budget_guard,
++        ).identity_services
+         yield RecoveryRuntime(migrated_database.engine, clock, keys, factory, services)
+     finally:
+         await factory.aclose()
+@@ -220,9 +231,18 @@
+     )
+     clock = FakeClock(NOW)
+     keys = task1_test_identity_keys()
+-    factory = build_task1_sqlcipher_uow_factory(migrated_database.engine, clock, keys)
++    factory, budget_guard = build_test_task1_accounting_factory(
++        migrated_database.engine,
++        clock,
++        keys,
++    )
+     try:
+-        services = build_task1_identity_container(factory, clock, keys).identity_services
++        services = build_task1_identity_container(
++            factory,
++            clock,
++            keys,
++            budget_guard=budget_guard,
++        ).identity_services
+         assert services.recovery._authentication is services.authentication
+         assert services.recovery._presence is services.local_presence
+         assert services.recovery._uow_factory is factory
+--- a/tests/integration/storage/test_production_owner_passkeys.py
++++ b/tests/integration/storage/test_production_owner_passkeys.py
+@@ -50,7 +50,6 @@
+ from tuntun_core.bootstrap.action_memory import build_sqlcipher_action_memory_runtime
+ from tuntun_core.bootstrap.container import (
+     build_task1_identity_container,
+-    build_task1_sqlcipher_uow_factory,
+ )
+ from tuntun_core.services.actions.approval_evidence import ApprovalEvidenceCommitments
+ from tuntun_core.services.actions.parameter_binding import (
+@@ -68,7 +67,10 @@
+ from tuntun_core.services.identity.runtime import PrivateCommitmentService
+ from tuntun_core.services.storage_time import utc_storage
+ 
+-from tests.identity_support import task1_test_identity_keys
++from tests.identity_support import (
++    build_test_task1_accounting_factory,
++    task1_test_identity_keys,
++)
+ from tests.integration.storage import test_owner_approval_evidence_producers as approval_support
+ 
+ pytestmark = pytest.mark.asyncio
+@@ -914,9 +916,17 @@
+ 
+     keys = task1_test_identity_keys()
+     clock = _Clock()
+-    factory = build_task1_sqlcipher_uow_factory(migrated_database.engine, clock, keys)
++    factory, budget_guard = build_test_task1_accounting_factory(
++        migrated_database.engine,
++        clock,
++        keys,
++    )
+     identity = build_task1_identity_container(
+-        factory, clock, keys, action_authorities_installed=True
++        factory,
++        clock,
++        keys,
++        budget_guard=budget_guard,
++        action_authorities_installed=True,
+     )
+     try:
+         runtime = build_sqlcipher_action_memory_runtime(
+--- a/tests/integration/storage/test_profile_persona_version_coherence.py
++++ b/tests/integration/storage/test_profile_persona_version_coherence.py
+@@ -14,7 +14,6 @@
+ from tuntun_core.adapters.sqlcipher.profile_crypto import ProfileCrypto
+ from tuntun_core.bootstrap.container import (
+     build_task1_identity_container,
+-    build_task1_sqlcipher_uow_factory,
+ )
+ from tuntun_core.domain.profile import (
+     ConsentPurpose,
+@@ -34,7 +33,10 @@
+ )
+ from tuntun_core.services.storage_time import utc_storage
+ 
+-from tests.identity_support import task1_test_identity_keys
++from tests.identity_support import (
++    build_test_task1_accounting_factory,
++    task1_test_identity_keys,
++)
+ 
+ pytestmark = pytest.mark.asyncio
+ 
+@@ -144,8 +146,17 @@
+ def _runtime(migrated_database: Any) -> Runtime:
+     keys = task1_test_identity_keys()
+     clock = Clock()
+-    factory = build_task1_sqlcipher_uow_factory(migrated_database.engine, clock, keys)
+-    identity = build_task1_identity_container(factory, clock, keys)
++    factory, budget_guard = build_test_task1_accounting_factory(
++        migrated_database.engine,
++        clock,
++        keys,
++    )
++    identity = build_task1_identity_container(
++        factory,
++        clock,
++        keys,
++        budget_guard=budget_guard,
++    )
+     service = identity.identity_services.profiles
+     return Runtime(
+         factory=factory,
+--- a/tests/integration/test_owner_provider_budget_http.py
++++ b/tests/integration/test_owner_provider_budget_http.py
+@@ -23,7 +23,6 @@
+ )
+ from tuntun_core.bootstrap.container import (
+     build_task1_identity_container,
+-    build_task1_sqlcipher_uow_factory,
+ )
+ from tuntun_core.bootstrap.owner_mutations import build_owner_profile_mutation_runtime
+ from tuntun_core.bootstrap.owner_provider_budget_sources import (
+@@ -46,7 +45,10 @@
+     encode_cloud_tts_activation_evidence,
+ )
+ 
+-from tests.identity_support import task1_test_identity_keys
++from tests.identity_support import (
++    build_test_task1_accounting_factory,
++    task1_test_identity_keys,
++)
+ from tests.integration.data_lifecycle.test_export_delete import (
+     _CompletingManagedBackupCatalog,
+     _profile_export_verifier,
+@@ -170,12 +172,13 @@
+                 str(owner_id),
+             ),
+         )
+-    factory = build_task1_sqlcipher_uow_factory(engine, clock, keys)
++    factory, budget_guard = build_test_task1_accounting_factory(engine, clock, keys)
+     try:
+         identity = build_task1_identity_container(
+             factory,
+             clock,
+             keys,
++            budget_guard=budget_guard,
+             action_authorities_installed=True,
+         )
+         actions = build_sqlcipher_action_memory_runtime(
+--- a/tests/security/test_persisted_suppression_receipts.py
++++ b/tests/security/test_persisted_suppression_receipts.py
+@@ -28,7 +28,6 @@
+ from tuntun_core.bootstrap.action_memory import build_sqlcipher_action_memory_runtime
+ from tuntun_core.bootstrap.container import (
+     build_task1_identity_container,
+-    build_task1_sqlcipher_uow_factory,
+ )
+ from tuntun_core.services.actions.parameter_binding import ActionParameterBindingVerifier
+ from tuntun_core.services.actions.receipts import ActionReceiptValidator
+@@ -43,7 +42,10 @@
+     ReleaseCandidateBinding,
+     main,
+ )
+-from tests.identity_support import task1_test_identity_keys
++from tests.identity_support import (
++    build_test_task1_accounting_factory,
++    task1_test_identity_keys,
++)
+ from tests.integration.actions.test_external_execution import (
+     _NOW,
+     _build_environment,
+@@ -140,11 +142,12 @@
+     issued_at = datetime.now(UTC) - timedelta(minutes=1)
+     expires_at = issued_at + timedelta(days=1)
+     clock = _Clock(issued_at)
+-    factory = build_task1_sqlcipher_uow_factory(engine, clock, keys)
++    factory, budget_guard = build_test_task1_accounting_factory(engine, clock, keys)
+     identity = build_task1_identity_container(
+         factory,
+         clock,
+         keys,
++        budget_guard=budget_guard,
+         action_authorities_installed=True,
+     )
+     action_memory = build_sqlcipher_action_memory_runtime(
+--- a/tests/security/test_recovery.py
++++ b/tests/security/test_recovery.py
+@@ -41,7 +41,10 @@
+ from tuntun_core.services.storage_time import parse_utc_storage, utc_storage
+ from tuntun_testing.fake_clock import FakeClock  # type: ignore[import-untyped]
+ 
+-from tests.identity_support import task1_test_identity_keys
++from tests.identity_support import (
++    build_test_task1_accounting_factory,
++    task1_test_identity_keys,
++)
+ from tests.unit.privacy.sqlcipher_support import SqlcipherDatabase, migrated_sqlcipher_database
+ 
+ pytestmark = pytest.mark.asyncio
+@@ -185,11 +188,16 @@
+     clock: FakeClock,
+ ) -> tuple[LocalAuthenticationService, RecoveryService, LocalPresenceService]:
+     keys = task1_test_identity_keys()
+-    uow_factory = build_task1_sqlcipher_uow_factory(database.engine, clock, keys)
++    uow_factory, budget_guard = build_test_task1_accounting_factory(
++        database.engine,
++        clock,
++        keys,
++    )
+     authentication = build_task1_identity_container(
+         uow_factory,
+         clock,
+         keys,
++        budget_guard=budget_guard,
+     ).identity_services.authentication
+     assert isinstance(authentication, LocalAuthenticationService)
+     presence = _presence_service(database, clock)
+@@ -985,11 +993,16 @@
+ ) -> None:
+     _seed_owner(auth_database.engine)
+     keys = task1_test_identity_keys()
+-    uow_factory = build_task1_sqlcipher_uow_factory(auth_database.engine, clock, keys)
++    uow_factory, budget_guard = build_test_task1_accounting_factory(
++        auth_database.engine,
++        clock,
++        keys,
++    )
+     authentication = build_task1_identity_container(
+         uow_factory,
+         clock,
+         keys,
++        budget_guard=budget_guard,
+     ).identity_services.authentication
+     assert isinstance(authentication, LocalAuthenticationService)
+     binding = _binding()

@@ -1,0 +1,12 @@
+Command: MYPYPATH=apps/core/src:packages/contracts/src:packages/testing/src:packages/privacy_atomic/src .venv/bin/python -m mypy --follow-imports=silent scripts/release_ceremony_composition.py
+Baseline before Task 2 edits; exit 1.
+scripts/release_ceremony_composition.py:190: error: "object" has no attribute "require_current"  [attr-defined]
+scripts/release_ceremony_composition.py:197: error: "object" has no attribute "require_current"  [attr-defined]
+scripts/release_ceremony_composition.py:619: error: Argument "latency_receipt_verifier" to "VerificationDependencies" has incompatible type "object"; expected "LatencyDeviationReceiptVerifier"  [arg-type]
+scripts/release_ceremony_composition.py:622: error: Argument "family_review_receipt_verifier" to "VerificationDependencies" has incompatible type "object"; expected "FamilyReviewReceiptVerifier"  [arg-type]
+scripts/release_ceremony_composition.py:625: error: Argument "family_consent_receipt_verifier" to "VerificationDependencies" has incompatible type "object"; expected "FamilyConsentReceiptVerifier"  [arg-type]
+scripts/release_ceremony_composition.py:1253: error: "object" has no attribute "expires_at"  [attr-defined]
+scripts/release_ceremony_composition.py:1255: error: "object" has no attribute "candidate_version"  [attr-defined]
+scripts/release_ceremony_composition.py:1256: error: "object" has no attribute "candidate_commit"  [attr-defined]
+pyproject.toml: note: unused section(s): module = ['LocalAuthentication']
+Found 8 errors in 1 file (checked 1 source file)

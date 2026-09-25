@@ -1,0 +1,10 @@
+[
+  {
+    "path": "apps/core/src/tuntun_core/bootstrap/container.py",
+    "sha256": "2bd836b28961948dbd15e730b01c061e37a412ec1e1a89a78a80e48311cf4aab"
+  },
+  {
+    "path": "tests/integration/providers/test_gateway_runtime_wiring.py",
+    "sha256": "f273bafdfeca7f71688507dec30d7728b126ab7866afe3aec81e44c2168f978a"
+  }
+]

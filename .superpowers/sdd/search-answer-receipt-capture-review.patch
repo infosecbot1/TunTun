@@ -1,0 +1,214 @@
+diff --git a/.superpowers/sdd/answer-receipt-capture-before/test_search_status_answer_shells.py b/tests/integration/search/test_search_status_answer_shells.py
+index a1d854d..a17a958 100644
+--- a/.superpowers/sdd/answer-receipt-capture-before/test_search_status_answer_shells.py
++++ b/tests/integration/search/test_search_status_answer_shells.py
+@@ -1,21 +1,24 @@
+ """Actual B2/C lexical shells with genuine authorization and finance sources."""
+ 
+ from __future__ import annotations
+ 
+ import asyncio
+-from contextlib import asynccontextmanager
++from contextlib import asynccontextmanager, suppress
+ from datetime import timedelta
+ 
+ import pytest
+ from sqlalchemy.engine import Connection, Engine
+-from tuntun_core.adapters.sqlcipher.async_unit_of_work import AsyncUnitOfWork
++from tuntun_core.adapters.sqlcipher.async_unit_of_work import (
++    AsyncUnitOfWork,
++    AsyncUnitOfWorkFactory,
++)
+ from tuntun_core.adapters.sqlcipher.search_status_repository import (
+     SearchStatusWriteConflict,
+     SqlSearchStatusRepository,
+ )
+ from tuntun_core.adapters.sqlcipher.unit_of_work import UnitOfWork
+ from tuntun_core.services.search.operation_handoff import _OperationHandoff, _SearchOperationClosed
+ from tuntun_core.services.search.receipts import ControlledSearchReceiptStore
+ from tuntun_core.services.search.status_writes import _WorkerFacet
+ from tuntun_core.services.search.two_pass import TwoPassSearchOrchestrator
+ from tuntun_core.workflows.conversation import ControlledSearchPlannedBranch
+@@ -49,33 +52,151 @@ class _Primary(RuntimeError):
+ 
+ class _Secondary(RuntimeError):
+     pass
+ 
+ 
+ def _forbidden(*args, **kwargs):
+     raise AssertionError("unexpected authority/native operation")
+ 
+ 
+ @asynccontextmanager
+-async def _case(database, clock, catalog, evidence, path):
++async def _observed_answer_fixture(database, clock, catalog, evidence, *, invoke, subject_mode):
++    captured = None
++    primary = None
++    with pytest.MonkeyPatch.context() as patch:
++        try:
++            async with answer_fixture(
++                database,
++                clock,
++                catalog,
++                evidence,
++                invoke=invoke,
++                orchestrators=lambda f: _ReceiptFactory(f, "answer"),
++                subject_mode=subject_mode,
++            ) as f:
++                if subject_mode == "captured":
++                    captured = f
++                    _observe_answer_capture(f, patch)
++                yield f
++        except BaseException as error:
++            primary = error
++            raise
++        finally:
++            if captured is not None:
++                try:
++                    _check_answer_capture(captured)
++                except BaseException as error:
++                    _retain_answer_capture_error(captured, error)
++                    if primary is None:
++                        raise
++                    with suppress(BaseException):
++                        BaseException.add_note(
++                            primary, f"Answer original custody retained: {type(error).__name__}"
++                        )
++
++
++def _retain_answer_capture_error(f, error):
++    if not any(item is error for item in f.database.additional_cleanup_errors):
++        f.database.additional_cleanup_errors.append(error)
++
++
++def _observe_answer_capture(f, patch):
++    capture = f.capture
++    assert capture is not None and f.originals is capture.originals
++    assert f.provider_context is capture.context and f.subject is capture.subject
++    assert f.sessions is capture.sessions and f.sessions.active is f.admission
++    assert f.tracker is capture.tracker and f.adult is capture.adult
++    assert f.bridge._subject_source is capture.source
++    assert capture.source._uow_factory is f.database.factory
++    f.capture_originals = capture.originals
++    f.capture_entries = []
++    f.capture_cleanups = []
++    make, enter, request = (
++        AsyncUnitOfWorkFactory.__call__,
++        AsyncUnitOfWork.__aenter__,
++        _OperationHandoff._request,
++    )
++
++    def observe_make(factory):
++        original = make(factory)
++        if factory is f.database.factory:
++            try:
++                assert not any(item is original for item in f.capture_originals)
++                assert not any(item is original for item in capture.setup_originals)
++                f.capture_originals.append(original)
++            except BaseException as error:
++                _retain_answer_capture_error(f, error)
++                raise
++        return original
++
++    async def observe_enter(original):
++        if original._transaction_lock is f.database.factory._transaction_lock:
++            try:
++                assert sum(item is original for item in f.capture_originals) == 1
++                assert not any(item is original for item in f.capture_entries)
++                f.capture_entries.append(original)
++            except BaseException as error:
++                _retain_answer_capture_error(f, error)
++                raise
++        return await enter(original)
++
++    def observe_request(handoff, record, reason):
++        cleanup = request(handoff, record, reason)
++        if handoff is f.workflow._handoff:
++            if not any(item is cleanup for item in f.capture_cleanups):
++                f.capture_cleanups.append(cleanup)
++            task = cleanup.owner
++            if task is not None:
++                retained = f.database.additional_cleanup_tasks
++                if not any(item is task for item in retained):
++                    retained.append(task)
++                assert sum(item is task for item in retained) == 1
++        return cleanup
++
++    patch.setattr(AsyncUnitOfWorkFactory, "__call__", observe_make)
++    patch.setattr(AsyncUnitOfWork, "__aenter__", observe_enter)
++    patch.setattr(_OperationHandoff, "_request", observe_request)
++
++
++def _check_answer_capture(f):
++    assert f.capture.originals is f.capture_originals
++    for original in f.capture_originals:
++        assert sum(item is original for item in f.capture_originals) == 1
++        assert sum(item is original for item in f.capture_entries) == 1
++        if not original.terminal_release_complete:
++            raise RuntimeError("answer_capture_original_pending")
++    for cleanup in f.capture_cleanups:
++        if cleanup.setup_error is not None:
++            raise cleanup.setup_error
++        task = cleanup.owner
++        if task is None or not task.done():
++            raise RuntimeError("answer_capture_cleanup_pending")
++        result = task.result()
++        if result.error is not None:
++            raise result.error
++
++
++@asynccontextmanager
++async def _case(database, clock, catalog, evidence, path, *, subject_mode="unprepared"):
+     async def invoke(payload):
+         return provider_response()
+ 
+-    async with answer_fixture(
++    async with _observed_answer_fixture(
+         database,
+         clock,
+         catalog,
+         evidence,
+         invoke=invoke,
+-        orchestrators=lambda f: _ReceiptFactory(f, "answer"),
++        subject_mode=subject_mode,
+     ) as f:
+-        plan = await f.workflow.decide(f.admission.turn_id, _provider_context())
++        context = f.provider_context if subject_mode == "captured" else _provider_context()
++        plan = await f.workflow.decide(f.admission.turn_id, context)
+         assert type(plan) is ControlledSearchPlannedBranch
+         f.handoff = f.workflow._handoff
+         f.record = f.handoff.answer(f.admission.turn_id, plan)
+         intent = plan.request_intent
+         request = await f.workflow._adapter_authorizer.authorize(
+             route_authorization_id=plan.route.route_authorization_id,
+             turn_id=f.admission.turn_id,
+             query_fragment=intent.query_fragment,
+             locale=intent.locale,
+             freshness_need=intent.freshness_need,
+diff --git a/.superpowers/sdd/answer-receipt-capture-before/test_search_receipts.py b/tests/integration/search/test_search_receipts.py
+index 6b4705a..f0bc143 100644
+--- a/.superpowers/sdd/answer-receipt-capture-before/test_search_receipts.py
++++ b/tests/integration/search/test_search_receipts.py
+@@ -256,21 +256,21 @@ def _store(
+         status=status,
+         status_repository=status_repository,
+     )
+ 
+ 
+ @asynccontextmanager
+ async def _owned_receipt_case(database, clock, catalog, evidence, *, path="preparation"):
+     # Local import avoids cycles through the shared fixture's caller modules.
+     from tests.integration.search.test_search_status_answer_shells import _case
+ 
+-    async with _case(database, clock, catalog, evidence, path) as fixture:
++    async with _case(database, clock, catalog, evidence, path, subject_mode="captured") as fixture:
+         # Retain the actual native factory, graph, signer and validation sources;
+         # only this module's original receipt signing configuration differs.
+         fixture.receipts = _store(
+             fixture.receipts._uow_factory,
+             clock,
+             evidence,
+             status=fixture.bridge._worker_facet(),
+             status_repository=fixture.repository,
+         )
+         fixture.orchestrator._receipts = fixture.receipts

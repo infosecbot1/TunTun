@@ -1,0 +1,4 @@
+781ddfaa83642b485972b77facfde64c3ce9b8465798ac8776652223bdd875c4  .superpowers/sdd/owner-approval-projection-correction-before/apps/core/src/tuntun_core/adapters/sqlcipher/owner_approval_history.py
+55c2741686e829de8347402d15d112de01db9d98948d8b0069cab90739f061cd  .superpowers/sdd/owner-approval-projection-correction-before/tests/unit/api/test_owner_approval_history_verifier.py
+f2d88e971f2368ddf87e54bafdd414dffbdc6fb6f9404ecbc46074572acc0e9a  .superpowers/sdd/owner-approval-projection-correction-before/apps/core/src/tuntun_core/api/owner_approval_projection.py
+12a125deac440e6eb232bada34573f4c790bc6f0b654643d7059eef527644d79  .superpowers/sdd/owner-approval-projection-correction-before/tests/unit/api/test_owner_approval_projection.py

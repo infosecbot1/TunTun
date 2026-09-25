@@ -1,0 +1,7 @@
+001e33054d4964677485e3cf21c2be209814e67654e1ca64ddbcf567380aa09a  apps/admin/src/app.tsx
+da270a1073552dcb03d899c64d8b9e7e0698edc1c1e84dcc29189da978da7170  apps/admin/src/app.test.tsx
+e616831c7d4250a5904463dbc0cec998071f253adad7debd55678ea9b9fd592a  apps/admin/src/i18n.ts
+553d4db5db7b369b247ff46d98a616f1c32b1d86190e8ea798e17fe690ae8e53  apps/admin/src/i18n.test.ts
+33a30ddd389d4ff53d435f2bc64fbbaa6b013db288474b5ced291512d173b2b1  apps/admin/src/privacy-effect-messages.ts
+0f5109ca315d32c42fb282ed2de8bc407b2534119b211c9f34cfb1ada5b692ba  apps/admin/src/privacy-effect-messages.test.ts
+67433d4d85469a744671d34c214fdd4655e972601a8dc6ef5883b1506ad5426d  apps/admin/src/admin-root.test.tsx

@@ -1,0 +1,1290 @@
+--- a/apps/core/src/tuntun_core/services/search/receipts.py
++++ b/apps/core/src/tuntun_core/services/search/receipts.py
+@@ -150,9 +150,7 @@
+ 
+     @staticmethod
+     def key_for_turn(turn_id: UUID) -> str:
+-        if type(turn_id) is not UUID:
+-            raise TypeError("search receipt turn id must be an exact UUID")
+-        return f"{_RECEIPT_PREFIX}{turn_id}"
++        return search_receipt_key_for_turn(turn_id)
+ 
+     async def load_for_turn(self, turn_id: UUID) -> SearchReceipt | None:
+         key = self.key_for_turn(turn_id)
+@@ -161,7 +159,7 @@
+             await uow.rollback()
+         if raw is None:
+             return None
+-        return _parse_receipt(raw)
++        return parse_persisted_search_receipt(raw)
+ 
+     async def record(self, draft: SearchReceiptDraft) -> SearchReceipt:
+         if type(draft) is not SearchReceiptDraft:
+@@ -498,8 +496,18 @@
+     if type(row[0]) is not str:
+         raise PermissionError("search_receipt_binding")
+     return row[0]
++
++
++def search_receipt_key_for_turn(turn_id: UUID) -> str:
++    if type(turn_id) is not UUID:
++        raise TypeError("search receipt turn id must be an exact UUID")
++    return f"{_RECEIPT_PREFIX}{turn_id}"
+ 
+ 
++def parse_persisted_search_receipt(raw: object) -> SearchReceipt:
++    return _parse_receipt(raw)
++
++
+ def _parse_receipt(raw: object) -> SearchReceipt:
+     if type(raw) is not str:
+         raise PermissionError("search_receipt_binding")
+--- a/apps/core/src/tuntun_core/services/search/route_authorization.py
++++ b/apps/core/src/tuntun_core/services/search/route_authorization.py
+@@ -1025,8 +1025,223 @@
+             raise RuntimeError("search route deletion lost ownership")
+         deleted_route_ids.append(route.route_authorization_id)
+     return tuple(deleted_route_ids)
++
++
++def _profile_search_pending(reason: str) -> RuntimeError:
++    from tuntun_core.services.data_lifecycle.deletion import ManagedBackupReconciliationPending
+ 
++    return ManagedBackupReconciliationPending(reason)
++
++
++def _profile_search_graph(
++    db: UnitOfWorkProtocol,
++) -> tuple[dict[UUID, SearchRouteAuthorization], dict[str, tuple[UUID, ...]]]:
++    """Read the complete ownership graph, without repairing ambiguous history."""
++    # Receipt persistence depends on this module; defer the reciprocal parser import.
++    from tuntun_core.services.search.receipts import (
++        parse_persisted_search_receipt,
++        search_receipt_key_for_turn,
++    )
+ 
++    routes: dict[UUID, SearchRouteAuthorization] = {}
++    receipts: dict[str, tuple[UUID, ...]] = {}
++    for key, raw in db.exec_driver_sql(
++        "SELECT key,value_json FROM runtime_settings WHERE key GLOB 'search.route.authorization.*'"
++    ).fetchall():
++        try:
++            route = parse_persisted_search_route_authorization(raw)
++            if key != SqlSearchRouteAuthorizations._key(route.route_authorization_id):
++                raise ValueError("route key mismatch")
++        except (PermissionError, ValueError):
++            raise _profile_search_pending("profile_search_receipt_integrity") from None
++        routes[route.route_authorization_id] = route
++
++    referenced: set[UUID] = set()
++    for key, raw in db.exec_driver_sql(
++        "SELECT key,value_json FROM runtime_settings WHERE key GLOB 'search.receipt.*'"
++    ).fetchall():
++        try:
++            receipt = parse_persisted_search_receipt(raw)
++            if key != search_receipt_key_for_turn(receipt.turn_id):
++                raise ValueError("receipt key mismatch")
++        except (PermissionError, ValueError):
++            raise _profile_search_pending("profile_search_receipt_integrity") from None
++        route_ids = receipt.route_authorization_ids
++        if any(route_id not in routes for route_id in route_ids):
++            raise _profile_search_pending("profile_search_receipt_orphan_unassignable")
++        receipt_routes = tuple(routes[route_id] for route_id in route_ids)
++        if (
++            not receipt_routes
++            or len(set(route_ids)) != len(route_ids)
++            or any(route.turn_id != receipt.turn_id for route in receipt_routes)
++            or len({route.subject_id for route in receipt_routes}) != 1
++            or len({route.household_id for route in receipt_routes}) != 1
++        ):
++            raise _profile_search_pending("profile_search_receipt_integrity")
++        receipts[key] = tuple(route_ids)
++        referenced.update(route_ids)
++
++    consumed: set[UUID] = set()
++    for scope, attempt in db.exec_driver_sql(
++        "SELECT scope,idempotency_key FROM idempotency_receipts "
++        "WHERE operation='search.route.consume'"
++    ).fetchall():
++        try:
++            route_id, attempt_id = UUID(scope), UUID(attempt)
++            if scope != str(route_id) or attempt != str(attempt_id):
++                raise ValueError("noncanonical marker")
++            route = routes[route_id]
++            if route.attempt_id != attempt_id:
++                raise ValueError("unassignable marker")
++        except (ValueError, TypeError, KeyError, AttributeError):
++            raise _profile_search_pending(
++                "profile_search_consumption_orphan_unassignable"
++            ) from None
++        try:
++            if sum(item.attempt_id == attempt_id for item in routes.values()) != 1:
++                raise _search_route_consumption_integrity()
++            _require_exact_search_route_consume_marker(
++                route, _search_route_consume_markers(db, route)
++            )
++            _require_profile_search_call(route, _search_route_provider_calls(db, route))
++        except PermissionError:
++            raise _profile_search_pending("profile_search_receipt_integrity") from None
++        consumed.add(route_id)
++    if not referenced.issubset(consumed):
++        raise _profile_search_pending("profile_search_receipt_integrity")
++    return routes, receipts
++
++
++def _require_profile_search_call(
++    route: SearchRouteAuthorization,
++    calls: tuple[tuple[Any, ...], ...],
++) -> tuple[Any, ...]:
++    if len(calls) != 1:
++        raise _search_route_consumption_integrity()
++    values = calls[0]
++    if (
++        len(values) != 19
++        or values[1:12]
++        != (
++            str(route.request_id),
++            str(route.attempt_id),
++            str(route.route_authorization_id),
++            str(route.budget_reservation_id),
++            route.purpose,
++            route.provider,
++            route.model,
++            None,
++            route.request_commitment.key_id,
++            route.request_commitment.value_b64,
++            route.purpose,
++        )
++        or values[13] != 1
++    ):
++        raise _search_route_consumption_integrity()
++    try:
++        if str(UUID(values[0])) != values[0]:
++            raise ValueError("noncanonical call")
++    except (ValueError, TypeError, AttributeError):
++        raise _search_route_consumption_integrity() from None
++    return values
++
++
++def require_profile_search_cleanup_complete_in_transaction(
++    db: UnitOfWorkProtocol,
++    *,
++    profile_id: UUID,
++) -> None:
++    if type(profile_id) is not UUID:
++        raise TypeError("profile id must be an exact UUID")
++    routes, _receipts = _profile_search_graph(db)
++    if any(route.subject_id == profile_id for route in routes.values()):
++        raise _profile_search_pending("profile_search_evidence_retained")
++
++
++def destroy_profile_search_evidence_in_transaction(
++    db: UnitOfWorkProtocol,
++    *,
++    subject_id: UUID,
++    now: datetime,
++) -> tuple[UUID, ...]:
++    """Delete exact profile evidence only after authentic provider finalization."""
++    if type(subject_id) is not UUID:
++        raise TypeError("search route subject_id must be an exact UUID")
++    now = _trusted_route_boundary_now(now)
++    routes, receipts = _profile_search_graph(db)
++    target_ids = {key for key, route in routes.items() if route.subject_id == subject_id}
++    consumed_ids: set[UUID] = set()
++    for route_id in sorted(target_ids, key=str):
++        route = routes[route_id]
++        calls = _search_route_provider_calls(db, route)
++        if not calls:
++            classification = _release_proven_unsent_search_route_budget_in_transaction(
++                db, route, now
++            )
++            if classification != "unconsumed":
++                raise _search_route_consumption_integrity()
++            continue
++        values = _require_profile_search_call(route, calls)
++        _require_exact_search_route_consume_marker(route, _search_route_consume_markers(db, route))
++        if (
++            values[12] not in {"succeeded", "failed", "cancelled", "ambiguous"}
++            or values[14] != "finished"
++        ):
++            raise _search_route_cleanup_integrity()
++        try:
++            parse_utc_storage(values[15])
++        except (TypeError, ValueError):
++            raise _search_route_cleanup_integrity() from None
++        reservation = db.exec_driver_sql(
++            "SELECT request_id,attempt_id,provider,model,category,pricing_version,"
++            "state,transport_phase,settled_at,reconciled_at FROM budget_reservations WHERE id=?",
++            (str(route.budget_reservation_id),),
++        ).fetchone()
++        if reservation is None or tuple(reservation[:6]) != (
++            str(route.request_id),
++            str(route.attempt_id),
++            route.provider,
++            route.model,
++            route.purpose,
++            route.pricing_version,
++        ):
++            raise _search_route_cleanup_integrity()
++        if reservation[6] not in {"released", "settled"} or reservation[7] != "finished":
++            raise _search_route_cleanup_integrity()
++        try:
++            parse_utc_storage(reservation[9])
++            if reservation[6] == "settled":
++                parse_utc_storage(reservation[8])
++        except (TypeError, ValueError):
++            raise _search_route_cleanup_integrity() from None
++        consumed_ids.add(route_id)
++
++    for key, route_ids in receipts.items():
++        if target_ids.intersection(route_ids):
++            if not set(route_ids).issubset(target_ids):
++                raise _profile_search_pending("profile_search_receipt_integrity")
++            deleted = db.exec_driver_sql("DELETE FROM runtime_settings WHERE key=?", (key,))
++            if deleted.rowcount != 1:
++                raise _search_route_cleanup_integrity()
++    for route_id in sorted(target_ids, key=str):
++        route = routes[route_id]
++        if route_id in consumed_ids:
++            deleted = db.exec_driver_sql(
++                "DELETE FROM idempotency_receipts WHERE operation='search.route.consume' "
++                "AND scope=? AND idempotency_key=? AND state='consumed'",
++                (str(route_id), str(route.attempt_id)),
++            )
++            if deleted.rowcount != 1:
++                raise _search_route_consumption_integrity()
++        deleted = db.exec_driver_sql(
++            "DELETE FROM runtime_settings WHERE key=?",
++            (SqlSearchRouteAuthorizations._key(route_id),),
++        )
++        if deleted.rowcount != 1:
++            raise _search_route_cleanup_integrity()
++    return tuple(sorted(target_ids, key=str))
++
++
+ class StaticSearchPolicyVersion:
+     def __init__(self, version: str) -> None:
+         if type(version) is not str or not 1 <= len(version) <= 128:
+--- a/apps/core/src/tuntun_core/adapters/sqlcipher/data_lifecycle.py
++++ b/apps/core/src/tuntun_core/adapters/sqlcipher/data_lifecycle.py
+@@ -26,17 +26,22 @@
+ from sqlalchemy.exc import IntegrityError as SqlAlchemyIntegrityError
+ from sqlalchemy.exc import OperationalError as SqlAlchemyOperationalError
+ from tuntun_contracts.actions import ActionReceipt
++from tuntun_contracts.budget import BudgetSettlementRequest
+ from tuntun_contracts.memory import MemoryReadContext, MemoryRecord
+ from tuntun_contracts.policy import AuthContext
+ from tuntun_contracts.ports import ClockPort
+ from tuntun_core.adapters.sqlcipher.async_unit_of_work import AsyncUnitOfWorkFactory
+ from tuntun_core.adapters.sqlcipher.connection import _registry_snapshot, open_sqlcipher
++from tuntun_core.adapters.sqlcipher.identity_repositories import (
++    finalize_revoked_subject_provider_calls_in_transaction,
++)
+ from tuntun_core.adapters.sqlcipher.local_memory import LocalMemoryQueryService
+ from tuntun_core.adapters.sqlcipher.memory_projection import current_memory_owner_generation
+ from tuntun_core.adapters.sqlcipher.profile_crypto import ProfileCrypto
+ from tuntun_core.config.secure_paths import ensure_private_directory
+ from tuntun_core.domain.profile import Profile
+ from tuntun_core.services.actions.approval_closure_port import ApprovalClosureHistoryPort
++from tuntun_core.services.budget.guard import BudgetGuard
+ from tuntun_core.services.data_lifecycle.backup import (
+     BackupCreateCommand,
+     BackupIntegrityState,
+@@ -69,8 +74,12 @@
+     _sanitize_result_filename,
+ )
+ from tuntun_core.services.identity.subject_revocation import SubjectAuthorityRevocationCascade
++from tuntun_core.services.identity.subject_revocation_handlers import (
++    ProviderRevocationEvidenceQuarantined,
++)
+ from tuntun_core.services.search.route_authorization import (
+-    release_and_delete_proven_unsent_search_routes_in_transaction,
++    destroy_profile_search_evidence_in_transaction,
++    require_profile_search_cleanup_complete_in_transaction,
+ )
+ from tuntun_core.services.storage_time import parse_utc_storage, utc_storage
+ from tuntun_core.services.transactions.identity_uow import IdentityUnitOfWork
+@@ -1982,11 +1991,6 @@
+             "AND json_extract(value_json,'$.route.subject_id')=?",
+             (str(profile_id),),
+         )
+-        release_and_delete_proven_unsent_search_routes_in_transaction(
+-            tx,
+-            subject_id=profile_id,
+-            now=parse_utc_storage(now_text),
+-        )
+     if _table_exists(tx, "auth_credentials"):
+         tx.exec_driver_sql(
+             "UPDATE auth_credentials SET active=0,revoked_at=? "
+@@ -2781,6 +2785,22 @@
+             await uow.commit()
+ 
+ 
++class SqlProfileDeletionSourceIntegrity:
++    def __init__(self, uow_factory: AsyncUnitOfWorkFactory) -> None:
++        self._uow_factory = uow_factory
++
++    async def require_profile_search_cleanup_complete(self, profile_id: UUID) -> None:
++        async with self._uow_factory() as uow:
++            try:
++                await uow.run_sync(
++                    lambda tx: require_profile_search_cleanup_complete_in_transaction(
++                        tx, profile_id=profile_id
++                    )
++                )
++            finally:
++                await uow.rollback()
++
++
+ class SqlProfileDataDestroyer:
+     def __init__(
+         self,
+@@ -2788,11 +2808,19 @@
+         clock: ClockPort,
+         *,
+         closures: ApprovalClosureHistoryPort,
++        budget_guard: BudgetGuard,
+         subject_revocations: SubjectAuthorityRevocationCascade | None = None,
+     ) -> None:
+         self._uow_factory = uow_factory
+         self._clock = clock
+         self._closures = closures
++        if (
++            type(budget_guard) is not BudgetGuard
++            or budget_guard._uow_factory is not uow_factory
++            or budget_guard._clock is not clock
++        ):
++            raise TypeError("profile deletion budget guard factory/clock mismatch")
++        self._budget_guard = budget_guard
+         self._subject_revocations = subject_revocations
+ 
+     async def destroy_profile_data(
+@@ -2805,18 +2833,35 @@
+             raise TypeError("profile data destruction requires exact profile identity")
+         if expected_version < 1 or type(auth) is not AuthContext or auth.subject_id is None:
+             raise PermissionError("profile_deletion_not_authorized")
+-        if self._subject_revocations is not None:
+-            return await self._destroy_with_subject_revocation_cascade(
+-                profile_id,
+-                expected_version,
+-                auth,
++        try:
++            if self._subject_revocations is not None:
++                return await self._destroy_with_subject_revocation_cascade(
++                    profile_id, expected_version, auth
++                )
++            return await self._destroy_without_subject_revocation_cascade(
++                profile_id, expected_version, auth
+             )
++        except ProviderRevocationEvidenceQuarantined as error:
++            if type(error.request) is not BudgetSettlementRequest:
++                raise TypeError("profile deletion quarantine request invalid") from error
++            await self._budget_guard.freeze_evidence_quarantine(
++                error.request, self._clock.now(), error.reason_code
++            )
++            raise PermissionError(error.reason_code) from error
+ 
+-        return await self._destroy_without_subject_revocation_cascade(
+-            profile_id,
+-            expected_version,
+-            auth,
++    def _destroy_profile_search_dependencies(
++        self,
++        tx: UnitOfWorkProtocol,
++        *,
++        profile_id: UUID,
++        now: datetime,
++    ) -> tuple[UUID, ...]:
++        finalize_revoked_subject_provider_calls_in_transaction(
++            tx, profile_id, now, self._budget_guard
+         )
++        deleted = destroy_profile_search_evidence_in_transaction(tx, subject_id=profile_id, now=now)
++        require_profile_search_cleanup_complete_in_transaction(tx, profile_id=profile_id)
++        return deleted
+ 
+     async def _destroy_with_subject_revocation_cascade(
+         self,
+@@ -2855,6 +2900,7 @@
+                 )
+ 
+                 def fence_and_close(tx: UnitOfWorkProtocol) -> None:
++                    self._destroy_profile_search_dependencies(tx, profile_id=profile_id, now=now)
+                     _mark_deletion_job_tombstone_pending(
+                         tx,
+                         profile_id=profile_id,
+@@ -2893,6 +2939,11 @@
+                 expected_version,
+                 current.authority_generation,
+                 now,
++            )
++            await uow.run_sync(
++                lambda tx: self._destroy_profile_search_dependencies(
++                    tx, profile_id=profile_id, now=now
++                )
+             )
+             await subject_revocations.apply_in_uow(identity_uow, current, revoked, auth, now)
+             await self._dispose_open_action_claims_for_profile(
+@@ -2967,8 +3018,10 @@
+             )
+             if household_id != auth.binding.household_id:
+                 raise PermissionError("profile_deletion_not_authorized")
+-            now_text = utc_storage(self._clock.now())
++            now = self._clock.now()
++            now_text = utc_storage(now)
+             if version == expected_version + 1 and active == 0 and row["revoked_at"] is not None:
++                self._destroy_profile_search_dependencies(tx, profile_id=profile_id, now=now)
+                 _mark_deletion_job_tombstone_pending(
+                     tx,
+                     profile_id=profile_id,
+@@ -2995,6 +3048,7 @@
+                 now_text=now_text,
+             )
+             actor_id = cast(UUID, auth.subject_id)
++            self._destroy_profile_search_dependencies(tx, profile_id=profile_id, now=now)
+             _close_profile_deletion_inventories(
+                 tx,
+                 household_id=household_id,
+--- a/apps/core/src/tuntun_core/services/data_lifecycle/deletion.py
++++ b/apps/core/src/tuntun_core/services/data_lifecycle/deletion.py
+@@ -68,6 +68,10 @@
+     deleted_backup_ids: tuple[UUID, ...]
+ 
+ 
++class ProfileDeletionSourceIntegrityPort(Protocol):
++    async def require_profile_search_cleanup_complete(self, profile_id: UUID) -> None: ...
++
++
+ class ProfileSessionRevocationPort(Protocol):
+     async def revoke_subject(self, profile_id: UUID) -> None: ...
+ 
+@@ -180,6 +184,7 @@
+         self,
+         *,
+         sessions: ProfileSessionRevocationPort,
++        source_integrity: ProfileDeletionSourceIntegrityPort,
+         profile_data: ProfileDataDestroyerPort,
+         deletion_jobs: ProfileDeletionJobRepositoryPort,
+         backups: ManagedBackupCatalogPort,
+@@ -190,6 +195,9 @@
+         action_results: ProfileActionResultCleanupPort | None = None,
+         privacy_authority: PrivacyAuthorityPort | None = None,
+     ) -> None:
++        if not callable(getattr(source_integrity, "require_profile_search_cleanup_complete", None)):
++            raise TypeError("source integrity must expose require_profile_search_cleanup_complete")
++        self._source_integrity = source_integrity
+         self._sessions = sessions
+         self._profile_data = profile_data
+         self._deletion_jobs = deletion_jobs
+@@ -270,6 +278,7 @@
+         household_id: UUID,
+         revoke_sessions: bool,
+     ) -> ProfileDeletionOutcome:
++        await self._source_integrity.require_profile_search_cleanup_complete(job.profile_id)
+         if revoke_sessions:
+             await self._sessions.revoke_subject(job.profile_id)
+         await self._cancel_action_results_for_deleted_profile(job.profile_id)
+--- a/apps/core/src/tuntun_core/bootstrap/action_memory.py
++++ b/apps/core/src/tuntun_core/bootstrap/action_memory.py
+@@ -35,6 +35,7 @@
+     SqlOneTimeActionResultStore,
+     SqlProfileDataDestroyer,
+     SqlProfileDeletionJobRepository,
++    SqlProfileDeletionSourceIntegrity,
+     SqlProfileExportSource,
+     SqlProfileSessionRevocations,
+     action_result_repository_facades,
+@@ -86,6 +87,7 @@
+     MacOSLocalConsoleInspector,
+ )
+ from tuntun_core.services.budget.evidence import BudgetEvidenceService
++from tuntun_core.services.budget.guard import BudgetGuard
+ from tuntun_core.services.data_lifecycle.backup import (
+     BackupExternalActionProvider,
+     BackupLifecycleActionCommandMapper,
+@@ -455,6 +457,7 @@
+     keys: Task1IdentityKeyBundle,
+     *,
+     receipts: ProductionActionReceiptFactory,
++    budget_guard: BudgetGuard,
+     action_results: SqlOneTimeActionResultStore,
+     memory_queries: LocalMemoryQueryService,
+     subject_revocations: SubjectAuthorityRevocationCascade,
+@@ -543,10 +546,12 @@
+         PrivateCommitmentService(keys.action_parameters)
+     )
+     profile_deletions = ProfileDeletionService(
++        source_integrity=SqlProfileDeletionSourceIntegrity(async_uow_factory),
+         sessions=SqlProfileSessionRevocations(async_uow_factory, clock),
+         profile_data=SqlProfileDataDestroyer(
+             async_uow_factory,
+             clock,
++            budget_guard=budget_guard,
+             closures=ApprovalClosureHistory(
+                 evidence=ApprovalEvidenceRepository(commitments=profile_closure_commitments),
+                 commitments=profile_closure_commitments,
+--- a/apps/core/src/tuntun_core/bootstrap/container.py
++++ b/apps/core/src/tuntun_core/bootstrap/container.py
+@@ -2516,6 +2516,7 @@
+                 clock,
+                 task1_keys,
+                 receipts=action_memory.action_receipts,
++                budget_guard=core.budget_guard,
+                 action_results=action_memory.action_results,
+                 memory_queries=action_memory.memory_queries,
+                 subject_revocations=task1_identity.subject_revocation_cascade,
+--- a/tests/integration/data_lifecycle/test_profile_search_integrity.py
++++ b/tests/integration/data_lifecycle/test_profile_search_integrity.py
+@@ -83,9 +83,7 @@
+         snapshot: Snapshot = {}
+         for name, statement in queries.items():
+             rows = db.exec_driver_sql(statement).mappings().all()
+-            snapshot[name] = tuple(
+-                tuple((str(key), row[key]) for key in row.keys()) for row in rows
+-            )
++            snapshot[name] = tuple(tuple((str(key), row[key]) for key in row) for row in rows)
+         return snapshot
+ 
+     async with async_uow_factory() as uow:
+@@ -167,9 +165,7 @@
+         event.remove(route_database.engine, "before_cursor_execute", observe)
+         assert statements, "integrity validation must execute observed SQL"
+         unknown = tuple(
+-            statement
+-            for statement in statements
+-            if _statement_class(statement) == "unknown"
++            statement for statement in statements if _statement_class(statement) == "unknown"
+         )
+         assert unknown == ()
+     return tuple(statements)
+@@ -330,7 +326,7 @@
+         await _mutate_one(
+             async_uow_factory,
+             "UPDATE runtime_settings SET value_json=? WHERE key=?",
+-            ("{not-canonical-json", receipt_key),
++            ("{}", receipt_key),
+         )
+     else:
+         await _mutate_one(
+--- a/tests/integration/data_lifecycle/test_delete_backup_no_resurrection.py
++++ b/tests/integration/data_lifecycle/test_delete_backup_no_resurrection.py
+@@ -351,8 +351,7 @@
+     )
+     provider_call = tuple(
+         db.exec_driver_sql(
+-            "SELECT * FROM provider_calls "
+-            "WHERE id=? AND budget_reservation_id=? AND attempt_id=?",
++            "SELECT * FROM provider_calls WHERE id=? AND budget_reservation_id=? AND attempt_id=?",
+             (str(provider_call_id), str(reservation_id), str(attempt_id)),
+         ).one()
+     )
+--- a/tests/integration/data_lifecycle/test_profile_search_transaction.py
++++ b/tests/integration/data_lifecycle/test_profile_search_transaction.py
+@@ -28,9 +28,9 @@
+ from tests.identity_support import build_test_task1_accounting_factory
+ from tests.integration.data_lifecycle.test_export_delete import (
+     NOW,
+-    _MutableClock,
+     _insert_lifecycle_household,
+     _insert_lifecycle_subject,
++    _MutableClock,
+     _profile_approval_closures,
+     _profile_delete_command_for,
+     _task1_test_keys,
+@@ -57,9 +57,12 @@
+     subject_id: UUID,
+     transport_phase: str,
+     decision_code: str | None,
++    turn_id: UUID | None = None,
++    record_receipt: bool = True,
+ ) -> SimpleNamespace:
+     now = clock.now()
+-    request_id, attempt_id, turn_id = (uuid4() for _ in range(3))
++    request_id, attempt_id = uuid4(), uuid4()
++    turn_id = turn_id or uuid4()
+     reservation = await guard.reserve(
+         BudgetReservationRequest(
+             household_id=household_id,
+@@ -107,7 +110,8 @@
+         )
+         await uow.commit()
+ 
+-    await guard.mark_sent(route.budget_reservation_id, route.attempt_id)
++    if transport_phase != "claim_begun":
++        await guard.mark_sent(route.budget_reservation_id, route.attempt_id)
+     calls = ProviderCallRepository(
+         factory,
+         clock,
+@@ -152,7 +156,8 @@
+                 ),
+                 decision_code=decision_code,
+             )
+-        receipt = await store.record(draft)
++        if record_receipt:
++            receipt = await store.record(draft)
+ 
+     return SimpleNamespace(
+         route=route,
+--- a/tests/integration/data_lifecycle/test_export_delete.py
++++ b/tests/integration/data_lifecycle/test_export_delete.py
+@@ -63,6 +63,7 @@
+     SqlOneTimeActionResultStore,
+     SqlProfileDataDestroyer,
+     SqlProfileDeletionJobRepository,
++    SqlProfileDeletionSourceIntegrity,
+     SqlProfileExportSource,
+     SqlProfileSessionRevocations,
+     _post_deletion_backup_id,
+@@ -157,7 +158,7 @@
+ from tuntun_core.services.storage_time import utc_storage
+ from tuntun_core.services.transactions.identity_uow import IdentityUnitOfWork
+ 
+-from tests.identity_support import build_test_task1_accounting_factory
++from tests.identity_support import build_test_budget_guard, build_test_task1_accounting_factory
+ 
+ NOW = datetime(2026, 9, 5, 9, 15, tzinfo=UTC)
+ PARAMETER_ROOT = b"P" * 32
+@@ -1856,10 +1857,12 @@
+             quarantine_dir=database.path.parent / "post-delete-quarantine",
+         )
+     service = ProfileDeletionService(
++        source_integrity=SqlProfileDeletionSourceIntegrity(factory),
+         sessions=SqlProfileSessionRevocations(factory, clock),
+         profile_data=SqlProfileDataDestroyer(
+             factory,
+             clock,
++            budget_guard=factory_budget_guard,
+             closures=_profile_approval_closures(keys),
+             subject_revocations=identity.subject_revocation_cascade,
+         ),
+@@ -2282,7 +2285,17 @@
+         ).profile_delete(deletion.validated.draft, deletion.validated.binding)
+         auth = _auth(deletion.validated.binding)
+         await SqlProfileDeletionJobRepository(factory, clock).begin_or_resume(command, auth)
+-        return factory, clock, profile_id, deletion, action, memory, auth, identity
++        return (
++            factory,
++            clock,
++            profile_id,
++            deletion,
++            action,
++            memory,
++            auth,
++            identity,
++            factory_budget_guard,
++        )
+     except BaseException as error:
+         try:
+             await factory.aclose()
+@@ -3097,6 +3110,7 @@
+             factory,
+             clock,
+             keys,
++            budget_guard=factory_budget_guard,
+             receipts=runtime.action_receipts,
+             action_results=runtime.action_results,
+             memory_queries=runtime.memory_queries,
+@@ -5645,6 +5659,7 @@
+     backups = ManagedBackupCatalog(profile_backup_ids={profile_id: (uuid4(), uuid4())})
+     database = _DatabaseMaintenance()
+     service = ProfileDeletionService(
++        source_integrity=_CleanProfileSearchIntegrity(),
+         sessions=sessions,
+         profile_data=data,
+         deletion_jobs=jobs,
+@@ -5832,6 +5847,7 @@
+         destroyer = SqlProfileDataDestroyer(
+             factory,
+             clock,
++            budget_guard=factory_budget_guard,
+             closures=_profile_approval_closures(keys),
+         )
+ 
+@@ -5936,12 +5952,14 @@
+         memory,
+         auth,
+         identity,
++        factory_budget_guard,
+     ) = await _profile_closure_scenario(lifecycle_database)
+     try:
+         keys = _task1_test_keys()
+         destroyer = SqlProfileDataDestroyer(
+             factory,
+             clock,
++            budget_guard=factory_budget_guard,
+             closures=_profile_approval_closures(keys),
+             subject_revocations=identity.subject_revocation_cascade,
+         )
+@@ -6008,6 +6026,7 @@
+         memory,
+         auth,
+         _identity,
++        factory_budget_guard,
+     ) = await _profile_closure_scenario(lifecycle_database)
+     try:
+         with lifecycle_database.engine.begin() as connection:
+@@ -6071,6 +6090,7 @@
+                 await SqlProfileDataDestroyer(
+                     factory,
+                     clock,
++                    budget_guard=factory_budget_guard,
+                     closures=_profile_approval_closures(_task1_test_keys()),
+                 ).destroy_profile_data(
+                     profile_id,
+@@ -6104,6 +6124,7 @@
+         memory,
+         auth,
+         _identity,
++        factory_budget_guard,
+     ) = await _profile_closure_scenario(lifecycle_database)
+     task: asyncio.Task[object] | None = None
+     waiter: asyncio.Task[bool] | None = None
+@@ -6156,6 +6177,7 @@
+             SqlProfileDataDestroyer(
+                 factory,
+                 clock,
++                budget_guard=factory_budget_guard,
+                 closures=_profile_approval_closures(_task1_test_keys()),
+             ).destroy_profile_data(
+                 profile_id,
+@@ -6272,6 +6294,7 @@
+             factory,
+             clock,
+             keys,
++            budget_guard=factory_budget_guard,
+             receipts=runtime.action_receipts,
+             action_results=runtime.action_results,
+             memory_queries=runtime.memory_queries,
+@@ -6453,6 +6476,7 @@
+             factory,
+             clock,
+             keys,
++            budget_guard=factory_budget_guard,
+             receipts=runtime.action_receipts,
+             action_results=runtime.action_results,
+             memory_queries=runtime.memory_queries,
+@@ -6586,6 +6610,7 @@
+             restarted_factory,
+             clock,
+             keys,
++            budget_guard=restarted_factory_budget_guard,
+             receipts=restarted_runtime.action_receipts,
+             action_results=restarted_runtime.action_results,
+             memory_queries=restarted_runtime.memory_queries,
+@@ -6684,6 +6709,7 @@
+             factory,
+             clock,
+             keys,
++            budget_guard=factory_budget_guard,
+             receipts=runtime.action_receipts,
+             action_results=runtime.action_results,
+             memory_queries=runtime.memory_queries,
+@@ -6798,6 +6824,7 @@
+             restarted_factory,
+             clock,
+             keys,
++            budget_guard=restarted_factory_budget_guard,
+             receipts=restarted_runtime.action_receipts,
+             action_results=restarted_runtime.action_results,
+             memory_queries=restarted_runtime.memory_queries,
+@@ -7333,9 +7360,11 @@
+ 
+         clock = _MutableClock(NOW)
+         deletion_jobs = SqlProfileDeletionJobRepository(async_uow_factory, clock)
++        factory_budget_guard = build_test_budget_guard(async_uow_factory, clock, _task1_test_keys())
+         destroyer = SqlProfileDataDestroyer(
+             async_uow_factory,
+             clock,
++            budget_guard=factory_budget_guard,
+             closures=_profile_approval_closures(_task1_test_keys()),
+         )
+         await deletion_jobs.begin_or_resume(command, auth)
+@@ -7386,3 +7415,387 @@
+ 
+ async def _unused_post_deletion_backup(job_id: UUID, profile_id: UUID) -> PostDeletionBackup:
+     return PostDeletionBackup(job_id=job_id, profile_id=profile_id, backup_id=uuid4())
++
++
++class _CleanProfileSearchIntegrity:
++    async def require_profile_search_cleanup_complete(self, profile_id: UUID) -> None:
++        assert type(profile_id) is UUID
++
++
++def _search_case_deletion_service(case: Any) -> ProfileDeletionService:
++    clock = case.guard._clock
++    return ProfileDeletionService(
++        sessions=SqlProfileSessionRevocations(case.factory, clock),
++        source_integrity=SqlProfileDeletionSourceIntegrity(case.factory),
++        profile_data=case.destroyer,
++        deletion_jobs=SqlProfileDeletionJobRepository(case.factory, clock),
++        backups=_CompletingManagedBackupCatalog(),
++        database=SqlDatabaseMaintenance(case.factory),
++        binding_verifier=ActionBindingVerifier(),
++        parameter_verifier=ActionParameterBindingVerifier(PARAMETER_ROOT, key_id=PARAMETER_KEY_ID),
++        action_results=SqlOneTimeActionResultStore(case.factory, clock=clock),
++    )
++
++
++@pytest.mark.asyncio
++@pytest.mark.parametrize("decision_code", ("answered_with_citations", "no_accepted_public_sources"))
++@pytest.mark.parametrize("cascade", (True, False))
++async def test_authentic_search_profile_service_completes_and_replays_preserving_audit(
++    lifecycle_database,
++    decision_code,
++    cascade,
++):
++    from tuntun_core.services.audit.ledger import AsyncAuditLedger, AuditLedger
++
++    from tests.integration.data_lifecycle.test_profile_search_transaction import (
++        _chain_snapshot,
++        _complete_rows,
++        _full_snapshot,
++        _profile_case,
++        _profile_state,
++    )
++
++    case = await _profile_case(
++        migrated_database=lifecycle_database,
++        decision_code=decision_code,
++        transport_phase="network_invocation_starting",
++    )
++    try:
++        if not cascade:
++            case.destroyer = SqlProfileDataDestroyer(
++                case.factory,
++                case.guard._clock,
++                budget_guard=case.guard,
++                closures=_profile_approval_closures(_task1_test_keys()),
++            )
++        keys = _task1_test_keys()
++        audit = AsyncAuditLedger(
++            AuditLedger(
++                keys.audit_chain.key_id,
++                keys.audit_chain.root_key,
++                case.guard._clock,
++            )
++        )
++        async with case.factory() as uow:
++            profile = await uow.profiles.get(case.profile_id)
++            await audit.append(uow, uow.profiles.created_audit(profile, case.auth))
++            await audit.seal(uow, 1, 1)
++            await uow.commit()
++        async with case.factory() as uow:
++            audit_before = await uow.run_sync(
++                lambda db: (
++                    _complete_rows(db, "SELECT * FROM audit_receipts ORDER BY ordinal"),
++                    _complete_rows(db, "SELECT * FROM audit_segments ORDER BY first_ordinal"),
++                )
++            )
++            await uow.rollback()
++        assert all(audit_before)
++        target_before = await _chain_snapshot(case.factory, case.target)
++        unrelated_before = await _chain_snapshot(case.factory, case.unrelated)
++        service = _search_case_deletion_service(case)
++        outcome = await service.delete_or_resume(case.command, case.auth)
++        assert outcome.state == "complete"
++        assert (await _profile_state(case))[1] == ("complete",)
++        after = await _chain_snapshot(case.factory, case.target)
++        assert after["route"] == after["receipt"] == after["marker"] == ()
++        for name in ("call", "reservation", "ledger"):
++            assert after[name] == target_before[name]
++        assert await _chain_snapshot(case.factory, case.unrelated) == unrelated_before
++        async with case.factory() as uow:
++            audit_after = await uow.run_sync(
++                lambda db: (
++                    _complete_rows(db, "SELECT * FROM audit_receipts ORDER BY ordinal"),
++                    _complete_rows(db, "SELECT * FROM audit_segments ORDER BY first_ordinal"),
++                )
++            )
++            await uow.rollback()
++        assert audit_after == audit_before
++        committed = await _full_snapshot(case.factory)
++        assert await service.delete_or_resume(case.command, case.auth) == outcome
++        assert await _full_snapshot(case.factory) == committed
++    finally:
++        await case.factory.aclose()
++
++
++@pytest.mark.asyncio
++@pytest.mark.parametrize("cascade", (True, False))
++async def test_profile_search_consumed_proven_unsent_finalizes_before_route_loss(
++    lifecycle_database,
++    cascade,
++):
++    from tests.integration.data_lifecycle.test_profile_search_transaction import (
++        _chain_snapshot,
++        _one,
++        _profile_case,
++    )
++
++    case = await _profile_case(
++        migrated_database=lifecycle_database,
++        decision_code=None,
++        transport_phase="claim_begun",
++    )
++    try:
++        if not cascade:
++            case.destroyer = SqlProfileDataDestroyer(
++                case.factory,
++                case.guard._clock,
++                budget_guard=case.guard,
++                closures=_profile_approval_closures(_task1_test_keys()),
++            )
++        before = await _chain_snapshot(case.factory, case.target)
++        assert _one(before["call"])["transport_phase"] == "claim_begun"
++        assert _one(before["reservation"])["state"] == "reserved"
++        assert (
++            await _search_case_deletion_service(case).delete(case.command, case.auth)
++        ).state == "complete"
++        after = await _chain_snapshot(case.factory, case.target)
++        assert after["route"] == after["receipt"] == after["marker"] == after["ledger"] == ()
++        assert _one(after["call"])["outcome"] == "cancelled"
++        assert _one(after["reservation"])["state"] == "released"
++        if cascade:
++            assert await case.identity.revocation_worker.run_one_periodic_drain() == 1
++        assert await _chain_snapshot(case.factory, case.target) == after
++    finally:
++        await case.factory.aclose()
++
++
++@pytest.mark.asyncio
++@pytest.mark.parametrize("record", ("route", "receipt", "marker"))
++async def test_profile_search_exact_delete_row_count_failure_rolls_back_service(
++    lifecycle_database,
++    record,
++):
++    from tests.integration.data_lifecycle.test_profile_search_transaction import (
++        _full_snapshot,
++        _profile_case,
++        _profile_state,
++    )
++
++    case = await _profile_case(
++        migrated_database=lifecycle_database,
++        decision_code="answered_with_citations",
++        transport_phase="network_invocation_starting",
++    )
++    table = "idempotency_receipts" if record == "marker" else "runtime_settings"
++    when = (
++        "OLD.operation='search.route.consume'"
++        if record == "marker"
++        else "OLD.key="
++        + "'"
++        + (
++            case.target.receipt_key
++            if record == "receipt"
++            else f"search.route.authorization.{case.target.route.route_authorization_id}"
++        )
++        + "'"
++    )
++    try:
++        with lifecycle_database.engine.begin() as db:
++            db.exec_driver_sql(
++                f"CREATE TRIGGER test_profile_search_delete_fence BEFORE DELETE ON {table} "
++                f"WHEN {when} BEGIN SELECT RAISE(IGNORE); END"
++            )
++        before = await _full_snapshot(case.factory)
++        with pytest.raises(PermissionError, match="search_route_(cleanup|consumption)_integrity"):
++            await _search_case_deletion_service(case).delete(case.command, case.auth)
++        after = await _full_snapshot(case.factory)
++        # Session revocation is intentionally committed before the destroy UoW.
++        assert all(dict(row)["speaker_subject_id"] is None for row in after["sessions"])
++        assert {key: value for key, value in after.items() if key != "sessions"} == {
++            key: value for key, value in before.items() if key != "sessions"
++        }
++        assert (await _profile_state(case))[1] == ("open",)
++    finally:
++        with lifecycle_database.engine.begin() as db:
++            db.exec_driver_sql("DROP TRIGGER IF EXISTS test_profile_search_delete_fence")
++        await case.factory.aclose()
++
++
++@pytest.mark.asyncio
++@pytest.mark.parametrize("failure", ("ledger_insert", "terminal_verification", "settlement"))
++async def test_profile_search_failed_accounting_never_completes_service(
++    lifecycle_database,
++    monkeypatch,
++    failure,
++):
++    from tests.integration.data_lifecycle.test_profile_search_transaction import (
++        _chain_snapshot,
++        _full_snapshot,
++        _profile_case,
++        _profile_state,
++    )
++
++    case = await _profile_case(
++        migrated_database=lifecycle_database,
++        decision_code="answered_with_citations" if failure == "terminal_verification" else None,
++        transport_phase="marked_sent",
++    )
++    try:
++        if failure == "ledger_insert":
++            with lifecycle_database.engine.begin() as db:
++                db.exec_driver_sql(
++                    "CREATE TRIGGER test_profile_search_ledger_fence BEFORE INSERT ON cost_ledger "
++                    "BEGIN SELECT RAISE(IGNORE); END"
++                )
++            reason = "budget_ledger_insert_failed"
++        elif failure == "terminal_verification":
++            with lifecycle_database.engine.begin() as db:
++                db.exec_driver_sql(
++                    "DELETE FROM cost_ledger WHERE reservation_id=?",
++                    (str(case.target.route.budget_reservation_id),),
++                )
++            reason = "budget_terminal_settlement_unproven"
++        else:
++
++            def fail(*args, **kwargs):
++                raise PermissionError("injected_settlement_failure")
++
++            monkeypatch.setattr(case.guard, "settle_in_transaction", fail)
++            reason = "injected_settlement_failure"
++        before = await _full_snapshot(case.factory)
++        target_before = await _chain_snapshot(case.factory, case.target)
++        with pytest.raises(PermissionError, match=reason):
++            await _search_case_deletion_service(case).delete(case.command, case.auth)
++        after = await _full_snapshot(case.factory)
++        # Session revocation is intentionally committed before the destroy UoW.
++        assert all(dict(row)["speaker_subject_id"] is None for row in after["sessions"])
++        assert {key: value for key, value in after.items() if key != "sessions"} == {
++            key: value for key, value in before.items() if key != "sessions"
++        }
++        assert await _chain_snapshot(case.factory, case.target) == target_before
++        assert (await _profile_state(case))[1] == ("open",)
++    finally:
++        if failure == "ledger_insert":
++            with lifecycle_database.engine.begin() as db:
++                db.exec_driver_sql("DROP TRIGGER IF EXISTS test_profile_search_ledger_fence")
++        await case.factory.aclose()
++
++
++@pytest.mark.asyncio
++@pytest.mark.parametrize("transport_phase", ("marked_sent", "network_invocation_starting"))
++async def test_profile_search_inflight_service_completes_then_worker_drains(
++    lifecycle_database,
++    transport_phase,
++):
++    from tests.integration.data_lifecycle.test_profile_search_transaction import (
++        _chain_snapshot,
++        _one,
++        _profile_case,
++        _profile_state,
++    )
++
++    case = await _profile_case(
++        migrated_database=lifecycle_database,
++        decision_code=None,
++        transport_phase=transport_phase,
++    )
++    try:
++        service = _search_case_deletion_service(case)
++        outcome = await service.delete(case.command, case.auth)
++        assert outcome.state == "complete"
++        assert (await _profile_state(case))[1] == ("complete",)
++        after = await _chain_snapshot(case.factory, case.target)
++        assert after["route"] == after["receipt"] == after["marker"] == ()
++        ledger = _one(after["ledger"])
++        assert ledger["conservative_estimate_used"] == 1
++        assert ledger["charged_micros_sgd"] == ledger["reserved_micros_sgd"]
++        assert _one(after["call"])["outcome"] == "ambiguous"
++        assert _one(after["reservation"])["state"] == "settled"
++        assert await case.identity.revocation_worker.run_one_periodic_drain() == 1
++        assert await case.identity.revocation_worker.run_one_periodic_drain() == 0
++        assert await _chain_snapshot(case.factory, case.target) == after
++        assert await service.delete(case.command, case.auth) == outcome
++    finally:
++        await case.factory.aclose()
++
++
++@pytest.mark.asyncio
++@pytest.mark.parametrize(
++    "corruption", ("missing_receipt_route", "malformed_receipt", "orphan_current", "orphan_expired")
++)
++async def test_profile_search_unassignable_graph_rolls_back_active_service(
++    lifecycle_database,
++    corruption,
++):
++    from tests.integration.data_lifecycle.test_profile_search_transaction import (
++        _full_snapshot,
++        _profile_case,
++        _profile_state,
++    )
++
++    case = await _profile_case(
++        migrated_database=lifecycle_database,
++        decision_code="answered_with_citations",
++        transport_phase="network_invocation_starting",
++    )
++    try:
++        with lifecycle_database.engine.begin() as db:
++            if corruption == "missing_receipt_route":
++                values = case.target.receipt.model_dump(mode="python")
++                values["route_authorization_ids"] = (uuid4(),)
++                receipt = type(case.target.receipt).model_validate(values)
++                db.exec_driver_sql(
++                    "UPDATE runtime_settings SET value_json=? WHERE key=?",
++                    (canonical_bytes(receipt).decode(), case.target.receipt_key),
++                )
++                reason = "profile_search_receipt_orphan_unassignable"
++            elif corruption == "malformed_receipt":
++                db.exec_driver_sql(
++                    "UPDATE runtime_settings SET value_json='{}' WHERE key=?",
++                    (case.target.receipt_key,),
++                )
++                reason = "profile_search_receipt_integrity"
++            else:
++                expiry = NOW + timedelta(days=-1 if corruption == "orphan_expired" else 1)
++                db.exec_driver_sql(
++                    "INSERT INTO idempotency_receipts "
++                    "(id,operation,scope,idempotency_key,state,first_seen_at,"
++                    "last_seen_at,expires_at) "
++                    "VALUES (?,'search.route.consume',?,?,'consumed',?,?,?)",
++                    (
++                        str(uuid4()),
++                        str(uuid4()),
++                        str(uuid4()),
++                        utc_storage(NOW),
++                        utc_storage(NOW),
++                        utc_storage(expiry),
++                    ),
++                )
++                reason = "profile_search_consumption_orphan_unassignable"
++        before = await _full_snapshot(case.factory)
++        with pytest.raises(ManagedBackupReconciliationPending, match=reason):
++            await _search_case_deletion_service(case).delete(case.command, case.auth)
++        after = await _full_snapshot(case.factory)
++        assert {key: value for key, value in after.items() if key != "sessions"} == {
++            key: value for key, value in before.items() if key != "sessions"
++        }
++        assert (await _profile_state(case))[1] == ("open",)
++    finally:
++        await case.factory.aclose()
++
++
++@pytest.mark.asyncio
++async def test_profile_search_destroyer_requires_same_factory_and_clock(lifecycle_database):
++    from tests.integration.data_lifecycle.test_profile_search_transaction import _profile_case
++
++    case = await _profile_case(
++        migrated_database=lifecycle_database,
++        decision_code=None,
++        transport_phase="claim_begun",
++    )
++    other_factory = AsyncUnitOfWorkFactory(lifecycle_database.engine)
++    try:
++        for factory, clock in (
++            (case.factory, _MutableClock(NOW)),
++            (other_factory, case.guard._clock),
++        ):
++            with pytest.raises(TypeError, match="budget guard factory/clock mismatch"):
++                SqlProfileDataDestroyer(
++                    factory,
++                    clock,
++                    budget_guard=case.guard,
++                    closures=_profile_approval_closures(_task1_test_keys()),
++                )
++    finally:
++        await other_factory.aclose()
++        await case.factory.aclose()
+--- a/tests/e2e/test_privacy_interrupt.py
++++ b/tests/e2e/test_privacy_interrupt.py
+@@ -1026,6 +1026,7 @@
+     )
+     auth = _auth(binding, profile_id)
+     service = ProfileDeletionService(
++        source_integrity=_CleanProfileSearchIntegrity(),
+         sessions=_ProfileSessions(),
+         profile_data=_ProfileData(),
+         deletion_jobs=SqlProfileDeletionJobRepository(factory, FakeClock(_NOW)),
+@@ -1179,3 +1180,8 @@
+     assert authority.is_closed
+     assert harness.worker.global_sweep_requested
+     assert harness.activation_job_count(privacy.receipt_id) == 0
++
++
++class _CleanProfileSearchIntegrity:
++    async def require_profile_search_cleanup_complete(self, profile_id: UUID) -> None:
++        assert type(profile_id) is UUID
+--- a/tests/security/test_deletion_completeness.py
++++ b/tests/security/test_deletion_completeness.py
+@@ -261,6 +261,7 @@
+     jobs = _DeletionJobs(profile_id, idempotency_key)
+     database = _DatabaseMaintenance()
+     service = ProfileDeletionService(
++        source_integrity=_CleanProfileSearchIntegrity(),
+         sessions=sessions,
+         profile_data=data,
+         deletion_jobs=jobs,
+@@ -387,3 +388,8 @@
+     assert database.checkpoints == 1
+     assert jobs.job.state == "complete"
+     assert jobs.job.post_deletion_backup_id == outcome.post_deletion_backup_id
++
++
++class _CleanProfileSearchIntegrity:
++    async def require_profile_search_cleanup_complete(self, profile_id: UUID) -> None:
++        assert type(profile_id) is UUID
+--- a/tests/integration/test_owner_provider_budget_http.py
++++ b/tests/integration/test_owner_provider_budget_http.py
+@@ -196,6 +196,7 @@
+             factory,
+             clock,
+             keys,
++            budget_guard=budget_guard,
+             receipts=actions.action_receipts,
+             action_results=actions.action_results,
+             memory_queries=actions.memory_queries,
+--- a/tests/integration/storage/test_owner_profile_results.py
++++ b/tests/integration/storage/test_owner_profile_results.py
+@@ -172,6 +172,7 @@
+             factory,
+             clock,
+             keys,
++            budget_guard=budget_guard,
+             receipts=actions.action_receipts,
+             action_results=actions.action_results,
+             memory_queries=actions.memory_queries,
+--- a/tests/integration/storage/test_owner_profile_mutations.py
++++ b/tests/integration/storage/test_owner_profile_mutations.py
+@@ -183,6 +183,7 @@
+             factory,
+             clock,
+             keys,
++            budget_guard=budget_guard,
+             receipts=actions.action_receipts,
+             action_results=actions.action_results,
+             memory_queries=actions.memory_queries,
+--- a/tests/integration/storage/test_owner_read_runtime.py
++++ b/tests/integration/storage/test_owner_read_runtime.py
+@@ -363,6 +363,7 @@
+             factory,
+             clock,
+             keys,
++            budget_guard=budget_guard,
+             receipts=actions.action_receipts,
+             action_results=actions.action_results,
+             memory_queries=actions.memory_queries,
+--- a/tests/integration/storage/test_owner_memory_mutations.py
++++ b/tests/integration/storage/test_owner_memory_mutations.py
+@@ -196,6 +196,7 @@
+             factory,
+             clock,
+             keys,
++            budget_guard=budget_guard,
+             receipts=actions.action_receipts,
+             action_results=actions.action_results,
+             memory_queries=actions.memory_queries,
+--- a/tests/integration/identity/test_production_container_wiring.py
++++ b/tests/integration/identity/test_production_container_wiring.py
+@@ -1587,6 +1587,11 @@
+             assert not hasattr(provider._memory_exports, "_action_results")
+             assert not hasattr(provider._profile_exports, "_action_results")
+             assert startup_lifecycle._profile_deletions is provider.profile_deletions
++            destroyer = provider.profile_deletions._profile_data
++            assert destroyer._budget_guard is production.core.budget_guard
++            assert destroyer._uow_factory is async_uow_factory
++            assert destroyer._clock is clock
++            assert provider.profile_deletions._source_integrity._uow_factory is async_uow_factory
+         for action_name in BACKUP_ACTION_NAMES:
+             provider = production.action_memory.action_provider_registry.get(action_name).provider
+             assert type(provider) is BackupExternalActionProvider

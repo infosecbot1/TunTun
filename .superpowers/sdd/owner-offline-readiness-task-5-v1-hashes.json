@@ -1,0 +1,22 @@
+[
+  {
+    "path": "apps/admin/src/operational-status-cards.tsx",
+    "sha256": "0bd07f9f19cf24a77aa743e2602b4c102a16deb3df1619188076d5cd869298a8"
+  },
+  {
+    "path": "apps/admin/src/operational-status-cards.test.tsx",
+    "sha256": "ef7b0ab2cc8ce12c7d688fc1170952192300ed7c6e395f10e559ac954d1f070a"
+  },
+  {
+    "path": "apps/admin/src/app.tsx",
+    "sha256": "af8558a9dd048c266570d64a1ae02e813b5391950cd86cc19847a81c53e8d729"
+  },
+  {
+    "path": "apps/admin/src/i18n.ts",
+    "sha256": "335bf024aaa9fc3ecd31d0a454e42c7a0c5de49ff85204b7297493f3c55f7974"
+  },
+  {
+    "path": "tests/e2e/phase1-management.spec.ts",
+    "sha256": "aa2c6316f9f66921b170a754e521e1d808ebd4e512b64eada42e4b5c2bbfd2df"
+  }
+]
